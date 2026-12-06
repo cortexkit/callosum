@@ -115,6 +115,7 @@ pub(crate) struct FederatedScopes {
     dispatch: Weak<ConsumerDispatchShared>,
     windows: Arc<ModuleWindows>,
     route_changed: Arc<tokio::sync::Notify>,
+    shutdown: CancellationToken,
     catalog: tokio::sync::watch::Receiver<CatalogWatchValue>,
 }
 
@@ -191,6 +192,7 @@ struct ScopeState {
     failures: HashMap<PublicKey, String>,
     claims: HashMap<(PublicKey, String), ClaimScope>,
     uncertain_claims: HashMap<(PublicKey, String), ScopeRecord>,
+    evictions: Vec<EvictionSlot>,
     claim_creations: VecDeque<(tokio::time::Instant, PublicKey)>,
     routes: Vec<ClaimRoute>,
     /// Peers whose base scope a daemon call is changing or ending. Their
@@ -256,6 +258,7 @@ impl ScopeState {
         }
         Ok(true)
     }
+    #[cfg(test)]
     fn claim_victim(
         &self,
         peer: PublicKey,
@@ -265,10 +268,21 @@ impl ScopeState {
         if !peer_full && self.bases.len() + self.live_claim_count() < 2048 {
             return Ok(None);
         }
+        self.idle_claim_victim(peer, peer_full).map(Some).ok_or(())
+    }
+
+    fn eviction_running(&self, peer: PublicKey) -> bool {
+        self.evictions
+            .iter()
+            .any(|entry| entry.victim.0 == peer && entry.completed.is_none())
+    }
+
+    fn idle_claim_victim(&self, peer: PublicKey, peer_full: bool) -> Option<(PublicKey, String)> {
         self.claims
             .iter()
             .filter(|((p, _), scope)| {
                 (!peer_full || *p == peer)
+                    && !self.eviction_running(*p)
                     && scope.activity.pins.load(Ordering::SeqCst) == 0
                     && !scope.activity.is_ending()
                     && !self.routes.iter().any(|route| {
@@ -277,8 +291,7 @@ impl ScopeState {
                     })
             })
             .min_by_key(|(_, scope)| scope.activity.last_used())
-            .map(|(key, _)| Some(key.clone()))
-            .ok_or(())
+            .map(|(key, _)| key.clone())
     }
 
     fn route_victim(&self, peer: PublicKey) -> Result<Option<usize>, ()> {
@@ -520,6 +533,7 @@ struct PlacementRequest<'r> {
     origin: Option<&'r crate::claims::Origin>,
     base_selector: &'r ScopeSelector,
     max_claims: usize,
+    waiter: &'r Arc<PlacementWaiter>,
     /// Whether the caller holds `control`, which a daemon call needs.
     controlled: bool,
     now: tokio::time::Instant,
@@ -652,7 +666,7 @@ impl ClaimActivity {
 struct ClaimLease(Vec<Arc<ClaimActivity>>, Arc<tokio::sync::Notify>);
 
 /// A claim that an eviction marked ending while its routes drain. Dropping
-/// it before the end is sent (the drain failed or its caller was cancelled)
+/// it before the end is sent (the drain failed or the runtime shut down)
 /// clears the mark and wakes waiters: the end never went out, so a claim
 /// still present is usable again. Once the end is about to be sent, a
 /// `ClaimEnd` takes the claim over and settles it instead.
@@ -663,6 +677,29 @@ struct ClaimEviction {
     changed: Arc<tokio::sync::Notify>,
     /// Cleared when a `ClaimEnd` takes the claim over.
     clear_on_drop: bool,
+}
+
+/// A pending end occupies its victim's existing slot. After it acknowledges,
+/// the slot is reserved for the placement that waited for it, until that caller
+/// consumes it, times out or is cancelled.
+struct EvictionSlot {
+    victim: (PublicKey, String),
+    requester: PublicKey,
+    waiter: Weak<PlacementWaiter>,
+    completed: Option<bool>,
+}
+
+struct PlacementWaiter {
+    booked: std::sync::atomic::AtomicBool,
+    changed: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for PlacementWaiter {
+    fn drop(&mut self) {
+        if self.booked.load(Ordering::Relaxed) {
+            self.changed.notify_waiters();
+        }
+    }
 }
 
 impl Drop for ClaimEviction {
@@ -857,6 +894,7 @@ impl RendezvousRuntime {
             dispatch: Arc::downgrade(&self.shared.dispatch),
             windows: Arc::default(),
             route_changed: Arc::default(),
+            shutdown: self.shared.shutdown.clone(),
             catalog: self.shared.catalog_tx.subscribe(),
             state: StdMutex::new(ScopeState {
                 names: self
@@ -1182,6 +1220,7 @@ impl FederatedScopes {
                         .iter()
                         .filter(|((peer, _), scope)| {
                             retained(peer)
+                                && !state.eviction_running(*peer)
                                 && scope.activity.pins.load(Ordering::SeqCst) == 0
                                 && !scope.activity.is_ending()
                                 && !attempted.contains(&(*peer, scope.record.scope_ref.clone()))
@@ -1394,6 +1433,151 @@ impl FederatedScopes {
         Ok(())
     }
 
+    fn spawn_eviction(self: &Arc<Self>, eviction: ClaimEviction) {
+        let scopes = Arc::clone(self);
+        let victim = eviction.key.0;
+        tokio::spawn(async move {
+            let finished = tokio::select! {
+                biased;
+                () = scopes.shutdown.cancelled() => None,
+                outcome = scopes.finish_eviction(eviction) => Some(outcome),
+            };
+            let succeeded = match finished {
+                Some(Ok(())) => true,
+                Some(Err(error)) => {
+                    tracing::warn!(target: "runtime", %error, "federated claim eviction did not finish");
+                    false
+                }
+                None => false,
+            };
+            if let Ok(mut state) = scopes.lock_state() {
+                if let Some(slot) = state
+                    .evictions
+                    .iter_mut()
+                    .find(|slot| slot.victim.0 == victim && slot.completed.is_none())
+                {
+                    slot.completed = Some(succeeded);
+                }
+            }
+            scopes.route_changed.notify_waiters();
+        });
+    }
+
+    /// Reserve an already-started eviction before choosing another victim.
+    /// Only a live waiter can reserve a slot, so a dropped caller neither
+    /// cancels the end nor keeps another call from claiming the slot.
+    fn plan_claim_slot<'a>(
+        &'a self,
+        state: &mut ScopeState,
+        peer: PublicKey,
+        max_claims: usize,
+        controlled: bool,
+        waiter: &Arc<PlacementWaiter>,
+    ) -> Result<Option<Placement<'a>>, &'static str> {
+        if max_claims == 0 || self.shutdown.is_cancelled() {
+            return Err("fed_busy");
+        }
+        let owner = Arc::downgrade(waiter);
+        state
+            .evictions
+            .retain(|slot| slot.completed.is_none() || slot.waiter.strong_count() > 0);
+        let owned = state
+            .evictions
+            .iter()
+            .position(|slot| slot.waiter.ptr_eq(&owner));
+        if let Some(index) = owned {
+            match state.evictions[index].completed {
+                None => return Ok(Some(Placement::Wait)),
+                Some(false) => {
+                    state.evictions.swap_remove(index);
+                    return Err("fed_busy");
+                }
+                Some(true) => {}
+            }
+        }
+        // The end settles under the state lock before the task reports its
+        // completion. Preserve the reservation across those two lock holds.
+        let reserved = |slot: &&EvictionSlot| {
+            !slot.waiter.ptr_eq(&owner)
+                && (slot.completed == Some(true)
+                    || (slot.completed.is_none()
+                        && !state.claims.contains_key(&slot.victim)
+                        && !state.uncertain_claims.contains_key(&slot.victim)))
+        };
+        let peer_full = state.peer_claim_count(peer)
+            + state
+                .evictions
+                .iter()
+                .filter(reserved)
+                .filter(|slot| slot.requester == peer)
+                .count()
+            >= max_claims;
+        let stack_full = state.bases.len()
+            + state.live_claim_count()
+            + state.evictions.iter().filter(reserved).count()
+            >= 2048;
+        if !peer_full && !stack_full {
+            if controlled {
+                if let Some(index) = owned {
+                    state.evictions.swap_remove(index);
+                }
+            }
+            return Ok(None);
+        }
+        if let Some(index) = owned {
+            // A lowered cap can require more than one end before creation.
+            state.evictions.swap_remove(index);
+        }
+        if let Some(slot) = state.evictions.iter_mut().find(|slot| {
+            slot.completed.is_none()
+                && slot.waiter.strong_count() == 0
+                && (!peer_full || slot.victim.0 == peer)
+        }) {
+            slot.waiter = owner;
+            slot.requester = peer;
+            waiter.booked.store(true, Ordering::Relaxed);
+            return Ok(Some(Placement::Wait));
+        }
+        if stack_full
+            && state
+                .evictions
+                .iter()
+                .any(|slot| slot.completed.is_none() && slot.waiter.strong_count() == 0)
+        {
+            return Ok(Some(Placement::Wait));
+        }
+        // A finished slot reserved by another call may be what makes the
+        // budget appear full. Let that call place or drop instead of closing
+        // another route to make room we already have.
+        if (peer_full && state.peer_claim_count(peer) < max_claims)
+            || (stack_full && state.bases.len() + state.live_claim_count() < 2048)
+        {
+            return Ok(Some(Placement::Wait));
+        }
+        let Some(victim) = state.idle_claim_victim(peer, peer_full) else {
+            return if state
+                .evictions
+                .iter()
+                .any(|slot| slot.completed.is_none() && (!peer_full || slot.victim.0 == peer))
+            {
+                Ok(Some(Placement::Wait))
+            } else {
+                Err("fed_busy")
+            };
+        };
+        let eviction = self
+            .begin_eviction(state, &victim)
+            .map_err(|_| "fed_busy")?;
+        state.evictions.push(EvictionSlot {
+            victim,
+            requester: peer,
+            waiter: owner,
+            completed: None,
+        });
+        waiter.booked.store(true, Ordering::Relaxed);
+        Ok(Some(Placement::Evict(eviction)))
+    }
+
     /// Drop the dispatcher's records of which build class (release build or
     /// not) each route was bound with, for routes whose scope is
     /// neither a live base epoch nor a live claim here. Called after a scope
@@ -1448,7 +1632,7 @@ impl FederatedScopes {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn prepare_claim(
-        &self,
+        self: &Arc<Self>,
         peer: PublicKey,
         module: &str,
         surface: CallSurfaceKind,
@@ -1509,7 +1693,7 @@ impl FederatedScopes {
 
     #[allow(clippy::too_many_arguments)]
     async fn prepare_route(
-        &self,
+        self: &Arc<Self>,
         peer: PublicKey,
         module: &str,
         surface: CallSurfaceKind,
@@ -1564,10 +1748,35 @@ impl FederatedScopes {
         // Pins a just-created claim until the next plan pins it for the call,
         // so no eviction can pick it in between.
         let mut bridge: Option<ClaimLease> = None;
+        let waiter = Arc::new(PlacementWaiter {
+            booked: Default::default(),
+            changed: Arc::clone(&self.route_changed),
+        });
         let (selector, mut lease) = loop {
             let changed = self.route_changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
+            if waiter.booked.load(Ordering::Relaxed) {
+                let owner = Arc::downgrade(&waiter);
+                let completion = self
+                    .lock_state()
+                    .map_err(|_| "fed_busy")?
+                    .evictions
+                    .iter()
+                    .find(|slot| slot.waiter.ptr_eq(&owner))
+                    .map(|slot| slot.completed);
+                match completion {
+                    Some(None) => {
+                        order = None;
+                        changed.await;
+                        continue;
+                    }
+                    // Report the failed end to the call waiting for it;
+                    // a later placement or reconcile can retry cleanup.
+                    Some(Some(false)) => return Err("fed_busy"),
+                    _ => {}
+                }
+            }
             let now = tokio::time::Instant::now();
             match &order {
                 Some(order) => self.cleanup_uncertain_claims(order).await,
@@ -1591,6 +1800,7 @@ impl FederatedScopes {
                         origin: origin.as_ref(),
                         base_selector: &base_selector,
                         max_claims,
+                        waiter: &waiter,
                         controlled: order.is_some(),
                         now,
                     },
@@ -1607,12 +1817,9 @@ impl FederatedScopes {
                 }
                 Placement::NeedControl => order = Some(self.control.lock().await),
                 Placement::Evict(eviction) => {
-                    // The victim's route-close grace is long. Wait it out
-                    // without the state lock, then place this call afresh.
                     order = None;
-                    self.finish_eviction(eviction)
-                        .await
-                        .map_err(|_| "fed_busy")?;
+                    self.spawn_eviction(eviction);
+                    changed.await;
                 }
                 Placement::Create { key, record, marks } => {
                     let held = order.as_ref().expect("creation is planned under control");
@@ -1690,6 +1897,7 @@ impl FederatedScopes {
             origin,
             base_selector,
             max_claims,
+            waiter,
             controlled,
             now,
         } = request;
@@ -1730,20 +1938,8 @@ impl FederatedScopes {
             .needs_claim_creation(key, now)
             .map_err(|_| "fed_busy")?
         {
-            if max_claims == 0 {
-                return Err("fed_busy");
-            }
-            if let Some(victim) = state
-                .claim_victim(peer, max_claims)
-                .map_err(|_| "fed_busy")?
-            {
-                return self
-                    .begin_eviction(state, &victim)
-                    .map(Placement::Evict)
-                    .map_err(|_| "fed_busy");
-            }
-            if state.bases.len() + state.live_claim_count() >= 2048 {
-                return Err("fed_busy");
+            if let Some(plan) = self.plan_claim_slot(state, peer, max_claims, controlled, waiter)? {
+                return Ok(plan);
             }
             if !controlled {
                 return Ok(Placement::NeedControl);

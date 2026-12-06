@@ -677,6 +677,7 @@ async fn scope_test_manager(
         dispatch: Weak::new(),
         windows: Arc::default(),
         route_changed: Arc::default(),
+        shutdown: CancellationToken::new(),
         catalog,
         state: StdMutex::new(ScopeState::default()),
         control: Mutex::new(()),
@@ -2022,6 +2023,170 @@ async fn claim_eviction_grace_does_not_stall_another_peers_installed_claim() {
         assert!(!state.claims.contains_key(&old));
         assert_eq!(state.peer_claim_count(evicting), 1);
     }
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn forwarder_placement_timeout_does_not_cancel_or_multiply_evictions() {
+    use crate::forwarder::{Forwarder, InboundCall, RingAdmission};
+
+    let (mut scopes, mut harness, directory) =
+        scope_test_manager("eviction-placement-timeout").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    let shared = ConsumerDispatchShared::disconnected();
+    let manager = Arc::get_mut(&mut scopes).unwrap();
+    manager.handle = control.clone();
+    manager.dispatch = Arc::downgrade(&shared);
+    let provider = Principal::Reserved {
+        module_id: "stub".into(),
+    };
+    manager
+        .providers
+        .write()
+        .unwrap()
+        .insert("stub".into(), Some(provider.clone()));
+    let key = seed_scope_test_peer(&scopes, &directory);
+    seed_scope_test_base(&scopes, &control, key, Some(provider.clone())).await;
+    let identity = subc_protocol::BindIdentity::new("fed-computer:peer", "fed");
+    for agent in ["first", "second"] {
+        let claim_key =
+            seed_scope_test_claim(&scopes, &control, key, agent, Some(provider.clone())).await;
+        let selector = ScopeSelector::new(
+            scopes.owner.clone(),
+            &scopes.state.lock().unwrap().claims[&claim_key]
+                .record
+                .scope_ref,
+            Some(1),
+        );
+        scopes
+            .bind_route(
+                key,
+                "stub",
+                CallSurfaceKind::Tool,
+                identity.clone(),
+                Some(selector),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    shared
+        .federated_scopes
+        .set(Arc::clone(&scopes))
+        .ok()
+        .unwrap();
+    shared.set_scripted_outcome(crate::forwarder::DispatchOutcome::Response {
+        body: b"ok".to_vec(),
+        binary: false,
+    });
+    let dispatch = Arc::new(
+        crate::subc::PeerDispatch::new(Arc::clone(&shared), identity).with_federated_peer(key),
+    );
+    let profile = Profile::parse(
+        &serde_json::json!({"expose_profiles": {"test": {"expose": [{"module":"stub","tool":"read"}]}},
+            "peers": [{"name":"peer","public_key_hex":key.to_hex(),"max_in_flight":2,
+                "expose_profile":"test","bind_identity":{"session":"fed"}}]}).to_string(),
+        DeviceKeypair::generate().unwrap().public(),
+    ).unwrap();
+    let peer = &profile.peers[0];
+    let (out, mut replies) = mpsc::channel(8);
+    let forwarder = Forwarder::new(
+        dispatch,
+        Arc::new(RingAdmission::new()),
+        Arc::clone(&scopes.store),
+        key.fingerprint(),
+        2,
+        Duration::from_secs(30),
+        false,
+        u64::MAX,
+        out,
+    );
+    let call = |seq| InboundCall {
+        effect: fed_core::frame::EffectRef {
+            incarnation: uuid::Uuid::nil().to_string(),
+            seq,
+        },
+        on_behalf_of: Some(serde_json::json!({"kind":"agent","agent_id":"new"})),
+        origin: None,
+        peer_call_origin_v1: false,
+        module: "stub".into(),
+        surface: fed_core::frame::CallSurface::Tool,
+        mutating: None,
+        confirmed_watermark: None,
+        peer_mgmt_v1: false,
+        authority_snapshot: DispatchAuthoritySnapshot {
+            device_class: Some(DeviceClass::Computer),
+            effective_verified: true,
+            static_expose: peer.expose.clone().into(),
+            org_grant_exposure: None,
+            exposure_indeterminate: false,
+            session_generation: 1,
+            authority_generation: 0,
+            capability_generation: 0,
+            local_membership_generation: 0,
+            exposure_provenance: crate::store::ExposureProvenance::Local,
+            exposure_generation: 0,
+            unavailable_modules: Default::default(),
+            declared_grants: None,
+            device_access_pending: false,
+            device_enabled: None,
+        },
+        deadline_ms: 60_000,
+        framed: false,
+        body: br#"{"name":"read","arguments":{}}"#.to_vec(),
+    };
+    for seq in 1..=3 {
+        let answer = forwarder
+            .on_session_call_at(peer, call(seq), tokio::time::Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&answer.body).unwrap()["code"],
+            "fed_busy"
+        );
+    }
+    assert_eq!(
+        scopes
+            .state
+            .lock()
+            .unwrap()
+            .routes
+            .iter()
+            .filter(|route| route.close_task.is_some())
+            .count(),
+        1,
+        "retries must not close more claims during the first victim's grace"
+    );
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let changed = scopes.route_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if scopes.state.lock().unwrap().peer_claim_count(key) == 1 {
+                break;
+            }
+            changed.await;
+        }
+    })
+    .await
+    .expect("eviction completes without another live waiter");
+    assert!(forwarder
+        .on_session_call_at(peer, call(4), tokio::time::Instant::now())
+        .await
+        .is_none());
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(30), replies.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .kind,
+        "response"
+    );
+    assert_eq!(shared.dispatched_calls(), 1);
+    drop(forwarder);
+    drop(shared);
     drop(scopes);
     harness.shutdown().await;
     std::fs::remove_dir_all(directory).unwrap();
