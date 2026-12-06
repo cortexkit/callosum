@@ -28,15 +28,11 @@ impl AtomicFile {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let name = destination.file_name().ok_or_else(|| {
+        destination.file_name().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "destination has no file name")
         })?;
-        let temporary = parent.join(format!(
-            ".{}.tmp-{}-{:016x}",
-            name.to_string_lossy(),
-            std::process::id(),
-            rand::random::<u64>()
-        ));
+        // A valid destination can already use the full filename length limit.
+        let temporary = parent.join(format!(".tmp-{:016x}", rand::random::<u64>()));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]

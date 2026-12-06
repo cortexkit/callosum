@@ -25,6 +25,18 @@ impl Drop for Directory {
 }
 
 #[test]
+fn a_long_valid_destination_name_does_not_limit_staging() {
+    let dir = Directory::new();
+    let path = dir.0.join("a".repeat(245));
+    fs::write(&path, b"old").expect("the destination name itself fits");
+    let mut staged = AtomicFile::new(&path, FileMode::OwnerOnly).unwrap();
+    assert_eq!(staged.temporary_path().parent(), path.parent());
+    staged.write_all(b"new").unwrap();
+    staged.publish(false).unwrap();
+    assert_eq!(fs::read(path).unwrap(), b"new");
+}
+
+#[test]
 fn replacement_is_staged_in_unique_same_directory_files() {
     let dir = Directory::new();
     let path = dir.file();
