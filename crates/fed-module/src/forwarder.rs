@@ -8210,14 +8210,21 @@ mod tests {
         fwd.on_call(peer, call(2, "stub", "stub_echo")).await;
         fwd.on_call(peer, call(3, "stub", "stub_echo")).await;
 
-        let frame = rx.recv().await.unwrap();
-        assert_eq!(error_code(&frame), "fed_busy");
-
-        // The two admitted calls settle normally; only seq 3 was refused.
-        let a = rx.recv().await.unwrap();
-        let b = rx.recv().await.unwrap();
-        assert_eq!(a.kind, "response");
-        assert_eq!(b.kind, "response");
+        // The refusal's frame waits for its audit row on the session's audit
+        // queue, so on a slow disk it can arrive after the two responses.
+        // Only the set of frames is fixed: one refusal, two responses.
+        let mut frames = Vec::new();
+        for _ in 0..3 {
+            frames.push(rx.recv().await.unwrap());
+        }
+        let refusals: Vec<_> = frames.iter().filter(|f| f.kind == "error").collect();
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(error_code(refusals[0]), "fed_busy");
+        assert_eq!(
+            frames.iter().filter(|f| f.kind == "response").count(),
+            2,
+            "the two admitted calls settle normally; only one call was refused"
+        );
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 2);
         std::fs::remove_dir_all(&dir).ok();
     }
