@@ -688,6 +688,7 @@ async fn scope_test_manager(
         route_changed: Arc::default(),
         shutdown: CancellationToken::new(),
         catalog,
+        roster_reads: AtomicU64::new(0),
         state: StdMutex::new(ScopeState::default()),
         control: Mutex::new(()),
     });
@@ -724,6 +725,100 @@ async fn nondeclaring_provider_does_not_consult_pairing_base_or_class() {
 }
 
 #[tokio::test]
+async fn candidate_only_updates_do_not_read_scope_roster_but_renames_and_revocations_do() {
+    let (mut scopes, mut harness, directory) = scope_test_manager("scope-registry-refresh").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    Arc::get_mut(&mut scopes).unwrap().handle = control;
+    let key = seed_scope_test_peer(&scopes, &directory);
+    let keypair = Arc::new(DeviceKeypair::generate().unwrap());
+    let mut profile = Profile::parse(
+        &serde_json::json!({"peers": [{"name":"peer","public_key_hex":key.to_hex(),"bind_identity":{"session":"fed"}}]}).to_string(),
+        keypair.public(),
+    ).unwrap();
+    let peer = profile.peers.pop().unwrap();
+    let shared = Arc::new(Shared::for_test(
+        keypair,
+        profile,
+        Arc::clone(&scopes.store),
+        &directory,
+    ));
+    shared
+        .dispatch
+        .federated_scopes
+        .set(Arc::clone(&scopes))
+        .ok()
+        .unwrap();
+    let runtime = RendezvousRuntime::new(
+        Arc::clone(&shared),
+        AcceptRouter::new(Arc::clone(&scopes.store)),
+    );
+    let peer_runtime = runtime.add_peer_runtime(peer, PeerOrigin::RendezvousDiscovered);
+    let mut row = RegistryRow {
+        x25519_pubkey_hex: key.to_hex(),
+        ed25519_pubkey_hex: "22".repeat(32),
+        name: "peer".into(),
+        platform: "test".into(),
+        capabilities: vec![],
+        candidates: vec![Candidate {
+            kind: CandidateKind::Public,
+            provenance: CandidateProvenance::SelfReported,
+            addr: Some("8.8.8.9:7841".into()),
+            generation: 1.into(),
+            observed_at_ms: 10.into(),
+            expires_at_ms: 100_000.into(),
+        }],
+        last_seen_ms: 1.into(),
+        online: true,
+        reenrolled_after_tombstone: false,
+        enrollment_id: String::new(),
+        supersession_generation: None,
+    };
+    let reads = || scopes.roster_reads.load(Ordering::SeqCst);
+    runtime.notify_registry_row(&row).await;
+    let before = reads();
+    assert!(before > 0);
+    row.candidates[0].expires_at_ms = 200_000.into();
+    runtime.notify_registry_row(&row).await;
+    row.candidates[0].addr = Some("8.8.8.10:7841".into());
+    runtime.notify_registry_row(&row).await;
+    assert_eq!(
+        reads(),
+        before,
+        "candidate-only notifications must not rescan the scope roster"
+    );
+    row.name = "renamed peer".into();
+    assert!(runtime.apply_registry_snapshot(&[row.clone()], 2).await);
+    runtime.notify_registry_row(&row).await;
+    assert_eq!(
+        reads(),
+        before + 1,
+        "a snapshot must not hide a rename from reconciliation"
+    );
+    let base_name = scopes.state.lock().unwrap().bases[&key]
+        .record
+        .attributes
+        .federated
+        .as_ref()
+        .unwrap()
+        .peer_name
+        .clone();
+    assert_eq!(base_name, "renamed peer");
+    runtime
+        .apply_tombstone(&LocalTombstoneRecord {
+            x25519_pubkey_hex: key.to_hex(),
+            enrollment_id: "old".into(),
+            generation: 3.into(),
+            supersession_generation: None,
+            issued_at_ms: 3.into(),
+        })
+        .await;
+    assert_eq!(reads(), before + 2, "revocation must still rescan");
+    assert!(!scopes.state.lock().unwrap().bases.contains_key(&key));
+    drop((peer_runtime, runtime, shared, scopes));
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 #[tokio::test]
 async fn provider_opt_in_change_after_placement_does_not_dispatch() {
     use crate::forwarder::{DispatchOutcome, LocalDispatch};

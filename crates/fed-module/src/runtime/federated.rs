@@ -117,6 +117,8 @@ pub(crate) struct FederatedScopes {
     route_changed: Arc<tokio::sync::Notify>,
     shutdown: CancellationToken,
     catalog: tokio::sync::watch::Receiver<CatalogWatchValue>,
+    #[cfg(test)]
+    roster_reads: AtomicU64,
 }
 
 type ModuleWindowKey = (PublicKey, String, bool);
@@ -896,6 +898,8 @@ impl RendezvousRuntime {
             route_changed: Arc::default(),
             shutdown: self.shared.shutdown.clone(),
             catalog: self.shared.catalog_tx.subscribe(),
+            #[cfg(test)]
+            roster_reads: AtomicU64::new(0),
             state: StdMutex::new(ScopeState {
                 names: self
                     .shared
@@ -2302,6 +2306,8 @@ impl FederatedScopes {
             state.names.clone()
         };
         let reader = runtime.clone();
+        #[cfg(test)]
+        self.roster_reads.fetch_add(1, Ordering::SeqCst);
         let peers = crate::blocking::run_blocking("federated scope roster", move || {
             let known: HashSet<_> = reader
                 .shared

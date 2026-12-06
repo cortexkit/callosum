@@ -1344,6 +1344,7 @@ impl RendezvousRuntime {
             RendezvousPeerEntry {
                 hub_live_candidates: Vec::new(),
                 last_notified_candidates: None,
+                last_scope_registry_name: None,
                 admission: Arc::clone(&admission),
                 control: PeerControlHandle { tx: control_tx },
                 origin,
@@ -2326,18 +2327,23 @@ impl RendezvousRuntime {
             .unwrap_or_else(|p| p.into_inner())
             .get_mut(&pubkey)
             .map(|entry| {
+                let scope_name_changed = entry.last_scope_registry_name.as_ref() != Some(&row.name);
+                if scope_name_changed {
+                    entry.last_scope_registry_name = Some(row.name.clone());
+                }
                 (
                     entry.control.clone(),
                     entry
                         .last_notified_candidates
                         .replace(row.candidates.clone()),
+                    scope_name_changed,
                 )
             });
         self.registry_rows
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(pubkey, row.clone());
-        if let Some((control, previous)) = existing_control {
+        if let Some((control, previous, scope_name_changed)) = existing_control {
             // Never wait for queue room: one busy peer must not hold up the
             // rendezvous handler or any topology change behind it.
             drop(_lifecycle);
@@ -2348,7 +2354,9 @@ impl RendezvousRuntime {
                 self.run_before_candidate_refresh_hook();
                 control.try_send(command);
             }
-            let _ = self.refresh_federated_scopes(None).await;
+            if scope_name_changed {
+                let _ = self.refresh_federated_scopes(None).await;
+            }
             return;
         }
         let registry = self.clone();
@@ -2417,6 +2425,7 @@ impl RendezvousRuntime {
             .get_mut(&pubkey)
         {
             entry.last_notified_candidates = Some(row.candidates.clone());
+            entry.last_scope_registry_name = Some(row.name.clone());
         }
         self.spawn_peer_runtime(runtime);
     }
@@ -2787,6 +2796,7 @@ impl RendezvousRuntime {
                 .map(|(pubkey, entry)| {
                     entry.hub_live_candidates.clear();
                     entry.last_notified_candidates = None;
+                    entry.last_scope_registry_name = None;
                     if entry.origin == PeerOrigin::RendezvousDiscovered {
                         entry.withdrawing = true;
                     }
