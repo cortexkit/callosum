@@ -421,14 +421,14 @@ impl FedStore {
                         Ok(Some(facts)) if facts.row_verified && !facts.row_tombstoned => facts,
                         Ok(_) => continue,
                         Err(error) => {
-                            tracing::warn!(target: "runtime", "reading the learned facts of {} failed; serving none: {error}", peer.fingerprint());
+                            tracing::warn!(target: "store", "reading the learned facts of {} failed; serving none: {error}", peer.fingerprint());
                             continue;
                         }
                     };
                     let platform = match platform.query_row([&hex], |row| row.get(0)).optional() {
                         Ok(platform) => platform,
                         Err(error) => {
-                            tracing::warn!(target: "runtime", "reading cloud-reported registry platform failed; omitting hint: {error}");
+                            tracing::warn!(target: "store", "reading cloud-reported registry platform failed; omitting hint: {error}");
                             None
                         }
                     };
