@@ -537,6 +537,12 @@ impl RemotePairHub {
         let bound = control.clone();
         let own = config.keypair.public();
         let opened = run_blocking("remote pairing open", move || {
+            // Read the current display name for a new window, not the name
+            // cached at session setup. Existing windows keep what they showed.
+            let name = store
+                .paired_device_name(bound.key)
+                .map_err(|error| error.to_string())?
+                .unwrap_or(bound.name);
             let profile = store
                 .remote_pair_profile(class)
                 .map_err(|error| error.to_string())?;
@@ -563,11 +569,12 @@ impl RemotePairHub {
                     profile,
                     id,
                 })
+                .map(|result| result.map(|row| (row, name)))
                 .map_err(|error| error.to_string())
         })
         .await;
-        let row = match opened {
-            Ok(Ok(Ok(row))) => row,
+        let (row, name) = match opened {
+            Ok(Ok(Ok(opened))) => opened,
             Ok(Ok(Err(refusal))) => {
                 control.send(Frame::OpenRefused(refusal)).await;
                 return;
@@ -581,7 +588,7 @@ impl RemotePairHub {
                 return;
             }
         };
-        let name = safe_name(&control.name, control.key);
+        let name = safe_name(&name, control.key);
         let confirmer_name =
             wire::ConfirmerName::new(name).expect("display-safe name or fingerprint");
         let window = Arc::new(TargetWindow {

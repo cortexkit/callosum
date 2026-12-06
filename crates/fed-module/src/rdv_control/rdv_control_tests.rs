@@ -341,6 +341,7 @@ use fed_core::{
     },
 };
 use futures_util::{Sink, SinkExt};
+use subc_protocol::Principal;
 use tokio::{net::TcpListener, time::timeout};
 use tokio_tungstenite::{
     accept_hdr_async,
@@ -364,6 +365,14 @@ mod tombstone_ack {
 
 async fn mock_capabilities_server(
     status: u16,
+) -> (String, tokio::task::JoinHandle<(String, serde_json::Value)>) {
+    let response_body = if status == 404 { "" } else { r#"{"ok":true}"# };
+    mock_device_update_server(status, response_body).await
+}
+
+async fn mock_device_update_server(
+    status: u16,
+    response_body: &'static str,
 ) -> (String, tokio::task::JoinHandle<(String, serde_json::Value)>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -405,12 +414,11 @@ async fn mock_capabilities_server(
             .unwrap_or(0);
         let body_start = header_end + 4;
         let body = serde_json::from_slice(&bytes[body_start..body_start + content_length])
-            .expect("capabilities request must contain JSON");
-        let (reason, response_body) = if status == 404 {
-            ("Not Found", "")
-        } else {
-            ("OK", r#"{"ok":true}"#)
-        };
+            .expect("device update request must contain JSON");
+        let reason = reqwest::StatusCode::from_u16(status)
+            .unwrap()
+            .canonical_reason()
+            .unwrap();
         let response = format!(
             "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
             response_body.len()
@@ -419,6 +427,193 @@ async fn mock_capabilities_server(
         (headers, body)
     });
     (address, task)
+}
+
+fn rename_context(
+    fixture: &crate::runtime::qr_pairing_tests::Fixture,
+    secrets: Arc<crate::secret_source::SecretSource>,
+    url: &str,
+) -> Arc<crate::secret_ops::Context> {
+    let renewal = Arc::new(crate::rdv_renew::production(Arc::clone(&secrets), url));
+    Arc::new(
+        crate::secret_ops::Context::new(
+            secrets,
+            fixture.dir.join("key.json"),
+            url,
+            true,
+            fixture.path.clone(),
+            renewal,
+        )
+        .unwrap(),
+    )
+}
+
+async fn call_rename(
+    context: Arc<crate::secret_ops::Context>,
+    caller: Option<&Principal>,
+    name: &str,
+) -> subc_client_rs::HandlerOutcome {
+    crate::secret_ops::handle(
+        Some(context),
+        crate::RENAME_OPERATION,
+        caller,
+        serde_json::json!({"params":{"name":name}}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn rename_sends_only_the_name_with_the_device_token_and_accepts_repeats() {
+    let fixture = crate::runtime::qr_pairing_tests::Fixture::new();
+    let token = fixture.secrets.token().unwrap();
+    for (status, response) in [(200, "not even JSON"), (204, "")] {
+        let (url, request) = mock_device_update_server(status, response).await;
+        let context = rename_context(
+            &fixture,
+            fixture.secrets.clone(),
+            &url.replace("http://", "ws://"),
+        );
+        let reply = call_rename(context, Some(&Principal::Direct), "Studio A").await;
+        let subc_client_rs::HandlerOutcome::Response(body) = reply else {
+            panic!("a cloud 2xx must succeed: {reply:?}");
+        };
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            serde_json::json!({"name":"Studio A"})
+        );
+        let (headers, body) = tokio::time::timeout(Duration::from_secs(30), request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(headers.starts_with("PUT /v1/device/name HTTP/1.1\r\n"));
+        assert!(headers
+            .lines()
+            .any(|line| line.split_once(':').is_some_and(|(key, value)| {
+                key.eq_ignore_ascii_case("authorization")
+                    && value.trim() == format!("Bearer {token}")
+            })));
+        assert_eq!(body, serde_json::json!({"name":"Studio A"}));
+    }
+    assert_eq!(
+        fixture
+            .store
+            .rdv_own_registry_name(fixture.local.public())
+            .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn rename_refuses_an_unsigned_in_computer_and_non_direct_callers_without_network() {
+    let fixture = crate::runtime::qr_pairing_tests::Fixture::new();
+    let unsigned = crate::secret_source::SecretSource::for_test(
+        &fixture.dir.join("unsigned.json"),
+        fixture.local.clone(),
+    )
+    .unwrap();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let signed = || rename_context(&fixture, fixture.secrets.clone(), &url);
+    let reserved = Principal::Reserved {
+        module_id: "prefrontal".into(),
+    };
+    for (context, caller, name, expected) in [
+        (
+            rename_context(&fixture, unsigned, &url),
+            Some(&Principal::Direct),
+            "Studio",
+            "fed_rename_not_signed_in",
+        ),
+        (
+            signed(),
+            Some(&Principal::Direct),
+            "bad|name",
+            "fed_rename_refused",
+        ),
+        (signed(), Some(&reserved), "Studio", "fed_not_authorized"),
+        (signed(), None, "Studio", "fed_not_authorized"),
+    ] {
+        let reply = tokio::select! {
+            biased;
+            _ = listener.accept() => panic!("refused rename went to the network"),
+            reply = call_rename(context, caller, name) => reply,
+        };
+        assert!(
+            matches!(reply, subc_client_rs::HandlerOutcome::Error {ref code, ..} if code == expected),
+            "{reply:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rename_classifies_cloud_status_and_preserves_a_well_formed_refusal() {
+    use subc_client_rs::HandlerOutcome;
+    let fixture = crate::runtime::qr_pairing_tests::Fixture::new();
+    for (status, expected, message) in [
+        (400, "fed_rename_refused", "name refused"),
+        (401, "fed_rename_not_signed_in", "name refused"),
+        (403, "fed_rename_not_signed_in", "name refused"),
+        (
+            404,
+            "fed_rename_refused",
+            "the cloud doesn't support renaming yet",
+        ),
+        (
+            409,
+            "fed_rename_refused",
+            "the cloud refused the device name (HTTP 409 Conflict)",
+        ),
+        (422, "fed_rename_refused", "name refused"),
+        (429, "fed_target_unavailable", "name refused"),
+        (503, "fed_target_unavailable", "name refused"),
+        (405, "fed_rename_failed", "name refused"),
+    ] {
+        let valid = status != 404 && status != 409;
+        let response = if valid {
+            r#"{"error":"cloud_refusal","message":"name refused"}"#
+        } else {
+            "not JSON"
+        };
+        let (url, request) = mock_device_update_server(status, response).await;
+        let context = rename_context(&fixture, fixture.secrets.clone(), &url);
+        let reply = call_rename(context, Some(&Principal::Direct), "Studio").await;
+        match reply {
+            HandlerOutcome::ErrorWithDetail {
+                code,
+                message: actual,
+                detail,
+            } if valid => {
+                assert_eq!((code.as_str(), actual.as_str()), (expected, message));
+                assert_eq!(detail, serde_json::json!({"cloud_error":"cloud_refusal"}));
+            }
+            HandlerOutcome::Error {
+                code,
+                message: actual,
+            } if !valid => {
+                assert_eq!((code.as_str(), actual.as_str()), (expected, message));
+            }
+            other => panic!("HTTP {status}: {other:?}"),
+        }
+        timeout(Duration::from_secs(30), request)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let disconnect = async {
+        drop(listener.accept().await.unwrap());
+    };
+    let (reply, ()) = tokio::join!(
+        call_rename(
+            rename_context(&fixture, fixture.secrets.clone(), &url),
+            Some(&Principal::Direct),
+            "Studio"
+        ),
+        async { timeout(Duration::from_secs(30), disconnect).await.unwrap() },
+    );
+    assert!(matches!(reply, HandlerOutcome::Error {code, ..} if code == "fed_target_unavailable"));
 }
 
 #[tokio::test]
@@ -1848,6 +2043,202 @@ fn mac_pairing_registry_row(peer: PublicKey, name: &str, serves: bool) -> Regist
     row
 }
 
+pub(crate) async fn deliver_paired_rename_delta(
+    inventory: &crate::devices_read::fixture::InventoryFixture,
+    peer: PublicKey,
+    name: &str,
+) {
+    let delta = SignedPayload::RegistryDelta(RegistryDelta {
+        server_seq: 2.into(),
+        change: RegistryChange::Updated,
+        device: mac_pairing_registry_row(peer, name, false),
+    });
+    deliver_signed_value(
+        &inventory.runtime,
+        &inventory.shared,
+        &AccountSigningKeyPair::from_seed("account-rename", [23; 32]),
+        &mut SessionState::new(),
+        &mut RecordingSink::default(),
+        serde_json::to_value(delta).unwrap(),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn signed_registry_rename_updates_paired_computer_inventory_health_and_audit() {
+    use crate::{
+        devices_read::fixture::InventoryFixture,
+        roster::{DeviceClass, LocalTrust},
+        store::PairedDevice,
+    };
+
+    let f = crate::runtime::qr_pairing_tests::Fixture::new();
+    let computer = DeviceKeypair::generate().unwrap().public();
+    let unpaired = DeviceKeypair::generate().unwrap().public();
+    let old_name = "Desk";
+    for (peer, class) in [
+        (computer, DeviceClass::Computer),
+        (f.phone, DeviceClass::Phone),
+        (unpaired, DeviceClass::Computer),
+    ] {
+        let entry = f
+            .store
+            .roster_commit(peer, RosterEntry::local(LocalTrust::Verified, 0))
+            .unwrap();
+        crate::store::roster_cli_set_class(
+            &f.path,
+            peer,
+            entry.roster_version,
+            None,
+            class.as_str(),
+        )
+        .unwrap();
+    }
+    f.store
+        .edit_device_configuration(|config| {
+            for (public_key, name, bind_session) in [
+                (computer, old_name, "office-session"),
+                (f.phone, "Phone", "phone-session"),
+            ] {
+                config.devices.push(PairedDevice {
+                    public_key,
+                    name: name.into(),
+                    address: None,
+                    bind_session: bind_session.into(),
+                    permission_group: None,
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
+    let inventory = InventoryFixture::with_named_peer(
+        "paired-registry-rename",
+        computer,
+        old_name,
+        f.store.clone(),
+        f.local.clone(),
+    );
+    inventory
+        .runtime
+        .publish_roster_entry_startup(computer, f.store.roster_entry(computer).unwrap().unwrap());
+    let health = &inventory.shared.health;
+    health.set_for_peer(computer, old_name, "established");
+    let name = || {
+        inventory.runtime.devices_read().unwrap()["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|device| device["fingerprint"] == computer.fingerprint())
+            .unwrap()["name"]
+            .clone()
+    };
+    assert_eq!(name(), old_name);
+
+    let key = AccountSigningKeyPair::from_seed("account-rename", [23; 32]);
+    let mut state = SessionState::new();
+    let mut sink = RecordingSink::default();
+    let mut renamed_phone = registry_row(f.phone, Vec::new());
+    renamed_phone.name = "Not the stored phone name".into();
+    let initial_audit = f.store.audit_len().unwrap();
+    for payload in [
+        SignedPayload::RegistrySnapshot(RegistrySnapshot {
+            server_seq: 1.into(),
+            devices: vec![mac_pairing_registry_row(computer, old_name, false)],
+        }),
+        SignedPayload::RegistryDelta(RegistryDelta {
+            server_seq: 2.into(),
+            change: RegistryChange::Online,
+            device: mac_pairing_registry_row(computer, "Not a rename", false),
+        }),
+    ] {
+        deliver_signed_value(
+            &inventory.runtime,
+            &inventory.shared,
+            &key,
+            &mut state,
+            &mut sink,
+            serde_json::to_value(payload).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(name(), old_name);
+    }
+    let renamed = mac_pairing_registry_row(computer, "Stu\u{200b}dio", false);
+    for (seq, row) in [
+        (3, renamed.clone()),
+        (4, renamed),
+        (5, renamed_phone),
+        (6, mac_pairing_registry_row(unpaired, "Unpaired", false)),
+    ] {
+        let payload = SignedPayload::RegistryDelta(RegistryDelta {
+            server_seq: seq.into(),
+            change: RegistryChange::Updated,
+            device: row,
+        });
+        deliver_signed_value(
+            &inventory.runtime,
+            &inventory.shared,
+            &key,
+            &mut state,
+            &mut sink,
+            serde_json::to_value(payload).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(name(), "Studio");
+    }
+    assert_eq!(
+        f.store.paired_device_name(f.phone).unwrap().as_deref(),
+        Some("Phone")
+    );
+    assert_eq!(f.store.paired_device_name(unpaired).unwrap(), None);
+    let staged = f
+        .store
+        .device_configuration()
+        .unwrap()
+        .devices
+        .into_iter()
+        .find(|peer| peer.public_key == computer)
+        .unwrap();
+    assert_eq!(
+        (staged.name.as_str(), staged.bind_session.as_str()),
+        ("Studio", "office-session")
+    );
+    health.set_for_peer(computer, old_name, "dormant");
+    assert_eq!(health.snapshot()["peers"]["Studio"]["name"], "Studio");
+    assert_eq!(f.store.audit_len().unwrap(), initial_audit + 1);
+    let audit = crate::store::audit_cli_rows(&f.path).unwrap();
+    let rename = audit
+        .iter()
+        .find(|event| event.decision == "followed_registry_name")
+        .unwrap();
+    assert_eq!(rename.peer_fingerprint, computer.fingerprint());
+    assert_eq!(
+        serde_json::from_str::<Value>(rename.detail.as_deref().unwrap()).unwrap(),
+        serde_json::json!({"previous_name":"Desk","name":"Studio"})
+    );
+
+    // A rename made while this computer was offline arrives in the next snapshot.
+    let mut state = SessionState::new();
+    let payload = SignedPayload::RegistrySnapshot(RegistrySnapshot {
+        server_seq: 7.into(),
+        devices: vec![mac_pairing_registry_row(computer, "Workshop", false)],
+    });
+    deliver_signed_value(
+        &inventory.runtime,
+        &inventory.shared,
+        &key,
+        &mut state,
+        &mut sink,
+        serde_json::to_value(payload).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(name(), "Workshop");
+    assert_eq!(f.store.audit_len().unwrap(), initial_audit + 2);
+}
+
 #[tokio::test]
 async fn pairing_capability_registry_lists_serving_or_paired_computers() {
     use crate::store::PairingCandidateState::{Available, Paired};
@@ -2008,7 +2399,7 @@ async fn own_registry_name_follows_snapshot_delta_and_withdrawal_without_becomin
 
     inventory
         .runtime
-        .apply_registry_row_bound(&row, 6, state.qr_binding.clone())
+        .apply_registry_row_bound(&row, 6, state.qr_binding.clone(), true)
         .await
         .unwrap();
     assert_eq!(name(), "Renamed Mac");
@@ -2018,7 +2409,7 @@ async fn own_registry_name_follows_snapshot_delta_and_withdrawal_without_becomin
 
     inventory
         .runtime
-        .apply_registry_row_bound(&row, 7, state.qr_binding.clone())
+        .apply_registry_row_bound(&row, 7, state.qr_binding.clone(), true)
         .await
         .unwrap();
     f.change_account("account-b", "22");

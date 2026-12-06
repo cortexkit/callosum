@@ -160,6 +160,14 @@ impl HealthIssues {
 }
 
 impl HealthState {
+    pub(super) fn rename_peer(&self, peer: PublicKey, name: &str) {
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = peers.get_mut(&peer) {
+            entry.name = name.to_owned();
+            entry.registry_renamed = true;
+        }
+    }
+
     pub(super) fn set_away_for_peer(&self, peer: PublicKey, name: &str) {
         self.set_for_peer(peer, name, "away");
         if let Some(entry) = self
@@ -411,13 +419,19 @@ impl HealthState {
             .get(&peer_key)
             .filter(|entry| entry.tunnel == tunnel && entry.carrier == carrier)
             .map_or_else(unix_now_ms, |entry| entry.since_unix_ms);
+        // A live session still has the name it learned when it started.
+        // Its health updates must not overwrite a newer registry name.
+        let renamed = peers.get(&peer_key).filter(|entry| entry.registry_renamed);
+        let registry_renamed = renamed.is_some();
+        let name = renamed.map_or_else(|| peer_name.to_owned(), |entry| entry.name.clone());
         peers.insert(
             peer_key,
             PeerHealthEntry {
                 computer,
                 transport_fault,
                 away_since_ms,
-                name: peer_name.to_string(),
+                name,
+                registry_renamed,
                 gate_closed_reason,
                 gate_closed,
                 poisoned_ledger_epoch,
@@ -446,7 +460,9 @@ impl HealthState {
         let reason = reason.into();
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = peers.get_mut(&peer_key) {
-            entry.name = peer_name.to_string();
+            if !entry.registry_renamed {
+                entry.name = peer_name.to_owned();
+            }
             entry.authority_gate = Some(MutationGateState::Closed(reason.clone()));
             entry.gate_closed = true;
             entry.gate_closed_reason = Some(reason.to_string());
@@ -456,7 +472,9 @@ impl HealthState {
     pub(super) fn set_gate_open_for_peer(&self, peer_key: PublicKey, peer_name: &str) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = peers.get_mut(&peer_key) {
-            entry.name = peer_name.to_string();
+            if !entry.registry_renamed {
+                entry.name = peer_name.to_owned();
+            }
             entry.authority_gate = Some(MutationGateState::Open);
             entry.gate_closed = false;
             entry.gate_closed_reason = None;
@@ -471,7 +489,9 @@ impl HealthState {
     ) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = peers.get_mut(&peer_key) {
-            entry.name = peer_name.to_string();
+            if !entry.registry_renamed {
+                entry.name = peer_name.to_owned();
+            }
             entry.poisoned_ledger_epoch = epoch;
             if entry.poisoned_ledger_epoch.is_some() {
                 entry.authority_gate =

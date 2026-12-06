@@ -14,6 +14,44 @@ mod batch_tests;
 
 const WAIT: Duration = Duration::from_secs(30);
 
+#[tokio::test]
+async fn signed_registry_rename_supplies_the_confirmer_name_on_an_existing_session() {
+    use crate::{devices_read::fixture::InventoryFixture, store::PairedDevice};
+
+    let rig = Rig::new();
+    let confirmer = rig.confirmer.public();
+    rig.fixture
+        .store
+        .edit_device_configuration(|config| {
+            config.devices.push(PairedDevice {
+                public_key: confirmer,
+                name: "confirmer".into(),
+                address: None,
+                bind_session: "confirmer-session".into(),
+                permission_group: None,
+            });
+            Ok(())
+        })
+        .unwrap();
+    let inventory = InventoryFixture::with_named_peer(
+        "remote-pair-confirmer-rename",
+        confirmer,
+        "confirmer",
+        rig.fixture.store.clone(),
+        rig.fixture.local.clone(),
+    );
+    let mut link = rig.control().await;
+    crate::rdv_control::deliver_paired_rename_delta(&inventory, confirmer, "Studio Mac").await;
+
+    let window = rig.open_window(&mut link).await;
+    let mut device = rig.direct_leg(wire::Purpose::Pair).await;
+    let Frame::Window(binding) = device.next().await else {
+        panic!("expected a remote pairing binding");
+    };
+    assert_eq!(binding.window, window);
+    assert_eq!(binding.confirmer_name.as_str(), "Studio Mac");
+}
+
 struct Rig {
     fixture: Fixture,
     hub: Arc<RemotePairHub>,

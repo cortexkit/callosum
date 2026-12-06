@@ -56,7 +56,7 @@ use fed_module::{
     PAIRING_COMPUTER_WATCH_OPERATION, PAIRING_QR_CONFIRM_OPERATION, PAIRING_QR_OPEN_OPERATION,
     PAIRING_QR_WATCH_OPERATION, PEER_KEYS_WATCH_OPERATION, PUSH_DEVICE_READ_OPERATION,
     PUSH_SUBMIT_OPERATION, PUSH_TARGETS_READ_OPERATION, REMOTE_PROVIDERS_READ_OPERATION,
-    REMOTE_PROVIDERS_WATCH_OPERATION, SHARING_SET_OPERATION, UNPAIR_OPERATION,
+    REMOTE_PROVIDERS_WATCH_OPERATION, RENAME_OPERATION, SHARING_SET_OPERATION, UNPAIR_OPERATION,
 };
 use fed_module::{device_approvals, devices_read, trust_management};
 use fed_module::{
@@ -501,6 +501,11 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                 ManagementOperation {
                     name: secret_ops::LOGIN.to_string(),
                     description: Some("Imports a device token and account public pin into the daemon; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: RENAME_OPERATION.to_string(),
+                    description: Some("Renames this computer in the device registry; direct operator only.".into()),
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
@@ -2282,6 +2287,7 @@ impl ModuleHandler for FedModuleHandler {
             }
             secret_ops::ENROLL
             | secret_ops::LOGIN
+            | RENAME_OPERATION
             | secret_ops::REMOVE
             | secret_ops::REMOVAL_CANCEL
             | secret_ops::WITHDRAW

@@ -9,6 +9,8 @@ pub const IDENTITY_READ_OPERATION: &str = "callosum.identity_read";
 
 /// Local management operation that reads the enrolled CortexKit account id.
 pub const ACCOUNT_READ_OPERATION: &str = "callosum.account_read";
+/// Local management operation that changes this computer's registry name.
+pub const RENAME_OPERATION: &str = "callosum.rename";
 pub const ACCOUNT_PIN_READ_OPERATION: &str = "callosum.account_pin_read";
 pub const HUB_READ_OPERATION: &str = "callosum.hub_read";
 pub const HUB_WATCH_OPERATION: &str = "callosum.hub_watch";
@@ -79,6 +81,7 @@ pub mod consent_statement;
 pub mod cpair_runtime;
 mod device_access;
 pub mod device_approvals;
+mod device_name;
 pub mod devices_read;
 #[cfg(test)]
 #[path = "../tests/support/hybrid_tls.rs"]

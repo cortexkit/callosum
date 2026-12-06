@@ -133,6 +133,9 @@ impl Context {
             return refusal;
         }
         let _writer = self.writer.lock().await;
+        if operation == crate::RENAME_OPERATION {
+            return crate::device_name::handle(self, params).await;
+        }
         if crate::pair_join::is_operation(operation) {
             return crate::pair_join::handle(self, operation, params).await;
         }

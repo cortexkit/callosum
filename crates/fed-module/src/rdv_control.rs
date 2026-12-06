@@ -386,7 +386,7 @@ impl ControlHooks for CallosumControl<'_> {
                         })?
                         .map_err(|_| ControlError::RegistryDeltaNotDurable)?;
                 } else {
-                    self.runtime.apply_registry_row_bound(&row, server_seq, binding.map(str::to_owned))
+                    self.runtime.apply_registry_row_bound(&row, server_seq, binding.map(str::to_owned), matches!(change, RegistryChange::Updated))
                         .await.map_err(|error| {
                             tracing::warn!(target: "rdv-control", "could not persist authoritative rendezvous delta for {}: {error}", row.x25519_pubkey_hex);
                             ControlError::RegistryDeltaNotDurable
@@ -633,7 +633,7 @@ fn needs_computer_capabilities_update(capabilities: &[String]) -> bool {
         .iter()
         .any(|required| !capabilities.iter().any(|capability| capability == required))
 }
-fn capabilities_update_url(control_url: &str) -> Result<reqwest::Url, String> {
+pub(crate) fn device_update_url(control_url: &str, path: &str) -> Result<reqwest::Url, String> {
     let mut url = reqwest::Url::parse(control_url).map_err(|error| error.to_string())?;
     let scheme = match url.scheme() {
         "wss" | "https" => "https",
@@ -642,10 +642,17 @@ fn capabilities_update_url(control_url: &str) -> Result<reqwest::Url, String> {
     };
     url.set_scheme(scheme)
         .map_err(|_| "could not set HTTP scheme".to_string())?;
-    url.set_path("/v1/device/capabilities");
+    url.set_path(path);
     url.set_query(None);
     url.set_fragment(None);
     Ok(url)
+}
+
+pub(crate) fn device_update_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .timeout(CAPABILITIES_UPDATE_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
 }
 
 fn announce_capabilities(
@@ -669,7 +676,7 @@ fn announce_capabilities(
         );
         return None;
     }
-    let url = match capabilities_update_url(control_url) {
+    let url = match device_update_url(control_url, "/v1/device/capabilities") {
         Ok(url) => url,
         Err(error) => {
             tracing::warn!(target: "rdv-control", "could not build capabilities update URL: {error}");
@@ -685,11 +692,7 @@ fn announce_capabilities(
     // control URL maps to plain `http://` here, which carries the bearer token
     // in clear; profile validation allows `ws://` only for a loopback host.
     Some(tokio::spawn(async move {
-        let client = match reqwest::Client::builder()
-            .timeout(CAPABILITIES_UPDATE_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-        {
+        let client = match device_update_client() {
             Ok(client) => client,
             Err(error) => {
                 tracing::warn!(target: "rdv-control", "could not build capabilities update client: {error}");
@@ -735,6 +738,9 @@ fn announce_capabilities(
         }
     }))
 }
+
+#[cfg(test)]
+pub(crate) use tests::deliver_paired_rename_delta;
 
 #[cfg(test)]
 mod tests {

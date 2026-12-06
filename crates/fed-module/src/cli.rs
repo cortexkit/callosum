@@ -78,11 +78,30 @@ fn version_line() -> String {
     format!("ck-callosum {} ({short_sha})", env!("CARGO_PKG_VERSION"))
 }
 
-fn run(mut args: Vec<OsString>) -> Result<(), CliError> {
+fn run(args: Vec<OsString>) -> Result<(), CliError> {
+    run_with_dispatch(args, dispatch)
+}
+
+fn run_with_dispatch(
+    mut args: Vec<OsString>,
+    dispatch: impl FnOnce(&[OsString], bool) -> Result<(), CliError>,
+) -> Result<(), CliError> {
     if args.len() == 1 && args[0] == "--ck-domain" {
         println!("{CK_DOMAIN_HEADLINE}");
         return Ok(());
     }
+    // A rename can take a literal name that looks like a flag after `--`.
+    let literal = if args
+        .iter()
+        .find(|arg| *arg != "--json")
+        .is_some_and(|arg| arg == "rename")
+    {
+        args.iter()
+            .position(|arg| arg == "--")
+            .map(|index| args.split_off(index))
+    } else {
+        None
+    };
     let json = args.iter().any(|arg| arg == "--json");
     if json {
         args.retain(|arg| arg != "--json");
@@ -105,6 +124,7 @@ fn run(mut args: Vec<OsString>) -> Result<(), CliError> {
             help.command()
         ))));
     }
+    args.extend(literal.into_iter().flatten());
     dispatch(&args, json).map_err(|error| help.hint(error))
 }
 
@@ -133,6 +153,7 @@ fn dispatch(args: &[OsString], json: bool) -> Result<(), CliError> {
         "share" => computer_pair::run_share(args),
         "hub" => computer_pair::run_hub(args, json),
         "join" => join::run(args),
+        "rename" => join::run_rename(args),
         "roster" => cmd_roster(args),
         "trust" => cmd_trust(args),
         other => Err(CliError::usage(format!("unknown command '{other}'"))),

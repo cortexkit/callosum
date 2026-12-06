@@ -1340,6 +1340,21 @@ no network I/O. They carry no `self.pending_approvals` member: approval notices
 store receipt identities, not a locally queryable pending-card list, so no
 reliable pending count exists.
 
+## Rename this computer: `callosum.rename`
+
+Direct callers (`ck` and the trusted desktop app) may call
+`{"method":"callosum.rename","params":{"name":"Studio"}}` on the local
+management channel. This operation is never federated and does not prompt.
+It changes only this computer's push-rendezvous registry name, not its account
+service label. The name must occupy 1 to 64 UTF-8 bytes and must not contain
+control characters, surrogate code points, or `|`.
+
+A computer not signed in to an account refuses with `fed_rename_not_signed_in`
+without a cloud request. The daemon otherwise sends `PUT /v1/device/name`
+with just `{"name":"Studio"}` and this computer's device token. Any 2xx
+returns `{"name":"Studio"}` locally, including when that was already the
+registry name. Other computers learn a changed name from the signed registry.
+
 ## Local device inventory: `callosum.devices_read`
 
 The `ck` terminal's Devices and Home screens request
@@ -2473,6 +2488,7 @@ it.
 | `callosum.device_approval_answer` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.enroll` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.login` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
+| `callosum.rename` | Direct caller (`ck`, trusted desktop app) | Never federated |
 | `callosum.device_remove` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.device_removal_cancel` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.withdraw` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |

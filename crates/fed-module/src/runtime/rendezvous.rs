@@ -2295,7 +2295,7 @@ impl RendezvousRuntime {
         row: &RegistryRow,
         authoritative_server_seq: u64,
     ) -> Result<(), StoreError> {
-        self.apply_registry_row_bound(row, authoritative_server_seq, None)
+        self.apply_registry_row_bound(row, authoritative_server_seq, None, false)
             .await
     }
 
@@ -2304,6 +2304,7 @@ impl RendezvousRuntime {
         row: &RegistryRow,
         authoritative_server_seq: u64,
         binding: Option<String>,
+        follow_name: bool,
     ) -> Result<(), StoreError> {
         let Ok(pubkey) = PublicKey::from_hex(&row.x25519_pubkey_hex) else {
             tracing::warn!(target: "runtime",
@@ -2364,21 +2365,24 @@ impl RendezvousRuntime {
         let standing_changed = self
             .run_registry_publication(Some(pubkey), "registry row publication", move |store| {
                 let row = &persisted_row;
-                let reconciliation = store.rdv_apply_authoritative_registry_row_bound(
-                    (
-                        pubkey,
-                        &row.candidates,
-                        supersession_generation,
-                        supersession_generation.map(|_| row.enrollment_id.as_str()),
-                        row.reenrolled_after_tombstone,
-                    ),
-                    authoritative_server_seq,
-                    Some(&row.platform),
-                    Some(&row.name),
-                    binding.as_deref(),
-                    Some(&row.ed25519_pubkey_hex),
-                    Some(row),
-                )?;
+                let (reconciliation, renamed) = store
+                    .rdv_apply_authoritative_registry_row_with_rename(
+                        (
+                            pubkey,
+                            &row.candidates,
+                            supersession_generation,
+                            supersession_generation.map(|_| row.enrollment_id.as_str()),
+                            row.reenrolled_after_tombstone,
+                        ),
+                        authoritative_server_seq,
+                        Some(&row.platform),
+                        Some(&row.name),
+                        binding.as_deref(),
+                        Some(&row.ed25519_pubkey_hex),
+                        Some(row),
+                        follow_name,
+                    )?;
+                runtime.publish_paired_names(renamed.map(|name| (pubkey, name)));
                 Ok::<_, StoreError>(reconciliation.is_some_and(|reconciliation| {
                     runtime.apply_supersession_reconciliation(reconciliation)
                 }))
@@ -2898,13 +2902,14 @@ impl RendezvousRuntime {
                         Some(runtime.shared.keypair.public()),
                         Some(&registry_rows),
                     ) {
-                    Ok(reconciliations) => {
-                        for reconciliation in reconciliations {
+                    Ok(applied) => {
+                        for reconciliation in applied.reconciliations {
                             if reconciliation.pubkey != runtime.shared.keypair.public() {
                                 standing_changed |=
                                     runtime.apply_supersession_reconciliation(reconciliation);
                             }
                         }
+                        runtime.publish_paired_names(applied.renamed);
                         true
                     }
                     Err(error) => {

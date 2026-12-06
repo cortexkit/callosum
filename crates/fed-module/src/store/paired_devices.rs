@@ -275,6 +275,74 @@ pub(super) fn record_paired_device(
     write(tx, &policy)
 }
 
+pub(super) fn computer_display_name(peer: PublicKey, name: &str) -> String {
+    let name = fed_core::pairing::display_safe(name);
+    if name.trim().is_empty() {
+        format!("computer-{}", &peer.fingerprint()[..8])
+    } else {
+        name
+    }
+}
+
+/// A registry name is display data only. Do not change the local bind session
+/// or the peer's grants when the name changes.
+pub(super) fn follow_computer_name(
+    tx: &rusqlite::Transaction<'_>,
+    peer: PublicKey,
+    name: &str,
+) -> rusqlite::Result<Option<String>> {
+    let hex = peer.to_hex();
+    let previous: Option<String> = tx
+        .query_row(
+            "SELECT d.name FROM paired_devices d JOIN roster r ON r.peer_pubkey_hex = d.public_key_hex
+             WHERE d.public_key_hex = ?1 AND r.device_class = 'computer'",
+            [&hex],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(previous) = previous else {
+        return Ok(None);
+    };
+    let name = computer_display_name(peer, name);
+    if name == previous {
+        return Ok(None);
+    }
+    tx.execute(
+        "UPDATE paired_devices SET name = ?2 WHERE public_key_hex = ?1",
+        rusqlite::params![hex, name],
+    )?;
+    bump_revision(tx)?;
+    append_audit_rows_tx(
+        tx,
+        &[AuditEvent {
+            ts_unix_ms: fed_core::time::now_ms(),
+            peer_fingerprint: peer.fingerprint(),
+            incarnation: String::new(),
+            seq: 0,
+            module: "callosum".into(),
+            tool: "rename".into(),
+            decision: "followed_registry_name".into(),
+            outcome: Some("renamed".into()),
+            duration_ms: None,
+            detail: Some(serde_json::json!({"previous_name": previous, "name": name}).to_string()),
+        }],
+    )?;
+    Ok(Some(name))
+}
+
+impl FedStore {
+    pub(crate) fn paired_device_name(&self, peer: PublicKey) -> Result<Option<String>, StoreError> {
+        self.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT name FROM paired_devices WHERE public_key_hex = ?1",
+                [peer.to_hex()],
+                |row| row.get(0),
+            )
+            .optional()
+        })
+    }
+}
+
 pub(super) fn bump_revision(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE device_configuration_state SET revision = revision + 1 WHERE id = 0",
