@@ -1553,10 +1553,42 @@
         drop(store);
         std::fs::remove_dir_all(root).ok();
     }
+    /// One retention wake with the bounded age clock the worker uses.
+    #[cfg(test)]
+    async fn bounded_age_wake(store: &Arc<FedStore>, now_ms: u64, clock: &mut AuditAgeClock) {
+        let limits = (
+            fed_core::profile::DEFAULT_AUDIT_RETENTION_MS,
+            fed_core::profile::DEFAULT_AUDIT_MAX_ROWS,
+        );
+        let mut previous = limits;
+        run_audit_retention_batches(
+            store,
+            || limits,
+            &mut previous,
+            &CancellationToken::new(),
+            AUDIT_MAX_BATCHES_PER_WAKE,
+            now_ms,
+            None,
+            clock,
+        )
+        .await;
+    }
+    #[cfg(test)]
+    fn first_retained_ts(root: &std::path::Path) -> i64 {
+        // A short-lived connection, closed before the test removes its
+        // directory (Windows refuses to delete an open file).
+        let conn = rusqlite::Connection::open(root.join("store.db")).unwrap();
+        conn.query_row(
+            "SELECT ts_unix_ms FROM fed_audit ORDER BY row_id LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
     /// Age pruning may not move faster than real time. With the clock stepped
-    /// 31 days ahead, every row is older than `now - retention`, but the first
-    /// wake after a start may only move the age cutoff a day past the oldest
-    /// row, so only that day's rows go and the rest of the history survives.
+    /// 31 days ahead every row is older than `now - retention`, but a process
+    /// that has just started has measured no time, so it prunes nothing; after
+    /// an hour of uptime it may move the cutoff four hours past its base.
     #[cfg(test)]
     #[tokio::test]
     async fn a_forward_clock_step_prunes_audit_rows_no_faster_than_real_time() {
@@ -1570,64 +1602,51 @@
             .map(|hour| audit_retention_event(hour, oldest + hour * HOUR_MS))
             .collect::<Vec<_>>();
         store.append_audit_batch(&rows).unwrap();
-        let shutdown = CancellationToken::new();
+        let stepped = now + 31 * 24 * HOUR_MS;
 
-        run_audit_retention_wake_with_clock(
-            &store,
-            fed_core::profile::DEFAULT_AUDIT_RETENTION_MS,
-            fed_core::profile::DEFAULT_AUDIT_MAX_ROWS,
-            &shutdown,
-            AUDIT_MAX_BATCHES_PER_WAKE,
-            now + 31 * 24 * HOUR_MS,
-            None,
-        )
-        .await;
+        bounded_age_wake(&store, stepped, &mut AuditAgeClock::default()).await;
+        assert_eq!(store.audit_len().unwrap(), 72, "a fresh start grants nothing");
 
+        let mut clock = AuditAgeClock::with_elapsed(Duration::from_secs(3_600));
+        bounded_age_wake(&store, stepped, &mut clock).await;
         assert_eq!(
             store.audit_len().unwrap(),
-            48,
-            "a forward clock step may prune only the day after the oldest row"
+            68,
+            "an hour of uptime moves the cutoff four hours"
         );
-        let conn = rusqlite::Connection::open(root.join("store.db")).unwrap();
-        let first_retained: i64 = conn
-            .query_row(
-                "SELECT ts_unix_ms FROM fed_audit ORDER BY row_id LIMIT 1",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(first_retained as u64, oldest + 24 * HOUR_MS);
+        assert!(first_retained_ts(&root) as u64 >= oldest + 4 * HOUR_MS);
         assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
-
         drop(store);
         std::fs::remove_dir_all(root).ok();
     }
-    /// After a prune in this process, the cutoff may move past its base by
-    /// exactly the monotonic time measured since that prune; before one, by a
-    /// day; and never past the wall-clock cutoff.
+    /// An age pass stores how far it advanced even when it deletes nothing.
+    /// A stored base days behind the oldest row used to stay there forever,
+    /// since only a deleting prune moved it.
     #[cfg(test)]
-    #[tokio::test(start_paused = true)]
-    async fn the_audit_age_cutoff_advances_only_with_measured_time() {
-        const DAY_MS: u64 = 86_400_000;
-        let mut clock = AuditAgeClock::default();
-        assert_eq!(clock.advance_ms(), DAY_MS);
-        assert_eq!(
-            AuditAgeClock::bound(i64::MAX, Some(1_000), clock.advance_ms()),
-            1_000 + DAY_MS as i64
-        );
-        assert_eq!(
-            AuditAgeClock::bound(500, Some(1_000), clock.advance_ms()),
-            500,
-            "the wall-clock cutoff is never exceeded"
-        );
-        assert_eq!(AuditAgeClock::bound(5_000, None, 0), 5_000);
+    #[tokio::test]
+    async fn an_age_pass_that_deletes_nothing_still_advances_the_stored_base() {
+        const DAY_MS: i64 = 86_400_000;
+        let root = temp_dir("audit-retention-age-stall");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        let now = unix_now_ms();
+        let oldest = now as i64 - 40 * DAY_MS;
+        store
+            .append_audit_batch(&[audit_retention_event(0, oldest as u64)])
+            .unwrap();
+        let base = oldest - 10 * DAY_MS;
+        store.audit_age_cutoff_advance(base).unwrap();
 
-        clock.pruned();
-        tokio::time::advance(Duration::from_secs(10)).await;
-        assert_eq!(
-            AuditAgeClock::bound(i64::MAX, Some(1_000), clock.advance_ms()),
-            11_000
+        let mut clock = AuditAgeClock::with_elapsed(Duration::from_secs(86_400));
+        bounded_age_wake(&store, now, &mut clock).await;
+        assert_eq!(store.audit_len().unwrap(), 1, "the row is still past the cutoff");
+        let stored = store.audit_age_cutoff_base_or_init(0).unwrap();
+        assert!(
+            stored >= base + 4 * DAY_MS,
+            "the base advanced four days for one day of uptime: {stored} vs {base}"
         );
+        assert!(stored < oldest);
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
     #[tokio::test]
@@ -1828,6 +1847,13 @@
         let root = temp_dir("audit-retention-age-backlog");
         let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
         append_audit_retention_rows(&store, 2_000, 1);
+        // Age pruning may advance only four times faster than real time from
+        // its stored base, so a base at the oldest row (1970 here) would take
+        // decades to reach the cutoff. Start from a base already at the
+        // cutoff, as a store that has kept pruning would have.
+        store
+            .audit_age_cutoff_advance(unix_now_ms() as i64 - 3_600_000)
+            .unwrap();
         let wake = Arc::new(Notify::new());
         let shutdown = CancellationToken::new();
         let worker = spawn_test_audit_retention_worker(

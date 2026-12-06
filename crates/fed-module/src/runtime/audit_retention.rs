@@ -30,47 +30,71 @@ fn audit_cutoff_unix_ms(now_unix_ms: u64, retention_ms: u64) -> i64 {
         .min(i64::MAX as u64) as i64
 }
 
-/// How far the first age prune after a start may move the age cutoff past
-/// its base. The time the daemon spent stopped cannot be measured, so this
-/// stands in for it.
-const FIRST_PRUNE_AGE_ADVANCE_MS: u64 = 24 * 60 * 60 * 1000;
+/// How many times faster than real time the age cutoff may advance. Lag left
+/// by downtime catches up, and a wrong clock erases at most this many days of
+/// rows per day of uptime.
+const AGE_CUTOFF_CATCH_UP: u64 = 4;
 
 /// Keeps audit age pruning from moving faster than real time.
 ///
 /// The age cutoff is `now - retention`, and `now` is the wall clock, which a
 /// forward step can move by months; trusted as read, one drain then deletes
-/// the whole log. The cutoff the last prune used is stored with the seal, and
-/// a wake may move the cutoff past it by at most the monotonic time this
-/// process has measured since that prune, or by a day on the first prune after
-/// a start. A clock step therefore prunes at the normal real-time rate, and
-/// the row cap still bounds the table.
-#[derive(Default)]
+/// the whole log. The store keeps the cutoff the last age pass used (its
+/// base), and a wake may move the cutoff to at most the base this process
+/// started from plus four times the monotonic time it has run. Time spent
+/// stopped cannot be measured, so a restart grants nothing. The row cap still
+/// bounds the table whatever the clock says.
 pub(super) struct AuditAgeClock {
-    last_prune: Option<tokio::time::Instant>,
+    started: tokio::time::Instant,
+    start_base: Option<i64>,
+    #[cfg(test)]
+    unbounded: bool,
+}
+
+impl Default for AuditAgeClock {
+    fn default() -> Self {
+        Self {
+            started: tokio::time::Instant::now(),
+            start_base: None,
+            #[cfg(test)]
+            unbounded: false,
+        }
+    }
 }
 
 impl AuditAgeClock {
-    /// How far the cutoff may move past its base on this wake.
-    pub(super) fn advance_ms(&self) -> u64 {
-        self.last_prune.map_or(FIRST_PRUNE_AGE_ADVANCE_MS, |at| {
-            u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX)
-        })
-    }
-
-    /// The wall-clock cutoff, held to at most `base + advance_ms`. Without a
-    /// base (an empty log never pruned) there is nothing to protect.
-    pub(super) fn bound(wall_cutoff: i64, base: Option<i64>, advance_ms: u64) -> i64 {
-        match base {
-            Some(base) => {
-                wall_cutoff.min(base.saturating_add(i64::try_from(advance_ms).unwrap_or(i64::MAX)))
-            }
-            None => wall_cutoff,
+    /// A clock that has run for `elapsed` already.
+    #[cfg(test)]
+    pub(super) fn with_elapsed(elapsed: std::time::Duration) -> Self {
+        Self {
+            started: tokio::time::Instant::now()
+                .checked_sub(elapsed)
+                .expect("the monotonic clock reaches back that far"),
+            ..Self::default()
         }
     }
 
-    /// A batch deleted rows, and its cutoff is now the stored base.
-    pub(super) fn pruned(&mut self) {
-        self.last_prune = Some(tokio::time::Instant::now());
+    /// A clock that does not bound the cutoff, for tests about which rows a
+    /// given cutoff selects.
+    #[cfg(test)]
+    pub(super) fn unbounded() -> Self {
+        Self {
+            unbounded: true,
+            ..Self::default()
+        }
+    }
+
+    /// The age cutoff for this wake: `wall_cutoff`, held to at most the base
+    /// this process started from plus four times the time it has run.
+    pub(super) fn cutoff(&mut self, wall_cutoff: i64, stored_base: i64) -> i64 {
+        #[cfg(test)]
+        if self.unbounded {
+            return wall_cutoff;
+        }
+        let start = *self.start_base.get_or_insert(stored_base);
+        let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let allowance = i64::try_from(elapsed.saturating_mul(AGE_CUTOFF_CATCH_UP)).unwrap_or(i64::MAX);
+        wall_cutoff.min(start.saturating_add(allowance))
     }
 }
 
@@ -114,14 +138,15 @@ pub(super) async fn run_audit_retention_wake_with_clock(
         max_batches_per_wake,
         now_unix_ms,
         continuation_target,
-        // Each call stands for the first wake after a start.
-        &mut AuditAgeClock::default(),
+        // These tests are about which rows a cutoff selects; the bound on the
+        // cutoff has its own tests.
+        &mut AuditAgeClock::unbounded(),
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_audit_retention_batches(
+pub(super) async fn run_audit_retention_batches(
     store: &Arc<FedStore>,
     read_limits: impl Fn() -> (u64, u64),
     previous_limits: &mut (u64, u64),
@@ -170,13 +195,44 @@ async fn run_audit_retention_batches(
         let (retention_ms, max_rows) = limits;
         let low_water = audit_low_water(max_rows);
         let wall_cutoff_unix_ms = audit_cutoff_unix_ms(now_unix_ms, retention_ms);
-        let advance_ms = age_clock.advance_ms();
+        let base_store = Arc::clone(store);
+        let base = match run_blocking("audit age base", move || {
+            base_store.audit_age_cutoff_base_or_init(wall_cutoff_unix_ms)
+        })
+        .await
+        {
+            Ok(Ok(base)) => base,
+            Ok(Err(error)) => {
+                tracing::error!(target: "runtime", "audit age base read failed: {error}");
+                return AuditRetentionWakeOutcome {
+                    continuation_target,
+                    self_reschedule: false,
+                    chain_broken_at: None,
+                    cap_pruned_within_window: wake_cap_pruned,
+                };
+            }
+            Err(error) => {
+                tracing::error!(target: "runtime", "audit age base task failed: {error}");
+                return AuditRetentionWakeOutcome {
+                    continuation_target,
+                    self_reschedule: false,
+                    chain_broken_at: None,
+                    cap_pruned_within_window: wake_cap_pruned,
+                };
+            }
+        };
+        let age_cutoff = age_clock.cutoff(wall_cutoff_unix_ms, base);
         let batch_store = Arc::clone(store);
         let incoming_target = continuation_target;
         let outcome = run_blocking("audit retention prune", move || {
-            let base = batch_store.audit_age_cutoff_base()?;
+            // The age pass persists how far it has advanced even when it
+            // deletes nothing; otherwise a base behind the oldest row could
+            // never move again.
+            if age_cutoff > base {
+                batch_store.audit_age_cutoff_advance(age_cutoff)?;
+            }
             batch_store.fed_audit_prune_batch(
-                AuditAgeClock::bound(wall_cutoff_unix_ms, base, advance_ms),
+                age_cutoff,
                 max_rows,
                 low_water,
                 AUDIT_PRUNE_BATCH_ROWS,
@@ -221,9 +277,6 @@ async fn run_audit_retention_batches(
         }
         wake_cap_pruned |= outcome.cap_pruned_within_window;
         wake_deleted_rows = wake_deleted_rows.saturating_add(outcome.deleted_rows);
-        if outcome.deleted_rows != 0 {
-            age_clock.pruned();
-        }
         if let Some(sealed) = outcome.sealed_row_id {
             wake_sealed_row_id = Some(sealed);
         }

@@ -772,14 +772,9 @@ impl FedStore {
                     new_pruned,
                 ],
             )?;
-            // The cutoff this prune used is the base the next age cutoff is
-            // measured from (see `audit_age_cutoff_base`). It never moves back.
-            transaction.execute(
-                "INSERT INTO fed_audit_age_cutoff (id, cutoff_unix_ms) VALUES (1, ?1)
-                 ON CONFLICT(id) DO UPDATE SET
-                    cutoff_unix_ms = MAX(cutoff_unix_ms, excluded.cutoff_unix_ms)",
-                rusqlite::params![cutoff_unix_ms],
-            )?;
+            // A prune never writes the age base: only an age pass advances it
+            // (`audit_age_cutoff_advance`), so a row-cap prune run with a
+            // wrong clock cannot store a cutoff from that clock.
 
             Ok(AuditPruneOutcome {
                 chain_broken_at: None,
@@ -969,28 +964,58 @@ impl FedStore {
         })
     }
 
-    /// The base the next age cutoff is measured from: the age cutoff the last
-    /// prune used, or, before any prune recorded one, the oldest retained
-    /// row's timestamp (nothing older has been pruned yet). `None` for an
-    /// empty log with no recorded cutoff.
-    pub(crate) fn audit_age_cutoff_base(&self) -> Result<Option<i64>, StoreError> {
-        self.store.with_conn(|conn| {
-            let recorded: Option<i64> = conn
-                .query_row(
-                    "SELECT cutoff_unix_ms FROM fed_audit_age_cutoff WHERE id = 1",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if recorded.is_some() {
-                return Ok(recorded);
-            }
+    /// The base the next age cutoff is measured from: the cutoff the last age
+    /// pass advanced to. When none is stored yet it is set now, before
+    /// anything is pruned, to the oldest retained row's timestamp or
+    /// `wall_cutoff`, whichever is earlier (`wall_cutoff` for an empty log).
+    pub(crate) fn audit_age_cutoff_base_or_init(
+        &self,
+        wall_cutoff: i64,
+    ) -> Result<i64, StoreError> {
+        let recorded: Option<i64> = self.store.with_conn(|conn| {
             conn.query_row(
-                "SELECT ts_unix_ms FROM fed_audit ORDER BY row_id LIMIT 1",
+                "SELECT cutoff_unix_ms FROM fed_audit_age_cutoff WHERE id = 1",
                 [],
                 |row| row.get(0),
             )
             .optional()
+        })?;
+        if let Some(base) = recorded {
+            return Ok(base);
+        }
+        with_audit_write_transaction(self, |tx| {
+            let oldest: Option<i64> = tx
+                .query_row(
+                    "SELECT ts_unix_ms FROM fed_audit ORDER BY row_id LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let initial = oldest.map_or(wall_cutoff, |oldest| oldest.min(wall_cutoff));
+            tx.execute(
+                "INSERT INTO fed_audit_age_cutoff (id, cutoff_unix_ms) VALUES (1, ?1)
+                 ON CONFLICT(id) DO NOTHING",
+                [initial],
+            )?;
+            tx.query_row(
+                "SELECT cutoff_unix_ms FROM fed_audit_age_cutoff WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+        })
+    }
+
+    /// Record that an age pass advanced its cutoff to `cutoff`. The base never
+    /// moves back.
+    pub(crate) fn audit_age_cutoff_advance(&self, cutoff: i64) -> Result<(), StoreError> {
+        with_audit_write_transaction(self, |tx| {
+            tx.execute(
+                "INSERT INTO fed_audit_age_cutoff (id, cutoff_unix_ms) VALUES (1, ?1)
+                 ON CONFLICT(id) DO UPDATE SET
+                    cutoff_unix_ms = MAX(cutoff_unix_ms, excluded.cutoff_unix_ms)",
+                [cutoff],
+            )
+            .map(|_| ())
         })
     }
 

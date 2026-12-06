@@ -746,6 +746,15 @@ To count calls, add `SUM(json_extract(detail, '$.call_count'))` over
 not calls. Health's "days actually kept" uses the oldest retained audit
 timestamp, and a summary is dated at its minute start, not at its later flush.
 The retention policy is 30 days, with a warning when the size cap cuts into it.
+
+Age pruning trusts the wall clock only as far as real time allows. The daemon
+stores how far age pruning has got, and a running daemon may move that point
+forward by at most four times the time it has been running; a restart grants
+nothing. A clock set months ahead therefore erases at most four days of rows
+per day of uptime instead of the whole log, while lag left by downtime still
+catches up. The row cap applies regardless. The reverse case is accepted:
+rows written while the clock was behind carry old timestamps, so once the
+clock is right they can be pruned by age right away.
 For example, 6,000 reads a minute from three devices on one operation produce
 three rows a minute, not 6,000. Auditing successful reads does no store I/O or
 locking per call; admission still reads the serving ledger.

@@ -543,6 +543,39 @@
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
+    /// Only an age pass writes the age base. A row-cap prune run while the
+    /// clock reads 1970 (before the network time arrives) used to store its
+    /// cutoff of 0 as the base, pinning age pruning decades behind; and the
+    /// stored base never moves back.
+    #[cfg(test)]
+    #[test]
+    fn only_an_age_pass_moves_the_age_base_and_never_back() {
+        let dir = temp_dir("audit-age-base-writers");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        append_audit_rows(&store, 10, 1_000);
+        let stored = |store: &FedStore| -> Option<i64> {
+            store
+                .store
+                .with_conn(|conn| {
+                    conn.query_row(
+                        "SELECT cutoff_unix_ms FROM fed_audit_age_cutoff WHERE id = 1",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                })
+                .unwrap()
+        };
+        let outcome = store.fed_audit_prune_batch(0, 4, 3, 100, None).unwrap();
+        assert!(outcome.deleted_rows > 0, "the row cap prunes");
+        assert_eq!(stored(&store), None, "a cap prune writes no age base");
+
+        store.audit_age_cutoff_advance(5_000).unwrap();
+        store.audit_age_cutoff_advance(2_000).unwrap();
+        assert_eq!(stored(&store), Some(5_000), "the base never moves back");
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[cfg(test)]
     #[test]
     fn audit_prune_refuses_out_of_band_deletion() {
