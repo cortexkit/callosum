@@ -560,6 +560,13 @@ impl EffectRegistry {
         state.in_flight.contains_key(effect) || state.settled_members.contains_key(effect)
     }
 
+    /// Drop every ledgered entry for `effect`, as if its calls had ended, so
+    /// a test can reach the paths that find a call no longer tracked.
+    #[cfg(test)]
+    pub(crate) fn forget_ledgered(&self, effect: &EffectRef) {
+        self.state.lock().unwrap().ledgered.remove(effect);
+    }
+
     /// For each ledgered call registered for `effect`, whether it has been
     /// handed to its dispatch task.
     #[cfg(test)]

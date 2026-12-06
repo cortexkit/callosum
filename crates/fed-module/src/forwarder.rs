@@ -3562,9 +3562,20 @@ impl<D: LocalDispatch> Forwarder<D> {
                             );
                         }
                     }
-                    if not_dispatched && !settled {
-                        return (control_terminal(&settlement_effect, FED_DISPATCH_AMBIGUOUS,
-                            "non-dispatch proof could not be recorded").0, false);
+                    // A terminal that should have been recorded but was not
+                    // (the registry no longer tracked the call) must not go
+                    // out: the peer would settle an outcome, or a proof of
+                    // non-dispatch, that the ledger does not hold.
+                    if should_settle && !settled {
+                        let message = if not_dispatched {
+                            "non-dispatch proof could not be recorded"
+                        } else {
+                            "local dispatch outcome could not be recorded"
+                        };
+                        return (
+                            control_terminal(&settlement_effect, FED_DISPATCH_AMBIGUOUS, message).0,
+                            false,
+                        );
                     }
                     (frame, settled)
                 })
@@ -12357,6 +12368,46 @@ mod tests {
             vec!["allowed", "settled"]
         );
         assert!(rx.try_recv().is_err());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A module terminal for a call the registry no longer tracks is not
+    /// recorded in the ledger, so it must not reach the peer either: the peer
+    /// would settle an outcome the ledger cannot replay or report.
+    #[tokio::test]
+    async fn unrecorded_module_terminal_is_withheld_as_ambiguous() {
+        let profile = test_peer();
+        let dispatch = Arc::new(ControlledDispatch::new(DispatchOutcome::Response {
+            body: b"ran".to_vec(),
+            binary: false,
+        }));
+        let (store, dir) = temp_store("unrecorded-terminal");
+        let (fwd, mut rx) = ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            4,
+            64,
+            u64::MAX,
+            Duration::from_secs(30),
+        );
+        fwd.on_call(
+            &profile.peers[0],
+            effects_call(1, "stub", "stub_echo", true),
+        )
+        .await;
+        dispatch.wait_call_entered().await;
+        fwd.effect_registry.forget_ledgered(&effect(1));
+        dispatch.release_call();
+        let frame = recv_frame(&mut rx, "the withheld terminal").await;
+        assert_eq!(error_code(&frame), "fed_dispatch_ambiguous");
+        assert_eq!(
+            store.ledger_lookup("fp", &effect(1)).unwrap(),
+            LedgerAnswer::NotFound {
+                ledger_complete: false
+            },
+            "the admitted row must stay outcome-unknown"
+        );
+        drop(fwd);
         std::fs::remove_dir_all(dir).ok();
     }
 
