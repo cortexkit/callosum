@@ -181,6 +181,13 @@ fn prepare(
             };
             let before = device.permission_group.as_deref();
             let after = Some(p.group.as_str());
+            let changed = before != after;
+            edit.reply = json!({
+                "changed": changed,
+                "name": name(device),
+                "fingerprint": device.public_key.fingerprint(),
+                "group": p.group,
+            });
             // Sharing and exposure are separate grants even if both name the
             // same operation. Count configured grants even while a module is down.
             let count = [&current.expose_profiles, &current.share_operations]

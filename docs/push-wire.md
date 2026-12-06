@@ -1874,7 +1874,8 @@ federated, even if a permission group lists them.
   `class` (`phone`, `sim`, `app` or `computer`). Returns `name`, `fingerprint`
   and `class`.
 - `callosum.peer_set_profile`: pass `peer` (stored name) and `group` (existing
-  group name). Returns `{}`.
+  group name). Returns `{changed, name, fingerprint, group}`. `changed` is
+  false when the daemon's device already has that group; no write is made.
 - `callosum.expose_edit`: pass `add` (boolean), `group`, `module`, and one of
   `tool` or `operation`. Returns `devices: [{name, verified}]`.
 

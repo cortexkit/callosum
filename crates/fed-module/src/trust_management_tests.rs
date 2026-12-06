@@ -176,6 +176,32 @@ async fn trust_management_grants_require_approval_and_leave_state_unchanged_on_f
 }
 
 #[tokio::test]
+async fn peer_profile_reply_reports_authoritative_noop_and_update() {
+    let f = fixture();
+    for (group, changed) in [("basic", false), ("expanded", true), ("expanded", false)] {
+        let before = snapshot(&f).0;
+        let outcome = call(
+            &f,
+            &json!({"method":SET_PROFILE,"params":{"peer":"My device","group":group}}),
+            |_| {
+                assert!(changed, "a no-op must not prompt");
+                ready(Ok(()))
+            },
+        )
+        .await;
+        let HandlerOutcome::Response(body) = outcome else {
+            panic!("{outcome:?}");
+        };
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["changed"], changed);
+        assert_eq!(reply["fingerprint"], f.phone.fingerprint());
+        assert_eq!(reply["name"], "My device");
+        assert_eq!(reply["group"], group);
+        assert_eq!(before == snapshot(&f).0, !changed);
+    }
+}
+
+#[tokio::test]
 async fn trust_management_refuses_non_direct_callers() {
     let f = fixture();
     let before = snapshot(&f);

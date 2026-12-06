@@ -327,62 +327,36 @@ async fn peer_set_profile_with_ops(
     ops: &computer_pair::DaemonOps,
     peer: &str,
     group: &str,
-    store_path: Option<&Path>,
     output: &mut impl Write,
 ) -> Result<(), CliError> {
-    if let Some(store_path) = store_path {
-        if let Ok(configuration) = crate::store::device_configuration_cli_read(store_path) {
-            if let Some(device) = configuration
-                .devices
-                .iter()
-                .find(|device| device.name == peer)
-            {
-                if device.permission_group.as_deref() == Some(group) {
-                    let short = device.public_key.fingerprint();
-                    let short = short.get(..8).unwrap_or(&short);
-                    writeln!(
-                        output,
-                        "Nothing changed: {} ({short}) profile is already {group}.",
-                        fed_core::pairing::display_safe(&device.name)
-                    )
-                    .map_err(device_store_error)?;
-                    return Ok(());
-                }
-            }
-        }
-    }
-    confirm_trust_op(
+    let reply = confirm_trust_op(
         ops,
         crate::trust_management::SET_PROFILE,
         serde_json::json!({"peer": peer, "group": group}),
     )
     .await?;
-    if let Some(store_path) = store_path {
-        if let Ok(configuration) = crate::store::device_configuration_cli_read(store_path) {
-            if let Some(device) = configuration
-                .devices
-                .iter()
-                .find(|device| device.name == peer)
-            {
-                let short = device.public_key.fingerprint();
-                let short = short.get(..8).unwrap_or(&short);
-                writeln!(
-                    output,
-                    "{} ({short}) profile is now {group}.",
-                    fed_core::pairing::display_safe(&device.name)
-                )
-                .map_err(device_store_error)?;
-                return Ok(());
-            }
-        }
+    let (Some(changed), Some(name), Some(fingerprint), Some(group)) = (
+        reply["changed"].as_bool(),
+        reply["name"].as_str(),
+        reply["fingerprint"].as_str(),
+        reply["group"].as_str(),
+    ) else {
+        return Err(CliError::new(
+            EXIT_FAILURE,
+            "invalid device profile reply from the daemon",
+        ));
+    };
+    let name = fed_core::pairing::display_safe(name);
+    let short = fingerprint.get(..8).unwrap_or(fingerprint);
+    if changed {
+        writeln!(output, "{name} ({short}) profile is now {group}.")
+    } else {
+        writeln!(
+            output,
+            "Nothing changed: {name} ({short}) profile is already {group}."
+        )
     }
-    writeln!(
-        output,
-        "{} profile is now {group}.",
-        fed_core::pairing::display_safe(peer)
-    )
-    .map_err(device_store_error)?;
-    Ok(())
+    .map_err(device_store_error)
 }
 
 fn cmd_peer(args: &[OsString]) -> Result<(), CliError> {
@@ -402,26 +376,6 @@ fn cmd_peer(args: &[OsString]) -> Result<(), CliError> {
     }
     let peer = require_flag(peer, "--peer")?;
     let group = require_flag(group, "--profile")?;
-    let store_path = daemon_store_path(None);
-    if let Some(path) = store_path.as_deref() {
-        if let Ok(configuration) = crate::store::device_configuration_cli_read(path) {
-            if let Some(device) = configuration
-                .devices
-                .iter()
-                .find(|device| device.name == peer)
-            {
-                if device.permission_group.as_deref() == Some(group.as_str()) {
-                    let short = device.public_key.fingerprint();
-                    let short = short.get(..8).unwrap_or(&short);
-                    println!(
-                        "Nothing changed: {} ({short}) profile is already {group}.",
-                        fed_core::pairing::display_safe(&device.name)
-                    );
-                    return Ok(());
-                }
-            }
-        }
-    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -429,7 +383,7 @@ fn cmd_peer(args: &[OsString]) -> Result<(), CliError> {
     runtime.block_on(async {
         let ops = connect_daemon().await?;
         let mut output = std::io::stdout().lock();
-        peer_set_profile_with_ops(&ops, &peer, &group, store_path.as_deref(), &mut output).await
+        peer_set_profile_with_ops(&ops, &peer, &group, &mut output).await
     })
 }
 
@@ -2094,94 +2048,40 @@ mod tests {
     #[tokio::test]
     async fn peer_set_profile_reports_changed_and_nothing_changed_lines() {
         use crate::subc::scripted_daemon;
-        async fn fixture_store(
-            group: Option<&str>,
-        ) -> (std::path::PathBuf, PublicKey, std::path::PathBuf) {
-            let root =
-                std::env::temp_dir().join(format!("cli-peer-profile-{}", uuid::Uuid::new_v4()));
-            fs::create_dir_all(&root).unwrap();
-            let store = root.join("store.db");
-            let identity = DeviceKeypair::generate().unwrap();
-            record_test_public_identity(&store, &identity);
-            let peer = DeviceKeypair::generate().unwrap().public();
-            crate::store::device_configuration_cli_write(&store, |state| {
-                state
-                    .groups
-                    .insert("basic".into(), crate::store::PermissionGroup::default());
-                state
-                    .groups
-                    .insert("expanded".into(), crate::store::PermissionGroup::default());
-                state.devices.push(crate::store::PairedDevice {
-                    public_key: peer,
-                    name: "Office Mac".into(),
-                    address: None,
-                    bind_session: "fed-peer-Office Mac".into(),
-                    permission_group: group.map(str::to_owned),
-                });
-                Ok(())
-            })
-            .unwrap();
-            (root, peer, store)
+        for (changed, expected) in [
+            (true, "Office Mac (11111111) profile is now expanded."),
+            (
+                false,
+                "Nothing changed: Office Mac (11111111) profile is already expanded.",
+            ),
+        ] {
+            let (dispatch, mut daemon) = scripted_daemon::start("peer-profile-cli").await;
+            let ops = computer_pair::DaemonOps {
+                consumer: dispatch.bus_consumer().unwrap(),
+            };
+            let mut output = Vec::new();
+            let client = peer_set_profile_with_ops(&ops, "Office Mac", "expanded", &mut output);
+            let script = async {
+                use subc_protocol::FrameType;
+                let frame = daemon.next_of(FrameType::Request).await;
+                let body: Value = serde_json::from_slice(&frame.body).expect("daemon request");
+                assert_eq!(body["method"], "callosum.peer_set_profile");
+                assert_eq!(
+                    body["params"],
+                    serde_json::json!({"peer": "Office Mac", "group": "expanded"})
+                );
+                let header = frame.header;
+                daemon.send(scripted_daemon::reply(
+                    FrameType::Response, header.channel, header.epoch, header.corr,
+                    serde_json::to_vec(&serde_json::json!({
+                        "changed": changed, "name": "Office Mac", "fingerprint": "11".repeat(16), "group": "expanded",
+                    })).unwrap(),
+                ));
+            };
+            let (result, ()) = tokio::join!(client, script);
+            result.unwrap();
+            assert_eq!(String::from_utf8(output).unwrap().trim_end(), expected);
         }
-        // Nothing changed needs no daemon call.
-        let (root, peer, store) = fixture_store(Some("expanded")).await;
-        // Build ops without expecting any daemon request: the helper returns
-        // before contacting the daemon when the profile already matches.
-        let (dispatch, _daemon) = scripted_daemon::start("peer-profile-unchanged-ops").await;
-        let ops = computer_pair::DaemonOps {
-            consumer: dispatch.bus_consumer().unwrap(),
-        };
-        let mut output = Vec::new();
-        peer_set_profile_with_ops(&ops, "Office Mac", "expanded", Some(&store), &mut output)
-            .await
-            .unwrap();
-        let text = String::from_utf8(output).unwrap();
-        let short = peer.fingerprint();
-        let short = short.get(..8).unwrap_or(&short);
-        assert!(
-            text.contains(&format!(
-                "Nothing changed: Office Mac ({short}) profile is already expanded."
-            )),
-            "{text}"
-        );
-        fs::remove_dir_all(root).unwrap();
-        // Changed calls the daemon once, then reports the new profile.
-        let (root, peer, store) = fixture_store(Some("basic")).await;
-        let (dispatch, mut daemon) = scripted_daemon::start("peer-profile-changed").await;
-        let ops = computer_pair::DaemonOps {
-            consumer: dispatch.bus_consumer().unwrap(),
-        };
-        let mut output = Vec::new();
-        let client =
-            peer_set_profile_with_ops(&ops, "Office Mac", "expanded", Some(&store), &mut output);
-        let script = async {
-            use subc_protocol::FrameType;
-            let frame = daemon.next_of(FrameType::Request).await;
-            let body: Value = serde_json::from_slice(&frame.body).expect("daemon request");
-            assert_eq!(body["method"], "callosum.peer_set_profile");
-            assert_eq!(
-                body["params"],
-                serde_json::json!({"peer": "Office Mac", "group": "expanded"})
-            );
-            let header = frame.header;
-            daemon.send(scripted_daemon::reply(
-                FrameType::Response,
-                header.channel,
-                header.epoch,
-                header.corr,
-                serde_json::to_vec(&serde_json::json!({})).unwrap(),
-            ));
-        };
-        let (result, ()) = tokio::join!(client, script);
-        result.unwrap();
-        let text = String::from_utf8(output).unwrap();
-        let short = peer.fingerprint();
-        let short = short.get(..8).unwrap_or(&short);
-        assert!(
-            text.contains(&format!("Office Mac ({short}) profile is now expanded.")),
-            "{text}"
-        );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
