@@ -1050,7 +1050,7 @@ async fn run_module(
     .map_err(|e| e.to_string())?
     .map_err(|e| format!("read restored devices awaiting the account registry: {e}"))?;
     if !restore_unconfirmed.is_empty() {
-        tracing::warn!(target: "runtime",
+        tracing::warn!(target: "callosum",
             "{} device(s) restored from a trust backup stay refused until the account's \
              registry lists them or they are paired again",
             restore_unconfirmed.len()
