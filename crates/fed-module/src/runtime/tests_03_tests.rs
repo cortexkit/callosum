@@ -1602,6 +1602,11 @@
             .map(|hour| audit_retention_event(hour, oldest + hour * HOUR_MS))
             .collect::<Vec<_>>();
         store.append_audit_batch(&rows).unwrap();
+        // Half an hour before the oldest row, so the few milliseconds a test
+        // takes cannot carry the cutoff past a row on the first wake.
+        store
+            .audit_age_cutoff_advance((oldest - HOUR_MS / 2) as i64)
+            .unwrap();
         let stepped = now + 31 * 24 * HOUR_MS;
 
         bounded_age_wake(&store, stepped, &mut AuditAgeClock::default()).await;
@@ -1612,7 +1617,7 @@
         assert_eq!(
             store.audit_len().unwrap(),
             68,
-            "an hour of uptime moves the cutoff four hours"
+            "an hour of uptime moves the cutoff four hours, past four hourly rows"
         );
         assert!(first_retained_ts(&root) as u64 >= oldest + 4 * HOUR_MS);
         assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
