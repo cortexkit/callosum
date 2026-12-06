@@ -2446,7 +2446,7 @@ it.
 
 | Operation | Local callers | Federation |
 | --- | --- | --- |
-| `fed.effect_status` | Any local caller (local effect-status consumers) | Never federated |
+| `fed.effect_status` | Any local caller (local effect-status consumers; a send-log miss proves non-execution only for change requests, because pure-call effect ids are never logged, fed-wire §8.8) | Never federated |
 | `callosum.identity_read` | Any local caller | Never federated |
 | `callosum.account_read` | Any local caller (including the local management client) | Never federated |
 | `callosum.account_pin_read` | `reserved:ckbus` only | Never federated |
