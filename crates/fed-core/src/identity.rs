@@ -403,6 +403,15 @@ impl fmt::Debug for PushSealKeypair {
 /// This device's static keypair. The private key stays in this struct and the
 /// vault; it is never logged, serialized into errors, or sent to a peer
 /// (fed-wire I4). Noise uses the public key and DH operation instead.
+///
+/// A legacy key file can still be read with [`Self::load`]. Complete the
+/// identity for vault import; do not rewrite the legacy JSON in place.
+///
+/// ```compile_fail
+/// use fed_core::identity::DeviceKeypair;
+/// use std::path::Path;
+/// let _ = DeviceKeypair::upgrade_with_signing_key(Path::new("device.key"));
+/// ```
 pub struct DeviceKeypair {
     private: Zeroizing<[u8; KEY_LEN]>,
     public: PublicKey,
@@ -567,47 +576,6 @@ impl DeviceKeypair {
             return Err(IdentityError::KeyFileExists);
         }
         atomic_write_key_file(path, &self.key_file(), true)
-    }
-
-    /// Append the rdv-wire Ed25519 companion key to an existing device-key file
-    /// without changing the X25519 identity. The rewrite is atomic on the target
-    /// path so a crash cannot leave a half-written key file behind.
-    ///
-    /// Nothing locks the file between the read and the rename, so two upgrades
-    /// of one file at once would each generate a different signing key and the
-    /// later rename would silently replace the earlier one. The file is read
-    /// back after the rename, and a run whose key is no longer there fails
-    /// instead of returning a signing key that is not on disk. That narrows the
-    /// race rather than closing it: a rename landing after the read-back still
-    /// goes unseen.
-    pub fn upgrade_with_signing_key(path: &Path) -> Result<Self, IdentityError> {
-        let raw = read_key_file(path)?;
-        let mut parsed = KeyFile::parse(&raw)?;
-        let original = Self::from_key_file(&parsed)?;
-        if parsed.ed25519_private_hex.is_some() {
-            return Ok(original);
-        }
-        drop(original);
-        parsed.ed25519_private_hex = Some(CloudSigningKeypair::generate().private_key_hex().into());
-        let upgraded = Self::from_key_file(&parsed)?;
-        atomic_write_key_file(path, &parsed, false)?;
-        #[cfg(test)]
-        KEY_UPGRADE_PUBLISHED_HOOK.with(|hook| {
-            if let Some(after_publish) = hook.get() {
-                after_publish(path);
-            }
-        });
-        let on_disk = Self::load(path)?;
-        if on_disk.public != upgraded.public
-            || on_disk.cloud_signing_public_hex() != upgraded.cloud_signing_public_hex()
-        {
-            return Err(IdentityError::KeyFileIo(format!(
-                "'{}' was rewritten by another key upgrade while this one ran; \
-                 run the upgrade again to use the key that is now on disk",
-                path.display()
-            )));
-        }
-        Ok(upgraded)
     }
 
     fn from_key_file(parsed: &KeyFile) -> Result<Self, IdentityError> {
@@ -974,9 +942,6 @@ thread_local! {
     static KEY_PUBLICATION_BARRIER: std::cell::RefCell<Option<std::sync::Arc<std::sync::Barrier>>> = const { std::cell::RefCell::new(None) };
     static KEY_PROTECTION_HOOK: std::cell::Cell<Option<KeyProtectionHook>> = const { std::cell::Cell::new(None) };
     static KEY_DIRECTORY_SYNCS: std::cell::RefCell<Option<Vec<std::path::PathBuf>>> = const { std::cell::RefCell::new(None) };
-    /// Runs in [`DeviceKeypair::upgrade_with_signing_key`] right after its
-    /// rename, so a test can stand in for a second upgrade that wins the race.
-    static KEY_UPGRADE_PUBLISHED_HOOK: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1028,9 +993,6 @@ impl Error for IdentityError {}
 
 #[cfg(test)]
 pub(crate) mod key_hygiene_tests;
-
-#[cfg(test)]
-mod upgrade_race_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1114,18 +1076,7 @@ mod tests {
         let push = PushSealKeypair::generate();
         let push_path = dir.join("push.key");
         push.save(&push_path).unwrap();
-        let legacy_path = dir.join("legacy.key");
-        write_new_key_file(
-            &legacy_path,
-            &KeyFile {
-                private_key_hex: hex::encode(device.private_bytes()).into(),
-                public_key_hex: device.public().to_hex(),
-                ed25519_private_hex: None,
-            },
-        )
-        .unwrap();
         let push_before = fs::read(&push_path).unwrap();
-        let legacy_before = fs::read(&legacy_path).unwrap();
         let denial = IdentityError::KeyFileIo("owner protection denied".into());
         KEY_PROTECTION_HOOK.with(|hook| {
             hook.set(Some(|path| {
@@ -1153,16 +1104,11 @@ mod tests {
             "push-seal replacement must protect its temporary file before writing"
         );
         assert!(
-            matches!(DeviceKeypair::upgrade_with_signing_key(&legacy_path), Err(error) if error == denial),
-            "device upgrade must protect its temporary file before writing"
-        );
-        assert!(
             !dir.join("new-device.key").exists(),
             "failed device creation must leave no key file at the final name"
         );
         assert!(!dir.join("new-push.key").exists());
         assert_eq!(fs::read(&push_path).unwrap(), push_before);
-        assert_eq!(fs::read(&legacy_path).unwrap(), legacy_before);
         for entry in fs::read_dir(&dir).unwrap() {
             let entry = entry.unwrap();
             if entry.file_name().to_string_lossy().starts_with('.') {
@@ -1209,10 +1155,6 @@ mod tests {
         let errors = [
             ("device load", DeviceKeypair::load(&path).unwrap_err()),
             ("push seal load", PushSealKeypair::load(&path).unwrap_err()),
-            (
-                "device upgrade",
-                DeviceKeypair::upgrade_with_signing_key(&path).unwrap_err(),
-            ),
         ];
         fs::remove_dir_all(dir).unwrap();
 
@@ -1315,37 +1257,6 @@ mod tests {
         fs::remove_dir_all(&dir).ok();
     }
 
-    #[test]
-    fn upgrade_with_signing_key_is_atomic_and_keeps_x25519_identity() {
-        let dir = std::env::temp_dir().join(format!("fed-upgrade-{}", std::process::id()));
-        let path = dir.join("device.key");
-        let kp = DeviceKeypair::generate().expect("keygen");
-        let legacy = KeyFile {
-            private_key_hex: hex::encode(kp.private_bytes()).into(),
-            public_key_hex: kp.public().to_hex(),
-            ed25519_private_hex: None,
-        };
-        fs::create_dir_all(&dir).unwrap();
-        write_new_key_file(&path, &legacy).unwrap();
-
-        let upgraded = DeviceKeypair::upgrade_with_signing_key(&path).expect("upgrade");
-        assert_eq!(upgraded.public(), kp.public());
-        assert_eq!(upgraded.private_bytes(), kp.private_bytes());
-        assert!(upgraded.has_cloud_signing_key());
-        let cloud_pub = upgraded.cloud_signing_public_hex().expect("signing key");
-
-        let reloaded = DeviceKeypair::load(&path).expect("reload upgraded file");
-        assert_eq!(reloaded.public(), kp.public());
-        assert_eq!(reloaded.private_bytes(), kp.private_bytes());
-        assert_eq!(reloaded.cloud_signing_public_hex(), Some(cloud_pub.clone()));
-
-        let upgraded_again =
-            DeviceKeypair::upgrade_with_signing_key(&path).expect("idempotent upgrade");
-        assert_eq!(upgraded_again.cloud_signing_public_hex(), Some(cloud_pub));
-
-        fs::remove_dir_all(&dir).ok();
-    }
-
     fn unique_test_dir(tag: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
             "fed-identity-{tag}-{}-{}",
@@ -1358,7 +1269,7 @@ mod tests {
     }
 
     #[test]
-    fn device_key_load_and_upgrade_reject_mismatched_public_half() {
+    fn device_key_load_rejects_mismatched_public_half() {
         let dir = unique_test_dir("mismatched-device");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("device.json");
@@ -1374,10 +1285,6 @@ mod tests {
             assert!(
                 DeviceKeypair::load(&path).is_err(),
                 "mismatched public half loaded"
-            );
-            assert!(
-                DeviceKeypair::upgrade_with_signing_key(&path).is_err(),
-                "mismatched public half upgraded"
             );
             assert_eq!(
                 fs::read(&path).unwrap(),

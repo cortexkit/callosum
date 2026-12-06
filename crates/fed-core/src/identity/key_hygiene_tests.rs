@@ -288,10 +288,6 @@ fn a_symlinked_key_file_is_refused() {
     std::os::unix::fs::symlink(&push_path, &push_link).unwrap();
 
     assert_refused_as_not_regular(DeviceKeypair::load(&device_link), "device key load");
-    assert_refused_as_not_regular(
-        DeviceKeypair::upgrade_with_signing_key(&device_link),
-        "device key upgrade",
-    );
     assert_refused_as_not_regular(PushSealKeypair::load(&push_link), "push key load");
     fs::remove_dir_all(dir).unwrap();
 }
