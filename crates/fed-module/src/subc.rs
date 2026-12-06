@@ -11,6 +11,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    hash::Hash,
     path::Path,
     sync::Arc,
     time::Duration,
@@ -1818,16 +1819,42 @@ fn is_route_ending_notice(op: &str) -> bool {
 /// (harness, session) plus its target and scope. This mirrors the SDK's own
 /// managed-route key over the same route, which carries the same fields
 /// (plus the process-constant project root) but not the class.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RouteBuildClassKey {
     harness: String,
     session: String,
-    target: String,
-    scope: Option<String>,
-    /// The selector's scope reference and epoch, kept beside the serialized
-    /// selector so [`ConsumerDispatchShared::forget_route_build_classes`] can
-    /// tell which entries belong to a scope that has ended.
-    scope_epoch: Option<(String, Option<u64>)>,
+    target: RouteTarget,
+    scope: Option<subc_protocol::scope::ScopeSelector>,
+}
+
+impl Hash for RouteBuildClassKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.harness.hash(state);
+        self.session.hash(state);
+        std::mem::discriminant(&self.target).hash(state);
+        match &self.target {
+            RouteTarget::ToolProvider { module_id }
+            | RouteTarget::ManagementSurface { module_id } => module_id.hash(state),
+            RouteTarget::InternalService {
+                module_id,
+                service_id,
+            } => {
+                module_id.hash(state);
+                service_id.hash(state);
+            }
+        }
+        self.scope.is_some().hash(state);
+        if let Some(scope) = &self.scope {
+            std::mem::discriminant(&scope.owner).hash(state);
+            if let subc_protocol::Principal::Reserved { module_id } = &scope.owner {
+                module_id.hash(state);
+            }
+            scope.scope_ref.hash(state);
+            scope.scope_epoch.hash(state);
+            scope.bind_proof.hash(state);
+            scope.hold_presence.hash(state);
+        }
+    }
 }
 
 impl RouteBuildClassKey {
@@ -1839,10 +1866,8 @@ impl RouteBuildClassKey {
         Self {
             harness: identity.harness.clone(),
             session: identity.session.clone(),
-            target: route_target_label(target),
-            scope: scope
-                .map(|scope| serde_json::to_string(scope).expect("scope selector serializes")),
-            scope_epoch: scope.map(|scope| (scope.scope_ref.clone(), scope.scope_epoch)),
+            target: target.clone(),
+            scope: scope.cloned(),
         }
     }
 
@@ -1862,20 +1887,24 @@ impl RouteBuildClassKey {
         };
         Self::new(&target, identity, scope)
     }
-}
 
-/// The managed-route label of one call target, so calls and watches to the
-/// same module share nothing and different modules never share a record.
-fn route_target_label(target: &RouteTarget) -> String {
-    match target {
-        RouteTarget::ToolProvider { module_id } => format!("tool_provider:{module_id}"),
-        RouteTarget::ManagementSurface { module_id } => {
-            format!("management_surface:{module_id}")
-        }
-        RouteTarget::InternalService {
-            module_id,
-            service_id,
-        } => format!("internal_service:{module_id}:{service_id}"),
+    pub(crate) fn matches_provider(
+        &self,
+        module: &str,
+        surface: CallSurfaceKind,
+        identity: &BindIdentity,
+        scope: Option<&subc_protocol::scope::ScopeSelector>,
+    ) -> bool {
+        self.harness == identity.harness
+            && self.session == identity.session
+            && self.scope.as_ref() == scope
+            && match (&self.target, surface) {
+                (RouteTarget::ToolProvider { module_id }, CallSurfaceKind::Tool)
+                | (RouteTarget::ManagementSurface { module_id }, CallSurfaceKind::Management) => {
+                    module_id == module
+                }
+                _ => false,
+            }
     }
 }
 
@@ -2134,9 +2163,9 @@ impl ConsumerDispatchShared {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .retain(|key, _| {
-                key.scope_epoch
+                key.scope
                     .as_ref()
-                    .is_none_or(|(scope_ref, epoch)| live(scope_ref, *epoch))
+                    .is_none_or(|scope| live(&scope.scope_ref, scope.scope_epoch))
             });
     }
 

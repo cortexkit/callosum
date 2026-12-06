@@ -1207,6 +1207,52 @@ async fn call_refused_before_binding_leaves_no_build_class_record() {
 }
 
 #[tokio::test]
+async fn round_18_last_call_does_not_rebuild_the_warm_route_keys() {
+    let (mut scopes, mut harness, directory) = scope_test_manager("warm-build-class").await;
+    let shared = ConsumerDispatchShared::disconnected();
+    Arc::get_mut(&mut scopes).unwrap().dispatch = Arc::downgrade(&shared);
+    shared
+        .federated_scopes
+        .set(Arc::clone(&scopes))
+        .ok()
+        .unwrap();
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let identity = subc_protocol::BindIdentity::new("fed-computer:peer", "fed");
+    let target = subc_protocol::RouteTarget::ToolProvider {
+        module_id: "target".into(),
+    };
+    let call = shared.use_route_build_class(&target, &identity, None);
+    shared
+        .rebind_route_for_build_class(&target, &identity, None)
+        .await;
+    for module in ["unrelated", "target"] {
+        let _lease = scopes
+            .bind_route(
+                peer,
+                module,
+                CallSurfaceKind::Tool,
+                identity.clone(),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    BUILD_CLASS_KEY_CONSTRUCTIONS.with(|count| count.set(0));
+    drop(call);
+    assert_eq!(
+        shared.route_build_class_count(),
+        1,
+        "the open route retains its class"
+    );
+    assert_eq!(BUILD_CLASS_KEY_CONSTRUCTIONS.with(std::cell::Cell::get), 0);
+    drop(shared);
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
 async fn base_and_claim_routes_share_a_window_of_two_and_third_waits() {
     let (scopes, mut harness, directory) = scope_test_manager("shared-window").await;
     let peer = DeviceKeypair::generate().unwrap().public();

@@ -640,8 +640,15 @@ struct ClaimRoute {
     close_task: Option<Arc<crate::subc::RouteCloseTask>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static BUILD_CLASS_KEY_CONSTRUCTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl ClaimRoute {
     fn build_class_key(&self) -> crate::subc::RouteBuildClassKey {
+        #[cfg(test)]
+        BUILD_CLASS_KEY_CONSTRUCTIONS.with(|count| count.set(count.get() + 1));
         crate::subc::RouteBuildClassKey::for_provider(
             &self.module,
             self.surface,
@@ -1726,16 +1733,19 @@ impl FederatedScopes {
         let Ok(state) = self.lock_state() else {
             return;
         };
-        let retained: HashSet<_> = state
-            .routes
-            .iter()
-            .map(ClaimRoute::build_class_key)
-            .collect();
-        if retained.contains(key) {
+        if state.routes.iter().any(|route| {
+            key.matches_provider(
+                &route.module,
+                route.surface,
+                &route.identity,
+                route.selector.as_ref(),
+            )
+        }) {
             return;
         }
         if let Some(dispatch) = self.dispatch.upgrade() {
-            dispatch.forget_expired_route_build_classes(HashSet::from([key.clone()]), &retained);
+            dispatch
+                .forget_expired_route_build_classes(HashSet::from([key.clone()]), &HashSet::new());
         }
     }
 
