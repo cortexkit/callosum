@@ -8252,6 +8252,70 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A group commit that fails must not lose every row in the group: the
+    /// rows are written again one at a time, so only a row that fails on its
+    /// own is missing. Every frame still goes out.
+    #[tokio::test]
+    async fn a_failed_audit_group_commit_falls_back_to_one_row_at_a_time() {
+        const BURST: u64 = 8;
+        let profile = test_peer();
+        let peer = profile.peers[0].clone();
+        let dispatch = Arc::new(FakeDispatch::never());
+        let (store, dir) = temp_store("busy-refusal-group-failure");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 0);
+        let fwd = Arc::new(fwd);
+        // The first group commit fails, whatever the group holds.
+        store.fault_hooks().arm(FaultPoint::BeforeAuditBatchCommit);
+        let writer = rusqlite::Connection::open(dir.join("store.db")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let calls: Vec<_> = (1..=BURST)
+            .map(|seq| {
+                let fwd = Arc::clone(&fwd);
+                let peer = peer.clone();
+                tokio::spawn(
+                    async move { fwd.on_call(&peer, call(seq, "stub", "stub_echo")).await },
+                )
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        writer.execute_batch("ROLLBACK").unwrap();
+        for task in calls {
+            tokio::time::timeout(TERMINAL_HANG_GUARD, task)
+                .await
+                .expect("every refusal is sent")
+                .unwrap();
+        }
+        let mut refused = std::collections::BTreeSet::new();
+        for _ in 0..BURST {
+            refused.insert(recv_frame(&mut rx, "a refusal").await.effect.seq);
+        }
+        assert_eq!(refused, (1..=BURST).collect());
+        for seq in 1..=BURST {
+            assert_eq!(
+                audit_decisions(&dir, &effect(seq)),
+                vec!["fed_busy".to_string()],
+                "refusal {seq} lost its audit row with the failed group"
+            );
+        }
+
+        // A row that fails on its own as well is logged and its frame still
+        // goes out, as for an inline write.
+        store
+            .fault_hooks()
+            .arm_times(FaultPoint::BeforeAuditBatchCommit, 2);
+        fwd.on_call(&peer, call(BURST + 1, "stub", "stub_echo"))
+            .await;
+        assert_eq!(
+            recv_frame(&mut rx, "the refusal whose row failed")
+                .await
+                .effect
+                .seq,
+            BURST + 1
+        );
+        assert!(audit_decisions(&dir, &effect(BURST + 1)).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn execution_budget_resize_grandfathers_existing_dispatches() {
         let budget = ExecutionBudget::new(2);

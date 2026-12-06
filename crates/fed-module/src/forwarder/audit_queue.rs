@@ -8,7 +8,9 @@
 //! device's ledger writes. The queue's own task takes whatever is queued, writes
 //! all of those rows in one transaction, then hands the frames to the
 //! session's output channel in queue order. Every row is still written, and
-//! written before its frame.
+//! written before its frame. If the group commit fails, the rows are written
+//! one at a time, so a failure loses at most the rows that fail on their own;
+//! as with the inline write, their frames still go out.
 
 use std::sync::Arc;
 
@@ -71,19 +73,31 @@ async fn run(
         if !events.is_empty() {
             let store = Arc::clone(&store);
             // Audit failure must not take down the data plane, but it must
-            // scream: it means the tamper-evident record has a gap.
-            match crate::blocking::run_blocking("audit queue append", move || {
-                store.append_audit_rows(&events)
+            // scream: it means the tamper-evident record has a gap. A failed
+            // group commit writes its rows again one at a time, so one bad
+            // row (or one transient failure) costs at most that row, as an
+            // inline write did, not the whole group.
+            let written = crate::blocking::run_blocking("audit queue append", move || {
+                let Err(error) = store.append_audit_rows(&events) else {
+                    return;
+                };
+                tracing::error!(target: "forwarder",
+                    "audit group append of {} rows failed, writing them one at a time: {error}",
+                    events.len()
+                );
+                for event in &events {
+                    if let Err(error) = store.append_audit(event) {
+                        tracing::error!(target: "forwarder",
+                            "audit append failed for {}:{}: {error}",
+                            event.incarnation,
+                            event.seq
+                        );
+                    }
+                }
             })
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    tracing::error!(target: "forwarder", "audit append failed: {error}")
-                }
-                Err(error) => {
-                    tracing::error!(target: "forwarder", "audit append task failed: {error}")
-                }
+            .await;
+            if let Err(error) = written {
+                tracing::error!(target: "forwarder", "audit append task failed: {error}");
             }
         }
         for frame in frames {
