@@ -526,6 +526,9 @@ mod tests {
         );
         worker.await.unwrap();
         assert_eq!(loads.load(Ordering::Relaxed), 1);
+        // `secrets` keeps the store open, and Windows refuses to delete an
+        // open database file.
+        drop(secrets);
         std::fs::remove_dir_all(root).unwrap();
     }
 
