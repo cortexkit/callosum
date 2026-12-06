@@ -366,6 +366,7 @@ impl ConsentHandler {
         card: &CardBinding,
         deadline: Instant,
     ) -> Settled {
+        let mut unconfirmed_report: Option<(u64, Check)> = None;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -396,6 +397,7 @@ impl ConsentHandler {
             };
             match record["state"].as_str() {
                 Some("pending") => {
+                    unconfirmed_report = None;
                     if asked.elapsed() < slice / 2 {
                         tokio::time::sleep(RETRY_PAUSE).await;
                     }
@@ -409,13 +411,27 @@ impl ConsentHandler {
             {
                 return Settled::Declined;
             }
-            let Err(check) = self.check_answer(&record, card).await else {
-                return Settled::Approved;
-            };
-            tracing::warn!(target: "consent", check = check.name(),
-                "refused a phone approval: the {} check failed", check.name());
-            let Some(answer_seq) = record["answer_seq"].as_u64() else {
-                return Settled::Declined;
+            let answer_seq = record["answer_seq"].as_u64();
+            let (answer_seq, check) = match (unconfirmed_report, answer_seq) {
+                // Recheck the state, not the refused statement: its key or
+                // pairing may have changed since we refused this answer.
+                (Some((reported_seq, check)), Some(seq)) if seq == reported_seq => (seq, check),
+                (Some((reported_seq, _)), Some(seq)) if seq < reported_seq => {
+                    tokio::time::sleep(RETRY_PAUSE).await;
+                    continue;
+                }
+                (Some(_), None) => return Settled::Declined,
+                (_, seq) => {
+                    let Err(check) = self.check_answer(&record, card).await else {
+                        return Settled::Approved;
+                    };
+                    tracing::warn!(target: "consent", check = check.name(),
+                        "refused a phone approval: the {} check failed", check.name());
+                    let Some(seq) = seq else {
+                        return Settled::Declined;
+                    };
+                    (seq, check)
+                }
             };
             let reported = self
                 .cingulate
@@ -429,13 +445,30 @@ impl ConsentHandler {
                     CALL_TIMEOUT,
                 )
                 .await;
-            if let Err(error) = reported {
-                // The card can't be reopened (most likely it has expired), so
-                // the person cannot try again: this request ends declined.
-                tracing::warn!(target: "consent",
-                    code = error.code.as_deref().unwrap_or("none"),
-                    "could not reopen the approval card after a refused approval");
-                return Settled::Declined;
+            match reported {
+                Ok(_) => unconfirmed_report = None,
+                Err(error) => {
+                    let code = error.code.as_deref();
+                    if matches!(
+                        code,
+                        Some(
+                            "elicitation_expired"
+                                | "elicitation_not_found"
+                                | "elicitation_requester_refused"
+                                | "elicitation_invalid_request"
+                        )
+                    ) {
+                        tracing::warn!(target: "consent", code,
+                            "could not reopen the approval card after a refused approval");
+                        return Settled::Declined;
+                    }
+                    // A report may commit before its reply is lost. Follow
+                    // the card and retry only if it still shows this answer.
+                    tracing::debug!(target: "consent", code,
+                        "approval retry report unconfirmed; checking the card again");
+                    unconfirmed_report = Some((answer_seq, check));
+                    tokio::time::sleep(RETRY_PAUSE).await;
+                }
             }
         }
     }
