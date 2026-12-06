@@ -52,6 +52,11 @@ pub struct Signals {
 pub(crate) struct ExternalRevision {
     changed: watch::Receiver<u64>,
     stop: tokio_util::sync::CancellationToken,
+    /// The probe's read-only connection to the store file. Dropping the last
+    /// owner closes it at once, not when the probe task next wakes, so the
+    /// file isn't held open after the store itself has closed (Windows
+    /// refuses to delete or replace a file another handle still has open).
+    connection: Arc<Mutex<Option<rusqlite::Connection>>>,
 }
 
 impl ExternalRevision {
@@ -62,7 +67,10 @@ impl ExternalRevision {
 
 impl Drop for ExternalRevision {
     fn drop(&mut self) {
+        // Cancel before taking the connection: a probe that takes the lock
+        // afterwards sees the cancellation and doesn't reopen it.
         self.stop.cancel();
+        crate::lock_poison::lock(&self.connection).take();
     }
 }
 
@@ -78,19 +86,24 @@ impl Signals {
         }
         let (notify, changed) = watch::channel(0u64);
         let stop = tokio_util::sync::CancellationToken::new();
+        let connection = Arc::new(Mutex::new(None));
         let keep = Arc::new(ExternalRevision {
             changed,
             stop: stop.clone(),
+            connection: Arc::clone(&connection),
         });
         *current = Arc::downgrade(&keep);
-        let connection = Arc::new(Mutex::new(None));
         tokio::spawn(async move {
             let mut last = None;
             loop {
                 let path = path.clone();
                 let connection = Arc::clone(&connection);
+                let closed = stop.clone();
                 let sample = crate::blocking::run_blocking("external store revision", move || {
                     let mut connection = crate::lock_poison::lock(&connection);
+                    if closed.is_cancelled() {
+                        return Err(rusqlite::Error::InvalidQuery);
+                    }
                     if connection.is_none() {
                         *connection = Some(rusqlite::Connection::open_with_flags(
                             path,
