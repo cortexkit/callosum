@@ -660,51 +660,6 @@ impl FedStore {
         })
     }
 
-    pub(crate) fn remote_pair_profile_resolution(
-        &self,
-        key: PublicKey,
-        window: wire::Window,
-    ) -> Result<(Option<String>, bool), StoreError> {
-        self.store.with_conn(|conn| conn.query_row(
-            "SELECT (SELECT p.profile FROM remote_pair_profile_commits p JOIN roster r ON r.peer_pubkey_hex = p.device
-                      WHERE p.window_id = ?1 AND p.generation = ?2 AND p.device = ?3
-                      AND p.pairing_generation = r.ceremony_counter),
-                    EXISTS(SELECT 1 FROM remote_pair_windows WHERE window_id = ?1 AND generation = ?2 AND device = ?3)",
-            rusqlite::params![window.id, sql_integer(window.generation.get())?, key.to_hex()], |row| Ok((row.get(0)?, row.get(1)?)),
-        ))
-    }
-
-    pub(crate) fn remote_pair_pending_profiles(
-        &self,
-    ) -> Result<Vec<(wire::Window, PublicKey, String)>, StoreError> {
-        self.store.with_conn(|conn| {
-            let mut query = conn.prepare(
-                "SELECT window_id, generation, device, profile FROM remote_pair_profile_commits",
-            )?;
-            let rows = query.query_map([], |row| {
-                let id = row.get(0)?;
-                let generation =
-                    NonZeroU64::new(sql_unsigned(row, 1)?).ok_or(rusqlite::Error::InvalidQuery)?;
-                let key = PublicKey::from_hex(&row.get::<_, String>(2)?)
-                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
-                Ok((wire::Window { id, generation }, key, row.get(3)?))
-            })?;
-            rows.collect()
-        })
-    }
-
-    pub(crate) fn remote_pair_profile_settled(
-        &self,
-        key: PublicKey,
-        window: wire::Window,
-    ) -> Result<(), StoreError> {
-        with_write_transaction(self, |tx| {
-            tx.execute("DELETE FROM remote_pair_profile_commits WHERE window_id = ?1 AND generation = ?2 AND device = ?3",
-                rusqlite::params![window.id, sql_integer(window.generation.get())?, key.to_hex()])?;
-            Ok(())
-        })
-    }
-
     pub(crate) fn remote_pair_any_receipt(&self) -> Result<bool, StoreError> {
         self.store.with_conn(|conn| {
             conn.query_row(
@@ -844,11 +799,6 @@ impl FedStore {
             audit(tx, window, "granted", false, now)?;
             let pairing = pairing_id(self.incarnation(), generation);
             receipt(tx, window, Some(grant.transcript), Some(&pairing), now)?;
-            if let Some(profile) = window.profile.as_ref().filter(|_| grant.profile_pending) {
-                tx.execute("INSERT INTO remote_pair_profile_commits (window_id, generation, device, pairing_generation, profile)
-                            VALUES (?1, ?2, ?3, ?4, ?5)",
-                    rusqlite::params![window.wire.id, sql_integer(window.wire.generation.get())?, peer_hex, sql_integer(generation)?, profile.name])?;
-            }
             tx.execute(
                 "DELETE FROM remote_pair_windows WHERE generation = ?1",
                 [sql_integer(window.wire.generation.get())?],
@@ -943,7 +893,6 @@ pub(crate) struct RemotePairGrant<'a> {
     pub cancelled: &'a tokio_util::sync::CancellationToken,
     pub control_ended: &'a tokio_util::sync::CancellationToken,
     pub session_id: &'a str,
-    pub profile_pending: bool,
     pub stored_device: Option<(PublicKey, &'a str)>,
 }
 

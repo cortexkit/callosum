@@ -18,7 +18,11 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
 use fed_core::cpair::{commitment, CpairFrame, MESSAGE_2_LEN};
 use rusqlite::OptionalExtension;
-use std::{net::SocketAddr, path::Path, sync::atomic::Ordering};
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::atomic::Ordering,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -33,10 +37,8 @@ pub(crate) struct Computer {
     pub(crate) keypair: Arc<DeviceKeypair>,
     pub(crate) hub: Arc<CpairHub>,
     pub(crate) addr: SocketAddr,
-    pub(crate) profile: PathBuf,
     pub(crate) mid: MachineId,
     /// The writer lock used only by the legacy-grant deadline fixture.
-    pub(crate) profile_lock: Arc<tokio::sync::Mutex<()>>,
     shutdown: CancellationToken,
     runtime: Arc<RendezvousRuntime>,
 }
@@ -96,25 +98,10 @@ impl Computer {
         relay_control: Option<crate::rdv_relay::RelayControlHandle>,
         watch_policy: bool,
     ) -> Self {
-        Self::with_grant_fixture(keypair, peers, mid, relay_control, watch_policy, false).await
-    }
-
-    async fn with_grant_fixture(
-        keypair: DeviceKeypair,
-        peers: &[(PublicKey, &str)],
-        mid: u8,
-        relay_control: Option<crate::rdv_relay::RelayControlHandle>,
-        watch_policy: bool,
-        legacy_grant: bool,
-    ) -> Self {
         let dir = std::env::temp_dir().join(format!("cpair-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let key_path = dir.join("key.json");
         keypair.save(&key_path).unwrap();
-        let profile = dir.join("profile.json");
-        if legacy_grant {
-            std::fs::write(&profile, br#"{"peers":[]}"#).unwrap();
-        }
         let store_path = dir.join("store.db");
         let store = store_at(&store_path);
         let credential = dir.join("credential.json");
@@ -169,15 +156,9 @@ impl Computer {
         }
         let hub = router.cpair();
         hub.test_hooks.no_dial.store(true, Ordering::SeqCst);
-        let profile_lock = Arc::new(tokio::sync::Mutex::new(()));
         hub.configure(CpairConfig {
             keypair: Arc::clone(&keypair),
             relay_control,
-            profile: legacy_grant.then(|| CpairProfile {
-                path: profile.clone(),
-                store_path: store_path.clone(),
-                lock: Arc::clone(&profile_lock),
-            }),
             shutdown: shutdown.clone(),
         });
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -198,9 +179,7 @@ impl Computer {
             keypair,
             hub,
             addr,
-            profile,
             mid,
-            profile_lock,
             shutdown,
             runtime,
         }
@@ -276,7 +255,6 @@ impl Computer {
         hub.configure(CpairConfig {
             keypair: Arc::clone(&self.keypair),
             relay_control: None,
-            profile: None,
             shutdown: self.shutdown.clone(),
         });
         (store, hub)

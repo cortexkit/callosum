@@ -14,7 +14,6 @@
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
     sync::{Arc, Mutex as StdMutex, OnceLock},
     time::Duration,
 };
@@ -161,20 +160,10 @@ pub enum OperatorAnswer {
     Failed,
 }
 
-/// The profile this computer's daemon serves, for the grant's profile entry.
-pub struct CpairProfile {
-    pub path: PathBuf,
-    pub store_path: PathBuf,
-    /// The in-process profile writer lock QR pairing and unpair share.
-    pub lock: Arc<tokio::sync::Mutex<()>>,
-}
-
 /// What the hub needs from the running daemon. Set once at startup.
 pub struct CpairConfig {
     pub keypair: Arc<DeviceKeypair>,
     pub relay_control: Option<RelayControlHandle>,
-    /// `None` only in tests that check the store alone.
-    pub profile: Option<CpairProfile>,
     pub shutdown: CancellationToken,
 }
 
@@ -1652,15 +1641,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         }
     }
 
-    /// The grant transaction, with the profile entry around it: a pending
-    /// entry with no permission group is published first, the store grant
-    /// commits, then only that entry's marker is removed (or the entry, when
-    /// the grant was refused), under the profile writer lock.
-    ///
-    /// Waiting for the profile lock gives way to the confirmation deadline
-    /// and to the window ending. Once the blocking grant runs, its result is
-    /// awaited: the grant transaction rechecks the deadline by the clock
-    /// when it runs, so it can't commit late however long it waited.
+    /// Once the blocking grant runs, wait for its result. The transaction
+    /// rechecks the deadline by the clock when it actually runs.
     async fn commit_grant(
         &mut self,
         peer_mid: MachineId,
@@ -1674,99 +1656,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         let (id, generation, attempt) = (self.id, self.window.generation, self.attempt.clone());
         let peer = self.window.target;
         let name = display_name(&self.window);
-        let owner = attempt.clone();
-        let profile = self
-            .hub
-            .config
-            .get()
-            .and_then(|config| config.profile.as_ref());
-        let Some(profile) = profile else {
-            if cancel.is_cancelled() {
-                return GrantWait::Cancelled;
-            }
-            if Instant::now() >= deadline {
-                return GrantWait::Deadline;
-            }
-            let own = self.hub.config.get().map(|config| config.keypair.public());
-            return GrantWait::Done(
-                crate::blocking::run_blocking("pairing store-only grant", move || {
-                    store
-                        .cpair_grant_with_device(
-                            id,
-                            generation,
-                            &owner,
-                            peer,
-                            &own_mid,
-                            &peer_mid,
-                            confirmed_with,
-                            allow_remote_pairing,
-                            now_ms(),
-                            own.map(|own| (own, name.as_str())),
-                        )
-                        .ok()
-                })
-                .await
-                .ok()
-                .flatten(),
-            );
-        };
-        let grant = move |store: &FedStore| {
-            store.cpair_grant(
-                id,
-                generation,
-                &attempt,
-                peer,
-                &own_mid,
-                &peer_mid,
-                confirmed_with,
-                allow_remote_pairing,
-                now_ms(),
-            )
-        };
-        let guard = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return GrantWait::Cancelled,
-            () = tokio::time::sleep_until(deadline) => return GrantWait::Deadline,
-            guard = Arc::clone(&profile.lock).lock_owned() => guard,
-        };
-        let (path, store_path) = (profile.path.clone(), profile.store_path.clone());
-        let outcome = crate::blocking::run_blocking("pairing profile grant", move || {
-            let _guard = guard;
-            if let Err(error) =
-                crate::cli::computer_pair::add_pending_peer(&path, &store_path, peer, &name)
-            {
-                tracing::warn!(target: "runtime",
-                    "computer pairing window {id}: could not add the profile entry: {error}");
-                // Only this computer's profile refused the entry; the remote
-                // device is fine, so the end must not say it changed.
-                let _ = store.cpair_end(
-                    id,
-                    Some(&owner),
-                    CpairState::Failed,
-                    "interrupted",
-                    now_ms(),
-                );
-                return Some(CpairGrantOutcome::Refused(
-                    "the profile entry could not be added",
-                ));
-            }
-            let outcome = grant(&store);
-            let granted = matches!(
-                outcome,
-                Ok(CpairGrantOutcome::Granted | CpairGrantOutcome::GrantedJournalRepairFailed(_))
-            );
-            if let Err(error) =
-                crate::cli::computer_pair::settle_pending_peer(&path, &store_path, peer, granted)
-            {
-                tracing::warn!(target: "runtime",
-                    "computer pairing window {id}: could not settle the profile entry: {error}");
-            }
-            outcome.ok()
-        })
-        .await
-        .ok()
-        .flatten();
-        GrantWait::Done(outcome)
+        if cancel.is_cancelled() {
+            return GrantWait::Cancelled;
+        }
+        if Instant::now() >= deadline {
+            return GrantWait::Deadline;
+        }
+        let own = self.hub.config.get().map(|config| config.keypair.public());
+        GrantWait::Done(
+            crate::blocking::run_blocking("pairing grant", move || {
+                store
+                    .cpair_grant_with_device(
+                        id,
+                        generation,
+                        &attempt,
+                        peer,
+                        &own_mid,
+                        &peer_mid,
+                        confirmed_with,
+                        allow_remote_pairing,
+                        now_ms(),
+                        own.map(|own| (own, name.as_str())),
+                    )
+                    .ok()
+            })
+            .await
+            .ok()
+            .flatten(),
+        )
     }
 }
 

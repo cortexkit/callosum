@@ -147,7 +147,6 @@ fn grant_app(
             cancelled: &live,
             control_ended: &live,
             session_id: &row.session_id,
-            profile_pending: false,
             stored_device: Some((fixture.local.public(), "App")),
         })
         .unwrap()
@@ -444,143 +443,6 @@ fn remote_pair_reaped_crossing_audits_the_refund_atomically() {
 }
 
 #[test]
-fn remote_pair_profile_recovers_before_after_and_without_a_durable_window() {
-    for case in ["before_commit", "after_commit", "missing_window"] {
-        let (fixture, confirmer, generation) = setup();
-        enable(&fixture, confirmer, generation);
-        let key = fixture.phone;
-        let original = serde_json::json!({"name":"Keep the prior entry", "public_key_hex": key.to_hex(),
-            "address":"127.0.0.1:9000", "bind_identity":{"session":"prior-session"}, "expose_profile":"original"});
-        let profile = fixture.dir.join("profile.json");
-        std::fs::write(
-            &profile,
-            serde_json::json!({"device_key_path":"test", "peers":[original.clone()],
-            "remote_pairing":{"profiles":{"phone":"mobile"}}, "expose_profiles":{
-                "original":{"expose":[{"module":"stub","tool":"old"}]},
-                "mobile":{"expose":[{"module":"stub","tool":"new"}]}
-            }})
-            .to_string(),
-        )
-        .unwrap();
-        rusqlite::Connection::open(&fixture.path).unwrap().execute(
-            "INSERT INTO roster(peer_pubkey_hex, provenance, roster_version, device_epoch, device_class) VALUES(?1, 'local_verified', 1, 0, 'phone')", [key.to_hex()]).unwrap();
-        let prior_version = fixture
-            .store
-            .roster_entry(key)
-            .unwrap()
-            .unwrap()
-            .roster_version;
-        let assignment =
-            crate::cli::remote_pair::remote_profile(&profile, &fixture.path, Class::Phone)
-                .unwrap()
-                .unwrap();
-        let window = fixture
-            .store
-            .remote_pair_open(RemotePairOpen {
-                own: fixture.local.public(),
-                confirmer,
-                confirmer_generation: generation,
-                session_id: "profile-test",
-                device: key,
-                class: Class::Phone,
-                profile: Some(assignment),
-                id: [1; 16],
-            })
-            .unwrap()
-            .ok()
-            .unwrap();
-        crate::cli::remote_pair::stage_peer(
-            &profile,
-            &fixture.path,
-            crate::cli::remote_pair::ProfilePeer {
-                key,
-                name: "Phone",
-                class: Class::Phone,
-                profile: window.profile.as_ref().expect("configured group"),
-                window: window.wire,
-            },
-        )
-        .unwrap();
-        let read = || {
-            serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&profile).unwrap())
-                .unwrap()
-        };
-        let staged = read();
-        assert!(
-            staged["peers"][0].get("expose_profile").is_none(),
-            "the proposed entry must not authorize anything while staged"
-        );
-        assert_eq!(staged["peers"][0]["remote_pairing_pending"]["version"], 1);
-        if case == "after_commit" {
-            fixture
-                .store
-                .remote_pair_claim(window.wire, "owner")
-                .unwrap();
-            fixture
-                .store
-                .remote_pair_consume(window.wire, "owner")
-                .unwrap();
-            let attempt = wire::Attempt {
-                window: window.wire,
-                transcript_hash: [8; 32],
-            };
-            fixture
-                .store
-                .remote_pair_record_transcript(attempt, "owner")
-                .unwrap();
-            let live = tokio_util::sync::CancellationToken::new();
-            assert_eq!(
-                fixture
-                    .store
-                    .remote_pair_grant(RemotePairGrant {
-                        window: &window,
-                        owner: "owner",
-                        authenticated_key: key,
-                        profile: window.profile.as_ref(),
-                        transcript: &attempt.transcript_hash,
-                        attestation: None,
-                        cancelled: &live,
-                        control_ended: &live,
-                        session_id: &window.session_id,
-                        profile_pending: true,
-                        stored_device: None,
-                    })
-                    .unwrap(),
-                Ok(())
-            );
-            assert!(!fixture.store.remote_pair_has_receipt(key).unwrap());
-        } else if case == "missing_window" {
-            rusqlite::Connection::open(&fixture.path)
-                .unwrap()
-                .execute("DELETE FROM remote_pair_windows", [])
-                .unwrap();
-        }
-        let recovered =
-            crate::remote_pair_runtime::recover_profile(&fixture.store, &profile, &fixture.path)
-                .unwrap();
-        let recovered: serde_json::Value = serde_json::from_str(&recovered).unwrap();
-        let mut expected = original.clone();
-        if case == "after_commit" {
-            expected["expose_profile"] = serde_json::json!("mobile");
-        }
-        assert_eq!(recovered["peers"][0], expected, "{case}");
-        assert_eq!(
-            fixture
-                .store
-                .roster_entry(key)
-                .unwrap()
-                .unwrap()
-                .roster_version,
-            prior_version + u64::from(case == "after_commit")
-        );
-        assert_eq!(
-            fixture.store.remote_pair_has_receipt(key).unwrap(),
-            case == "after_commit"
-        );
-    }
-}
-
-#[test]
 fn remote_pair_grant_requires_consumed_owner_and_receipt_follows_pairing() {
     let (fixture, c, generation) = setup();
     enable(&fixture, c, generation);
@@ -608,7 +470,6 @@ fn remote_pair_grant_requires_consumed_owner_and_receipt_follows_pairing() {
                 cancelled: &cancellation,
                 control_ended: &cancellation,
                 session_id: &row.session_id,
-                profile_pending: false,
                 stored_device: None,
             })
             .unwrap()

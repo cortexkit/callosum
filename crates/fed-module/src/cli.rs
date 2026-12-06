@@ -17,7 +17,7 @@ use fed_core::rdv::AccountSigningKeyPin;
 use fed_core::time::now_ms as unix_now_ms;
 use reqwest::{blocking::Client, Url};
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use subc_protocol::MachineId;
 
 pub(crate) mod computer_pair;
@@ -26,7 +26,6 @@ mod device_approval_ops;
 pub(crate) mod enrollment;
 mod help;
 mod join;
-pub(crate) mod remote_pair;
 mod remote_pair_ops;
 mod secret_ops;
 #[cfg(test)]
@@ -805,7 +804,7 @@ fn trust_export_destination(source: &Path, output: &Path) -> Result<PathBuf, Cli
 /// Write the export by temp file and rename, so an interrupted write never
 /// leaves a truncated document where an earlier, complete export used to be.
 fn write_trust_export(output_path: &Path, bytes: &[u8]) -> Result<(), CliError> {
-    atomic_replace_with_owner_only(output_path, bytes, true).map_err(|error| {
+    atomic_replace(output_path, bytes).map_err(|error| {
         CliError::new(
             EXIT_FAILURE,
             format!(
@@ -1168,30 +1167,6 @@ fn read_local_machine_id() -> Option<MachineId> {
     MachineId::parse(value).ok()
 }
 
-fn new_peer_value(
-    name: &str,
-    public_key: PublicKey,
-    address: Option<&str>,
-) -> Result<Value, CliError> {
-    let mut peer = Map::new();
-    peer.insert("name".to_string(), Value::String(name.to_string()));
-    peer.insert(
-        "public_key_hex".to_string(),
-        Value::String(public_key.to_hex()),
-    );
-    if let Some(address) = address {
-        peer.insert("address".to_string(), Value::String(address.to_string()));
-    }
-    peer.insert(
-        "bind_identity".to_string(),
-        Value::Object(Map::from_iter([(
-            "session".to_string(),
-            Value::String(format!("fed-peer-{name}")),
-        )])),
-    );
-    Ok(Value::Object(peer))
-}
-
 fn peer_exposure_classes(
     store: Option<PathBuf>,
 ) -> Result<std::collections::HashMap<PublicKey, fed_core::profile::PeerExposureClass>, CliError> {
@@ -1211,205 +1186,16 @@ fn peer_exposure_classes(
         .collect())
 }
 
-fn load_profile_at_store(path: &Path, store: Option<PathBuf>) -> Result<LoadedProfile, CliError> {
-    let store = daemon_store_path(store);
-    let mut loaded =
-        load_profile_with_reader_at_store(path, |path| fs::read_to_string(path), store.clone())?;
-    loaded.store_path = store;
-    Ok(loaded)
-}
-
-fn parse_profile_at_store(
-    raw: &str,
-    own: PublicKey,
-    store: Option<PathBuf>,
-) -> Result<Profile, String> {
-    // Validate the complete document before any store access, so malformed peer
-    // keys keep their existing zero-store refusal. Only consumed assignments need classes.
-    let profile =
-        Profile::parse_with_computer_peers(raw, own, |_| true).map_err(|e| e.to_string())?;
-    let has_consumed = profile.peers.iter().any(|peer| {
-        peer.expose
-            .iter()
-            .chain(&peer.share_operations)
-            .any(|entry| {
-                let module = match entry {
-                    fed_core::profile::ExposeEntry::Tool { module, .. }
-                    | fed_core::profile::ExposeEntry::Operation { module, .. } => module,
-                };
-                fed_core::profile::CONSUMED_SERVICES.contains(&module.as_str())
-            })
-    });
-    if !has_consumed {
-        return Ok(profile);
-    }
-    let classes = peer_exposure_classes(store).map_err(|e| e.to_string())?;
-    Profile::parse_with_roster_classes(raw, own, |key| {
-        classes.get(&key).copied().unwrap_or_default()
-    })
-    .map_err(|e| e.to_string())
-}
-
-fn load_profile_with_reader_at_store<R>(
-    path: &Path,
-    mut read: R,
-    store: Option<PathBuf>,
-) -> Result<LoadedProfile, CliError>
-where
-    R: FnMut(&Path) -> std::io::Result<String>,
-{
-    let raw = read(path).map_err(|e| {
-        CliError::new(
-            EXIT_FAILURE,
-            format!("could not read profile '{}': {e}", path.display()),
-        )
-    })?;
-    #[cfg(test)]
-    tests::profile_loaded(path);
-    // Keep the editable document and typed profile on one snapshot so operator
-    // confirmation cannot verify a peer key swapped in through the same path.
-    let document = Value::Object(parse_json_object(&raw, path, "profile")?);
-    let own_public_key = load_own_public_key(store.clone())?;
-    let profile = parse_profile_at_store(&raw, own_public_key, store).map_err(|e| {
-        CliError::new(
-            EXIT_FAILURE,
-            format!("profile '{}' is invalid: {e}", path.display()),
-        )
-    })?;
-    Ok(LoadedProfile {
-        document,
-        profile,
-        own_public_key,
-        store_path: None,
-    })
-}
-
 pub(crate) fn load_own_public_key(store: Option<PathBuf>) -> Result<PublicKey, CliError> {
     let store = daemon_store_path(store).ok_or_else(|| CliError::new(EXIT_FAILURE, "could not resolve the daemon store; pass --store or set FED_STORE_PATH and start callosum once"))?;
     crate::store::identity_cli_public_key(&store).map_err(|error| CliError::new(EXIT_FAILURE, format!("could not read this computer's public identity from '{}': {error}; start callosum once or select its store with --store/FED_STORE_PATH", store.display())))
 }
 
-fn write_loaded_profile(path: &Path, loaded: &LoadedProfile) -> Result<(), CliError> {
-    write_validated_profile_at_store(
-        path,
-        &loaded.document,
-        loaded.own_public_key,
-        loaded.store_path.clone(),
-    )
-}
-
-fn write_validated_profile_at_store(
-    path: &Path,
-    document: &Value,
-    own_public_key: PublicKey,
-    store: Option<PathBuf>,
-) -> Result<(), CliError> {
-    write_profile_with_validation(path, document, |raw| {
-        parse_profile_at_store(raw, own_public_key, store).map(|_| ())
-    })
-}
-
-fn write_profile_with_validation(
-    path: &Path,
-    document: &Value,
-    validate: impl FnOnce(&str) -> Result<(), String>,
-) -> Result<(), CliError> {
-    let rendered = serde_json::to_string_pretty(document)
-        .map_err(|e| CliError::new(EXIT_FAILURE, format!("profile serialization failed: {e}")))?
-        + "\n";
-    validate(&rendered).map_err(|e| {
-        CliError::new(
-            EXIT_FAILURE,
-            format!(
-                "refusing to write '{}': mutation failed profile validation: {e}",
-                path.display()
-            ),
-        )
-    })?;
-    atomic_replace(path, rendered.as_bytes())
-}
-
-/// How long a profile edit waits for another process's edit of the same
-/// profile to finish. Edits hold the lock only while they read, change and
-/// replace the file, never across an operator prompt.
-const PROFILE_EDIT_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-const PROFILE_EDIT_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(20);
-
-/// Serializes read-modify-write edits of one profile file across processes.
-/// The CLI's profile commands and the daemon's pairing grants and unpair each
-/// read the file, change the document and replace the file; without this lock
-/// an edit made between another's read and its replacement is silently lost.
-/// The daemon also serializes its own writers with an in-process mutex, and
-/// takes this lock inside it.
-///
-/// The lock is an advisory OS file lock (flock on Unix, LockFileEx on
-/// Windows) on an owner-only lease file in the profile's directory; it is
-/// released when the guard drops or the process exits. A symbolic link to the
-/// profile locks the file it points to. Hold it on a blocking thread: it waits
-/// by sleeping.
-pub(crate) struct ProfileEditLock {
-    _lease: Box<dyn cortexkit_lease::LeaseHandle>,
-}
-
-impl ProfileEditLock {
-    pub(crate) fn acquire(profile: &Path) -> Result<Self, CliError> {
-        use cortexkit_lease::{FileLeaseStore, LeaseError, LeaseKey, LeaseStore};
-        let resolved = resolve_symlink_target(profile)?;
-        let directory = match resolved.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-            _ => PathBuf::from("."),
-        };
-        let name = resolved
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let leases = FileLeaseStore::new(directory);
-        let key = LeaseKey::new("callosum", "profile-edit", name);
-        let deadline = std::time::Instant::now() + PROFILE_EDIT_LOCK_WAIT;
-        loop {
-            match leases.acquire(&key) {
-                Ok(lease) => return Ok(Self { _lease: lease }),
-                Err(LeaseError::Held { .. }) => {
-                    #[cfg(test)]
-                    tests::profile_lock_contended(profile);
-                    if std::time::Instant::now() >= deadline {
-                        return Err(CliError::new(
-                            EXIT_FAILURE,
-                            format!(
-                                "profile '{}' is being changed by another process; try again",
-                                profile.display()
-                            ),
-                        ));
-                    }
-                    std::thread::sleep(PROFILE_EDIT_LOCK_POLL);
-                }
-                Err(LeaseError::Io(error)) => {
-                    return Err(CliError::new(
-                        EXIT_FAILURE,
-                        format!(
-                            "could not lock profile '{}' for editing: {error}",
-                            profile.display()
-                        ),
-                    ))
-                }
-            }
-        }
-    }
-}
-
-/// Replace `path`'s contents by writing a temp file beside it and renaming it
-/// into place. When `path` is a symbolic link, the file it points to is
+/// Replace `path` with an owner-only file staged beside it. When `path` is a
+/// symbolic link, the file it points to is
 /// replaced and the link is kept: renaming over the link itself would turn it
 /// into a regular file and silently detach it from the file it pointed to.
 pub fn atomic_replace(path: &Path, contents: &[u8]) -> Result<(), CliError> {
-    atomic_replace_with_owner_only(path, contents, false)
-}
-
-fn atomic_replace_with_owner_only(
-    path: &Path,
-    contents: &[u8],
-    owner_only: bool,
-) -> Result<(), CliError> {
     let resolved = resolve_symlink_target(path)?;
     let path = resolved.as_path();
     if let Some(parent) = path.parent() {
@@ -1429,21 +1215,7 @@ fn atomic_replace_with_owner_only(
 
     use fed_core::atomic_file::{AtomicFile, FileMode};
 
-    let mode = if owner_only {
-        FileMode::OwnerOnly
-    } else {
-        match fs::metadata(path) {
-            Ok(metadata) => FileMode::Preserve(metadata.permissions()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileMode::OwnerOnly,
-            Err(e) => {
-                return Err(CliError::new(
-                    EXIT_FAILURE,
-                    format!("could not read permissions for '{}': {e}", path.display()),
-                ))
-            }
-        }
-    };
-    let mut staged = AtomicFile::new(path, mode).map_err(|e| {
+    let mut staged = AtomicFile::new(path, FileMode::OwnerOnly).map_err(|e| {
         CliError::new(
             EXIT_FAILURE,
             format!("could not create temp file for '{}': {e}", path.display()),
@@ -1508,33 +1280,6 @@ fn resolve_symlink_target(path: &Path) -> Result<PathBuf, CliError> {
             path.display()
         ),
     ))
-}
-
-fn parse_json_object(raw: &str, path: &Path, label: &str) -> Result<Map<String, Value>, CliError> {
-    let value: Value = serde_json::from_str(raw).map_err(|e| {
-        CliError::new(
-            EXIT_FAILURE,
-            format!("{} '{}' is not valid JSON: {e}", label, path.display()),
-        )
-    })?;
-    value.as_object().cloned().ok_or_else(|| {
-        CliError::new(
-            EXIT_FAILURE,
-            format!("{} '{}' must be a JSON object", label, path.display()),
-        )
-    })
-}
-
-fn peers_array_mut(document: &mut Value) -> Result<&mut Vec<Value>, CliError> {
-    document
-        .get_mut("peers")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| {
-            CliError::new(
-                EXIT_FAILURE,
-                "profile is missing array field 'peers'".to_string(),
-            )
-        })
 }
 
 fn flag_value<'a>(
@@ -1726,13 +1471,6 @@ struct AccountJwtPayload {
     sub: Option<String>,
 }
 
-struct LoadedProfile {
-    document: Value,
-    profile: Profile,
-    own_public_key: PublicKey,
-    store_path: Option<PathBuf>,
-}
-
 #[derive(Debug)]
 pub struct CliError {
     exit_code: u8,
@@ -1800,37 +1538,6 @@ impl CliError {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    type ProfileHook = (PathBuf, Box<dyn FnOnce() + Send>);
-
-    /// One-shot test hooks keyed by profile path, so tests that install none
-    /// are unaffected: one runs right after a profile is read, one when an
-    /// edit finds the profile lock held.
-    static AFTER_PROFILE_LOAD: std::sync::Mutex<Vec<ProfileHook>> =
-        std::sync::Mutex::new(Vec::new());
-    static ON_PROFILE_LOCK_CONTENDED: std::sync::Mutex<Vec<ProfileHook>> =
-        std::sync::Mutex::new(Vec::new());
-
-    fn run_hook(hooks: &std::sync::Mutex<Vec<ProfileHook>>, path: &Path) {
-        let hook = {
-            let mut hooks = hooks.lock().unwrap();
-            hooks
-                .iter()
-                .position(|(hooked, _)| hooked == path)
-                .map(|index| hooks.remove(index).1)
-        };
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-
-    pub(super) fn profile_loaded(path: &Path) {
-        run_hook(&AFTER_PROFILE_LOAD, path);
-    }
-
-    pub(super) fn profile_lock_contended(path: &Path) {
-        run_hook(&ON_PROFILE_LOCK_CONTENDED, path);
-    }
 
     /// The CLI's write transaction must not reuse a device snapshot taken
     /// before the daemon finished its own commit.
@@ -2372,94 +2079,23 @@ mod tests {
         });
         let expected = format!("alice {alice}\nzed {zed}\n  alpha operation sync\n  alpha tool read\n  zeta tool write\n");
         let identity = DeviceKeypair::generate().unwrap();
-        let public_store = temp.join("store.db");
-        record_test_public_identity(&public_store, &identity);
         for index in 0..2 {
             let key = temp.join(format!("device-{index}.key"));
             let mut document = template.clone();
             document["device_key_path"] = Value::String(key.to_string_lossy().into_owned());
-            let path = temp.join(format!("profile-{index}.json"));
-            fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
-            let loaded = load_profile_at_store(&path, Some(public_store.clone())).unwrap();
-            assert_eq!(
-                render_exposures(&loaded.profile).as_bytes(),
-                expected.as_bytes()
-            );
+            let profile = Profile::parse(&document.to_string(), identity.public()).unwrap();
+            assert_eq!(render_exposures(&profile).as_bytes(), expected.as_bytes());
             let mut invalid = document;
             invalid["peers"][0]["expose"] = serde_json::json!([]);
-            fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
-            assert!(load_profile_at_store(&path, Some(public_store.clone()))
+            assert!(Profile::parse(&invalid.to_string(), identity.public())
                 .err()
                 .unwrap()
-                .message
+                .to_string()
                 .contains("zed"));
         }
         fs::remove_dir_all(temp).unwrap();
     }
-
-    #[test]
-    fn load_profile_keeps_typed_and_editable_peer_keys_on_one_snapshot() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "fed-cli-profile-snapshot-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&temp_dir).unwrap();
-        let device_key_path = temp_dir.join("device.key");
-        let identity = DeviceKeypair::generate().unwrap();
-        let public_store = temp_dir.join("store.db");
-        record_test_public_identity(&public_store, &identity);
-
-        let first_peer_key = DeviceKeypair::generate().unwrap().public().to_hex();
-        let second_peer_key = DeviceKeypair::generate().unwrap().public().to_hex();
-        let snapshot = |peer_key: &str| {
-            serde_json::json!({
-                "device_key_path": device_key_path,
-                "listen_addr": "0.0.0.0:7841",
-                "expose_profiles": {"empty": {"expose": []}},
-                "peers": [{
-                    "name": "alice",
-                    "public_key_hex": peer_key,
-                    "expose_profile": "empty",
-                    "bind_identity": {
-                        "project_root": "/srv/fed",
-                        "session": "fed-peer-alice"
-                    }
-                }]
-            })
-            .to_string()
-        };
-        let snapshots = [snapshot(&first_peer_key), snapshot(&second_peer_key)];
-        let mut read_count = 0;
-
-        let loaded = load_profile_with_reader_at_store(
-            &temp_dir.join("profile.json"),
-            |_| {
-                let raw = snapshots[read_count].clone();
-                read_count += 1;
-                Ok(raw)
-            },
-            Some(public_store),
-        )
-        .unwrap();
-
-        let typed_key = loaded.profile.peers[0].public_key.to_hex();
-        let editable_key = loaded.document["peers"][0]["public_key_hex"]
-            .as_str()
-            .unwrap();
-        assert_eq!(typed_key, editable_key);
-        assert_eq!(read_count, 1);
-
-        fs::remove_dir_all(temp_dir).unwrap();
-    }
 }
-
-#[cfg(test)]
-#[path = "cli/project_root_tests.rs"]
-mod project_root_tests;
 
 // Its only test checks Unix file permission bits.
 #[cfg(all(test, unix))]

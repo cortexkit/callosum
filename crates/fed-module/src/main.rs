@@ -1179,7 +1179,6 @@ async fn run_module(
     cpair.configure(fed_module::cpair_runtime::CpairConfig {
         keypair: Arc::clone(&keypair),
         relay_control: shared.relay_control.clone(),
-        profile: None,
         shutdown: shutdown.clone(),
     });
     let _ = handler_state.cpair.set(Arc::clone(&cpair));
@@ -1188,7 +1187,6 @@ async fn run_module(
         .configure(fed_module::cpair_runtime::CpairConfig {
             keypair: Arc::clone(&keypair),
             relay_control: shared.relay_control.clone(),
-            profile: None,
             shutdown: shutdown.clone(),
         });
     router
