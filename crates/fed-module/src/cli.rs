@@ -721,8 +721,9 @@ fn cmd_trust_export(args: &[OsString]) -> Result<(), CliError> {
             format!("trust export requires {FED_STORE_PATH_ENV}"),
         )
     })?;
-    // Opening SQLite read-only can still create WAL bookkeeping, so reject
-    // unsafe destinations before opening the source database.
+    // Opening SQLite read-only can still create its write-ahead-log files
+    // (`-wal`, `-shm`), so reject unsafe destinations before opening the
+    // source database.
     let destination = trust_export_destination(&store_path, &output_path)?;
     let artifact = export_trust_document(&store_path)
         .map_err(|error| CliError::new(EXIT_FAILURE, format!("trust export failed: {error}")))?;
@@ -742,7 +743,7 @@ fn trust_export_path(path: &Path) -> Result<PathBuf, CliError> {
         Ok(path) => Ok(path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             // Resolve the existing ancestors, so export still refuses a path
-            // that would create a currently absent SQLite sidecar.
+            // that names a `-wal` or `-shm` file SQLite hasn't created yet.
             let name = path.file_name().ok_or_else(|| device_store_error(&error))?;
             let parent = path
                 .parent()
