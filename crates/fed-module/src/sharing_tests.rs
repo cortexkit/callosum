@@ -221,6 +221,38 @@ async fn sharing_set_refuses_an_external_repair_during_confirmation() {
 }
 
 #[tokio::test]
+async fn sharing_prompt_keeps_the_fingerprint_and_access_count_with_a_long_label() {
+    let peer = PublicKey::from_hex(&"42".repeat(32)).unwrap();
+    let f = setup(peer);
+    let mut role = declaration(VAULT_OPERATIONS);
+    role["shares"][0]["label"] = json!(format!("Use this computer's vault {}", "é".repeat(220)));
+    install(
+        &f,
+        &[entry("claustrum", VAULT_OPERATIONS, Some(role), true)],
+    );
+    let outcome = set_with(
+        Some(f.runtime.clone()),
+        Some(&Principal::Direct),
+        &request(peer, true),
+        |summary| async move {
+            assert!(summary.chars().count() <= 200, "{summary}");
+            assert!(
+                summary.contains(&peer.fingerprint())
+                    && summary.contains("Use this computer's vault")
+                    && summary.contains("(6 operations)"),
+                "{summary}"
+            );
+            Ok(())
+        },
+    )
+    .await;
+    assert!(
+        matches!(outcome, HandlerOutcome::Response(_)),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
 async fn sharing_set_prompts_refuses_reapproves_and_disables_without_a_prompt() {
     let peer = PublicKey::from_hex(&"42".repeat(32)).unwrap();
     let f = setup(peer);

@@ -264,6 +264,47 @@ async fn trust_management_no_prompt_for_narrowing_or_preparing_an_unpaired_devic
 }
 
 #[tokio::test]
+async fn expose_prompt_fits_even_when_many_verified_devices_use_the_group() {
+    let f = fixture();
+    let mut peers = Vec::new();
+    for i in 1..12 {
+        let key = fed_core::identity::DeviceKeypair::generate()
+            .unwrap()
+            .public();
+        f.store
+            .roster_upsert(key, RosterEntry::local(LocalTrust::Verified, 1))
+            .unwrap();
+        peers.push((key, format!("Workstation {i:04}")));
+    }
+    f.store
+        .edit_device_configuration(|state| {
+            state
+                .devices
+                .extend(peers.into_iter().map(|(public_key, name)| PairedDevice {
+                    public_key,
+                    name,
+                    address: None,
+                    bind_session: "test".into(),
+                    permission_group: Some("basic".into()),
+                }));
+            Ok(())
+        })
+        .unwrap();
+    let result = call(&f, &requests()[2].0, |summary| {
+        assert!(summary.chars().count() <= 200, "{summary}");
+        assert!(
+            summary.contains("basic")
+                && summary.contains("1 more operations")
+                && summary.contains("10 more"),
+            "{summary}"
+        );
+        ready(Ok(()))
+    })
+    .await;
+    assert!(matches!(result, HandlerOutcome::Response(_)), "{result:?}");
+}
+
+#[tokio::test]
 async fn trust_management_typed_confirmation_is_single_use_and_bound_to_the_revision() {
     let f = fixture();
     let (mut request, text) = requests()[1].clone();

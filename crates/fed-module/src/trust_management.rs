@@ -153,7 +153,9 @@ fn prepare(
                 .iter()
                 .find(|d| d.public_key == *key)
                 .map_or_else(|| fingerprint.clone(), name);
-            edit.summary = Some(format!("Set \"{label}\" as a {}?", class.as_str()));
+            edit.summary = Some(confirmation::fit_prompt(&[&label], |names| {
+                format!("Set \"{}\" as a {}?", names[0], class.as_str())
+            }));
             edit.subjects.push(subject(*key));
             edit.class = Some((*key, class));
             edit.reply =
@@ -195,10 +197,9 @@ fn prepare(
                 .map(|groups| added_entries(&entries(groups, before), &entries(groups, after)))
                 .sum::<usize>();
             if count > 0 && verified(device.public_key) {
-                edit.summary = Some(format!(
-                    "Give \"{}\" access to {count} more operations?",
-                    name(device)
-                ));
+                edit.summary = Some(confirmation::fit_prompt(&[&name(device)], |names| {
+                    format!("Give \"{}\" access to {count} more operations?", names[0])
+                }));
             }
             edit.subjects.push(subject(device.public_key));
             device.permission_group = Some(p.group.clone());
@@ -234,11 +235,30 @@ fn prepare(
                 }
                 expose.push(entry);
                 if !affected.is_empty() {
-                    edit.summary = Some(format!(
+                    let group = display_safe(&p.group);
+                    let full = format!(
                         "Give the \"{}\" group 1 more operations (used by {})?",
-                        display_safe(&p.group),
+                        group,
                         affected.join(", ")
-                    ));
+                    );
+                    edit.summary = Some(
+                        if full.chars().count() <= confirmation::MAX_PROMPT_CHARS {
+                            full
+                        } else {
+                            let mut names = vec![group.as_str()];
+                            names.extend(affected.iter().take(2).map(String::as_str));
+                            let remaining = affected.len().saturating_sub(2);
+                            confirmation::fit_prompt(&names, |names| {
+                                let listed = names[1..].join(", ");
+                                let others = if remaining == 0 {
+                                    String::new()
+                                } else {
+                                    format!(" and {remaining} more")
+                                };
+                                format!("Give the \"{}\" group 1 more operations (used by {listed}{others})?", names[0])
+                            })
+                        },
+                    );
                 }
             } else {
                 let group = state
