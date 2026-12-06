@@ -666,17 +666,17 @@ impl cortexkit_fed_client::enrollment::EnrollmentStore for SecretSource {
     }
 
     fn read_transition(&self) -> Result<Option<Vec<u8>>, cortexkit_fed_client::StoreError> {
-        self.read_secret(vault::TRANSITION, &self.transition_path()?)
+        self.read_secret(vault::TRANSITION, &self.transition_path())
             .map_err(client_store_error)
     }
 
     fn write_transition(&self, bytes: &[u8]) -> Result<(), cortexkit_fed_client::StoreError> {
-        self.write_secret(vault::TRANSITION, &self.transition_path()?, bytes)
+        self.write_secret(vault::TRANSITION, &self.transition_path(), bytes)
             .map_err(client_store_error)
     }
 
     fn delete_transition(&self) -> Result<(), cortexkit_fed_client::StoreError> {
-        self.delete_secret(vault::TRANSITION, &self.transition_path()?)
+        self.delete_secret(vault::TRANSITION, &self.transition_path())
             .map_err(client_store_error)
     }
 
@@ -706,10 +706,13 @@ impl cortexkit_fed_client::enrollment::EnrollmentStore for SecretSource {
 }
 
 impl SecretSource {
-    fn transition_path(&self) -> Result<PathBuf, cortexkit_fed_client::StoreError> {
-        self.credential_path()
-            .map(|path| enrollment_transition_path(&path))
-            .ok_or_else(|| client_store_error("rendezvous is not configured".into()))
+    /// The legacy file beside the token file. A computer set up after the
+    /// vault move has no token file path; its journal lives only in the
+    /// vault, and `read_secret` and its siblings ignore the path when the
+    /// vault backs this source. Like the pending record, it must not refuse
+    /// for a missing path, or every enrollment on such a computer fails.
+    fn transition_path(&self) -> PathBuf {
+        enrollment_transition_path(&self.credential_path().unwrap_or_default())
     }
 }
 

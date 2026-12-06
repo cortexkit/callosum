@@ -177,6 +177,32 @@ fn vault_only_start_loads_and_updates_a_bound_token_without_a_legacy_path() {
     assert!(!h.token.exists());
 }
 
+/// A computer set up after the vault move has no token file path. Its
+/// enrollment journal must still work, or every join and enroll on it fails
+/// before staging a key, and a journal left by a crash stops the next start.
+#[test]
+fn vault_only_start_keeps_the_enrollment_journal_without_a_legacy_path() {
+    use cortexkit_fed_client::enrollment::EnrollmentStore;
+
+    let h = Harness::new();
+    let boot =
+        || SecretSource::load_vault(&h.key, None, Arc::clone(&h.store), h.vault.clone()).unwrap();
+    let source = boot();
+    assert_eq!(source.credential_path(), None);
+    assert_eq!(source.read_transition().unwrap(), None);
+    source.write_transition(b"journal").unwrap();
+    assert_eq!(
+        source.read_transition().unwrap().as_deref(),
+        Some(&b"journal"[..])
+    );
+    // A start with the journal present sees it, as boot recovery needs.
+    let source = boot();
+    assert!(source.boot_transition_present);
+    source.delete_transition().unwrap();
+    assert_eq!(source.read_transition().unwrap(), None);
+    assert!(!boot().boot_transition_present);
+}
+
 #[test]
 fn lost_pending_delete_reply_recovers_on_the_next_read() {
     use cortexkit_fed_client::enrollment::EnrollmentStore;
