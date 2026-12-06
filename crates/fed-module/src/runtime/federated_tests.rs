@@ -979,7 +979,7 @@ async fn provider_opt_in_change_after_placement_does_not_dispatch() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
-/// A call without attribution is placed at dispatch, under the peer's base
+/// A call with neither an agent claim nor call-origin details is placed at dispatch, under the peer's base
 /// scope or none. If the provider is replaced while the call waits for its
 /// module window, in either opt-in direction, the call must not go out under
 /// the placement made for the old registration.
@@ -3319,7 +3319,8 @@ async fn peer_at_its_cap_evicts_its_own_claim_instead_of_waiting_for_another_pee
 }
 
 /// An open, idle route on `claim`'s scope, so evicting the claim waits for
-/// the route's close and its provider grace.
+/// the route to close and then for `PROVIDER_ROUTE_CLOSE_GRACE` (30 s, while
+/// the daemon may still count the closed route) before the scope can end.
 fn open_claim_route(scopes: &FederatedScopes, peer: PublicKey, claim: &(PublicKey, String)) {
     let mut state = scopes.state.lock().unwrap();
     let reference = state.claims[claim].record.scope_ref.clone();
@@ -3343,7 +3344,8 @@ fn open_claim_route(scopes: &FederatedScopes, peer: PublicKey, claim: &(PublicKe
 /// A placement waiting for its own eviction looks again on every wake. Here
 /// it could not clean up an uncertain claim at first because another change
 /// held control; once control is free, the cleanup frees a slot and the call
-/// is placed without waiting out the eviction's close grace.
+/// is placed without waiting out the 30 s `PROVIDER_ROUTE_CLOSE_GRACE` that
+/// the eviction must wait before it can end its claim.
 #[tokio::test(start_paused = true)]
 async fn booked_placement_cleans_up_and_replans_on_every_wake() {
     let (scopes, control, _dispatch, mut harness, directory, provider) =

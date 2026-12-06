@@ -3531,7 +3531,7 @@ impl LocalDispatch for PeerDispatch {
         let scope_selector = match (prepared.selector.clone(), placed) {
             (selector, true) | (selector @ Some(_), false) => selector,
             (None, false) => {
-                // A call without attribution is placed here, under the peer's
+                // A call with neither an agent claim nor call-origin details is placed here, under the peer's
                 // base scope or none. Record the registration this placement
                 // is for, so the checks below refuse the call if the provider
                 // is replaced while it waits, in either opt-in direction.

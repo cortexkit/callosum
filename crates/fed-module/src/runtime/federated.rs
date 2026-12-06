@@ -1719,8 +1719,9 @@ impl FederatedScopes {
         Ok(())
     }
 
-    /// Forget `key`'s build-class record when no route holds credit under
-    /// it: the last call using the key ended without binding one.
+    /// Forget `key`'s build-class record when no route opened under the key
+    /// is still counted (open, or closed but inside its provider grace): the
+    /// last call using the key ended without binding a route.
     pub(crate) fn forget_unbound_build_class(&self, key: &crate::subc::RouteBuildClassKey) {
         let Ok(state) = self.lock_state() else {
             return;
