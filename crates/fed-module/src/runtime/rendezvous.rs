@@ -355,8 +355,9 @@ impl AcceptRouter {
                     .entry(generation)
                     .or_default()
                     .insert(enrollment_id.to_string()),
-                // Missing or malformed capability metadata is a permanent local
-                // refusal. It must not be treated as generation zero.
+                // A tombstone without a supersession generation (missing or
+                // malformed in the removal) is a permanent local refusal. It
+                // must not be treated as generation zero.
                 None => !std::mem::replace(&mut state.legacy, true),
             }
         };

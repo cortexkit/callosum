@@ -1157,8 +1157,9 @@ impl FedStore {
         peer_fp: &str,
         watermark: &EffectRef,
     ) -> Result<Option<u64>, StoreError> {
-        // Answered from a read when there is nothing to write. Queued orphan
-        // releases still need a ledger write, so they take the transaction.
+        // Answered from a read when there is nothing to write. Queued releases
+        // of rows whose admission was abandoned (`pending_release_keys`) still
+        // need a ledger write, so they take the transaction.
         if self.pending_release_keys(peer_fp)?.is_empty()
             && self
                 .ledger_meta_get(peer_fp, &watermark.incarnation)?
