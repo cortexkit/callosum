@@ -1894,7 +1894,7 @@ const SNAPSHOT_ABSENT_BYE: &str = "fed_rdv_snapshot_absent";
 const FED_REKEY_BYE: &str = "fed_rekey";
 const FED_REKEY_NEEDED_BYE: &str = "fed_rekey_needed";
 
-const ORIGIN_COMPACTION_POLL_INTERVAL: Duration = Duration::from_secs(60);
+const ORIGIN_COMPACTION_POLL_INTERVAL: Duration = Duration::from_secs(300);
 const ORIGIN_COMPACTION_BATCH_ROWS: usize = 128;
 const ORIGIN_COMPACTION_MAX_CONSECUTIVE_PASSES: usize = 2;
 

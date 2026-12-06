@@ -98,21 +98,49 @@ pub(super) async fn run_origin_compaction_task(
     poll_interval: Duration,
 ) {
     loop {
-        let quiescent = admission.compaction_quiescent.notified();
-        let capacity = admission.compaction_capacity.notified();
+        let reader = Arc::clone(&store);
+        let peer = peer_fp.clone();
+        let deadline = run_blocking("compaction deadline", move || {
+            reader.send_log_next_compaction_ms(&peer)
+        })
+        .await;
+        let now = unix_now_ms();
+        let delay = match deadline {
+            Ok(Ok(Some(at))) if at <= now => {
+                // A due row can be held by a live recovery. Quiescence wakes
+                // us when its fence opens; the timer is a bounded recovery poll.
+                let mut still_draining = true;
+                for _ in 0..ORIGIN_COMPACTION_MAX_CONSECUTIVE_PASSES {
+                    if shutdown.is_cancelled() {
+                        return;
+                    }
+                    if !run_origin_compaction_pass(&store, &peer_fp, &admission).await {
+                        still_draining = false;
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                if still_draining {
+                    // The last bounded pass made progress, so a backlog may
+                    // remain. Give other work a chance to acquire the fence.
+                    Duration::from_millis(1)
+                } else {
+                    poll_interval
+                }
+            }
+            Ok(Ok(deadline)) => {
+                admission.finish_origin_capacity_compaction_pass();
+                deadline.map_or(poll_interval, |at| {
+                    Duration::from_millis(at.saturating_sub(now)).min(poll_interval)
+                })
+            }
+            _ => poll_interval,
+        };
         tokio::select! {
             () = shutdown.cancelled() => return,
-            () = sleep(poll_interval) => {},
-            () = quiescent => {},
-            () = capacity => {},
-        }
-        // Capacity wakeups use the same coalescing and bounded batches as
-        // quiescence wakeups, so a drained peer cannot starve its own admission lane.
-        for _ in 0..ORIGIN_COMPACTION_MAX_CONSECUTIVE_PASSES {
-            if !run_origin_compaction_pass(&store, &peer_fp, &admission).await {
-                break;
-            }
-            tokio::task::yield_now().await;
+            () = sleep(delay) => {},
+            () = admission.compaction_quiescent.notified() => {},
+            () = admission.compaction_capacity.notified() => {},
         }
     }
 }

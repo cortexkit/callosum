@@ -487,6 +487,33 @@ impl FedStore {
         })
     }
 
+    /// Oldest body that the current settled watermark could allow us to drop.
+    /// The compaction transaction revalidates the watermark and epoch fence.
+    pub(crate) fn send_log_next_compaction_ms(
+        &self,
+        peer_fp: &str,
+    ) -> Result<Option<u64>, StoreError> {
+        self.store.with_conn(|conn| {
+            let Some(watermark) = send_log_settled_watermark_conn(conn, peer_fp)? else {
+                return Ok(None);
+            };
+            let oldest: Option<i64> = conn.query_row(
+                "SELECT MIN(settled_ms) FROM send_log INDEXED BY send_log_compaction_candidates
+                 WHERE peer_fp = ?1 AND mutating = 1 AND state = 'recorded'
+                   AND body_compacted = 0 AND outcome_body IS NOT NULL AND settled_ms IS NOT NULL
+                   AND peer_ledger_epoch IS NOT NULL AND seq <= ?2",
+                rusqlite::params![peer_fp, sql_seq(watermark.seq, "compaction watermark")?],
+                |row| row.get(0),
+            )?;
+            oldest
+                .map(|stamp| {
+                    nonnegative_i64(stamp, "compaction timestamp")
+                        .map(|at| at.saturating_add(BODY_RETENTION_FLOOR_MS))
+                })
+                .transpose()
+        })
+    }
+
     /// Compact one bounded batch of old recorded bodies for an epoch.
     ///
     /// The caller holds the in-memory epoch fence while this transaction runs;
