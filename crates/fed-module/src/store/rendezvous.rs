@@ -1505,6 +1505,11 @@ impl FedStore {
         self.fault_hooks
             .check(FaultPoint::AfterRdvTombstoneBeforeSummary);
         update_tombstone_summary_tx(tx, record, supersession_generation)?;
+        // A durably tombstoned key's serving ledger goes in this same write;
+        // see `retire_serving_ledger_conn`.
+        if let Ok(key) = PublicKey::from_hex(&record.x25519_pubkey_hex) {
+            super::ledger::retire_serving_ledger_conn(tx, &key.fingerprint())?;
+        }
         let mut outbox_inserted = false;
         if known_computer {
             if let Some(current) = current_account_tombstone_conn(tx, &record.x25519_pubkey_hex)? {

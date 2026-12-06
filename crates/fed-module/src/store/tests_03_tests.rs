@@ -944,6 +944,136 @@
             issued_at_ms: fed_core::rdv::DecimalString::from(1_000),
         }
     }
+    /// Serve `peer_fp` three recorded mutating effects under `incarnation`.
+    #[cfg(test)]
+    fn serve_three_effects(store: &FedStore, peer_fp: &str, incarnation: &str) {
+        for seq in 1..=3 {
+            let effect = EffectRef {
+                incarnation: incarnation.to_string(),
+                seq,
+            };
+            store
+                .ledger_admit_typed(
+                    peer_fp,
+                    &effect,
+                    4096,
+                    fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                    fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                    0,
+                    None,
+                    &mut || true,
+                )
+                .map(|result| {
+                    assert_eq!(result.decision, crate::store::LedgerAdmitDecision::Admit)
+                })
+                .unwrap();
+            store
+                .ledger_record(peer_fp, &effect, "response", b"done", false, 0)
+                .unwrap();
+        }
+        assert_eq!(store.ledger_usage(peer_fp).unwrap().row_count, 3);
+    }
+    /// A removed peer's serving ledger is gone, its usage is zero, and its
+    /// metadata stays with the expired floor raised to the high-water mark, so
+    /// a re-paired key replaying an old effect id is told the outcome expired,
+    /// never that the effect was not sent.
+    #[cfg(test)]
+    fn assert_serving_ledger_retired(store: &FedStore, peer_fp: &str, incarnation: &str) {
+        let rows: i64 = store
+            .store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM dedup_ledger WHERE peer_fp = ?1",
+                    [peer_fp],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(rows, 0, "a removed peer's ledger rows and bodies must go");
+        assert_eq!(store.ledger_usage(peer_fp).unwrap(), LedgerUsage::default());
+        let meta = store
+            .ledger_meta_get(peer_fp, incarnation)
+            .unwrap()
+            .expect("the ledger metadata is kept");
+        assert_eq!(meta.high_water_seq, Some(3));
+        assert_eq!(meta.expired_floor_seq, Some(3));
+
+        let old = EffectRef {
+            incarnation: incarnation.to_string(),
+            seq: 2,
+        };
+        assert_eq!(
+            store.ledger_lookup(peer_fp, &old).unwrap(),
+            LedgerAnswer::Expired
+        );
+        let replay = store
+            .ledger_admit_typed(
+                peer_fp,
+                &old,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+            )
+            .unwrap();
+        assert_eq!(
+            replay.decision,
+            crate::store::LedgerAdmitDecision::Expired,
+            "a replayed old effect id must be refused as expired, never run again"
+        );
+    }
+    #[cfg(test)]
+    #[test]
+    fn retiring_a_peer_drops_its_serving_ledger_and_expires_its_effects() {
+        let dir = temp_dir("ledger-retirement-cleanup");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let entry = store
+            .roster_commit(peer, RosterEntry::local(LocalTrust::Verified, 0))
+            .unwrap();
+        let incarnation = "55555555-5555-4555-8555-555555555555";
+        serve_three_effects(&store, &peer.fingerprint(), incarnation);
+
+        assert_eq!(
+            rdv_cli_retire_roster_entry(
+                &dir.join("store.db"),
+                &peer.to_hex(),
+                entry.roster_version,
+                false
+            )
+            .unwrap(),
+            RosterRetirementOutcome::Retired
+        );
+        assert_serving_ledger_retired(&store, &peer.fingerprint(), incarnation);
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    #[cfg(test)]
+    #[test]
+    fn a_durable_tombstone_drops_the_serving_ledger_and_expires_its_effects() {
+        let dir = temp_dir("ledger-tombstone-cleanup");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let incarnation = "66666666-6666-4666-8666-666666666666";
+        serve_three_effects(&store, &peer.fingerprint(), incarnation);
+
+        assert_eq!(
+            store
+                .rdv_append_tombstone_classified(&supersession_tombstone(
+                    peer,
+                    1,
+                    None,
+                    "enrollment"
+                ))
+                .unwrap(),
+            TombstoneAppend::Stored
+        );
+        assert_serving_ledger_retired(&store, &peer.fingerprint(), incarnation);
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
     #[cfg(test)]
     #[test]
     fn v21_migration_backfills_validated_tombstone_summaries_with_parity() {

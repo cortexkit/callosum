@@ -2147,6 +2147,40 @@ fn update_usage_row(
     Ok(())
 }
 
+/// Retire a removed peer's serving ledger, inside the caller's transaction.
+///
+/// A peer whose roster row was deleted (unpair, retire) or whose key got a
+/// durable tombstone never holds a session again unless it is paired again,
+/// and serving-ledger retention only runs during that peer's own sessions, so
+/// its rows and outcome bodies would stay forever. They go now and its usage
+/// drops to zero. Its metadata stays, with the expired floor raised to the
+/// high-water mark: if the same key is paired again and replays an old effect
+/// id, admission answers `fed_outcome_expired`, never a fresh execution and
+/// never "not sent".
+pub(super) fn retire_serving_ledger_conn(
+    conn: &rusqlite::Connection,
+    peer_fp: &str,
+) -> rusqlite::Result<()> {
+    // NONE_SEQ (-1) encodes an absent sequence, so MAX keeps whichever is set.
+    conn.execute(
+        "UPDATE ledger_meta SET expired_floor_seq = MAX(expired_floor_seq, high_water_seq)
+         WHERE peer_fp = ?1",
+        [peer_fp],
+    )?;
+    conn.execute("DELETE FROM dedup_ledger WHERE peer_fp = ?1", [peer_fp])?;
+    // Every confirmed range now lies at or below the expired floor.
+    conn.execute(
+        "DELETE FROM ledger_confirmed_ranges WHERE peer_fp = ?1",
+        [peer_fp],
+    )?;
+    conn.execute(
+        "UPDATE ledger_peer_usage SET row_count = 0, reserved_bytes = 0, settled_bytes = 0
+         WHERE peer_fp = ?1",
+        [peer_fp],
+    )?;
+    Ok(())
+}
+
 fn drain_orphan_releases(
     _store: &FedStore,
     conn: &rusqlite::Connection,

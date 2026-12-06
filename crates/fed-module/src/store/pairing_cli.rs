@@ -723,6 +723,14 @@ fn retire_roster_entry(
             }
         }
     };
+    // A retired key's serving ledger goes in the same transaction; see
+    // `retire_serving_ledger_conn`.
+    if outcome == RosterRetirementOutcome::Retired {
+        if let Ok(peer) = PublicKey::from_hex(peer_pubkey_hex) {
+            super::ledger::retire_serving_ledger_conn(&transaction, &peer.fingerprint())
+                .map_err(|error| StoreError::Backend(format!("retire serving ledger: {error}")))?;
+        }
+    }
     transaction
         .commit()
         .map_err(|error| StoreError::Backend(format!("commit roster retirement: {error}")))?;
