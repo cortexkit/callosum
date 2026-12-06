@@ -1084,21 +1084,24 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 if !self.work.is_stopped() {
                     session.close();
                 }
-                let effect = handoff
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .expire();
-                Err(match effect {
+                // The handoff lock decides whether the caller may be told the
+                // change was never queued. A poisoned lock proves nothing, so
+                // refuse rather than report it unwritten; the durable row stays
+                // for recovery.
+                let Ok(mut handoff) = handoff.lock() else {
+                    return Err(OriginCallError::StateUnavailable);
+                };
+                Err(match handoff.expire() {
                     Some(effect) => unknown_mutation(effect, error.to_string()),
                     None => error.into(),
                 })
             }
             Err(_) => {
-                let effect = handoff
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .expire();
-                Err(match effect {
+                // As above: only a readable handoff may report `Deadline`.
+                let Ok(mut handoff) = handoff.lock() else {
+                    return Err(OriginCallError::StateUnavailable);
+                };
+                Err(match handoff.expire() {
                     Some(effect) => unknown_mutation(effect, OriginCallError::Deadline.to_string()),
                     None => OriginCallError::Deadline,
                 })
