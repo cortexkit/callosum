@@ -477,13 +477,18 @@
             store.audit_unacknowledged_break().unwrap(),
             Some((2, audit_break_file_name(2)))
         );
-        let conn = rusqlite::Connection::open(dir.join("store.db")).unwrap();
-        let recorded: String = conn
-            .query_row(
-                "SELECT detail FROM fed_audit WHERE decision = 'audit_chain_break'",
-                [],
-                |row| row.get(0),
-            )
+        // Read through the store's own connection: a second connection left
+        // open here keeps store.db in use, and Windows then refuses to remove
+        // the directory at the end of the test.
+        let recorded: String = store
+            .store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT detail FROM fed_audit WHERE decision = 'audit_chain_break'",
+                    [],
+                    |row| row.get(0),
+                )
+            })
             .unwrap();
         let recorded: serde_json::Value = serde_json::from_str(&recorded).unwrap();
         assert_eq!(recorded["break_row_id"], 2);
