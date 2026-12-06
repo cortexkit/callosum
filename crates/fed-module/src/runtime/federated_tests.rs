@@ -2913,3 +2913,113 @@ async fn an_eviction_end_with_an_unknown_outcome_keeps_the_claim_unusable_until_
     harness.shutdown().await;
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+/// A scope manager with a scripted daemon, a disconnected local dispatch and
+/// one opted-in provider, `stub`, for the claim-eviction tests below.
+async fn eviction_test_manager(
+    tag: &str,
+) -> (
+    Arc<FederatedScopes>,
+    Arc<ScriptedScopeControl>,
+    Arc<ConsumerDispatchShared>,
+    subc_client_rs::test_support::ModuleHarness,
+    PathBuf,
+    Principal,
+) {
+    let (mut scopes, harness, directory) = scope_test_manager(tag).await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    let dispatch = ConsumerDispatchShared::disconnected();
+    let manager = Arc::get_mut(&mut scopes).unwrap();
+    manager.handle = control.clone();
+    manager.dispatch = Arc::downgrade(&dispatch);
+    let provider = Principal::Reserved {
+        module_id: "stub".into(),
+    };
+    manager
+        .providers
+        .write()
+        .unwrap()
+        .insert("stub".into(), opted_in(provider.clone()));
+    (scopes, control, dispatch, harness, directory, provider)
+}
+
+/// Place an attributed tool call for `agent` from `peer` on `stub`.
+async fn place_agent_call(
+    scopes: &Arc<FederatedScopes>,
+    peer: PublicKey,
+    agent: &str,
+    max_claims: usize,
+) -> Result<crate::forwarder::PreparedDispatch, &'static str> {
+    scopes
+        .prepare_claim(
+            peer,
+            "stub",
+            CallSurfaceKind::Tool,
+            subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+            Some(&serde_json::json!({"kind":"agent","agent_id":agent})),
+            None,
+            max_claims,
+            32,
+        )
+        .await
+}
+
+/// A peer at its own claim cap evicts its own idle claim, which frees room
+/// under both caps. Waiting for another peer's eviction cannot lower its own
+/// count, and that eviction may wait out the 30 s provider route-close grace.
+#[tokio::test(start_paused = true)]
+async fn peer_at_its_cap_evicts_its_own_claim_instead_of_waiting_for_another_peers() {
+    let (scopes, control, _dispatch, mut harness, directory, provider) =
+        eviction_test_manager("evict-own-at-stack-cap").await;
+    let full = seed_scope_test_peer(&scopes, &directory);
+    let other = seed_scope_test_peer(&scopes, &directory);
+    for peer in [full, other] {
+        seed_scope_test_base(&scopes, &control, peer, Some(provider.clone())).await;
+    }
+    let old = seed_scope_test_claim(&scopes, &control, full, "old", Some(provider.clone())).await;
+    let draining =
+        seed_scope_test_claim(&scopes, &control, other, "draining", Some(provider.clone())).await;
+    {
+        let mut state = scopes.state.lock().unwrap();
+        // Fill the stack cap with pinned claims of a third device, and give
+        // the other peer an eviction still draining after its caller left.
+        let filler = DeviceKeypair::generate().unwrap().public();
+        let now = tokio::time::Instant::now();
+        while state.bases.len() + state.live_claim_count() < 2048 {
+            let index = state.claims.len();
+            state.claims.insert(
+                (filler, index.to_string()),
+                budget_claim(&format!("filler:{index}"), now, true),
+            );
+        }
+        state.claims[&draining]
+            .activity
+            .ending
+            .store(true, Ordering::SeqCst);
+        state.evictions.push(EvictionSlot {
+            victim: draining.clone(),
+            requester: other,
+            waiter: Weak::new(),
+            completed: None,
+        });
+    }
+    let placed = tokio::time::timeout(
+        Duration::from_secs(5),
+        place_agent_call(&scopes, full, "new", 1),
+    )
+    .await;
+    assert!(
+        matches!(placed, Ok(Ok(_))),
+        "the full peer must evict its own idle claim, not wait for another peer's"
+    );
+    drop(placed);
+    {
+        let state = scopes.state.lock().unwrap();
+        assert!(!state.claims.contains_key(&old));
+        assert_eq!(state.peer_claim_count(full), 1);
+        assert!(state.claims.contains_key(&draining));
+    }
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}

@@ -1540,6 +1540,10 @@ impl FederatedScopes {
             + state.live_claim_count()
             + state.evictions.iter().filter(reserved).count()
             >= 2048;
+        // Another peer's eviction only frees room under the stack cap. A peer
+        // at its own cap needs one of its own claims to end, which frees room
+        // under both caps, so it never waits for another peer's eviction.
+        let peer_at_cap = state.peer_claim_count(peer) >= max_claims;
         if !peer_full && !stack_full {
             if controlled {
                 if let Some(index) = owned {
@@ -1563,6 +1567,7 @@ impl FederatedScopes {
             return Ok(Some(Placement::Wait));
         }
         if stack_full
+            && !peer_at_cap
             && state
                 .evictions
                 .iter()
@@ -1573,8 +1578,8 @@ impl FederatedScopes {
         // A finished slot reserved by another call may be what makes the
         // budget appear full. Let that call place or drop instead of closing
         // another route to make room we already have.
-        if (peer_full && state.peer_claim_count(peer) < max_claims)
-            || (stack_full && state.bases.len() + state.live_claim_count() < 2048)
+        if !peer_at_cap
+            && (peer_full || (stack_full && state.bases.len() + state.live_claim_count() < 2048))
         {
             return Ok(Some(Placement::Wait));
         }
