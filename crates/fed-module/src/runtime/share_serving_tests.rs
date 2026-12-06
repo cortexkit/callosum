@@ -2201,6 +2201,57 @@ async fn share_v2_lifecycle_vectors_match_production() {
 }
 
 #[tokio::test]
+async fn share_v2_declaration_at_lifetime_boundary() {
+    for in_time in [false, true] {
+        let mut h = Harness::new(&[]).await;
+        let (context, session, _events, dispatch) = context_for_module(&mut h, "example-module");
+        share_v2_catalog_for_module(&context, "example-module", Some(64));
+        let mut phone = Phone::open_v2(&context, &h.phone_keypair).await;
+        phone.ready().await;
+        let id = share_id(9650);
+        let header = share_framed_call_header(&id, "example-module").unwrap();
+        let body = share_v2_body(b"photo");
+        let declaration = share_v2_declaration(&header, body.len());
+
+        tokio::time::pause();
+        for _ in 0..299 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            phone.send(&fed_core::session::keepalive_header(None), &[]).await;
+            send_peer_wire_frame(&mut h, fed_core::session::keepalive_header(None), &[]).await;
+        }
+        if in_time {
+            phone.noise.send_chunk(&mut phone.stream, &declaration).await.unwrap();
+            let pool = context.share_slot.credit_pool();
+            timeout(Duration::from_millis(100), async {
+                while pool.available_permits() != SHARE_PEER_BYTES_MAX - body.len() * 2 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }).await.expect("the pre-expiry declaration occupies the share slot");
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        // The lifetime is simulated, but SQLite and the dispatch task work
+        // on wall time. Don't let their deadlines auto-advance while waiting.
+        tokio::time::resume();
+        if in_time {
+            phone.noise.send_chunk(&mut phone.stream, &body).await.unwrap();
+            let result = phone.next().await;
+            assert!(matches!(result.header, FedHeader::ShareResult { kind: ShareResultKind::Response, .. }), "already declared body must finish: {result:?}");
+            assert_eq!(dispatch.dispatched_calls(), 1);
+        } else {
+            // The expiry bye may already have reached the phone; either way
+            // these bytes cannot start another call after the deadline.
+            let wire = encode_frame(&header, &body).unwrap();
+            let _ = phone.noise.send_chunk(&mut phone.stream, &wire).await;
+        }
+        let bye = phone.next().await;
+        assert!(matches!(bye.header, FedHeader::Bye { ref code, .. } if code == BYE_SHARE_EXPIRED), "{bye:?}");
+        assert_eq!(dispatch.dispatched_calls(), usize::from(in_time));
+        drop(session);
+        h.cleanup();
+    }
+}
+
+#[tokio::test]
 async fn share_v2_lifetime_is_300_seconds() {
     let mut h = Harness::new(&[]).await;
     let (context, session, _events, _) = context(&mut h);
