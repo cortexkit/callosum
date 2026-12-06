@@ -820,9 +820,10 @@ impl PeerSession {
                 ),
             )
         } else {
-            Arc::new(RingAdmission::with_tracker(Arc::clone(
-                &self.link.effect_registry,
-            )))
+            Arc::new(RingAdmission::with_ledger(
+                Arc::clone(&self.shared.store),
+                Arc::clone(&self.link.effect_registry),
+            ))
         }
     }
 

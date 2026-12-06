@@ -17,6 +17,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use super::{AdmissionDecision, CallMeta, EffectAdmission};
+use crate::store::{FedStore, LedgerAdmitDecision};
 
 /// Settled-effect memory per peer (fed-wire §8.2): bounded ring, not a ledger.
 pub(super) const SETTLED_RING: usize = 4096;
@@ -689,21 +690,69 @@ impl EffectRegistry {
     }
 }
 
-/// Admission backed by the peer-scoped pure-effect tracker.
+/// Admission for sessions without effects-v1, which carry pure calls only,
+/// deduplicated by the peer-wide registry. Such a session can still carry an
+/// effect id the serving ledger already knows, from a peer that reconnects
+/// without effects-v1 or resends an id, so the ledger is read too: a known id
+/// is refused and never run, and the ledger keeps the only answer for it.
 pub struct RingAdmission {
     pub(super) effect_registry: Arc<EffectRegistry>,
+    /// Absent only in tests that build a session without a store.
+    ledger: Option<Arc<FedStore>>,
 }
 
 impl RingAdmission {
-    /// A ring with its own tracker. Sessions share their peer's tracker
-    /// through [`RingAdmission::with_tracker`]; only tests want a fresh one.
+    /// A ring with its own registry and no ledger. Sessions share their
+    /// peer's registry through [`RingAdmission::with_ledger`]; only tests
+    /// want a fresh one.
     #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self::with_tracker(EffectRegistry::new())
     }
 
+    /// A ring sharing `effect_registry` but reading no ledger, for tests.
+    #[cfg(test)]
     pub(crate) fn with_tracker(effect_registry: Arc<EffectRegistry>) -> Self {
-        Self { effect_registry }
+        Self {
+            effect_registry,
+            ledger: None,
+        }
+    }
+
+    pub(crate) fn with_ledger(store: Arc<FedStore>, effect_registry: Arc<EffectRegistry>) -> Self {
+        Self {
+            effect_registry,
+            ledger: Some(store),
+        }
+    }
+
+    /// The refusal for an effect id the serving ledger knows, if it does.
+    fn ledger_refusal(&self, peer_fp: &str, call: &CallMeta) -> Option<AdmissionDecision> {
+        let store = self.ledger.as_ref()?;
+        match store.ledger_classify_claim(peer_fp, &call.effect, call.on_behalf_of.as_ref(), false)
+        {
+            Ok(LedgerAdmitDecision::Admit) => None,
+            Ok(LedgerAdmitDecision::ClaimMismatch) => Some(AdmissionDecision::Refuse {
+                code: "fed_claim_mismatch",
+                message: "effect claim differs from the original call".into(),
+            }),
+            Ok(_) => Some(AdmissionDecision::Refuse {
+                code: "fed_duplicate_effect",
+                message: "effect id already used".into(),
+            }),
+            Err(error) => {
+                tracing::error!(target: "forwarder", %error, "legacy effect classification failed");
+                Some(Self::unreadable_ledger())
+            }
+        }
+    }
+
+    // Without the ledger's answer the id may belong to a call that ran.
+    fn unreadable_ledger() -> AdmissionDecision {
+        AdmissionDecision::Refuse {
+            code: "fed_dispatch_ambiguous",
+            message: crate::forwarder::INTERNAL_WIRE_MESSAGE.into(),
+        }
     }
 
     /// Whether `effect` is in the settled ring. No I/O.
@@ -726,8 +775,18 @@ impl EffectAdmission for RingAdmission {
         Arc::clone(&self.effect_registry)
     }
 
-    fn admit(&self, _peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
-        self.effect_registry.classify(call, false)
+    fn lookup(&self, peer_fp: &str, call: &CallMeta, _ledgered: bool) -> AdmissionDecision {
+        self.ledger_refusal(peer_fp, call)
+            .unwrap_or(AdmissionDecision::Admit)
+    }
+
+    fn admit(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
+        match self.effect_registry.classify(call, false) {
+            AdmissionDecision::Admit => self
+                .ledger_refusal(peer_fp, call)
+                .unwrap_or(AdmissionDecision::Admit),
+            refusal => refusal,
+        }
     }
 
     fn settle(

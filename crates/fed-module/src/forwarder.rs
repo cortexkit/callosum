@@ -6797,6 +6797,83 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A session without effects-v1 can carry an effect id the serving
+    /// ledger already answers for (its mutating calls are refused, but the
+    /// id itself is the peer's choice). Running it would leave the ledger's
+    /// answer wrong, so the id is refused without dispatch.
+    #[tokio::test]
+    async fn legacy_session_refuses_an_effect_id_the_ledger_knows() {
+        let profile = test_peer();
+        let (store, dir) = temp_store("legacy-ledger-known");
+        let registry = EffectRegistry::new();
+        let budget = ExecutionBudget::new(4);
+        let (ledgered_tx, mut ledgered_rx) = mpsc::channel(4);
+        let ledgered = Forwarder::with_execution_budget(
+            Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+                body: b"recorded".to_vec(),
+                binary: false,
+            })),
+            Arc::new(LedgerAdmission::new(
+                Arc::clone(&store),
+                64,
+                u64::MAX,
+                Arc::clone(&registry),
+            )),
+            Arc::clone(&store),
+            "fp".into(),
+            Arc::clone(&budget),
+            Duration::from_secs(30),
+            true,
+            4096,
+            ledgered_tx,
+        );
+        ledgered
+            .on_call(
+                &profile.peers[0],
+                effects_call(1, "stub", "stub_echo", true),
+            )
+            .await;
+        assert_eq!(
+            recv_frame(&mut ledgered_rx, "ledgered response").await.body,
+            b"recorded"
+        );
+
+        let legacy_dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"ran again".to_vec(),
+            binary: false,
+        }));
+        let (legacy_tx, mut legacy_rx) = mpsc::channel(4);
+        let legacy = Forwarder::with_execution_budget(
+            Arc::clone(&legacy_dispatch),
+            Arc::new(RingAdmission::with_ledger(Arc::clone(&store), registry)),
+            Arc::clone(&store),
+            "fp".into(),
+            budget,
+            Duration::from_secs(30),
+            false,
+            4096,
+            legacy_tx,
+        );
+        legacy
+            .on_call(&profile.peers[0], call(1, "stub", "stub_echo"))
+            .await;
+        assert_eq!(
+            error_code(&recv_frame(&mut legacy_rx, "legacy copy").await),
+            "fed_duplicate_effect"
+        );
+        assert_eq!(legacy_dispatch.calls.load(Ordering::SeqCst), 0);
+        legacy
+            .on_call(&profile.peers[0], call(2, "stub", "stub_echo"))
+            .await;
+        assert_eq!(
+            recv_frame(&mut legacy_rx, "unknown id still runs")
+                .await
+                .body,
+            b"ran again"
+        );
+        drop_forwarder_test_store(store, dir, (ledgered, legacy)).await;
+    }
+
     #[tokio::test]
     async fn stale_pure_tool_is_refused_without_dispatch() {
         let profile = test_peer();
