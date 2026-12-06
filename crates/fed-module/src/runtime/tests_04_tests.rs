@@ -1931,9 +1931,17 @@
             .unwrap(),
         );
         let roster = RosterAuthority::new();
-        let reload =
-            || roster.set_restore_unconfirmed(store.trust_restore_unconfirmed_keys().unwrap());
+        let reload = || {
+            roster.set_restore_unconfirmed(store.trust_restore_unconfirmed_keys().unwrap());
+        };
         reload();
+        // A snapshot releases only when it is bound to this computer's account.
+        store
+            .qr_select_vault_credential(true, fed_core::time::now_ms())
+            .unwrap();
+        let binding = crate::store::enrollment_cli_account_binding(&root.join("store.db"))
+            .unwrap()
+            .expect("the restored enrollment binds an account");
         let local_membership = LocalMembershipAuthority::new();
         local_membership.publish_entry(RosterEntry::local(LocalTrust::Verified, 0));
         let router = AcceptRouter::new_with_roster(
@@ -1955,7 +1963,7 @@
         );
 
         store
-            .rdv_apply_authoritative_registry_snapshot(&[(y.public(), &[], None, None, false)], 1)
+            .trust_restore_release_listed(Some(&binding), &[y.public()])
             .unwrap();
         reload();
         for _ in 0..3 {
@@ -1966,13 +1974,7 @@
         assert_eq!(y_rx.len(), 1, "a device the snapshot lists is admitted");
 
         store
-            .rdv_apply_authoritative_registry_snapshot(
-                &[
-                    (x.public(), &[], None, None, false),
-                    (y.public(), &[], None, None, false),
-                ],
-                2,
-            )
+            .trust_restore_release_listed(Some(&binding), &[x.public(), y.public()])
             .unwrap();
         reload();
         route_authenticated_connection_for_test(&router, &x).await;

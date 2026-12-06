@@ -1875,16 +1875,17 @@ pub(super) fn import_trust_document_with_clock(
         // trusted, because account removals are delivered once and this store
         // has forgotten the ones it received. Every restored device therefore
         // waits for a signed registry snapshot to list it, or for a new
-        // pairing. A store with no account enrollment gets no snapshot and no
-        // account removals, so it gets no hold.
-        if super::enrollment::account_binding(&transaction)?.is_some() {
-            transaction.execute(
-                "INSERT OR IGNORE INTO trust_restore_unconfirmed (peer_pubkey_hex, restored_at_ms)
-                 SELECT peer_pubkey_hex, ?1 FROM roster
-                 UNION SELECT public_key_hex, ?1 FROM paired_devices",
-                [imported_at],
-            )?;
-        }
+        // pairing. Every device is marked whatever the backup's enrollment
+        // state: an older backup carries its account only in a credential
+        // file that the daemon reads after the import. A daemon that finds
+        // this computer is not signed in to any account releases the marks at
+        // startup (`trust_restore_release_when_not_signed_in`).
+        transaction.execute(
+            "INSERT OR IGNORE INTO trust_restore_unconfirmed (peer_pubkey_hex, restored_at_ms)
+             SELECT peer_pubkey_hex, ?1 FROM roster
+             UNION SELECT public_key_hex, ?1 FROM paired_devices",
+            [imported_at],
+        )?;
         // Imported trust history is not a verified live account snapshot.
         transaction.execute("DELETE FROM rdv_registry_approval_keys", [])?;
         let ledger_epoch = uuid::Uuid::new_v4().to_string();
@@ -1989,21 +1990,6 @@ fn check_trust_tables_empty_conn(conn: &rusqlite::Connection) -> rusqlite::Resul
     }
 }
 
-/// Release restored devices a signed account registry snapshot lists, in the
-/// snapshot's own transaction. See `trust_restore_unconfirmed` in the
-/// migrations.
-pub(super) fn release_restored_devices_tx(
-    conn: &rusqlite::Connection,
-    listed: &[PublicKey],
-) -> rusqlite::Result<()> {
-    let mut release =
-        conn.prepare_cached("DELETE FROM trust_restore_unconfirmed WHERE peer_pubkey_hex = ?1")?;
-    for key in listed {
-        release.execute([key.to_hex()])?;
-    }
-    Ok(())
-}
-
 /// Release a restored device the person has just paired again, in the
 /// pairing's own transaction.
 pub(super) fn release_repaired_device_tx(
@@ -2017,9 +2003,20 @@ pub(super) fn release_repaired_device_tx(
     Ok(())
 }
 
+/// Whether this computer is signed in to an account, as far as startup can
+/// tell. Only `NotSignedIn` releases restored devices: no account can remove
+/// a device from a computer that is not signed in to one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccountPresence {
+    SignedIn,
+    /// Rendezvous is off in the settings, or no device sign-in is recorded.
+    NotSignedIn,
+    /// The sign-in could not be read (for example the vault did not answer).
+    Unknown,
+}
+
 impl FedStore {
-    /// Record `peer` as restored and unconfirmed, as an import into an
-    /// account-enrolled store does.
+    /// Record `peer` as restored and unconfirmed, as a trust import does.
     #[cfg(test)]
     pub(crate) fn hold_restored_device_for_test(&self, peer: PublicKey) {
         self.store
@@ -2048,6 +2045,72 @@ impl FedStore {
                 .iter()
                 .filter_map(|key| PublicKey::from_hex(key).ok())
                 .collect())
+        })
+    }
+
+    /// At startup, release every restored device when this computer is
+    /// definitely not signed in to an account, logging each one once, and
+    /// return the devices still held. An `Unknown` presence releases nothing.
+    pub fn trust_restore_release_when_not_signed_in(
+        &self,
+        presence: AccountPresence,
+    ) -> Result<std::collections::HashSet<PublicKey>, StoreError> {
+        if presence != AccountPresence::NotSignedIn {
+            return self.trust_restore_unconfirmed_keys();
+        }
+        let released = with_write_transaction(self, |tx| {
+            let mut rows = tx.prepare("DELETE FROM trust_restore_unconfirmed RETURNING peer_pubkey_hex")?;
+            let released = rows
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>();
+            released
+        })?;
+        for key in released {
+            tracing::warn!(target: "store",
+                "released restored device {}: this computer is not signed in to an account, \
+                 so no account can have removed it",
+                trust_row_fingerprint(&key)
+            );
+        }
+        Ok(std::collections::HashSet::new())
+    }
+
+    /// Release the restored devices a signed account registry snapshot
+    /// lists, and return them. It releases nothing unless the snapshot's
+    /// account binding is the one this store is signed in to, the same check
+    /// `pairing::snapshot` makes before it stores the account's device list.
+    /// Every listed key counts, including one whose row the client could not
+    /// accept, and the release does not depend on the rest of the snapshot
+    /// being stored.
+    pub(crate) fn trust_restore_release_listed(
+        &self,
+        binding: Option<&str>,
+        listed: &[PublicKey],
+    ) -> Result<Vec<PublicKey>, StoreError> {
+        // Almost every snapshot finds nothing held, and it then costs one read
+        // and no write transaction.
+        let held = self.trust_restore_unconfirmed_keys()?;
+        let candidates: Vec<PublicKey> = listed
+            .iter()
+            .filter(|key| held.contains(*key))
+            .copied()
+            .collect();
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        with_write_transaction(self, |tx| {
+            if !super::pairing::binding_matches(tx, binding)? {
+                return Ok(Vec::new());
+            }
+            let mut release = tx
+                .prepare_cached("DELETE FROM trust_restore_unconfirmed WHERE peer_pubkey_hex = ?1")?;
+            let mut released = Vec::new();
+            for key in candidates {
+                if release.execute([key.to_hex()])? > 0 {
+                    released.push(key);
+                }
+            }
+            Ok(released)
         })
     }
 }

@@ -1041,10 +1041,22 @@ async fn run_module(
     .map_err(|e| format!("pairing restart recovery: {e}"))?;
     // Devices a trust import restored stay refused until a signed account
     // registry snapshot lists them or they are paired again; load them before
-    // any peer can dial or be accepted.
+    // any peer can dial or be accepted. A computer that is definitely not
+    // signed in to an account gets no such snapshot and no account removals,
+    // so its restored devices are released here instead. A sign-in that
+    // cannot be read (the vault did not answer) keeps them held.
     let restore_store = store.clone();
+    let presence = if profile.rendezvous.is_none() {
+        fed_module::store::AccountPresence::NotSignedIn
+    } else {
+        match secrets.sign_in_recorded() {
+            Ok(true) => fed_module::store::AccountPresence::SignedIn,
+            Ok(false) => fed_module::store::AccountPresence::NotSignedIn,
+            Err(_) => fed_module::store::AccountPresence::Unknown,
+        }
+    };
     let restore_unconfirmed = run_blocking("restored device hold", move || {
-        restore_store.trust_restore_unconfirmed_keys()
+        restore_store.trust_restore_release_when_not_signed_in(presence)
     })
     .await
     .map_err(|e| e.to_string())?

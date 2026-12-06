@@ -378,6 +378,15 @@ impl SecretSource {
         });
     }
 
+    /// Whether a device sign-in is recorded: `Ok(false)` only when this
+    /// computer has never signed in. A sign-in whose secret cannot be read
+    /// (a missing token after a sign-in, or a vault that does not answer)
+    /// is an error, not "not signed in".
+    pub fn sign_in_recorded(&self) -> Result<bool, String> {
+        self.optional_authentication_credential()
+            .map(|credential| credential.is_some())
+    }
+
     pub(crate) fn optional_authentication_credential(
         &self,
     ) -> Result<Option<RendezvousCredential>, String> {

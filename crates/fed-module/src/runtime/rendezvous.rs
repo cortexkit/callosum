@@ -1564,12 +1564,17 @@ impl RendezvousRuntime {
                 entry.device_class == Some(crate::roster::DeviceClass::Phone)
                     && entry.effective_verified()
                     && !self.router.transiently_tombstoned(*key)
+                    && !self.shared.roster.restore_unconfirmed(*key)
             })
             .map(|(key, _)| *key)
             .collect();
         let durable = self.durable_tombstones_failing_closed(&candidates);
+        // A device restored from a backup and not yet confirmed by the
+        // account gets no pushes, as it gets no sessions.
         Ok(select_push_targets(entries, &self.shared.profile, |key| {
-            self.router.transiently_tombstoned(key) || durable.get(&key).copied().unwrap_or(true)
+            self.router.transiently_tombstoned(key)
+                || self.shared.roster.restore_unconfirmed(key)
+                || durable.get(&key).copied().unwrap_or(true)
         }))
     }
 
@@ -2803,6 +2808,10 @@ impl RendezvousRuntime {
             .collect::<HashMap<_, _>>();
         let retained = retained.clone();
         let runtime = self.clone();
+        // A signed snapshot releases every restored device it lists, retained
+        // rows included, whether or not the rest of it can be stored.
+        self.release_restored_devices(binding.clone(), present.iter().copied().collect())
+            .await;
         let publication = self.run_registry_publication(None, "registry snapshot publication", move |store| {
         let _lifecycle = lifecycle;
         let mut standing_changed = false;
@@ -2846,11 +2855,6 @@ impl RendezvousRuntime {
         let withdrawals = {
             if !persisted {
                 return (false, Vec::new(), _lifecycle, standing_changed);
-            }
-            // The committed snapshot released every restored device it lists;
-            // on a read error the hold stays, which only refuses longer.
-            if let Ok(restored) = store.trust_restore_unconfirmed_keys() {
-                runtime.shared.roster.set_restore_unconfirmed(restored);
             }
             {
                 let mut previous = runtime.registry_rows.lock().unwrap_or_else(|p| p.into_inner());
@@ -4177,10 +4181,13 @@ impl RendezvousRuntime {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(DEFAULT_KEEPALIVE_MS));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // A pairing in this process releases a restored device at once.
+            let mut pairing = runtime.shared.store.management_signals.subscribe_pairing();
             loop {
                 tokio::select! {
                     () = runtime.shared.shutdown.cancelled() => return,
                     _ = tick.tick() => runtime.refresh_roster_from_store().await,
+                    Ok(()) = pairing.changed() => runtime.reload_restore_holds().await,
                 }
             }
         })
@@ -4366,9 +4373,6 @@ impl RendezvousRuntime {
         let refreshed = run_supervised_blocking(&self.shared, "roster batch refresh", move || {
             let loaded = runtime.shared.roster.entries();
             let entries = runtime.shared.store.roster_entries()?;
-            // A pairing made by another process releases a restored device.
-            let restored = runtime.shared.store.trust_restore_unconfirmed_keys()?;
-            runtime.shared.roster.set_restore_unconfirmed(restored);
             let durable_pubkeys = entries
                 .iter()
                 .map(|(pubkey, _)| *pubkey)
@@ -4398,6 +4402,52 @@ impl RendezvousRuntime {
             self.withdraw_missing_roster_entry(pubkey, current).await;
         }
         let _ = self.refresh_federated_scopes(None).await;
+        // A pairing made by another process releases a restored device.
+        self.reload_restore_holds().await;
+    }
+
+    /// Release the restored devices a signed snapshot bound to `binding`
+    /// lists (see `FedStore::trust_restore_release_listed`).
+    async fn release_restored_devices(&self, binding: Option<String>, listed: Vec<PublicKey>) {
+        let store = Arc::clone(&self.shared.store);
+        match run_blocking("restored device release", move || {
+            store.trust_restore_release_listed(binding.as_deref(), &listed)
+        })
+        .await
+        {
+            Ok(Ok(released)) if released.is_empty() => {}
+            Ok(Ok(_)) => self.reload_restore_holds().await,
+            Ok(Err(error)) => {
+                tracing::warn!(target: "runtime", "could not release restored devices: {error}")
+            }
+            Err(error) => {
+                tracing::warn!(target: "runtime", "restored device release task failed: {error}")
+            }
+        }
+    }
+
+    /// Reload the restored-device hold from the store and wake the dialer of
+    /// every device it no longer holds. On a read error the hold stays, which
+    /// only refuses longer.
+    pub(crate) async fn reload_restore_holds(&self) {
+        let store = Arc::clone(&self.shared.store);
+        let Ok(Ok(held)) =
+            run_blocking("restored device hold", move || store.trust_restore_unconfirmed_keys())
+                .await
+        else {
+            return;
+        };
+        let released = self.shared.roster.set_restore_unconfirmed(held);
+        let controls = {
+            let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+            released
+                .iter()
+                .filter_map(|key| peers.get(key).map(|entry| entry.control.clone()))
+                .collect::<Vec<_>>()
+        };
+        for control in controls {
+            control.send_terminal(PeerControl::CandidatesRefreshed);
+        }
     }
 
     /// Enforce a rendezvous tombstone and try to store it durably.

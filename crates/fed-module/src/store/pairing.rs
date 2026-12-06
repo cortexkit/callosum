@@ -37,6 +37,19 @@ pub(super) fn bound(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
     Ok(stored.is_some() && stored == selected)
 }
 
+/// Whether a signed account device list bound to `binding` belongs to the
+/// account of this computer's selected credential. A list with no binding
+/// never does.
+pub(super) fn binding_matches(
+    conn: &rusqlite::Connection,
+    binding: Option<&str>,
+) -> rusqlite::Result<bool> {
+    let Some(binding) = binding else {
+        return Ok(false);
+    };
+    Ok(selected_binding(conn)?.as_deref() == Some(binding))
+}
+
 fn invalidate(tx: &rusqlite::Transaction<'_>, now: u64) -> rusqlite::Result<()> {
     if !bound(tx)? {
         expire(tx, now, true)?;
@@ -55,8 +68,10 @@ pub(super) fn snapshot(
     binding: Option<&str>,
 ) -> rusqlite::Result<()> {
     invalidate(tx, crate::qr_pairing::now_ms())?;
-    let selected = selected_binding(tx)?;
-    let Some(binding) = binding.filter(|binding| selected.as_deref() == Some(*binding)) else {
+    if !binding_matches(tx, binding)? {
+        return Ok(());
+    }
+    let Some(binding) = binding else {
         return Ok(());
     };
     tx.execute("INSERT INTO qr_account_snapshot VALUES (1, ?1) ON CONFLICT(id) DO UPDATE SET binding = excluded.binding", [binding])?;

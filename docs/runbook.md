@@ -1077,20 +1077,23 @@ the import reapplies are the retirements and unpairings recorded in
 The account tells each computer about a removed device once, and the computer
 forgets the notice after acknowledging it. A store restored from an older
 backup therefore does not know about devices removed from the account since.
-So when the restored store is enrolled in an account, every device the import
-restored, of any type, is refused new connections until either:
+So every device the import restored, of any type, is refused new connections
+and gets no pushes until either:
 
 - the computer connects to the account and receives its signed list of the
-  account's devices, and that list includes the device, or
+  account's devices, bound to this computer's account, and that list includes
+  the device, or
 - you pair the device again.
 
 A device missing from the account's list stays refused, across restarts. In
 health its tunnel shows `closed:restore_unconfirmed`, and the log names it once
 per daemon start. Phones and desktop apps that are not in the account's device
-list need to be paired again after a restore. A store with no account
-enrollment receives no such list and no removals, so its restored devices are
-not held.
-
+list, and computers that belong to another account or to none, need to be
+paired again after a restore. When the daemon starts on a computer that is
+definitely not signed in to an account (rendezvous is off in its settings, or
+no device sign-in is recorded), no account can have removed anything from it,
+so it releases every restored device and logs each one. A sign-in it cannot
+read, for example because the vault does not answer, keeps the devices held.
 ## Local prefrontal integration
 
 The daemon catalog must register the prefrontal module as `prefrontal`.

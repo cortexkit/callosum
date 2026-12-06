@@ -474,7 +474,6 @@ impl FedStore {
         let present = rows.iter().map(|(pubkey, ..)| *pubkey).collect::<Vec<_>>();
         with_registry_write_transaction(self, None, |tx| {
             pairing::snapshot(tx, rows, names, binding)?;
-            super::trust::release_restored_devices_tx(tx, &present)?;
             let own_name = own
                 .filter(|own| present.contains(own))
                 .and_then(|own| names.iter().find(|(key, _)| *key == own).copied());

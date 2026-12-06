@@ -594,17 +594,13 @@ impl RosterAuthority {
         }
     }
 
-    /// Replace the restored-device hold with the store's current set.
-    pub fn set_restore_unconfirmed(&self, keys: HashSet<PublicKey>) {
-        *self.lock_restore().0 = keys;
-    }
-
-    /// Release devices a signed registry snapshot just listed.
-    pub fn release_restore_unconfirmed<'a>(&self, keys: impl IntoIterator<Item = &'a PublicKey>) {
+    /// Replace the restored-device hold with the store's current set and
+    /// return the devices it no longer holds, so their dialers can be woken.
+    pub fn set_restore_unconfirmed(&self, keys: HashSet<PublicKey>) -> Vec<PublicKey> {
         let (mut held, _) = self.lock_restore();
-        for key in keys {
-            held.remove(key);
-        }
+        let released = held.difference(&keys).copied().collect();
+        *held = keys;
+        released
     }
 
     /// Whether `peer` was restored by a trust import and is still waiting for

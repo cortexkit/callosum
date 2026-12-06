@@ -161,6 +161,28 @@ async fn push_targets_read_checks_tombstones_in_one_checkout_and_fails_closed_pe
     node.stop();
 }
 
+/// A phone restored from a backup and not yet confirmed by the account gets
+/// no pushes, as it gets no sessions.
+#[tokio::test]
+async fn push_targets_read_skips_restored_devices_still_held() {
+    let phones: Vec<PublicKey> = (0..2)
+        .map(|_| DeviceKeypair::generate().unwrap().public())
+        .collect();
+    let node = node_with_phones("push-targets-restore-hold", &phones, &[]);
+    node.shared
+        .roster
+        .set_restore_unconfirmed(std::collections::HashSet::from([phones[0]]));
+    let targets = node.runtime.push_targets_read().unwrap();
+    assert_eq!(
+        targets
+            .iter()
+            .map(|target| target.public_key)
+            .collect::<Vec<_>>(),
+        vec![phones[1]]
+    );
+    node.stop();
+}
+
 #[tokio::test]
 async fn devices_read_checks_tombstones_in_one_checkout() {
     let peers: Vec<PublicKey> = (0..3)

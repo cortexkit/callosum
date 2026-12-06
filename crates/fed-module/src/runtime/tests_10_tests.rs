@@ -203,9 +203,11 @@
             .unwrap());
         harness.cleanup();
     }
-    /// Once a registry snapshot is committed, the daemon's in-memory hold on
-    /// restored devices follows the store: a device the snapshot lists is
-    /// released at once, and one it omits stays refused new sessions.
+    /// A signed snapshot releases every restored device it lists, including a
+    /// device whose row the client could not accept (`retained`), but only
+    /// when it is bound to this computer's account. The daemon's in-memory
+    /// hold follows at once, the released device's dialer is woken, and a
+    /// device the snapshot omits stays refused new sessions.
     #[cfg(test)]
     #[tokio::test]
     async fn a_committed_registry_snapshot_releases_listed_restored_devices() {
@@ -213,6 +215,21 @@
         let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
         let peer = Arc::clone(&session.peer);
         let shared = Arc::clone(&session.shared);
+        let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("restore-hold", [9; 32]).pin();
+        shared
+            .store
+            .set_enrollment_field("account_id", &serde_json::json!("account-restore"))
+            .unwrap();
+        shared
+            .store
+            .set_enrollment_field("account_signing_key", &serde_json::json!(pin))
+            .unwrap();
+        shared
+            .store
+            .qr_select_vault_credential(true, unix_now_ms())
+            .unwrap();
+        let binding =
+            cortexkit_fed_client::control::account_binding_for_pin("account-restore", &pin);
         let omitted = DeviceKeypair::generate().unwrap().public();
         for key in [peer.public_key, omitted] {
             shared.store.hold_restored_device_for_test(key);
@@ -222,7 +239,7 @@
             .set_restore_unconfirmed(shared.store.trust_restore_unconfirmed_keys().unwrap());
         // The roster row's content does not matter here; only the hold does.
         let entry = RosterEntry::local(LocalTrust::Verified, 1);
-        let (control_tx, _control_rx) = mpsc::channel(1);
+        let (control_tx, mut control_rx) = mpsc::channel(4);
         let snapshot_runtime = snapshot_runtime_for_test(
             Arc::clone(&shared),
             &peer,
@@ -232,17 +249,29 @@
         assert!(!shared
             .roster
             .org_session_admission_fresh(peer.public_key, &entry, unix_now_ms()));
+        let retained = std::collections::HashSet::from([peer.public_key]);
 
-        assert!(
+        // A snapshot bound to no account, or another one, releases nothing.
+        for wrong in [None, Some("another-account".to_string())] {
             snapshot_runtime
-                .apply_registry_snapshot(&[snapshot_registry_row(peer.public_key)], 1)
-                .await
-        );
+                .apply_registry_snapshot_retaining(&[], 1, wrong, &retained)
+                .await;
+            assert!(shared.roster.restore_unconfirmed(peer.public_key));
+        }
+
+        snapshot_runtime
+            .apply_registry_snapshot_retaining(&[], 2, Some(binding), &retained)
+            .await;
         assert!(!shared.roster.restore_unconfirmed(peer.public_key));
         assert!(shared.roster.restore_unconfirmed(omitted));
         assert!(shared
             .roster
             .org_session_admission_fresh(peer.public_key, &entry, unix_now_ms()));
+        let mut woken = false;
+        while let Ok(command) = control_rx.try_recv() {
+            woken |= matches!(command, PeerControl::CandidatesRefreshed);
+        }
+        assert!(woken, "the released device's dialer is woken");
         harness.cleanup();
     }
     #[cfg(test)]

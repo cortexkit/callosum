@@ -1126,9 +1126,27 @@ fn restored_devices_wait_for_the_account_registry_or_a_new_pairing() {
         "every restored device row is held, whatever its class or roster state"
     );
 
+    // A snapshot for another account, or one with no account binding,
+    // releases nothing; one for this computer's account releases exactly the
+    // keys it lists, whether or not they are in its stored rows.
     restored
-        .rdv_apply_authoritative_registry_snapshot(&[(y, &[], None, None, false)], 1)
+        .qr_select_vault_credential(true, fed_core::time::now_ms())
         .unwrap();
+    let binding = enrollment_cli_account_binding(&target.join("store.db"))
+        .unwrap()
+        .expect("the restored enrollment binds an account");
+    for wrong in [None, Some("another-account")] {
+        assert!(restored
+            .trust_restore_release_listed(wrong, &[x, y, configured])
+            .unwrap()
+            .is_empty());
+    }
+    assert_eq!(
+        restored
+            .trust_restore_release_listed(Some(&binding), &[y])
+            .unwrap(),
+        vec![y]
+    );
     assert_eq!(
         restored.trust_restore_unconfirmed_keys().unwrap(),
         std::collections::HashSet::from([x, configured]),
@@ -1154,10 +1172,12 @@ fn restored_devices_wait_for_the_account_registry_or_a_new_pairing() {
     }
 }
 
-/// A store with no account enrollment receives no registry snapshot and no
-/// account removals, so an import into it holds nothing.
+/// An import marks every restored device even when the backup records no
+/// account enrollment: an older backup keeps its account only in a
+/// credential file the daemon reads after the import. Startup then releases
+/// the marks only when the computer is definitely not signed in.
 #[test]
-fn an_import_without_account_enrollment_holds_no_device() {
+fn an_import_without_account_enrollment_still_marks_every_device() {
     let source = temp_dir("restore-hold-unenrolled-source");
     let store = FedStore::open(&descriptor(&source)).unwrap();
     let peer = DeviceKeypair::generate().unwrap().public();
@@ -1169,6 +1189,22 @@ fn an_import_without_account_enrollment_holds_no_device() {
     let target = temp_dir("restore-hold-unenrolled-target");
     import_trust_document(&backup.bytes, &target, None).unwrap();
     let restored = FedStore::open(&descriptor(&target)).unwrap();
+    let held = std::collections::HashSet::from([peer]);
+    assert_eq!(restored.trust_restore_unconfirmed_keys().unwrap(), held);
+
+    for kept in [AccountPresence::SignedIn, AccountPresence::Unknown] {
+        assert_eq!(
+            restored
+                .trust_restore_release_when_not_signed_in(kept)
+                .unwrap(),
+            held,
+            "{kept:?} keeps the hold"
+        );
+    }
+    assert!(restored
+        .trust_restore_release_when_not_signed_in(AccountPresence::NotSignedIn)
+        .unwrap()
+        .is_empty());
     assert!(restored.trust_restore_unconfirmed_keys().unwrap().is_empty());
     drop(restored);
     for path in [source, target] {
