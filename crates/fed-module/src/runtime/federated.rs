@@ -618,6 +618,15 @@ struct ClaimRoute {
 }
 
 impl ClaimRoute {
+    fn build_class_key(&self) -> crate::subc::RouteBuildClassKey {
+        crate::subc::RouteBuildClassKey::for_provider(
+            &self.module,
+            self.surface,
+            &self.identity,
+            self.selector.as_ref(),
+        )
+    }
+
     fn is_open(&self) -> bool {
         self.closed_at.is_none() && self.close_task.is_none()
     }
@@ -1636,13 +1645,54 @@ impl FederatedScopes {
                 closed = true;
             }
         }
-        state
-            .routes
-            .retain(|route| !route.close_time().is_some_and(release_after_close));
+        self.release_expired_routes(state);
         if closed || state.routes.len() != before {
             self.route_changed.notify_waiters();
         }
         Ok(())
+    }
+
+    fn release_expired_routes(&self, state: &mut ScopeState) {
+        let now = tokio::time::Instant::now();
+        let expired = |route: &ClaimRoute| {
+            route
+                .close_time()
+                .is_some_and(|at| release_after_close(now, at))
+        };
+        let keys: HashSet<_> = state
+            .routes
+            .iter()
+            .filter(|route| expired(route))
+            .map(ClaimRoute::build_class_key)
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        let closing = self
+            .dispatch
+            .upgrade()
+            .map(|dispatch| {
+                let retained = state
+                    .routes
+                    .iter()
+                    .filter(|route| !expired(route))
+                    .map(ClaimRoute::build_class_key)
+                    .collect();
+                dispatch.forget_expired_route_build_classes(keys, &retained)
+            })
+            .unwrap_or_default();
+        state.routes.retain_mut(|route| {
+            if !expired(route) {
+                return true;
+            }
+            if !closing.is_empty() {
+                if let Some(task) = closing.get(&route.build_class_key()) {
+                    route.close_task = Some(Arc::clone(task));
+                    return true;
+                }
+            }
+            false
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2878,10 +2928,10 @@ impl FederatedScopes {
     }
 }
 
-fn release_after_close(closed_at: tokio::time::Instant) -> bool {
+fn release_after_close(now: tokio::time::Instant, closed_at: tokio::time::Instant) -> bool {
     // The daemon's LATE_MODULE_GOODBYE_DEADLINE (DEFAULT_DRAIN_TIMEOUT)
     // bounds delivery of GOODBYE to a provider with a full writer queue.
-    closed_at.elapsed() >= PROVIDER_ROUTE_CLOSE_GRACE
+    now.saturating_duration_since(closed_at) >= PROVIDER_ROUTE_CLOSE_GRACE
 }
 
 fn federated_class(class: Option<DeviceClass>) -> FederatedPeerClass {

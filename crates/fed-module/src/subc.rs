@@ -10,7 +10,7 @@
 //!   `SubcConsumer` with the profile-authored BindIdentity (§8.4).
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
     sync::Arc,
     time::Duration,
@@ -1753,7 +1753,7 @@ fn is_route_ending_notice(op: &str) -> bool {
 /// managed-route key over the same route, which carries the same fields
 /// (plus the process-constant project root) but not the class.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct RouteBuildClassKey {
+pub(crate) struct RouteBuildClassKey {
     harness: String,
     session: String,
     target: String,
@@ -1762,6 +1762,40 @@ struct RouteBuildClassKey {
     /// selector so [`ConsumerDispatchShared::forget_route_build_classes`] can
     /// tell which entries belong to a scope that has ended.
     scope_epoch: Option<(String, Option<u64>)>,
+}
+
+impl RouteBuildClassKey {
+    fn new(
+        target: &RouteTarget,
+        identity: &BindIdentity,
+        scope: Option<&subc_protocol::scope::ScopeSelector>,
+    ) -> Self {
+        Self {
+            harness: identity.harness.clone(),
+            session: identity.session.clone(),
+            target: route_target_label(target),
+            scope: scope
+                .map(|scope| serde_json::to_string(scope).expect("scope selector serializes")),
+            scope_epoch: scope.map(|scope| (scope.scope_ref.clone(), scope.scope_epoch)),
+        }
+    }
+
+    pub(crate) fn for_provider(
+        module: &str,
+        surface: CallSurfaceKind,
+        identity: &BindIdentity,
+        scope: Option<&subc_protocol::scope::ScopeSelector>,
+    ) -> Self {
+        let target = match surface {
+            CallSurfaceKind::Tool => RouteTarget::ToolProvider {
+                module_id: module.into(),
+            },
+            CallSurfaceKind::Management => RouteTarget::ManagementSurface {
+                module_id: module.into(),
+            },
+        };
+        Self::new(&target, identity, scope)
+    }
 }
 
 /// The managed-route label of one call target, so calls and watches to the
@@ -1959,14 +1993,7 @@ impl ConsumerDispatchShared {
         identity: &BindIdentity,
         scope: Option<&subc_protocol::scope::ScopeSelector>,
     ) {
-        let key = RouteBuildClassKey {
-            harness: identity.harness.clone(),
-            session: identity.session.clone(),
-            target: route_target_label(target),
-            scope: scope
-                .map(|scope| serde_json::to_string(scope).expect("scope selector serializes")),
-            scope_epoch: scope.map(|scope| (scope.scope_ref.clone(), scope.scope_epoch)),
-        };
+        let key = RouteBuildClassKey::new(target, identity, scope);
         loop {
             let (closing, previous, start) = {
                 let mut classes = self
@@ -2034,8 +2061,8 @@ impl ConsumerDispatchShared {
     /// device's base scope gets a new epoch, so a record whose scope ended can never be
     /// looked up again; without this the map would grow by one entry per
     /// claim scope for the life of the process. `live` answers whether a
-    /// scope reference at an epoch is still current. Unscoped routes are
-    /// kept: their keys are bounded by the sessions and modules in use.
+    /// scope reference at an epoch is still current. Unscoped routes instead
+    /// lose their build-class record when no open or draining channel uses the bind key.
     pub(crate) fn forget_route_build_classes(&self, live: impl Fn(&str, Option<u64>) -> bool) {
         self.route_build_classes
             .lock()
@@ -2045,6 +2072,36 @@ impl ConsumerDispatchShared {
                     .as_ref()
                     .is_none_or(|(scope_ref, epoch)| live(scope_ref, *epoch))
             });
+    }
+
+    /// Forget a bind's class once no open or draining channel uses its key.
+    /// A class change may already be closing that same bind: return its task
+    /// so the channel still counts against its route limit until the close
+    /// returns and the provider has had time to receive its GOODBYE.
+    pub(crate) fn forget_expired_route_build_classes(
+        &self,
+        expired: HashSet<RouteBuildClassKey>,
+        retained: &HashSet<RouteBuildClassKey>,
+    ) -> HashMap<RouteBuildClassKey, Arc<RouteCloseTask>> {
+        let mut classes = self
+            .route_build_classes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut closing = HashMap::new();
+        for key in expired {
+            if retained.contains(&key) {
+                continue;
+            }
+            match classes.get(&key).and_then(|state| state.closing.as_ref()) {
+                Some(task) if !task.is_finished() => {
+                    closing.insert(key, Arc::clone(task));
+                }
+                _ => {
+                    classes.remove(&key);
+                }
+            }
+        }
+        closing
     }
 
     #[cfg(test)]

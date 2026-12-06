@@ -523,9 +523,9 @@ async fn claims_route_credit_counts_binding_and_draining_until_provider_close_bo
         "draining routes keep their credit"
     );
     tokio::time::advance(Duration::from_secs(29)).await;
-    assert!(!release_after_close(now));
+    assert!(!release_after_close(tokio::time::Instant::now(), now));
     tokio::time::advance(Duration::from_secs(1)).await;
-    assert!(release_after_close(now));
+    assert!(release_after_close(tokio::time::Instant::now(), now));
 }
 
 #[tokio::test(start_paused = true)]
@@ -2173,6 +2173,101 @@ async fn ended_claim_scope_forgets_its_route_build_class_records() {
             dispatch.route_build_class_count(),
             1,
             "only the live base scope's build class may remain after {agent} ended"
+        );
+    }
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_routes_forget_build_classes_without_ending_the_scope() {
+    let (mut scopes, mut harness, directory) = scope_test_manager("route-build-class-expiry").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    let dispatch = ConsumerDispatchShared::disconnected();
+    let manager = Arc::get_mut(&mut scopes).unwrap();
+    manager.handle = control.clone();
+    manager.dispatch = Arc::downgrade(&dispatch);
+    let peer = seed_scope_test_peer(&scopes, &directory);
+    seed_scope_test_base(&scopes, &control, peer, None).await;
+    let base = {
+        let state = scopes.state.lock().unwrap();
+        let record = &state.bases[&peer].record;
+        ScopeSelector::new(
+            scopes.owner.clone(),
+            &record.scope_ref,
+            Some(record.scope_epoch),
+        )
+    };
+    let identity = subc_protocol::BindIdentity::new("fed-computer:peer", "fed");
+    for (module, selector) in [("scoped", Some(base)), ("legacy", None)] {
+        let target = subc_protocol::RouteTarget::ToolProvider {
+            module_id: module.into(),
+        };
+        dispatch
+            .rebind_route_for_build_class(&target, &identity, selector.as_ref())
+            .await;
+        scopes
+            .bind_route(
+                peer,
+                module,
+                CallSurfaceKind::Tool,
+                identity.clone(),
+                selector.clone(),
+                false,
+            )
+            .await
+            .unwrap();
+        let close = {
+            let mut state = scopes.state.lock().unwrap();
+            scopes
+                .close_matching_routes(&mut state, |route| route.module == module)
+                .unwrap();
+            state.routes[0].close_task.clone().unwrap()
+        };
+        assert!(close.wait().await.closed);
+        assert_eq!(
+            dispatch.route_build_class_count(),
+            1,
+            "memo is kept until the credit expires"
+        );
+        if selector.is_some() {
+            let reopened = scopes
+                .bind_route(
+                    peer,
+                    module,
+                    CallSurfaceKind::Tool,
+                    identity.clone(),
+                    selector,
+                    false,
+                )
+                .await
+                .unwrap();
+            tokio::time::advance(PROVIDER_ROUTE_CLOSE_GRACE).await;
+            let close = {
+                let mut state = scopes.state.lock().unwrap();
+                scopes.close_matching_routes(&mut state, |_| false).unwrap();
+                assert_eq!(state.routes.len(), 1, "only the new route keeps its credit");
+                assert_eq!(
+                    dispatch.route_build_class_count(),
+                    1,
+                    "the reopened route still uses the memo"
+                );
+                drop(reopened);
+                scopes.close_matching_routes(&mut state, |_| true).unwrap();
+                state.routes[0].close_task.clone().unwrap()
+            };
+            assert!(close.wait().await.closed);
+        }
+        tokio::time::advance(PROVIDER_ROUTE_CLOSE_GRACE).await;
+        let mut state = scopes.state.lock().unwrap();
+        scopes.close_matching_routes(&mut state, |_| false).unwrap();
+        assert!(state.routes.is_empty());
+        assert!(state.bases.contains_key(&peer));
+        assert_eq!(
+            dispatch.route_build_class_count(),
+            0,
+            "expired {module} route left a build-class memo"
         );
     }
     drop(scopes);
