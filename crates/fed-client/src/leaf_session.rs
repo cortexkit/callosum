@@ -80,6 +80,8 @@ impl From<CoordinatorError> for LeafSessionError {
     }
 }
 
+pub(crate) type ObserveEpoch<'a> = Option<&'a (dyn Fn(&str, bool) + Sync)>;
+
 impl<S: ClientStore> ClientCoordinator<S> {
     /// Open an ordinary origin-only session over an authenticated Noise transport.
     /// The coordinator checks the peer's pin and tombstone before and after hello.
@@ -95,7 +97,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        self.open_leaf_with_attempt(stream, noise, device_name, None)
+        self.open_leaf_with_attempt(stream, noise, device_name, None, None)
             .await
             .map(|(session, _)| session)
     }
@@ -114,6 +116,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         noise: NoiseSession,
         device_name: String,
         attempt_id: Option<String>,
+        observe_epoch: ObserveEpoch<'_>,
     ) -> Result<(OriginSession, JoinHandle<LeafExit>), LeafSessionError>
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -123,7 +126,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 tokio::select! {
                     biased;
                     () = self.work.stopping() => Err(CoordinatorError::Stopped.into()),
-                    session = self.open_leaf(stream, noise, device_name, attempt_id, |_| {}) => session,
+                    session = self.open_leaf(stream, noise, device_name, attempt_id, observe_epoch, |_| {}) => session,
                 }
             })
             .await?
@@ -135,6 +138,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         mut noise: NoiseSession,
         device_name: String,
         attempt_id: Option<String>,
+        observe_epoch: ObserveEpoch<'_>,
         on_driver: impl FnOnce(&SessionDriver<T>) + Send,
     ) -> Result<(OriginSession, JoinHandle<LeafExit>), LeafSessionError>
     where
@@ -186,10 +190,13 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 Ok(_) => {}
             }
         }
-        if self
+        let poisoned = self
             .leaf_epoch_poisoned(fingerprint.clone(), negotiated.peer_ledger_epoch.clone())
-            .await?
-        {
+            .await?;
+        if let Some(observe) = observe_epoch {
+            observe(&negotiated.peer_ledger_epoch, poisoned);
+        }
+        if poisoned {
             return Err(CoordinatorError::PoisonedEpoch.into());
         }
 
@@ -259,6 +266,9 @@ impl<S: ClientStore> ClientCoordinator<S> {
             .leaf_epoch_poisoned(fingerprint, negotiated.peer_ledger_epoch.clone())
             .await?
         {
+            if let Some(observe) = observe_epoch {
+                observe(&negotiated.peer_ledger_epoch, true);
+            }
             return Err(CoordinatorError::PoisonedEpoch.into());
         }
         let mut session = result?;

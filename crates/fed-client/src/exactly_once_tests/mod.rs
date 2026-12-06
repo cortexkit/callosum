@@ -2411,7 +2411,7 @@ impl LeafPeer {
         let opened = tokio::spawn(async move {
             if let Some(rekey) = rekey {
                 client
-                    .open_leaf(local, leaf_noise, "leaf".into(), None, |driver| {
+                    .open_leaf(local, leaf_noise, "leaf".into(), None, None, |driver| {
                         let _ = rekey.send(driver.rekey_trigger());
                     })
                     .await

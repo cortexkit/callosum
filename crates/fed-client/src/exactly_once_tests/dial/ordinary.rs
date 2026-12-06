@@ -495,22 +495,71 @@ async fn leaf_reconnect_reports_poisoned_epoch_and_uses_maximum_backoff() {
 
     let next = TcpListener::bind("127.0.0.1:0").await.unwrap();
     link.update_direct_candidates(vec![next.local_addr().unwrap().to_string()]);
-    let (mut tcp, _) = timeout(GUARD, next.accept()).await.unwrap().unwrap();
-    let mut noise = respond(&mut tcp, Arc::new(peer), &[leaf.public()])
-        .await
-        .unwrap();
     let mut params = serving_hello();
     params.ledger_epoch = "new-unpoisoned-epoch".into();
-    exchange_hello(&mut tcp, &mut noise, &params).await.unwrap();
-    // Hello does not complete activation. Until the successor is published,
-    // session() reports the previous epoch's refusal rather than waiting.
-    let ready = timeout(GUARD, async {
-        link.wait_for_session_publication().await;
-        link.session().await.unwrap()
-    })
-    .await
-    .unwrap();
+    let mut successor = accept_ordinary_leaf(&next, &leaf, &peer, params.clone()).await;
+    // The peer must receive a post-hello frame before the host asks again;
+    // hello exchange alone does not mean the leaf has observed the new epoch.
+    successor.empty_catalog().await;
+    let ready = timeout(GUARD, link.session()).await.unwrap().unwrap();
     assert_eq!(ready.peer_epoch().ledger_epoch, params.ledger_epoch);
+}
+
+#[tokio::test]
+async fn leaf_reconnect_clears_previous_poison_while_new_epoch_recovers() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let (leaf, peer) = ordered_keys();
+    let effect = seed_leaf_recovery(&client, peer.public()).await;
+    let fingerprint = peer.public().fingerprint();
+    client
+        .store_call(move |store| store.poison_epoch(&fingerprint, EPOCH, "test contradiction"))
+        .await
+        .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let link = client
+        .reconnect_leaf(config(&leaf, &peer, vec![address.clone()]))
+        .unwrap();
+    let _old = accept_ordinary_leaf(&listener, &leaf, &peer, serving_hello()).await;
+    assert!(matches!(
+        timeout(GUARD, link.session()).await.unwrap(),
+        Err(CoordinatorError::PoisonedEpoch)
+    ));
+
+    link.update_direct_candidates(vec![address]);
+    let mut params = serving_hello();
+    params.ledger_epoch = "new-unpoisoned-epoch".into();
+    let mut successor = accept_ordinary_leaf(&listener, &leaf, &peer, params.clone()).await;
+    successor.empty_catalog().await;
+    assert!(
+        matches!(successor.next_frame().await.header, FedHeader::EffectStatus { effect: actual } if actual == effect)
+    );
+    assert!(
+        link.session().now_or_never().is_none(),
+        "the link must wait during recovery, not report the old epoch's poison"
+    );
+    successor
+        .handle
+        .send(OutboundFrame {
+            header_json: effect_status_result_header(
+                &effect.incarnation,
+                effect.seq,
+                &params.ledger_epoch,
+                EffectStatusKind::NotFound,
+                None,
+                false,
+                true,
+            ),
+            body: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let installed = timeout(GUARD, link.session()).await.unwrap().unwrap();
+    assert_eq!(installed.peer_epoch().ledger_epoch, params.ledger_epoch);
+    assert!(matches!(
+        row_state(&client, effect).await,
+        SendLogState::Ambiguous
+    ));
 }
 
 #[tokio::test]
