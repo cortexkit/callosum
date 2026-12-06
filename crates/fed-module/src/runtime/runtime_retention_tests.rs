@@ -54,9 +54,11 @@ async fn broken_audit_keeps_relay_retention_running_and_updates_gauge() {
     let conn = rusqlite::Connection::open(root.join("store.db")).unwrap();
     conn.execute("UPDATE fed_audit SET tool = 'corrupt' WHERE row_id = 2", [])
         .unwrap();
-    // The latch is for a break whose evidence cannot be preserved; a directory
-    // where the evidence file belongs makes that write fail.
-    std::fs::create_dir(root.join(crate::store::audit_break_file_name(2))).unwrap();
+    // The latch is for a break whose evidence cannot be preserved; a file
+    // where the evidence folder belongs makes that write fail.
+    let breaks = root.join(crate::store::AUDIT_BREAKS_DIR);
+    std::fs::remove_dir(&breaks).unwrap();
+    std::fs::write(&breaks, b"").unwrap();
     let health = Arc::new(HealthState::default());
     assert!(health.snapshot()["audit"]["effective_retention_ms"].is_null());
     let shutdown = CancellationToken::new();
@@ -127,7 +129,8 @@ async fn a_preserved_audit_break_keeps_pruning_and_is_reported_until_acknowledge
     conn.execute("UPDATE fed_audit SET tool = 'corrupt' WHERE row_id = 2", [])
         .unwrap();
     drop(conn);
-    let evidence = crate::store::audit_break_file_name(2);
+    let evidence = crate::store::audit_break_file_name(store.incarnation(), 2, 0);
+    let evidence_path = root.join(crate::store::AUDIT_BREAKS_DIR).join(&evidence);
     let health = Arc::new(HealthState::default());
     let shutdown = CancellationToken::new();
     let wake = Arc::new(Notify::new());
@@ -151,7 +154,8 @@ async fn a_preserved_audit_break_keeps_pruning_and_is_reported_until_acknowledge
     .expect("health never named the evidence file");
     assert_eq!(health.snapshot()["audit"]["reason"], "audit_chain_broken");
     assert_eq!(health.snapshot()["audit"]["row_id"], 2);
-    assert!(root.join(&evidence).is_file());
+    assert_eq!(health.snapshot()["audit"]["unacknowledged_breaks"], 1);
+    assert!(evidence_path.is_file());
     tokio::time::timeout(Duration::from_secs(30), async {
         while store.audit_len().unwrap() > 10 {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -162,7 +166,7 @@ async fn a_preserved_audit_break_keeps_pruning_and_is_reported_until_acknowledge
 
     assert_eq!(
         crate::store::audit_cli_acknowledge_breaks(&root.join("store.db")).unwrap(),
-        1
+        vec![(2, evidence.clone())]
     );
     wake.notify_one();
     let cleared = tokio::time::timeout(Duration::from_secs(30), async {
@@ -175,7 +179,7 @@ async fn a_preserved_audit_break_keeps_pruning_and_is_reported_until_acknowledge
     worker.await.unwrap();
     cleared.expect("an acknowledged break kept its health reason");
     assert!(health.snapshot()["audit"]["evidence_file"].is_null());
-    assert!(root.join(&evidence).is_file(), "acknowledging deletes nothing");
+    assert!(evidence_path.is_file(), "acknowledging deletes nothing");
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
 }

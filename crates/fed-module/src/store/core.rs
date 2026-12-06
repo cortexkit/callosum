@@ -78,6 +78,10 @@ impl FedStore {
         if let cortexkit_store::StorageBackend::Sqlite { path } = &descriptor.backend {
             let store_dir = Path::new(path).parent().unwrap_or_else(|| Path::new("."));
             ensure_roster_retirement_journal(store_dir)?;
+            // Created at open, like the journal, so a backup always finds it.
+            super::audit::ensure_audit_break_dir(store_dir).map_err(|error| {
+                trust_error(format!("create the audit break evidence folder: {error}"))
+            })?;
         }
 
         let (incarnation, ledger_epoch) = store.with_conn(|conn| {

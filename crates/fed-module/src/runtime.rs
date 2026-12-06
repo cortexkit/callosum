@@ -385,9 +385,12 @@ enum CapPruneLogLine {
 pub struct HealthState {
     peers: std::sync::Mutex<HashMap<PublicKey, PeerHealthEntry>>,
     audit_chain_broken: std::sync::Mutex<Option<i64>>,
-    /// The evidence file the rows through that break were copied to, when
-    /// they were; reported beside the break until it is acknowledged.
+    /// The evidence file the rows removed past the newest break were copied
+    /// to, when they were; reported beside the break until it is
+    /// acknowledged.
     audit_break_evidence: std::sync::Mutex<Option<String>>,
+    /// How many preserved breaks are not yet acknowledged.
+    audit_unacknowledged_breaks: std::sync::atomic::AtomicU64,
     audit_oldest_retained_ms: std::sync::Mutex<Option<u64>>,
     stored_policy: StdMutex<device_configuration::StoredPolicyHealth>,
     #[cfg(test)]

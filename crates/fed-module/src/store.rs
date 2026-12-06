@@ -661,6 +661,9 @@ const ENGRAM_CATALOG: &str = "engram-catalog.json";
 /// daemon runs. The retirement journal goes with it, because a restored store
 /// replays it on trust import, so it must never be older than the store:
 /// `capture: after_databases` makes engram copy it only after the store.
+/// The audit-breaks folder holds the evidence of audit chain breaks. It is
+/// written before the store commit that records each break, so copying it
+/// after the store means every break the copied store records has its file.
 /// Logs, lease files and staged deploy copies are rebuildable and left out.
 /// Device keys and tokens live under ~/.config, not in this folder.
 /// The bytes must stay identical between runs; engram validates the shape.
@@ -680,6 +683,14 @@ const ENGRAM_CATALOG_BYTES: &str = r#"{
    "class": "portable",
    "mechanism": "filetree",
    "path": "roster-retirements.jsonl",
+   "writer_interaction": "none",
+   "capture": "after_databases"
+  },
+  {
+   "entry_id": "callosum/audit-breaks",
+   "class": "portable",
+   "mechanism": "filetree",
+   "path": "audit-breaks",
    "writer_interaction": "none",
    "capture": "after_databases"
   }
@@ -1067,8 +1078,8 @@ pub struct AuditPruneContinuation {
 pub struct AuditPruneOutcome {
     /// The first row whose hash chain failed verification, if any.
     pub chain_broken_at: Option<i64>,
-    /// True when the rows from the seal through `chain_broken_at` were copied
-    /// verbatim to an evidence file beside the store (named by
+    /// True when the rows removed past the break were copied verbatim to an
+    /// evidence file in the `audit-breaks` folder beside the store (named by
     /// `audit_break_file_name`) and the seal moved past the break, so pruning
     /// goes on. False with a break means the copy failed: nothing was deleted
     /// or sealed, and callers must latch audit pruning off.
@@ -2129,8 +2140,10 @@ mod tests {
 
 mod audit;
 pub use audit::audit_cli_rows;
+#[cfg(test)]
+use audit::AuditBreakStatus;
 use audit::*;
-pub use audit::{audit_break_file_name, audit_cli_acknowledge_breaks};
+pub use audit::{audit_break_file_name, audit_cli_acknowledge_breaks, AUDIT_BREAKS_DIR};
 
 mod authority;
 pub use authority::classify_legacy_orggrant;

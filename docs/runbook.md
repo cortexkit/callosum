@@ -835,31 +835,47 @@ before you verify it.
 ### When the daemon finds a break
 
 Each retention prune verifies the rows it is about to delete. When one fails
-verification (a damaged disk, someone editing the database), the daemon first
-copies every row from the current seal through the broken row, column for
-column, into `audit-break-<row id>.jsonl` beside the store. The file is readable
-by your account only. Its first line holds the seal the rows chain from; each
-following line is one row as stored. Then it appends an audit row with
+verification (a damaged disk, someone editing the database), including a row
+whose columns cannot even be read, or a row that is present again at or below
+the seal, the daemon first copies exactly the rows it is about to delete,
+column for column, into a new file in the `audit-breaks` folder beside the
+store, named `audit-break-<store incarnation>-<row id>.jsonl`. An existing file
+is never replaced; if the name is taken, the new file gets a `-<n>` suffix. A
+store recreated in the same folder has a new incarnation, so its files never
+take an older store's names. The file is readable by your account only. Its
+first line holds the store incarnation and the seal the rows chain from; each
+following line is one row as stored (text that is not valid UTF-8 appears as
+`{"invalid_utf8_hex": ...}`). Then it appends an audit row with
 `decision = 'audit_chain_break'` whose detail names the row id and the file,
-moves the seal past the broken row and keeps pruning, so the log stays within
-its size cap.
+moves the seal past the broken row (or keeps it, for rows below the seal) and
+keeps pruning, so the log stays within its size cap.
 
-Health reports `"reason": "audit_chain_broken"` with the `row_id` and the
-`evidence_file` until you acknowledge it, including across restarts. Keep the
-file, examine it (`scripts/verify-audit-chain.py` checks a live store, not this
-file; compare the rows by hand or with your own tools), then run:
+The store creates the `audit-breaks` folder when it opens, and engram's backup
+catalog includes it, copied after the store.
+
+Health reports `"reason": "audit_chain_broken"` with the newest break's
+`row_id` and `evidence_file`, and `unacknowledged_breaks` with how many there
+are, until you acknowledge them, including across restarts. Keep the files,
+examine them (`scripts/verify-audit-chain.py` checks a live store, not these
+files; compare the rows by hand or with your own tools), then run:
 
     ck callosum audit acknowledge-break [--store /path/to/store.db]
 
-This clears the health reason and nothing else: the evidence file and the audit
-row recording the break stay. It works while the daemon runs; health updates
-within about 30 seconds.
+It prints every break it clears with its file. This clears the health reason
+and nothing else: the evidence files and the audit rows recording the breaks
+stay. It works while the daemon runs; health updates within about 30 seconds.
 
 If the daemon cannot write the evidence file (for example, the disk is full or
-the directory is read-only), it deletes nothing and stops pruning the audit log
+the folder is read-only), it deletes nothing and stops pruning the audit log
 until it restarts, and health reports the break without an `evidence_file`. Fix
 the cause and restart the daemon; the next prune finds the break again and
 preserves it.
+
+On Windows the evidence file's contents are flushed to disk before the store
+commits the prune, but Windows offers no way to flush a folder, so a power cut
+right after the commit can lose the file's folder entry. Every other file
+callosum writes atomically on Windows has the same limit. On Linux and macOS
+the folder is flushed too.
 
 ## More than one .lease file in the store directory
 

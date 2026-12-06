@@ -11,6 +11,7 @@ impl Default for HealthState {
             peers: std::sync::Mutex::new(HashMap::new()),
             audit_chain_broken: std::sync::Mutex::new(None),
             audit_break_evidence: std::sync::Mutex::new(None),
+            audit_unacknowledged_breaks: std::sync::atomic::AtomicU64::new(0),
             audit_oldest_retained_ms: std::sync::Mutex::new(None),
             stored_policy: StdMutex::default(),
             rendezvous: std::sync::Mutex::new(RendezvousHealth::Disabled),
@@ -1089,6 +1090,10 @@ impl HealthState {
                 .clone()
             {
                 audit["evidence_file"] = file.into();
+                audit["unacknowledged_breaks"] = self
+                    .audit_unacknowledged_breaks
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .into();
             }
         }
         // Retention removes a positional prefix. Report the age of its first

@@ -93,7 +93,8 @@ impl AuditAgeClock {
         }
         let start = *self.start_base.get_or_insert(stored_base);
         let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let allowance = i64::try_from(elapsed.saturating_mul(AGE_CUTOFF_CATCH_UP)).unwrap_or(i64::MAX);
+        let allowance =
+            i64::try_from(elapsed.saturating_mul(AGE_CUTOFF_CATCH_UP)).unwrap_or(i64::MAX);
         wall_cutoff.min(start.saturating_add(allowance))
     }
 }
@@ -426,6 +427,9 @@ pub(super) async fn run_audit_retention_task(
                 .audit_break_evidence
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = None;
+            health
+                .audit_unacknowledged_breaks
+                .store(0, std::sync::atomic::Ordering::Relaxed);
             audit_pruning_disabled = true;
         } else if !audit_pruning_disabled {
             // A break whose rows were preserved stays reported until an
@@ -433,12 +437,15 @@ pub(super) async fn run_audit_retention_task(
             // health follows the stored record on every wake.
             let break_store = Arc::clone(&store);
             match run_blocking("audit break status", move || {
-                break_store.audit_unacknowledged_break()
+                break_store.audit_unacknowledged_breaks()
             })
             .await
             {
-                Ok(Ok(record)) => {
-                    let (row_id, evidence) = record.unzip();
+                Ok(Ok(status)) => {
+                    health
+                        .audit_unacknowledged_breaks
+                        .store(status.count, std::sync::atomic::Ordering::Relaxed);
+                    let (row_id, evidence) = status.newest.unzip();
                     *health
                         .audit_chain_broken
                         .lock()

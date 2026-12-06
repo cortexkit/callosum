@@ -149,20 +149,24 @@ fn a_failure_in_each_domain_names_that_domain_instead_of_the_ledger() {
     );
 }
 
+/// A stored negative where an append writes only non-negative values cannot
+/// be what was written, so the row is damaged: verification reports a break at
+/// that row, which pruning then preserves, rather than a read error that
+/// stops pruning with no evidence kept.
 #[test]
-fn a_stored_negative_audit_value_fails_verification_as_a_read_error() {
+fn a_stored_negative_audit_value_is_a_break_at_its_row() {
     let (dir, store) = open("audit-negative-row");
     store.append_audit(&audit_event(1, 1, None)).unwrap();
     drop(store);
-    rusqlite::Connection::open(dir.join("store.db"))
-        .unwrap()
-        .execute("UPDATE fed_audit SET ts_unix_ms = -1", [])
-        .unwrap();
+    {
+        let conn = rusqlite::Connection::open(dir.join("store.db")).unwrap();
+        conn.execute("UPDATE fed_audit SET ts_unix_ms = -1", [])
+            .unwrap();
+    }
     let store = FedStore::open(&descriptor(&dir)).unwrap();
-    let error = store.verify_audit_chain().unwrap_err();
-    assert!(
-        error.to_string().contains("ts_unix_ms is negative"),
-        "{error}"
+    assert_eq!(
+        store.verify_audit_chain().unwrap(),
+        AuditChainState::BrokenAt { row_id: 1 }
     );
     drop(store);
     std::fs::remove_dir_all(dir).ok();

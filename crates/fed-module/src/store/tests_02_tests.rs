@@ -448,7 +448,8 @@
         assert_eq!(outcome.deleted_rows, 2);
         assert_eq!(outcome.sealed_row_id, Some(2));
 
-        let evidence_path = dir.join(audit_break_file_name(2));
+        let evidence_name = audit_break_file_name(store.incarnation(), 2, 0);
+        let evidence_path = dir.join(AUDIT_BREAKS_DIR).join(&evidence_name);
         let evidence = std::fs::read_to_string(&evidence_path).unwrap();
         let lines: Vec<serde_json::Value> = evidence
             .lines()
@@ -456,6 +457,7 @@
             .collect();
         assert_eq!(lines.len(), 3, "the seal, then rows 1 and 2");
         assert_eq!(lines[0]["break_row_id"], 2);
+        assert_eq!(lines[0]["store_incarnation"], store.incarnation());
         assert_eq!(lines[0]["seal"]["row_id"], serde_json::Value::Null);
         assert_eq!(lines[1]["row_id"], 1);
         assert_eq!(lines[2]["row_id"], 2);
@@ -474,8 +476,11 @@
         }
 
         assert_eq!(
-            store.audit_unacknowledged_break().unwrap(),
-            Some((2, audit_break_file_name(2)))
+            store.audit_unacknowledged_breaks().unwrap(),
+            AuditBreakStatus {
+                count: 1,
+                newest: Some((2, evidence_name.clone())),
+            }
         );
         // Read through the store's own connection: a second connection left
         // open here keeps store.db in use, and Windows then refuses to remove
@@ -492,7 +497,7 @@
             .unwrap();
         let recorded: serde_json::Value = serde_json::from_str(&recorded).unwrap();
         assert_eq!(recorded["break_row_id"], 2);
-        assert_eq!(recorded["evidence_file"], audit_break_file_name(2));
+        assert_eq!(recorded["evidence_file"], evidence_name.as_str());
         assert_eq!(
             store.verify_audit_chain().unwrap(),
             AuditChainState::Intact,
@@ -500,12 +505,27 @@
         );
 
         // Acknowledging clears the health record only.
-        assert_eq!(audit_cli_acknowledge_breaks(&dir.join("store.db")).unwrap(), 1);
-        assert_eq!(store.audit_unacknowledged_break().unwrap(), None);
+        assert_eq!(
+            audit_cli_acknowledge_breaks(&dir.join("store.db")).unwrap(),
+            vec![(2, evidence_name)]
+        );
+        assert_eq!(
+            store.audit_unacknowledged_breaks().unwrap(),
+            AuditBreakStatus::default()
+        );
         assert!(evidence_path.exists(), "acknowledging deletes nothing");
-        assert_eq!(audit_cli_acknowledge_breaks(&dir.join("store.db")).unwrap(), 0);
+        assert!(audit_cli_acknowledge_breaks(&dir.join("store.db"))
+            .unwrap()
+            .is_empty());
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// Make the evidence folder unusable: a file where it belongs.
+    #[cfg(test)]
+    fn block_audit_break_dir(dir: &std::path::Path) {
+        let breaks = dir.join(AUDIT_BREAKS_DIR);
+        std::fs::remove_dir(&breaks).unwrap();
+        std::fs::write(&breaks, b"").unwrap();
     }
     /// When the evidence cannot be written, nothing is deleted or sealed and
     /// the caller is told to stop pruning, as before evidence files existed.
@@ -522,8 +542,7 @@
                 Ok(())
             })
             .unwrap();
-        // A directory where the evidence file belongs makes its publish fail.
-        std::fs::create_dir(dir.join(audit_break_file_name(2))).unwrap();
+        block_audit_break_dir(&dir);
         let outcome = store
             .fed_audit_prune_batch(10_000, 100, 75, 3, None)
             .unwrap();
@@ -535,7 +554,7 @@
             audit_checkpoint(&dir).is_none(),
             "no new seal without evidence"
         );
-        assert_eq!(store.audit_unacknowledged_break().unwrap(), None);
+        assert_eq!(store.audit_unacknowledged_breaks().unwrap().count, 0);
         assert_eq!(
             store.verify_audit_chain().unwrap(),
             AuditChainState::BrokenAt { row_id: 2 }
@@ -598,7 +617,11 @@
             "the row after the missing one is where the links break"
         );
         assert!(outcome.break_preserved);
-        let evidence = std::fs::read_to_string(dir.join(audit_break_file_name(3))).unwrap();
+        let evidence = std::fs::read_to_string(
+            dir.join(AUDIT_BREAKS_DIR)
+                .join(audit_break_file_name(store.incarnation(), 3, 0)),
+        )
+        .unwrap();
         let row_ids: Vec<serde_json::Value> = evidence
             .lines()
             .skip(1)
@@ -609,6 +632,206 @@
             store.verify_audit_chain().unwrap(),
             AuditChainState::Intact
         );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// The evidence lines after the header, as JSON.
+    #[cfg(test)]
+    fn audit_evidence_rows(dir: &std::path::Path, name: &str) -> Vec<serde_json::Value> {
+        std::fs::read_to_string(dir.join(AUDIT_BREAKS_DIR).join(name))
+            .unwrap()
+            .lines()
+            .skip(1)
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+    /// A damaged row whose columns cannot even be decoded (a negative
+    /// sequence, text that is not UTF-8) is a break at that row, preserved
+    /// with every column as stored, not an error that stops pruning with no
+    /// evidence kept.
+    #[cfg(test)]
+    #[test]
+    fn a_row_that_cannot_be_decoded_is_preserved_as_a_break() {
+        let dir = temp_dir("audit-undecodable-row");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        append_audit_rows(&store, 4, 1);
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "PRAGMA ignore_check_constraints = ON;
+                     UPDATE fed_audit SET seq = -5, tool = CAST(X'FF80' AS TEXT) WHERE row_id = 2;
+                     PRAGMA ignore_check_constraints = OFF;",
+                )
+            })
+            .unwrap();
+        let outcome = store
+            .fed_audit_prune_batch(10_000, 100, 75, 3, None)
+            .unwrap();
+        assert_eq!(outcome.chain_broken_at, Some(2));
+        assert!(outcome.break_preserved);
+        let rows = audit_evidence_rows(&dir, &audit_break_file_name(store.incarnation(), 2, 0));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1]["row_id"], 2);
+        assert_eq!(rows[1]["seq"], -5);
+        assert_eq!(
+            rows[1]["tool"],
+            serde_json::json!({"invalid_utf8_hex": "ff80"})
+        );
+        assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// A row at or below the seal should not exist. The prune delete would
+    /// remove it unverified, so it is a break: it is preserved, exactly the
+    /// rows the delete removes go to the evidence file, and the seal stays.
+    #[cfg(test)]
+    #[test]
+    fn a_row_present_again_below_the_seal_is_preserved_and_the_seal_stays() {
+        let dir = temp_dir("audit-below-seal");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        append_audit_rows(&store, 6, 1);
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute_batch("CREATE TABLE saved_row AS SELECT * FROM fed_audit WHERE row_id = 2")
+            })
+            .unwrap();
+        let first = store
+            .fed_audit_prune_batch(10_000, 100, 75, 3, None)
+            .unwrap();
+        assert_eq!((first.chain_broken_at, first.sealed_row_id), (None, Some(3)));
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO fed_audit SELECT * FROM saved_row; DROP TABLE saved_row;",
+                )
+            })
+            .unwrap();
+
+        let second = store
+            .fed_audit_prune_batch(10_000, 100, 75, 3, None)
+            .unwrap();
+        assert_eq!(second.chain_broken_at, Some(2));
+        assert!(second.break_preserved);
+        assert_eq!(second.sealed_row_id, Some(3), "the seal stays");
+        assert_eq!(second.deleted_rows, 1);
+        let rows = audit_evidence_rows(&dir, &audit_break_file_name(store.incarnation(), 2, 0));
+        assert_eq!(
+            rows.iter().map(|row| row["row_id"].clone()).collect::<Vec<_>>(),
+            vec![serde_json::json!(2)],
+            "the file holds exactly the rows the delete removed"
+        );
+        assert_eq!(audit_checkpoint(&dir).unwrap().0, 3);
+        assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// An existing evidence file is never replaced; the new one takes a
+    /// suffixed name.
+    #[cfg(test)]
+    #[test]
+    fn an_existing_evidence_file_is_never_replaced() {
+        let dir = temp_dir("audit-evidence-no-replace");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        append_audit_rows(&store, 4, 1);
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute("UPDATE fed_audit SET tool = 'corrupt' WHERE row_id = 2", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let taken = dir
+            .join(AUDIT_BREAKS_DIR)
+            .join(audit_break_file_name(store.incarnation(), 2, 0));
+        std::fs::write(&taken, b"earlier evidence\n").unwrap();
+
+        let outcome = store
+            .fed_audit_prune_batch(10_000, 100, 75, 3, None)
+            .unwrap();
+        assert!(outcome.break_preserved);
+        assert_eq!(std::fs::read_to_string(&taken).unwrap(), "earlier evidence\n");
+        let suffixed = audit_break_file_name(store.incarnation(), 2, 1);
+        assert_eq!(audit_evidence_rows(&dir, &suffixed).len(), 2);
+        assert_eq!(
+            store.audit_unacknowledged_breaks().unwrap().newest,
+            Some((2, suffixed))
+        );
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// Health gets the count of unacknowledged breaks and the newest one, and
+    /// acknowledging returns every break it cleared with its file.
+    #[cfg(test)]
+    #[test]
+    fn every_unacknowledged_break_is_counted_and_acknowledged() {
+        let dir = temp_dir("audit-break-count");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        append_audit_rows(&store, 8, 1);
+        let corrupt = |row_id: i64| {
+            store
+                .store
+                .with_conn(|conn| {
+                    conn.execute(
+                        "UPDATE fed_audit SET tool = 'corrupt' WHERE row_id = ?1",
+                        [row_id],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        };
+        corrupt(2);
+        assert_eq!(
+            store
+                .fed_audit_prune_batch(10_000, 100, 75, 3, None)
+                .unwrap()
+                .chain_broken_at,
+            Some(2)
+        );
+        corrupt(4);
+        assert_eq!(
+            store
+                .fed_audit_prune_batch(10_000, 100, 75, 3, None)
+                .unwrap()
+                .chain_broken_at,
+            Some(4)
+        );
+        let first = audit_break_file_name(store.incarnation(), 2, 0);
+        let second = audit_break_file_name(store.incarnation(), 4, 0);
+        assert_eq!(
+            store.audit_unacknowledged_breaks().unwrap(),
+            AuditBreakStatus {
+                count: 2,
+                newest: Some((4, second.clone())),
+            }
+        );
+        assert_eq!(
+            audit_cli_acknowledge_breaks(&dir.join("store.db")).unwrap(),
+            vec![(2, first), (4, second)]
+        );
+        assert_eq!(store.audit_unacknowledged_breaks().unwrap().count, 0);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// The store creates its evidence folder when it opens, owner-only, so a
+    /// backup always finds it.
+    #[cfg(test)]
+    #[test]
+    fn opening_the_store_creates_its_audit_break_folder() {
+        let dir = temp_dir("audit-break-folder");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let breaks = dir.join(AUDIT_BREAKS_DIR);
+        assert!(breaks.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&breaks).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }

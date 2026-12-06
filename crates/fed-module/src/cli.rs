@@ -838,13 +838,24 @@ fn cmd_audit_acknowledge_break(args: &[OsString]) -> Result<(), CliError> {
             format!("audit acknowledge-break failed: {error}"),
         )
     })?;
-    if acknowledged == 0 {
+    if acknowledged.is_empty() {
         println!("no unacknowledged audit chain break");
-    } else {
+        return Ok(());
+    }
+    let evidence_dir = path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join(crate::store::AUDIT_BREAKS_DIR);
+    for (row_id, file) in &acknowledged {
         println!(
-            "acknowledged {acknowledged} audit chain break(s); the evidence files and audit rows were kept"
+            "acknowledged the audit chain break at row {row_id}; evidence: {}",
+            evidence_dir.join(file).display()
         );
     }
+    println!(
+        "acknowledged {} audit chain break(s); the evidence files and audit rows were kept",
+        acknowledged.len()
+    );
     Ok(())
 }
 

@@ -52,7 +52,10 @@
             .collect();
         // Engram refuses a portable path that is missing at capture time, so
         // each one must be a file the store guarantees to exist.
-        assert_eq!(paths, ["store.db", ROSTER_RETIREMENTS_JOURNAL]);
+        assert_eq!(
+            paths,
+            ["store.db", ROSTER_RETIREMENTS_JOURNAL, super::AUDIT_BREAKS_DIR]
+        );
     }
     /// Trust import replays the retirement journal over a restored store. A
     /// journal copied before the store can end on a retirement that a re-pair

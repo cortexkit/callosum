@@ -1133,9 +1133,11 @@
         let conn = rusqlite::Connection::open(root.join("store.db")).unwrap();
         conn.execute("UPDATE fed_audit SET tool = 'corrupt' WHERE row_id = 2", [])
             .unwrap();
-        // The latch is for a break whose evidence cannot be preserved; a
-        // directory where the evidence file belongs makes that write fail.
-        std::fs::create_dir(root.join(crate::store::audit_break_file_name(2))).unwrap();
+        // The latch is for a break whose evidence cannot be preserved; a file
+        // where the evidence folder belongs makes that write fail.
+        let breaks = root.join(crate::store::AUDIT_BREAKS_DIR);
+        std::fs::remove_dir(&breaks).unwrap();
+        std::fs::write(&breaks, b"").unwrap();
         let health = Arc::new(HealthState::default());
         health.set("peer", "established");
         let shutdown = CancellationToken::new();
