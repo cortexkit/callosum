@@ -2285,10 +2285,11 @@ async fn a_budget_fit_end_with_an_unknown_outcome_keeps_the_claim_unusable_until
         let order = scopes.control.lock().await;
         scopes.cleanup_uncertain_claims(&order).await;
     }
-    let state = scopes.state.lock().unwrap();
-    assert!(!state.uncertain_claims.contains_key(&idle));
-    assert!(!state.claims.contains_key(&idle));
-    drop(state);
+    {
+        let state = scopes.state.lock().unwrap();
+        assert!(!state.uncertain_claims.contains_key(&idle));
+        assert!(!state.claims.contains_key(&idle));
+    }
     drop(scopes);
     harness.shutdown().await;
     std::fs::remove_dir_all(directory).unwrap();

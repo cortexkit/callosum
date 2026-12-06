@@ -1145,7 +1145,7 @@ impl FederatedScopes {
         enum Step<'a> {
             Done,
             Continue,
-            End(BudgetEnd<'a>),
+            End(Box<BudgetEnd<'a>>),
         }
         let mut attempted = HashSet::new();
         loop {
@@ -1202,7 +1202,7 @@ impl FederatedScopes {
                             // Mark the victim ending in the same lock hold that
                             // found it idle, so no call is placed on it while its
                             // end is in flight.
-                            Some(scope) => Step::End(BudgetEnd::start(self, key, scope)),
+                            Some(scope) => Step::End(Box::new(BudgetEnd::start(self, key, scope))),
                             None => Step::Continue,
                         }
                     } else {
