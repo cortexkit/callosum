@@ -1705,6 +1705,25 @@ impl FederatedScopes {
         Ok(())
     }
 
+    /// Forget `key`'s build-class record when no route holds credit under
+    /// it: the last call using the key ended without binding one.
+    pub(crate) fn forget_unbound_build_class(&self, key: &crate::subc::RouteBuildClassKey) {
+        let Ok(state) = self.lock_state() else {
+            return;
+        };
+        let retained: HashSet<_> = state
+            .routes
+            .iter()
+            .map(ClaimRoute::build_class_key)
+            .collect();
+        if retained.contains(key) {
+            return;
+        }
+        if let Some(dispatch) = self.dispatch.upgrade() {
+            dispatch.forget_expired_route_build_classes(HashSet::from([key.clone()]), &retained);
+        }
+    }
+
     fn release_expired_routes(&self, state: &mut ScopeState) {
         let now = tokio::time::Instant::now();
         let expired = |route: &ClaimRoute| {

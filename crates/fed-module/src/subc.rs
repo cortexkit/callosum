@@ -1472,11 +1472,52 @@ pub struct ConsumerDispatchShared {
     /// whose class never changes is never touched, so caching is otherwise
     /// exactly as before.
     route_build_classes: std::sync::Mutex<HashMap<RouteBuildClassKey, RouteBuildClassState>>,
+    /// Calls between choosing a bind key and finishing, per key. A key's
+    /// build-class record is kept while any of them may still bind a route
+    /// under it, even before that route holds credit.
+    route_build_class_users: std::sync::Mutex<HashMap<RouteBuildClassKey, usize>>,
 }
 
 struct RouteBuildClassState {
     class: Option<String>,
     closing: Option<Arc<RouteCloseTask>>,
+}
+
+/// One call's use of a bind key; see
+/// [`ConsumerDispatchShared::use_route_build_class`].
+pub(crate) struct RouteBuildClassUse {
+    shared: std::sync::Weak<ConsumerDispatchShared>,
+    key: RouteBuildClassKey,
+}
+
+impl Drop for RouteBuildClassUse {
+    fn drop(&mut self) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        let last = {
+            let mut users = shared
+                .route_build_class_users
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match users.get_mut(&self.key) {
+                Some(count) if *count > 1 => {
+                    *count -= 1;
+                    false
+                }
+                Some(_) => {
+                    users.remove(&self.key);
+                    true
+                }
+                None => false,
+            }
+        };
+        if last {
+            if let Some(scopes) = shared.federated_scopes.get() {
+                scopes.forget_unbound_build_class(&self.key);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2098,6 +2139,29 @@ impl ConsumerDispatchShared {
             });
     }
 
+    /// Count one call using a bind key until the returned guard drops. When
+    /// the last such call ends, a record for a key no route credit holds is
+    /// forgotten: a call refused before it bound a route would otherwise
+    /// leave a record that no route expiry ever prunes.
+    pub(crate) fn use_route_build_class(
+        self: &Arc<Self>,
+        target: &RouteTarget,
+        identity: &BindIdentity,
+        scope: Option<&subc_protocol::scope::ScopeSelector>,
+    ) -> RouteBuildClassUse {
+        let key = RouteBuildClassKey::new(target, identity, scope);
+        *self
+            .route_build_class_users
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(key.clone())
+            .or_default() += 1;
+        RouteBuildClassUse {
+            shared: Arc::downgrade(self),
+            key,
+        }
+    }
+
     /// Forget a bind's class once no open or draining channel uses its key.
     /// A class change may already be closing that same bind: return its task
     /// so the channel still counts against its route limit until the close
@@ -2111,9 +2175,13 @@ impl ConsumerDispatchShared {
             .route_build_classes
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        let users = self
+            .route_build_class_users
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let mut closing = HashMap::new();
         for key in expired {
-            if retained.contains(&key) {
+            if retained.contains(&key) || users.contains_key(&key) {
                 continue;
             }
             match classes.get(&key).and_then(|state| state.closing.as_ref()) {
@@ -2252,6 +2320,7 @@ impl ConsumerDispatchShared {
             test_hooks: DispatchTestHooks::default(),
             route_endings: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             route_build_classes: std::sync::Mutex::new(HashMap::new()),
+            route_build_class_users: std::sync::Mutex::new(HashMap::new()),
             federated_scopes: Default::default(),
             consent_keys: Default::default(),
         }))
@@ -2348,6 +2417,7 @@ impl ConsumerDispatchShared {
             test_hooks: DispatchTestHooks::default(),
             route_endings: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             route_build_classes: std::sync::Mutex::new(HashMap::new()),
+            route_build_class_users: std::sync::Mutex::new(HashMap::new()),
             federated_scopes: Default::default(),
             consent_keys: Default::default(),
         })
@@ -3479,6 +3549,9 @@ impl LocalDispatch for PeerDispatch {
             }
         };
         let _placement = prepared;
+        let _class_use =
+            self.inner
+                .use_route_build_class(&target, &identity, scope_selector.as_ref());
         // A verified session must not travel on a route bound without its
         // class, nor an unverified one on a verified route: close the cached
         // route when the class changed so the SDK reopens with this bind.

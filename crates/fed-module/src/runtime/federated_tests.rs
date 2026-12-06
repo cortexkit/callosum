@@ -999,6 +999,114 @@ async fn unattributed_call_waiting_for_its_window_rechecks_the_provider() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+/// A call refused after its module window, before it bound a route, leaves
+/// no build-class record behind: no route credit for its bind key will ever
+/// expire and prune it.
+#[tokio::test]
+async fn call_refused_before_binding_leaves_no_build_class_record() {
+    use crate::forwarder::{DispatchOutcome, LocalDispatch};
+
+    let (mut scopes, mut harness, directory) = scope_test_manager("refused-call-build-class").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    let shared = ConsumerDispatchShared::disconnected();
+    let manager = Arc::get_mut(&mut scopes).unwrap();
+    manager.handle = control.clone();
+    manager.dispatch = Arc::downgrade(&shared);
+    let key = seed_scope_test_peer(&scopes, &directory);
+    seed_scope_test_base(&scopes, &control, key, None).await;
+    shared
+        .federated_scopes
+        .set(Arc::clone(&scopes))
+        .ok()
+        .unwrap();
+    shared.set_scripted_outcome(DispatchOutcome::Response {
+        body: b"ok".to_vec(),
+        binary: false,
+    });
+    let dispatch = Arc::new(
+        crate::subc::PeerDispatch::new(
+            Arc::clone(&shared),
+            subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+        )
+        .with_federated_peer(key),
+    );
+    let set_registration = |spawn| {
+        scopes.providers.write().unwrap().insert(
+            "stub".into(),
+            crate::subc::FederatedProviderRegistration {
+                declares_federated: false,
+                principal: None,
+                incarnation: Some("fixture-daemon".into()),
+                spawn: Some(spawn),
+            },
+        );
+    };
+    set_registration(1);
+    let start_call = |seq: u64| {
+        let dispatch = Arc::clone(&dispatch);
+        tokio::spawn(async move {
+            dispatch
+                .call_prepared(
+                    &fed_core::frame::EffectRef {
+                        incarnation: uuid::Uuid::nil().to_string(),
+                        seq,
+                    },
+                    "stub",
+                    "read",
+                    CallSurfaceKind::Tool,
+                    br#"{"name":"read","arguments":{}}"#.to_vec(),
+                    false,
+                    crate::forwarder::PreparedDispatch::default(),
+                )
+                .await
+        })
+    };
+    let window = scopes
+        .acquire_module_window(key, "stub", CallSurfaceKind::Tool)
+        .await;
+    let refused = start_call(1);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while shared.route_build_class_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the call recorded its bind key's class and waits for the window");
+    set_registration(2);
+    drop(window);
+    let outcome = tokio::time::timeout(Duration::from_secs(30), refused)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(outcome, DispatchOutcome::NotDispatched(_, None)));
+    assert_eq!(
+        shared.route_build_class_count(),
+        0,
+        "a bind key that never got a route credit keeps no record"
+    );
+    assert_eq!(shared.dispatched_calls(), 0);
+    // Another call still on its way to binding the same key keeps the
+    // record when the first call using it ends.
+    let target = subc_protocol::RouteTarget::ToolProvider {
+        module_id: "stub".into(),
+    };
+    let identity = subc_protocol::BindIdentity::new("fed-computer:peer", "fed");
+    let first = shared.use_route_build_class(&target, &identity, None);
+    let second = shared.use_route_build_class(&target, &identity, None);
+    shared
+        .rebind_route_for_build_class(&target, &identity, None)
+        .await;
+    drop(first);
+    assert_eq!(shared.route_build_class_count(), 1);
+    drop(second);
+    assert_eq!(shared.route_build_class_count(), 0);
+    drop(dispatch);
+    drop(shared);
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 #[tokio::test]
 async fn base_and_claim_routes_share_a_window_of_two_and_third_waits() {
     let (scopes, mut harness, directory) = scope_test_manager("shared-window").await;
