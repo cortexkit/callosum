@@ -13,7 +13,7 @@ macro_rules! terminal_cpair_windows_for_prune {
     () => {
         "SELECT id FROM cpair_windows
          WHERE state IN ('granted','failed','declined','expired') AND ended_at_ms < ?1
-         ORDER BY id LIMIT ?2"
+         ORDER BY ended_at_ms, id LIMIT ?2"
     };
 }
 

@@ -48,10 +48,17 @@ fn idle_pairing_diagnostics_retention_does_not_open_writer() {
     for (table, index) in [
         ("rdv_join_notices", "rdv_join_notices_acknowledged_age"),
         ("qr_pairing_windows", "qr_pairing_windows_terminal_age"),
+        ("cpair_windows", "cpair_windows_terminal_age"),
     ] {
         let query = queries.iter().find(|query| query.contains(table)).unwrap();
         let plan = store.store.with_conn(|conn| issued_query_plan(conn, query)).unwrap();
         assert!(plan.iter().any(|step| step.contains(index)), "{plan:?}");
+        if table == "cpair_windows" {
+            assert!(
+                !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+                "{plan:?}"
+            );
+        }
     }
     assert_eq!(store.prune_pairing_diagnostics_batch(999_999, 999_999, 512).unwrap(), 1);
     drop(store);
