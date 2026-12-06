@@ -797,7 +797,7 @@ fn write_new_key_file<T: serde::Serialize>(path: &Path, key_file: &T) -> Result<
     written
 }
 
-/// Sync the parent directory on Unix; Windows has an interim no-op policy.
+/// Sync the parent directory after publishing or removing a name.
 ///
 /// On Unix the parent is opened read-only because directory handles are syncable that
 /// way. Opening a directory for writing returns `IsADirectory` on Unix; that
@@ -812,30 +812,19 @@ fn write_new_key_file<T: serde::Serialize>(path: &Path, key_file: &T) -> Result<
 /// compromise file integrity. Every other error, including genuine I/O
 /// failures, is returned to the caller.
 ///
-/// Windows cannot use the plain read-only directory open below, and this crate
-/// forbids unsafe native handle code. Callers still sync the file's bytes before
-/// publication; NTFS rename is atomic, so replacement does not expose torn file
-/// contents. A freshly created file's directory entry may nevertheless be lost
-/// in a power cut immediately after creation. A shared helper planned in the
-/// cortexkit commons crates is meant to replace files durably on every
-/// platform, directory entry included, using safe native calls instead of
-/// suppressing open errors. Until then, this gap also affects the other
-/// rename-based writers: credential replacement and the roster-retirement
-/// journal.
+/// Windows requires a different directory handle for flushing, supplied by
+/// the shared filesystem helper. Its errors are returned rather than treated
+/// as a successful flush.
 pub fn sync_parent_directory(path: &Path) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     #[cfg(test)]
-    KEY_DIRECTORY_SYNCS.with(|syncs| {
-        if let Some(syncs) = syncs.borrow_mut().as_mut() {
-            syncs.push(parent.to_owned());
-        }
-    });
+    record_directory_sync(parent);
     #[cfg(windows)]
     {
-        windows_sync_parent_directory(parent)
+        cortexkit_lease::sync_dir(parent)
     }
     #[cfg(not(windows))]
     {
@@ -844,11 +833,13 @@ pub fn sync_parent_directory(path: &Path) -> io::Result<()> {
     }
 }
 
-// Also compiled into Unix test builds, so the unit test below can pin the no-op
-// on a machine that never runs Windows. Windows production calls this function.
-#[cfg(any(windows, test))]
-fn windows_sync_parent_directory(_path: &Path) -> io::Result<()> {
-    Ok(())
+#[cfg(test)]
+pub(crate) fn record_directory_sync(parent: &Path) {
+    KEY_DIRECTORY_SYNCS.with(|syncs| {
+        if let Some(syncs) = syncs.borrow_mut().as_mut() {
+            syncs.push(parent.to_owned());
+        }
+    });
 }
 
 #[cfg(not(windows))]
@@ -1337,8 +1328,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    // Unix only: on Windows the parent-directory sync is a deliberate no-op
-    // (see sync_parent_directory), so there is no directory handle to check.
+    // Windows uses a different handle type supplied by the shared helper.
     #[cfg(unix)]
     #[test]
     fn sync_parent_directory_uses_read_only_syncable_handle() {
@@ -1369,9 +1359,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    // Missing-parent errors belong to the Unix directory-open contract. The
-    // Windows no-op deliberately does not inspect the parent at all.
-    #[cfg(unix)]
     #[test]
     fn sync_parent_directory_propagates_missing_parent() {
         let dir = unique_test_dir("missing-parent");
@@ -1379,23 +1366,6 @@ mod tests {
 
         let error = sync_parent_directory(&target).expect_err("missing parent must fail");
         assert_eq!(error.kind(), ErrorKind::NotFound);
-    }
-
-    #[test]
-    fn windows_directory_sync_returns_ok_without_opening_parent() {
-        let dir = unique_test_dir("windows-no-directory-sync");
-        assert!(!dir.exists(), "the parent must not exist for this control");
-        let target = dir.join("replacement.json");
-        assert!(
-            windows_sync_parent_directory(&target).is_ok(),
-            "Windows directory sync must return Ok without opening a missing parent"
-        );
-        #[cfg(windows)]
-        assert!(
-            sync_parent_directory(&target).is_ok(),
-            "the public Windows helper must use the no-op policy"
-        );
-        assert!(!dir.exists(), "directory sync must not create the parent");
     }
 
     #[test]

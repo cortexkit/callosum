@@ -24,10 +24,7 @@ pub struct AtomicFile {
 impl AtomicFile {
     pub fn new(destination: &Path, mode: FileMode) -> io::Result<Self> {
         refuse_symlink(destination)?;
-        let parent = destination
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
+        let parent = parent_dir(destination);
         destination.file_name().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "destination has no file name")
         })?;
@@ -77,10 +74,23 @@ impl AtomicFile {
         self.file.as_mut().unwrap().write_all(contents)
     }
 
-    /// Sync contents before publication, then attempt the directory sync via
-    /// [`crate::identity::sync_parent_directory`] (a no-op on Windows). Exclusive
-    /// publication uses a hard link so a concurrent creator cannot be overwritten.
-    pub fn publish(mut self, no_replace: bool) -> io::Result<()> {
+    /// Sync contents before publication. A hard link publishes a new name
+    /// without overwriting a concurrent creator, followed by a directory sync.
+    /// Replacement uses a durable same-directory rename instead.
+    pub fn publish(self, no_replace: bool) -> io::Result<()> {
+        self.publish_with_barriers(
+            no_replace,
+            cortexkit_lease::sync_dir,
+            cortexkit_lease::durable_replace,
+        )
+    }
+
+    fn publish_with_barriers(
+        mut self,
+        no_replace: bool,
+        sync_directory: impl FnOnce(&Path) -> io::Result<()>,
+        replace: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    ) -> io::Result<()> {
         if let Some(permissions) = self.permissions.take() {
             self.file.as_ref().unwrap().set_permissions(permissions)?;
         }
@@ -89,12 +99,21 @@ impl AtomicFile {
         refuse_symlink(&self.destination)?;
         if no_replace {
             fs::hard_link(&self.temporary, &self.destination)?;
+            sync_directory(parent_dir(&self.destination))?;
             fs::remove_file(&self.temporary)?;
         } else {
-            fs::rename(&self.temporary, &self.destination)?;
+            replace(&self.temporary, &self.destination)?;
         }
-        crate::identity::sync_parent_directory(&self.destination)
+        #[cfg(test)]
+        crate::identity::record_directory_sync(parent_dir(&self.destination));
+        Ok(())
     }
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }
 
 impl Drop for AtomicFile {

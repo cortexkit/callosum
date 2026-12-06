@@ -71,6 +71,33 @@ fn exclusive_publication_keeps_a_concurrent_winner() {
     assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
 }
 
+#[test]
+fn exclusive_publication_reports_failure_of_its_directory_barrier() {
+    let dir = Directory::new();
+    let path = dir.file();
+    let mut staged = AtomicFile::new(&path, FileMode::OwnerOnly).unwrap();
+    let temporary = staged.temporary_path().to_owned();
+    staged.write_all(b"evidence").unwrap();
+
+    let error = staged
+        .publish_with_barriers(
+            true,
+            |parent| {
+                assert_eq!(parent, dir.0);
+                assert_eq!(
+                    fs::read(&path).unwrap(),
+                    b"evidence",
+                    "sync after installing the name"
+                );
+                Err(io::Error::other("directory barrier failed"))
+            },
+            |_, _| panic!("exclusive publication must not replace anyone else's file"),
+        )
+        .unwrap_err();
+    assert_eq!(error.to_string(), "directory barrier failed");
+    assert!(!temporary.exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn owner_only_mode_is_set_before_writing_and_survives_publication() {

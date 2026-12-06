@@ -331,16 +331,6 @@ fn parent(path: &Path) -> io::Result<&Path> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no directory"))
 }
 
-#[cfg(unix)]
-fn sync_dir(path: &Path) -> io::Result<()> {
-    fs::File::open(path)?.sync_all()
-}
-
-#[cfg(not(unix))]
-fn sync_dir(_: &Path) -> io::Result<()> {
-    Ok(())
-}
-
 /// Publish without replacing a person's concurrent edit. The temporary file
 /// lives in the destination directory even when the legacy file does not.
 fn publish_new(path: &Path, body: &[u8]) -> io::Result<bool> {
@@ -360,7 +350,7 @@ fn publish_new(path: &Path, body: &[u8]) -> io::Result<bool> {
         file.sync_all()?;
         match fs::hard_link(&temporary, path) {
             Ok(()) => {
-                sync_dir(dir)?;
+                cortexkit_lease::sync_dir(dir)?;
                 Ok(true)
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
@@ -379,6 +369,15 @@ enum ArchiveOutcome {
 }
 
 fn archive(source: &Path, destination: &Path, digest: &str) -> io::Result<ArchiveOutcome> {
+    archive_with_sync(source, destination, digest, cortexkit_lease::sync_dir)
+}
+
+fn archive_with_sync(
+    source: &Path,
+    destination: &Path,
+    digest: &str,
+    sync_directory: impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<ArchiveOutcome> {
     match fs::read(source) {
         Ok(bytes) => {
             if hash(&bytes) != digest {
@@ -388,7 +387,7 @@ fn archive(source: &Path, destination: &Path, digest: &str) -> io::Result<Archiv
                 return Ok(ArchiveOutcome::Conflict);
             }
             // The archive must survive loss of power before unlinking the old name.
-            sync_dir(parent(destination)?)?;
+            sync_directory(parent(destination)?)?;
             match fs::remove_file(source) {
                 Ok(()) => {}
                 // ERROR_SHARING_VIOLATION: a reader can allow the copy but deny deletion.
@@ -397,11 +396,13 @@ fn archive(source: &Path, destination: &Path, digest: &str) -> io::Result<Archiv
                 }
                 Err(error) => return Err(error),
             }
-            sync_dir(parent(source)?)?;
+            sync_directory(parent(source)?)?;
             Ok(ArchiveOutcome::Complete)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             if hash(&fs::read(destination)?) == digest {
+                sync_directory(parent(destination)?)?;
+                sync_directory(parent(source)?)?;
                 Ok(ArchiveOutcome::Complete)
             } else {
                 Ok(ArchiveOutcome::Conflict)
@@ -426,6 +427,15 @@ pub fn finish(
     store: &FedStore,
     user_file: &Path,
     unstamped: bool,
+) -> Result<FinishedImport, String> {
+    finish_with_archive(store, user_file, unstamped, archive)
+}
+
+fn finish_with_archive(
+    store: &FedStore,
+    user_file: &Path,
+    unstamped: bool,
+    archive: impl FnOnce(&Path, &Path, &str) -> io::Result<ArchiveOutcome>,
 ) -> Result<FinishedImport, String> {
     let persisted = store
         .legacy_device_import()
@@ -772,6 +782,51 @@ mod tests {
         assert!(!rig.old_file.exists());
         assert_eq!(fs::read(&archive).unwrap(), legacy);
         assert_eq!(rig.store.device_configuration_revision().unwrap(), 1);
+    }
+
+    #[test]
+    fn profile_import_archive_barrier_must_succeed_before_unlink_or_completion() {
+        let rig = Rig::new(&json!({"wan_port_mapping":false}));
+        rig.commit(false);
+        let original = fs::read(&rig.old_file).unwrap();
+        fs::write(rig.archive_path(), &original).unwrap();
+
+        let failed = finish_with_archive(
+            &rig.store,
+            &rig.user_file,
+            false,
+            |source, destination, digest| {
+                archive_with_sync(source, destination, digest, |directory| {
+                    assert_eq!(directory, destination.parent().unwrap());
+                    assert_eq!(
+                        fs::read(source).unwrap(),
+                        original,
+                        "source must still exist at the barrier"
+                    );
+                    Err(io::Error::other("archive directory barrier failed"))
+                })
+            },
+        );
+        let error = failed
+            .err()
+            .expect("lack of durability must stop completion");
+        assert!(
+            error.contains("archive directory barrier failed"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&rig.old_file).unwrap(), original);
+        assert_eq!(fs::read(rig.archive_path()).unwrap(), original);
+        assert_eq!(
+            rig.store.legacy_device_import().unwrap().unwrap()["state"],
+            "pending"
+        );
+
+        assert!(rig.finish(false).notices.is_empty());
+        assert!(!rig.old_file.exists());
+        assert_eq!(
+            rig.store.legacy_device_import().unwrap().unwrap()["state"],
+            "complete"
+        );
     }
 
     #[cfg(windows)]
