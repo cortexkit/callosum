@@ -1085,9 +1085,10 @@ enrollment proof's message space.
 ## Local account lookup: `callosum.account_read`
 
 A local consumer can request `{"method":"callosum.account_read","params":{}}`
-to read the account id from this computer's rendezvous device credential. Callosum
-reloads the credential on every request and returns exactly `{"account_id":"…"}`;
-an expired bearer token still identifies the account. A missing credential or
+to read the account id from the daemon's loaded credential. Renewal and sign-in
+update that credential; this query does not reload the bearer from storage.
+It returns exactly `{"account_id":"…"}`; an expired bearer token still identifies
+the account. A missing credential or
 empty device token returns the typed `not_enrolled` refusal, while an unreadable
 or invalid credential returns `credential_invalid`. The query is local-only and
 is refused to federation peers even if an expose list names it.
