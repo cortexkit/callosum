@@ -697,6 +697,28 @@ async fn scope_test_manager(
     (scopes, harness, directory)
 }
 
+async fn shutdown_eviction_test(
+    scopes: Arc<FederatedScopes>,
+    harness: &mut subc_client_rs::test_support::ModuleHarness,
+    directory: PathBuf,
+) {
+    // A detached eviction keeps the store open until it sees shutdown.
+    // Windows cannot remove the database while any task still owns it.
+    let store = Arc::downgrade(&scopes.store);
+    scopes.shutdown.cancel();
+    drop(scopes);
+    harness.shutdown().await;
+    let started = std::time::Instant::now();
+    while store.strong_count() != 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "a task kept the federated scope test store open"
+        );
+        tokio::task::yield_now().await;
+    }
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 #[tokio::test]
 async fn nondeclaring_provider_does_not_consult_pairing_base_or_class() {
     let (scopes, mut harness, directory) = scope_test_manager("legacy-selector").await;
@@ -2847,9 +2869,7 @@ async fn forwarder_placement_timeout_does_not_cancel_or_multiply_evictions() {
     assert_eq!(shared.dispatched_calls(), 1);
     drop(forwarder);
     drop(shared);
-    drop(scopes);
-    harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    shutdown_eviction_test(scopes, &mut harness, directory).await;
 }
 
 /// A daemon `scope.apply` that has not answered must not hold another
@@ -3313,9 +3333,7 @@ async fn peer_at_its_cap_evicts_its_own_claim_instead_of_waiting_for_another_pee
         assert_eq!(state.peer_claim_count(full), 1);
         assert!(state.claims.contains_key(&draining));
     }
-    drop(scopes);
-    harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    shutdown_eviction_test(scopes, &mut harness, directory).await;
 }
 
 /// An open, idle route on `claim`'s scope, so evicting the claim waits for
@@ -3387,9 +3405,7 @@ async fn booked_placement_cleans_up_and_replans_on_every_wake() {
         );
         assert_eq!(state.peer_claim_count(peer), 2);
     }
-    drop(scopes);
-    harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    shutdown_eviction_test(scopes, &mut harness, directory).await;
 }
 
 /// A route close that unwinds still reports that it finished, so nothing
@@ -3450,9 +3466,7 @@ async fn hung_route_close_bounds_the_eviction_and_quarantines_the_claim() {
     );
     drop(placed);
     assert!(scopes.state.lock().unwrap().uncertain_claims.is_empty());
-    drop(scopes);
-    harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    shutdown_eviction_test(scopes, &mut harness, directory).await;
 }
 
 /// An eviction that gives up before its end goes out leaves the claim
@@ -3490,9 +3504,7 @@ async fn eviction_that_fails_before_sending_its_end_leaves_the_claim_usable() {
     .await;
     assert!(matches!(reused, Ok(Ok(_))), "the claim takes calls again");
     drop(reused);
-    drop(scopes);
-    harness.shutdown().await;
-    std::fs::remove_dir_all(directory).unwrap();
+    shutdown_eviction_test(scopes, &mut harness, directory).await;
 }
 
 /// Every claim scope requires a stamp, whatever the attribution: if the
