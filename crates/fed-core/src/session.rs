@@ -1619,7 +1619,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
     }
 
     /// Serve only the phone-to-computer share vocabulary, without session rotation.
-    /// The driver owns the share lifetime; the composition layer admits durable work.
+    /// The session driver refuses new declarations at or after expiry.
+    /// In fed-module, `share_serving` admits each assembled call and records its outcome.
     pub fn serving_shares(mut self) -> Self {
         self.share_serving = true;
         self
