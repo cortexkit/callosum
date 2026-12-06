@@ -255,15 +255,18 @@ Connected Devices runs on Windows, Linux and macOS. These parts differ:
   route from the kernel's routing table. On macOS, it asks the `route`
   command. On Windows, it doesn't look up the default route, so local addresses
   are listed without that preference.
-- **IPv6 addresses.** Connected Devices skips temporary and outdated IPv6
-  addresses. On Linux, it reads these flags from the kernel. On macOS, it reads
-  them from `ifconfig`. Windows doesn't provide them here, so a Windows
-  computer shares no IPv6 addresses, only IPv4.
+- **IPv6 addresses.** Connected Devices skips temporary IPv6 addresses and
+  prefers non-deprecated ones. On Linux it reads address flags from the kernel;
+  on macOS it reads them from `ifconfig`. On Windows it uses IP Helper to
+  identify stable IPv6 addresses that have passed duplicate address detection.
+  If it cannot classify an IPv6 address on Windows, it does not publish that
+  address. Other eligible addresses and the relay still work.
 - **Router port mapping.** The public address check needs a connection bound to
-  the network interface that faces the router. Linux binds by interface name
-  and macOS by interface index. Windows can't bind this way, so a Windows
-  computer doesn't share a mapped public address. Your devices reach it on the
-  local network or through the relay.
+  the network interface that faces the router. Linux binds by interface name,
+  macOS by interface index, and Windows by interface index via `IP_UNICAST_IF`.
+  If binding or the reachability check fails, Connected Devices does not publish
+  the mapped address. Your devices can still connect on the local network or
+  through the relay.
 - **Approval prompts.** The CortexKit daemon shows the prompt. On macOS, it's
   Touch ID or your account password. On Windows, it's Windows Hello, or your
   account credentials when Windows Hello isn't set up. On Linux, it's the
