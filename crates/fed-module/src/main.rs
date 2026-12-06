@@ -168,9 +168,12 @@ fn main() -> ExitCode {
         Arc::clone(&registration_teardown),
         connection_end,
     )) {
-        Ok(Stop::Closed) => {
+        Ok(Stop::Closed(end)) => {
             finish_registration_teardown(_log_handle, &registration_teardown);
-            ExitCode::SUCCESS
+            match end {
+                ConnectionEnd::Goodbye | ConnectionEnd::Closed => ExitCode::SUCCESS,
+                _ => ExitCode::FAILURE,
+            }
         }
         Ok(Stop::Signalled) => {
             // The teardown has run and been logged. Drop the runtime and the
@@ -203,8 +206,8 @@ fn finish_registration_teardown(
 
 /// How serve mode ended without an error.
 enum Stop {
-    /// The daemon closed the registration connection: a supervised stop.
-    Closed,
+    /// Only a GOODBYE is an orderly stop on the daemon's side.
+    Closed(ConnectionEnd),
     /// SIGTERM arrived. The caller must end the process by that signal.
     Signalled,
 }
@@ -820,8 +823,9 @@ async fn run_module(
     let _ = handler_state.module_handle.set(handle.clone());
     let serve_task = tokio::spawn(serve_future);
 
-    let Some(initial_delivery) = managed_settings.ready_at_start(&mut connection_end).await? else {
-        return Ok(Stop::Closed);
+    let initial_delivery = match managed_settings.ready_at_start(&mut connection_end).await? {
+        Ok(delivery) => delivery,
+        Err(end) => return Ok(Stop::Closed(end)),
     };
     handler_state.set_startup_stage(Some(("store", "Opening the Connected Devices store")));
     let storage_value = storage_rx
@@ -875,7 +879,7 @@ async fn run_module(
     )));
     let secrets = tokio::select! {
         result = fed_module::secret_source::wait_for_identity(device_key_path.clone(), token_import, store.clone(), vault, health.clone()) => result?,
-        _ = &mut connection_end => return Ok(Stop::Closed),
+        end = &mut connection_end => return Ok(Stop::Closed(end.unwrap_or(ConnectionEnd::Closed))),
     };
     handler_state.set_startup_stage(Some((
         "device_configuration",
@@ -920,7 +924,7 @@ async fn run_module(
                     tokio::select! {
                         result = views.changed() => result.map_err(|_| "settings delivery closed after import")?,
                         result = delivery.changed() => result.map_err(|_| "settings delivery closed after import")?,
-                        _ = &mut connection_end => return Ok(Stop::Closed),
+                        end = &mut connection_end => return Ok(Stop::Closed(end.unwrap_or(ConnectionEnd::Closed))),
                     }
                 }
             }
@@ -1291,12 +1295,12 @@ async fn run_module(
     let (cause, result) = tokio::select! {
         // Remote closure exits inside the SDK after its lifecycle hook, so
         // main must tear down before that hook returns, not after serve_task.
-        Ok(_end) = connection_end => (
-            "registration connection closed".to_string(),
-            Ok(Stop::Closed),
+        Ok(end) = connection_end => (
+            format!("registration connection closed ({end})"),
+            Ok(Stop::Closed(end)),
         ),
         served = serve_task => match served {
-            Ok(Ok(())) => ("registration connection closed".to_string(), Ok(Stop::Closed)),
+            Ok(Ok(())) => ("registration connection closed".to_string(), Ok(Stop::Closed(ConnectionEnd::Closed))),
             Ok(Err(e)) => {
                 let reason = format!("serve loop: {e}");
                 (reason.clone(), Err(reason))
@@ -1628,7 +1632,7 @@ impl ModuleSettings {
     async fn ready_at_start(
         &self,
         connection_end: &mut tokio::sync::oneshot::Receiver<ConnectionEnd>,
-    ) -> Result<Option<fed_module::settings::Delivery>, String> {
+    ) -> Result<Result<fed_module::settings::Delivery, ConnectionEnd>, String> {
         use fed_module::settings::Delivery;
 
         let mut delivery = self.active.delivery();
@@ -1636,7 +1640,7 @@ impl ModuleSettings {
             result = delivery.wait_for(Option::is_some) => {
                 drop(result.map_err(|_| "settings delivery closed")?);
             }
-            _ = &mut *connection_end => return Ok(None),
+            end = &mut *connection_end => return Ok(Err(end.unwrap_or(ConnectionEnd::Closed))),
         }
         let first = self
             .active
@@ -1645,10 +1649,9 @@ impl ModuleSettings {
         if matches!(first, Delivery::Failed(_)) {
             // Stay registered for health without opening the store or importing
             // legacy settings and secrets. A restart can try a new declaration.
-            let _ = connection_end.await;
-            return Ok(None);
+            return Ok(Err(connection_end.await.unwrap_or(ConnectionEnd::Closed)));
         }
-        Ok(Some(first.clone()))
+        Ok(Ok(first.clone()))
     }
 }
 

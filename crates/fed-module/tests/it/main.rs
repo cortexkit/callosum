@@ -33,6 +33,7 @@ mod qr_pairing;
 mod quota_federation_e2e;
 mod r2_structural_guards;
 mod reference_leaf;
+mod registration_exit;
 mod remote_pairing;
 mod rig_ports;
 mod rig_profile_guard;

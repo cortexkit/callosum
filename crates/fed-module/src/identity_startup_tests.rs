@@ -224,7 +224,7 @@ async fn refused_first_settings_delivery_keeps_startup_health_only() {
         "refused startup must wait for disconnect, not open storage"
     );
     drop(connected);
-    assert_eq!(startup.await.unwrap(), None);
+    assert_eq!(startup.await.unwrap(), Err(ConnectionEnd::Closed));
     for (path, body) in originals {
         assert_eq!(std::fs::read(path).unwrap(), body);
     }
@@ -245,7 +245,7 @@ async fn gated_first_delivery_boots_defaults_and_relays_both_health_notices() {
     let (_connected, mut ended) = tokio::sync::oneshot::channel();
     assert_eq!(
         settings.ready_at_start(&mut ended).await.unwrap(),
-        Some(Delivery::Gated)
+        Ok(Delivery::Gated)
     );
     assert_eq!(
         settings.active.startup_snapshot(),
@@ -295,7 +295,7 @@ async fn later_refusal_keeps_the_view_and_relays_oversized_import_details() {
     let (_connected, mut ended) = tokio::sync::oneshot::channel();
     assert_eq!(
         settings.ready_at_start(&mut ended).await.unwrap(),
-        Some(Delivery::Active)
+        Ok(Delivery::Active)
     );
     assert!(!settings.active.startup_snapshot().live.wan_port_mapping);
     let report = checked_health(&handler).await;
