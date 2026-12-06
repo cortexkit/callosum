@@ -279,6 +279,22 @@ async fn share_reports_changed_and_nothing_changed_lines() {
 }
 
 #[tokio::test]
+async fn share_on_reapproves_an_enabled_switch_that_needs_review() {
+    let ops = FakeOps::new(vec![]).with_devices(serde_json::json!([
+        {"fingerprint": "9f72ea0cf49536e3c66c787f705186df", "name": "Office Mac",
+         "shares": [{"module": "ckbus", "share": "hub", "enabled": true, "needs_review": true}]}
+    ]));
+    let mut output = Vec::new();
+    set_share(&ops, "Office Mac", "ckbus/hub", true, &mut output)
+        .await
+        .unwrap();
+    assert_eq!(ops.calls.lock().unwrap()[1].0, "callosum.sharing_set");
+    assert!(!String::from_utf8(output)
+        .unwrap()
+        .contains("Nothing changed"));
+}
+
+#[tokio::test]
 async fn share_rejects_unknown_device_and_invalid_switch_paths() {
     let ops = FakeOps::new(vec![]);
     assert!(

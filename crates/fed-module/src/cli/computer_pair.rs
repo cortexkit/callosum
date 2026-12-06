@@ -482,16 +482,17 @@ pub(crate) async fn set_share(
     let short = fingerprint.get(..8).unwrap_or(fingerprint);
     let name = fed_core::pairing::display_safe(device["name"].as_str().unwrap_or(fingerprint));
     let state = if enabled { "on" } else { "off" };
-    let before = device
+    let switch = device
         .get("shares")
         .and_then(Value::as_array)
         .and_then(|shares| {
             shares.iter().find(|entry| {
                 entry["module"].as_str() == Some(module) && entry["share"].as_str() == Some(share)
             })
-        })
-        .and_then(|entry| entry.get("enabled").and_then(Value::as_bool));
-    if before == Some(enabled) {
+        });
+    let before = switch.and_then(|entry| entry["enabled"].as_bool());
+    let needs_review = switch.is_some_and(|entry| entry["needs_review"] == true);
+    if before == Some(enabled) && !(enabled && needs_review) {
         writeln!(
             output,
             "Nothing changed: {name} ({short}) sharing {module}/{share} is already {state}."
