@@ -2503,6 +2503,83 @@ async fn leaf_rekey_drains_an_admitted_pure_call_before_rotation_bye() {
 }
 
 #[tokio::test]
+async fn leaf_rekey_routes_watch_end_read_before_its_bye() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let (trigger, rekey) = oneshot::channel();
+    let (session, mut peer, reads, writes) =
+        gated_leaf_session_with_rekey(&client, Some(trigger)).await;
+    let mut watch = session
+        .open_watch("remote", "get.watch", b"{}".to_vec())
+        .await
+        .unwrap();
+    let FedHeader::Subscribe { id, .. } = peer.next_frame().await.header else {
+        panic!("expected a subscribe");
+    };
+    peer.send(serde_json::json!({"type":"open","id":id}), &[])
+        .await;
+    peer.send(serde_json::json!({"type":"notice","id":id}), b"first")
+        .await;
+    assert_eq!(
+        timeout(GUARD, watch.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        b"first"
+    );
+    writes.close();
+    session
+        .handle
+        .send(OutboundFrame {
+            header_json: br#"{"type":"keepalive"}"#.to_vec(),
+            body: Vec::new(),
+        })
+        .await
+        .unwrap();
+    timeout(GUARD, async {
+        while writes.0.waker.lock().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(rekey.await.unwrap().request());
+    timeout(GUARD, async {
+        while session.accepting_calls() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // The blocked write keeps the driver's queued bye from stopping reads.
+    let end = serde_json::json!({"type":"end","id":id,"reason":"completed"});
+    let wire_len = serde_json::to_vec(&end).unwrap().len() + 8 + 16 + 4;
+    let before = reads
+        .0
+        .received_bytes
+        .load(std::sync::atomic::Ordering::Relaxed);
+    peer.send(end, &[]).await;
+    timeout(GUARD, async {
+        while reads
+            .0
+            .received_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
+            < before + wire_len
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    writes.open();
+    let result = timeout(GUARD, watch.next()).await.unwrap();
+    assert!(result.is_none(), "the received clean end became {result:?}");
+    assert!(
+        matches!(peer_close_reason(&mut peer).await, Some(CloseReason::PeerBye { code }) if code == "fed_rekey")
+    );
+}
+
+#[tokio::test]
 async fn leaf_session_routes_startup_catalog_recovery_and_live_confirmations() {
     assert_leaf_startup_recovery(false).await;
     assert_leaf_startup_recovery(true).await;
@@ -2980,6 +3057,7 @@ struct Gate(Arc<GateState>);
 struct GateState {
     closed: std::sync::atomic::AtomicBool,
     waker: Mutex<Option<std::task::Waker>>,
+    received_bytes: std::sync::atomic::AtomicUsize,
 }
 
 impl Gate {
@@ -3027,7 +3105,13 @@ impl tokio::io::AsyncRead for GatedStream {
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         std::task::ready!(self.reads.poll_open(cx));
-        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let result = std::task::ready!(std::pin::Pin::new(&mut self.inner).poll_read(cx, buf));
+        self.reads.0.received_bytes.fetch_add(
+            buf.filled().len() - before,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        std::task::Poll::Ready(result)
     }
 }
 
@@ -3059,6 +3143,13 @@ impl tokio::io::AsyncWrite for GatedStream {
 /// Open a leaf session over a [`GatedStream`]; returns the session, the
 /// peer, and the read and write gates.
 async fn gated_leaf_session(client: &Arc<Client>) -> (OriginSession, LeafPeer, Gate, Gate) {
+    gated_leaf_session_with_rekey(client, None).await
+}
+
+async fn gated_leaf_session_with_rekey(
+    client: &Arc<Client>,
+    rekey: Option<oneshot::Sender<fed_core::session::RekeyTrigger>>,
+) -> (OriginSession, LeafPeer, Gate, Gate) {
     let ((local, leaf_noise), remote) = leaf_transport().await;
     let (reads, writes) = (Gate::default(), Gate::default());
     let local = GatedStream {
@@ -3066,8 +3157,14 @@ async fn gated_leaf_session(client: &Arc<Client>) -> (OriginSession, LeafPeer, G
         reads: reads.clone(),
         writes: writes.clone(),
     };
-    let (opened, mut peer) =
-        LeafPeer::connect_transport(client, (local, leaf_noise), remote, serving_hello()).await;
+    let (opened, mut peer) = LeafPeer::connect_transport_with_rekey(
+        client,
+        (local, leaf_noise),
+        remote,
+        serving_hello(),
+        rekey,
+    )
+    .await;
     peer.empty_catalog().await;
     let session = timeout(GUARD, opened).await.unwrap().unwrap().unwrap();
     (session, peer, reads, writes)

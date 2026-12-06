@@ -301,17 +301,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
                         // the driver delivers meanwhile (replies, watch
                         // notices): it was read before the close, and its
                         // waiters are still listening.
-                        let _ = timeout(QUEUE_TIMEOUT, async {
-                            while let Some(event) = events.recv().await {
-                                if matches!(event, SessionEvent::Closed(_)) {
-                                    break;
-                                }
-                                // A frame this router refuses during shutdown
-                                // ends nothing early; the wait is for Closed.
-                                let _ = router.route(Some(event), &mut events).await;
-                            }
-                        })
-                        .await;
+                        let _ = timeout(QUEUE_TIMEOUT, router.route_until_closed(&mut events)).await;
                         return LeafExit::Closed;
                     }
                     drained = async { timeout_at(drain_deadline.unwrap(), draining.calls_drained()).await }, if drain_deadline.is_some() => {
@@ -348,11 +338,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
             let code = if initiator { "fed_rekey" } else { "fed_rekey_needed" };
             let _ = timeout(QUEUE_TIMEOUT, async {
                 if router.handle.bye(code).await.is_ok() {
-                    while let Some(event) = events.recv().await {
-                        if matches!(event, SessionEvent::Closed(_)) {
-                            break;
-                        }
-                    }
+                    router.route_until_closed(&mut events).await;
                 }
             }).await;
             LeafExit::Rotation
@@ -385,6 +371,16 @@ struct LeafRouter {
 }
 
 impl LeafRouter {
+    /// Deliver received frames before turning the driver's close into session loss.
+    async fn route_until_closed(&mut self, events: &mut tokio::sync::mpsc::Receiver<SessionEvent>) {
+        while let Some(event) = events.recv().await {
+            if matches!(event, SessionEvent::Closed(_)) {
+                break;
+            }
+            let _ = self.route(Some(event), events).await;
+        }
+    }
+
     async fn route(
         &mut self,
         event: Option<SessionEvent>,
