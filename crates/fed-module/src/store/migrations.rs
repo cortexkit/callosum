@@ -1817,4 +1817,54 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         // Existing queued removals have no recorded enqueue timestamp.
         statements: "ALTER TABLE device_removed_outbox ADD COLUMN enqueued_at_ms INTEGER;",
     },
+    Migration {
+        version: 91,
+        statements: "
+            CREATE TABLE fed_roster_revision (
+                id INTEGER PRIMARY KEY CHECK(id = 1), revision INTEGER NOT NULL
+            );
+            INSERT INTO fed_roster_revision VALUES (1, 0);
+            CREATE TRIGGER fed_roster_revision_roster_insert AFTER INSERT ON roster BEGIN
+                UPDATE fed_roster_revision SET revision = revision + 1 WHERE id = 1;
+            END;
+            CREATE TRIGGER fed_roster_revision_roster_update AFTER UPDATE ON roster BEGIN
+                UPDATE fed_roster_revision SET revision = revision + 1 WHERE id = 1;
+            END;
+            CREATE TRIGGER fed_roster_revision_roster_delete AFTER DELETE ON roster BEGIN
+                UPDATE fed_roster_revision SET revision = revision + 1 WHERE id = 1;
+            END;
+            CREATE TRIGGER fed_roster_revision_hold_insert AFTER INSERT ON trust_restore_unconfirmed BEGIN
+                UPDATE fed_roster_revision SET revision = revision + 1 WHERE id = 1;
+            END;
+            CREATE TRIGGER fed_roster_revision_hold_update AFTER UPDATE ON trust_restore_unconfirmed BEGIN
+                UPDATE fed_roster_revision SET revision = revision + 1 WHERE id = 1;
+            END;
+            CREATE TRIGGER fed_roster_revision_hold_delete AFTER DELETE ON trust_restore_unconfirmed BEGIN
+                UPDATE fed_roster_revision SET revision = revision + 1 WHERE id = 1;
+            END;
+            CREATE TRIGGER fed_roster_revision_tombstone_insert AFTER INSERT ON rdv_tombstones BEGIN
+                UPDATE fed_roster_revision SET revision = revision + 1 WHERE id = 1;
+            END;
+            CREATE TRIGGER fed_roster_revision_supersession_insert AFTER INSERT ON rdv_supersession BEGIN
+                UPDATE fed_roster_revision SET revision = revision + 1 WHERE id = 1;
+            END;
+            CREATE TRIGGER fed_roster_revision_supersession_update AFTER UPDATE ON rdv_supersession BEGIN
+                UPDATE fed_roster_revision SET revision = revision + 1 WHERE id = 1;
+            END;
+            CREATE TRIGGER fed_roster_revision_supersession_delete AFTER DELETE ON rdv_supersession BEGIN
+                UPDATE fed_roster_revision SET revision = revision + 1 WHERE id = 1;
+            END;
+            CREATE TRIGGER fed_roster_revision_grant_insert AFTER INSERT ON remote_pair_grants BEGIN
+                UPDATE fed_roster_revision SET revision = revision + 1 WHERE id = 1;
+            END;
+            CREATE TRIGGER fed_roster_revision_grant_update AFTER UPDATE ON remote_pair_grants BEGIN
+                UPDATE fed_roster_revision SET revision = revision + 1 WHERE id = 1;
+            END;
+            CREATE TRIGGER fed_roster_revision_grant_delete AFTER DELETE ON remote_pair_grants BEGIN
+                UPDATE fed_roster_revision SET revision = revision + 1 WHERE id = 1;
+            END;
+            CREATE INDEX roster_next_grace ON roster(session_assertion_anchor_ms)
+                WHERE provenance = 'org_member';
+        ",
+    },
 ];

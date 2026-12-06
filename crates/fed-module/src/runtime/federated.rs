@@ -977,6 +977,20 @@ impl RendezvousRuntime {
         }
         result
     }
+
+    pub(super) async fn reconcile_idle_scope_routes(&self) {
+        let Some(scopes) = self.shared.dispatch.federated_scopes.get() else {
+            return;
+        };
+        let _order = scopes.control.lock().await;
+        let result = scopes
+            .lock_state()
+            .and_then(|mut state| scopes.close_idle_routes(&mut state));
+        if let Err(error) = result {
+            tracing::error!(target: "runtime", "federated route reconciliation failed; stopping: {error}");
+            self.shared.shutdown.cancel();
+        }
+    }
 }
 
 impl FederatedScopes {
@@ -1724,6 +1738,13 @@ impl FederatedScopes {
             self.route_changed.notify_waiters();
         }
         Ok(())
+    }
+
+    fn close_idle_routes(&self, state: &mut ScopeState) -> Result<(), String> {
+        self.close_matching_routes(state, |route| {
+            route.activity.pins.load(Ordering::SeqCst) == 0
+                && route.activity.last_used().elapsed() >= Duration::from_secs(60)
+        })
     }
 
     /// Forget `key`'s build-class record when no route opened under the key
@@ -2603,10 +2624,7 @@ impl FederatedScopes {
         self.cleanup_uncertain_claims(&order).await;
         let names = {
             let mut state = self.lock_state()?;
-            self.close_matching_routes(&mut state, |route| {
-                route.activity.pins.load(Ordering::SeqCst) == 0
-                    && route.activity.last_used().elapsed() >= Duration::from_secs(60)
-            })?;
+            self.close_idle_routes(&mut state)?;
             if let Some(profile) = profile {
                 state.names = profile
                     .peers

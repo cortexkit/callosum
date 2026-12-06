@@ -2583,6 +2583,7 @@ pub(crate) mod remote_providers;
 use reexport::*;
 
 mod rendezvous;
+mod roster_upkeep;
 pub use rendezvous::build_runtimes_with_control;
 pub(crate) use rendezvous::capture_relay_attempt_receipt;
 use rendezvous::*;
@@ -2654,6 +2655,7 @@ source_files!(
         "runtime/remote_pair/batch.rs",
         "runtime/remote_pair/batch_ceremony.rs",
         "runtime/rendezvous.rs",
+        "runtime/roster_upkeep.rs",
         "runtime/session_preparation.rs",
         "runtime/share_serving.rs",
         "runtime/subscriptions.rs",

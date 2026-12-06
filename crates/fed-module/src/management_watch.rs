@@ -33,6 +33,8 @@ pub struct Signals {
     hub: watch::Sender<u64>,
     device_removed: watch::Sender<u64>,
     remote_pairing: watch::Sender<u64>,
+    assertion_grace: tokio::sync::Notify,
+    durable_roster: watch::Sender<u64>,
     device_configuration: watch::Sender<u64>,
     /// Peer addresses changed: rendezvous candidates or live hub offers.
     /// Presence traffic, so only the watches that show addresses follow it.
@@ -100,6 +102,26 @@ impl Signals {
 
     pub(crate) fn subscribe_remote_pairing(&self) -> watch::Receiver<u64> {
         self.remote_pairing.subscribe()
+    }
+    pub(crate) fn reschedule_assertion_grace(&self) {
+        self.assertion_grace.notify_one();
+    }
+
+    pub(crate) async fn assertion_grace_changed(&self) {
+        self.assertion_grace.notified().await;
+    }
+
+    pub(crate) fn durable_roster_changed(&self) {
+        self.durable_roster
+            .send_modify(|rev| *rev = rev.wrapping_add(1));
+    }
+
+    pub(crate) fn subscribe_durable_roster(&self) -> watch::Receiver<u64> {
+        self.durable_roster.subscribe()
+    }
+
+    pub(crate) fn vault_hold_revision(&self) -> (u64, u64) {
+        (*self.remote_pairing.borrow(), *self.durable_roster.borrow())
     }
     /// A registry write committed. `pairing_changed` is false when it changed
     /// only timestamps or addresses, which the pairing watches do not show.

@@ -1,6 +1,43 @@
 use super::*;
 
 #[test]
+fn roster_revision_tracks_commits_from_another_connection_and_grace_deadlines() {
+    let root = temp_dir("roster-revision");
+    let store = FedStore::open(&descriptor(&root)).unwrap();
+    let other = rusqlite::Connection::open(root.join("store.db")).unwrap();
+    let initial = store.roster_revision().unwrap();
+    let peer = "11".repeat(32);
+    other
+        .execute(
+            "INSERT INTO trust_restore_unconfirmed VALUES (?1, 0)",
+            [&peer],
+        )
+        .unwrap();
+    assert_eq!(store.roster_revision().unwrap(), initial + 1);
+    assert_eq!(store.next_assertion_grace_ms().unwrap(), None);
+    other.execute(
+        "INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch, session_assertion_anchor_ms)
+         VALUES (?1, 'org_member', 1, 0, 1000)",
+        [&peer],
+    ).unwrap();
+    assert_eq!(store.roster_revision().unwrap(), initial + 2);
+    assert_eq!(
+        store.next_assertion_grace_ms().unwrap(),
+        Some(1001 + fed_core::rdv::ASSERTION_TTL_MS + fed_core::rdv::ASSERTION_GRACE_MS)
+    );
+    other
+        .execute(
+            "UPDATE roster SET session_assertion_anchor_ms = NULL WHERE peer_pubkey_hex = ?1",
+            [&peer],
+        )
+        .unwrap();
+    assert_eq!(store.roster_revision().unwrap(), initial + 3);
+    assert_eq!(store.next_assertion_grace_ms().unwrap(), Some(0));
+    drop((other, store));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn outbox_health_counts_pending_records_and_does_not_invent_legacy_age() {
     let root = temp_dir("outbox-health");
     let store = FedStore::open(&descriptor(&root)).unwrap();

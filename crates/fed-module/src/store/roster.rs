@@ -1316,6 +1316,39 @@ impl FedStore {
             .collect())
     }
 
+    /// Connection-independent so commits from a separate CLI are visible.
+    pub(crate) fn roster_revision(&self) -> Result<u64, StoreError> {
+        self.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT revision FROM fed_roster_revision WHERE id = 1",
+                [],
+                |row| sql_unsigned(row, 0),
+            )
+        })
+    }
+
+    /// `0` makes a member with no assertion eligible for immediate suspension.
+    pub(crate) fn next_assertion_grace_ms(&self) -> Result<Option<u64>, StoreError> {
+        use fed_core::rdv::ASSERTION_GRACE_MS;
+        self.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT session_assertion_anchor_ms FROM roster WHERE provenance = 'org_member'
+                 ORDER BY session_assertion_anchor_ms LIMIT 1",
+                [],
+                |row| {
+                    let anchor = row
+                        .get::<_, Option<i64>>(0)?
+                        .map(|value| nonnegative_i64(value, "assertion grace anchor"))
+                        .transpose()?;
+                    Ok(anchor.map_or(0, |anchor| {
+                        anchor.saturating_add(ASSERTION_TTL_MS + ASSERTION_GRACE_MS + 1)
+                    }))
+                },
+            )
+            .optional()
+        })
+    }
+
     /// Migrate the legacy profile boolean exactly once.  Only explicit true
     /// rows mint trust; peers without that legacy bit remain Pending by absence.
     pub fn migrate_profile_verified(

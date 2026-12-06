@@ -1327,7 +1327,7 @@ impl RendezvousRuntime {
     }
 
     #[cfg(test)]
-    async fn wait_before_grace_cas(&self) {
+    pub(super) async fn wait_before_grace_cas(&self) {
         let wait = self
             .before_grace_cas
             .lock()
@@ -4142,46 +4142,6 @@ impl RendezvousRuntime {
         }
     }
 
-    /// Sweep roster entries whose assertion grace has expired. Each downgrade
-    /// first publishes a fail-closed in-memory latch, then commits only while the
-    /// complete observed Member row is still the durable predecessor.
-    pub async fn sweep_assertion_grace(&self, now_ms: u64) {
-        let store = Arc::clone(&self.shared.store);
-        let expired = run_supervised_blocking(&self.shared, "grace sweep read", move || {
-            store.roster_grace_expired(now_ms)
-        })
-        .await
-        .unwrap_or_else(|error| Err(StoreError::Backend(error.to_string())));
-        let Ok(expired) = expired else {
-            tracing::error!(target: "runtime", "assertion grace sweep could not read roster");
-            return;
-        };
-        for (pubkey, current) in expired {
-            if !matches!(
-                current.provenance,
-                Provenance::OrgGrant(OrgMembership::Member)
-            ) {
-                continue;
-            }
-            #[cfg(test)]
-            self.wait_before_grace_cas().await;
-            let _ = self.apply_grace_suspension(pubkey, current).await;
-        }
-    }
-
-    pub fn spawn_assertion_grace_sweeper(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
-        let runtime = Arc::clone(self);
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(30));
-            loop {
-                tokio::select! {
-                    () = runtime.shared.shutdown.cancelled() => return,
-                    _ = tick.tick() => runtime.sweep_assertion_grace(unix_now_ms()).await,
-                }
-            }
-        })
-    }
-
     async fn retry_indeterminate_exposures(&self) -> usize {
         let targets = self
             .peers
@@ -4226,25 +4186,6 @@ impl RendezvousRuntime {
                 tokio::select! {
                     () = runtime.shared.shutdown.cancelled() => return,
                     () = sleep(delay) => {}
-                }
-            }
-        })
-    }
-
-    /// Poll all durable roster state for CLI writes while the WAN is quiet.
-    /// Connect offers use a separate primary-key lookup for their sender.
-    pub fn spawn_roster_poller(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
-        let runtime = Arc::clone(self);
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_millis(DEFAULT_KEEPALIVE_MS));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // A pairing in this process releases a restored device at once.
-            let mut pairing = runtime.shared.store.management_signals.subscribe_pairing();
-            loop {
-                tokio::select! {
-                    () = runtime.shared.shutdown.cancelled() => return,
-                    _ = tick.tick() => runtime.refresh_roster_from_store().await,
-                    Ok(()) = pairing.changed() => runtime.reload_restore_holds().await,
                 }
             }
         })
