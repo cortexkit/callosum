@@ -139,6 +139,16 @@ pub(super) enum ReserveError {
     OwnershipChanged,
 }
 
+/// What [`EffectRegistry::other_copy`] found.
+pub(super) enum OtherCopy {
+    /// Another copy owns the effect; answer the call with this instead.
+    Found(AdmissionDecision),
+    /// Some copy took or released the effect since the watch began.
+    Changed,
+    /// No other copy, and nothing changed since the watch began.
+    None,
+}
+
 /// What [`EffectRegistry::promote_ledgered`] found.
 pub(super) enum Promotion<T> {
     Promoted(T),
@@ -304,6 +314,40 @@ impl EffectRegistry {
             effect: effect.clone(),
             token,
         })
+    }
+
+    /// Look for another copy of `call`'s effect before the call is refused
+    /// with an answer that says it never ran. A ledgered call that finds a
+    /// ledgered copy still admitting or running is told the outcome is
+    /// unknown, since that copy may run; the peer then learns the outcome
+    /// through reconciliation (fed-wire §8.8).
+    pub(super) fn other_copy(
+        &self,
+        call: &CallMeta,
+        ledgered: bool,
+        watch: &EffectWatch,
+    ) -> OtherCopy {
+        let incoming = crate::claims::identity(&call.on_behalf_of);
+        let Ok(state) = self.state.lock() else {
+            return OtherCopy::Found(Self::unavailable());
+        };
+        if let Some(refusal) = Self::refusal(&state, &call.effect, &incoming, ledgered) {
+            return OtherCopy::Found(refusal);
+        }
+        if ledgered && state.ledgered.contains_key(&call.effect) {
+            return OtherCopy::Found(AdmissionDecision::Refuse {
+                code: "fed_dispatch_ambiguous",
+                message: "another copy of this effect is in progress".into(),
+            });
+        }
+        if state
+            .watched
+            .get(&call.effect)
+            .is_none_or(|count| count.changes != watch.seen)
+        {
+            return OtherCopy::Changed;
+        }
+        OtherCopy::None
     }
 
     /// Start watching `effect`; see [`EffectWatch`].

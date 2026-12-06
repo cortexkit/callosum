@@ -60,7 +60,9 @@ use canonical::{number_round_trips, ExactDecimal};
 #[cfg(test)]
 use effect_registry::SETTLED_RING;
 pub use effect_registry::{EffectRegistry, RingAdmission};
-use effect_registry::{LedgeredHold, Promotion, PureReservationGuard, ReserveError, SessionOwner};
+use effect_registry::{
+    LedgeredHold, OtherCopy, Promotion, PureReservationGuard, ReserveError, SessionOwner,
+};
 
 const FED_DISPATCH_AMBIGUOUS: &str = "fed_dispatch_ambiguous";
 const FED_MUTABILITY_STALE: &str = "fed_mutability_stale";
@@ -1788,6 +1790,32 @@ impl<D: LocalDispatch> Forwarder<D> {
         }
     }
 
+    /// What another copy of `call_meta`'s effect calls for, read just before
+    /// the call would be refused as never run: the ledger's answer, or the
+    /// registry's when a copy on any of the peer's sessions owns the effect.
+    /// `None` when there is no copy and the refusal stands. The registry is
+    /// watched across the ledger read, so a copy that is admitted, recorded
+    /// and gone within it is found by reading the ledger again.
+    async fn answer_for_other_copy(&self, call_meta: &CallMeta) -> Option<AdmissionDecision> {
+        let ledgered = self.effects_v1 && matches!(call_meta.mutating, Some(true));
+        let watch = self.effect_registry.watch(&call_meta.effect);
+        for _ in 0..PURE_CLASSIFY_ATTEMPTS {
+            let decision = self.lookup_existing_decision(call_meta).await;
+            if !matches!(decision, AdmissionDecision::Admit) {
+                return Some(decision);
+            }
+            match self.effect_registry.other_copy(call_meta, ledgered, &watch) {
+                OtherCopy::Found(decision) => return Some(decision),
+                OtherCopy::Changed => continue,
+                OtherCopy::None => return None,
+            }
+        }
+        Some(AdmissionDecision::Refuse {
+            code: FED_DISPATCH_AMBIGUOUS,
+            message: "effect ownership kept changing".into(),
+        })
+    }
+
     /// Handle one inbound `call`. Admission is decided inline; an admitted call
     /// spawns its dispatch task and returns. Immediate terminals are returned to
     /// the session so it can place them on the bounded output queue itself.
@@ -1968,6 +1996,14 @@ impl<D: LocalDispatch> Forwarder<D> {
             match placement {
                 Ok(prepared) => prepared,
                 Err(code) => {
+                    // Every placement refusal tells the peer the call never
+                    // ran. Placement can take seconds, long enough for a copy
+                    // of this effect on another session to be admitted or
+                    // recorded, so the classification made before it is
+                    // read again first.
+                    if let Some(decision) = self.answer_for_other_copy(&call_meta).await {
+                        return self.existing_call_frame(peer, &call, decision).await;
+                    }
                     return Some(
                         self.refuse(
                             peer,
@@ -1977,7 +2013,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                             "claim placement unavailable",
                         )
                         .await,
-                    )
+                    );
                 }
             }
         };
@@ -10102,6 +10138,196 @@ mod tests {
         async fn cancel(&self, effect: &EffectRef) {
             self.inner.cancel(effect).await;
         }
+    }
+
+    struct RefusedPlacementGate {
+        started: Semaphore,
+        release: Semaphore,
+        refusal: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl LocalDispatch for RefusedPlacementGate {
+        async fn prepare_claim(
+            &self,
+            _module: &str,
+            _surface: CallSurfaceKind,
+            _claim: Option<&Value>,
+            _origin: Option<&Value>,
+            _max_claims: usize,
+            _module_window: usize,
+        ) -> Result<PreparedDispatch, &'static str> {
+            self.started.add_permits(1);
+            self.release.acquire().await.unwrap().forget();
+            Err(self.refusal)
+        }
+
+        async fn call(
+            &self,
+            _effect: &EffectRef,
+            _module: &str,
+            _surface: CallSurfaceKind,
+            _body: Vec<u8>,
+            _framed: bool,
+        ) -> DispatchOutcome {
+            panic!("a duplicate effect cannot reach dispatch")
+        }
+
+        async fn cancel(&self, _effect: &EffectRef) {}
+    }
+
+    #[tokio::test]
+    async fn stale_placement_refusals_replay_the_original_effect_instead_of_proving_never_ran() {
+        for refusal in ["fed_busy", "fed_claim_unsupported"] {
+            let profile = Arc::new(test_peer());
+            let (store, dir) = temp_store(refusal);
+            let admission: Arc<dyn EffectAdmission> = Arc::new(LedgerAdmission::new(
+                Arc::clone(&store),
+                64,
+                u64::MAX,
+                EffectRegistry::new(),
+            ));
+            let budget = ExecutionBudget::new(4);
+            let dispatch = Arc::new(RefusedPlacementGate {
+                started: Semaphore::new(0),
+                release: Semaphore::new(0),
+                refusal,
+            });
+            let (old_tx, mut old_rx) = mpsc::channel(4);
+            let (new_tx, _new_rx) = mpsc::channel(4);
+            let old = Forwarder::with_execution_budget(
+                Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+                    body: b"recorded".to_vec(),
+                    binary: false,
+                })),
+                Arc::clone(&admission),
+                Arc::clone(&store),
+                "fp".into(),
+                Arc::clone(&budget),
+                Duration::from_secs(30),
+                true,
+                4096,
+                old_tx,
+            );
+            let replacement = Arc::new(Forwarder::with_execution_budget(
+                Arc::clone(&dispatch),
+                admission,
+                Arc::clone(&store),
+                "fp".into(),
+                budget,
+                Duration::from_secs(30),
+                true,
+                4096,
+                new_tx,
+            ));
+            let mut effect = effects_call(1, "stub", "stub_echo", true);
+            effect.authority_snapshot.device_class = Some(crate::roster::DeviceClass::Computer);
+            effect.on_behalf_of = Some(json!({"kind":"agent","agent_id":"sage"}));
+            let copy = tokio::spawn({
+                let effect = effect.clone();
+                let replacement = Arc::clone(&replacement);
+                let profile = Arc::clone(&profile);
+                async move {
+                    replacement
+                        .on_session_call(&profile.peers[0], effect)
+                        .await
+                        .unwrap()
+                }
+            });
+            tokio::time::timeout(TEST_EVENT_DEADLINE, dispatch.started.acquire())
+                .await
+                .unwrap()
+                .unwrap()
+                .forget();
+            old.on_call(&profile.peers[0], effect).await;
+            assert_eq!(
+                recv_frame(&mut old_rx, "original ledger response")
+                    .await
+                    .body,
+                b"recorded"
+            );
+            dispatch.release.add_permits(1);
+            let terminal = copy.await.unwrap();
+            assert_eq!(
+                terminal.kind, "response",
+                "must not return a stale {refusal} after the original ran"
+            );
+            assert_eq!(terminal.body, b"recorded");
+            drop_forwarder_test_store(store, dir, (old, replacement)).await;
+        }
+    }
+
+    /// A placement refusal says the call never ran. When a ledgered copy of
+    /// the effect is still being admitted on another session, that copy may
+    /// yet run, so the refusal becomes an outcome-unknown answer the peer
+    /// settles through reconciliation.
+    #[tokio::test]
+    async fn placement_refusal_while_another_copy_is_admitting_is_outcome_unknown() {
+        let profile = Arc::new(test_peer());
+        let (store, dir) = temp_store("placement-refusal-pending-copy");
+        let admission: Arc<dyn EffectAdmission> = Arc::new(LedgerAdmission::new(
+            Arc::clone(&store),
+            64,
+            u64::MAX,
+            EffectRegistry::new(),
+        ));
+        let (pending, parked, resume) = ParkBeforeLedgerAdmission::new(Arc::clone(&admission));
+        let budget = ExecutionBudget::new(4);
+        let (old_tx, mut old_rx) = mpsc::channel(4);
+        let (new_tx, _new_rx) = mpsc::channel(4);
+        let old = Arc::new(Forwarder::with_execution_budget(
+            Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+                body: b"ran".to_vec(),
+                binary: false,
+            })),
+            Arc::new(pending),
+            Arc::clone(&store),
+            "fp".into(),
+            Arc::clone(&budget),
+            Duration::from_secs(30),
+            true,
+            4096,
+            old_tx,
+        ));
+        let replacement = Forwarder::with_execution_budget(
+            Arc::new(RefusedPlacementGate {
+                started: Semaphore::new(0),
+                release: Semaphore::new(1),
+                refusal: "fed_busy",
+            }),
+            admission,
+            Arc::clone(&store),
+            "fp".into(),
+            budget,
+            Duration::from_secs(30),
+            true,
+            4096,
+            new_tx,
+        );
+        let mut effect = effects_call(1, "stub", "stub_echo", true);
+        effect.authority_snapshot.device_class = Some(crate::roster::DeviceClass::Computer);
+        effect.on_behalf_of = Some(json!({"kind":"agent","agent_id":"sage"}));
+        let original = tokio::spawn({
+            let old = Arc::clone(&old);
+            let profile = Arc::clone(&profile);
+            let effect = effect.clone();
+            async move { old.on_call(&profile.peers[0], effect).await }
+        });
+        wait_for_test_signal(parked, "the original owns its admission").await;
+        let answer = replacement
+            .on_session_call(&profile.peers[0], effect)
+            .await
+            .expect("the copy is answered inline");
+        resume.send(()).unwrap();
+        original.await.unwrap();
+        assert_eq!(
+            recv_frame(&mut old_rx, "the original still runs")
+                .await
+                .body,
+            b"ran"
+        );
+        assert_eq!(error_code(&answer), "fed_dispatch_ambiguous");
+        drop_forwarder_test_store(store, dir, (old, replacement)).await;
     }
 
     /// The session's frame loop awaits claim placement, so a placement that
