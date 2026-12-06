@@ -1113,7 +1113,11 @@ async fn unchanged_success_refreshes_health_and_transient_poll_retains_catalog()
     tokio::task::yield_now().await;
 
     tokio::time::advance(Duration::from_secs(1)).await;
-    tokio::task::yield_now().await;
+    // The hub records the health poll on its own task, in the same turn as
+    // the read, before its publication goes to the blocking pool.
+    timeout(Duration::from_secs(30), shared.catalog.wait_for_polls(2))
+        .await
+        .expect("the hub reads the catalog once the first poll is due");
     assert_eq!(shared.catalog.poll_count(), 2);
     assert!(
         shared.health.snapshot()["last_successful_poll_ms"]
@@ -1131,19 +1135,13 @@ async fn unchanged_success_refreshes_health_and_transient_poll_retains_catalog()
         .as_u64()
         .unwrap();
     tokio::time::advance(Duration::from_secs(1)).await;
-    // Publishing even an unchanged catalog finishes on the blocking pool, which
-    // runs on real threads while this test's clock is paused. The hub starts
-    // its next poll only after that publish returns, so wait for the poll
-    // itself rather than for a fixed number of scheduler turns.
-    let started = std::time::Instant::now();
-    while shared.catalog.poll_count() < 3 {
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "the hub must poll again once the unchanged publish returns"
-        );
-        tokio::task::yield_now().await;
-    }
-    tokio::task::yield_now().await;
+    // Publishing even an unchanged catalog finishes on the blocking pool,
+    // which runs on real threads while this test's clock is paused. The hub
+    // starts its next read only after that publication returns, so wait for
+    // the read itself rather than for a number of scheduler turns.
+    timeout(Duration::from_secs(30), shared.catalog.wait_for_polls(3))
+        .await
+        .expect("the hub reads again once the unchanged publication returns");
     assert_eq!(shared.catalog.poll_count(), 3);
     assert_eq!(
         shared.health.snapshot()["last_successful_poll_ms"],
@@ -1873,9 +1871,15 @@ struct Harness {
     events: Option<mpsc::Receiver<SessionEvent>>,
     outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
     lane: Arc<Mutex<()>>,
+    /// Shared by the handlers this harness builds and its origin pump, which
+    /// routes `effect_status` results to it.
+    live_recovery: LiveRecovery,
     peer_fp: String,
     peer_public: PublicKey,
     phone_keypair: DeviceKeypair,
+    /// This side's device key, for a test that opens a second session to the
+    /// same peer, as a reconnect does.
+    origin_keypair: DeviceKeypair,
     negotiated: NegotiatedSession,
     peer_stream: DuplexStream,
     peer_noise: NoiseSession,
@@ -2004,9 +2008,11 @@ impl Harness {
             events: Some(events),
             outbound: Arc::new(Mutex::new(HashMap::new())),
             lane: Arc::new(Mutex::new(())),
+            live_recovery: LiveRecovery::new(),
             peer_fp,
             peer_public: bob_pub,
             phone_keypair: bob,
+            origin_keypair: alice,
             negotiated: origin_negotiated,
             peer_stream,
             peer_noise,
@@ -2237,6 +2243,7 @@ impl Harness {
             ops_modes: HashMap::new(),
             watch_ops: HashSet::new(),
             mutating_lane: Arc::clone(&self.lane),
+            live_recovery: self.live_recovery.clone(),
             deadline_ms,
             provider_generation: 0,
             metadata_parse_count: AtomicU64::new(0),
@@ -2274,6 +2281,7 @@ impl Harness {
             ]),
             watch_ops: HashSet::new(),
             mutating_lane: Arc::clone(&self.lane),
+            live_recovery: self.live_recovery.clone(),
             deadline_ms,
             provider_generation: 0,
             metadata_parse_count: AtomicU64::new(0),
@@ -2291,10 +2299,24 @@ impl Harness {
             &self.negotiated,
         );
         let origin = self.link_handle.origin_session(generation).unwrap();
+        let pending_status = Arc::clone(&self.live_recovery.pending_status);
+        let negotiated = self.negotiated.clone();
         tokio::spawn(async move {
             let _registration = registration;
             while let Some(event) = events.recv().await {
                 match event {
+                    SessionEvent::Frame(frame)
+                        if matches!(frame.header, FedHeader::EffectStatusResult { .. }) =>
+                    {
+                        // As the session's frame handler does: status results
+                        // go to whichever query is waiting for that effect.
+                        let _ = cortexkit_fed_client::route_status_reply(
+                            frame,
+                            &negotiated,
+                            &pending_status,
+                        )
+                        .await;
+                    }
                     SessionEvent::Frame(frame) => {
                         if matches!(
                             frame.header,
@@ -2353,6 +2375,57 @@ impl Harness {
                 }
             }
         })
+    }
+
+    /// Open a second session to the same peer over a fresh transport, as a
+    /// reconnect does, and point this harness's peer side at it. Status
+    /// results on the new session go to the returned map. The new session is
+    /// not bound to the peer admission: a test runs reconnect recovery on it
+    /// directly.
+    async fn reopen_session(&mut self) -> (SessionHandle, PendingStatusQueries) {
+        let (mut origin_stream, mut peer_stream) = tokio::io::duplex(1 << 20);
+        let pinned = [self.origin_keypair.public()];
+        let (origin_noise, peer_noise) = tokio::join!(
+            initiate(
+                &mut origin_stream,
+                std::sync::Arc::new(self.origin_keypair.clone()),
+                self.peer_public
+            ),
+            respond(
+                &mut peer_stream,
+                std::sync::Arc::new(self.phone_keypair.clone()),
+                &pinned
+            ),
+        );
+        let (mut origin_noise, mut peer_noise) = (origin_noise.unwrap(), peer_noise.unwrap());
+        let origin_params = params(
+            "origin",
+            self.store.incarnation(),
+            &[FEATURE_EFFECTS_V1, fed_core::session::FEATURE_EFFECTS_V2],
+            1000,
+        );
+        let peer_params = params("peer", INC_B, &[FEATURE_EFFECTS_V1], 60_000);
+        let (origin_negotiated, peer_negotiated) = tokio::join!(
+            exchange_hello(&mut origin_stream, &mut origin_noise, &origin_params),
+            exchange_hello(&mut peer_stream, &mut peer_noise, &peer_params),
+        );
+        let peer_negotiated = peer_negotiated.unwrap();
+        let (driver, handle, events) = SessionDriver::new_with_catalog_credit_pool(
+            origin_stream,
+            origin_noise,
+            origin_negotiated.unwrap(),
+            origin_params,
+            self.catalog_credit_pool.clone(),
+        );
+        tokio::spawn(driver.run());
+        let pending = pending_status_queries();
+        spawn_status_result_pump(events, Arc::clone(&pending));
+        self.peer_stream = peer_stream;
+        self.peer_noise = peer_noise;
+        self.peer_records = RecordReader::new();
+        self.peer_assembler = FrameAssembler::new(peer_negotiated.peer_max_body_bytes as usize);
+        self.peer_pending.clear();
+        (handle, pending)
     }
 
     async fn next_peer_frame(&mut self, within: Duration) -> FedFrame {

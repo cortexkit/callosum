@@ -921,6 +921,7 @@
                     authority.state.lock().unwrap().inbound_dispatches = 1;
                     Box::new(InboundDispatchGuard {
                         authority: Arc::downgrade(&authority),
+                        scope: false,
                     })
                 }
                 "mutation-preintent" => Box::new(authority.mint_guard(0)),

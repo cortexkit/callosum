@@ -74,7 +74,8 @@ pub(crate) const INTERNAL_WIRE_MESSAGE: &str = "internal error";
 /// fence lets anything run, so it always proves non-execution.
 pub(crate) const FED_NOT_READY: &str = "fed_not_ready";
 const MODULE_NOT_READY_MESSAGE: &str = "this module is not available yet";
-/// The never-sent refusal for a target module that is not running.
+/// The refusal for a target module that is not running. It proves the call
+/// never reached the module, so the caller may retry it.
 const FED_TARGET_UNAVAILABLE: &str = "fed_target_unavailable";
 const TARGET_UNAVAILABLE_MESSAGE: &str = "target module is unavailable";
 
@@ -1213,8 +1214,23 @@ enum PrecommitPhase {
     Acquired(AdmissionSlot),
     Committed(AdmissionSlot),
     Transferred,
-    Released,
+    /// The call stopped waiting. A release while the transaction held its
+    /// slot gives the execution permit back at once but keeps the drain
+    /// unit here: the transaction may still commit an admitted row, which a
+    /// drain must count until it is rolled back or recorded as never
+    /// dispatched.
+    Released(Option<LedgeredInFlight>),
     Failed,
+}
+
+/// What `PrecommitState::commit` found.
+enum PrecommitCommit {
+    /// The call is still waiting and will promote the row.
+    Owned,
+    /// The call stopped waiting first; nothing will promote the row. The
+    /// drain unit kept at release, if any, is handed to the admission thread
+    /// to hold until the row is settled.
+    Released(Option<LedgeredInFlight>),
 }
 
 /// What a ledgered admission holds from the moment its transaction takes an
@@ -1251,8 +1267,8 @@ impl PrecommitState {
         }
     }
 
-    /// Returns `Ok(false)` if the call stopped waiting and released the slot before commit.
-    fn commit(&self) -> Result<bool, &'static str> {
+    /// Reports whether the call released the slot before commit.
+    fn commit(&self) -> Result<PrecommitCommit, &'static str> {
         let mut phase = self
             .phase
             .lock()
@@ -1260,11 +1276,11 @@ impl PrecommitState {
         match std::mem::replace(&mut *phase, PrecommitPhase::Failed) {
             PrecommitPhase::Acquired(slot) => {
                 *phase = PrecommitPhase::Committed(slot);
-                Ok(true)
+                Ok(PrecommitCommit::Owned)
             }
-            PrecommitPhase::Released => {
-                *phase = PrecommitPhase::Released;
-                Ok(false)
+            PrecommitPhase::Released(ledgered) => {
+                *phase = PrecommitPhase::Released(None);
+                Ok(PrecommitCommit::Released(ledgered))
             }
             other => {
                 // Do not panic while holding the phase or make an unexpected
@@ -1286,16 +1302,25 @@ impl PrecommitState {
                 drop(slot);
             }
             PrecommitPhase::Transferred => *phase = PrecommitPhase::Transferred,
-            PrecommitPhase::Released => *phase = PrecommitPhase::Released,
+            // The transaction failed or rolled back after its call was
+            // released, so no admitted row needs the kept drain unit.
+            PrecommitPhase::Released(ledgered) => {
+                *phase = PrecommitPhase::Released(None);
+                drop(phase);
+                drop(ledgered);
+            }
             PrecommitPhase::Classifying | PrecommitPhase::Failed => {}
         }
     }
 
     /// Release the slot. A committed row that lost its only possible
     /// dispatcher hands its slot back, so the caller can keep the slot's
-    /// drain-gauge unit until it has settled the row; any other slot is
-    /// dropped here. Once released, `transfer` can never succeed, so no
-    /// dispatch can start for this admission afterwards.
+    /// drain-gauge unit until it has settled the row. A slot whose
+    /// transaction has not committed yet gives its execution permit back at
+    /// once, and its drain unit stays with the transaction until it rolls
+    /// back or records the row as never dispatched. Once released, `transfer`
+    /// can never succeed, so no dispatch can start for this admission
+    /// afterwards.
     fn release_committed(&self) -> Option<AdmissionSlot> {
         let Ok(mut phase) = self.phase.lock() else {
             // An unreadable phase cannot prove that the committed admission
@@ -1303,18 +1328,22 @@ impl PrecommitState {
             // dropped with the precommit state.
             return None;
         };
-        match std::mem::replace(&mut *phase, PrecommitPhase::Released) {
+        match std::mem::replace(&mut *phase, PrecommitPhase::Released(None)) {
             PrecommitPhase::Committed(slot) => Some(slot),
-            PrecommitPhase::Acquired(slot) => {
+            PrecommitPhase::Acquired(AdmissionSlot { permit, ledgered }) => {
+                *phase = PrecommitPhase::Released(Some(ledgered));
                 drop(phase);
-                drop(slot);
+                drop(permit);
                 None
             }
             PrecommitPhase::Transferred => {
                 *phase = PrecommitPhase::Transferred;
                 None
             }
-            PrecommitPhase::Released => None,
+            PrecommitPhase::Released(ledgered) => {
+                *phase = PrecommitPhase::Released(ledgered);
+                None
+            }
             PrecommitPhase::Classifying | PrecommitPhase::Failed => None,
         }
     }
@@ -2010,9 +2039,7 @@ impl<D: LocalDispatch> Forwarder<D> {
     /// The terminal for a call the final-start fence refused. A route that no
     /// longer permits the call is a definite refusal; a module whose sharing
     /// became unavailable after the call was checked is transient, like the
-    /// same verdict at the first check. Any other fence is answered
-    /// `fed_busy` with `retry_message`: the fence runs before ledger admission
-    /// and before dispatch, so nothing ran and the caller may retry.
+    /// same verdict at the first check; anything else is a fence.
     fn final_start_refusal(
         &self,
         code: &'static str,
@@ -2020,7 +2047,6 @@ impl<D: LocalDispatch> Forwarder<D> {
         surface: CallSurfaceKind,
         name: &str,
         fenced_message: &'static str,
-        retry_message: &'static str,
     ) -> (&'static str, &'static str) {
         if matches!(code, "fed_busy" | "fed_not_exposed") {
             (code, fenced_message)
@@ -2029,7 +2055,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         } else if code == FED_NOT_READY {
             (FED_NOT_READY, MODULE_NOT_READY_MESSAGE)
         } else {
-            ("fed_busy", retry_message)
+            ("fed_admission_fenced", fenced_message)
         }
     }
 
@@ -2914,7 +2940,6 @@ impl<D: LocalDispatch> Forwarder<D> {
                     surface_kind,
                     &canonical.name,
                     "authority changed before ledger admission",
-                    "authority changed before admission; retry",
                 );
                 return Some(
                     self.refuse(peer, &call, &canonical.name, refusal.0, refusal.1)
@@ -2994,8 +3019,9 @@ impl<D: LocalDispatch> Forwarder<D> {
             );
             match &result {
                 Ok(result) if result.committed => {
-                    let owner_alive = match blocking_precommit.commit() {
-                        Ok(alive) => alive,
+                    let released = match blocking_precommit.commit() {
+                        Ok(PrecommitCommit::Owned) => None,
+                        Ok(PrecommitCommit::Released(ledgered)) => Some(ledgered),
                         Err(reason) => {
                             tracing::error!(target: "forwarder", "committed admission cannot promote {}:{}: {reason}", late_effect.incarnation, late_effect.seq);
                             return Ok(TypedAdmissionResult {
@@ -3017,10 +3043,12 @@ impl<D: LocalDispatch> Forwarder<D> {
                             "admission transaction committed a non-Admit decision".to_string()
                         );
                     }
-                    if !owner_alive {
+                    if let Some(_ledgered) = released {
                         // The call was released (deadline, cancel, session
                         // close or a dropped owner) before this commit, so
                         // nothing will ever promote the row to a dispatch.
+                        // The drain unit kept at release is held until the
+                        // proof is written.
                         blocking_released
                             .record_not_dispatched(admission.as_ref(), &peer_fingerprint);
                     }
@@ -3406,7 +3434,6 @@ impl<D: LocalDispatch> Forwarder<D> {
                     surface_kind,
                     &canonical.name,
                     "authority changed before dispatch",
-                    "authority changed before dispatch; retry",
                 );
                 return Some(
                     self.refuse(peer, &call, &canonical.name, refusal.0, refusal.1)
@@ -5478,6 +5505,17 @@ mod tests {
             self.inner.pure_dedup()
         }
 
+        /// Production's never-dispatched record, so a released call that
+        /// committed late is settled as it is in production.
+        fn not_dispatched_audited(
+            &self,
+            peer_fp: &str,
+            call: &CallMeta,
+            audit: &[AuditEvent],
+        ) -> Result<(), String> {
+            self.inner.not_dispatched_audited(peer_fp, call, audit)
+        }
+
         fn admit(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
             self.inner.admit(peer_fp, call)
         }
@@ -6385,14 +6423,20 @@ mod tests {
         .expect("admission must commit a live reservation");
     }
 
-    async fn wait_for_orphan_queue(store: &FedStore) {
+    /// Wait until a committed row whose call was released before its
+    /// dispatch task took the row over (promotion) is recorded as never
+    /// dispatched, and check that it took no orphan release and kept no
+    /// reservation.
+    async fn wait_for_not_dispatched(store: &FedStore, effect: &EffectRef) {
         tokio::time::timeout(Duration::from_secs(30), async {
-            while store.queued_orphan_releases("fp") == 0 {
+            while store.ledger_lookup("fp", effect).unwrap() != LedgerAnswer::NotDispatched {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
         })
         .await
-        .expect("committed owner loss must queue reservation release");
+        .expect("a committed row released before promotion must be recorded never dispatched");
+        assert_eq!(store.queued_orphan_releases("fp"), 0);
+        assert_eq!(store.ledger_usage("fp").unwrap().reserved_bytes, 0);
     }
 
     fn ledger_forwarder_with_cap<D: LocalDispatch>(
@@ -6714,7 +6758,7 @@ mod tests {
             permit: budget.try_acquire().unwrap(),
             ledgered: drain.hold_ledgered(),
         }));
-        assert!(phase.commit().unwrap());
+        assert!(matches!(phase.commit(), Ok(PrecommitCommit::Owned)));
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = phase.phase.lock().unwrap();
             panic!("poison precommit phase");
@@ -8261,6 +8305,70 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A group commit that fails must not lose every row in the group: the
+    /// rows are written again one at a time, so only a row that fails on its
+    /// own is missing. Every frame still goes out.
+    #[tokio::test]
+    async fn a_failed_audit_group_commit_falls_back_to_one_row_at_a_time() {
+        const BURST: u64 = 8;
+        let profile = test_peer();
+        let peer = profile.peers[0].clone();
+        let dispatch = Arc::new(FakeDispatch::never());
+        let (store, dir) = temp_store("busy-refusal-group-failure");
+        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), Arc::clone(&store), 0);
+        let fwd = Arc::new(fwd);
+        // The first group commit fails, whatever the group holds.
+        store.fault_hooks().arm(FaultPoint::BeforeAuditBatchCommit);
+        let writer = rusqlite::Connection::open(dir.join("store.db")).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let calls: Vec<_> = (1..=BURST)
+            .map(|seq| {
+                let fwd = Arc::clone(&fwd);
+                let peer = peer.clone();
+                tokio::spawn(
+                    async move { fwd.on_call(&peer, call(seq, "stub", "stub_echo")).await },
+                )
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        writer.execute_batch("ROLLBACK").unwrap();
+        for task in calls {
+            tokio::time::timeout(TERMINAL_HANG_GUARD, task)
+                .await
+                .expect("every refusal is sent")
+                .unwrap();
+        }
+        let mut refused = std::collections::BTreeSet::new();
+        for _ in 0..BURST {
+            refused.insert(recv_frame(&mut rx, "a refusal").await.effect.seq);
+        }
+        assert_eq!(refused, (1..=BURST).collect());
+        for seq in 1..=BURST {
+            assert_eq!(
+                audit_decisions(&dir, &effect(seq)),
+                vec!["fed_busy".to_string()],
+                "refusal {seq} lost its audit row with the failed group"
+            );
+        }
+
+        // A row that fails on its own as well is logged and its frame still
+        // goes out, as for an inline write.
+        store
+            .fault_hooks()
+            .arm_times(FaultPoint::BeforeAuditBatchCommit, 2);
+        fwd.on_call(&peer, call(BURST + 1, "stub", "stub_echo"))
+            .await;
+        assert_eq!(
+            recv_frame(&mut rx, "the refusal whose row failed")
+                .await
+                .effect
+                .seq,
+            BURST + 1
+        );
+        assert!(audit_decisions(&dir, &effect(BURST + 1)).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn execution_budget_resize_grandfathers_existing_dispatches() {
         let budget = ExecutionBudget::new(2);
@@ -8482,6 +8590,9 @@ mod tests {
         forwarder: Arc<Forwarder<FakeDispatch>>,
         /// `committed` of the ledger admission that ran after the deadline.
         committed: bool,
+        /// The drain gauge right after the deadline released the call, while
+        /// the admission was still parked.
+        gauge_while_parked: u64,
         abandoned: std::sync::mpsc::Receiver<()>,
     }
 
@@ -8536,6 +8647,7 @@ mod tests {
         // The deadline releases the execution slot at once, even though the
         // admission transaction is still parked.
         assert_eq!(forwarder.execution_budget.available_permits(), 1);
+        let gauge_while_parked = forwarder.drain.ledgered_in_flight();
 
         release
             .send(())
@@ -8551,6 +8663,7 @@ mod tests {
             dispatch,
             forwarder,
             committed,
+            gauge_while_parked,
             abandoned,
         }
     }
@@ -8568,6 +8681,12 @@ mod tests {
         )
         .await;
         assert!(run.committed, "the parked transaction must commit its row");
+        // The released call gave its execution slot back at once, but its
+        // committed row is not settled yet, so a drain must still count it.
+        assert_eq!(
+            run.gauge_while_parked, 1,
+            "the committed row lost its drain unit before its proof was written"
+        );
         let abandoned = run.abandoned;
         // Hang guard only: the admission thread settles the row as soon as it
         // learns the owner is gone, but on its own thread, so the test waits
@@ -8593,6 +8712,25 @@ mod tests {
         );
         assert_eq!(run.dispatch.calls.load(Ordering::SeqCst), 0);
         assert_eq!(run.forwarder.execution_budget.available_permits(), 1);
+        // The proof is written on a blocking thread, and the paused clock
+        // does not move while it runs, so poll from a blocking thread too.
+        let drain = Arc::clone(&run.forwarder.drain);
+        let settled = tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + TERMINAL_HANG_GUARD;
+            while drain.ledgered_in_flight() != 0 {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            true
+        })
+        .await
+        .unwrap();
+        assert!(
+            settled,
+            "the drain unit is given back once the proof is written"
+        );
         std::fs::remove_dir_all(&run.dir).ok();
     }
 
@@ -8611,6 +8749,7 @@ mod tests {
             !run.committed,
             "a released owner must refuse the execution slot"
         );
+        assert_eq!(run.gauge_while_parked, 0);
         assert_eq!(
             run.store.ledger_lookup("fp", &effect(1)).unwrap(),
             LedgerAnswer::NotFound {
@@ -8669,13 +8808,9 @@ mod tests {
         forwarder.on_cancel(&effect);
         assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_cancelled");
         owner.await.unwrap();
-        wait_for_orphan_queue(&store).await;
+        wait_for_not_dispatched(&store, &effect).await;
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         assert_eq!(forwarder.execution_budget.available_permits(), 1);
-        store
-            .ledger_note_confirmed_watermark("fp", &effect)
-            .unwrap();
-        assert_eq!(store.ledger_usage("fp").unwrap().reserved_bytes, 0);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -8714,14 +8849,14 @@ mod tests {
         forwarder.shutdown();
         assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_session_closed");
         owner.await.unwrap();
-        wait_for_orphan_queue(&store).await;
+        wait_for_not_dispatched(&store, &effect).await;
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         assert_eq!(forwarder.execution_budget.available_permits(), 1);
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
-    async fn owner_abort_after_commit_queues_release_without_restarting() {
+    async fn owner_abort_after_commit_records_the_row_not_dispatched_without_restarting() {
         let profile = Arc::new(test_peer());
         let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
             body: Vec::new(),
@@ -8754,19 +8889,9 @@ mod tests {
         wait_for_live_reservation(&store, &effect).await;
         owner.abort();
         let _ = owner.await;
-        wait_for_orphan_queue(&store).await;
+        wait_for_not_dispatched(&store, &effect).await;
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         assert_eq!(forwarder.execution_budget.available_permits(), 1);
-        store
-            .ledger_note_confirmed_watermark("fp", &effect)
-            .unwrap();
-        assert_eq!(store.ledger_usage("fp").unwrap().reserved_bytes, 0);
-        assert!(matches!(
-            store.ledger_lookup("fp", &effect).unwrap(),
-            LedgerAnswer::NotFound {
-                ledger_complete: false
-            }
-        ));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -10912,18 +11037,15 @@ mod tests {
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
 
         // The final-start fence keeps the transient answer, but a route that
-        // no longer permits the call stays a definite refusal. Any other
-        // fence trips before admission and is a retryable `fed_busy`.
+        // no longer permits the call stays a definite refusal.
         let message = "authority changed before dispatch";
-        let retry = "authority changed before dispatch; retry";
         assert_eq!(
             fwd.final_start_refusal(
                 FED_NOT_READY,
                 "stub",
                 CallSurfaceKind::Management,
                 "op",
-                message,
-                retry
+                message
             ),
             (FED_NOT_READY, MODULE_NOT_READY_MESSAGE)
         );
@@ -10933,10 +11055,9 @@ mod tests {
                 "stub",
                 CallSurfaceKind::Management,
                 "op",
-                message,
-                retry
+                message
             ),
-            ("fed_busy", retry)
+            ("fed_admission_fenced", message)
         );
         assert_eq!(
             fwd.final_start_refusal(
@@ -10944,8 +11065,7 @@ mod tests {
                 "claustrum",
                 CallSurfaceKind::Management,
                 "op",
-                message,
-                retry
+                message
             ),
             ("fed_not_exposed", message)
         );

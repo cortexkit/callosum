@@ -1000,7 +1000,7 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
 **Operation `delivery`.** A management operation MAY carry `"delivery": "watch"`, which marks it as a **watch operation**: one that is opened with `subscribe` (§8.9), never called with `call`. When `delivery` is absent the operation is unary, and its snapshot bytes are those of a catalog without this member. Rules:
 - **Sender.** The serving side reads each local module's delivery marker from its subc manifest (`operation_delivery`, an open map from operation name to a delivery string). An operation is a watch only when its marker is exactly `"watch"` and it is a `kind:"query"` operation on the module's management surface; that is the only case in which the snapshot carries `delivery`, and its only value is `"watch"`. An operation whose local marker is any other value is shown as an ordinary unary operation without `delivery`. Watch operations go only to a peer with negotiated `subscribe-v1` (§6); a peer without it sees no watch operations at all, because it couldn't use them. Watch operations on a module whose management concurrency is `serial` (including omitted concurrency, which defaults to `serial`) are omitted even when `subscribe-v1` is negotiated. Exposure applies to watch operations exactly as to unary ones (operation axis, never-federate list).
 - **Receiver.** On a session that negotiated `subscribe-v1` and whose peer announced a nonzero `max_subscriptions`, callosum retains query operations with `delivery:"watch"` and re-exports them on `fed:*` with the local module protocol's `operation_delivery` watch declaration (§8.9). Without the feature or the serving cap it drops them. An unknown delivery string, any other delivery value, or a watch-marked mutation is always dropped, as is an operation with an unknown `kind`.
-- **Calls.** A unary `call` naming a watch operation is refused `fed_not_exposed` with nothing dispatched, whether or not `subscribe-v1` was negotiated, so a watch is never forwarded as a call that would hang until its deadline. The serving side judges this against its current local catalog. While it holds none (during its startup), unary management calls are admitted without this check, and a watch reached that way is bounded by the call's own `deadline_ms`.
+- **Calls.** A unary `call` naming a watch operation is refused `fed_not_exposed` with nothing dispatched, whether or not `subscribe-v1` was negotiated, so a watch is never forwarded as a call that would hang until its deadline. The serving side judges this against its current local catalog. While it holds none (during its startup, or after the catalog could not be read), a call declared mutating is admitted without this check, through the §8.8 ledger, and a watch reached that way is bounded by the call's own `deadline_ms`. A call declared pure, or with no `mutating` declaration, is refused `fed_not_ready` with nothing dispatched instead (§8.3), because no catalog can confirm the operation does not mutate; the consent-key, own-declared-operation and batch-offer operations, whose mutability is fixed, are exempt.
 
 **Operation `payload`.** A management operation MAY carry `"payload": { "max_bytes": N }`, which says it accepts framed calls (§8.1) whose raw payload is at most `N` bytes. When `payload` is absent the operation takes JSON calls only, and its snapshot bytes are those of a catalog without this member. Rules:
 - **Sender.** The serving side reads each local module's declarations from its subc catalog entry (`operation_payload`, a map from management operation name to `{ "max_bytes": N }` that the daemon copies from the module's manifest), and joins them to the operations by name exactly as `operation_delivery` is joined into `delivery`. A declaration is shown only when it names a management operation the module declares, that operation is not a watch (§7.1 `delivery`), and `N` is an integer from 1 to 8 388 608 (8 MiB, §10); any other declaration is treated as absent. The daemon already refuses such a manifest at HELLO, so this is defense in depth. `payload` goes only to a peer with negotiated `framed-calls-v1` (§6); a peer without it sees the operation without `payload`. Exposure applies to the operation as usual; `payload` never makes an unexposed operation visible.
@@ -1345,8 +1345,10 @@ merely admission decisions. Precisely:
     shutdown, or write failure resolving first — ownership transitions to released
     (exactly once) and dispatch is permanently suppressed. Events before
     acquisition release nothing (the zero-dispatch refusals never held a permit).
-    An admitted-row commit observed after the release transition enters the orphan
-    set immediately and never dispatches.
+    An admitted-row commit observed after the release transition never
+    dispatches: the serving side records the row `not_dispatched` with its audit
+    in one durable write (§8.8, proven non-dispatch). Only if that write fails
+    does the row stay admitted, in the orphan set.
   - *Non-ledgered (pure) call:* after dispatch begins the permit is held until the
     local dispatch reaches an observed module terminal OR is abandoned per the
     §8.4 terminal-winner rule (deadline/cancel/shutdown). Released exactly once.
@@ -1433,6 +1435,14 @@ check validates the local bound peer identity and requested operation before
 any module send. Its ordinary check stays before admission and creates no
 ledger row.
 
+Two proofs are local to the serving forwarder and need no SDK data. **Release
+before promotion:** the admitted row committed, but the call that owned it was
+released (deadline, cancel, session close or the owner's loss) before the
+commit was acknowledged to it, so no dispatch task exists for the row and none
+can start (§8.7). **Bind or scope failure before the SDK call:** the dispatcher
+could not prepare the call's federated scope selector, or could not bind its
+route to that scope, before making any SDK call.
+
 A data-plane refusal counts only with the daemon-origin bit on a connection
 whose strict numeric daemon version is at least 0.37.15, which strips that bit
 from module frames. The SDK trusts `ConnectionInfo.daemon_ver` from the
@@ -1462,7 +1472,8 @@ errors and completion failures leave the admitted row and emit ambiguity. If a
 deadline, cancel or session close already determined the response sent to the
 origin, persist the late proof and its audit in one durable completion
 transaction and send no second frame.
-Bound expiry and abort never derive a proof. A repeated effect id, including a
+Bound expiry, and cancel or abort after the call's ownership transfer, never
+derive a proof. A repeated effect id, including a
 pure resend of an id previously admitted as mutating, MUST retain internal row
 presence and receive
 `fed_seq_fenced` with zero quota acquisition and zero dispatch, or
@@ -1475,7 +1486,7 @@ live hello and answer epochs agree, and must settle `ambiguous` otherwise.
 
 **Ledgered terminal disposition (exhaustive).** Before consumer delivery, the origin durably classifies a ledgered effect's terminal as exactly one of:
 - **`recorded`** — a body-present `response`, a module-originated `error`, a recorded replay, or the serving-recorded `fed_body_too_large` cap substitution (the cap-compliant terminal IS the recorded outcome, stored==transmitted).
-- **`not_sent`**: a refusal that proves non-execution: `fed_claim_unsupported` (always before admission), `fed_not_exposed`, `fed_unknown_module`, `fed_bad_call`, `fed_payload_not_accepted`, `fed_payload_too_large` (§8.3), `fed_busy` (§8.7 step 5, or the final authority fence before ledger admission; no admitted row exists), `fed_ledger_full` (quota refusals precede permit, admitted row, and dispatch), `fed_duplicate_effect` (the cross-class collision below, refused before any admitted row or dispatch), `fed_not_ready` (§8.3: the serving side sends it only from checks that run before ledger admission and before the dispatch fence lets the call run, so the module never saw the call), and `fed_target_unavailable`/`fed_internal` only when emitted under the §8.5 provably-before-dispatch rule.
+- **`not_sent`**: a refusal that proves non-execution: `fed_claim_unsupported` (always before admission), `fed_not_exposed`, `fed_unknown_module`, `fed_bad_call`, `fed_payload_not_accepted`, `fed_payload_too_large` (§8.3), `fed_busy` (§8.7 step 5; no admitted row exists), `fed_ledger_full` (quota refusals precede permit, admitted row, and dispatch), `fed_duplicate_effect` (the cross-class collision below, refused before any admitted row or dispatch), `fed_not_ready` (§8.3: the serving side sends it only from checks that run before ledger admission and before the dispatch fence lets the call run, so the module never saw the call), and `fed_target_unavailable`/`fed_internal` only when emitted under the §8.5 provably-before-dispatch rule.
 - **`ambiguous`** — `fed_claim_mismatch` (the effect belongs to a different claim), `fed_seq_fenced` (a fenced seq may be an admitted orphan whose outcome is unknown) or `fed_outcome_expired` (the effect may have been executed and pruned). Neither proves non-execution; neither is retried.
 - **Unsettled, pending reconciliation** — the four non-settling control advisories `fed_deadline`, `fed_cancelled`, `fed_shutdown`, `fed_dispatch_ambiguous`, and any `body_omitted:true` replay: receipt MUST NOT settle the send-log or advance the confirmed watermark; §8.8 recovery reconciliation is the settler. `fed_dispatch_ambiguous` is reserved for a serving side that cannot prove whether dispatch executed.
 
@@ -1503,7 +1514,7 @@ The hard lifetime bound is `ledger_dispatch_max_ms`, measured from an absolute m
 - If the bound expires first, the dispatch is abandoned with a best-effort loopback CANCEL, the §8.7 permit is released, the effect stays in the orphan set with `ledger_complete:false` (the module may or may not have mutated), and serving-side route and corr state is released.
 - Cancel behaves identically.
 
-**Cancel and deadline timing against admission:** before a successful admitted-row fsync, a cancel or deadline may prevent dispatch entirely. After the admitted-row fsync it cannot un-admit or suppress the dispatch; it only stops the wire arm, and the mutation runs to its truth.
+**Cancel and deadline timing against admission:** until the admitted-row commit is acknowledged to the call (the §8.7 ownership transfer that starts its dispatch), a cancel or deadline may prevent dispatch entirely. A row that committed in that window is recorded `not_dispatched` (proven non-dispatch, below), or stays an admitted orphan if that write fails. After the transfer it cannot un-admit or suppress the dispatch; it only stops the wire arm, and the mutation runs to its truth.
 
 **Confirmed settlement watermark.** `confirmed_watermark: {incarnation, seq}` on origin→serving `call` and `keepalive` headers, **destination-scoped**: "every ledgered mutating effect this origin sent to you with seq ≤ N in incarnation I has durable origin-side settlement (recorded, not_sent or ambiguous), and I will never need your recorded body for any of them again." Seq is minted globally across peers, so the watermark toward peer P covers only effects sent to P; gaps belonging to other peers are vacuously settled for P's purposes. Keyed per (peer static pubkey, incarnation) at the receiver. Monotonic per incarnation; a regressed watermark is ignored (restart windows legitimately replay older values).
 
@@ -1567,11 +1578,11 @@ retry a **change request**. Branch on `code`, never on `message`:
 | Code | Class | Meaning |
 | --- | --- | --- |
 | `executor_error` | module answer | The module returned an error; this also covers a module error wrapped for using a reserved code. |
-| `fed_admission_fenced` | possibly forwarded | An older serving peer's authority check fenced the call. A current serving peer answers an authority fence that trips before admission with `fed_busy` instead. The origin does not settle this code as never sent. |
+| `fed_admission_fenced` | possibly forwarded | The serving side's authority check fenced the call; the origin does not settle it as never sent on this code alone. |
 | `fed_bad_call` | never sent | The request, operation name, or call framing was invalid. |
 | `fed_bad_route` | never sent | The local route had no usable tool or management surface. |
 | `fed_body_too_large` | possibly forwarded | A request exceeded a frame size limit, or a remote result exceeded the receiving side's cap. |
-| `fed_busy` | never sent | A call could not enter a local queue in time, or the peer refused admission at capacity, during rotation, or because its authority for the call changed before admission. |
+| `fed_busy` | never sent | A call could not enter a local queue in time, or the peer refused admission at capacity or during rotation. |
 | `fed_cancelled` | possibly forwarded | The caller cancelled, but the module may already have received the request. |
 | `fed_claim_mismatch` | possibly forwarded | The effect is already associated with a different claim. |
 | `fed_claim_unsupported` | never sent | The route attribution was not accepted, or the call could not carry its claim. |
@@ -2252,7 +2263,7 @@ Vectors 4–9 require deterministic fault-injection hooks in the implementation 
 16. **Catalog caps (§7.2):** 64 surviving modules / 256 surviving tools / 256 surviving ops pass. N+1 modules or tools is whole-snapshot-rejected with prior provider state untouched before the close, protecting local daemon registrations. N+1 operations drops only the offending module, logs one WARN, and applies the remaining snapshot. Non-object modules, invalid ids, repeated ids (all copies), and repeated tool or operation names likewise drop only the affected modules. Survivor counting: a snapshot over the raw count but under the cap after drop-filtering passes; only modules retaining a usable surface count toward 64.
 17. **Catalog body cap (§5/§7.2):** a `catalog` frame declaring body_len = 1 MiB + 1 (or over a smaller negotiated cap) is rejected at assembly before body buffering; a 2 MiB catalog under a 16 MiB negotiated cap is a §12 violation.
 18. **Sender suppression (§7.2):** a sender whose exposure exceeds a Class-A cap emits a fresh-generation empty snapshot (withdrawing exposure) plus a local health reason — never the over-cap snapshot, never silence that leaves a stale snapshot live.
-19. **Pre-commit permit bound (§8.7):** an admitted-row fsync that never returns does not hold the execution permit forever — the receipt-anchored `deadline_ms` (or a cancel/session-loss) releases it exactly once and permanently suppresses dispatch; a write later proven committed stays an admitted orphan and never revives dispatch.
+19. **Pre-commit permit bound (§8.7):** an admitted-row fsync that never returns does not hold the execution permit forever — the receipt-anchored `deadline_ms` (or a cancel/session-loss) releases it exactly once and permanently suppresses dispatch; a write later proven committed never revives dispatch and is recorded `not_dispatched` (§8.8, release before promotion), staying an admitted orphan only if that record fails.
 20. **Budget resize across rotation (§8.7):** drain the old session, send its rotation bye, then establish the successor with no overlapping primary. A successor hello advertising a smaller `max_in_flight` grandfathers old dispatch permits (never revoked) and blocks new acquisition until usage falls below the new capacity; a larger value applies only to future acquisitions; capacities are never summed.
 21. **Multi-peer catalog parse bound (§7.2):** N configured peers each sending a 1 MiB catalog at once do not stack N × 1 MiB of concurrent DOM parses — the process-wide catalog-parse bound transport-backpressures the excess; no peer is charged a protocol violation for it.
 

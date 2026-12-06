@@ -478,6 +478,7 @@ impl PeerLink {
         let execution_budget = ExecutionBudget::new(runtime.peer.max_in_flight as usize);
         let pure_dedup = PureDedupTracker::new();
         let outbound = Arc::new(Mutex::new(HashMap::new()));
+        let live_recovery = LiveRecovery::new();
         let providers = ProviderSet::new(
             Arc::clone(&runtime.shared),
             runtime.peer.public_key.fingerprint(),
@@ -485,6 +486,7 @@ impl PeerLink {
             Arc::clone(&admission),
             Arc::clone(&outbound),
             Arc::clone(&runtime.mutating_lane),
+            live_recovery.clone(),
             runtime.peer.as_ref(),
         );
         Self {
@@ -497,7 +499,7 @@ impl PeerLink {
             share_slot: Arc::new(share_serving::ShareSlot::default()),
             pure_dedup,
             outbound,
-            pending_status: pending_status_queries(),
+            pending_status: Arc::clone(&live_recovery.pending_status),
             providers: StdMutex::new(Some(providers)),
             catalog_processing: Arc::new(Mutex::new(())),
             catalog_parse_permits: Arc::clone(&runtime.shared.catalog_parse_permits),
@@ -525,8 +527,8 @@ impl PeerLink {
             provider_reconcile_commit_refusals: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             fail_next_activation: AtomicBool::new(false),
-            recovery_lock: Arc::new(Mutex::new(())),
-            recovery_poison: Arc::default(),
+            recovery_lock: Arc::clone(&live_recovery.recovery_lock),
+            recovery_poison: Arc::clone(&live_recovery.recovery_poison),
         }
     }
 
@@ -535,6 +537,16 @@ impl PeerLink {
             peer_fp: self.peer_fp.clone(),
             admission: Arc::clone(&self.admission),
             outbound: Arc::clone(&self.outbound),
+        }
+    }
+
+    /// The link's live-recovery context, as its providers' handlers hold it.
+    #[cfg(test)]
+    pub(super) fn live_recovery(&self) -> LiveRecovery {
+        LiveRecovery {
+            pending_status: Arc::clone(&self.pending_status),
+            recovery_lock: Arc::clone(&self.recovery_lock),
+            recovery_poison: Arc::clone(&self.recovery_poison),
         }
     }
 

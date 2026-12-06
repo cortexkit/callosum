@@ -30,8 +30,8 @@ use crate::{
     coordinator::{OriginMutation, QUEUE_TIMEOUT},
     work::Work,
     ClientCoordinator, ClientStore, CoordinatorError, MutationVerdict, OperationKind,
-    OriginSession, RecoverySettlement, RecoveryWaiters, Terminal, ToolExecutionMode, Watch,
-    WatchError,
+    OriginSession, PendingStatusQueries, RecoverySettlement, RecoveryWaiters, Terminal,
+    ToolExecutionMode, Watch, WatchError,
 };
 
 /// An owned view of the peer catalog applied to one session.
@@ -347,6 +347,9 @@ pub(crate) struct OriginWire {
     live: Arc<ReplyMap<LiveReply>>,
     live_changed: Arc<Notify>,
     recovered: Arc<RecoveryReplies>,
+    /// Where this session's reader routes `effect_status` results, so an
+    /// uncertain mutation can be settled on the live session.
+    pub(crate) pending: PendingStatusQueries,
 }
 
 impl OriginWire {
@@ -359,6 +362,7 @@ impl OriginWire {
         negotiated: NegotiatedSession,
         highwater: Arc<Mutex<Option<u64>>>,
         recovered: Arc<RecoveryReplies>,
+        pending: PendingStatusQueries,
     ) -> Self {
         Self {
             negotiated,
@@ -368,6 +372,7 @@ impl OriginWire {
             live: Arc::default(),
             live_changed: Arc::default(),
             recovered,
+            pending,
         }
     }
 }
@@ -1153,7 +1158,7 @@ impl<S: ClientStore> QueuedMutation<S> {
         let Self {
             session,
             work,
-            mutation,
+            mut mutation,
             deadline,
             caller_cancelled,
             live,
@@ -1201,6 +1206,18 @@ impl<S: ClientStore> QueuedMutation<S> {
                             unknown_mutation(effect, error.to_string())
                         });
                 }
+                // A terminal that leaves the session up is settled on it, under
+                // this mutation's lane slot, without closing the session.
+                if crate::settles_on_live_session(
+                    reply.terminal.kind,
+                    &reply.terminal.body,
+                    reply.body_omitted,
+                ) {
+                    match mutation.reconcile_live(&session.origin.pending).await {
+                        Ok(settlement) => return recovered_outcome(effect, settlement),
+                        Err(unsettled) => mutation = *unsettled,
+                    }
+                }
                 // Revoke this exact transport before releasing the lane.
                 session.close();
             }
@@ -1232,16 +1249,27 @@ impl<S: ClientStore> QueuedMutation<S> {
         // asked the peer for the call's recorded outcome and saved it. A closed
         // transport by itself proves nothing about whether the call ran.
         match wait_reply(&work, deadline, recovered).await {
-            Ok(RecoverySettlement::Recorded { kind, binary, body }) => {
-                Ok((Terminal { kind, binary, body }, MutationVerdict::Ran))
-            }
-            Ok(RecoverySettlement::NotSent) => Err(OriginCallError::NotSent),
-            Ok(RecoverySettlement::Ambiguous) => Err(unknown_mutation(
-                effect,
-                OriginCallError::Ambiguous.to_string(),
-            )),
+            Ok(settlement) => recovered_outcome(effect, settlement),
             Err(error) => Err(unknown_mutation(effect, error.to_string())),
         }
+    }
+}
+
+/// The caller's result for a mutation that recovery settled, on the live
+/// session or after a reconnect.
+fn recovered_outcome(
+    effect: EffectRef,
+    settlement: RecoverySettlement,
+) -> Result<(Terminal, MutationVerdict), OriginCallError> {
+    match settlement {
+        RecoverySettlement::Recorded { kind, binary, body } => {
+            Ok((Terminal { kind, binary, body }, MutationVerdict::Ran))
+        }
+        RecoverySettlement::NotSent => Err(OriginCallError::NotSent),
+        RecoverySettlement::Ambiguous => Err(unknown_mutation(
+            effect,
+            OriginCallError::Ambiguous.to_string(),
+        )),
     }
 }
 

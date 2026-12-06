@@ -1081,22 +1081,20 @@ impl ReexportHandler {
             &terminal.body,
             terminal.body_omitted,
         ) {
-            self.health.set_gate_closed_for_peer(
-                self.admission
-                    .health
-                    .as_ref()
-                    .expect("peer admission carries its health identity")
-                    .1,
-                &self.peer_name,
-                "peer returned a non-settling terminal",
-            );
-            self.admission.fence_generation(
-                mutation.guard.generation(),
-                "peer returned a non-settling terminal",
-            );
-            mutation
-                .guard
-                .handoff("non-settling terminal requires recovery");
+            if cortexkit_fed_client::settles_on_live_session(
+                terminal.kind,
+                &terminal.body,
+                terminal.body_omitted,
+            ) {
+                self.settle_on_live_session(effect.clone(), mutation);
+            } else {
+                fence_for_recovery(
+                    &self.health,
+                    &self.admission,
+                    &self.peer_name,
+                    &mut mutation,
+                );
+            }
             return Err(self.ambiguous_error(true, effect, &code, &message));
         }
         let store = Arc::clone(&self.store);
@@ -1194,6 +1192,62 @@ impl ReexportHandler {
             }
         }
         Ok(())
+    }
+
+    /// Settle a mutation whose terminal left its outcome uncertain on the
+    /// session that carried it, without ending that session: its pure calls
+    /// and watches keep running. The task owns `mutation`, and with it the
+    /// peer's mutating lane, so no later mutation is sent until this row is
+    /// settled; mutations that queued meanwhile then go out in their original
+    /// order. If the live pass cannot settle the row (no answer within the
+    /// recovery bound, the session ended, the peer refused the query or the
+    /// answer could not be applied), the session is fenced as before and
+    /// reconnect recovery settles the row. A row already settled by then is
+    /// left alone.
+    fn settle_on_live_session(&self, effect: EffectRef, mut mutation: MutationAdmission) {
+        let store = Arc::clone(&self.store);
+        let admission = Arc::clone(&self.admission);
+        let health = Arc::clone(&self.health);
+        let peer_name = self.peer_name.clone();
+        let peer_fp = self.peer_fp.clone();
+        let live = self.live_recovery.clone();
+        tokio::spawn(async move {
+            let generation = mutation.guard.generation();
+            let permit = RecoveryPermit::acquire_with_poison(
+                Arc::clone(&live.recovery_lock),
+                Arc::clone(&live.recovery_poison),
+            )
+            .await;
+            let outcome = match admission.current_exact_session(generation) {
+                Some(session) => {
+                    reconcile_live_effect(
+                        store,
+                        peer_fp,
+                        mutation.facts.peer_ledger_epoch.clone(),
+                        session.handle(),
+                        &live.pending_status,
+                        Arc::clone(&admission),
+                        effect.clone(),
+                        &permit,
+                    )
+                    .await
+                }
+                None => LiveReconcile::Fallback(ReconcileResult::SessionClosed),
+            };
+            match outcome {
+                LiveReconcile::Settled(_) => mutation.guard.disarm(),
+                LiveReconcile::Fallback(result) => {
+                    tracing::warn!(target: "runtime",
+                        "could not settle {}:{} on the live session ({result:?}); ending the session for reconnect recovery",
+                        effect.incarnation,
+                        effect.seq
+                    );
+                    fence_for_recovery(&health, &admission, &peer_name, &mut mutation);
+                }
+            }
+            drop(permit);
+            drop(mutation);
+        });
     }
 
     fn ambiguous_error(
@@ -1409,4 +1463,31 @@ pub(super) fn terminal_to_handler_outcome(
 
 pub(super) fn with_effect_suffix(message: &str, effect: &EffectRef) -> String {
     format!("{} [effect:{}:{}]", message, effect.incarnation, effect.seq)
+}
+
+/// Hand an uncertain mutation to reconnect recovery by fencing the session
+/// that carried it. Used for terminals that end the session anyway, and when
+/// the live session could not settle the row.
+fn fence_for_recovery(
+    health: &HealthState,
+    admission: &PeerAdmission,
+    peer_name: &str,
+    mutation: &mut MutationAdmission,
+) {
+    health.set_gate_closed_for_peer(
+        admission
+            .health
+            .as_ref()
+            .expect("peer admission carries its health identity")
+            .1,
+        peer_name,
+        "peer returned a non-settling terminal",
+    );
+    admission.fence_generation(
+        mutation.guard.generation(),
+        "peer returned a non-settling terminal",
+    );
+    mutation
+        .guard
+        .handoff("non-settling terminal requires recovery");
 }

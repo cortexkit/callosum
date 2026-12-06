@@ -1090,8 +1090,9 @@ impl FedStore {
     ///
     /// An origin may repeat the same confirmations on every call. A frame that
     /// would leave the stored ranges as they are is answered from a read, with
-    /// no write transaction and so no commit, unless orphan releases are
-    /// queued for the peer: those ride on the next ledger write.
+    /// no write transaction and so no commit, unless queued reservation
+    /// releases are waiting for the peer (admitted rows whose dispatcher was
+    /// lost): those ride on the next ledger write.
     pub fn ledger_apply_confirmed_ranges(
         &self,
         peer_fp: &str,

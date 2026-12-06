@@ -292,6 +292,35 @@ fn abandoned_rename_releases_admission_fence() {
     assert!(admission.begin_scope_dispatch().is_some());
 }
 
+/// A call refused because of the pending rename never used the old scope,
+/// but its frame-level dispatch guard rides with the refusal to the wire,
+/// through the audit queue. That guard must not hold the rename, or a peer
+/// that keeps calling could defer its own rename indefinitely. The membership
+/// drain still counts it.
+#[test]
+fn a_frame_guard_that_never_used_the_scope_does_not_hold_a_rename() {
+    let admission = PeerAdmission::new();
+    admission.lock_state().rotating = true;
+    let frame = admission
+        .hold_rotating_inbound_dispatch()
+        .expect("a rotating admission holds a frame-level guard");
+    admission.lock_state().rotating = false;
+    let pause = RenamePause::start(Arc::clone(&admission));
+    assert!(admission.begin_scope_dispatch().is_none());
+    assert!(
+        pause.quiescent(),
+        "a guard that never used the scope held the rename"
+    );
+    assert_eq!(
+        admission.inbound_dispatches(),
+        1,
+        "the membership drain still counts the frame-level guard"
+    );
+    drop(pause);
+    drop(frame);
+    assert_eq!(admission.inbound_dispatches(), 0);
+}
+
 #[test]
 fn unsafe_registry_name_and_refused_record_are_isolated_to_their_peers() {
     let first = DeviceKeypair::generate().unwrap().public();
@@ -2092,6 +2121,263 @@ async fn parked_scope_apply_does_not_hold_another_devices_unrelated_call() {
         .unwrap()
         .expect("the claim scope is created");
     drop(lease);
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// Seeds a retained peer with an idle claim the budget fit will pick, plus
+/// enough pinned claims to put the peer over the 2,048-scope budget. Returns
+/// the idle claim's key and the bases a reconcile would fit.
+async fn over_budget_peer_with_idle_claim(
+    scopes: &FederatedScopes,
+    control: &ScriptedScopeControl,
+    directory: &std::path::Path,
+) -> ((PublicKey, String), HashMap<PublicKey, BaseScope>) {
+    let provider = Principal::Reserved {
+        module_id: "stub".into(),
+    };
+    scopes
+        .providers
+        .write()
+        .unwrap()
+        .insert("stub".into(), Some(provider.clone()));
+    let peer = seed_scope_test_peer(scopes, directory);
+    seed_scope_test_base(scopes, control, peer, Some(provider.clone())).await;
+    let idle = seed_scope_test_claim(scopes, control, peer, "idle", Some(provider)).await;
+    let mut state = scopes.state.lock().unwrap();
+    // Pinned claims are never victims, so the idle claim is the only one the
+    // fit can end.
+    let now = tokio::time::Instant::now();
+    for index in 0..2047 {
+        state.claims.insert(
+            (peer, format!("busy-{index}")),
+            budget_claim(&format!("busy-{index}"), now, true),
+        );
+    }
+    let bases = state.bases.clone();
+    (idle, bases)
+}
+
+/// While the budget fit's `scope.apply` ending an idle claim is in flight,
+/// a call for that claim on an already-carried module must not be placed on
+/// it: the scope is on its way out, and the end would then remove a claim a
+/// call is using.
+#[tokio::test]
+async fn a_claim_the_budget_fit_is_ending_takes_no_call_until_the_end_is_acknowledged() {
+    let (mut scopes, mut harness, directory) = scope_test_manager("budget-end-race").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    Arc::get_mut(&mut scopes).unwrap().handle = control.clone();
+    let (idle, mut bases) = over_budget_peer_with_idle_claim(&scopes, &control, &directory).await;
+    let peer = idle.0;
+
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *control.park_next_apply.lock().unwrap() = Some((arrived_tx, release_rx));
+    let fitting = tokio::spawn({
+        let scopes = Arc::clone(&scopes);
+        async move {
+            let order = scopes.control.lock().await;
+            scopes.fit_base_budget(&order, &mut bases).await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(30), arrived_rx)
+        .await
+        .expect("the budget fit's end reaches the daemon")
+        .unwrap();
+
+    let call = tokio::spawn({
+        let scopes = Arc::clone(&scopes);
+        async move {
+            scopes
+                .prepare_claim(
+                    peer,
+                    "stub",
+                    CallSurfaceKind::Tool,
+                    subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+                    Some(&serde_json::json!({"kind":"agent","agent_id":"idle"})),
+                    None,
+                    32,
+                    32,
+                )
+                .await
+                .map(drop)
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !call.is_finished(),
+        "a call was placed on a claim whose end is in flight"
+    );
+    assert_eq!(
+        scopes.state.lock().unwrap().claims[&idle]
+            .activity
+            .pins
+            .load(Ordering::SeqCst),
+        0,
+        "no call pins the ending claim"
+    );
+
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), fitting)
+        .await
+        .expect("the budget fit finishes once the daemon answers")
+        .unwrap()
+        .expect("the budget fits");
+    assert!(!scopes.state.lock().unwrap().claims.contains_key(&idle));
+    // The claim is gone and every other claim of the peer is pinned, so the
+    // waiting call is refused rather than placed on the ended scope.
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(30), call)
+            .await
+            .expect("the waiting call is answered once the end commits")
+            .unwrap(),
+        Err("fed_busy")
+    ));
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A budget-fit end whose reply is lost may have ended the scope. The claim
+/// stays budgeted and unusable until the uncertain-claim cleanup ends it.
+#[tokio::test]
+async fn a_budget_fit_end_with_an_unknown_outcome_keeps_the_claim_unusable_until_cleanup() {
+    let (mut scopes, mut harness, directory) = scope_test_manager("budget-end-lost").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    Arc::get_mut(&mut scopes).unwrap().handle = control.clone();
+    let (idle, mut bases) = over_budget_peer_with_idle_claim(&scopes, &control, &directory).await;
+    let peer = idle.0;
+    control.lose_reply.lock().unwrap().push_back(true);
+    {
+        // Every other claim is pinned, so the fit cannot get under budget and
+        // says so; what matters here is what became of the idle claim.
+        let order = scopes.control.lock().await;
+        let _ = scopes.fit_base_budget(&order, &mut bases).await;
+    }
+    {
+        let state = scopes.state.lock().unwrap();
+        assert!(
+            state
+                .claims
+                .get(&idle)
+                .is_none_or(|claim| claim.activity.is_ending()),
+            "a claim whose end may have happened must not be usable"
+        );
+        assert!(state.uncertain_claims.contains_key(&idle));
+    }
+    let refused = scopes
+        .prepare_claim(
+            peer,
+            "stub",
+            CallSurfaceKind::Tool,
+            subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+            Some(&serde_json::json!({"kind":"agent","agent_id":"idle"})),
+            None,
+            32,
+            32,
+        )
+        .await
+        .map(drop);
+    assert_eq!(refused, Err("fed_busy"));
+
+    {
+        let order = scopes.control.lock().await;
+        scopes.cleanup_uncertain_claims(&order).await;
+    }
+    {
+        let state = scopes.state.lock().unwrap();
+        assert!(!state.uncertain_claims.contains_key(&idle));
+        assert!(!state.claims.contains_key(&idle));
+    }
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// The same rule for an eviction a call starts to make room for its own
+/// claim: once the end has been sent, an end whose reply is lost may have
+/// ended the scope, so the evicted claim stays budgeted and unusable until
+/// the uncertain-claim cleanup ends it, instead of becoming usable again. A
+/// later call for it then gets a fresh claim scope.
+#[tokio::test]
+async fn an_eviction_end_with_an_unknown_outcome_keeps_the_claim_unusable_until_cleanup() {
+    let (mut scopes, mut harness, directory) = scope_test_manager("eviction-end-lost").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    Arc::get_mut(&mut scopes).unwrap().handle = control.clone();
+    let provider = Principal::Reserved {
+        module_id: "stub".into(),
+    };
+    scopes
+        .providers
+        .write()
+        .unwrap()
+        .insert("stub".into(), Some(provider.clone()));
+    let peer = seed_scope_test_peer(&scopes, &directory);
+    seed_scope_test_base(&scopes, &control, peer, Some(provider.clone())).await;
+    let old = seed_scope_test_claim(&scopes, &control, peer, "old", Some(provider)).await;
+    let place = |agent: &'static str| {
+        let scopes = Arc::clone(&scopes);
+        async move {
+            scopes
+                .prepare_claim(
+                    peer,
+                    "stub",
+                    CallSurfaceKind::Tool,
+                    subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+                    Some(&serde_json::json!({"kind":"agent","agent_id":agent})),
+                    None,
+                    1,
+                    32,
+                )
+                .await
+                .map(drop)
+        }
+    };
+
+    // With room for one claim, a call for a new claim evicts the idle one.
+    // The daemon ends its scope, but the reply is lost.
+    let evicted_ref = scopes.state.lock().unwrap().claims[&old]
+        .record
+        .scope_ref
+        .clone();
+    control.lose_reply.lock().unwrap().push_back(true);
+    assert_eq!(place("new").await, Err("fed_busy"));
+    {
+        let state = scopes.state.lock().unwrap();
+        assert!(
+            state
+                .claims
+                .get(&old)
+                .is_none_or(|claim| claim.activity.is_ending()),
+            "an evicted claim whose end may have happened must not be usable"
+        );
+        assert!(state.uncertain_claims.contains_key(&old));
+    }
+
+    // The next call for that claim first ends the uncertain scope (the
+    // uncertain-claim cleanup), then gets a fresh claim scope: never the one
+    // whose end may have happened.
+    assert_eq!(place("old").await, Ok(()));
+    {
+        let state = scopes.state.lock().unwrap();
+        assert!(!state.uncertain_claims.contains_key(&old));
+        assert_ne!(
+            state.claims[&old].record.scope_ref, evicted_ref,
+            "the call was placed on the claim scope whose end had an unknown outcome"
+        );
+    }
+    assert!(
+        control
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call.end.iter().any(|end| end.scope_ref == evicted_ref))
+            .count()
+            >= 2,
+        "the uncertain end is sent again before the claim is replaced"
+    );
     drop(scopes);
     harness.shutdown().await;
     std::fs::remove_dir_all(directory).unwrap();

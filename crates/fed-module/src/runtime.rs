@@ -120,9 +120,10 @@ use crate::{
 #[cfg(test)]
 use cortexkit_fed_client::StatusQueryAnswer;
 use cortexkit_fed_client::{
-    pending_status_queries, reconcile_peer, LedgeredTerminalDisposition, PendingStatusQueries,
-    ReconcileResult, RecoveryAccounting, RecoveryPermit, RecoverySettlement, RecoveryWaiters,
-    EFFECT_STATUS_CONCURRENT_LIMIT, EFFECT_STATUS_RATE_PER_SECOND,
+    pending_status_queries, reconcile_live_effect, reconcile_peer, LedgeredTerminalDisposition,
+    LiveReconcile, PendingStatusQueries, ReconcileResult, RecoveryAccounting, RecoveryPermit,
+    RecoverySettlement, RecoveryWaiters, EFFECT_STATUS_CONCURRENT_LIMIT,
+    EFFECT_STATUS_RATE_PER_SECOND,
 };
 
 type RecoveryContext = cortexkit_fed_client::RecoveryContext<PeerAdmission, RecoveryOwner>;
@@ -1372,6 +1373,12 @@ impl DispatchAuthoritySnapshot {
 struct PeerAdmissionState {
     away_since_ms: Option<u64>,
     scope_rename_pending: bool,
+    /// Dispatches that took a scope guard: they may run under the peer's
+    /// current scope, so a scope rename waits for this to reach zero. A
+    /// frame-level guard (`inbound_dispatches` alone) does not count: a call
+    /// refused for the pending rename keeps that guard until its refusal is
+    /// on the wire, but it never used the scope.
+    scope_dispatches: usize,
     tombstoned: bool,
     tombstone_token: CancellationToken,
     /// Reversible roster membership fence. This is separate from the permanent
@@ -1631,6 +1638,8 @@ struct InboundAdmissionPermit {
 
 pub(crate) struct InboundDispatchGuard {
     authority: Weak<PeerAdmission>,
+    /// Whether this guard also counts in `scope_dispatches`.
+    scope: bool,
 }
 
 struct TransmitToken {
@@ -1922,9 +1931,10 @@ struct PeerSession {
     /// Whether this session already handled (and logged) an assertion, so
     /// the close-time "not verified" line is not logged a second time.
     session_assertion_handled: AtomicBool,
-    /// Whether this session already logged its first status query (single or
-    /// list). Set once per session, so a reconciling phone leaves exactly one
-    /// INFO line even across reconnects of the query stream.
+    /// Whether this session already logged the peer's first status query
+    /// (single or list). Set once per session, so a peer checking call
+    /// outcomes leaves exactly one INFO line even across reconnects of the
+    /// query stream.
     status_reconcile_logged: AtomicBool,
     #[cfg(test)]
     before_attest_counter_cas: StdMutex<Option<OneShotTestHook>>,
@@ -2064,6 +2074,7 @@ struct ProviderSet {
     default_deadline_ms: u64,
     roster: (u64, bool),
     mutating_lane: Arc<Mutex<()>>,
+    live_recovery: LiveRecovery,
     last_applied_generation: Option<u64>,
     providers: HashMap<String, ProviderEntry>,
     /// Manifest sizes from the last catalog preflight, reused for modules a
@@ -2271,10 +2282,35 @@ struct ReexportHandler {
     ops_modes: HashMap<String, WireOpKind>,
     watch_ops: HashSet<String>,
     mutating_lane: Arc<Mutex<()>>,
+    /// The peer link's status-reply routing and recovery lock, for settling
+    /// an uncertain mutation on the live session.
+    live_recovery: LiveRecovery,
     deadline_ms: u64,
     provider_generation: u64,
     #[cfg(test)]
     metadata_parse_count: AtomicU64,
+}
+
+/// What a re-export handler needs from its peer link to settle a mutation
+/// whose terminal left the outcome uncertain on the live session: the map the
+/// session's reader routes `effect_status` results to, and the recovery lock
+/// and poison latch reconnect recovery takes, so the two never settle the
+/// same row at once.
+#[derive(Clone)]
+struct LiveRecovery {
+    pending_status: PendingStatusQueries,
+    recovery_lock: Arc<Mutex<()>>,
+    recovery_poison: Arc<cortexkit_fed_client::RecoveryPoisonLatch>,
+}
+
+impl LiveRecovery {
+    fn new() -> Self {
+        Self {
+            pending_status: pending_status_queries(),
+            recovery_lock: Arc::new(Mutex::new(())),
+            recovery_poison: Arc::default(),
+        }
+    }
 }
 
 #[cfg(test)]
