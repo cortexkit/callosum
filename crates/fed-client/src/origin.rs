@@ -700,6 +700,26 @@ impl<O: RecoveryWaiters> RecoveryWaiters for SessionWaiters<O> {
     }
 }
 
+#[derive(Default)]
+enum MutationHandoff {
+    #[default]
+    Pending,
+    Expired,
+    Queued(EffectRef),
+}
+
+impl MutationHandoff {
+    fn expire(&mut self) -> Option<EffectRef> {
+        match self {
+            Self::Queued(effect) => Some(effect.clone()),
+            _ => {
+                *self = Self::Expired;
+                None
+            }
+        }
+    }
+}
+
 struct Request {
     surface: CallSurface,
     body: Vec<u8>,
@@ -890,17 +910,20 @@ impl<S: ClientStore> ClientCoordinator<S> {
         deadline_ms: u64,
     ) -> Result<Terminal, OriginCallError> {
         let (request, deadline) = self.prepare_call(session, module, input, deadline_ms, false)?;
-        let effect = self
-            .store_call(|store| {
+        let effect = timeout_at(
+            deadline,
+            self.store_call(|store| {
                 Ok(EffectRef {
                     incarnation: store.local_identity()?.incarnation,
                     seq: store.next_sequence()?,
                 })
-            })
-            .await?;
+            }),
+        )
+        .await
+        .map_err(|_| OriginCallError::Deadline)??;
         let header = request.header(&session.origin, module, &effect, false, deadline_ms);
         let (_registration, reply) = Self::enqueue_call(
-            &self.work, session, module, &effect, request, header, deadline, false,
+            &self.work, session, module, &effect, request, header, deadline, None,
         )
         .await?;
         let mut cancel = CancelPureOnDrop {
@@ -976,9 +999,11 @@ impl<S: ClientStore> ClientCoordinator<S> {
         let (store, work) = (Arc::clone(&self.store), Arc::clone(&self.work));
         let installed = session.clone();
         let module = module.to_owned();
+        let handoff = Arc::new(Mutex::new(MutationHandoff::default()));
+        let task_handoff = Arc::clone(&handoff);
         // Recording can commit even after the caller drops its future. Keep
         // the lane and settle locally if cancellation beats queue handoff.
-        self.work
+        let task = self.work
             .run_origin_task(async move {
                 let session = installed;
                 let mut mutation = OriginMutation::record(
@@ -997,7 +1022,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 let live = tokio::select! {
                     biased;
                     () = caller_cancelled.cancelled() => Err(OriginCallError::NotSent),
-                    result = Self::enqueue_call(&work, &session, &module, &effect, request, header, deadline, true) => result,
+                    result = Self::enqueue_call(&work, &session, &module, &effect, request, header, deadline, Some(&task_handoff)) => result,
                 };
                 let live = match live {
                     Ok(result) => result,
@@ -1023,13 +1048,33 @@ impl<S: ClientStore> ClientCoordinator<S> {
                         Err(unknown_mutation(effect, error.to_string()))
                     }
                 }
-            })
-            .await
-            .inspect_err(|_| {
+            });
+        match timeout_at(deadline, task).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => {
                 if !self.work.is_stopped() {
                     session.close();
                 }
-            })?
+                let effect = handoff
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .expire();
+                Err(match effect {
+                    Some(effect) => unknown_mutation(effect, error.to_string()),
+                    None => error.into(),
+                })
+            }
+            Err(_) => {
+                let effect = handoff
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .expire();
+                Err(match effect {
+                    Some(effect) => unknown_mutation(effect, OriginCallError::Deadline.to_string()),
+                    None => OriginCallError::Deadline,
+                })
+            }
+        }
     }
 
     fn prepare_call(
@@ -1091,7 +1136,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         request: Request,
         header_json: Vec<u8>,
         deadline: Instant,
-        mutating: bool,
+        handoff: Option<&Mutex<MutationHandoff>>,
     ) -> Result<RegisteredReply<LiveReply>, OriginCallError> {
         work.run_ordered(async {
             let queue_deadline = (Instant::now() + QUEUE_TIMEOUT).min(deadline);
@@ -1116,13 +1161,20 @@ impl<S: ClientStore> ClientCoordinator<S> {
             if work.is_stopped() {
                 return Err(CoordinatorError::Stopped.into());
             }
-            if Instant::now() >= deadline {
+            // Expiry and queue handoff share this short lock. The caller must
+            // never be told it expired unwritten while the worker queues bytes.
+            let mut handoff = handoff
+                .map(|state| state.lock().map_err(|_| OriginCallError::StateUnavailable))
+                .transpose()?;
+            if Instant::now() >= deadline
+                || matches!(handoff.as_deref(), Some(MutationHandoff::Expired))
+            {
                 return Err(OriginCallError::Deadline);
             }
             if state.rotating {
                 return Err(OriginCallError::SessionClosed);
             }
-            request.validate(wire, &state, module, mutating)?;
+            request.validate(wire, &state, module, handoff.is_some())?;
             let mut waiter = ReplyRegistration::register(&wire.live, effect)?;
             waiter.0.changed = Some(Arc::clone(&wire.live_changed));
             slot.send(OutboundFrame {
@@ -1133,6 +1185,9 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 SessionSendError::Closed => OriginCallError::SessionClosed,
                 error => CoordinatorError::Send(error).into(),
             })?;
+            if let Some(handoff) = handoff.as_deref_mut() {
+                *handoff = MutationHandoff::Queued(effect.clone());
+            }
             Ok(waiter)
         })
         .await?
@@ -1216,15 +1271,20 @@ impl<S: ClientStore> QueuedMutation<S> {
                         tracing::warn!(target: "fed_client", incarnation = %effect.incarnation, seq = effect.seq,
                             "binary error terminal cannot prove the mutation outcome");
                     }
-                    return mutation
-                        .settle_live(reply.terminal, reply.body_omitted)
-                        .await
-                        .map_err(|error| {
+                    return match timeout_at(
+                        deadline,
+                        mutation.settle_live(reply.terminal, reply.body_omitted),
+                    )
+                    .await
+                    {
+                        Ok(result) => result.map_err(|error| {
                             if !work.is_stopped() {
                                 session.close();
                             }
                             unknown_mutation(effect, error.to_string())
-                        });
+                        }),
+                        Err(_) => Err(expire_queued_mutation(&session, &work, effect)),
+                    };
                 }
                 // A terminal that leaves the session up is settled on it, under
                 // this mutation's lane slot, without closing the session.
@@ -1233,9 +1293,12 @@ impl<S: ClientStore> QueuedMutation<S> {
                     &reply.terminal.body,
                     reply.body_omitted,
                 ) {
-                    match mutation.reconcile_live(&session.origin.pending).await {
-                        Ok(settlement) => return recovered_outcome(effect, settlement),
-                        Err(unsettled) => mutation = *unsettled,
+                    match timeout_at(deadline, mutation.reconcile_live(&session.origin.pending))
+                        .await
+                    {
+                        Ok(Ok(settlement)) => return recovered_outcome(effect, settlement),
+                        Ok(Err(unsettled)) => mutation = *unsettled,
+                        Err(_) => return Err(expire_queued_mutation(&session, &work, effect)),
                     }
                 }
                 // During shutdown the driver owns the farewell; fencing here
@@ -1281,6 +1344,17 @@ impl<S: ClientStore> QueuedMutation<S> {
             Err(error) => Err(unknown_mutation(effect, error.to_string())),
         }
     }
+}
+
+fn expire_queued_mutation(
+    session: &OriginSession,
+    work: &Work,
+    effect: EffectRef,
+) -> OriginCallError {
+    if !work.is_stopped() && !session.is_rotating() {
+        session.close();
+    }
+    unknown_mutation(effect, OriginCallError::Deadline.to_string())
 }
 
 /// The caller's result for a mutation that recovery settled, on the live

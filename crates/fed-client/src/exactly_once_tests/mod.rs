@@ -79,6 +79,7 @@ struct MemoryStore<const MACHINE_IDS: bool = true> {
     state: Mutex<State>,
     next_settlement_pause: Mutex<Option<CommitPause>>,
     next_intent_pause: Mutex<Option<CommitPause>>,
+    next_sequence_pause: Mutex<Option<CommitPause>>,
     next_pair_consume_pause: Mutex<Option<CommitPause>>,
     next_pair_match_pause: Mutex<Option<CommitPause>>,
     next_pair_commit_pause: Mutex<Option<CommitPause>>,
@@ -110,6 +111,7 @@ impl<const MACHINE_IDS: bool> MemoryStore<MACHINE_IDS> {
             state: Mutex::default(),
             next_settlement_pause: Mutex::default(),
             next_intent_pause: Mutex::default(),
+            next_sequence_pause: Mutex::default(),
             next_pair_consume_pause: Mutex::default(),
             next_pair_match_pause: Mutex::default(),
             next_pair_commit_pause: Mutex::default(),
@@ -147,6 +149,11 @@ impl<const MACHINE_IDS: bool> ClientStore for MemoryStore<MACHINE_IDS> {
     }
 
     fn next_sequence(&self) -> Result<u64, StoreError> {
+        let pause = self.next_sequence_pause.lock().unwrap().take();
+        if let Some(CommitPause { entered, resume }) = pause {
+            entered.send(()).unwrap();
+            self.runtime.block_on(resume).unwrap();
+        }
         let mut log = self.state.lock().unwrap();
         log.sequence += 1;
         Ok(log.sequence)
@@ -1659,6 +1666,157 @@ async fn assert_dropped_mutation_lifecycle(late_terminal: bool) {
         ));
     }
     client.shutdown().await;
+}
+
+#[tokio::test]
+async fn origin_deadline_during_pure_sequence_allocation() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let mut wire = Wire::connect_origin(&client, true, true).await;
+    let session = wire.install_origin(&client).await;
+    assert!(wire.catalog(1, "query").await);
+    let (entered, release) = MemoryStore::pause_commit(&client.store.next_sequence_pause);
+    let mut pending = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move {
+            client
+                .call_unary(
+                    &session,
+                    "remote",
+                    CallSurface::Management,
+                    br#"{"method":"chunk","params":{}}"#.to_vec(),
+                    SHORT_CALL_MS,
+                )
+                .await
+        }
+    });
+    timeout(GUARD, entered).await.unwrap().unwrap();
+    let result = observe_call_deadline(&mut pending).await;
+    release.send(()).unwrap();
+    assert!(
+        matches!(result, Some(Err(OriginCallError::Deadline))),
+        "{result:?}"
+    );
+}
+
+const SHORT_CALL_MS: u64 = 1_000;
+
+async fn observe_call_deadline<T>(pending: &mut JoinHandle<T>) -> Option<T> {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(2 * SHORT_CALL_MS)).await;
+    tokio::time::resume();
+    // Let the caller's timer run without reaching the independent status timeout.
+    timeout(ABSENCE, pending).await.ok().map(Result::unwrap)
+}
+
+fn spawn_short_mutation(
+    client: &Arc<Client>,
+    session: OriginSession,
+) -> JoinHandle<Result<(Terminal, MutationVerdict), OriginCallError>> {
+    let client = Arc::clone(client);
+    tokio::spawn(async move {
+        client
+            .call_mutating_with_verdict(&session, "remote", framed_chunk(), SHORT_CALL_MS)
+            .await
+    })
+}
+
+#[tokio::test]
+async fn origin_deadline_during_intent_commit_settles_without_handoff() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let mut wire = Wire::connect_origin(&client, true, true).await;
+    let session = wire.install_origin(&client).await;
+    assert!(wire.catalog(1, "mutate").await);
+    let (entered, release) = MemoryStore::pause_commit(&client.store.next_intent_pause);
+    let mut pending = spawn_short_mutation(&client, session);
+    timeout(GUARD, entered).await.unwrap().unwrap();
+    let result = observe_call_deadline(&mut pending).await;
+    release.send(()).unwrap();
+    assert!(
+        matches!(result, Some(Err(OriginCallError::Deadline))),
+        "{result:?}"
+    );
+    timeout(GUARD, async {
+        loop {
+            let settled = client
+                .store
+                .state
+                .lock()
+                .unwrap()
+                .rows
+                .values()
+                .any(|(_, row)| matches!(row.state, SendLogState::NotSent));
+            if settled {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn origin_deadline_during_recorded_settlement_reports_the_effect() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let mut wire = Wire::connect_origin(&client, true, true).await;
+    let session = wire.install_origin(&client).await;
+    assert!(wire.catalog(1, "mutate").await);
+    let (entered, release) = client.store.pause_settlement();
+    let mut pending = spawn_short_mutation(&client, session);
+    let effect = wire.chunk(true).await;
+    wire.write_terminal(
+        &effect,
+        &Terminal {
+            kind: CallFrameKind::Response,
+            binary: false,
+            body: b"{}".to_vec(),
+        },
+    )
+    .await;
+    timeout(GUARD, entered).await.unwrap().unwrap();
+    let result = observe_call_deadline(&mut pending).await;
+    release.send(()).unwrap();
+    assert!(
+        matches!(&result, Some(Err(OriginCallError::OutcomeUnknown { effect: actual, .. })) if *actual == effect),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn origin_deadline_during_live_status_releases_the_lane() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let mut wire = Wire::connect_origin(&client, true, true).await;
+    let session = wire.install_origin(&client).await;
+    assert!(wire.catalog(1, "mutate").await);
+    let mut pending = spawn_short_mutation(&client, session);
+    let effect = wire.chunk(true).await;
+    wire.write_terminal(
+        &effect,
+        &Terminal {
+            kind: CallFrameKind::Error,
+            binary: false,
+            body: br#"{"code":"fed_dispatch_ambiguous","message":"lost local result"}"#.to_vec(),
+        },
+    )
+    .await;
+    wire.expect_status(&effect).await;
+    let result = observe_call_deadline(&mut pending).await;
+    assert!(
+        matches!(&result, Some(Err(OriginCallError::OutcomeUnknown { effect: actual, .. })) if *actual == effect),
+        "{result:?}"
+    );
+    assert!(matches!(
+        row_state(&client, effect.clone()).await,
+        SendLogState::Unsettled
+    ));
+
+    let mut successor = Wire::connect_origin(&client, true, true).await;
+    let installing = successor.spawn_install(Arc::clone(&client));
+    successor.expect_status(&effect).await;
+    successor
+        .status(&effect, EffectStatusKind::Recorded, false)
+        .await;
+    timeout(GUARD, installing).await.unwrap().unwrap().unwrap();
 }
 
 #[tokio::test]
