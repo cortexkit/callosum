@@ -212,6 +212,28 @@ fn a_device_key_is_published_only_once_complete() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn key_save_syncs_each_new_directory_entry_from_the_deepest_up() {
+    let root = test_dir("nested-publication");
+    let check = |name, save: &dyn Fn(&Path) -> Result<(), IdentityError>| {
+        let top = root.join(name);
+        let bottom = top.join("child");
+        let path = bottom.join("key.json");
+        KEY_DIRECTORY_SYNCS.with(|syncs| *syncs.borrow_mut() = Some(Vec::new()));
+        let result = save(&path);
+        let syncs = KEY_DIRECTORY_SYNCS.with(|syncs| syncs.borrow_mut().take().unwrap());
+        assert!(path.is_file());
+        result.unwrap();
+        assert_eq!(syncs, [bottom, top, root.clone()]);
+    };
+    check("device", &|path| DeviceKeypair::generate()?.save(path));
+    check("push-save", &|path| PushSealKeypair::generate().save(path));
+    check("push-replace", &|path| {
+        PushSealKeypair::generate().replace(path)
+    });
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[cfg(unix)]
 fn assert_refused_as_not_regular<T: fmt::Debug>(result: Result<T, IdentityError>, what: &str) {
     match result {

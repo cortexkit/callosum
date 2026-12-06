@@ -77,7 +77,8 @@ impl AtomicFile {
         self.file.as_mut().unwrap().write_all(contents)
     }
 
-    /// Sync contents before publication, then sync the directory. Exclusive
+    /// Sync contents before publication, then attempt the directory sync via
+    /// [`crate::identity::sync_parent_directory`] (a no-op on Windows). Exclusive
     /// publication uses a hard link so a concurrent creator cannot be overwritten.
     pub fn publish(mut self, no_replace: bool) -> io::Result<()> {
         if let Some(permissions) = self.permissions.take() {

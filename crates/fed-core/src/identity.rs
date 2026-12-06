@@ -361,28 +361,24 @@ impl PushSealKeypair {
 
     /// Persist this keypair's private half without overwriting an existing key.
     ///
-    /// The temporary file is fully synced before exclusive publication, then the
-    /// containing directory is synced so a power loss cannot report success while
-    /// losing the newly named sealing key.
+    /// The temporary file is fully synced before exclusive publication. On Unix,
+    /// the containing directory and any new directory entries are synced where the
+    /// filesystem supports it. Windows publishes a complete file exclusively but
+    /// does not flush the directory, so a power loss can lose the new name.
     pub fn save(&self, path: &Path) -> Result<(), IdentityError> {
         if path.exists() {
             return Err(IdentityError::KeyFileExists);
-        }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
         }
         atomic_write_key_file(path, &self.key_file(), true)
     }
 
     /// Persist this keypair's private half by atomically replacing an existing key.
     ///
-    /// The temporary file is fully synced before the atomic rename, then the
-    /// containing directory is synced so a power loss cannot report success while
-    /// losing the newly named sealing key.
+    /// The temporary file is fully synced before the atomic rename. On Unix, the
+    /// containing directory and any new directory entries are synced where the
+    /// filesystem supports it. Windows guarantees atomic replacement, not a
+    /// directory flush or durability of the name after a power loss.
     pub fn replace(&self, path: &Path) -> Result<(), IdentityError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
-        }
         atomic_write_key_file(path, &self.key_file(), false)
     }
 
@@ -562,15 +558,13 @@ impl DeviceKeypair {
     /// a name needs the parent-directory sync too: without it the key bytes are
     /// on disk but the entry naming them may not be, and a power cut leaves a
     /// device whose key file does not exist despite a successful `keygen`. The
-    /// recovery path for a device key is re-enrolment, so on Unix the entry is
-    /// synced where the filesystem supports it; see [`sync_parent_directory`]
-    /// for the Windows gap.
+    /// recovery path for a device key is re-enrolment. On Unix the entry and any
+    /// new directory entries are synced where the filesystem supports it. Windows
+    /// publishes a complete file exclusively but does not flush the directories;
+    /// see [`sync_parent_directory`].
     pub fn save(&self, path: &Path) -> Result<(), IdentityError> {
         if path.exists() {
             return Err(IdentityError::KeyFileExists);
-        }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| IdentityError::KeyFileIo(e.to_string()))?;
         }
         atomic_write_key_file(path, &self.key_file(), true)
     }
@@ -861,16 +855,22 @@ fn write_new_key_file<T: serde::Serialize>(path: &Path, key_file: &T) -> Result<
 /// rename-based writers: credential replacement and the roster-retirement
 /// journal.
 pub fn sync_parent_directory(path: &Path) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    #[cfg(test)]
+    KEY_DIRECTORY_SYNCS.with(|syncs| {
+        if let Some(syncs) = syncs.borrow_mut().as_mut() {
+            syncs.push(parent.to_owned());
+        }
+    });
     #[cfg(windows)]
     {
-        windows_sync_parent_directory(path)
+        windows_sync_parent_directory(parent)
     }
     #[cfg(not(windows))]
     {
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
         let result = fs::File::open(parent).and_then(|directory| directory.sync_all());
         finish_directory_sync(result)
     }
@@ -898,6 +898,33 @@ fn finish_directory_sync(result: io::Result<()>) -> io::Result<()> {
     }
 }
 
+// Remember the directories this write creates so we can sync the entries that
+// name them, not just the directory containing the file.
+fn create_key_parents(path: &Path) -> io::Result<Vec<&Path>> {
+    let mut missing = Vec::new();
+    for dir in path
+        .ancestors()
+        .skip(1)
+        .filter(|dir| !dir.as_os_str().is_empty())
+    {
+        match fs::metadata(dir) {
+            Ok(metadata) if metadata.is_dir() => break,
+            Ok(_) => return Err(ErrorKind::NotADirectory.into()),
+            Err(error) if error.kind() == ErrorKind::NotFound => missing.push(dir),
+            Err(error) => return Err(error),
+        }
+    }
+    let mut created = Vec::with_capacity(missing.len());
+    for dir in missing.into_iter().rev() {
+        match fs::create_dir(dir) {
+            Ok(()) => created.push(dir),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists && dir.is_dir() => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(created)
+}
+
 fn atomic_write_key_file<T: serde::Serialize>(
     path: &Path,
     key_file: &T,
@@ -917,6 +944,8 @@ fn atomic_write_key_file<T: serde::Serialize>(
             IdentityError::KeyFileIo(error.to_string())
         }
     };
+    let created =
+        create_key_parents(path).map_err(|error| IdentityError::KeyFileIo(error.to_string()))?;
     let mut staged = AtomicFile::new(path, FileMode::OwnerOnly).map_err(io_error)?;
     protect_key_file(staged.temporary_path())?;
     let contents =
@@ -928,7 +957,13 @@ fn atomic_write_key_file<T: serde::Serialize>(
             barrier.wait();
         }
     });
-    staged.publish(no_replace).map_err(io_error)
+    staged.publish(no_replace).map_err(io_error)?;
+    // Publication synced the directory containing the key. Work upward so
+    // each new entry names a directory whose own contents are already synced.
+    for dir in created.into_iter().rev() {
+        sync_parent_directory(dir).map_err(io_error)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -938,6 +973,7 @@ type KeyProtectionHook = fn(&Path) -> Result<(), IdentityError>;
 thread_local! {
     static KEY_PUBLICATION_BARRIER: std::cell::RefCell<Option<std::sync::Arc<std::sync::Barrier>>> = const { std::cell::RefCell::new(None) };
     static KEY_PROTECTION_HOOK: std::cell::Cell<Option<KeyProtectionHook>> = const { std::cell::Cell::new(None) };
+    static KEY_DIRECTORY_SYNCS: std::cell::RefCell<Option<Vec<std::path::PathBuf>>> = const { std::cell::RefCell::new(None) };
     /// Runs in [`DeviceKeypair::upgrade_with_signing_key`] right after its
     /// rename, so a test can stand in for a second upgrade that wins the race.
     static KEY_UPGRADE_PUBLISHED_HOOK: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
