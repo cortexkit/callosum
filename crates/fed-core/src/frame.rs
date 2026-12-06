@@ -1639,13 +1639,16 @@ pub fn subscription_header(header: &FedHeader) -> Result<Vec<u8>, HeaderError> {
 
 fn validate_subscription_body(header: &FedHeader, body: &[u8]) -> Result<(), FrameError> {
     if matches!(header, FedHeader::End { reason, .. } if reason == "module_error") {
-        let valid = strict_json::parse(body).ok().is_some_and(|value| {
-            let obj = value.as_object().expect("strict parse guarantees object");
-            obj.get("code")
-                .and_then(Value::as_str)
-                .is_some_and(|code| !code.is_empty())
-                && obj.get("message").is_none_or(Value::is_string)
-        });
+        // The body may be as large as the negotiated body cap and only its
+        // validity and two members matter, so it is checked without building
+        // a JSON tree of it.
+        use strict_json::TopLevelMember;
+        let valid = strict_json::validate_top_level_strings(body, ["code", "message"]).is_ok_and(
+            |[code, message]| {
+                matches!(code, TopLevelMember::String(code) if !code.is_empty())
+                    && !matches!(message, TopLevelMember::Other)
+            },
+        );
         if !valid {
             return Err(FrameError::Header(HeaderError::FieldRange {
                 field: "module_error body",

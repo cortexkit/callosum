@@ -8,6 +8,10 @@
 //! our own counter, not just serde_json's recursion limit) and the top level
 //! must be an object. Non-finite numbers cannot appear in valid JSON text, so
 //! rejecting them requires no extra work here.
+//!
+//! [`validate`] and [`validate_top_level_strings`] apply exactly the same
+//! rules without building the document, for callers that only need to know
+//! the bytes are valid.
 
 use std::{error::Error, fmt};
 
@@ -157,6 +161,204 @@ impl<'de> Visitor<'de> for StrictVisitor<'_> {
             map.insert(key, value);
         }
         Ok(Value::Object(map))
+    }
+}
+
+/// What a top-level member asked for by [`validate_top_level_strings`] held.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopLevelMember {
+    /// The document has no such member.
+    Absent,
+    /// The member is a string, decoded.
+    String(String),
+    /// The member is present with a value of any other JSON type.
+    Other,
+}
+
+/// Check a strict-JSON document against every rule [`parse`] enforces
+/// without building it.
+///
+/// The result is exactly `parse(bytes).map(drop)`. Memory is the keys of one
+/// object at a time, not the document, so use this when only validity
+/// matters: a JSON tree of many small values costs many times its bytes.
+pub fn validate(bytes: &[u8]) -> Result<(), StrictJsonError> {
+    validate_top_level_strings(bytes, []).map(|[]| ())
+}
+
+/// [`validate`], also returning the top-level members named in `fields`.
+/// A member that is a string is decoded; any other value is reported only as
+/// [`TopLevelMember::Other`], so nothing else in the document is kept.
+pub fn validate_top_level_strings<const N: usize>(
+    bytes: &[u8],
+    fields: [&str; N],
+) -> Result<[TopLevelMember; N], StrictJsonError> {
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    // As in `parse`: the visitor's depth bound is the authoritative one.
+    deserializer.disable_recursion_limit();
+    let mut failure = None;
+    let mut members = std::array::from_fn(|_| TopLevelMember::Absent);
+    let shape = Checked {
+        depth: 0,
+        failure: &mut failure,
+        capture: Capture::Root {
+            fields: &fields,
+            members: &mut members,
+        },
+    }
+    .deserialize(&mut deserializer)
+    .map_err(|e| classify(e, failure))?;
+    deserializer.end().map_err(|e| classify(e, None))?;
+    if !matches!(shape, Shape::Object) {
+        return Err(StrictJsonError::TopLevelNotObject);
+    }
+    Ok(members)
+}
+
+/// The kind of value a [`Checked`] pass saw, with a string kept only where it
+/// was asked for.
+enum Shape {
+    Object,
+    String(String),
+    Other,
+}
+
+/// Which strings a [`Checked`] pass keeps.
+enum Capture<'a, 'f> {
+    /// The document root: keep the string values of the top-level members
+    /// named in `fields`, in the matching slot of `members`.
+    Root {
+        fields: &'f [&'f str],
+        members: &'a mut [TopLevelMember],
+    },
+    /// A requested top-level member: keep its value if it is a string.
+    Member,
+    /// Anything else: keep nothing.
+    Nothing,
+}
+
+/// The non-building twin of [`StrictValue`]: the same depth bound, duplicate
+/// key rule and number rule, applied while discarding every value.
+struct Checked<'a, 'f> {
+    depth: usize,
+    failure: &'a mut Option<StrictJsonError>,
+    capture: Capture<'a, 'f>,
+}
+
+impl<'de> DeserializeSeed<'de> for Checked<'_, '_> {
+    type Value = Shape;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Shape, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Checked<'_, '_> {
+    type Value = Shape;
+
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("a strict JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Shape, E> {
+        Ok(Shape::Other)
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Shape, E> {
+        Ok(Shape::Other)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Shape, E> {
+        Ok(Shape::Other)
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Shape, E>
+    where
+        E: de::Error,
+    {
+        // The same backstop as `StrictVisitor::visit_f64`.
+        if !v.is_finite() {
+            return Err(de::Error::custom("non-finite number"));
+        }
+        Ok(Shape::Other)
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Shape, E> {
+        Ok(match self.capture {
+            Capture::Member => Shape::String(v.to_owned()),
+            _ => Shape::Other,
+        })
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Shape, E> {
+        Ok(match self.capture {
+            Capture::Member => Shape::String(v),
+            _ => Shape::Other,
+        })
+    }
+
+    fn visit_unit<E>(self) -> Result<Shape, E> {
+        Ok(Shape::Other)
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Shape, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        if self.depth >= MAX_DEPTH {
+            *self.failure = Some(StrictJsonError::TooDeep);
+            return Err(de::Error::custom(DEPTH_MARKER));
+        }
+        while seq
+            .next_element_seed(Checked {
+                depth: self.depth + 1,
+                failure: &mut *self.failure,
+                capture: Capture::Nothing,
+            })?
+            .is_some()
+        {}
+        Ok(Shape::Other)
+    }
+
+    fn visit_map<A>(self, mut access: A) -> Result<Shape, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        if self.depth >= MAX_DEPTH {
+            *self.failure = Some(StrictJsonError::TooDeep);
+            return Err(de::Error::custom(DEPTH_MARKER));
+        }
+        let (fields, mut members): (&[&str], _) = match self.capture {
+            Capture::Root { fields, members } => (fields, Some(members)),
+            _ => (&[], None),
+        };
+        let mut keys = std::collections::HashSet::new();
+        while let Some(key) = access.next_key::<String>()? {
+            if keys.contains(&key) {
+                *self.failure = Some(StrictJsonError::DuplicateKey { key: key.clone() });
+                return Err(de::Error::custom(format!("{DUPLICATE_KEY_MARKER} {key}")));
+            }
+            let slot = fields.iter().position(|field| *field == key);
+            let shape = access.next_value_seed(Checked {
+                depth: self.depth + 1,
+                failure: &mut *self.failure,
+                capture: if slot.is_some() {
+                    Capture::Member
+                } else {
+                    Capture::Nothing
+                },
+            })?;
+            if let (Some(slot), Some(members)) = (slot, members.as_deref_mut()) {
+                members[slot] = match shape {
+                    Shape::String(value) => TopLevelMember::String(value),
+                    Shape::Object | Shape::Other => TopLevelMember::Other,
+                };
+            }
+            keys.insert(key);
+        }
+        Ok(Shape::Object)
     }
 }
 
@@ -339,6 +541,130 @@ mod tests {
             "rdv_enrollment" => parse_enrollment_response(bytes).map(|_| ()),
             _ => panic!("unknown entry point: {entry}"),
         }
+    }
+
+    /// Every JSON document in the shared corpora, plus each JSON object or
+    /// array inside them and each string member that is itself JSON text.
+    fn corpus_inputs() -> Vec<Vec<u8>> {
+        fn embedded(value: &Value, out: &mut Vec<Vec<u8>>) {
+            match value {
+                Value::String(text) if text.starts_with(['{', '[']) => {
+                    out.push(text.as_bytes().to_vec());
+                }
+                Value::Array(items) => {
+                    out.push(serde_json::to_vec(value).unwrap());
+                    items.iter().for_each(|item| embedded(item, out));
+                }
+                Value::Object(members) => {
+                    out.push(serde_json::to_vec(value).unwrap());
+                    members.values().for_each(|member| embedded(member, out));
+                }
+                _ => {}
+            }
+        }
+        let mut inputs = Vec::new();
+        for corpus in [
+            include_str!("../../../test-vectors/rdv-wire/parse-reject.jsonl"),
+            include_str!("../../../test-vectors/rdv-wire/canonical-valid.jsonl"),
+            include_str!("../../../test-vectors/rdv-wire/epoch-push-claims.jsonl"),
+            include_str!("../../../test-vectors/fed-wire/headers.jsonl"),
+            include_str!("../../../test-vectors/fed-wire/hello-identity.jsonl"),
+            include_str!("../../../test-vectors/fed-wire/effects-v2.jsonl"),
+            include_str!("../../../test-vectors/fed-wire/host-refusal-hint.jsonl"),
+            include_str!("../../../test-vectors/fed-wire/module-error-relay.jsonl"),
+            include_str!("../../../test-vectors/fed-wire/verification-code.jsonl"),
+        ] {
+            for line in corpus.lines() {
+                inputs.push(line.as_bytes().to_vec());
+                if let Ok(value) = serde_json::from_str::<Value>(line) {
+                    embedded(&value, &mut inputs);
+                }
+            }
+        }
+        for line in include_str!("../../../test-vectors/rdv-wire/nesting-depth.jsonl").lines() {
+            let depth = serde_json::from_str::<Value>(line).unwrap()["array_depth"]
+                .as_u64()
+                .unwrap() as usize;
+            inputs.push(
+                format!(
+                    r#"{{"nested":{}"leaf"{}}}"#,
+                    "[".repeat(depth),
+                    "]".repeat(depth)
+                )
+                .into_bytes(),
+            );
+        }
+        for (open, close) in [(r#"{"a":"#, "}"), ("[", "]")] {
+            for depth in [126, 127, 128, 129] {
+                inputs.push(
+                    format!(
+                        r#"{{"v":{}null{}}}"#,
+                        open.repeat(depth),
+                        close.repeat(depth)
+                    )
+                    .into_bytes(),
+                );
+            }
+        }
+        for edge in [
+            &br#"{"a":1,"a":2}"#[..],
+            br#"{"a":1,"\u0061":2}"#,
+            br#"{"o":{"x":[{"k":1,"k":1}]}}"#,
+            br#"{"a":NaN}"#,
+            br#"{"a":1e400}"#,
+            br#"{"a":-0,"b":1.5e-400,"c":18446744073709551616}"#,
+            br#"{"a":"\ud800"}"#,
+            br#"{"a":1} x"#,
+            br#"{"a":1}{"b":2}"#,
+            b"\xef\xbb\xbf{}",
+            b"{\"a\":\"\xff\"}",
+            b"",
+            b"[]",
+            b"42",
+            b"\"s\"",
+            b"null",
+            br#"{"code":"x","message":null,"detail":{"code":5}}"#,
+            br#"{"code":{"nested":"x"},"message":["m"]}"#,
+        ] {
+            inputs.push(edge.to_vec());
+        }
+        inputs
+    }
+
+    /// `validate` must accept and refuse exactly what `parse` does, with the
+    /// same error, and `validate_top_level_strings` must report the same
+    /// top-level strings the parsed document holds.
+    #[test]
+    fn validate_agrees_with_parse_on_the_shared_corpora() {
+        let (mut accepted, mut refused) = (0, 0);
+        for input in corpus_inputs() {
+            let shown = String::from_utf8_lossy(&input).into_owned();
+            let parsed = parse(&input);
+            assert_eq!(
+                validate(&input),
+                parsed.as_ref().map(drop).map_err(Clone::clone),
+                "{shown}"
+            );
+            let fields = ["type", "code", "message", "name"];
+            let members = validate_top_level_strings(&input, fields);
+            match parsed {
+                Ok(document) => {
+                    accepted += 1;
+                    let expected = fields.map(|field| match document.get(field) {
+                        None => TopLevelMember::Absent,
+                        Some(Value::String(text)) => TopLevelMember::String(text.clone()),
+                        Some(_) => TopLevelMember::Other,
+                    });
+                    assert_eq!(members, Ok(expected), "{shown}");
+                }
+                Err(error) => {
+                    refused += 1;
+                    assert_eq!(members, Err(error), "{shown}");
+                }
+            }
+        }
+        // The corpora must exercise both outcomes, or agreement proves little.
+        assert!(accepted >= 50 && refused >= 20, "{accepted} / {refused}");
     }
 
     #[test]
