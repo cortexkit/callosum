@@ -1132,6 +1132,9 @@
         let conn = rusqlite::Connection::open(root.join("store.db")).unwrap();
         conn.execute("UPDATE fed_audit SET tool = 'corrupt' WHERE row_id = 2", [])
             .unwrap();
+        // The latch is for a break whose evidence cannot be preserved; a
+        // directory where the evidence file belongs makes that write fail.
+        std::fs::create_dir(root.join(crate::store::audit_break_file_name(2))).unwrap();
         let health = Arc::new(HealthState::default());
         health.set("peer", "established");
         let shutdown = CancellationToken::new();
@@ -1176,6 +1179,7 @@
         );
         assert_eq!(health.snapshot()["audit"]["reason"], "audit_chain_broken");
         assert_eq!(health.snapshot()["audit"]["row_id"], 2);
+        assert!(health.snapshot()["audit"]["evidence_file"].is_null());
         let selections = store.audit_prune_target_selection_count();
         // A pass that reads the retention snapshot ends by writing the oldest
         // retained row into health, so a

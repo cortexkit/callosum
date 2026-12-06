@@ -421,10 +421,93 @@
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
     }
+    /// A break is preserved, not sealed over: the rows from the seal through
+    /// the broken one are copied verbatim to an owner-only evidence file, an
+    /// audit row names that file, the break is recorded for health, and only
+    /// then does the seal move past it, so pruning can go on and the rows
+    /// after the break verify again.
     #[cfg(test)]
     #[test]
     fn audit_prune_preserves_evidence_of_corrupt_prefix() {
         let dir = temp_dir("audit-corrupt-prefix");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        append_audit_rows(&store, 4, 1);
+        let before = stored_audit_rows(&dir);
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute("UPDATE fed_audit SET tool = 'corrupt' WHERE row_id = 2", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let outcome = store
+            .fed_audit_prune_batch(10_000, 100, 75, 3, None)
+            .unwrap();
+        assert_eq!(outcome.chain_broken_at, Some(2));
+        assert!(outcome.break_preserved);
+        assert_eq!(outcome.deleted_rows, 2);
+        assert_eq!(outcome.sealed_row_id, Some(2));
+
+        let evidence_path = dir.join(audit_break_file_name(2));
+        let evidence = std::fs::read_to_string(&evidence_path).unwrap();
+        let lines: Vec<serde_json::Value> = evidence
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3, "the seal, then rows 1 and 2");
+        assert_eq!(lines[0]["break_row_id"], 2);
+        assert_eq!(lines[0]["seal"]["row_id"], serde_json::Value::Null);
+        assert_eq!(lines[1]["row_id"], 1);
+        assert_eq!(lines[2]["row_id"], 2);
+        assert_eq!(lines[2]["tool"], "corrupt", "the broken row is copied as stored");
+        assert_eq!(
+            lines[2]["row_hash"], before[1].row_hash,
+            "the stored hash is copied verbatim"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&evidence_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        assert_eq!(
+            store.audit_unacknowledged_break().unwrap(),
+            Some((2, audit_break_file_name(2)))
+        );
+        let conn = rusqlite::Connection::open(dir.join("store.db")).unwrap();
+        let recorded: String = conn
+            .query_row(
+                "SELECT detail FROM fed_audit WHERE decision = 'audit_chain_break'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let recorded: serde_json::Value = serde_json::from_str(&recorded).unwrap();
+        assert_eq!(recorded["break_row_id"], 2);
+        assert_eq!(recorded["evidence_file"], audit_break_file_name(2));
+        assert_eq!(
+            store.verify_audit_chain().unwrap(),
+            AuditChainState::Intact,
+            "the rows after the break chain from the new seal"
+        );
+
+        // Acknowledging clears the health record only.
+        assert_eq!(audit_cli_acknowledge_breaks(&dir.join("store.db")).unwrap(), 1);
+        assert_eq!(store.audit_unacknowledged_break().unwrap(), None);
+        assert!(evidence_path.exists(), "acknowledging deletes nothing");
+        assert_eq!(audit_cli_acknowledge_breaks(&dir.join("store.db")).unwrap(), 0);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// When the evidence cannot be written, nothing is deleted or sealed and
+    /// the caller is told to stop pruning, as before evidence files existed.
+    #[cfg(test)]
+    #[test]
+    fn audit_prune_refuses_when_the_break_evidence_cannot_be_written() {
+        let dir = temp_dir("audit-corrupt-prefix-unwritable");
         let store = FedStore::open(&descriptor(&dir)).unwrap();
         append_audit_rows(&store, 4, 1);
         store
@@ -434,20 +517,23 @@
                 Ok(())
             })
             .unwrap();
-        let result = store.fed_audit_prune_batch(10_000, 100, 75, 3, None);
-        assert_eq!(
-            result.unwrap().chain_broken_at,
-            Some(2),
-            "corrupt prefix must not be sealed or deleted"
-        );
+        // A directory where the evidence file belongs makes its publish fail.
+        std::fs::create_dir(dir.join(audit_break_file_name(2))).unwrap();
+        let outcome = store
+            .fed_audit_prune_batch(10_000, 100, 75, 3, None)
+            .unwrap();
+        assert_eq!(outcome.chain_broken_at, Some(2));
+        assert!(!outcome.break_preserved);
+        assert_eq!(outcome.deleted_rows, 0);
         assert_eq!(store.audit_len().unwrap(), 4);
+        assert!(
+            audit_checkpoint(&dir).is_none(),
+            "no new seal without evidence"
+        );
+        assert_eq!(store.audit_unacknowledged_break().unwrap(), None);
         assert_eq!(
             store.verify_audit_chain().unwrap(),
             AuditChainState::BrokenAt { row_id: 2 }
-        );
-        assert!(
-            audit_checkpoint(&dir).is_none(),
-            "no new seal on corruption"
         );
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
@@ -465,16 +551,26 @@
                 Ok(())
             })
             .unwrap();
+        let outcome = store
+            .fed_audit_prune_batch(10_000, 100, 75, 3, None)
+            .unwrap();
         assert_eq!(
-            store
-                .fed_audit_prune_batch(10_000, 100, 75, 3, None)
-                .unwrap()
-                .chain_broken_at,
+            outcome.chain_broken_at,
             Some(3),
-            "broken deletion links must preserve the remaining evidence"
+            "the row after the missing one is where the links break"
         );
-        assert_eq!(stored_audit_rows(&dir).len(), 3);
-        assert!(audit_checkpoint(&dir).is_none());
+        assert!(outcome.break_preserved);
+        let evidence = std::fs::read_to_string(dir.join(audit_break_file_name(3))).unwrap();
+        let row_ids: Vec<serde_json::Value> = evidence
+            .lines()
+            .skip(1)
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["row_id"].clone())
+            .collect();
+        assert_eq!(row_ids, vec![serde_json::json!(1), serde_json::json!(3)]);
+        assert_eq!(
+            store.verify_audit_chain().unwrap(),
+            AuditChainState::Intact
+        );
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }

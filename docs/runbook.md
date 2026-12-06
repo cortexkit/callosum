@@ -823,6 +823,35 @@ A copy made with `.backup` is in WAL mode without sidecars, so `mode=ro` refuses
 it. Run `PRAGMA journal_mode=DELETE;` on the copy, never on the live store,
 before you verify it.
 
+### When the daemon finds a break
+
+Each retention prune verifies the rows it is about to delete. When one fails
+verification (a damaged disk, someone editing the database), the daemon first
+copies every row from the current seal through the broken row, column for
+column, into `audit-break-<row id>.jsonl` beside the store. The file is readable
+by your account only. Its first line holds the seal the rows chain from; each
+following line is one row as stored. Then it appends an audit row with
+`decision = 'audit_chain_break'` whose detail names the row id and the file,
+moves the seal past the broken row and keeps pruning, so the log stays within
+its size cap.
+
+Health reports `"reason": "audit_chain_broken"` with the `row_id` and the
+`evidence_file` until you acknowledge it, including across restarts. Keep the
+file, examine it (`scripts/verify-audit-chain.py` checks a live store, not this
+file; compare the rows by hand or with your own tools), then run:
+
+    ck callosum audit acknowledge-break [--store /path/to/store.db]
+
+This clears the health reason and nothing else: the evidence file and the audit
+row recording the break stay. It works while the daemon runs; health updates
+within about 30 seconds.
+
+If the daemon cannot write the evidence file (for example, the disk is full or
+the directory is read-only), it deletes nothing and stops pruning the audit log
+until it restarts, and health reports the break without an `evidence_file`. Fix
+the cause and restart the daemon; the next prune finds the break again and
+preserves it.
+
 ## More than one .lease file in the store directory
 
 The store lease is named after the module's identity, not the database file

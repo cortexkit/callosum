@@ -10,6 +10,7 @@ impl Default for HealthState {
         Self {
             peers: std::sync::Mutex::new(HashMap::new()),
             audit_chain_broken: std::sync::Mutex::new(None),
+            audit_break_evidence: std::sync::Mutex::new(None),
             audit_oldest_retained_ms: std::sync::Mutex::new(None),
             stored_policy: StdMutex::default(),
             rendezvous: std::sync::Mutex::new(RendezvousHealth::Disabled),
@@ -1080,6 +1081,16 @@ impl HealthState {
             .unwrap_or_else(|p| p.into_inner())
             .map(|row_id| serde_json::json!({"reason": "audit_chain_broken", "row_id": row_id}))
             .unwrap_or_else(|| serde_json::json!({}));
+        if audit.get("reason").is_some() {
+            if let Some(file) = self
+                .audit_break_evidence
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+            {
+                audit["evidence_file"] = file.into();
+            }
+        }
         // Retention removes a positional prefix. Report the age of its first
         // retained row, null for no retained row, and zero after clock rollback.
         audit["effective_retention_ms"] = self

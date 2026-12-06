@@ -1770,4 +1770,19 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    // Audit chain breaks whose rows were copied to an evidence file beside the
+    // store before pruning sealed past them. Health reports the newest one not
+    // yet acknowledged; `ck callosum audit acknowledge-break` only sets
+    // `acknowledged_at_unix_ms`. Created only if absent, like migration 86.
+    Migration {
+        version: 87,
+        statements: "
+            CREATE TABLE IF NOT EXISTS fed_audit_breaks (
+                row_id INTEGER PRIMARY KEY,
+                evidence_file TEXT NOT NULL,
+                found_at_unix_ms INTEGER NOT NULL,
+                acknowledged_at_unix_ms INTEGER NULL
+            );
+        ",
+    },
 ];

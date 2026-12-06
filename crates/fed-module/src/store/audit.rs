@@ -60,6 +60,40 @@ pub fn audit_cli_rows(path: &Path) -> Result<Vec<AuditEvent>, StoreError> {
     })().map_err(|error| trust_error(format!("read audit: {error}")))
 }
 
+/// The evidence file a preserved audit chain break is copied to, beside the
+/// store. Digits, letters and a hyphen only, so the name is valid on every
+/// platform callosum runs on.
+pub fn audit_break_file_name(row_id: i64) -> String {
+    format!("audit-break-{row_id}.jsonl")
+}
+
+/// Mark every recorded audit chain break acknowledged, for
+/// `ck callosum audit acknowledge-break`. This clears the health reason and
+/// nothing else: the evidence files and the audit rows recording the breaks
+/// stay. Returns how many breaks were newly acknowledged.
+pub fn audit_cli_acknowledge_breaks(path: &Path) -> Result<usize, StoreError> {
+    let conn = open_daemon_migrated_store(path)?;
+    conn.execute(
+        "UPDATE fed_audit_breaks SET acknowledged_at_unix_ms = ?1
+         WHERE acknowledged_at_unix_ms IS NULL",
+        [sql_seq(now_unix_ms(), "now_unix_ms")
+            .map_err(|error| trust_error(format!("acknowledge audit break: {error}")))?],
+    )
+    .map_err(|error| trust_error(format!("acknowledge audit break: {error}")))
+}
+
+/// One stored audit column as JSON, unchanged: integers and text as they are,
+/// NULL as null, and a blob as lowercase hex.
+fn audit_column_json(value: rusqlite::types::Value) -> serde_json::Value {
+    match value {
+        rusqlite::types::Value::Null => serde_json::Value::Null,
+        rusqlite::types::Value::Integer(value) => value.into(),
+        rusqlite::types::Value::Real(value) => value.into(),
+        rusqlite::types::Value::Text(value) => value.into(),
+        rusqlite::types::Value::Blob(value) => hex::encode(value).into(),
+    }
+}
+
 impl AuditPruneContinuation {
     fn target_row_id(self) -> Option<i64> {
         null_tolerant_max(self.age_target_row_id, self.cap_target_row_id)
@@ -475,6 +509,7 @@ impl FedStore {
             {
                 return Ok(AuditPruneOutcome {
                     chain_broken_at: None,
+                    break_preserved: false,
                     cap_pruned_within_window: false,
                     deleted_rows: 0,
                     sealed_row_id: None,
@@ -561,6 +596,7 @@ impl FedStore {
             let Some(k_target) = continuation_target.target_row_id() else {
                 return Ok(AuditPruneOutcome {
                     chain_broken_at: None,
+                    break_preserved: false,
                     cap_pruned_within_window: false,
                     deleted_rows: 0,
                     sealed_row_id: None,
@@ -600,6 +636,7 @@ impl FedStore {
             let Some(k_batch) = k_batch else {
                 return Ok(AuditPruneOutcome {
                     chain_broken_at: None,
+                    break_preserved: false,
                     cap_pruned_within_window: false,
                     deleted_rows: 0,
                     sealed_row_id: None,
@@ -621,6 +658,7 @@ impl FedStore {
             if checkpoint.as_ref().is_some_and(|(sealed, _, _)| *sealed >= k_batch) {
                 return Ok(AuditPruneOutcome {
                     chain_broken_at: None,
+                    break_preserved: false,
                     cap_pruned_within_window: false,
                     deleted_rows: 0,
                     sealed_row_id: None,
@@ -633,7 +671,9 @@ impl FedStore {
             // of the last deleted row as the new checkpoint, so later readers
             // trust the chain from that hash onward. Verify the rows about to be
             // deleted first: sealing a checkpoint over a broken prefix would
-            // erase the evidence and make the break invisible.
+            // erase the evidence and make the break invisible. A break is
+            // therefore copied out to an evidence file before anything past it
+            // is sealed; if that copy fails, nothing is deleted.
             let (_, broken_at) = verify_audit_rows_through(
                 transaction,
                 checkpoint.as_ref().map(|(id, _, _)| *id),
@@ -645,9 +685,14 @@ impl FedStore {
             )?;
             if let Some(row_id) = broken_at {
                 chain_broken = Some(row_id);
-                return Err(rusqlite::Error::InvalidParameterName(
-                    "audit_chain_broken".into(),
-                ));
+                return self
+                    .reseal_past_audit_break(transaction, checkpoint.as_ref(), row_id)
+                    .map_err(|error| {
+                        tracing::error!(target: "store",
+                            "audit chain broken at row {row_id}, and its evidence could not be \
+                             preserved, so audit pruning stays refused: {error}");
+                        rusqlite::Error::InvalidParameterName("audit_chain_broken".into())
+                    });
             }
 
             // --- Read the boundary row's hash BEFORE the delete: the boundary
@@ -677,6 +722,7 @@ impl FedStore {
             if deleted == 0 {
                 return Ok(AuditPruneOutcome {
                     chain_broken_at: None,
+                    break_preserved: false,
                     cap_pruned_within_window: false,
                     deleted_rows: 0,
                     sealed_row_id: None,
@@ -737,6 +783,7 @@ impl FedStore {
 
             Ok(AuditPruneOutcome {
                 chain_broken_at: None,
+                break_preserved: false,
                 cap_pruned_within_window,
                 deleted_rows: deleted,
                 sealed_row_id: Some(k_batch),
@@ -747,6 +794,7 @@ impl FedStore {
         .or_else(|error| match chain_broken {
             Some(row_id) => Ok(AuditPruneOutcome {
                 chain_broken_at: Some(row_id),
+                break_preserved: false,
                 cap_pruned_within_window: false,
                 deleted_rows: 0,
                 sealed_row_id: None,
@@ -759,6 +807,165 @@ impl FedStore {
             // A failed batch needs a prompt retry after the next committed
             // append, even when it falls between the usual burst wake marks.
             self.audit_append_wake_rows.store(0, std::sync::atomic::Ordering::Relaxed);
+        })
+    }
+
+    /// The newest recorded audit chain break not yet acknowledged, as its row
+    /// id and evidence file name. Health reports it until an operator runs
+    /// `ck callosum audit acknowledge-break`.
+    pub(crate) fn audit_unacknowledged_break(&self) -> Result<Option<(i64, String)>, StoreError> {
+        self.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT row_id, evidence_file FROM fed_audit_breaks
+                  WHERE acknowledged_at_unix_ms IS NULL
+                  ORDER BY row_id DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+        })
+    }
+
+    /// Copy the rows from the seal through the break at `break_row_id`,
+    /// verbatim, to an owner-only evidence file beside the store, then seal
+    /// past the break inside `transaction`: delete those rows, move the seal
+    /// to the break row with the hash that row stores, record the break for
+    /// health, and append an audit row naming the row and the file.
+    ///
+    /// Sealing at the broken row's stored hash lets the rows after it verify
+    /// again when only that row was altered; if its stored hash was altered
+    /// too, the next row breaks and is preserved the same way. An error
+    /// before the file is written leaves the store untouched, and one after
+    /// it rolls the transaction back; either way the caller refuses to prune.
+    fn reseal_past_audit_break(
+        &self,
+        transaction: &rusqlite::Transaction<'_>,
+        checkpoint: Option<&(i64, String, i64)>,
+        break_row_id: i64,
+    ) -> Result<AuditPruneOutcome, String> {
+        let (sealed_row_id, sealed_row_hash, prior_pruned) = match checkpoint {
+            Some((row_id, hash, pruned)) => (Some(*row_id), hash.clone(), *pruned),
+            None => (None, GENESIS_HASH.to_string(), 0),
+        };
+        let file_name = audit_break_file_name(break_row_id);
+        let mut evidence = serde_json::json!({
+            "seal": {"row_id": sealed_row_id, "row_hash": sealed_row_hash},
+            "break_row_id": break_row_id,
+        })
+        .to_string();
+        evidence.push('\n');
+        {
+            let mut rows = transaction
+                .prepare(
+                    "SELECT row_id, ts_unix_ms, peer_fingerprint, incarnation, seq, module, tool,
+                            decision, outcome, duration_ms, detail, prev_hash, row_hash,
+                            hash_version
+                       FROM fed_audit WHERE row_id > ?1 AND row_id <= ?2 ORDER BY row_id",
+                )
+                .map_err(|error| error.to_string())?;
+            let names: Vec<String> = rows.column_names().into_iter().map(str::to_owned).collect();
+            let mut cursor = rows
+                .query(rusqlite::params![
+                    sealed_row_id.unwrap_or(i64::MIN),
+                    break_row_id
+                ])
+                .map_err(|error| error.to_string())?;
+            while let Some(row) = cursor.next().map_err(|error| error.to_string())? {
+                let mut line = serde_json::Map::new();
+                for (index, name) in names.iter().enumerate() {
+                    let value: rusqlite::types::Value =
+                        row.get(index).map_err(|error| error.to_string())?;
+                    line.insert(name.clone(), audit_column_json(value));
+                }
+                evidence.push_str(&serde_json::Value::Object(line).to_string());
+                evidence.push('\n');
+            }
+        }
+        let path = self.data_dir().join(&file_name);
+        let mut staged = fed_core::atomic_file::AtomicFile::new(
+            &path,
+            fed_core::atomic_file::FileMode::OwnerOnly,
+        )
+        .map_err(|error| format!("stage {}: {error}", path.display()))?;
+        staged
+            .write_all(evidence.as_bytes())
+            .map_err(|error| format!("write {}: {error}", path.display()))?;
+        staged
+            .publish(false)
+            .map_err(|error| format!("publish {}: {error}", path.display()))?;
+
+        let sealed = (|| -> rusqlite::Result<u64> {
+            let break_hash: String = transaction.query_row(
+                "SELECT row_hash FROM fed_audit WHERE row_id = ?1",
+                [break_row_id],
+                |row| row.get(0),
+            )?;
+            let deleted = transaction
+                .execute("DELETE FROM fed_audit WHERE row_id <= ?1", [break_row_id])?
+                as u64;
+            let pruned = prior_pruned
+                .checked_add(i64::try_from(deleted).unwrap_or(i64::MAX))
+                .ok_or_else(|| {
+                    rusqlite::Error::ToSqlConversionFailure(
+                        "pruned_rows cumulative count overflow".into(),
+                    )
+                })?;
+            let now = sql_seq(now_unix_ms(), "now_unix_ms")?;
+            transaction.execute(
+                "INSERT INTO fed_audit_checkpoint
+                    (id, sealed_row_id, sealed_row_hash, sealed_at_unix_ms, pruned_rows)
+                 VALUES (1, ?1, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET
+                    sealed_row_id = excluded.sealed_row_id,
+                    sealed_row_hash = excluded.sealed_row_hash,
+                    sealed_at_unix_ms = excluded.sealed_at_unix_ms,
+                    pruned_rows = excluded.pruned_rows",
+                rusqlite::params![break_row_id, break_hash.as_bytes(), now, pruned],
+            )?;
+            transaction.execute(
+                "INSERT INTO fed_audit_breaks (row_id, evidence_file, found_at_unix_ms)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(row_id) DO UPDATE SET evidence_file = excluded.evidence_file",
+                rusqlite::params![break_row_id, file_name, now],
+            )?;
+            append_audit_rows_tx(
+                transaction,
+                &[AuditEvent {
+                    ts_unix_ms: now_unix_ms(),
+                    peer_fingerprint: "local".into(),
+                    incarnation: String::new(),
+                    seq: 0,
+                    module: "callosum".into(),
+                    tool: "audit".into(),
+                    decision: "audit_chain_break".into(),
+                    outcome: None,
+                    duration_ms: None,
+                    detail: Some(
+                        serde_json::json!({
+                            "break_row_id": break_row_id,
+                            "evidence_file": file_name,
+                        })
+                        .to_string(),
+                    ),
+                }],
+            )?;
+            Ok(deleted)
+        })()
+        .map_err(|error| format!("seal past the break: {error}"))?;
+        tracing::error!(target: "store",
+            "audit chain broken at row {break_row_id}; rows through it were copied to \
+             {file_name} beside the store and pruning sealed past them. Run \
+             `ck callosum audit acknowledge-break` once the file has been examined.");
+        Ok(AuditPruneOutcome {
+            chain_broken_at: Some(break_row_id),
+            break_preserved: true,
+            cap_pruned_within_window: false,
+            deleted_rows: sealed,
+            sealed_row_id: Some(break_row_id),
+            // The targets were chosen against the old seal; the next batch
+            // chooses them again from the new one.
+            continuation_target: None,
+            target_exhausted: false,
         })
     }
 

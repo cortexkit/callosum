@@ -205,7 +205,7 @@ async fn run_audit_retention_batches(
                 };
             }
         };
-        if let Some(row_id) = outcome.chain_broken_at {
+        if let Some(row_id) = outcome.chain_broken_at.filter(|_| !outcome.break_preserved) {
             return AuditRetentionWakeOutcome {
                 continuation_target: None,
                 self_reschedule: false,
@@ -359,16 +359,49 @@ pub(super) async fn run_audit_retention_task(
             .await
         };
         if let Some(row_id) = outcome.chain_broken_at {
-            // The audit hash chain failed verification at `row_id`. Stop pruning
-            // for the rest of this process: pruning deletes old rows, and the
-            // rows around the break are the evidence of what went wrong. New
-            // audit rows are still appended and federation keeps serving; health
+            // The audit hash chain failed verification at `row_id` and its rows
+            // could not be copied to an evidence file. Stop pruning for the
+            // rest of this process: pruning deletes old rows, and the rows
+            // around the break are the evidence of what went wrong. New audit
+            // rows are still appended and federation keeps serving; health
             // reports the break so an operator investigates before restarting.
             *health
                 .audit_chain_broken
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = Some(row_id);
+            *health
+                .audit_break_evidence
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = None;
             audit_pruning_disabled = true;
+        } else if !audit_pruning_disabled {
+            // A break whose rows were preserved stays reported until an
+            // operator acknowledges it, possibly from another process, so
+            // health follows the stored record on every wake.
+            let break_store = Arc::clone(&store);
+            match run_blocking("audit break status", move || {
+                break_store.audit_unacknowledged_break()
+            })
+            .await
+            {
+                Ok(Ok(record)) => {
+                    let (row_id, evidence) = record.unzip();
+                    *health
+                        .audit_chain_broken
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = row_id;
+                    *health
+                        .audit_break_evidence
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = evidence;
+                }
+                Ok(Err(error)) => {
+                    tracing::error!(target: "runtime", "audit break status read failed: {error}")
+                }
+                Err(error) => {
+                    tracing::error!(target: "runtime", "audit break status task failed: {error}")
+                }
+            }
         }
         let (retention_ms, max_rows) = previous_limits;
         match cap_prune_log.observe(outcome.cap_pruned_within_window, unix_now_ms()) {

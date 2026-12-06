@@ -801,6 +801,20 @@ fn cmd_roster(args: &[OsString]) -> Result<(), CliError> {
 }
 
 fn cmd_audit(args: &[OsString]) -> Result<(), CliError> {
+    if args.first().is_some_and(|arg| arg == "acknowledge-break") {
+        return cmd_audit_acknowledge_break(&args[1..]);
+    }
+    let path = audit_store_path(args)?;
+    for row in crate::store::audit_cli_rows(&path)
+        .map_err(|error| CliError::new(EXIT_FAILURE, format!("audit read failed: {error}")))?
+    {
+        println!("{}", format_audit_row(&row));
+    }
+    Ok(())
+}
+
+/// The device store an audit command names with `--store`, or the default one.
+fn audit_store_path(args: &[OsString]) -> Result<PathBuf, CliError> {
     let mut explicit = None;
     let mut i = 0;
     while i < args.len() {
@@ -809,11 +823,27 @@ fn cmd_audit(args: &[OsString]) -> Result<(), CliError> {
             other => return Err(unexpected_argument(other)),
         }
     }
-    let path = require_device_store(explicit)?;
-    for row in crate::store::audit_cli_rows(&path)
-        .map_err(|error| CliError::new(EXIT_FAILURE, format!("audit read failed: {error}")))?
-    {
-        println!("{}", format_audit_row(&row));
+    require_device_store(explicit)
+}
+
+/// `ck callosum audit acknowledge-break [--store <store.db>]`: clear the
+/// health reason a preserved audit chain break raises. It deletes nothing:
+/// the evidence files beside the store and the audit rows recording the
+/// breaks stay.
+fn cmd_audit_acknowledge_break(args: &[OsString]) -> Result<(), CliError> {
+    let path = audit_store_path(args)?;
+    let acknowledged = crate::store::audit_cli_acknowledge_breaks(&path).map_err(|error| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!("audit acknowledge-break failed: {error}"),
+        )
+    })?;
+    if acknowledged == 0 {
+        println!("no unacknowledged audit chain break");
+    } else {
+        println!(
+            "acknowledged {acknowledged} audit chain break(s); the evidence files and audit rows were kept"
+        );
     }
     Ok(())
 }

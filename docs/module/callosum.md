@@ -542,6 +542,9 @@ You can also run each command as `ck-callosum <command>`, for example when
   (`ck module stop callosum`).
 - `ck callosum audit`: prints the latest 100 records of
   device calls.
+- `ck callosum audit acknowledge-break`: clears the health warning about a
+  damaged audit record after you have looked at the evidence file it names.
+  It deletes nothing.
 
 ## Troubleshooting
 

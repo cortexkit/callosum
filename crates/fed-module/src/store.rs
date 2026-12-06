@@ -424,6 +424,7 @@ const NEVER_RESTORE_TABLES: &[&str] = &[
     "fed_audit",
     "fed_audit_checkpoint",
     "fed_audit_age_cutoff",
+    "fed_audit_breaks",
 ];
 
 const DERIVED_TABLES: &[&str] = &[
@@ -1062,8 +1063,14 @@ pub struct AuditPruneContinuation {
 /// checkpoint advance, so a crash leaves either both effects or neither.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuditPruneOutcome {
-    /// A corrupt prefix is left untouched; callers must latch audit pruning off.
+    /// The first row whose hash chain failed verification, if any.
     pub chain_broken_at: Option<i64>,
+    /// True when the rows from the seal through `chain_broken_at` were copied
+    /// verbatim to an evidence file beside the store (named by
+    /// `audit_break_file_name`) and the seal moved past the break, so pruning
+    /// goes on. False with a break means the copy failed: nothing was deleted
+    /// or sealed, and callers must latch audit pruning off.
+    pub break_preserved: bool,
     /// The row cap removed at least one row still inside the age window.
     pub cap_pruned_within_window: bool,
     /// Rows removed by this batch (never more than `batch_rows`).
@@ -2118,6 +2125,7 @@ mod tests {
 mod audit;
 pub use audit::audit_cli_rows;
 use audit::*;
+pub use audit::{audit_break_file_name, audit_cli_acknowledge_breaks};
 
 mod authority;
 pub use authority::classify_legacy_orggrant;
