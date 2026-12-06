@@ -81,10 +81,10 @@ async fn respond(daemon: &mut ScriptedDaemon, method: &str, params: Value, body:
 
 fn paired_inventory() -> Value {
     json!({"self": {"fingerprint":CONFIRMER}, "devices": [
-        {"fingerprint":TARGET,"name":"Build box","device_class":"computer"},
-        {"fingerprint":SHADOW,"name":TARGET,"device_class":"computer"},
-        {"fingerprint":PHONE,"name":"Pocket","device_class":"phone"},
-        {"fingerprint":APP,"name":"Desk app","device_class":"app"}
+        {"fingerprint":TARGET,"name":"Build box","device_class":"computer","trust":"verified"},
+        {"fingerprint":SHADOW,"name":TARGET,"device_class":"computer","trust":"verified"},
+        {"fingerprint":PHONE,"name":"Pocket","device_class":"phone","trust":"verified"},
+        {"fingerprint":APP,"name":"Desk app","device_class":"app","trust":"verified"}
     ]})
 }
 
@@ -97,19 +97,19 @@ fn inventory_with_confirm(phone: bool, app: bool) -> Value {
         classes.push("app");
     }
     json!({"self": {"fingerprint":CONFIRMER}, "devices": [
-        {"fingerprint":TARGET,"name":"Build box","device_class":"computer","remote_pairing":{"confirm_classes":classes,"confirmed_devices":[]}},
-        {"fingerprint":SHADOW,"name":TARGET,"device_class":"computer"},
-        {"fingerprint":PHONE,"name":"Pocket","device_class":"phone"},
-        {"fingerprint":APP,"name":"Desk app","device_class":"app"}
+        {"fingerprint":TARGET,"name":"Build box","device_class":"computer","trust":"verified","remote_pairing":{"confirm_classes":classes,"confirmed_devices":[]}},
+        {"fingerprint":SHADOW,"name":TARGET,"device_class":"computer","trust":"verified"},
+        {"fingerprint":PHONE,"name":"Pocket","device_class":"phone","trust":"verified"},
+        {"fingerprint":APP,"name":"Desk app","device_class":"app","trust":"verified"}
     ]})
 }
 
 fn inventory_with_vault_held() -> Value {
     json!({"self": {"fingerprint":CONFIRMER}, "devices": [
-        {"fingerprint":TARGET,"name":"Build box","device_class":"computer"},
-        {"fingerprint":SHADOW,"name":TARGET,"device_class":"computer"},
-        {"fingerprint":PHONE,"name":"Pocket","device_class":"phone","vault_held":true},
-        {"fingerprint":APP,"name":"Desk app","device_class":"app"}
+        {"fingerprint":TARGET,"name":"Build box","device_class":"computer","trust":"verified"},
+        {"fingerprint":SHADOW,"name":TARGET,"device_class":"computer","trust":"verified"},
+        {"fingerprint":PHONE,"name":"Pocket","device_class":"phone","trust":"verified","vault_held":true},
+        {"fingerprint":APP,"name":"Desk app","device_class":"app","trust":"verified"}
     ]})
 }
 
@@ -136,6 +136,36 @@ fn channels(wait: Duration) -> (Input, mpsc::Sender<String>, mpsc::Sender<io::Re
 }
 
 #[tokio::test]
+async fn vault_hold_and_remote_pair_off_reject_unverified_inventory_rows() {
+    let (ops, mut daemon) = daemon("remote-cli-unverified").await;
+    let client = async {
+        for command in [
+            parse_vault_hold(&["clear", PHONE]).unwrap(),
+            parse_remote(&["allow", TARGET, "--off"]).unwrap(),
+        ] {
+            let error = execute(&ops, command, &mut Vec::new()).await.unwrap_err();
+            assert!(error.message.contains("not a paired"), "{error}");
+        }
+    };
+    let server = async {
+        let mut inventory = paired_inventory();
+        for row in inventory["devices"].as_array_mut().unwrap() {
+            row["trust"] = json!("suspended");
+        }
+        for _ in 0..2 {
+            respond(
+                &mut daemon,
+                DEVICES_READ_OPERATION,
+                json!({}),
+                inventory.clone(),
+            )
+            .await;
+        }
+    };
+    tokio::join!(client, server);
+}
+
+#[tokio::test]
 async fn allow_off_clear_and_devices_send_daemon_requests() {
     let (ops, mut daemon) = daemon("remote-cli-one-shot").await;
     let client = async {
@@ -159,7 +189,7 @@ async fn allow_off_clear_and_devices_send_daemon_requests() {
             "{text}"
         );
         assert!(
-            text.contains("Pocket (22222222) may now use vault actions on this computer."),
+            text.contains("Pocket (22222222) no longer has a vault hold on this computer."),
             "{text}"
         );
         let mut output = Vec::new();
@@ -310,12 +340,12 @@ async fn clear_reports_changed_and_nothing_changed_lines() {
     for (before, changed, expect_mutation) in [
         (
             inventory_with_vault_held(),
-            "Pocket (22222222) may now use vault actions on this computer.",
+            "Pocket (22222222) no longer has a vault hold on this computer.",
             true,
         ),
         (
             paired_inventory(),
-            "Nothing changed: Pocket (22222222) may already use vault actions on this computer.",
+            "Nothing changed: Pocket (22222222) has no vault hold on this computer.",
             false,
         ),
     ] {

@@ -696,6 +696,59 @@ async fn device_access_watch_folds_a_burst_of_pairing_signals_into_two_reads() {
 }
 
 #[tokio::test]
+async fn two_device_access_watches_share_the_initial_read_for_one_device() {
+    let f = Fixture::new();
+    f.install(false);
+    let runtime = &f.inventory.runtime;
+    let started = runtime.inventory_read_count();
+    let mut sessions = Vec::new();
+    for _ in 0..2 {
+        let runtime = Arc::clone(runtime);
+        let request = f.request(WATCH, json!({}));
+        let (send, receive) = mpsc::channel(2);
+        let stop = CancellationToken::new();
+        let cancel = stop.clone();
+        let task = tokio::spawn(async move {
+            watch(
+                Some(&runtime),
+                Some(&Principal::Direct),
+                &request,
+                move |body| {
+                    let send = send.clone();
+                    async move { send.send(body).await.is_ok() }
+                },
+                cancel.cancelled(),
+            )
+            .await
+        });
+        sessions.push((receive, stop, task));
+    }
+    let mut notices = Vec::new();
+    for (receive, _, _) in &mut sessions {
+        notices.push(
+            timeout(Duration::from_secs(30), receive.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    assert_eq!(notices[0], notices[1]);
+    assert_eq!(runtime.inventory_read_count() - started, 1);
+    tokio::time::pause();
+    tokio::time::advance(crate::management_watch::LOCAL_BACKSTOP + Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        runtime.inventory_read_count() - started,
+        2,
+        "both subscribers share the idle backstop"
+    );
+    for (_, stop, task) in sessions {
+        stop.cancel();
+        assert!(matches!(task.await.unwrap(), HandlerOutcome::Streamed));
+    }
+}
+
+#[tokio::test]
 async fn a_second_identical_off_switch_does_not_append_or_advance_revision() {
     let mut f = Fixture::new();
     f.install(false);

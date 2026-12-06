@@ -176,6 +176,32 @@ async fn trust_management_grants_require_approval_and_leave_state_unchanged_on_f
 }
 
 #[tokio::test]
+async fn peer_profile_reply_reports_authoritative_noop_and_update() {
+    let f = fixture();
+    for (group, changed) in [("basic", false), ("expanded", true), ("expanded", false)] {
+        let before = snapshot(&f).0;
+        let outcome = call(
+            &f,
+            &json!({"method":SET_PROFILE,"params":{"peer":"My device","group":group}}),
+            |_| {
+                assert!(changed, "a no-op must not prompt");
+                ready(Ok(()))
+            },
+        )
+        .await;
+        let HandlerOutcome::Response(body) = outcome else {
+            panic!("{outcome:?}");
+        };
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["changed"], changed);
+        assert_eq!(reply["fingerprint"], f.phone.fingerprint());
+        assert_eq!(reply["name"], "My device");
+        assert_eq!(reply["group"], group);
+        assert_eq!(before == snapshot(&f).0, !changed);
+    }
+}
+
+#[tokio::test]
 async fn trust_management_refuses_non_direct_callers() {
     let f = fixture();
     let before = snapshot(&f);
@@ -235,6 +261,47 @@ async fn trust_management_no_prompt_for_narrowing_or_preparing_an_unpaired_devic
         snapshot(&f).0.devices[0].permission_group.as_deref(),
         Some("expanded")
     );
+}
+
+#[tokio::test]
+async fn expose_prompt_fits_even_when_many_verified_devices_use_the_group() {
+    let f = fixture();
+    let mut peers = Vec::new();
+    for i in 1..12 {
+        let key = fed_core::identity::DeviceKeypair::generate()
+            .unwrap()
+            .public();
+        f.store
+            .roster_upsert(key, RosterEntry::local(LocalTrust::Verified, 1))
+            .unwrap();
+        peers.push((key, format!("Workstation {i:04}")));
+    }
+    f.store
+        .edit_device_configuration(|state| {
+            state
+                .devices
+                .extend(peers.into_iter().map(|(public_key, name)| PairedDevice {
+                    public_key,
+                    name,
+                    address: None,
+                    bind_session: "test".into(),
+                    permission_group: Some("basic".into()),
+                }));
+            Ok(())
+        })
+        .unwrap();
+    let result = call(&f, &requests()[2].0, |summary| {
+        assert!(summary.chars().count() <= 200, "{summary}");
+        assert!(
+            summary.contains("basic")
+                && summary.contains("1 more operations")
+                && summary.contains("10 more"),
+            "{summary}"
+        );
+        ready(Ok(()))
+    })
+    .await;
+    assert!(matches!(result, HandlerOutcome::Response(_)), "{result:?}");
 }
 
 #[tokio::test]

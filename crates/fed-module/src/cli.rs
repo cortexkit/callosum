@@ -105,10 +105,10 @@ fn run(mut args: Vec<OsString>) -> Result<(), CliError> {
             help.command()
         ))));
     }
-    dispatch(&args).map_err(|error| help.hint(error))
+    dispatch(&args, json).map_err(|error| help.hint(error))
 }
 
-fn dispatch(args: &[OsString]) -> Result<(), CliError> {
+fn dispatch(args: &[OsString], json: bool) -> Result<(), CliError> {
     let (command, args) = args
         .split_first()
         .ok_or_else(|| missing_argument("command"))?;
@@ -131,7 +131,7 @@ fn dispatch(args: &[OsString]) -> Result<(), CliError> {
         "remote-pair" => remote_pair_ops::run(args),
         "vault-hold" => remote_pair_ops::run_vault_hold(args),
         "share" => computer_pair::run_share(args),
-        "hub" => computer_pair::run_hub(args),
+        "hub" => computer_pair::run_hub(args, json),
         "join" => join::run(args),
         "roster" => cmd_roster(args),
         "trust" => cmd_trust(args),
@@ -306,18 +306,55 @@ fn cmd_expose_edit(args: &[OsString], action: &str) -> Result<(), CliError> {
             "specify exactly one of --tool and --operation",
         ));
     }
+    let group = require_flag(group, "--profile")?;
+    let module = require_flag(module, "--module")?;
+    let entry = if let Some(tool) = tool.as_deref() {
+        ("tool", tool)
+    } else {
+        (
+            "operation",
+            operation.as_deref().expect("validated exposure axis"),
+        )
+    };
     let reply = trust_ops(
         crate::trust_management::EXPOSE_EDIT,
         serde_json::json!({
-            "add": action == "add", "group": require_flag(group, "--profile")?, "module": require_flag(module, "--module")?,
+            "add": action == "add", "group": group, "module": module,
             "tool": tool, "operation": operation,
         }),
     )?;
+    write_expose_edit_result(
+        action,
+        &group,
+        &module,
+        entry,
+        &reply,
+        &mut std::io::stdout().lock(),
+    )
+}
+
+fn write_expose_edit_result(
+    action: &str,
+    group: &str,
+    module: &str,
+    (axis, entry): (&str, &str),
+    reply: &Value,
+    mut output: impl Write,
+) -> Result<(), CliError> {
+    if action == "add" {
+        writeln!(output, "Added {axis} {module}/{entry} to profile {group}.")
+    } else {
+        writeln!(
+            output,
+            "Removed {axis} {module}/{entry} from profile {group}."
+        )
+    }
+    .map_err(device_store_error)?;
     for status in reply["devices"].as_array().into_iter().flatten() {
         if let (Some(name), Some(verified)) =
             (status["name"].as_str(), status["verified"].as_bool())
         {
-            println!("{name} verified={verified}");
+            writeln!(output, "{name} verified={verified}").map_err(device_store_error)?;
         }
     }
     Ok(())
@@ -327,62 +364,36 @@ async fn peer_set_profile_with_ops(
     ops: &computer_pair::DaemonOps,
     peer: &str,
     group: &str,
-    store_path: Option<&Path>,
     output: &mut impl Write,
 ) -> Result<(), CliError> {
-    if let Some(store_path) = store_path {
-        if let Ok(configuration) = crate::store::device_configuration_cli_read(store_path) {
-            if let Some(device) = configuration
-                .devices
-                .iter()
-                .find(|device| device.name == peer)
-            {
-                if device.permission_group.as_deref() == Some(group) {
-                    let short = device.public_key.fingerprint();
-                    let short = short.get(..8).unwrap_or(&short);
-                    writeln!(
-                        output,
-                        "Nothing changed: {} ({short}) profile is already {group}.",
-                        fed_core::pairing::display_safe(&device.name)
-                    )
-                    .map_err(device_store_error)?;
-                    return Ok(());
-                }
-            }
-        }
-    }
-    confirm_trust_op(
+    let reply = confirm_trust_op(
         ops,
         crate::trust_management::SET_PROFILE,
         serde_json::json!({"peer": peer, "group": group}),
     )
     .await?;
-    if let Some(store_path) = store_path {
-        if let Ok(configuration) = crate::store::device_configuration_cli_read(store_path) {
-            if let Some(device) = configuration
-                .devices
-                .iter()
-                .find(|device| device.name == peer)
-            {
-                let short = device.public_key.fingerprint();
-                let short = short.get(..8).unwrap_or(&short);
-                writeln!(
-                    output,
-                    "{} ({short}) profile is now {group}.",
-                    fed_core::pairing::display_safe(&device.name)
-                )
-                .map_err(device_store_error)?;
-                return Ok(());
-            }
-        }
+    let (Some(changed), Some(name), Some(fingerprint), Some(group)) = (
+        reply["changed"].as_bool(),
+        reply["name"].as_str(),
+        reply["fingerprint"].as_str(),
+        reply["group"].as_str(),
+    ) else {
+        return Err(CliError::new(
+            EXIT_FAILURE,
+            "invalid device profile reply from the daemon",
+        ));
+    };
+    let name = fed_core::pairing::display_safe(name);
+    let short = fingerprint.get(..8).unwrap_or(fingerprint);
+    if changed {
+        writeln!(output, "{name} ({short}) profile is now {group}.")
+    } else {
+        writeln!(
+            output,
+            "Nothing changed: {name} ({short}) profile is already {group}."
+        )
     }
-    writeln!(
-        output,
-        "{} profile is now {group}.",
-        fed_core::pairing::display_safe(peer)
-    )
-    .map_err(device_store_error)?;
-    Ok(())
+    .map_err(device_store_error)
 }
 
 fn cmd_peer(args: &[OsString]) -> Result<(), CliError> {
@@ -402,26 +413,6 @@ fn cmd_peer(args: &[OsString]) -> Result<(), CliError> {
     }
     let peer = require_flag(peer, "--peer")?;
     let group = require_flag(group, "--profile")?;
-    let store_path = daemon_store_path(None);
-    if let Some(path) = store_path.as_deref() {
-        if let Ok(configuration) = crate::store::device_configuration_cli_read(path) {
-            if let Some(device) = configuration
-                .devices
-                .iter()
-                .find(|device| device.name == peer)
-            {
-                if device.permission_group.as_deref() == Some(group.as_str()) {
-                    let short = device.public_key.fingerprint();
-                    let short = short.get(..8).unwrap_or(&short);
-                    println!(
-                        "Nothing changed: {} ({short}) profile is already {group}.",
-                        fed_core::pairing::display_safe(&device.name)
-                    );
-                    return Ok(());
-                }
-            }
-        }
-    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -429,7 +420,7 @@ fn cmd_peer(args: &[OsString]) -> Result<(), CliError> {
     runtime.block_on(async {
         let ops = connect_daemon().await?;
         let mut output = std::io::stdout().lock();
-        peer_set_profile_with_ops(&ops, &peer, &group, store_path.as_deref(), &mut output).await
+        peer_set_profile_with_ops(&ops, &peer, &group, &mut output).await
     })
 }
 
@@ -644,7 +635,7 @@ fn cmd_devices(args: &[OsString]) -> Result<(), CliError> {
         return Err(missing_argument("fingerprint"));
     }
     no_extra_arguments(positional.get(usize::from(is_ack)))?;
-    let store_path = resolve_store_path(store_path);
+    let store_path = daemon_store_path(store_path);
     if is_ack {
         let fingerprint = string_arg(
             positional.last().expect("validated fingerprint"),
@@ -730,9 +721,12 @@ fn cmd_trust_export(args: &[OsString]) -> Result<(), CliError> {
             format!("trust export requires {FED_STORE_PATH_ENV}"),
         )
     })?;
+    // Opening SQLite read-only can still create WAL bookkeeping, so reject
+    // unsafe destinations before opening the source database.
+    let destination = trust_export_destination(&store_path, &output_path)?;
     let artifact = export_trust_document(&store_path)
         .map_err(|error| CliError::new(EXIT_FAILURE, format!("trust export failed: {error}")))?;
-    write_trust_export(&output_path, &artifact.bytes)?;
+    write_trust_export(&destination, &artifact.bytes)?;
     println!(
         "trust export source_incarnation={} digest={} output={}",
         artifact.source_incarnation,
@@ -740,6 +734,71 @@ fn cmd_trust_export(args: &[OsString]) -> Result<(), CliError> {
         output_path.display()
     );
     Ok(())
+}
+
+fn trust_export_path(path: &Path) -> Result<PathBuf, CliError> {
+    let path = resolve_symlink_target(path)?;
+    match fs::canonicalize(&path) {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Resolve the existing ancestors, so export still refuses a path
+            // that would create a currently absent SQLite sidecar.
+            let name = path.file_name().ok_or_else(|| device_store_error(&error))?;
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            Ok(trust_export_path(parent)?.join(name))
+        }
+        Err(error) => Err(device_store_error(error)),
+    }
+}
+
+fn trust_export_destination(source: &Path, output: &Path) -> Result<PathBuf, CliError> {
+    let destination = trust_export_path(output)?;
+    let canonical_source = trust_export_path(source)?;
+    let equal = |path: &Path| {
+        destination == path
+            || (cfg!(windows)
+                && destination
+                    .as_os_str()
+                    .eq_ignore_ascii_case(path.as_os_str()))
+    };
+    let refuses_destination = |reason: &str| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!(
+                "refusing trust export output '{}': {reason}",
+                output.display()
+            ),
+        )
+    };
+    for base in [source, &canonical_source] {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut path = base.as_os_str().to_os_string();
+            path.push(suffix);
+            if equal(&trust_export_path(Path::new(&path))?) {
+                return Err(refuses_destination(
+                    "it names the source store or one of its SQLite sidecars",
+                ));
+            }
+        }
+    }
+    match fs::metadata(&destination) {
+        Ok(metadata) if metadata.is_file() => {
+            let reader =
+                std::io::BufReader::new(fs::File::open(&destination).map_err(device_store_error)?);
+            if !crate::store::is_trust_export(reader) {
+                return Err(refuses_destination(
+                    "the existing file is not a trust export",
+                ));
+            }
+        }
+        Ok(_) => return Err(refuses_destination("the destination is not a regular file")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(device_store_error(error)),
+    }
+    Ok(destination)
 }
 
 /// Write the export by temp file and rename, so an interrupted write never
@@ -1466,22 +1525,29 @@ fn peers_array_mut(document: &mut Value) -> Result<&mut Vec<Value>, CliError> {
         })
 }
 
-fn parse_string_flag(args: &[OsString], index: &mut usize, flag: &str) -> Result<String, CliError> {
-    if *index + 1 >= args.len() {
-        return Err(CliError::usage(format!("missing value for {flag}")));
+fn flag_value<'a>(
+    args: &'a [OsString],
+    index: &mut usize,
+    flag: &str,
+) -> Result<&'a OsString, CliError> {
+    let value = args
+        .get(*index + 1)
+        .ok_or_else(|| CliError::usage(format!("missing value for {flag}")))?;
+    if value.as_encoded_bytes().starts_with(b"-") {
+        return Err(CliError::usage(format!(
+            "missing value for {flag} before option {value:?}"
+        )));
     }
-    let value = string_arg(&args[*index + 1], flag)?;
     *index += 2;
     Ok(value)
 }
 
+fn parse_string_flag(args: &[OsString], index: &mut usize, flag: &str) -> Result<String, CliError> {
+    string_arg(flag_value(args, index, flag)?, flag)
+}
+
 fn parse_path_flag(args: &[OsString], index: &mut usize, flag: &str) -> Result<PathBuf, CliError> {
-    if *index + 1 >= args.len() {
-        return Err(CliError::usage(format!("missing value for {flag}")));
-    }
-    let value = PathBuf::from(&args[*index + 1]);
-    *index += 2;
-    Ok(value)
+    flag_value(args, index, flag).map(PathBuf::from)
 }
 
 fn unexpected_argument(arg: impl AsRef<OsStr>) -> CliError {
@@ -2019,94 +2085,40 @@ mod tests {
     #[tokio::test]
     async fn peer_set_profile_reports_changed_and_nothing_changed_lines() {
         use crate::subc::scripted_daemon;
-        async fn fixture_store(
-            group: Option<&str>,
-        ) -> (std::path::PathBuf, PublicKey, std::path::PathBuf) {
-            let root =
-                std::env::temp_dir().join(format!("cli-peer-profile-{}", uuid::Uuid::new_v4()));
-            fs::create_dir_all(&root).unwrap();
-            let store = root.join("store.db");
-            let identity = DeviceKeypair::generate().unwrap();
-            record_test_public_identity(&store, &identity);
-            let peer = DeviceKeypair::generate().unwrap().public();
-            crate::store::device_configuration_cli_write(&store, |state| {
-                state
-                    .groups
-                    .insert("basic".into(), crate::store::PermissionGroup::default());
-                state
-                    .groups
-                    .insert("expanded".into(), crate::store::PermissionGroup::default());
-                state.devices.push(crate::store::PairedDevice {
-                    public_key: peer,
-                    name: "Office Mac".into(),
-                    address: None,
-                    bind_session: "fed-peer-Office Mac".into(),
-                    permission_group: group.map(str::to_owned),
-                });
-                Ok(())
-            })
-            .unwrap();
-            (root, peer, store)
+        for (changed, expected) in [
+            (true, "Office Mac (11111111) profile is now expanded."),
+            (
+                false,
+                "Nothing changed: Office Mac (11111111) profile is already expanded.",
+            ),
+        ] {
+            let (dispatch, mut daemon) = scripted_daemon::start("peer-profile-cli").await;
+            let ops = computer_pair::DaemonOps {
+                consumer: dispatch.bus_consumer().unwrap(),
+            };
+            let mut output = Vec::new();
+            let client = peer_set_profile_with_ops(&ops, "Office Mac", "expanded", &mut output);
+            let script = async {
+                use subc_protocol::FrameType;
+                let frame = daemon.next_of(FrameType::Request).await;
+                let body: Value = serde_json::from_slice(&frame.body).expect("daemon request");
+                assert_eq!(body["method"], "callosum.peer_set_profile");
+                assert_eq!(
+                    body["params"],
+                    serde_json::json!({"peer": "Office Mac", "group": "expanded"})
+                );
+                let header = frame.header;
+                daemon.send(scripted_daemon::reply(
+                    FrameType::Response, header.channel, header.epoch, header.corr,
+                    serde_json::to_vec(&serde_json::json!({
+                        "changed": changed, "name": "Office Mac", "fingerprint": "11".repeat(16), "group": "expanded",
+                    })).unwrap(),
+                ));
+            };
+            let (result, ()) = tokio::join!(client, script);
+            result.unwrap();
+            assert_eq!(String::from_utf8(output).unwrap().trim_end(), expected);
         }
-        // Nothing changed needs no daemon call.
-        let (root, peer, store) = fixture_store(Some("expanded")).await;
-        // Build ops without expecting any daemon request: the helper returns
-        // before contacting the daemon when the profile already matches.
-        let (dispatch, _daemon) = scripted_daemon::start("peer-profile-unchanged-ops").await;
-        let ops = computer_pair::DaemonOps {
-            consumer: dispatch.bus_consumer().unwrap(),
-        };
-        let mut output = Vec::new();
-        peer_set_profile_with_ops(&ops, "Office Mac", "expanded", Some(&store), &mut output)
-            .await
-            .unwrap();
-        let text = String::from_utf8(output).unwrap();
-        let short = peer.fingerprint();
-        let short = short.get(..8).unwrap_or(&short);
-        assert!(
-            text.contains(&format!(
-                "Nothing changed: Office Mac ({short}) profile is already expanded."
-            )),
-            "{text}"
-        );
-        fs::remove_dir_all(root).unwrap();
-        // Changed calls the daemon once, then reports the new profile.
-        let (root, peer, store) = fixture_store(Some("basic")).await;
-        let (dispatch, mut daemon) = scripted_daemon::start("peer-profile-changed").await;
-        let ops = computer_pair::DaemonOps {
-            consumer: dispatch.bus_consumer().unwrap(),
-        };
-        let mut output = Vec::new();
-        let client =
-            peer_set_profile_with_ops(&ops, "Office Mac", "expanded", Some(&store), &mut output);
-        let script = async {
-            use subc_protocol::FrameType;
-            let frame = daemon.next_of(FrameType::Request).await;
-            let body: Value = serde_json::from_slice(&frame.body).expect("daemon request");
-            assert_eq!(body["method"], "callosum.peer_set_profile");
-            assert_eq!(
-                body["params"],
-                serde_json::json!({"peer": "Office Mac", "group": "expanded"})
-            );
-            let header = frame.header;
-            daemon.send(scripted_daemon::reply(
-                FrameType::Response,
-                header.channel,
-                header.epoch,
-                header.corr,
-                serde_json::to_vec(&serde_json::json!({})).unwrap(),
-            ));
-        };
-        let (result, ()) = tokio::join!(client, script);
-        result.unwrap();
-        let text = String::from_utf8(output).unwrap();
-        let short = peer.fingerprint();
-        let short = short.get(..8).unwrap_or(&short);
-        assert!(
-            text.contains(&format!("Office Mac ({short}) profile is now expanded.")),
-            "{text}"
-        );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

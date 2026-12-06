@@ -416,13 +416,13 @@ impl FedStore {
             Vec<(PublicKey, RosterEntry)>,
         ) -> Result<(T, Option<(PublicKey, DeviceClass)>), E>,
     ) -> Result<Result<T, E>, StoreError> {
-        let result = self.store.with_conn(|conn| {
+        let (result, changed) = self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             let mut state = read(&tx)?;
             let before = state.clone();
             let (result, class) = match edit(&mut state, super::roster::roster_entries_conn(&tx)?) {
                 Ok(edit) => edit,
-                Err(refusal) => return Ok(Err(refusal)),
+                Err(refusal) => return Ok((Err(refusal), false)),
             };
             if let Some((peer, class)) = class {
                 let version: i64 = tx.query_row(
@@ -435,13 +435,14 @@ impl FedStore {
                     rusqlite::params![peer.to_hex(), class.as_str(), next],
                 )?;
             }
-            if state != before {
+            let configuration_changed = state != before;
+            if configuration_changed {
                 write(&tx, &state)?;
             }
             tx.commit()?;
-            Ok(Ok(result))
+            Ok((Ok(result), configuration_changed || class.is_some()))
         })?;
-        if result.is_ok() {
+        if changed {
             self.management_signals.pairing_changed();
             self.management_signals.notify_device_configuration();
         }

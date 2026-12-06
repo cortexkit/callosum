@@ -73,8 +73,8 @@ impl PairOps for FakeOps {
 #[tokio::test]
 async fn hub_cli_uses_direct_inventory_and_resolves_fingerprints_before_names() {
     let ops = FakeOps::new(vec![]).with_devices(serde_json::json!([
-        {"name": "build", "fingerprint": "11".repeat(16)},
-        {"name": "11".repeat(16), "fingerprint": "22".repeat(16)}
+        {"name": "build", "fingerprint": "11".repeat(16), "device_class": "computer", "trust": "verified"},
+        {"name": "11".repeat(16), "fingerprint": "22".repeat(16), "device_class": "computer", "trust": "verified"}
     ]));
     hub_command(&ops, "set", Some(&"11".repeat(16)))
         .await
@@ -104,12 +104,12 @@ async fn hub_cli_uses_direct_inventory_and_resolves_fingerprints_before_names() 
         serde_json::json!({"clear": true})
     );
     assert_eq!(
-        hub_show(&hub_command(&ops, "show", None).await.unwrap()),
+        hub_show(&hub_command(&ops, "show", None).await.unwrap().value),
         (serde_json::json!({"hub": null}), vec![])
     );
     let ambiguous = FakeOps::new(vec![]).with_devices(serde_json::json!([
-        {"name": "build", "fingerprint": "11".repeat(16)},
-        {"name": "build", "fingerprint": "22".repeat(16)}
+        {"name": "build", "fingerprint": "11".repeat(16), "device_class": "computer", "trust": "verified"},
+        {"name": "build", "fingerprint": "22".repeat(16), "device_class": "computer", "trust": "verified"}
     ]));
     let error = hub_command(&ambiguous, "set", Some("build"))
         .await
@@ -125,6 +125,7 @@ fn hub_cli_shows_conflicts_and_how_to_reach_an_unpaired_hub() {
         "unpaired_hub": {"fingerprint": "11".repeat(16), "name": "Workshop"},
         "devices": [{
             "name": "Other's computer", "fingerprint": "22".repeat(16),
+            "device_class": "computer", "trust": "verified",
             "hub_conflict": {"their_hub_fingerprint": "22".repeat(16)},
         }],
     });
@@ -134,6 +135,58 @@ fn hub_cli_shows_conflicts_and_how_to_reach_an_unpaired_hub() {
     assert!(lines[1].starts_with("Hub conflict: Other's computer chose"));
     assert!(lines[2].ends_with("ck callosum hub set 'Other'\\''s computer'"));
     assert!(lines[3].ends_with(&format!("ck callosum hub set {}", "11".repeat(16))));
+}
+
+#[test]
+fn hub_conflict_does_not_suggest_setting_an_ineligible_hub() {
+    let theirs = "33".repeat(16);
+    let inventory = serde_json::json!({"hub": {"fingerprint": "11".repeat(16)}, "devices": [
+        {"name": "Teammate", "fingerprint": "22".repeat(16), "trust": "verified", "device_class": "computer",
+         "hub_conflict": {"their_hub_fingerprint": theirs, "their_hub_name": "Workshop"}},
+        {"name": "Workshop", "fingerprint": theirs, "trust": "suspended", "device_class": "computer"},
+    ]});
+    let (_, lines) = hub_show(&inventory);
+    assert_eq!(
+        lines[1],
+        "To switch this computer, pair with Workshop first."
+    );
+}
+
+#[tokio::test]
+async fn hub_edits_report_the_resulting_state_instead_of_an_empty_ack() {
+    let fingerprint = "11".repeat(16);
+    let ops = FakeOps::new(vec![]).with_devices(serde_json::json!([
+        {"name": "build", "fingerprint": fingerprint, "trust": "verified", "device_class": "computer"},
+    ]));
+    for (action, wanted, expected) in [
+        ("set", Some(fingerprint.as_str()), "The hub is now build."),
+        ("set", Some("self"), "The hub is now this computer."),
+        ("clear", None, "No hub is chosen now."),
+    ] {
+        let mut output = Vec::new();
+        run_hub_with_ops(&ops, action, wanted, false, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8(output).unwrap().trim_end(), expected);
+        let mut output = Vec::new();
+        run_hub_with_ops(&ops, action, wanted, true, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8(output).unwrap().trim_end(), "{}");
+    }
+}
+
+#[tokio::test]
+async fn hub_set_name_ignores_a_phone_with_the_same_name() {
+    let ops = FakeOps::new(vec![]).with_devices(serde_json::json!([
+        {"name": "build", "fingerprint": "11".repeat(16), "trust": "verified", "device_class": "computer"},
+        {"name": "build", "fingerprint": "22".repeat(16), "trust": "verified", "device_class": "phone"},
+    ]));
+    hub_command(&ops, "set", Some("build")).await.unwrap();
+    assert_eq!(
+        ops.calls.lock().unwrap()[1].1["fingerprint"],
+        "11".repeat(16)
+    );
 }
 
 #[test]
@@ -148,8 +201,8 @@ fn hub_cli_does_not_offer_to_switch_to_an_unpaired_other_hub() {
         let inventory = serde_json::json!({
             "hub": {"fingerprint": ours, "source": "self"},
             "devices": [
-                {"name": "Teammate", "fingerprint": "22".repeat(16), "hub_conflict": conflict},
-                {"name": theirs, "fingerprint": "44".repeat(16)},
+                {"name": "Teammate", "fingerprint": "22".repeat(16), "device_class": "computer", "trust": "verified", "hub_conflict": conflict},
+                {"name": theirs, "fingerprint": "44".repeat(16), "device_class": "computer", "trust": "verified"},
             ],
         });
         let (json, lines) = hub_show(&inventory);
@@ -276,6 +329,22 @@ async fn share_reports_changed_and_nothing_changed_lines() {
             vec![("callosum.devices_read".into(), serde_json::json!({}))]
         );
     }
+}
+
+#[tokio::test]
+async fn share_on_reapproves_an_enabled_switch_that_needs_review() {
+    let ops = FakeOps::new(vec![]).with_devices(serde_json::json!([
+        {"fingerprint": "9f72ea0cf49536e3c66c787f705186df", "name": "Office Mac",
+         "shares": [{"module": "ckbus", "share": "hub", "enabled": true, "needs_review": true}]}
+    ]));
+    let mut output = Vec::new();
+    set_share(&ops, "Office Mac", "ckbus/hub", true, &mut output)
+        .await
+        .unwrap();
+    assert_eq!(ops.calls.lock().unwrap()[1].0, "callosum.sharing_set");
+    assert!(!String::from_utf8(output)
+        .unwrap()
+        .contains("Nothing changed"));
 }
 
 #[tokio::test]

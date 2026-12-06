@@ -64,6 +64,21 @@ fn help_lists_the_commands_and_exits_zero() {
 }
 
 #[test]
+fn audit_acknowledge_break_help_describes_the_mutation() {
+    let output = cli_command()
+        .args(["audit", "acknowledge-break", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("usage: ck callosum audit acknowledge-break"),
+        "{text}"
+    );
+    assert!(text.contains("evidence"), "{text}");
+}
+
+#[test]
 fn help_at_every_command_level_without_a_store() {
     let dir = TempDir::new("all-cli-help");
     let store = dir.path.join("store.db");
@@ -487,6 +502,29 @@ fn argument_errors_name_the_problem_and_point_to_level_help() {
             "{args:?}: {stderr}"
         );
     }
+}
+
+#[test]
+fn expose_rejects_an_option_in_place_of_the_tool_name() {
+    let output = cli_command()
+        .args([
+            "expose",
+            "add",
+            "--profile",
+            "unused",
+            "--module",
+            "stub",
+            "--tool",
+            "--typo",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr.contains("missing value for --tool") && stderr.contains("--typo"),
+        "{stderr}"
+    );
 }
 
 /// Placement on another computer runs `ck-callosum --version` to confirm which
@@ -1798,6 +1836,59 @@ fn trust_export_records_the_store_machine_id_not_the_local_file() {
         "a store with no recorded id must export none: {}",
         unrecorded.document["machine_id"]
     );
+}
+
+#[test]
+fn trust_export_refuses_store_and_non_export_destinations() {
+    let temp = TempDir::new("trust-export-destination");
+    let store = temp.path.join("store.db");
+    drop(FedStore::open(&trust_store_descriptor(&store)).unwrap());
+    let original = std::fs::read(&store).unwrap();
+    let export = |path: &Path| {
+        cli_command()
+            .env("FED_STORE_PATH", &store)
+            .args(["trust", "export"])
+            .arg(path)
+            .output()
+            .unwrap()
+    };
+    for path in [
+        &store,
+        &temp.path.join("store.db-wal"),
+        &temp.path.join("store.db-shm"),
+    ] {
+        let before = std::fs::read(path).ok();
+        assert_eq!(export(path).status.code(), Some(1), "{path:?}");
+        assert_eq!(std::fs::read(path).ok(), before, "{path:?}");
+        assert_eq!(std::fs::read(&store).unwrap(), original);
+    }
+    #[cfg(unix)]
+    {
+        let alias = temp.path.join("source.json");
+        std::os::unix::fs::symlink(&store, &alias).unwrap();
+        assert_eq!(export(&alias).status.code(), Some(1));
+        assert_eq!(std::fs::read(&store).unwrap(), original);
+        let wal_alias = temp.path.join("wal.json");
+        std::os::unix::fs::symlink("store.db-wal", &wal_alias).unwrap();
+        let before = std::fs::read(&wal_alias).ok();
+        assert_eq!(export(&wal_alias).status.code(), Some(1));
+        assert_eq!(std::fs::read(&wal_alias).ok(), before);
+    }
+    #[cfg(windows)]
+    assert_eq!(
+        export(&temp.path.join("STORE.DB-WAL")).status.code(),
+        Some(1)
+    );
+    let output = temp.path.join("export.json");
+    std::fs::write(&output, &original).unwrap();
+    assert_eq!(export(&output).status.code(), Some(1));
+    assert_eq!(std::fs::read(&output).unwrap(), original);
+    std::fs::write(&output, b"{\"unrelated\":true}").unwrap();
+    assert_eq!(export(&output).status.code(), Some(1));
+    assert_eq!(std::fs::read(&output).unwrap(), b"{\"unrelated\":true}");
+    std::fs::remove_file(&output).unwrap();
+    assert!(export(&output).status.success());
+    assert!(export(&output).status.success());
 }
 
 #[test]
@@ -3562,6 +3653,29 @@ fn cli_defaults_expose_show_uses_default_store() {
         via_env_stdout.contains("explicit-peer") && !via_env_stdout.contains("default-peer"),
         "FED_STORE_PATH did not win over the daemon store: {via_env_stdout}"
     );
+}
+
+#[test]
+fn devices_and_ack_use_the_default_store_without_an_override() {
+    let temp = TempDir::new("devices-default-store");
+    let data = temp.path.join("data");
+    let store = data.join("cortexkit/callosum/store.db");
+    std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+    drop(FedStore::open(&store_descriptor(&store)).unwrap());
+    let fingerprint = "22".repeat(16);
+    for args in [vec!["devices"], vec!["devices", "ack", &fingerprint]] {
+        let output = cli_command()
+            .env("XDG_DATA_HOME", &data)
+            .env_remove("FED_STORE_PATH")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 /// `roster retire` without flags uses the daemon store and default store,

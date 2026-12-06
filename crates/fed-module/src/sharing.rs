@@ -375,13 +375,16 @@ where
         Err(_) => return error("fed_target_unavailable", "could not read sharing switch"),
     };
     if enabled {
-        let summary = format!(
-            "Allow \"{}\" ({}) on this computer: {} ({} operations)?",
-            fed_core::pairing::display_safe(&target.name),
-            target.peer.fingerprint(),
-            fed_core::pairing::display_safe(&target.share.label),
-            target.share.operations.len()
-        );
+        let name = fed_core::pairing::display_safe(&target.name);
+        let label = fed_core::pairing::display_safe(&target.share.label);
+        let fingerprint = target.peer.fingerprint();
+        let count = target.share.operations.len();
+        let summary = crate::trust_confirmation::fit_prompt(&[&name, &label], |names| {
+            format!(
+                "Allow \"{}\" ({fingerprint}) on this computer: {} ({count} operations)?",
+                names[0], names[1]
+            )
+        });
         // On a platform the daemon says has no operator prompt (Linux today),
         // the direct caller's own "on" counts as the operator act, as for
         // computer pairing. Every other refusal fails closed.

@@ -30,6 +30,60 @@ fn fixture_with_phone(tag: &str) -> (InventoryFixture, PublicKey) {
     (fixture, peer)
 }
 
+fn count_approval_queries(fixture: &InventoryFixture) -> Arc<std::sync::atomic::AtomicUsize> {
+    use rusqlite::hooks::{AuthAction, Authorization};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let queries = Arc::new(AtomicUsize::new(0));
+    fixture
+        .shared
+        .store
+        .observe_sql_for_test({
+            let queries = Arc::clone(&queries);
+            move |ctx| {
+                if matches!(
+                    ctx.action,
+                    AuthAction::Read {
+                        table_name: "peer_sharing",
+                        column_name: "approval_kind"
+                    }
+                ) {
+                    queries.fetch_add(1, Ordering::Relaxed);
+                }
+                Authorization::Allow
+            }
+        })
+        .unwrap();
+    queries
+}
+
+#[test]
+fn devices_inventory_skips_approval_reads_without_declarations() {
+    let (fixture, _) = fixture_with_phone("inventory-without-sharing");
+    let queries = count_approval_queries(&fixture);
+    let body = fixture.runtime.devices_read().unwrap();
+    assert_eq!(body["devices"][0]["shares"], json!([]));
+    assert_eq!(queries.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+#[test]
+fn devices_inventory_batches_eligible_switches_in_one_query() {
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let fixture = crate::sharing::tests::setup(peer);
+    let other = DeviceKeypair::generate().unwrap().public();
+    let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+    entry.device_class = Some(DeviceClass::Computer);
+    fixture.runtime.publish_roster_entry_startup(other, entry);
+    let queries = count_approval_queries(&fixture);
+    let body = fixture.runtime.devices_read().unwrap();
+    let devices = body["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 2);
+    for row in devices {
+        assert_eq!(row["shares"][0]["module"], "claustrum");
+        assert_eq!(row["shares"][0]["enabled"], false);
+    }
+    assert_eq!(queries.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
 /// Run the production watch for `caller` on its own task. Notices arrive on
 /// the returned channel; cancelling the token stands in for the request's
 /// cancellation.
@@ -439,6 +493,37 @@ async fn the_watch_ends_with_stream_end_on_cancel_drain_and_shutdown() {
         );
         module.shutdown().await;
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_devices_watcher_gets_an_immediate_first_notice_then_waits() {
+    let (publish, snapshots) = watch::channel(Some(Ok(serde_json::json!({"version": 1}))));
+    let feed = Arc::new(FeedHandle {
+        snapshots,
+        stop: CancellationToken::new(),
+    });
+    let (send, mut notices) = mpsc::unbounded_channel();
+    let stop = CancellationToken::new();
+    let follower = tokio::spawn(follow(
+        feed,
+        move |body| std::future::ready(send.send(body).is_ok()),
+        stop.clone().cancelled_owned(),
+        NOTICE_INTERVAL,
+        change_key,
+    ));
+    assert_eq!(next_notice(&mut notices).await["version"], 1);
+    tokio::time::advance(Duration::from_millis(100)).await;
+    publish.send_replace(Some(Ok(serde_json::json!({"version": 2}))));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), notices.recv())
+            .await
+            .is_err(),
+        "the second notice followed the first too soon"
+    );
+    publish.send_replace(Some(Ok(serde_json::json!({"version": 3}))));
+    assert_eq!(next_notice(&mut notices).await["version"], 3);
+    stop.cancel();
+    assert!(matches!(follower.await.unwrap(), HandlerOutcome::Streamed));
 }
 
 /// Every open watch follows one shared inventory reader. Each watch used to

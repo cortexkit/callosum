@@ -1076,6 +1076,7 @@ impl RendezvousRuntime {
             registry_rows: Arc::new(StdMutex::new(HashMap::new())),
             devices_feed: Arc::default(),
             peer_keys_feed: Arc::default(),
+            device_access_feeds: Arc::default(),
             #[cfg(test)]
             before_peer_insert: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
@@ -1675,7 +1676,8 @@ impl RendezvousRuntime {
         #[cfg(test)]
         self.count_inventory_read();
         let hub = self.shared.store.hub_inventory()?;
-        let health = self.shared.health.snapshot();
+        let (rendezvous, wan_port_mapping, wan_reachability) =
+            self.shared.health.connectivity_snapshot();
         let paired_names = self
             .paired_names
             .read()
@@ -1695,6 +1697,14 @@ impl RendezvousRuntime {
             .collect();
         let mut entries = self.shared.roster.entries();
         entries.sort_by_key(|(key, _)| key.fingerprint());
+        let own_key = self.shared.keypair.public();
+        let mut shares = self.shared.sharing.inventory_switches(
+            &self.shared.store,
+            entries
+                .iter()
+                .filter(|(key, _)| *key != own_key)
+                .filter_map(|(key, entry)| Some((*key, entry.device_class?))),
+        )?;
         // Every listed device that is not already transiently tombstoned needs
         // its durable tombstone state; read them all in one store checkout. A
         // failed lookup still fails the whole read, as a single lookup did.
@@ -1766,7 +1776,7 @@ impl RendezvousRuntime {
                 // release build with a release-build proof (App Attest on iOS; fed-wire §3.6.1).
                 "release_build": entry.device_class == Some(DeviceClass::Phone)
                     && self.shared.health.release_build_verified(key),
-                "shares": self.shared.sharing.available(&self.shared.store, key, entry.device_class)?,
+                "shares": shares.remove(&key).unwrap_or_default(),
             });
             if let Some(carrier) = live["carrier"].as_str() {
                 device["carrier"] = serde_json::json!(carrier);
@@ -1843,7 +1853,6 @@ impl RendezvousRuntime {
                 device["hub_conflict"]["their_hub_name"] = serde_json::json!(name);
             }
         }
-        let own_key = self.shared.keypair.public();
         // The registry name is a store read like the tombstone checks above,
         // and fails the whole read the same way.
         let account_name = self
@@ -1855,9 +1864,9 @@ impl RendezvousRuntime {
             // The same keypair the WAN listener serves with.
             "fingerprint": own_key.fingerprint(),
             "account_name": account_name,
-            "rendezvous": health["rendezvous"],
-            "wan_reachability": health["wan_reachability"],
-            "wan_port_mapping": health["wan_port_mapping"],
+            "rendezvous": rendezvous,
+            "wan_reachability": wan_reachability,
+            "wan_port_mapping": wan_port_mapping,
         });
         let expose_profiles = self
             .shared

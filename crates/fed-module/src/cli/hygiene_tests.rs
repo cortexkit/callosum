@@ -88,6 +88,26 @@ fn tombstone() -> LocalTombstoneRecord {
     }
 }
 
+#[test]
+fn expose_edit_prints_the_edit_even_when_no_device_uses_the_group() {
+    for (action, expected) in [
+        ("add", "Added tool stub/echo to profile unused."),
+        ("remove", "Removed tool stub/echo from profile unused."),
+    ] {
+        let mut output = Vec::new();
+        write_expose_edit_result(
+            action,
+            "unused",
+            "stub",
+            ("tool", "echo"),
+            &serde_json::json!({"devices": []}),
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(output).unwrap().trim_end(), expected);
+    }
+}
+
 /// Replacing a daemon-owned token and pin must not remove stored revocations.
 /// Legacy join and acknowledgement lists are discarded during the startup copy.
 #[test]

@@ -1095,6 +1095,18 @@ impl HealthState {
             .unwrap_or(serde_json::Value::Null)
     }
 
+    pub(super) fn connectivity_snapshot(
+        &self,
+    ) -> (
+        RendezvousHealth,
+        crate::wan_mapping::MappingState,
+        Option<crate::wan_mapping::WanReachabilityReport>,
+    ) {
+        let rendezvous = *crate::lock_poison::lock(&self.rendezvous);
+        let (mapping, reachability) = crate::lock_poison::lock(&self.wan_port_mapping).clone();
+        (rendezvous, mapping, reachability)
+    }
+
     /// Snapshot for the health.check metrics payload.
     pub fn snapshot(&self) -> serde_json::Value {
         let profile = self.device_policy_report();
@@ -1127,7 +1139,7 @@ impl HealthState {
             .map(|stamp| unix_now_ms().saturating_sub(stamp))
             .into();
         let peers = self.serialized_peers();
-        let rendezvous = *crate::lock_poison::lock(&self.rendezvous);
+        let (rendezvous, wan_port_mapping, wan_reachability) = self.connectivity_snapshot();
         let rendezvous_credential_error = self
             .rendezvous_credential_error
             .load(Ordering::Relaxed)
@@ -1138,11 +1150,6 @@ impl HealthState {
             .candidate_publication
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let (wan_port_mapping, wan_reachability) = self
-            .wan_port_mapping
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
         let last_successful_poll_ms = self.last_successful_poll_ms.load(Ordering::Relaxed);
         let unverified_offers_dropped = self.unverified_offers_dropped.load(Ordering::Relaxed);
         // Lifetime refused-handshake totals per limiter reason, plus the

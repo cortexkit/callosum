@@ -133,7 +133,7 @@ where
     match runtime {
         Some(runtime) => {
             let feed = runtime.devices_feed().join(read, interval);
-            follow(feed, emit, ended, change_key).await
+            follow(feed, emit, ended, interval, change_key).await
         }
         // Without a runtime the read refuses at once, as devices_read does.
         None => run(read, emit, ended, interval).await,
@@ -235,13 +235,14 @@ async fn refresh_feed<R, RF>(
 ///
 /// The first snapshot is sent as soon as there is one. After that a snapshot
 /// is sent only when its `change_key` differs from the last one sent; the
-/// reader publishes at most once per interval, so notices stay that far
-/// apart. A refused read ends the watch with the refusal, as `devices_read`
+/// reader's schedule is independent of the watch, so the watch also paces
+/// its own notices. A refused read ends the watch with the refusal, as `devices_read`
 /// would answer it; the client can subscribe again.
 async fn follow<E, EF>(
     feed: Arc<FeedHandle>,
     mut emit: E,
     ended: impl Future<Output = ()>,
+    interval: Duration,
     change_key: impl Fn(&Value) -> Value,
 ) -> HandlerOutcome
 where
@@ -251,6 +252,7 @@ where
     tokio::pin!(ended);
     let mut snapshots = feed.snapshots.clone();
     let mut last_sent: Option<Value> = None;
+    let mut next = tokio::time::Instant::now();
     loop {
         let current = snapshots.borrow_and_update().clone();
         match current {
@@ -264,6 +266,16 @@ where
             Some(Ok(snapshot)) => {
                 let key = change_key(&snapshot);
                 if last_sent.as_ref() != Some(&key) {
+                    if tokio::time::Instant::now() < next {
+                        tokio::select! {
+                            biased;
+                            () = &mut ended => return HandlerOutcome::Streamed,
+                            () = tokio::time::sleep_until(next) => {}
+                        }
+                        // Follow the freshest snapshot at the deadline, not
+                        // the intermediate value that started the wait.
+                        continue;
+                    }
                     let body =
                         serde_json::to_vec(&snapshot).expect("inventory snapshot serializes");
                     let delivered = tokio::select! {
@@ -275,6 +287,7 @@ where
                         return HandlerOutcome::Streamed;
                     }
                     last_sent = Some(key);
+                    next = tokio::time::Instant::now() + interval;
                 }
             }
         }

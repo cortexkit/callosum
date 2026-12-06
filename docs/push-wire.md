@@ -1085,9 +1085,10 @@ enrollment proof's message space.
 ## Local account lookup: `callosum.account_read`
 
 A local consumer can request `{"method":"callosum.account_read","params":{}}`
-to read the account id from this computer's rendezvous device credential. Callosum
-reloads the credential on every request and returns exactly `{"account_id":"…"}`;
-an expired bearer token still identifies the account. A missing credential or
+to read the account id from the daemon's loaded credential. Renewal and sign-in
+update that credential; this query does not reload the bearer from storage.
+It returns exactly `{"account_id":"…"}`; an expired bearer token still identifies
+the account. A missing credential or
 empty device token returns the typed `not_enrolled` refusal, while an unreadable
 or invalid credential returns `credential_invalid`. The query is local-only and
 is refused to federation peers even if an expose list names it.
@@ -1873,7 +1874,8 @@ federated, even if a permission group lists them.
   `class` (`phone`, `sim`, `app` or `computer`). Returns `name`, `fingerprint`
   and `class`.
 - `callosum.peer_set_profile`: pass `peer` (stored name) and `group` (existing
-  group name). Returns `{}`.
+  group name). Returns `{changed, name, fingerprint, group}`. `changed` is
+  false when the daemon's device already has that group; no write is made.
 - `callosum.expose_edit`: pass `add` (boolean), `group`, `module`, and one of
   `tool` or `operation`. Returns `devices: [{name, verified}]`.
 

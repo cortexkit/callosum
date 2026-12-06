@@ -332,6 +332,7 @@ async fn removal(
             .ok_or_else(|| missing_argument("public-key-hex or --removal"))?;
         let public =
             PublicKey::from_hex(target).map_err(|error| CliError::usage(error.to_string()))?;
+        let target = public.to_hex();
         let store = daemon_store_path(store).ok_or_else(|| {
             CliError::usage("set --store or FED_STORE_PATH and let the daemon sync first")
         })?;
@@ -374,17 +375,18 @@ async fn removal(
         };
         let (fingerprint, code) = fed_core::rdv::approval_wire::fingerprint_code(
             "rendezvous",
-            target,
+            &target,
             &ed25519,
-            Some(target),
+            Some(&target),
         )
         .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?;
         params.code = typed_code(&mut input, &mut output, &code)?;
         params.confirmed = Some(super::device_approval::ConfirmedTarget {
-            id: target.into(),
+            id: target.clone(),
             ed25519,
             fingerprint,
         });
+        params.target = Some(target);
         params.account_token = account_file.as_deref().map(read_account_file).transpose()?;
     }
     let operation = if command == "remove" {
@@ -559,6 +561,21 @@ mod tests {
             assert_eq!(calls[0].1["confirmed"]["ed25519"], ed);
             assert_eq!(calls[0].1["code"], code.replace('-', ""));
         }
+
+        let upper = own.to_ascii_uppercase();
+        let mut upper_args = args.clone();
+        upper_args[0] = upper.into();
+        let upper_ops = Ops::new(vec![json!({"ok":true})]);
+        execute(
+            &upper_ops,
+            "remove",
+            &upper_args,
+            format!("{code}\n").as_bytes(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(*upper_ops.calls.lock().unwrap(), *ops.calls.lock().unwrap());
 
         let refused = Ops::new(vec![]);
         assert!(

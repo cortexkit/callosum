@@ -384,16 +384,36 @@ impl SharingRegistry {
         }
     }
 
-    pub(super) fn available(
+    pub(super) fn inventory_switches(
         &self,
         store: &FedStore,
-        peer: PublicKey,
-        class: Option<DeviceClass>,
-    ) -> Result<Vec<serde_json::Value>, StoreError> {
-        self.available_with(store, peer, class, |module, id, share, approved| {
-            Some(serde_json::json!({"module": module, "share": id, "label": share.label,
-                "enabled": approved.is_some_and(Approval::enabled), "needs_review": approved.is_some_and(|approval| approval.needs_review(share))}))
-        })
+        peers: impl Iterator<Item = (PublicKey, DeviceClass)>,
+    ) -> Result<HashMap<PublicKey, Vec<serde_json::Value>>, StoreError> {
+        // The inventory is a display snapshot, not an authority check. Copy
+        // the declarations once so the SQL read cannot delay their publication.
+        let declarations = self
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .declarations
+            .clone();
+        let eligible: Vec<_> = peers
+            .filter(|(_, class)| {
+                declarations
+                    .iter()
+                    .any(|((module, _), share)| share.allows_class(module, class.as_str()))
+            })
+            .collect();
+        let keys: Vec<_> = eligible.iter().map(|(key, _)| *key).collect();
+        let approvals = store.sharing_approvals_many(&keys)?;
+        let empty = BTreeMap::new();
+        Ok(eligible.into_iter().map(|(peer, class)| {
+            let switches = Self::project(&declarations, approvals.get(&peer).unwrap_or(&empty), Some(class), |module, id, share, approved| {
+                Some(serde_json::json!({"module": module, "share": id, "label": share.label,
+                    "enabled": approved.is_some_and(Approval::enabled), "needs_review": approved.is_some_and(|approval| approval.needs_review(share))}))
+            });
+            (peer, switches)
+        }).collect())
     }
 
     /// The caller module's switches for one peer, or `None` while the installed
@@ -416,7 +436,7 @@ impl SharingRegistry {
             return None;
         }
         Some(Self::project(
-            &state,
+            &state.declarations,
             approvals,
             class,
             |module, id, share, approved| {
@@ -431,26 +451,13 @@ impl SharingRegistry {
         ))
     }
 
-    fn available_with<T>(
-        &self,
-        store: &FedStore,
-        peer: PublicKey,
-        class: Option<DeviceClass>,
-        project: impl FnMut(&str, &str, &Share, Option<&Approval>) -> Option<T>,
-    ) -> Result<Vec<T>, StoreError> {
-        let state = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        let approvals = store.sharing_approvals(peer)?;
-        Ok(Self::project(&state, &approvals, class, project))
-    }
-
     fn project<T>(
-        state: &RegistryState,
+        declarations: &BTreeMap<(String, String), Share>,
         approvals: &crate::store::SharingApprovals,
         class: Option<DeviceClass>,
         mut project: impl FnMut(&str, &str, &Share, Option<&Approval>) -> Option<T>,
     ) -> Vec<T> {
-        state
-            .declarations
+        declarations
             .iter()
             .filter(|((module, _), share)| {
                 class.is_some_and(|class| share.allows_class(module, class.as_str()))

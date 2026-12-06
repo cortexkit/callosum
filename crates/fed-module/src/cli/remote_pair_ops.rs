@@ -322,7 +322,7 @@ fn fingerprint(device: &Value) -> Result<&str, CliError> {
 
 fn paired<'a>(inventory: &'a Value, wanted: &str, class: &str) -> Result<&'a Value, CliError> {
     let row = resolve_device(device_list(inventory)?, wanted, "paired device")?;
-    if row["device_class"] != class {
+    if row["device_class"] != class || row["trust"] != "verified" {
         return Err(CliError::usage(format!(
             "the selected device is not a paired {class}"
         )));
@@ -467,7 +467,7 @@ async fn execute(
             if !held {
                 writeln!(
                     output,
-                    "Nothing changed: {name} ({short}) may already use vault actions on this computer."
+                    "Nothing changed: {name} ({short}) has no vault hold on this computer."
                 )
                 .map_err(output_error)?;
                 return Ok(());
@@ -480,7 +480,7 @@ async fn execute(
             .map_err(ops_error)?;
             writeln!(
                 output,
-                "{name} ({short}) may now use vault actions on this computer."
+                "{name} ({short}) no longer has a vault hold on this computer."
             )
             .map_err(output_error)?;
         }

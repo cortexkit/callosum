@@ -805,6 +805,7 @@ pub struct RendezvousRuntime {
     /// The one inventory reader shared by every open `callosum.devices_watch`.
     devices_feed: Arc<crate::devices_watch::InventoryFeed>,
     pub(crate) peer_keys_feed: Arc<crate::peer_keys::PeerKeyFeed>,
+    device_access_feeds: Arc<device_access::DeviceAccessFeeds>,
     #[cfg(test)]
     before_peer_insert: Arc<StdMutex<Option<OneShotTestHook>>>,
     #[cfg(test)]
