@@ -2206,6 +2206,7 @@ struct PendingProviderDrain {
     generation: u64,
     reason: &'static str,
     replacing: bool,
+    registration: providers::DrainingRegistration,
     handoff: RemovedProviderGuard,
 }
 

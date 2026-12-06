@@ -691,6 +691,11 @@ async fn round_18_demotion_flushes_reply_and_deregisters_provider() {
 }
 
 #[tokio::test]
+async fn round_18_catalog_removal_flushes_reply_and_deregisters_provider() {
+    provider_stop_crosses_an_accepted_call(false).await;
+}
+
+#[tokio::test]
 async fn origin_watch_cap_counts_pending_across_providers_and_sends_nothing_at_cap() {
     let mut harness = Harness::new(&["mgmt-v1", "subscribe-v1"]).await;
     harness.negotiated.peer_max_subscriptions = Some(1);

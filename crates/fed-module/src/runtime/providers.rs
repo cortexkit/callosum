@@ -1,6 +1,6 @@
 use super::*;
 
-struct DrainingRegistration {
+pub(super) struct DrainingRegistration {
     generation: u64,
     _handle: Box<dyn ProviderModuleHandle>,
     task: tokio_util::task::AbortOnDropHandle<()>,
@@ -358,14 +358,12 @@ impl ProviderSet {
     ) -> PendingProviderDrain {
         let generation = entry.authority_generation;
         self.admission.freeze_provider(generation);
-        drop(entry.handle);
-        entry.task.abort();
-        drop(entry.task);
         PendingProviderDrain {
             remote_id,
             generation,
             reason,
             replacing,
+            registration: DrainingRegistration::new(entry),
             handoff,
         }
     }
@@ -546,13 +544,41 @@ impl ProviderSet {
             let graceful_deadline = Instant::now() + PROVIDER_DRAIN_DEADLINE;
             #[cfg(test)]
             self.wait_after_provider_drain_started().await;
-            let generations: Vec<_> = drains.iter().map(|drain| drain.generation).collect();
-            drain_provider_requests_batch(
-                &self.admission,
-                &generations,
-                graceful_deadline,
-                PROVIDER_FORCE_CANCEL_SETTLE_BUDGET,
+            let forced = join_all(drains.iter().map(|drain| async {
+                tokio::time::timeout_at(
+                    graceful_deadline.into(),
+                    self.admission
+                        .wait_provider_work_quiescent(drain.generation),
+                )
+                .await
+                .is_err()
+            }))
+            .await;
+            for (drain, force) in drains.iter().zip(&forced) {
+                if *force {
+                    self.admission.force_cancel_provider(drain.generation);
+                }
+            }
+            // Stop every registration after settlement, not before. The SDK
+            // still has to write accepted callers' replies and the GOODBYE.
+            let stop_by = tokio::time::Instant::now() + PROVIDER_SESSION_LOSS_STOP_BUDGET;
+            join_all(
+                drains
+                    .iter_mut()
+                    .map(|drain| drain.registration.stop(stop_by)),
             )
+            .await;
+            let settle_by = tokio::time::Instant::now() + PROVIDER_FORCE_CANCEL_SETTLE_BUDGET;
+            let admission = &self.admission;
+            join_all(drains.iter().zip(forced).map(|(drain, force)| async move {
+                tokio::time::timeout_at(
+                    settle_by,
+                    admission.wait_provider_fully_quiescent(drain.generation),
+                )
+                .await
+                .ok()
+                .map(|()| force)
+            }))
             .await
         };
 
@@ -562,6 +588,7 @@ impl ProviderSet {
                 generation,
                 reason,
                 replacing,
+                registration: _,
                 handoff,
             } = drain;
             let drained = match force_cancelled {
@@ -920,6 +947,7 @@ fn retire_abandoned_provider_without_session_close(admission: Arc<PeerAdmission>
 /// unacknowledged (`None`): the force-cancel request did not reach observable
 /// quiescence within the bounded acknowledgement budget, so the caller must defer
 /// fresh-provider exposure.
+#[cfg(test)]
 async fn drain_provider_requests_batch(
     admission: &Arc<PeerAdmission>,
     generations: &[u64],
