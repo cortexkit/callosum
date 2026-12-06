@@ -1342,6 +1342,207 @@ async fn hub_missing_self_pin_retries_at_sixty_seconds_and_on_ckbus_restart() {
     task.await.unwrap();
 }
 
+/// A ck-bus that answers each `hub_identity_read` with the next scripted
+/// reply, repeating the last one, and reports when each call arrived.
+struct CkbusScript {
+    calls: tokio::sync::mpsc::UnboundedSender<tokio::time::Instant>,
+    replies: std::sync::Mutex<std::collections::VecDeque<Value>>,
+}
+
+#[async_trait::async_trait]
+impl crate::subc::LocalManagementCall for CkbusScript {
+    async fn call_management(
+        &self,
+        module: &str,
+        body: Vec<u8>,
+        deadline: std::time::Duration,
+    ) -> Result<Vec<u8>, String> {
+        self.calls.send(tokio::time::Instant::now()).unwrap();
+        let reply = {
+            let mut replies = self.replies.lock().unwrap();
+            if replies.len() > 1 {
+                replies.pop_front().unwrap()
+            } else {
+                replies.front().cloned().unwrap()
+            }
+        };
+        crate::subc::LocalManagementCall::call_management(
+            &CkbusFake(Ok(reply)),
+            module,
+            body,
+            deadline,
+        )
+        .await
+    }
+}
+
+fn start_scripted_hub_refresh(
+    f: &crate::devices_read::fixture::InventoryFixture,
+    replies: Vec<Value>,
+) -> (
+    tokio::task::JoinHandle<()>,
+    tokio::sync::mpsc::UnboundedReceiver<tokio::time::Instant>,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+) {
+    let (calls, reads) = tokio::sync::mpsc::unbounded_channel();
+    let (idle, waits) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(crate::runtime::run_hub_pin_refresh_with_idle(
+        Arc::clone(&f.shared),
+        Arc::new(CkbusScript {
+            calls,
+            replies: std::sync::Mutex::new(replies.into()),
+        }),
+        move || {
+            let _ = idle.send(());
+        },
+    ));
+    (task, reads, waits)
+}
+
+/// Publish a new ck-bus registration, as a ck-bus restart does.
+fn reregister_ckbus(f: &crate::devices_read::fixture::InventoryFixture, spawn: u64) {
+    let mut catalog = (**f
+        .shared
+        .catalog_tx
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .as_ref()
+        .unwrap())
+    .clone();
+    Arc::make_mut(&mut catalog.phone_declarations).insert(
+        "ckbus".into(),
+        crate::subc::ModulePhoneDeclaration {
+            management_descriptions: Default::default(),
+            unread: false,
+            operations: Default::default(),
+            module_name: "ckbus".into(),
+            incarnation: Some("daemon".into()),
+            spawn: Some(spawn),
+            effective_digest: None,
+        },
+    );
+    f.shared
+        .catalog_tx
+        .send_replace(Some(Ok(Arc::new(catalog))));
+}
+
+/// The next ck-bus read on a paused clock. The hang guard outlasts the
+/// 60 s cadence, so the clock advances to the refresh's own timer first.
+async fn next_ckbus_read(
+    reads: &mut tokio::sync::mpsc::UnboundedReceiver<tokio::time::Instant>,
+) -> tokio::time::Instant {
+    tokio::time::timeout(std::time::Duration::from_secs(120), reads.recv())
+        .await
+        .expect("hub refresh did not read ck-bus")
+        .expect("hub refresh ended")
+}
+
+/// Wait until the stored hub row carries `pin()`, waking on hub revisions.
+async fn stored_pin_returns(
+    f: &crate::devices_read::fixture::InventoryFixture,
+    revision: &mut tokio::sync::watch::Receiver<u64>,
+) {
+    while f.shared.store.hub_read().unwrap().unwrap().pin != Some(pin()) {
+        tokio::time::timeout(std::time::Duration::from_secs(30), revision.changed())
+            .await
+            .expect("the pin was stored")
+            .unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn hub_ckbus_restart_brings_the_pin_back_within_seconds() {
+    let f = crate::sharing::tests::setup(peer());
+    let own = f.shared.keypair.public().fingerprint();
+    f.shared.store.hub_set(Some(&own), &own, None).unwrap();
+    f.shared
+        .store
+        .hub_update_local_pin(&own, Some(pin()))
+        .unwrap();
+    // ck-bus still starting answers that it has no hub, twice, then its pin.
+    let (task, mut reads, mut waits) = start_scripted_hub_refresh(
+        &f,
+        vec![
+            pin().to_wire(),
+            json!({"hub": null}),
+            json!({"hub": null}),
+            pin().to_wire(),
+        ],
+    );
+    next_ckbus_read(&mut reads).await;
+    next_hub_event(&mut waits).await;
+    let mut revision = f.shared.store.management_signals.subscribe_hub();
+    revision.borrow_and_update();
+
+    reregister_ckbus(&f, 2);
+    let restart = next_ckbus_read(&mut reads).await;
+    assert_eq!(
+        next_ckbus_read(&mut reads).await,
+        restart + std::time::Duration::from_secs(1)
+    );
+    assert_eq!(
+        next_ckbus_read(&mut reads).await,
+        restart + std::time::Duration::from_secs(3),
+        "a missing pin after a ck-bus restart is retried within seconds"
+    );
+    stored_pin_returns(&f, &mut revision).await;
+    f.shared.shutdown.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn hub_missing_pin_backoff_runs_from_one_to_thirty_two_seconds_then_sixty() {
+    let f = crate::sharing::tests::setup(peer());
+    let own = f.shared.keypair.public().fingerprint();
+    f.shared.store.hub_set(Some(&own), &own, None).unwrap();
+    let (task, mut reads, mut waits) = start_scripted_hub_refresh(&f, vec![json!({"hub": null})]);
+    next_ckbus_read(&mut reads).await;
+    next_hub_event(&mut waits).await;
+
+    reregister_ckbus(&f, 2);
+    let mut expected = next_ckbus_read(&mut reads).await;
+    for delay in [1, 2, 4, 8, 16, 32, 60, 60] {
+        expected += std::time::Duration::from_secs(delay);
+        assert_eq!(
+            next_ckbus_read(&mut reads).await,
+            expected,
+            "the retry after {delay} s"
+        );
+    }
+    f.shared.shutdown.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn hub_becoming_the_hub_retries_a_missing_pin_on_a_short_backoff() {
+    let f = crate::sharing::tests::setup(peer());
+    let own = f.shared.keypair.public().fingerprint();
+    let (task, mut reads, mut waits) = start_scripted_hub_refresh(
+        &f,
+        vec![json!({"hub": null}), json!({"hub": null}), pin().to_wire()],
+    );
+    // Startup read the empty hub row and is waiting.
+    next_hub_event(&mut waits).await;
+    let mut revision = f.shared.store.management_signals.subscribe_hub();
+    f.shared.store.hub_set(Some(&own), &own, None).unwrap();
+    revision.borrow_and_update();
+
+    let chosen = next_ckbus_read(&mut reads).await;
+    assert_eq!(
+        next_ckbus_read(&mut reads).await,
+        chosen + std::time::Duration::from_secs(1)
+    );
+    assert_eq!(
+        next_ckbus_read(&mut reads).await,
+        chosen + std::time::Duration::from_secs(3),
+        "a new hub's missing pin is retried within seconds"
+    );
+    stored_pin_returns(&f, &mut revision).await;
+    f.shared.shutdown.cancel();
+    task.await.unwrap();
+}
+
 #[test]
 fn hub_revision_follows_commits_and_ignores_failed_or_unchanged_writes() {
     let peer = peer();

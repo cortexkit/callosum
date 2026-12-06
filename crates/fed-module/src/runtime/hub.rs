@@ -1,9 +1,23 @@
 use super::*;
 use crate::hub::UnconfirmedSelfChoice;
-use fed_core::frame::{HubAnnouncement, HubPin};
+use fed_core::frame::{HubAnnouncement, HubChoice, HubPin};
 use serde_json::{json, Value};
 
 const HUB_PIN_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+
+/// After ck-bus registers again, or this computer becomes the hub, ck-bus may
+/// not have set up its hub yet and answer that it has none. A read that leaves
+/// the pin missing then is retried after each of these delays in turn, and
+/// only then every [`HUB_PIN_RETRY_INTERVAL`], so the pin returns within
+/// seconds of ck-bus being ready.
+const HUB_PIN_FAST_RETRIES: [Duration; 6] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(16),
+    Duration::from_secs(32),
+];
 
 pub(crate) struct HubTarget {
     pub fingerprint: Option<String>,
@@ -85,10 +99,18 @@ pub(crate) async fn run_hub_pin_refresh_with_idle(
     let mut catalog = shared.catalog_tx.subscribe();
     let mut ckbus = ckbus_registration(&catalog.borrow_and_update());
     let mut hub_updates = shared.store.management_signals.subscribe_hub();
+    let own = shared.keypair.public().fingerprint();
     let mut previous_choice = None;
+    // Whether `previous_choice` came from a successful read. Startup is not a
+    // change of hub, so the first read does not start the fast retries.
+    let mut choice_known = false;
     let mut next_read = tokio::time::Instant::now();
     let mut last_error: Option<String> = None;
     let mut catalog_changed = true;
+    // ck-bus registered again since the last successful state read.
+    let mut ckbus_reregistered = false;
+    // The next delay in `HUB_PIN_FAST_RETRIES`, while that schedule runs.
+    let mut fast_retry: Option<usize> = None;
     loop {
         // Mark revisions seen before reading: a commit racing the read must
         // remain an unseen wake and cannot leave the task asleep on stale state.
@@ -104,11 +126,18 @@ pub(crate) async fn run_hub_pin_refresh_with_idle(
             ),
         };
         let choice = hub.as_ref().map(|hub| hub.choice.clone());
-        let is_self = choice
-            .as_ref()
-            .and_then(|choice| choice.fingerprint.as_deref())
-            == Some(&shared.keypair.public().fingerprint());
+        let names_self = |choice: &Option<HubChoice>| {
+            choice.as_ref().and_then(|c| c.fingerprint.as_deref()) == Some(own.as_str())
+        };
+        let is_self = names_self(&choice);
         let missing = hub.as_ref().is_none_or(|hub| hub.pin.is_none());
+        let became_self = choice_known && is_self && !names_self(&previous_choice);
+        if is_self && (ckbus_reregistered || became_self) {
+            fast_retry = Some(0);
+        } else if !missing {
+            // The pin is back: nothing is left to retry quickly.
+            fast_retry = None;
+        }
         if is_self
             && (catalog_changed
                 || choice != previous_choice
@@ -130,12 +159,26 @@ pub(crate) async fn run_hub_pin_refresh_with_idle(
                 }
                 _ => {}
             }
-            next_read = tokio::time::Instant::now() + HUB_PIN_RETRY_INTERVAL;
+            // Each read moves one step along the fast schedule, if it runs;
+            // a read that finds the pin ends the schedule on the next pass.
+            let delay = match fast_retry {
+                Some(step) if step < HUB_PIN_FAST_RETRIES.len() => {
+                    fast_retry = Some(step + 1);
+                    HUB_PIN_FAST_RETRIES[step]
+                }
+                _ => {
+                    fast_retry = None;
+                    HUB_PIN_RETRY_INTERVAL
+                }
+            };
+            next_read = tokio::time::Instant::now() + delay;
         }
         // A failed state read cannot consume a pending catalog or choice change.
         if state_retry_at.is_none() {
             previous_choice = choice;
+            choice_known = true;
             catalog_changed = false;
+            ckbus_reregistered = false;
         }
         before_wait();
         tokio::select! {
@@ -146,6 +189,7 @@ pub(crate) async fn run_hub_pin_refresh_with_idle(
                 if !changed { return; }
                 ckbus = ckbus_registration(&catalog.borrow());
                 catalog_changed = true;
+                ckbus_reregistered = true;
             }
             changed = hub_updates.changed() => {
                 if changed.is_err() { return; }
