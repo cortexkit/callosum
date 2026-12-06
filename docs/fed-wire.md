@@ -944,7 +944,10 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
 
   Once agreed, highest generation wins; on a tie, the lower `set_by`
   fingerprint wins. Equal generation and setter do not replace a choice.
-  A changed choice clears the previous pin. A pin is accepted only from the
+  A choice of a different hub clears the previous pin. A winning choice that
+  names the same hub (a higher generation, or a tie won by a lower `set_by`)
+  keeps the stored pin, because the pin belongs to that hub's server, which the
+  choice does not move. A pin is accepted only from the
   session of the computer named by the winning choice; forwarded pins, including
   a pin for a different hub, are ignored. An omitted pin withdraws a stored pin
   only when received from that hub computer's own session, with a choice naming
@@ -2332,6 +2335,7 @@ Numbered revisions are listed in order. Later amendments were named by the hello
 | r6.12 | Added the optional computer-only `hub` hello field (§6). |
 | r6.13 | Added leaf bridges under `leaf-bridge-v1` (§3.9): the `leaf_bridge` session kind and `bridge_id` hello field (§6), three frame types (§5.1), the bye code `fed_bridge_unavailable`, bridge limits (§10) and violations (§12). |
 | r6.14 | Added remote pairing (§3.10): the `remote-pair-v1` control frames, the ceremony and status Noise purposes, closed headers (§5.1), refusal codes (§8.5), limits (§10) and violations (§12), leaving the §3.8 wire unchanged. |
+| r6.15 | Stated that a winning `hub` choice naming the same hub keeps the stored pin; only a choice of a different hub clears it (§6). No new wire vocabulary. |
 | `effects-v2` | Added list status queries and confirmed ranges to the effect ledger (§5.1, §8.8). |
 | `share-v2` | Added share framing and the v2 share-session budgets (§3.7, §8.10, §10, §14e), leaving the share-v1 wire and vectors unchanged. |
 | `on-behalf-v1` | Added agent claims on calls (§8.11). |

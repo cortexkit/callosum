@@ -105,6 +105,19 @@ pub(super) fn merge(
     };
     let mut next = match &old {
         Some(old) if !incoming.choice.supersedes(&old.choice) => old.clone(),
+        // A newer choice of the same hub computer keeps its pin: the pin
+        // belongs to that computer's server, which this choice does not move.
+        // Dropping it here would hide the hub from every leaf until the hub's
+        // own session sent the pin again.
+        Some(old)
+            if old.choice.fingerprint.is_some()
+                && old.choice.fingerprint == incoming.choice.fingerprint =>
+        {
+            HubAnnouncement {
+                choice: incoming.choice.clone(),
+                pin: old.pin.clone(),
+            }
+        }
         _ => HubAnnouncement {
             choice: incoming.choice.clone(),
             pin: None,

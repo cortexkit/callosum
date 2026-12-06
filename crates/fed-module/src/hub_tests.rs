@@ -425,6 +425,76 @@ fn hub_pin_requires_the_winning_hub_computers_session() {
     );
 }
 
+fn add_verified_computer(f: &InventoryFixture, key: PublicKey) {
+    let entry = f
+        .shared
+        .store
+        .roster_upsert(key, RosterEntry::local(LocalTrust::Verified, 1))
+        .unwrap();
+    crate::store::roster_cli_set_class(
+        &f.store_root.as_ref().unwrap().join("store.db"),
+        key,
+        entry.roster_version,
+        None,
+        "computer",
+    )
+    .unwrap();
+}
+
+#[test]
+fn hub_same_hub_at_a_higher_generation_keeps_the_hubs_pin() {
+    let hub = peer();
+    let f = crate::sharing::tests::setup(hub);
+    let store = &f.shared.store;
+    let hub_fp = hub.fingerprint();
+    let mut from_hub = announcement(&hub_fp, 1, &hub_fp);
+    from_hub.pin = Some(pin());
+    receive(&f, hub, from_hub);
+    let forwarder = PublicKey::from_hex(&"43".repeat(32)).unwrap();
+    add_verified_computer(&f, forwarder);
+
+    // Another computer re-confirmed the same hub. Its hello carries no pin,
+    // because only the hub vouches for its own TLS identity.
+    let reconfirmed = announcement(&hub_fp, 2, &forwarder.fingerprint());
+    receive(&f, forwarder, reconfirmed.clone());
+    let mut expected = reconfirmed;
+    expected.pin = Some(pin());
+    assert_eq!(store.hub_read().unwrap(), Some(expected));
+    assert_eq!(
+        f.runtime.hub_read().unwrap()["hub"]["spki_sha256"],
+        pin().spki_sha256,
+        "the leaf keeps a usable hub"
+    );
+
+    let moved = announcement(A, 3, &forwarder.fingerprint());
+    receive(&f, forwarder, moved.clone());
+    assert_eq!(
+        store.hub_read().unwrap(),
+        Some(moved),
+        "a choice of a different hub still drops the pin"
+    );
+}
+
+#[test]
+fn hub_peer_reconfirming_this_hub_keeps_its_own_pin() {
+    let peer = peer();
+    let f = crate::sharing::tests::setup(peer);
+    let store = &f.shared.store;
+    let own = f.shared.keypair.public().fingerprint();
+    store.hub_set(Some(&own), &own, None).unwrap();
+    store.hub_update_local_pin(&own, Some(pin())).unwrap();
+
+    let reconfirmed = announcement(&own, 2, &peer.fingerprint());
+    receive(&f, peer, reconfirmed.clone());
+    let mut expected = reconfirmed;
+    expected.pin = Some(pin());
+    assert_eq!(
+        store.hub_read().unwrap(),
+        Some(expected),
+        "a peer's choice of this hub cannot withdraw the pin ck-bus gave it"
+    );
+}
+
 #[test]
 fn hub_hello_is_accepted_only_from_verified_computers() {
     let peer = peer();
