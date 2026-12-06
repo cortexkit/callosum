@@ -197,8 +197,13 @@ impl<S: ClientStore> ClientCoordinator<S> {
             .store_call(ClientStore::next_catalog_generation)
             .await?;
         let initiator = noise.is_initiator();
-        let (driver, handle, mut events) =
-            SessionDriver::new(stream, noise, negotiated.clone(), ours);
+        let (driver, handle, mut events) = SessionDriver::new_with_catalog_credit_pool(
+            stream,
+            noise,
+            negotiated.clone(),
+            ours,
+            self.catalog_credits.clone(),
+        );
         on_driver(&driver);
         let mut router = LeafRouter {
             handle: handle.clone(),
@@ -390,7 +395,14 @@ impl LeafRouter {
     ) -> Result<(), LeafSessionError> {
         let (frame, _credit) = match event {
             Some(SessionEvent::Frame(frame)) => (frame, None),
-            Some(SessionEvent::CatalogFrame { frame, credit }) => (frame, Some(credit)),
+            Some(SessionEvent::CatalogFrame { frame, credit }) => {
+                let credit = if let Some(reacquirer) = credit.reacquirer_if_released() {
+                    reacquirer.acquire(frame.body.len()).await
+                } else {
+                    credit
+                };
+                (frame, Some(credit))
+            }
             Some(SessionEvent::Closed(_) | SessionEvent::RekeyDue { .. }) | None => {
                 return Err(LeafSessionError::SessionClosed);
             }
@@ -426,8 +438,10 @@ impl LeafRouter {
                     .as_ref()
                     .is_none_or(|last| generation > last.generation)
                 {
-                    // Snapshots replace one another; retain only the newest while
-                    // reconciliation reads replies on this same transport.
+                    // Retain one validated snapshot per recovering session, not
+                    // the raw body or its byte reservation. Holding that
+                    // reservation could block a later catalog in front of a
+                    // status reply on the same connection.
                     self.early_catalog = Some(snapshot);
                 }
             }

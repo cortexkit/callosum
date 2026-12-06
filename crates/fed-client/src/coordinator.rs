@@ -15,7 +15,9 @@ use fed_core::{
     cpair::MachineId,
     frame::{CallFrameKind, EffectRef},
     identity::PublicKey,
-    session::{NegotiatedSession, SessionDriver, SessionHandle, SessionSendError},
+    session::{
+        CatalogCreditPool, NegotiatedSession, SessionDriver, SessionHandle, SessionSendError,
+    },
 };
 #[cfg(test)]
 use fed_core::{frame::ConfirmedRange, session::OutboundFrame};
@@ -39,6 +41,7 @@ use crate::{
 };
 
 pub(crate) const QUEUE_TIMEOUT: Duration = Duration::from_secs(10);
+const CATALOG_BODY_BUDGET: usize = 8 * 1024 * 1024;
 /// The bye a session gets when the coordinator shuts down.
 pub(crate) const SHUTDOWN_BYE: &str = "fed_shutdown";
 type CatalogHistory = Mutex<HashMap<(String, String), Arc<Mutex<Option<u64>>>>>;
@@ -159,6 +162,7 @@ pub struct ClientCoordinator<S> {
     pub(crate) pairing: Arc<crate::remote_pairing::ActivePairing>,
     lanes: Mutex<HashMap<String, Arc<PeerLane>>>,
     catalog_history: CatalogHistory,
+    pub(crate) catalog_credits: CatalogCreditPool,
 }
 
 #[derive(Default)]
@@ -202,6 +206,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
             pairing: Arc::default(),
             lanes: Mutex::default(),
             catalog_history: Mutex::default(),
+            catalog_credits: CatalogCreditPool::new(CATALOG_BODY_BUDGET),
         }
     }
 

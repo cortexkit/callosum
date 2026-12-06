@@ -2576,6 +2576,61 @@ async fn leaf_applied_catalog_projects_translated_entries_and_notifies_until_clo
 }
 
 #[tokio::test]
+async fn leaf_catalog_waits_for_shared_body_credit() {
+    let max = fed_core::frame::MAX_CATALOG_BODY_BYTES as usize;
+    let mut client = Client::new(MemoryStore::new());
+    client.catalog_credits = fed_core::session::CatalogCreditPool::new(max);
+    let client = Arc::new(client);
+
+    let ((mut first, mut first_noise), (mut source, mut source_noise)) = leaf_transport().await;
+    let first_hello = serving_hello();
+    let source_hello = serving_hello();
+    let (first_session, source_session) = tokio::join!(
+        exchange_hello(&mut first, &mut first_noise, &first_hello),
+        exchange_hello(&mut source, &mut source_noise, &source_hello),
+    );
+    let (first, _first_handle, mut first_events) = SessionDriver::new_with_catalog_credit_pool(
+        first,
+        first_noise,
+        first_session.unwrap(),
+        first_hello,
+        client.catalog_credits.clone(),
+    );
+    let (source, sender, _source_events) =
+        SessionDriver::new(source, source_noise, source_session.unwrap(), source_hello);
+    tokio::spawn(first.run());
+    tokio::spawn(source.run());
+    let mut body = br#"{"modules":[]}"#.to_vec();
+    body.resize(max, b' ');
+    sender
+        .send(OutboundFrame {
+            header_json: catalog_header(1),
+            body,
+        })
+        .await
+        .unwrap();
+    let held = timeout(GUARD, first_events.recv()).await.unwrap();
+    assert!(matches!(held, Some(SessionEvent::CatalogFrame { .. })));
+
+    let (session, peer, _, _) = gated_leaf_session(&client).await;
+    peer.send(
+        serde_json::json!({"type":"catalog","generation":1}),
+        br#"{"modules":[]}"#,
+    )
+    .await;
+    let mut catalog = Box::pin(session.wait_for_catalog_change(None));
+    assert!(
+        timeout(ABSENCE, &mut catalog).await.is_err(),
+        "one full catalog already owns the shared pool"
+    );
+    drop(held);
+    assert_eq!(
+        timeout(GUARD, catalog).await.unwrap().unwrap().generation,
+        1
+    );
+}
+
+#[tokio::test]
 async fn leaf_catalog_projection_is_built_once_at_publication() {
     let client = Arc::new(Client::new(MemoryStore::new()));
     let mut wire = Wire::connect_origin(&client, true, true).await;
