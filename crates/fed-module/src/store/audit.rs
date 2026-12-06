@@ -863,7 +863,7 @@ impl FedStore {
                        FROM fed_audit WHERE row_id > ?1 AND row_id <= ?2 ORDER BY row_id",
                 )
                 .map_err(|error| error.to_string())?;
-            let names: Vec<String> = rows.column_names().into_iter().map(str::to_owned).collect();
+            let names: Vec<String> = rows.column_names().map(str::to_owned).collect();
             let mut cursor = rows
                 .query(rusqlite::params![
                     sealed_row_id.unwrap_or(i64::MIN),
