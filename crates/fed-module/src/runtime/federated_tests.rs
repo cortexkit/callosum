@@ -2294,3 +2294,91 @@ async fn a_budget_fit_end_with_an_unknown_outcome_keeps_the_claim_unusable_until
     harness.shutdown().await;
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+/// The same rule for an eviction a call starts to make room for its own
+/// claim: once the end has been sent, an end whose reply is lost may have
+/// ended the scope, so the evicted claim stays budgeted and unusable until
+/// the uncertain-claim cleanup ends it, instead of becoming usable again. A
+/// later call for it then gets a fresh claim scope.
+#[tokio::test]
+async fn an_eviction_end_with_an_unknown_outcome_keeps_the_claim_unusable_until_cleanup() {
+    let (mut scopes, mut harness, directory) = scope_test_manager("eviction-end-lost").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    Arc::get_mut(&mut scopes).unwrap().handle = control.clone();
+    let provider = Principal::Reserved {
+        module_id: "stub".into(),
+    };
+    scopes
+        .providers
+        .write()
+        .unwrap()
+        .insert("stub".into(), Some(provider.clone()));
+    let peer = seed_scope_test_peer(&scopes, &directory);
+    seed_scope_test_base(&scopes, &control, peer, Some(provider.clone())).await;
+    let old = seed_scope_test_claim(&scopes, &control, peer, "old", Some(provider)).await;
+    let place = |agent: &'static str| {
+        let scopes = Arc::clone(&scopes);
+        async move {
+            scopes
+                .prepare_claim(
+                    peer,
+                    "stub",
+                    CallSurfaceKind::Tool,
+                    subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+                    Some(&serde_json::json!({"kind":"agent","agent_id":agent})),
+                    None,
+                    1,
+                    32,
+                )
+                .await
+                .map(drop)
+        }
+    };
+
+    // With room for one claim, a call for a new claim evicts the idle one.
+    // The daemon ends its scope, but the reply is lost.
+    let evicted_ref = scopes.state.lock().unwrap().claims[&old]
+        .record
+        .scope_ref
+        .clone();
+    control.lose_reply.lock().unwrap().push_back(true);
+    assert_eq!(place("new").await, Err("fed_busy"));
+    {
+        let state = scopes.state.lock().unwrap();
+        assert!(
+            state
+                .claims
+                .get(&old)
+                .is_none_or(|claim| claim.activity.is_ending()),
+            "an evicted claim whose end may have happened must not be usable"
+        );
+        assert!(state.uncertain_claims.contains_key(&old));
+    }
+
+    // The next call for that claim first ends the uncertain scope (the
+    // uncertain-claim cleanup), then gets a fresh claim scope: never the one
+    // whose end may have happened.
+    assert_eq!(place("old").await, Ok(()));
+    {
+        let state = scopes.state.lock().unwrap();
+        assert!(!state.uncertain_claims.contains_key(&old));
+        assert_ne!(
+            state.claims[&old].record.scope_ref, evicted_ref,
+            "the call was placed on the claim scope whose end had an unknown outcome"
+        );
+    }
+    assert!(
+        control
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call.end.iter().any(|end| end.scope_ref == evicted_ref))
+            .count()
+            >= 2,
+        "the uncertain end is sent again before the claim is replaced"
+    );
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}

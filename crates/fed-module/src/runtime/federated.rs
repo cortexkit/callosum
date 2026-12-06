@@ -407,14 +407,15 @@ impl Drop for ApplyingMarks<'_> {
     }
 }
 
-/// An idle claim the budget fit picked to end. It is marked ending when
-/// picked, under the same state lock hold, so no call is placed on it while
-/// its end is in flight. Dropping it settles the claim: an acknowledged end
-/// removes it. Any other outcome (the end failed, its reply was lost, or the
-/// reconcile was cancelled) may still have ended the scope, so the claim
-/// moves to `uncertain_claims`, where it stays budgeted and unusable until
-/// the uncertain-claim cleanup ends it.
-struct BudgetEnd<'a> {
+/// An idle claim whose scope end is being sent: one `fit_base_budget` picked
+/// to keep the daemon's scope budget, or one an eviction has drained. It is marked ending under the same state
+/// lock hold that confirmed it idle and still owned, so no call is placed on
+/// it while its end is in flight. Dropping it settles the claim: an
+/// acknowledged end removes it. Any other outcome (the end failed, its reply
+/// was lost, or the caller was cancelled) may still have ended the scope, so
+/// the claim moves to `uncertain_claims`, where it stays budgeted and
+/// unusable until the uncertain-claim cleanup ends it.
+struct ClaimEnd<'a> {
     scopes: &'a FederatedScopes,
     key: (PublicKey, String),
     reference: String,
@@ -424,7 +425,7 @@ struct BudgetEnd<'a> {
     acknowledged: bool,
 }
 
-impl<'a> BudgetEnd<'a> {
+impl<'a> ClaimEnd<'a> {
     fn start(scopes: &'a FederatedScopes, key: (PublicKey, String), scope: &ClaimScope) -> Self {
         scope.activity.ending.store(true, Ordering::SeqCst);
         Self {
@@ -439,7 +440,7 @@ impl<'a> BudgetEnd<'a> {
     }
 }
 
-impl Drop for BudgetEnd<'_> {
+impl Drop for ClaimEnd<'_> {
     fn drop(&mut self) {
         // A poisoned state refuses every later access, so the claim can no
         // longer be used either way.
@@ -650,20 +651,25 @@ impl ClaimActivity {
 
 struct ClaimLease(Vec<Arc<ClaimActivity>>, Arc<tokio::sync::Notify>);
 
-/// A claim that an eviction marked ending. Dropping it, whether the eviction
-/// finished, failed or its caller was cancelled, clears the mark and wakes
-/// waiters: a claim still present after a failed eviction is usable again.
+/// A claim that an eviction marked ending while its routes drain. Dropping
+/// it before the end is sent (the drain failed or its caller was cancelled)
+/// clears the mark and wakes waiters: the end never went out, so a claim
+/// still present is usable again. Once the end is about to be sent, a
+/// `ClaimEnd` takes the claim over and settles it instead.
 struct ClaimEviction {
     key: (PublicKey, String),
     reference: String,
-    epoch: u64,
     activity: Arc<ClaimActivity>,
     changed: Arc<tokio::sync::Notify>,
+    /// Cleared when a `ClaimEnd` takes the claim over.
+    clear_on_drop: bool,
 }
 
 impl Drop for ClaimEviction {
     fn drop(&mut self) {
-        self.activity.ending.store(false, Ordering::SeqCst);
+        if self.clear_on_drop {
+            self.activity.ending.store(false, Ordering::SeqCst);
+        }
         self.changed.notify_waiters();
     }
 }
@@ -1145,7 +1151,7 @@ impl FederatedScopes {
         enum Step<'a> {
             Done,
             Continue,
-            End(Box<BudgetEnd<'a>>),
+            End(Box<ClaimEnd<'a>>),
         }
         let mut attempted = HashSet::new();
         loop {
@@ -1202,7 +1208,7 @@ impl FederatedScopes {
                             // Mark the victim ending in the same lock hold that
                             // found it idle, so no call is placed on it while its
                             // end is in flight.
-                            Some(scope) => Step::End(Box::new(BudgetEnd::start(self, key, scope))),
+                            Some(scope) => Step::End(Box::new(ClaimEnd::start(self, key, scope))),
                             None => Step::Continue,
                         }
                     } else {
@@ -1311,9 +1317,9 @@ impl FederatedScopes {
         let eviction = ClaimEviction {
             key: key.clone(),
             reference: scope.record.scope_ref.clone(),
-            epoch: scope.record.scope_epoch,
             activity: Arc::clone(&scope.activity),
             changed: Arc::clone(&self.route_changed),
+            clear_on_drop: true,
         };
         self.close_matching_routes(state, |route| {
             route.scope_ref() == Some(eviction.reference.as_str())
@@ -1324,8 +1330,10 @@ impl FederatedScopes {
     /// Waits for the evicted claim's routes to close and their provider grace
     /// to pass, then ends its scope. Runs without holding the state lock
     /// across any wait or daemon call: the claim stays budgeted and unusable
-    /// meanwhile, so other calls (and other peers) carry on.
-    async fn finish_eviction(&self, eviction: ClaimEviction) -> Result<(), String> {
+    /// meanwhile, so other calls (and other peers) carry on. Until the end is
+    /// sent, giving up makes the claim usable again; from then on a
+    /// `ClaimEnd` settles it.
+    async fn finish_eviction(&self, mut eviction: ClaimEviction) -> Result<(), String> {
         let owned = |state: &ScopeState| {
             state
                 .claims
@@ -1352,25 +1360,36 @@ impl FederatedScopes {
             }
             wait.wait(changed).await;
         }
-        // The claim is marked ending, so no call binds to it meanwhile; the
-        // ownership check below keeps a concurrent retirement's result.
+        // The claim is marked ending, so no call binds to it meanwhile. Once
+        // the end is sent its outcome may be unknown, so the claim is handed
+        // to a `ClaimEnd`, still marked, in the same lock hold that confirms
+        // this eviction still owns it. If a roster change retired the claim
+        // meanwhile, that retirement already ended its scope and nothing is
+        // left to do here.
         let order = self.control.lock().await;
+        let mut end = {
+            let state = self.lock_state()?;
+            let Some(scope) = state
+                .claims
+                .get(&eviction.key)
+                .filter(|scope| Arc::ptr_eq(&scope.activity, &eviction.activity))
+            else {
+                return Ok(());
+            };
+            eviction.clear_on_drop = false;
+            ClaimEnd::start(self, eviction.key.clone(), scope)
+        };
         let reply = self
             .apply_scopes_held(
                 &order,
                 vec![],
-                vec![ScopeEnd::new(&eviction.reference, eviction.epoch)],
+                vec![ScopeEnd::new(&end.reference, end.epoch)],
             )
             .await?;
         if reply.end_results.len() != 1 {
             return Err("claim eviction end was not acknowledged".into());
         }
-        let mut state = self.lock_state()?;
-        if owned(&state) {
-            state.claims.remove(&eviction.key);
-            state.revision += 1;
-            self.forget_ended_route_classes(&state);
-        }
+        end.acknowledged = true;
         Ok(())
     }
 
