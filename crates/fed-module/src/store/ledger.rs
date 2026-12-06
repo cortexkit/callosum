@@ -1321,6 +1321,43 @@ impl FedStore {
         )
     }
 
+    /// Delay in connected time, not wall time. This only plans a wake: the
+    /// pruning transaction still rechecks the confirmation and age bounds.
+    pub(crate) fn ledger_retention_delay_ms(
+        &self,
+        peer_fp: &str,
+        pending_ms: u64,
+        grace_ms: u64,
+    ) -> Result<Option<u64>, StoreError> {
+        if self.has_queued_orphan_releases(peer_fp)? {
+            return Ok(Some(0));
+        }
+        self.store.with_conn(|conn| {
+            let mut query = conn.prepare_cached(
+                "SELECT m.reachable_time_ms,
+                        MIN(COALESCE(d.recorded_reachable_ms, d.admitted_reachable_ms))
+                 FROM ledger_meta m JOIN dedup_ledger d
+                   ON d.peer_fp = m.peer_fp AND d.incarnation = m.incarnation
+                 WHERE m.peer_fp = ?1 AND (
+                     (m.confirmed_watermark_seq >= d.seq AND d.state IN ('recorded','admitted','not_dispatched'))
+                     OR (d.seq > m.confirmed_watermark_seq AND d.state IN ('recorded','not_dispatched')
+                         AND EXISTS (SELECT 1 FROM ledger_confirmed_ranges r
+                            WHERE r.peer_fp = m.peer_fp AND r.incarnation = m.incarnation
+                              AND d.seq BETWEEN r.from_seq AND r.to_seq)))
+                 GROUP BY m.incarnation",
+            )?;
+            let mut delays = query.query_map([peer_fp], |row| {
+                let sampled: u64 = sql_unsigned(row, 0)?;
+                let stamp: u64 = sql_unsigned(row, 1)?;
+                Ok(stamp.saturating_add(grace_ms).saturating_sub(sampled.saturating_add(pending_ms)))
+            })?;
+            delays.try_fold(None, |next: Option<u64>, delay| {
+                let delay = delay?;
+                Ok(Some(next.map_or(delay, |current| current.min(delay))))
+            })
+        })
+    }
+
     fn ledger_retention_maintenance(
         &self,
         peer_fp: &str,

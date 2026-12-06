@@ -1956,6 +1956,7 @@ struct PeerSession {
     session_fence: CancellationToken,
     remote_pairing: Option<crate::remote_pair_runtime::Control>,
     pairing_counter: Option<u64>,
+    phone_vault_hold: StdMutex<Option<PhoneVaultHold>>,
     tombstone_token: CancellationToken,
     membership_token: CancellationToken,
     effect_status_limiter: Arc<Mutex<EffectStatusLimiter>>,
@@ -2015,6 +2016,12 @@ struct PeerSession {
     terminal_delivery_task_id: Arc<StdMutex<Option<tokio::task::Id>>>,
     #[cfg(test)]
     session_close_task_id: Arc<StdMutex<Option<tokio::task::Id>>>,
+}
+
+#[derive(Clone, Copy)]
+struct PhoneVaultHold {
+    revision: (u64, u64),
+    held: bool,
 }
 
 struct EffectStatusLimiter {

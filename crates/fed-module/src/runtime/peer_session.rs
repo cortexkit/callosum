@@ -874,6 +874,11 @@ impl PeerSession {
             .store
             .management_signals
             .subscribe_remote_pairing();
+        let mut durable_roster_rx = self
+            .shared
+            .store
+            .management_signals
+            .subscribe_durable_roster();
         let peer = self.peer();
         let fingerprint = peer.public_key.fingerprint();
         let batch_offers = || {
@@ -988,6 +993,15 @@ impl PeerSession {
         }
 
         let mut catalog_open = true;
+        // Let startup replay hand back buffered body credits before the
+        // first deadline read, just as on later maintenance wakes.
+        let mut retention_at = None;
+        retention.note_retention_input_changed();
+        let recovery_poll = Duration::from_secs(300);
+        let mut retention_recovery =
+            tokio::time::interval_at(tokio::time::Instant::now() + recovery_poll, recovery_poll);
+        retention_recovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut retention_settings = self.shared.settings.clone();
         let mut prune_tick =
             tokio::time::interval(Duration::from_millis(peer.keepalive_interval_ms));
         prune_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1082,6 +1096,9 @@ impl PeerSession {
                 Ok(()) = remote_pairing_rx.changed() => {
                     self.link.admission.catalog_authority_changed.notify_waiters();
                 }
+                Ok(()) = durable_roster_rx.changed() => {
+                    self.link.admission.catalog_authority_changed.notify_waiters();
+                }
                 () = &mut authority_changed => {
                     authority_changed.set(self.link.admission.catalog_authority_changed.notified());
                     authority_changed.as_mut().enable();
@@ -1095,7 +1112,20 @@ impl PeerSession {
                     if let Some(Ok(catalog)) = catalog {
                         self.send_snapshot(&catalog, &mut last_sent_catalog).await;
                     }
+                }
+                () = retention.retention_input_changed() => {
+                    retention_at = retention.next_prune().await;
+                }
+                () = crate::settings::changed(&mut retention_settings) => {
+                    retention_at = retention.next_prune().await;
+                }
+                _ = retention_recovery.tick() => {
+                    retention_at = retention.next_prune().await;
+                }
+                () = tokio::time::sleep_until(retention_at.unwrap_or_else(tokio::time::Instant::now)), if retention_at.is_some() => {
                     retention.prune_due_async().await;
+                    let earliest_retry = tokio::time::Instant::now() + Duration::from_secs(1);
+                    retention_at = retention.next_prune().await.map(|at| at.max(earliest_retry));
                 }
                 () = self.session_fence.cancelled() => {
                     close_reason = CloseReason::LocalBye {
@@ -1770,6 +1800,8 @@ impl PeerSession {
                     if let Some(ranges) = confirmed_effects.filter(|ranges| !ranges.is_empty()) {
                         if let Err(error) = store.ledger_apply_confirmed_ranges(&peer_fp, &ranges) {
                             tracing::error!(target: "runtime", "confirmation apply failed: {error}");
+                        } else {
+                            retention.note_retention_input_changed();
                         }
                     }
                     if let Some(watermark) = confirmed_watermark {
@@ -2115,14 +2147,28 @@ impl PeerSession {
         local_generation: u64,
     ) -> SentCatalogKey {
         let held = if authority.device_class == Some(DeviceClass::Phone) {
-            let store = Arc::clone(&self.shared.store);
-            let key = self.peer().public_key;
-            !matches!(
-                run_blocking("phone vault catalog hold", move || store
-                    .remote_pair_vault_hold(key))
-                .await,
-                Ok(Ok(None))
-            )
+            let revision = self.shared.store.management_signals.vault_hold_revision();
+            let cached = *crate::lock_poison::lock(&self.phone_vault_hold);
+            if let Some(cached) = cached.filter(|cached| cached.revision == revision) {
+                cached.held
+            } else {
+                let store = Arc::clone(&self.shared.store);
+                let key = self.peer().public_key;
+                match run_blocking("phone vault catalog hold", move || {
+                    store.remote_pair_vault_hold(key)
+                })
+                .await
+                {
+                    Ok(Ok(row)) => {
+                        let held = row.is_some();
+                        *crate::lock_poison::lock(&self.phone_vault_hold) =
+                            Some(PhoneVaultHold { revision, held });
+                        held
+                    }
+                    // A failed read denies vault publication but is not cached.
+                    _ => true,
+                }
+            }
         } else {
             false
         };
@@ -2445,6 +2491,7 @@ impl PeerSession {
                 }
                 let dispatch_guard = if let Some(ranges) = confirmed_effects {
                     let store = Arc::clone(&self.shared.store);
+                    let retention = Arc::clone(retention);
                     let peer_fp = self.peer().public_key.fingerprint();
                     #[cfg(test)]
                     let before_store = self.before_confirmation_store.lock().unwrap().take();
@@ -2453,6 +2500,8 @@ impl PeerSession {
                         if let Some(hook) = before_store { hook(); }
                         if let Err(error) = store.ledger_apply_confirmed_ranges(&peer_fp, &ranges) {
                             tracing::error!(target: "runtime", "confirmation apply failed: {error}");
+                        } else {
+                            retention.note_retention_input_changed();
                         }
                         dispatch_guard
                     }).await;
