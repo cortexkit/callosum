@@ -1002,6 +1002,10 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
             // Reject non-hello headers before buffering any body.
             let mut assembler = FrameAssembler::hello_only();
             loop {
+                // A stream that is always ready may not yield between records.
+                if Instant::now() >= deadline {
+                    return Ok(Err(HelloError::Timeout));
+                }
                 let ciphertext = match read_outer_record(&mut reader).await {
                     Err(error @ TransportError::OversizeRecord { .. }) => {
                         return Ok(Err(protocol(error.to_string())));
@@ -1024,9 +1028,11 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
         let (_, received) = tokio::try_join!(send, receive)?;
         Ok::<_, TransportError>(received)
     };
-    let received = tokio::time::timeout_at(deadline, exchange)
-        .await
-        .map_err(|_| HelloError::Timeout)??;
+    let received = tokio::select! {
+        biased;
+        () = sleep_until(deadline) => return Err(HelloError::Timeout),
+        result = exchange => result?,
+    };
     let (frame, unread_plaintext) = received?;
     let FedHeader::Hello(theirs) = frame.header else {
         unreachable!("the hello-only assembler refuses every other first frame");
@@ -1066,11 +1072,7 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
     } else {
         theirs.announcement().map_err(|e| limits(e.to_string()))?
     };
-    // A peer may send frames in the same Noise message as its hello, once
-    // it has our hello (fed-wire §5, §6). Keep those bytes for the session
-    // driver, which assembles them under the negotiated limits.
-    noise.unread_plaintext = unread_plaintext;
-    Ok(NegotiatedSession {
+    let negotiated = NegotiatedSession {
         version,
         peer_max_body_bytes: theirs.max_body_bytes,
         peer_max_in_flight: theirs.max_in_flight,
@@ -1112,7 +1114,16 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
         peer_announcement,
         peer_session_kind,
         peer_bridge_id,
-    })
+    };
+    // Parsing and negotiation can run without yielding to the deadline timer.
+    if Instant::now() >= deadline {
+        return Err(HelloError::Timeout);
+    }
+    // A peer may send frames in the same Noise message as its hello, once
+    // it has our hello (fed-wire §5, §6). Keep those bytes for the session
+    // driver, which assembles them under the negotiated limits.
+    noise.unread_plaintext = unread_plaintext;
+    Ok(negotiated)
 }
 
 /// Hello-phase failure. The caller closes the session; `Protocol`,
@@ -3574,6 +3585,27 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.bye_code(), Some("fed_protocol_violation"));
         assert!(error.bye_deadline().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hello_deadline_wins_when_complete_reply_is_ready() {
+        let ((mut local, mut local_noise), (mut peer, mut peer_noise)) =
+            handshake_on_test_streams(1024).await;
+        let ours = params("alice", INC_A);
+        let exchange = exchange_hello(&mut local, &mut local_noise, &ours);
+        tokio::pin!(exchange);
+        let started = Instant::now();
+        assert!(futures_util::poll!(exchange.as_mut()).is_pending());
+
+        let peer_header = encode_hello(&params("bob", INC_B), &HelloAnnouncement::default());
+        let peer_hello = encode_frame(&peer_header, &[]).unwrap();
+        peer_noise.send_chunk(&mut peer, &peer_hello).await.unwrap();
+        // The exchange is not spawned, so it cannot consume the ready hello
+        // while the test clock advances to make the deadline ready as well.
+        tokio::time::advance(HELLO_DEADLINE).await;
+        assert_eq!(Instant::now(), started + HELLO_DEADLINE);
+        let result = exchange.await;
+        assert!(matches!(result, Err(HelloError::Timeout)), "{result:?}");
     }
 
     trait TestIo: AsyncRead + AsyncWrite + Unpin + Send {}
