@@ -359,6 +359,10 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 ) => result,
             };
             if result != ReconcileResult::Complete {
+                if permit.carrier_failed() {
+                    handle.fence();
+                    return Err(CoordinatorError::Recovery(ReconcileResult::SessionClosed));
+                }
                 return Err(CoordinatorError::Recovery(result));
             }
         }

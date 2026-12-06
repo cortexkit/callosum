@@ -11,7 +11,10 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex as StdMutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex as StdMutex,
+    },
     time::Duration,
 };
 
@@ -206,6 +209,21 @@ enum StatusQueryError {
     SessionClosed,
 }
 
+enum RecoveryStop {
+    Incomplete,
+    SessionClosed,
+    CarrierFailure,
+}
+
+impl RecoveryStop {
+    fn result(&self) -> ReconcileResult {
+        match self {
+            Self::Incomplete | Self::CarrierFailure => ReconcileResult::Incomplete,
+            Self::SessionClosed => ReconcileResult::SessionClosed,
+        }
+    }
+}
+
 /// Times the effect-status query stream.
 pub struct EffectStatusQueryPacer {
     interval: Mutex<Interval>,
@@ -248,6 +266,7 @@ pub struct RecoveryPermit {
     /// [`store_unit`]).
     guard: Arc<OwnedMutexGuard<()>>,
     work: Arc<Work>,
+    carrier_failed: AtomicBool,
     #[cfg(feature = "test-probes")]
     /// Optional instrumentation for tests of ordered and bounded recovery.
     pub probe: Option<Arc<TestRecoveryProbe>>,
@@ -341,9 +360,23 @@ impl RecoveryPermit {
         Self {
             guard,
             work,
+            carrier_failed: AtomicBool::new(false),
             #[cfg(feature = "test-probes")]
             probe: None,
         }
+    }
+
+    pub(crate) fn carrier_failed(&self) -> bool {
+        self.carrier_failed.load(Ordering::Relaxed)
+    }
+
+    fn stopped(&self, stop: RecoveryStop) -> ReconcileResult {
+        // A later query's timeout must not mask a store failure on the first
+        // row that could not settle.
+        if matches!(stop, RecoveryStop::CarrierFailure) {
+            self.carrier_failed.store(true, Ordering::Relaxed);
+        }
+        stop.result()
     }
 }
 
@@ -441,7 +474,7 @@ pub async fn reconcile_peer<S: ClientStore, A: RecoveryAccounting, O: RecoveryWa
         .await
         {
             Ok(answer) => answer,
-            Err(result) => return result,
+            Err(stop) => return permit.stopped(stop),
         };
         if answer.ledger_epoch() != peer_ledger_epoch {
             return ReconcileResult::Incomplete;
@@ -547,7 +580,7 @@ pub async fn reconcile_peer<S: ClientStore, A: RecoveryAccounting, O: RecoveryWa
         if queries_exhausted {
             drop(queries);
             cancel_pending_status_queries(&pending, &effects).await;
-            failure = Some(ReconcileResult::Incomplete);
+            failure = Some(RecoveryStop::Incomplete);
             break;
         }
 
@@ -579,7 +612,7 @@ pub async fn reconcile_peer<S: ClientStore, A: RecoveryAccounting, O: RecoveryWa
                 settle_in_row_order(store, &admission, &peer_fp, &peer_ledger_epoch, batch)
             })
             .await
-            .unwrap_or((Vec::new(), Some(ReconcileResult::Incomplete)))
+            .unwrap_or((Vec::new(), Some(RecoveryStop::Incomplete)))
         };
 
         for (effect, settlement) in settlements {
@@ -619,7 +652,7 @@ pub async fn reconcile_peer<S: ClientStore, A: RecoveryAccounting, O: RecoveryWa
         advance_watermark(&store, &peer_fp, &peer_ledger_epoch, &handle, permit).await;
     }
     if let Some(result) = failure {
-        return result;
+        return permit.stopped(result);
     }
     let has_unsettled = {
         let peer_fp = peer_fp.clone();
@@ -770,12 +803,9 @@ fn settle_in_row_order<S: ClientStore, A: RecoveryAccounting>(
     batch: Vec<(
         SendLogRow,
         EffectRef,
-        Result<StatusQueryAnswer, ReconcileResult>,
+        Result<StatusQueryAnswer, RecoveryStop>,
     )>,
-) -> (
-    Vec<(EffectRef, RecoverySettlement)>,
-    Option<ReconcileResult>,
-) {
+) -> (Vec<(EffectRef, RecoverySettlement)>, Option<RecoveryStop>) {
     let mut settlements = Vec::with_capacity(batch.len());
     for (row, effect, answer) in batch {
         match answer.and_then(|answer| {
@@ -803,7 +833,7 @@ async fn query_recovery_effect(
     permit: &RecoveryPermit,
     effect: EffectRef,
     expected_ledger_epoch: &str,
-) -> (EffectRef, Result<StatusQueryAnswer, ReconcileResult>) {
+) -> (EffectRef, Result<StatusQueryAnswer, RecoveryStop>) {
     let answer = query_with_retries(
         handle,
         pending,
@@ -831,7 +861,7 @@ fn apply_recovery_answer<S: ClientStore, A: RecoveryAccounting>(
     row: &SendLogRow,
     effect: &EffectRef,
     answer: StatusQueryAnswer,
-) -> Result<RecoverySettlement, ReconcileResult> {
+) -> Result<RecoverySettlement, RecoveryStop> {
     use UnrecordedSettlement::{Ambiguous, NotSent};
 
     let answer_epoch_matches = answer.ledger_epoch() == peer_ledger_epoch;
@@ -858,7 +888,7 @@ fn apply_recovery_answer<S: ClientStore, A: RecoveryAccounting>(
             StatusQueryAnswer::Recorded {
                 body_omitted: true, ..
             }
-            | StatusQueryAnswer::Busy { .. } => return Err(ReconcileResult::Incomplete),
+            | StatusQueryAnswer::Busy { .. } => return Err(RecoveryStop::Incomplete),
             StatusQueryAnswer::Expired { .. } | StatusQueryAnswer::Confirmed { .. } => (
                 settle_state(store, admission, effect, Ambiguous),
                 RecoverySettlement::Ambiguous,
@@ -889,7 +919,7 @@ fn apply_recovery_answer<S: ClientStore, A: RecoveryAccounting>(
     if settled {
         Ok(settlement)
     } else {
-        Err(ReconcileResult::Incomplete)
+        Err(RecoveryStop::Incomplete)
     }
 }
 
@@ -982,7 +1012,7 @@ pub async fn reconcile_live_effect<S: ClientStore, A: RecoveryAccounting>(
                 }
             }
         }
-        Err(result) => result,
+        Err(stop) => stop.result(),
     };
     let read = effect.clone();
     match store_unit(&store, permit, move |store| store.effect(&read)).await {
@@ -1010,7 +1040,7 @@ async fn query_with_retries(
     permit: &RecoveryPermit,
     effect: &EffectRef,
     expected_ledger_epoch: &str,
-) -> Result<StatusQueryAnswer, ReconcileResult> {
+) -> Result<StatusQueryAnswer, RecoveryStop> {
     for attempt in 1..=EFFECT_STATUS_BUSY_RETRIES {
         pacer.wait().await;
         match query_effect_status(handle, pending, permit, effect).await {
@@ -1024,16 +1054,16 @@ async fn query_with_retries(
                     effect.incarnation,
                     effect.seq
                 );
-                return Err(ReconcileResult::Incomplete);
+                return Err(RecoveryStop::Incomplete);
             }
             Ok(answer) => return Ok(answer),
             Err(StatusQueryError::NoResponse | StatusQueryError::WriteFailed) => {
-                return Err(ReconcileResult::Incomplete);
+                return Err(RecoveryStop::CarrierFailure);
             }
-            Err(StatusQueryError::SessionClosed) => return Err(ReconcileResult::SessionClosed),
+            Err(StatusQueryError::SessionClosed) => return Err(RecoveryStop::SessionClosed),
         }
     }
-    Err(ReconcileResult::Incomplete)
+    Err(RecoveryStop::Incomplete)
 }
 
 async fn query_effect_status(

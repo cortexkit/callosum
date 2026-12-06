@@ -350,6 +350,107 @@ async fn leaf_dial_tries_next_carrier_after_hello_transport_loss() {
 }
 
 #[tokio::test]
+async fn leaf_dial_tries_next_carrier_after_recovery_response_timeout() {
+    let client = Client::new(MemoryStore::new());
+    let (leaf, peer) = ordered_keys();
+    let effect = seed_leaf_recovery(&client, peer.public()).await;
+    let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = config(
+        &leaf,
+        &peer,
+        [first.local_addr().unwrap(), second.local_addr().unwrap()]
+            .map(|address| address.to_string())
+            .to_vec(),
+    );
+    let responders = tokio::spawn({
+        let effect = effect.clone();
+        async move {
+            let mut stalled = accept_ordinary_leaf(&first, &leaf, &peer, serving_hello()).await;
+            stalled.empty_catalog().await;
+            assert!(
+                matches!(stalled.next_frame().await.header, FedHeader::EffectStatus { effect: actual } if actual == effect)
+            );
+            let mut healthy = accept_ordinary_leaf(&second, &leaf, &peer, serving_hello()).await;
+            healthy.empty_catalog().await;
+            assert!(
+                matches!(healthy.next_frame().await.header, FedHeader::EffectStatus { effect: actual } if actual == effect)
+            );
+            healthy
+                .handle
+                .send(OutboundFrame {
+                    header_json: effect_status_result_header(
+                        &effect.incarnation,
+                        effect.seq,
+                        EPOCH,
+                        EffectStatusKind::Recorded,
+                        Some(CallFrameKind::Response),
+                        false,
+                        true,
+                    ),
+                    body: b"{}".to_vec(),
+                })
+                .await
+                .unwrap();
+            healthy
+        }
+    });
+    timeout(GUARD, client.dial_leaf(&config))
+        .await
+        .unwrap()
+        .unwrap();
+    let _peer = timeout(GUARD, responders).await.unwrap().unwrap();
+    assert!(matches!(
+        row_state(&client, effect).await,
+        SendLogState::Recorded { .. }
+    ));
+}
+
+async fn seed_leaf_recovery(client: &Client, peer: PublicKey) -> EffectRef {
+    client
+        .store_call(move |store| {
+            store.pin_peer(peer)?;
+            let effect = EffectRef {
+                incarnation: ORIGIN_INCARNATION.into(),
+                seq: store.next_sequence()?,
+            };
+            store.record_intent(
+                &PeerEpoch {
+                    fingerprint: peer.fingerprint(),
+                    incarnation: PEER_INCARNATION.into(),
+                    ledger_epoch: EPOCH.into(),
+                },
+                &effect,
+                "remote",
+                "put",
+            )?;
+            Ok(effect)
+        })
+        .await
+        .unwrap()
+}
+
+async fn accept_ordinary_leaf(
+    listener: &TcpListener,
+    leaf: &DeviceKeypair,
+    peer: &DeviceKeypair,
+    params: HelloParams,
+) -> LeafPeer {
+    let (mut tcp, _) = timeout(GUARD, listener.accept()).await.unwrap().unwrap();
+    let mut noise = respond(&mut tcp, Arc::new(peer.clone()), &[leaf.public()])
+        .await
+        .unwrap();
+    let hello = exchange_hello(&mut tcp, &mut noise, &params).await.unwrap();
+    let (driver, handle, events) = SessionDriver::new(tcp, noise, hello.clone(), params);
+    LeafPeer {
+        handle,
+        events,
+        driver: tokio::spawn(driver.run()),
+        hello,
+    }
+}
+
+#[tokio::test]
 async fn leaf_reconnect_reports_poisoned_epoch_and_uses_maximum_backoff() {
     let store = MemoryStore::new();
     let client = Arc::new(Client::new(Arc::clone(&store)));

@@ -247,7 +247,9 @@ impl<S: ClientStore> ClientCoordinator<S> {
         }
         if matches!(
             result,
-            Err(CoordinatorError::Recovery(ReconcileResult::Incomplete))
+            Err(CoordinatorError::Recovery(
+                ReconcileResult::Incomplete | ReconcileResult::SessionClosed
+            ))
         ) && self
             .leaf_epoch_poisoned(fingerprint, negotiated.peer_ledger_epoch.clone())
             .await?
