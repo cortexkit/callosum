@@ -951,8 +951,10 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
   session of the computer named by the winning choice; forwarded pins, including
   a pin for a different hub, are ignored. An omitted pin withdraws a stored pin
   only when received from that hub computer's own session, with a choice naming
-  the same hub; a forwarded omission retains it. A changed choice or pin rotates computer
-  sessions, as a changed key record does. The hold needs no new hello field;
+  the same hub; a forwarded omission retains it. A change to the `hub` a
+  computer announces (its choice, or its own pin when it is the hub) rotates its
+  computer sessions, as a changed key record does. A pin learned for another
+  computer's hub is never announced, so its change rotates nothing. The hold needs no new hello field;
   older implementations that accept `hub` but predate the hold apply the
   generation and setter rules without waiting for agreement. A peer that
   predates `hub` ignores it under the

@@ -659,15 +659,17 @@ impl FedStore {
                     }
                 }
             }
+            let hub = if entry.device_class == Some(DeviceClass::Computer) {
+                super::hub::merge(tx, peer, announced.hub.as_ref())?
+            } else {
+                super::hub::HubMerge::default()
+            };
             Ok((
                 SessionFactsOutcome::Applied {
                     name_conflict,
                     keys: outcomes,
-                    hub_changed: if entry.device_class == Some(DeviceClass::Computer) {
-                        super::hub::merge(tx, peer, announced.hub.as_ref())?
-                    } else {
-                        false
-                    },
+                    hub_changed: hub.stored,
+                    hub_announcement_changed: hub.announced,
                 },
                 facts_changed,
             ))

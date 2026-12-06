@@ -61,12 +61,22 @@ fn unconfirmed_self_choice(
     })
 }
 
+/// What one peer's hub announcement did to the stored hub row.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct HubMerge {
+    /// The stored row changed, so the hub watch has something new to read.
+    pub(super) stored: bool,
+    /// The `hub` this computer announces in its own hellos changed, so its
+    /// computer sessions must rotate to carry it.
+    pub(super) announced: bool,
+}
+
 /// Called only inside the session-facts transaction, after its pairing checks.
 pub(super) fn merge(
     conn: &rusqlite::Connection,
     sender: PublicKey,
     incoming: Option<&HubAnnouncement>,
-) -> rusqlite::Result<bool> {
+) -> rusqlite::Result<HubMerge> {
     let key = sender.to_hex();
     let already_joined: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM hub_joined WHERE peer_key_hex = ?1)",
@@ -81,7 +91,7 @@ pub(super) fn merge(
                 "DELETE FROM hub_peer_choices WHERE peer_key_hex = ?1",
                 [&key],
             )?;
-            return Ok(false);
+            return Ok(HubMerge::default());
         };
         if old
             .as_ref()
@@ -92,7 +102,7 @@ pub(super) fn merge(
                  ON CONFLICT(peer_key_hex) DO UPDATE SET fingerprint = excluded.fingerprint",
                 [&key, fingerprint],
             )?;
-            return Ok(false);
+            return Ok(HubMerge::default());
         }
         conn.execute("INSERT INTO hub_joined (peer_key_hex) VALUES (?1)", [&key])?;
         conn.execute(
@@ -101,7 +111,7 @@ pub(super) fn merge(
         )?;
     }
     let Some(incoming) = incoming else {
-        return Ok(false);
+        return Ok(HubMerge::default());
     };
     let mut next = match &old {
         Some(old) if !incoming.choice.supersedes(&old.choice) => old.clone(),
@@ -135,7 +145,15 @@ pub(super) fn merge(
     if changed {
         write(conn, &next)?;
     }
-    Ok(changed)
+    // This computer announces the stored choice, plus the pin only when it is
+    // the hub itself (`local_announcement`). A pin learned here always
+    // belongs to the sender, which is never this computer, so the announced
+    // form changes exactly when the choice does: a pin-only change wakes the
+    // hub watch but leaves every hello this computer sends as it was.
+    Ok(HubMerge {
+        stored: changed,
+        announced: old.as_ref().map(|old| &old.choice) != Some(&next.choice),
+    })
 }
 
 impl FedStore {

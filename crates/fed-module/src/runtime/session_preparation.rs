@@ -195,9 +195,10 @@ impl SessionPreparation {
             Ok(SessionFactsOutcome::Applied {
                 name_conflict,
                 keys,
-                hub_changed,
+                hub_announcement_changed,
+                ..
             }) => {
-                if hub_changed {
+                if hub_announcement_changed {
                     shared.health.own_record_sessions().record_changed();
                 }
                 if let Some(conflict) = &name_conflict {
