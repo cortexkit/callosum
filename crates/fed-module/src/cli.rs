@@ -644,7 +644,7 @@ fn cmd_devices(args: &[OsString]) -> Result<(), CliError> {
         return Err(missing_argument("fingerprint"));
     }
     no_extra_arguments(positional.get(usize::from(is_ack)))?;
-    let store_path = resolve_store_path(store_path);
+    let store_path = daemon_store_path(store_path);
     if is_ack {
         let fingerprint = string_arg(
             positional.last().expect("validated fingerprint"),

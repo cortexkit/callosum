@@ -3579,6 +3579,29 @@ fn cli_defaults_expose_show_uses_default_store() {
     );
 }
 
+#[test]
+fn devices_and_ack_use_the_default_store_without_an_override() {
+    let temp = TempDir::new("devices-default-store");
+    let data = temp.path.join("data");
+    let store = data.join("cortexkit/callosum/store.db");
+    std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+    drop(FedStore::open(&store_descriptor(&store)).unwrap());
+    let fingerprint = "22".repeat(16);
+    for args in [vec!["devices"], vec!["devices", "ack", &fingerprint]] {
+        let output = cli_command()
+            .env("XDG_DATA_HOME", &data)
+            .env_remove("FED_STORE_PATH")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 /// `roster retire` without flags uses the daemon store and default store,
 /// and an explicit `--store` still wins. A missing default store is refused
 /// without creating a file.
