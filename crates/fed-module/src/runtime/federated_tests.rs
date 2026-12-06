@@ -3023,3 +3023,75 @@ async fn peer_at_its_cap_evicts_its_own_claim_instead_of_waiting_for_another_pee
     harness.shutdown().await;
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+/// An open, idle route on `claim`'s scope, so evicting the claim waits for
+/// the route's close and its provider grace.
+fn open_claim_route(scopes: &FederatedScopes, peer: PublicKey, claim: &(PublicKey, String)) {
+    let mut state = scopes.state.lock().unwrap();
+    let reference = state.claims[claim].record.scope_ref.clone();
+    state.routes.push(ClaimRoute {
+        peer,
+        module: "stub".into(),
+        surface: CallSurfaceKind::Tool,
+        watch: false,
+        selector: Some(ScopeSelector::new(
+            scopes.owner.clone(),
+            &reference,
+            Some(1),
+        )),
+        identity: subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+        activity: ClaimActivity::new(tokio::time::Instant::now()),
+        closed_at: None,
+        close_task: None,
+    });
+}
+
+/// A placement waiting for its own eviction looks again on every wake. Here
+/// it could not clean up an uncertain claim at first because another change
+/// held control; once control is free, the cleanup frees a slot and the call
+/// is placed without waiting out the eviction's close grace.
+#[tokio::test(start_paused = true)]
+async fn booked_placement_cleans_up_and_replans_on_every_wake() {
+    let (scopes, control, _dispatch, mut harness, directory, provider) =
+        eviction_test_manager("booked-placement-replans").await;
+    let peer = seed_scope_test_peer(&scopes, &directory);
+    seed_scope_test_base(&scopes, &control, peer, Some(provider.clone())).await;
+    let idle = seed_scope_test_claim(&scopes, &control, peer, "idle", Some(provider.clone())).await;
+    open_claim_route(&scopes, peer, &idle);
+    let lost = (peer, "lost".to_string());
+    scopes.state.lock().unwrap().uncertain_claims.insert(
+        lost.clone(),
+        ScopeRecord::new("claim:lost", 1, ScopeKind::Federated),
+    );
+    let held = scopes.control.lock().await;
+    let call = tokio::spawn({
+        let scopes = Arc::clone(&scopes);
+        async move { place_agent_call(&scopes, peer, "new", 2).await.map(drop) }
+    });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while scopes.state.lock().unwrap().evictions.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the call books an eviction of the idle claim");
+    drop(held);
+    scopes.route_changed.notify_waiters();
+    let placed = tokio::time::timeout(Duration::from_secs(5), call).await;
+    assert!(
+        matches!(placed, Ok(Ok(Ok(())))),
+        "the cleaned-up slot must place the call before the eviction finishes"
+    );
+    {
+        let state = scopes.state.lock().unwrap();
+        assert!(!state.uncertain_claims.contains_key(&lost));
+        assert!(
+            state.claims.contains_key(&idle),
+            "the eviction is still draining"
+        );
+        assert_eq!(state.peer_claim_count(peer), 2);
+    }
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}

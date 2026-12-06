@@ -1509,9 +1509,13 @@ impl FederatedScopes {
             .evictions
             .iter()
             .position(|slot| slot.waiter.ptr_eq(&owner));
+        // This call's own eviction is still running. Room may have been
+        // freed elsewhere meanwhile (an uncertain claim cleaned up, another
+        // claim ended), so the budget is checked again below, not assumed.
+        let mut own_running = false;
         if let Some(index) = owned {
             match state.evictions[index].completed {
-                None => return Ok(Some(Placement::Wait)),
+                None => own_running = true,
                 Some(false) => {
                     state.evictions.swap_remove(index);
                     return Err("fed_busy");
@@ -1547,10 +1551,19 @@ impl FederatedScopes {
         if !peer_full && !stack_full {
             if controlled {
                 if let Some(index) = owned {
-                    state.evictions.swap_remove(index);
+                    if own_running {
+                        // Room was found without this eviction. It keeps
+                        // running, unowned, for the next call that needs it.
+                        state.evictions[index].waiter = Weak::new();
+                    } else {
+                        state.evictions.swap_remove(index);
+                    }
                 }
             }
             return Ok(None);
+        }
+        if own_running {
+            return Ok(Some(Placement::Wait));
         }
         if let Some(index) = owned {
             // A lowered cap can require more than one end before creation.
@@ -1830,23 +1843,18 @@ impl FederatedScopes {
             changed.as_mut().enable();
             if waiter.booked.load(Ordering::Relaxed) {
                 let owner = Arc::downgrade(&waiter);
-                let completion = self
+                let failed = self
                     .lock_state()
                     .map_err(|_| "fed_busy")?
                     .evictions
                     .iter()
-                    .find(|slot| slot.waiter.ptr_eq(&owner))
-                    .map(|slot| slot.completed);
-                match completion {
-                    Some(None) => {
-                        order = None;
-                        changed.await;
-                        continue;
-                    }
-                    // Report the failed end to the call waiting for it;
-                    // a later placement or reconcile can retry cleanup.
-                    Some(Some(false)) => return Err("fed_busy"),
-                    _ => {}
+                    .any(|slot| slot.waiter.ptr_eq(&owner) && slot.completed == Some(false));
+                // Report the failed end to the call waiting for it; a later
+                // placement or reconcile can retry cleanup. While the end is
+                // still running, clean up and plan again like any other
+                // pass: room may have appeared elsewhere.
+                if failed {
+                    return Err("fed_busy");
                 }
             }
             let now = tokio::time::Instant::now();
