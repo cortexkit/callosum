@@ -56,7 +56,7 @@ async fn ordinary_claim_scopes_share_budget_and_keep_legacy_fallback() {
     let peer = seed_scope_test_peer(&scopes, &directory);
     scopes.providers.write().unwrap().insert(
         "stub".into(),
-        Some(Principal::Reserved {
+        opted_in(Principal::Reserved {
             module_id: "stub".into(),
         }),
     );
@@ -146,6 +146,15 @@ async fn ordinary_claim_scopes_share_budget_and_keep_legacy_fallback() {
     drop(scopes);
     harness.shutdown().await;
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+fn opted_in(principal: Principal) -> crate::subc::FederatedProviderRegistration {
+    crate::subc::FederatedProviderRegistration {
+        declares_federated: true,
+        principal: Some(principal),
+        incarnation: None,
+        spawn: None,
+    }
 }
 
 fn attributes() -> FederatedAttributes {
@@ -514,9 +523,9 @@ async fn claims_route_credit_counts_binding_and_draining_until_provider_close_bo
         "draining routes keep their credit"
     );
     tokio::time::advance(Duration::from_secs(29)).await;
-    assert!(!release_after_close(now));
+    assert!(!release_after_close(tokio::time::Instant::now(), now));
     tokio::time::advance(Duration::from_secs(1)).await;
-    assert!(release_after_close(now));
+    assert!(release_after_close(tokio::time::Instant::now(), now));
 }
 
 #[tokio::test(start_paused = true)]
@@ -677,7 +686,9 @@ async fn scope_test_manager(
         dispatch: Weak::new(),
         windows: Arc::default(),
         route_changed: Arc::default(),
+        shutdown: CancellationToken::new(),
         catalog,
+        roster_reads: AtomicU64::new(0),
         state: StdMutex::new(ScopeState::default()),
         control: Mutex::new(()),
     });
@@ -697,7 +708,7 @@ async fn nondeclaring_provider_does_not_consult_pairing_base_or_class() {
         .is_none());
     scopes.providers.write().unwrap().insert(
         "declaring-probe".into(),
-        Some(Principal::Reserved {
+        opted_in(Principal::Reserved {
             module_id: "declaring-probe".into(),
         }),
     );
@@ -708,6 +719,183 @@ async fn nondeclaring_provider_does_not_consult_pairing_base_or_class() {
             .is_err(),
         "declaring providers still require a current pairing and base"
     );
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn candidate_only_updates_do_not_read_scope_roster_but_renames_and_revocations_do() {
+    let (mut scopes, mut harness, directory) = scope_test_manager("scope-registry-refresh").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    Arc::get_mut(&mut scopes).unwrap().handle = control;
+    let key = seed_scope_test_peer(&scopes, &directory);
+    let keypair = Arc::new(DeviceKeypair::generate().unwrap());
+    let mut profile = Profile::parse(
+        &serde_json::json!({"peers": [{"name":"peer","public_key_hex":key.to_hex(),"bind_identity":{"session":"fed"}}]}).to_string(),
+        keypair.public(),
+    ).unwrap();
+    let peer = profile.peers.pop().unwrap();
+    let shared = Arc::new(Shared::for_test(
+        keypair,
+        profile,
+        Arc::clone(&scopes.store),
+        &directory,
+    ));
+    shared
+        .dispatch
+        .federated_scopes
+        .set(Arc::clone(&scopes))
+        .ok()
+        .unwrap();
+    let runtime = RendezvousRuntime::new(
+        Arc::clone(&shared),
+        AcceptRouter::new(Arc::clone(&scopes.store)),
+    );
+    let peer_runtime = runtime.add_peer_runtime(peer, PeerOrigin::RendezvousDiscovered);
+    let mut row = RegistryRow {
+        x25519_pubkey_hex: key.to_hex(),
+        ed25519_pubkey_hex: "22".repeat(32),
+        name: "peer".into(),
+        platform: "test".into(),
+        capabilities: vec![],
+        candidates: vec![Candidate {
+            kind: CandidateKind::Public,
+            provenance: CandidateProvenance::SelfReported,
+            addr: Some("8.8.8.9:7841".into()),
+            generation: 1.into(),
+            observed_at_ms: 10.into(),
+            expires_at_ms: 100_000.into(),
+        }],
+        last_seen_ms: 1.into(),
+        online: true,
+        reenrolled_after_tombstone: false,
+        enrollment_id: String::new(),
+        supersession_generation: None,
+    };
+    let reads = || scopes.roster_reads.load(Ordering::SeqCst);
+    runtime.notify_registry_row(&row).await;
+    let before = reads();
+    assert!(before > 0);
+    row.candidates[0].expires_at_ms = 200_000.into();
+    runtime.notify_registry_row(&row).await;
+    row.candidates[0].addr = Some("8.8.8.10:7841".into());
+    runtime.notify_registry_row(&row).await;
+    assert_eq!(
+        reads(),
+        before,
+        "candidate-only notifications must not rescan the scope roster"
+    );
+    row.name = "renamed peer".into();
+    assert!(runtime.apply_registry_snapshot(&[row.clone()], 2).await);
+    runtime.notify_registry_row(&row).await;
+    assert_eq!(
+        reads(),
+        before + 1,
+        "a snapshot must not hide a rename from reconciliation"
+    );
+    let base_name = scopes.state.lock().unwrap().bases[&key]
+        .record
+        .attributes
+        .federated
+        .as_ref()
+        .unwrap()
+        .peer_name
+        .clone();
+    assert_eq!(base_name, "renamed peer");
+    runtime
+        .apply_tombstone(&LocalTombstoneRecord {
+            x25519_pubkey_hex: key.to_hex(),
+            enrollment_id: "old".into(),
+            generation: 3.into(),
+            supersession_generation: None,
+            issued_at_ms: 3.into(),
+        })
+        .await;
+    assert_eq!(reads(), before + 2, "revocation must still rescan");
+    assert!(!scopes.state.lock().unwrap().bases.contains_key(&key));
+    drop((peer_runtime, runtime, shared, scopes));
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn provider_opt_in_change_after_placement_does_not_dispatch() {
+    use crate::forwarder::{DispatchOutcome, LocalDispatch};
+
+    let (mut scopes, mut harness, directory) =
+        scope_test_manager("provider-placement-change").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    let shared = ConsumerDispatchShared::disconnected();
+    let manager = Arc::get_mut(&mut scopes).unwrap();
+    manager.handle = control.clone();
+    manager.dispatch = Arc::downgrade(&shared);
+    let provider = Principal::Reserved {
+        module_id: "stub".into(),
+    };
+    let key = seed_scope_test_peer(&scopes, &directory);
+    seed_scope_test_base(&scopes, &control, key, Some(provider.clone())).await;
+    shared
+        .federated_scopes
+        .set(Arc::clone(&scopes))
+        .ok()
+        .unwrap();
+    shared.set_scripted_outcome(DispatchOutcome::Response {
+        body: b"ok".to_vec(),
+        binary: false,
+    });
+    let dispatch = crate::subc::PeerDispatch::new(
+        Arc::clone(&shared),
+        subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+    )
+    .with_federated_peer(key);
+    let claim = serde_json::json!({"kind":"agent","agent_id":"sage"});
+    let effect = fed_core::frame::EffectRef {
+        incarnation: uuid::Uuid::nil().to_string(),
+        seq: 1,
+    };
+    let mut stale_results = Vec::new();
+    for (before, after) in [(true, false), (false, true), (true, true), (false, false)] {
+        let set_registration = |enabled, spawn| {
+            let mut providers = scopes.providers.write().unwrap();
+            providers.insert(
+                "stub".into(),
+                crate::subc::FederatedProviderRegistration {
+                    declares_federated: enabled,
+                    principal: enabled.then(|| provider.clone()),
+                    incarnation: Some("fixture-daemon".into()),
+                    spawn: Some(spawn),
+                },
+            );
+        };
+        set_registration(before, 1);
+        let placed = dispatch
+            .prepare_claim("stub", CallSurfaceKind::Tool, Some(&claim), None, 2, 1)
+            .await
+            .unwrap();
+        assert_eq!(placed.selector.is_some(), before);
+        set_registration(after, 2);
+        let outcome = dispatch
+            .call_prepared(
+                &effect,
+                "stub",
+                "read",
+                CallSurfaceKind::Tool,
+                br#"{"name":"read","arguments":{}}"#.to_vec(),
+                false,
+                placed,
+            )
+            .await;
+        stale_results.push(matches!(outcome, DispatchOutcome::NotDispatched(_, None)));
+    }
+    assert_eq!(
+        stale_results,
+        [true, true, true, true],
+        "both opt-in directions and same-state provider restarts need a local never-sent proof"
+    );
+    assert_eq!(shared.dispatched_calls(), 0);
+    drop(dispatch);
+    drop(shared);
     drop(scopes);
     harness.shutdown().await;
     std::fs::remove_dir_all(directory).unwrap();
@@ -1212,7 +1400,7 @@ async fn claims_display_names_reuse_identity_scope_and_reach_provider_stamp() {
     let peer = seed_scope_test_peer(&scopes, &directory);
     scopes.providers.write().unwrap().insert(
         "stub".into(),
-        Some(Principal::Reserved {
+        opted_in(Principal::Reserved {
             module_id: "stub".into(),
         }),
     );
@@ -1267,6 +1455,90 @@ async fn claims_display_names_reuse_identity_scope_and_reach_provider_stamp() {
 }
 
 #[tokio::test]
+async fn later_valid_display_names_update_the_same_claim() {
+    let (mut scopes, mut harness, directory) = scope_test_manager("claim-display-refresh").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    Arc::get_mut(&mut scopes).unwrap().handle = control.clone();
+    let peer = seed_scope_test_peer(&scopes, &directory);
+    let provider = Principal::Reserved {
+        module_id: "stub".into(),
+    };
+    scopes
+        .providers
+        .write()
+        .unwrap()
+        .insert("stub".into(), opted_in(provider.clone()));
+    seed_scope_test_base(&scopes, &control, peer, None).await;
+    let key = seed_scope_test_claim(&scopes, &control, peer, "sage", Some(provider)).await;
+    let original = scopes.state.lock().unwrap().claims[&key].record.clone();
+    let reference = &original.scope_ref;
+    for (incoming, expected) in [
+        (Some("Sage"), "Sage"),
+        (Some("New name"), "New name"),
+        (None, "New name"),
+    ] {
+        let mut claim = serde_json::json!({"kind":"agent","agent_id":"sage"});
+        if let Some(name) = incoming {
+            claim["agent_name"] = name.into();
+        }
+        let prepared = scopes
+            .prepare_claim(
+                peer,
+                "stub",
+                CallSurfaceKind::Tool,
+                subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+                Some(&claim),
+                None,
+                2,
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(&prepared.selector.as_ref().unwrap().scope_ref, reference);
+        let live = control.live.lock().unwrap();
+        let stamp = live[reference].attributes.federated.as_ref().unwrap();
+        assert_eq!(
+            serde_json::to_value(&stamp.remote_claim).unwrap()["agent_name"],
+            expected
+        );
+    }
+    assert_eq!(scopes.state.lock().unwrap().claims.len(), 1);
+    {
+        let sent = control.calls.lock().unwrap();
+        assert_eq!(
+            sent.len(),
+            2,
+            "only the two new labels require a scope.apply"
+        );
+        let old_attributes = original.attributes.federated.as_ref().unwrap();
+        for call in &*sent {
+            assert!(call.end.is_empty());
+            let [record] = call.upsert.as_slice() else {
+                panic!("expected one claim upsert")
+            };
+            let mut unchanged = record.clone();
+            let facts = unchanged.attributes.federated.as_mut().unwrap();
+            assert_eq!(
+                facts.peer_name, old_attributes.peer_name,
+                "a same-epoch label refresh must not rename the peer"
+            );
+            assert_eq!(
+                serde_json::to_value(&facts.remote_claim).unwrap()["agent_id"],
+                "sage"
+            );
+            facts.remote_claim = old_attributes.remote_claim.clone();
+            assert_eq!(
+                unchanged, original,
+                "only the claim label can change at this epoch"
+            );
+        }
+    }
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
 async fn call_origin_placement_keys_claim_and_project_and_stamps_provider_facts() {
     use serde_json::json;
     let (mut scopes, mut harness, directory) = scope_test_manager("call-origin-placement").await;
@@ -1275,7 +1547,7 @@ async fn call_origin_placement_keys_claim_and_project_and_stamps_provider_facts(
     let peer = seed_scope_test_peer(&scopes, &directory);
     scopes.providers.write().unwrap().insert(
         "stub".into(),
-        Some(Principal::Reserved {
+        opted_in(Principal::Reserved {
             module_id: "stub".into(),
         }),
     );
@@ -1393,7 +1665,7 @@ async fn federated_claim_regression_carrier_is_only_on_the_selected_claim_scope(
         .providers
         .write()
         .unwrap()
-        .insert("stub".into(), Some(provider.clone()));
+        .insert("stub".into(), opted_in(provider.clone()));
     seed_scope_test_base(&scopes, &control, peer, None).await;
     let key = seed_scope_test_claim(&scopes, &control, peer, "sage", Some(provider)).await;
     let prepared = scopes
@@ -1440,7 +1712,7 @@ async fn federated_claim_regression_lost_creation_reply_is_ended_and_not_untrack
         .providers
         .write()
         .unwrap()
-        .insert("stub".into(), Some(provider.clone()));
+        .insert("stub".into(), opted_in(provider.clone()));
     seed_scope_test_base(&scopes, &control, peer, Some(provider)).await;
     control.lose_reply.lock().unwrap().push_back(true);
     let result = scopes
@@ -1571,7 +1843,7 @@ async fn federated_claim_regression_lowered_peer_budget_evicts_down_to_the_cap()
         .providers
         .write()
         .unwrap()
-        .insert("stub".into(), Some(provider.clone()));
+        .insert("stub".into(), opted_in(provider.clone()));
     seed_scope_test_base(&scopes, &control, peer, Some(provider.clone())).await;
     for index in 0..4 {
         seed_scope_test_claim(
@@ -1690,7 +1962,7 @@ async fn federated_claim_regression_failed_cleanup_keeps_the_ref_budgeted_until_
         .providers
         .write()
         .unwrap()
-        .insert("stub".into(), Some(provider.clone()));
+        .insert("stub".into(), opted_in(provider.clone()));
     seed_scope_test_base(&scopes, &control, peer, Some(provider)).await;
     *control.fail_before_apply.lock().unwrap() = [false, true, true].into();
     control.lose_reply.lock().unwrap().push_back(true);
@@ -1908,6 +2180,101 @@ async fn ended_claim_scope_forgets_its_route_build_class_records() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn expired_routes_forget_build_classes_without_ending_the_scope() {
+    let (mut scopes, mut harness, directory) = scope_test_manager("route-build-class-expiry").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    let dispatch = ConsumerDispatchShared::disconnected();
+    let manager = Arc::get_mut(&mut scopes).unwrap();
+    manager.handle = control.clone();
+    manager.dispatch = Arc::downgrade(&dispatch);
+    let peer = seed_scope_test_peer(&scopes, &directory);
+    seed_scope_test_base(&scopes, &control, peer, None).await;
+    let base = {
+        let state = scopes.state.lock().unwrap();
+        let record = &state.bases[&peer].record;
+        ScopeSelector::new(
+            scopes.owner.clone(),
+            &record.scope_ref,
+            Some(record.scope_epoch),
+        )
+    };
+    let identity = subc_protocol::BindIdentity::new("fed-computer:peer", "fed");
+    for (module, selector) in [("scoped", Some(base)), ("legacy", None)] {
+        let target = subc_protocol::RouteTarget::ToolProvider {
+            module_id: module.into(),
+        };
+        dispatch
+            .rebind_route_for_build_class(&target, &identity, selector.as_ref())
+            .await;
+        scopes
+            .bind_route(
+                peer,
+                module,
+                CallSurfaceKind::Tool,
+                identity.clone(),
+                selector.clone(),
+                false,
+            )
+            .await
+            .unwrap();
+        let close = {
+            let mut state = scopes.state.lock().unwrap();
+            scopes
+                .close_matching_routes(&mut state, |route| route.module == module)
+                .unwrap();
+            state.routes[0].close_task.clone().unwrap()
+        };
+        assert!(close.wait().await.closed);
+        assert_eq!(
+            dispatch.route_build_class_count(),
+            1,
+            "memo is kept until the credit expires"
+        );
+        if selector.is_some() {
+            let reopened = scopes
+                .bind_route(
+                    peer,
+                    module,
+                    CallSurfaceKind::Tool,
+                    identity.clone(),
+                    selector,
+                    false,
+                )
+                .await
+                .unwrap();
+            tokio::time::advance(PROVIDER_ROUTE_CLOSE_GRACE).await;
+            let close = {
+                let mut state = scopes.state.lock().unwrap();
+                scopes.close_matching_routes(&mut state, |_| false).unwrap();
+                assert_eq!(state.routes.len(), 1, "only the new route keeps its credit");
+                assert_eq!(
+                    dispatch.route_build_class_count(),
+                    1,
+                    "the reopened route still uses the memo"
+                );
+                drop(reopened);
+                scopes.close_matching_routes(&mut state, |_| true).unwrap();
+                state.routes[0].close_task.clone().unwrap()
+            };
+            assert!(close.wait().await.closed);
+        }
+        tokio::time::advance(PROVIDER_ROUTE_CLOSE_GRACE).await;
+        let mut state = scopes.state.lock().unwrap();
+        scopes.close_matching_routes(&mut state, |_| false).unwrap();
+        assert!(state.routes.is_empty());
+        assert!(state.bases.contains_key(&peer));
+        assert_eq!(
+            dispatch.route_build_class_count(),
+            0,
+            "expired {module} route left a build-class memo"
+        );
+    }
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 /// Evicting one peer's idle claim waits out its route's close grace. That wait
 /// must not hold the scope state every peer's dispatch shares.
 #[tokio::test(start_paused = true)]
@@ -1925,7 +2292,7 @@ async fn claim_eviction_grace_does_not_stall_another_peers_installed_claim() {
         .providers
         .write()
         .unwrap()
-        .insert("stub".into(), Some(provider.clone()));
+        .insert("stub".into(), opted_in(provider.clone()));
     let evicting = seed_scope_test_peer(&scopes, &directory);
     let other = seed_scope_test_peer(&scopes, &directory);
     for peer in [evicting, other] {
@@ -2027,6 +2394,170 @@ async fn claim_eviction_grace_does_not_stall_another_peers_installed_claim() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn forwarder_placement_timeout_does_not_cancel_or_multiply_evictions() {
+    use crate::forwarder::{Forwarder, InboundCall, RingAdmission};
+
+    let (mut scopes, mut harness, directory) =
+        scope_test_manager("eviction-placement-timeout").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    let shared = ConsumerDispatchShared::disconnected();
+    let manager = Arc::get_mut(&mut scopes).unwrap();
+    manager.handle = control.clone();
+    manager.dispatch = Arc::downgrade(&shared);
+    let provider = Principal::Reserved {
+        module_id: "stub".into(),
+    };
+    manager
+        .providers
+        .write()
+        .unwrap()
+        .insert("stub".into(), opted_in(provider.clone()));
+    let key = seed_scope_test_peer(&scopes, &directory);
+    seed_scope_test_base(&scopes, &control, key, Some(provider.clone())).await;
+    let identity = subc_protocol::BindIdentity::new("fed-computer:peer", "fed");
+    for agent in ["first", "second"] {
+        let claim_key =
+            seed_scope_test_claim(&scopes, &control, key, agent, Some(provider.clone())).await;
+        let selector = ScopeSelector::new(
+            scopes.owner.clone(),
+            &scopes.state.lock().unwrap().claims[&claim_key]
+                .record
+                .scope_ref,
+            Some(1),
+        );
+        scopes
+            .bind_route(
+                key,
+                "stub",
+                CallSurfaceKind::Tool,
+                identity.clone(),
+                Some(selector),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    shared
+        .federated_scopes
+        .set(Arc::clone(&scopes))
+        .ok()
+        .unwrap();
+    shared.set_scripted_outcome(crate::forwarder::DispatchOutcome::Response {
+        body: b"ok".to_vec(),
+        binary: false,
+    });
+    let dispatch = Arc::new(
+        crate::subc::PeerDispatch::new(Arc::clone(&shared), identity).with_federated_peer(key),
+    );
+    let profile = Profile::parse(
+        &serde_json::json!({"expose_profiles": {"test": {"expose": [{"module":"stub","tool":"read"}]}},
+            "peers": [{"name":"peer","public_key_hex":key.to_hex(),"max_in_flight":2,
+                "expose_profile":"test","bind_identity":{"session":"fed"}}]}).to_string(),
+        DeviceKeypair::generate().unwrap().public(),
+    ).unwrap();
+    let peer = &profile.peers[0];
+    let (out, mut replies) = mpsc::channel(8);
+    let forwarder = Forwarder::new(
+        dispatch,
+        Arc::new(RingAdmission::new()),
+        Arc::clone(&scopes.store),
+        key.fingerprint(),
+        2,
+        Duration::from_secs(30),
+        false,
+        u64::MAX,
+        out,
+    );
+    let call = |seq| InboundCall {
+        effect: fed_core::frame::EffectRef {
+            incarnation: uuid::Uuid::nil().to_string(),
+            seq,
+        },
+        on_behalf_of: Some(serde_json::json!({"kind":"agent","agent_id":"new"})),
+        origin: None,
+        peer_call_origin_v1: false,
+        module: "stub".into(),
+        surface: fed_core::frame::CallSurface::Tool,
+        mutating: None,
+        confirmed_watermark: None,
+        peer_mgmt_v1: false,
+        authority_snapshot: DispatchAuthoritySnapshot {
+            device_class: Some(DeviceClass::Computer),
+            effective_verified: true,
+            static_expose: peer.expose.clone().into(),
+            org_grant_exposure: None,
+            exposure_indeterminate: false,
+            session_generation: 1,
+            authority_generation: 0,
+            capability_generation: 0,
+            local_membership_generation: 0,
+            exposure_provenance: crate::store::ExposureProvenance::Local,
+            exposure_generation: 0,
+            unavailable_modules: Default::default(),
+            declared_grants: None,
+            device_access_pending: false,
+            device_enabled: None,
+        },
+        deadline_ms: 60_000,
+        framed: false,
+        body: br#"{"name":"read","arguments":{}}"#.to_vec(),
+    };
+    for seq in 1..=3 {
+        let answer = forwarder
+            .on_session_call_at(peer, call(seq), tokio::time::Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&answer.body).unwrap()["code"],
+            "fed_busy"
+        );
+    }
+    assert_eq!(
+        scopes
+            .state
+            .lock()
+            .unwrap()
+            .routes
+            .iter()
+            .filter(|route| route.close_task.is_some())
+            .count(),
+        1,
+        "retries must not close more claims during the first victim's grace"
+    );
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let changed = scopes.route_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if scopes.state.lock().unwrap().peer_claim_count(key) == 1 {
+                break;
+            }
+            changed.await;
+        }
+    })
+    .await
+    .expect("eviction completes without another live waiter");
+    assert!(forwarder
+        .on_session_call_at(peer, call(4), tokio::time::Instant::now())
+        .await
+        .is_none());
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(30), replies.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .kind,
+        "response"
+    );
+    assert_eq!(shared.dispatched_calls(), 1);
+    drop(forwarder);
+    drop(shared);
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 /// A daemon `scope.apply` that has not answered must not hold another
 /// device's call. Creating one computer's claim scope waits on the daemon;
 /// a phone's call on its own installed base scope needs no scope change and
@@ -2045,7 +2576,7 @@ async fn parked_scope_apply_does_not_hold_another_devices_unrelated_call() {
         .providers
         .write()
         .unwrap()
-        .insert("stub".into(), Some(provider.clone()));
+        .insert("stub".into(), opted_in(provider.clone()));
     seed_scope_test_base(&scopes, &control, computer, Some(provider.clone())).await;
     seed_scope_test_base(&scopes, &control, phone, Some(provider)).await;
     let phone_base = control
@@ -2141,7 +2672,7 @@ async fn over_budget_peer_with_idle_claim(
         .providers
         .write()
         .unwrap()
-        .insert("stub".into(), Some(provider.clone()));
+        .insert("stub".into(), opted_in(provider.clone()));
     let peer = seed_scope_test_peer(scopes, directory);
     seed_scope_test_base(scopes, control, peer, Some(provider.clone())).await;
     let idle = seed_scope_test_claim(scopes, control, peer, "idle", Some(provider)).await;
@@ -2312,7 +2843,7 @@ async fn an_eviction_end_with_an_unknown_outcome_keeps_the_claim_unusable_until_
         .providers
         .write()
         .unwrap()
-        .insert("stub".into(), Some(provider.clone()));
+        .insert("stub".into(), opted_in(provider.clone()));
     let peer = seed_scope_test_peer(&scopes, &directory);
     seed_scope_test_base(&scopes, &control, peer, Some(provider.clone())).await;
     let old = seed_scope_test_claim(&scopes, &control, peer, "old", Some(provider)).await;

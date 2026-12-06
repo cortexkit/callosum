@@ -10,7 +10,7 @@
 //!   `SubcConsumer` with the profile-authored BindIdentity (§8.4).
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::Path,
     sync::Arc,
     time::Duration,
@@ -145,7 +145,7 @@ pub struct CatalogClient {
     stream: Mutex<Option<TcpStream>>,
     next_corr: std::sync::atomic::AtomicU64,
     pub(crate) federated_providers:
-        Arc<std::sync::RwLock<HashMap<String, Option<subc_protocol::Principal>>>>,
+        Arc<std::sync::RwLock<HashMap<String, FederatedProviderRegistration>>>,
     call_origin_daemon: std::sync::atomic::AtomicBool,
     probe_scope_capabilities: std::sync::atomic::AtomicBool,
     daemon_version: std::sync::RwLock<Option<String>>,
@@ -694,7 +694,7 @@ impl CatalogClient {
         *self
             .federated_providers
             .write()
-            .unwrap_or_else(|p| p.into_inner()) = federated_provider_principals(&modules);
+            .unwrap_or_else(|p| p.into_inner()) = federated_provider_registrations(&modules);
         let mut operation_metadata = BTreeMap::new();
         let modules = modules
             .into_iter()
@@ -882,7 +882,6 @@ impl CatalogClient {
         control_timeout: Duration,
         connector: impl std::future::Future<Output = Result<TcpStream, CatalogClientError>>,
     ) -> Result<bool, CatalogClientError> {
-        self.record_scope_capabilities(&[]);
         let capabilities = self
             .server_capabilities_with_connector(control_timeout, connector)
             .await?;
@@ -907,14 +906,14 @@ impl CatalogClient {
         {
             return self.connect().await;
         }
-        self.record_scope_capabilities(&[]);
         let mut stream = self.connect().await?;
         match timeout(CONTROL_TIMEOUT, self.server_capabilities(&mut stream)).await {
             Ok(Ok(capabilities)) => {
                 self.record_scope_capabilities(&capabilities);
                 Ok(stream)
             }
-            // A legacy or unresponsive describe endpoint must not disable catalog.list.
+            // A failed probe isn't a confirmed change in scope support. Keep the
+            // last answer and allow catalog.list on a fresh socket.
             _ => self.connect().await,
         }
     }
@@ -986,26 +985,37 @@ impl CatalogClient {
     }
 }
 
-fn federated_provider_principals(
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FederatedProviderRegistration {
+    pub(crate) declares_federated: bool,
+    pub(crate) principal: Option<subc_protocol::Principal>,
+    pub(crate) incarnation: Option<String>,
+    pub(crate) spawn: Option<u64>,
+}
+
+fn federated_provider_registrations(
     entries: &[CatalogEntry],
-) -> HashMap<String, Option<subc_protocol::Principal>> {
+) -> HashMap<String, FederatedProviderRegistration> {
     entries
         .iter()
-        .filter(|entry| {
-            entry.capabilities.as_ref().is_some_and(|caps| {
+        .map(|entry| {
+            let declares_federated = entry.capabilities.as_ref().is_some_and(|caps| {
                 caps.provides
                     .iter()
                     .any(|cap| cap == subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY)
-            })
-        })
-        .map(|entry| {
+            });
             (
                 entry.module_id.clone(),
-                entry
-                    .nonce_verified
-                    .then(|| subc_protocol::Principal::Reserved {
-                        module_id: entry.module_id.clone(),
+                FederatedProviderRegistration {
+                    declares_federated,
+                    principal: (declares_federated && entry.nonce_verified).then(|| {
+                        subc_protocol::Principal::Reserved {
+                            module_id: entry.module_id.clone(),
+                        }
                     }),
+                    incarnation: entry.incarnation.clone(),
+                    spawn: entry.spawn,
+                },
             )
         })
         .collect()
@@ -1743,7 +1753,7 @@ fn is_route_ending_notice(op: &str) -> bool {
 /// managed-route key over the same route, which carries the same fields
 /// (plus the process-constant project root) but not the class.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct RouteBuildClassKey {
+pub(crate) struct RouteBuildClassKey {
     harness: String,
     session: String,
     target: String,
@@ -1752,6 +1762,40 @@ struct RouteBuildClassKey {
     /// selector so [`ConsumerDispatchShared::forget_route_build_classes`] can
     /// tell which entries belong to a scope that has ended.
     scope_epoch: Option<(String, Option<u64>)>,
+}
+
+impl RouteBuildClassKey {
+    fn new(
+        target: &RouteTarget,
+        identity: &BindIdentity,
+        scope: Option<&subc_protocol::scope::ScopeSelector>,
+    ) -> Self {
+        Self {
+            harness: identity.harness.clone(),
+            session: identity.session.clone(),
+            target: route_target_label(target),
+            scope: scope
+                .map(|scope| serde_json::to_string(scope).expect("scope selector serializes")),
+            scope_epoch: scope.map(|scope| (scope.scope_ref.clone(), scope.scope_epoch)),
+        }
+    }
+
+    pub(crate) fn for_provider(
+        module: &str,
+        surface: CallSurfaceKind,
+        identity: &BindIdentity,
+        scope: Option<&subc_protocol::scope::ScopeSelector>,
+    ) -> Self {
+        let target = match surface {
+            CallSurfaceKind::Tool => RouteTarget::ToolProvider {
+                module_id: module.into(),
+            },
+            CallSurfaceKind::Management => RouteTarget::ManagementSurface {
+                module_id: module.into(),
+            },
+        };
+        Self::new(&target, identity, scope)
+    }
 }
 
 /// The managed-route label of one call target, so calls and watches to the
@@ -1949,14 +1993,7 @@ impl ConsumerDispatchShared {
         identity: &BindIdentity,
         scope: Option<&subc_protocol::scope::ScopeSelector>,
     ) {
-        let key = RouteBuildClassKey {
-            harness: identity.harness.clone(),
-            session: identity.session.clone(),
-            target: route_target_label(target),
-            scope: scope
-                .map(|scope| serde_json::to_string(scope).expect("scope selector serializes")),
-            scope_epoch: scope.map(|scope| (scope.scope_ref.clone(), scope.scope_epoch)),
-        };
+        let key = RouteBuildClassKey::new(target, identity, scope);
         loop {
             let (closing, previous, start) = {
                 let mut classes = self
@@ -2024,8 +2061,8 @@ impl ConsumerDispatchShared {
     /// device's base scope gets a new epoch, so a record whose scope ended can never be
     /// looked up again; without this the map would grow by one entry per
     /// claim scope for the life of the process. `live` answers whether a
-    /// scope reference at an epoch is still current. Unscoped routes are
-    /// kept: their keys are bounded by the sessions and modules in use.
+    /// scope reference at an epoch is still current. Unscoped routes instead
+    /// lose their build-class record when no open or draining channel uses the bind key.
     pub(crate) fn forget_route_build_classes(&self, live: impl Fn(&str, Option<u64>) -> bool) {
         self.route_build_classes
             .lock()
@@ -2035,6 +2072,36 @@ impl ConsumerDispatchShared {
                     .as_ref()
                     .is_none_or(|(scope_ref, epoch)| live(scope_ref, *epoch))
             });
+    }
+
+    /// Forget a bind's class once no open or draining channel uses its key.
+    /// A class change may already be closing that same bind: return its task
+    /// so the channel still counts against its route limit until the close
+    /// returns and the provider has had time to receive its GOODBYE.
+    pub(crate) fn forget_expired_route_build_classes(
+        &self,
+        expired: HashSet<RouteBuildClassKey>,
+        retained: &HashSet<RouteBuildClassKey>,
+    ) -> HashMap<RouteBuildClassKey, Arc<RouteCloseTask>> {
+        let mut classes = self
+            .route_build_classes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut closing = HashMap::new();
+        for key in expired {
+            if retained.contains(&key) {
+                continue;
+            }
+            match classes.get(&key).and_then(|state| state.closing.as_ref()) {
+                Some(task) if !task.is_finished() => {
+                    closing.insert(key, Arc::clone(task));
+                }
+                _ => {
+                    classes.remove(&key);
+                }
+            }
+        }
+        closing
     }
 
     #[cfg(test)]
@@ -3322,6 +3389,25 @@ impl LocalDispatch for PeerDispatch {
             finish!(operations.serve(&name, &body).await);
         }
         let declaration_fence = prepared.declaration_fence.take();
+        let provider_registration = prepared.provider_registration.take();
+        macro_rules! check_prepared_provider {
+            () => {
+                if let Some(expected) = &provider_registration {
+                    let current = self
+                        .inner
+                        .federated_scopes
+                        .get()
+                        .and_then(|scopes| scopes.provider_registration(module).ok());
+                    if current.as_ref() != Some(expected) {
+                        finish!(DispatchOutcome::NotDispatched(
+                            "provider registration changed after scope placement".into(),
+                            None
+                        ));
+                    }
+                }
+            };
+        }
+        check_prepared_provider!();
         let target = match surface {
             CallSurfaceKind::Tool => RouteTarget::ToolProvider {
                 module_id: module.to_string(),
@@ -3330,9 +3416,9 @@ impl LocalDispatch for PeerDispatch {
                 module_id: module.to_string(),
             },
         };
-        let scope_selector = match prepared.selector.clone() {
-            Some(selector) => Some(selector),
-            None => match timings
+        let scope_selector = match (prepared.selector.clone(), provider_registration.is_some()) {
+            (selector, true) | (selector @ Some(_), false) => selector,
+            (None, false) => match timings
                 .measure(
                     PeerDispatchStage::Scope,
                     self.prepare_federated_scope_selector(module),
@@ -3371,6 +3457,7 @@ impl LocalDispatch for PeerDispatch {
             ),
             _ => None,
         };
+        check_prepared_provider!();
         let mut route_lease = match (self.federated_peer, self.inner.federated_scopes.get()) {
             (Some(peer), Some(scopes)) => match timings
                 .measure(
@@ -3421,6 +3508,8 @@ impl LocalDispatch for PeerDispatch {
                 .unwrap_or(opts.timeout),
             ..opts
         };
+        #[cfg(test)]
+        check_prepared_provider!();
         #[cfg(test)]
         if let Some(outcome) = self
             .inner
@@ -3480,6 +3569,7 @@ impl LocalDispatch for PeerDispatch {
                 };
             }
         }
+        check_prepared_provider!();
         // The two SDK calls return different future types, so each branch
         // awaits its own reply; both register the cancel handle the same way.
         // The handle stays findable for exactly as long as this call can still
@@ -4738,17 +4828,55 @@ pub(crate) mod tests {
         let mut unverified = declared.clone();
         unverified.module_id = "unverified".into();
         unverified.nonce_verified = false;
-        let providers = federated_provider_principals(&[legacy, declared, unverified]);
-        assert!(!providers.contains_key("legacy"));
+        let providers = federated_provider_registrations(&[legacy, declared, unverified]);
+        assert!(!providers["legacy"].declares_federated);
+        assert!(providers["declared"].declares_federated);
         assert_eq!(
-            providers["declared"],
+            providers["declared"].principal,
             Some(Principal::Reserved {
                 module_id: "declared".into()
             })
         );
         assert_eq!(
-            providers["unverified"], None,
+            providers["unverified"].principal, None,
             "a declaration must not mint a reserved principal"
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_or_failed_scope_describe_keeps_the_last_confirmed_capabilities() {
+        use super::*;
+
+        let client = CatalogClient::new(Path::new("unused-connector"));
+        assert!(client.record_scope_capabilities(&[
+            subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY.into(),
+            SCOPE_FEDERATED_V2_CAPABILITY.into(),
+        ]));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let check = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_frame(&mut stream).await.unwrap().unwrap();
+            assert!(matches!(
+                serde_json::from_slice::<ClientControlRequest>(&request.body).unwrap(),
+                ClientControlRequest::ServerDescribe { .. }
+            ));
+            assert!(
+                client.supports_call_origin(),
+                "a pending describe is not a downgrade"
+            );
+            let reply =
+                scripted_daemon::reply(FrameType::Error, 0, 0, request.header.corr, b"{}".to_vec());
+            write_frame(&mut stream, &reply).await.unwrap();
+        };
+        let probe = client.federated_scopes_with_connector(CONTROL_TIMEOUT, async {
+            TcpStream::connect(address).await.map_err(io_err)
+        });
+        let (result, ()) = tokio::join!(probe, check);
+        assert!(result.is_err());
+        assert!(
+            client.supports_call_origin(),
+            "a failed describe is not a downgrade"
         );
     }
     /// The delta must be per-counter and must not report a cumulative value as

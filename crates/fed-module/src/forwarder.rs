@@ -529,6 +529,9 @@ pub trait LocalDispatch: Send + Sync + 'static {
 pub struct PreparedDispatch {
     pub(crate) timings: Option<crate::subc::PeerDispatchTimings>,
     pub(crate) declaration_fence: Option<crate::runtime::DeclarationFence>,
+    /// Outer absence means no claim or origin was placed. Inner absence means
+    /// a claim or origin was placed while the target was absent from the catalog.
+    pub(crate) provider_registration: Option<Option<crate::subc::FederatedProviderRegistration>>,
     pub(crate) selector: Option<subc_protocol::scope::ScopeSelector>,
     pub(crate) _lease: Option<Arc<dyn Send + Sync>>,
     pub(crate) _scope_guard: Option<Arc<InboundDispatchGuard>>,

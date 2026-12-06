@@ -981,8 +981,29 @@ impl RendezvousRuntime {
                 .map_err(|error| (vec![error], true))?;
         }
         self.shared.sharing.publish_access_profiles(profile);
+        let next_names = pairing_names(profile);
+        let names_changed = {
+            let mut names = self.paired_names.write().unwrap_or_else(|p| p.into_inner());
+            if *names == next_names {
+                false
+            } else {
+                *names = next_names;
+                true
+            }
+        };
+        if names_changed {
+            self.shared.store.management_signals.pairing_changed();
+        }
         Ok(())
     }
+}
+
+fn pairing_names(profile: &Profile) -> HashMap<PublicKey, String> {
+    profile
+        .peers
+        .iter()
+        .map(|peer| (peer.public_key, peer.name.clone()))
+        .collect()
 }
 
 impl RendezvousRuntime {
@@ -996,6 +1017,7 @@ impl RendezvousRuntime {
 
     pub(super) fn new(shared: Arc<Shared>, router: AcceptRouter) -> Self {
         Self {
+            paired_names: Arc::new(StdRwLock::new(pairing_names(&shared.profile))),
             shared,
             router,
             peers: Arc::new(StdMutex::new(HashMap::new())),
@@ -1322,6 +1344,7 @@ impl RendezvousRuntime {
             RendezvousPeerEntry {
                 hub_live_candidates: Vec::new(),
                 last_notified_candidates: None,
+                last_scope_registry_name: None,
                 admission: Arc::clone(&admission),
                 control: PeerControlHandle { tx: control_tx },
                 origin,
@@ -1580,6 +1603,11 @@ impl RendezvousRuntime {
     pub fn devices_read(&self) -> Result<serde_json::Value, StoreError> {
         let hub = self.shared.store.hub_inventory()?;
         let health = self.shared.health.snapshot();
+        let paired_names = self
+            .paired_names
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         let names: HashMap<_, _> = self
             .peers
             .lock()
@@ -1622,15 +1650,10 @@ impl RendezvousRuntime {
                 continue;
             }
             let fingerprint = key.fingerprint();
-            let name = names
+            let name = paired_names
                 .get(&key)
+                .or_else(|| names.get(&key))
                 .cloned()
-                .or_else(|| {
-                    self.shared
-                        .profile
-                        .peer_by_key(&key)
-                        .map(|peer| peer.name.clone())
-                })
                 .unwrap_or_else(|| fingerprint.clone());
             let tombstoned = self.router.transiently_tombstoned(key)
                 || durable_tombstones.get(&key).copied().unwrap_or(true)
@@ -2304,18 +2327,23 @@ impl RendezvousRuntime {
             .unwrap_or_else(|p| p.into_inner())
             .get_mut(&pubkey)
             .map(|entry| {
+                let scope_name_changed = entry.last_scope_registry_name.as_ref() != Some(&row.name);
+                if scope_name_changed {
+                    entry.last_scope_registry_name = Some(row.name.clone());
+                }
                 (
                     entry.control.clone(),
                     entry
                         .last_notified_candidates
                         .replace(row.candidates.clone()),
+                    scope_name_changed,
                 )
             });
         self.registry_rows
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(pubkey, row.clone());
-        if let Some((control, previous)) = existing_control {
+        if let Some((control, previous, scope_name_changed)) = existing_control {
             // Never wait for queue room: one busy peer must not hold up the
             // rendezvous handler or any topology change behind it.
             drop(_lifecycle);
@@ -2326,7 +2354,9 @@ impl RendezvousRuntime {
                 self.run_before_candidate_refresh_hook();
                 control.try_send(command);
             }
-            let _ = self.refresh_federated_scopes(None).await;
+            if scope_name_changed {
+                let _ = self.refresh_federated_scopes(None).await;
+            }
             return;
         }
         let registry = self.clone();
@@ -2395,6 +2425,7 @@ impl RendezvousRuntime {
             .get_mut(&pubkey)
         {
             entry.last_notified_candidates = Some(row.candidates.clone());
+            entry.last_scope_registry_name = Some(row.name.clone());
         }
         self.spawn_peer_runtime(runtime);
     }
@@ -2765,6 +2796,7 @@ impl RendezvousRuntime {
                 .map(|(pubkey, entry)| {
                     entry.hub_live_candidates.clear();
                     entry.last_notified_candidates = None;
+                    entry.last_scope_registry_name = None;
                     if entry.origin == PeerOrigin::RendezvousDiscovered {
                         entry.withdrawing = true;
                     }

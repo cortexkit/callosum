@@ -782,6 +782,7 @@ pub struct RendezvousRuntime {
     peer_tasks: Arc<StdMutex<Option<tokio::task::JoinSet<()>>>>,
     executor: Option<tokio::runtime::Handle>,
     registry_rows: Arc<StdMutex<HashMap<PublicKey, RegistryRow>>>,
+    paired_names: Arc<StdRwLock<HashMap<PublicKey, String>>>,
     #[cfg(test)]
     before_peer_insert: Arc<StdMutex<Option<OneShotTestHook>>>,
     #[cfg(test)]
@@ -833,6 +834,9 @@ struct RendezvousPeerEntry {
     /// The last row used for this runtime's dial notification. A bulk snapshot
     /// replaces the authoritative rows before notifying any peer.
     last_notified_candidates: Option<Vec<Candidate>>,
+    /// The last registry name sent to scope reconciliation. Snapshots can
+    /// replace the cached row before its notification compares this name.
+    last_scope_registry_name: Option<String>,
 }
 
 /// Route an accepted connection to its peer runtime by authenticated key.
