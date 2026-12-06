@@ -821,10 +821,13 @@ async fn refresh_access_feed(
     let mut pairing = runtime.management_signals().subscribe_pairing();
     let unarmed = Notify::new();
     let mut last: Option<Arc<[u8]>> = None;
+    let probe = runtime.external_store_revision(crate::management_watch::LOCAL_BACKSTOP);
+    let mut external = probe.changes();
     loop {
         drop(changes.borrow_and_update());
         drop(device_changes.borrow_and_update());
         drop(pairing.borrow_and_update());
+        external.borrow_and_update();
         let admission = runtime.device_access_admission(key);
         let authority = admission
             .as_ref()
@@ -863,7 +866,7 @@ async fn refresh_access_feed(
             _ = changes.changed() => {},
             _ = device_changes.changed() => {},
             _ = pairing.changed() => {},
-            () = tokio::time::sleep(crate::management_watch::LOCAL_BACKSTOP) => {},
+            changed = external.changed() => if changed.is_err() { return; },
         }
         // Fold a burst of signals (every registry or roster write raises a
         // pairing signal) into one read per notice interval.

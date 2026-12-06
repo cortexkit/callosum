@@ -89,15 +89,15 @@ impl RendezvousRuntime {
             health.report = Some(StoredPolicyReport::current());
         }
         tokio::spawn(async move {
-            let mut backstop = tokio::time::interval_at(tokio::time::Instant::now() + poll, poll);
-            backstop.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let probe = shared.store.external_revision(poll);
+            let mut external = probe.changes();
             let mut revision = boot_revision;
             loop {
                 tokio::select! {
                     biased;
                     () = shared.shutdown.cancelled() => return,
                     changed = signal.changed() => if changed.is_err() { return; },
-                    _ = backstop.tick() => {},
+                    changed = external.changed() => if changed.is_err() { return; },
                 }
                 let worker = Arc::clone(&runtime);
                 let result = run_blocking("paired device configuration", move || {

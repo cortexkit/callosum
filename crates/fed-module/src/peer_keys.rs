@@ -67,9 +67,12 @@ async fn refresh_feed(
     backstop: Duration,
 ) {
     let mut changes = runtime.management_signals().subscribe_pairing();
+    let probe = runtime.external_store_revision(backstop);
+    let mut external = probe.changes();
     let feed = async {
         loop {
             let pairing_revision = *changes.borrow_and_update();
+            external.borrow_and_update();
             let reader = Arc::clone(&runtime);
             let result =
                 crate::blocking::run_blocking(PEER_KEYS_LOOKUP, move || reader.peer_keys_read())
@@ -85,8 +88,7 @@ async fn refresh_feed(
             let next_read = tokio::time::Instant::now() + crate::devices_watch::NOTICE_INTERVAL;
             tokio::select! {
                 changed = changes.changed() => if changed.is_err() { return; },
-                // A separate CLI process cannot signal this feed.
-                () = tokio::time::sleep(backstop) => {},
+                changed = external.changed() => if changed.is_err() { return; },
             }
             tokio::time::sleep_until(next_read).await;
         }

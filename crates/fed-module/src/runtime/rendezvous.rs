@@ -1077,6 +1077,13 @@ impl RendezvousRuntime {
         &self.shared.store.management_signals
     }
 
+    pub(crate) fn external_store_revision(
+        &self,
+        cadence: Duration,
+    ) -> Arc<crate::management_watch::ExternalRevision> {
+        self.shared.store.external_revision(cadence)
+    }
+
     /// The inventory reader every open `callosum.devices_watch` shares.
     pub(crate) fn devices_feed(&self) -> &crate::devices_watch::InventoryFeed {
         &self.devices_feed

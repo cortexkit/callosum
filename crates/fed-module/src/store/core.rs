@@ -44,18 +44,26 @@ pub fn store_error_domain(error: &StoreError) -> Option<StoreDomain> {
     }
 }
 impl FedStore {
+    pub(crate) fn external_revision(
+        &self,
+        cadence: std::time::Duration,
+    ) -> std::sync::Arc<crate::management_watch::ExternalRevision> {
+        self.management_signals
+            .external_revision(self.database_path.clone(), cadence)
+    }
     /// Open from the HELLO_ACK storage descriptor, apply migrations, load or
     /// mint the incarnation, and load counter high-waters.
     pub fn open(descriptor: &StorageDescriptor) -> Result<Self, StoreError> {
         let store = open_sqlite(descriptor)?;
-        let data_dir = match &descriptor.backend {
+        let database_path = match &descriptor.backend {
             cortexkit_store::StorageBackend::Sqlite { path } => fs::canonicalize(path)
-                .map_err(|error| StoreError::Backend(format!("resolve store path: {error}")))?
-                .parent()
-                .ok_or_else(|| StoreError::Backend("store path has no directory".into()))?
-                .to_path_buf(),
+                .map_err(|error| StoreError::Backend(format!("resolve store path: {error}")))?,
             _ => return Err(StoreError::Backend("SQLite storage required".into())),
         };
+        let data_dir = database_path
+            .parent()
+            .ok_or_else(|| StoreError::Backend("store path has no directory".into()))?
+            .to_path_buf();
         let outcome = store.migrate("fed", MIGRATIONS)?;
         // The migrator skips versions it does not carry and reports rather than
         // refuses, so a rollback binary can still open a newer store. This chain
@@ -168,6 +176,7 @@ impl FedStore {
             read_summaries: std::sync::OnceLock::new(),
             share: ShareStoreState::default(),
             data_dir,
+            database_path,
             incarnation,
             ledger_epoch,
             seq: Mutex::new(CounterState {

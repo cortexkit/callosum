@@ -1567,6 +1567,7 @@ pub struct FedStore {
     read_summaries: std::sync::OnceLock<read_summary::ReadSummaries>,
     share: ShareStoreState,
     data_dir: std::path::PathBuf,
+    database_path: std::path::PathBuf,
     incarnation: String,
     ledger_epoch: String,
     seq: Mutex<CounterState>,
