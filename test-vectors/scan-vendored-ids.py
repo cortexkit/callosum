@@ -1030,6 +1030,16 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated device-approval notices, CLOUD design r3.2)",
         "source_path": "crates/fed-core/src/rdv/approval_notices_tests.rs",
     },
+    "test-vectors/rdv-wire/SHA256SUMS": {
+        "sha256": "5e3270c79d5fac05c9d42f7a90c644b3fead28b1f5b3498f47ffd43c241b1d33",
+        "source_repo": "callosum (rdv-wire versioned vectors)",
+        "source_path": "test-vectors/rdv-wire/SHA256SUMS",
+    },
+    "test-vectors/rdv-wire/epoch-push-claims-v1.1.jsonl": {
+        "sha256": "41d11d2dc5cf7d1d5085850d82520fe40312674143e6ddffebe407bac06b90f9",
+        "source_repo": "callosum (rdv-wire-epoch-push-claims-v1.1, hand-authored)",
+        "source_path": "test-vectors/rdv-wire/epoch-push-claims-v1.1.jsonl",
+    },
     "test-vectors/device-approval-server/enroll-flow.json": {
         "sha256": "8556df675150789cf3139df97206e5e23171e00aaf59a2aaea25636b321c24f1",
         "source_repo": "cortexkit-cloud (enroll-flow-vectors-v1)",

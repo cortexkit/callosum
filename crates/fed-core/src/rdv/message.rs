@@ -737,7 +737,10 @@ where
             E: de::Error,
         {
             let decimal = DecimalString::new(value).map_err(de::Error::custom)?;
-            decimal.parse_u64().map_err(de::Error::custom)
+            let parsed = decimal.parse_u64().map_err(de::Error::custom)?;
+            // The string spelling has the same bound as the number: one epoch
+            // must never be refused in one spelling and accepted in the other.
+            self.visit_u64(parsed)
         }
 
         fn visit_u64<E>(self, value: u64) -> Result<u64, E>
