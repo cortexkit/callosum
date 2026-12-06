@@ -1327,8 +1327,9 @@ impl FederatedScopes {
         Ok(eviction)
     }
 
-    /// Waits for the evicted claim's routes to close and their provider grace
-    /// to pass, then ends its scope. Runs without holding the state lock
+    /// Waits for the evicted claim's routes to close and for
+    /// `PROVIDER_ROUTE_CLOSE_GRACE` to pass after each close (the daemon may
+    /// still count a closed route's channel until then), then ends its scope. Runs without holding the state lock
     /// across any wait or daemon call: the claim stays budgeted and unusable
     /// meanwhile, so other calls (and other peers) carry on. Until the end is
     /// sent, giving up makes the claim usable again; from then on a
