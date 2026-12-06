@@ -1193,7 +1193,6 @@ mod tests {
         hub.configure(crate::cpair_runtime::CpairConfig {
             keypair: Arc::clone(&target),
             relay_control: None,
-            profile: None,
             shutdown: tokio_util::sync::CancellationToken::new(),
         });
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();

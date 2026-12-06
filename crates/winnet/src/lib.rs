@@ -6,8 +6,8 @@
 use std::{
     collections::HashMap,
     io,
-    mem::size_of,
-    net::Ipv6Addr,
+    mem::{size_of, MaybeUninit},
+    net::{IpAddr, Ipv6Addr},
     os::windows::io::AsRawSocket,
     ptr::{self, NonNull},
 };
@@ -15,8 +15,9 @@ use std::{
 use windows_sys::Win32::{
     NetworkManagement::{
         IpHelper::{
-            ConvertInterfaceIndexToLuid, FreeMibTable, GetUnicastIpAddressTable,
-            MIB_UNICASTIPADDRESS_ROW, MIB_UNICASTIPADDRESS_TABLE,
+            ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToGuid, FreeMibTable,
+            GetBestInterfaceEx, GetUnicastIpAddressTable, MIB_UNICASTIPADDRESS_ROW,
+            MIB_UNICASTIPADDRESS_TABLE,
         },
         Ndis::NET_LUID_LH,
     },
@@ -26,7 +27,8 @@ use windows_sys::Win32::{
         IpDadStateTentative as DAD_TENTATIVE, IpSuffixOriginDhcp as SUFFIX_DHCP,
         IpSuffixOriginLinkLayerAddress as SUFFIX_LINK_LAYER, IpSuffixOriginManual as SUFFIX_MANUAL,
         IpSuffixOriginRandom as SUFFIX_RANDOM, IpSuffixOriginWellKnown as SUFFIX_WELL_KNOWN,
-        WSAGetLastError, AF_INET6, IPPROTO_IP, IP_UNICAST_IF, SOCKET_ERROR,
+        WSAGetLastError, AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0, IN_ADDR, IN_ADDR_0, IPPROTO_IP,
+        IP_UNICAST_IF, SOCKADDR_IN, SOCKADDR_IN6, SOCKADDR_INET, SOCKET_ERROR,
     },
 };
 
@@ -61,6 +63,77 @@ pub struct Ipv6Address {
 pub struct Ipv6Snapshot {
     pub addresses: Vec<Ipv6Address>,
     pub interface_luids: HashMap<u32, u64>,
+}
+
+pub struct InterfaceIdentity {
+    pub luid: u64,
+    pub adapter_guid: Option<u128>,
+}
+
+fn index_to_luid(index: u32) -> io::Result<NET_LUID_LH> {
+    let mut luid = NET_LUID_LH { Value: 0 };
+    // SAFETY: `luid` is valid writable storage for the API's out parameter.
+    let status = unsafe { ConvertInterfaceIndexToLuid(index, &mut luid) };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    Ok(luid)
+}
+
+pub fn interface_luid(index: u32) -> io::Result<u64> {
+    let luid = index_to_luid(index)?;
+    // SAFETY: the successful call initialized the integer LUID.
+    Ok(unsafe { luid.Value })
+}
+
+/// Ask the Windows routing table which adapter it would use, without sending a packet.
+pub fn best_interface(destination: IpAddr) -> io::Result<InterfaceIdentity> {
+    let destination = match destination {
+        IpAddr::V4(ip) => SOCKADDR_INET {
+            Ipv4: SOCKADDR_IN {
+                sin_family: AF_INET,
+                sin_addr: IN_ADDR {
+                    S_un: IN_ADDR_0 {
+                        S_addr: u32::from_ne_bytes(ip.octets()),
+                    },
+                },
+                ..Default::default()
+            },
+        },
+        IpAddr::V6(ip) => SOCKADDR_INET {
+            Ipv6: SOCKADDR_IN6 {
+                sin6_family: AF_INET6,
+                sin6_addr: IN6_ADDR {
+                    u: IN6_ADDR_0 { Byte: ip.octets() },
+                },
+                ..Default::default()
+            },
+        },
+    };
+    let mut index = 0;
+    // SAFETY: `destination` contains the complete address selected by its
+    // family prefix, and `index` is writable for the duration of the call.
+    let status = unsafe { GetBestInterfaceEx(ptr::from_ref(&destination).cast(), &mut index) };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    let luid = index_to_luid(index)?;
+    let mut guid = MaybeUninit::uninit();
+    // SAFETY: `luid` names the route's adapter and `guid` has space for the result.
+    let status = unsafe { ConvertInterfaceLuidToGuid(&luid, guid.as_mut_ptr()) };
+    let adapter_guid = (status == 0).then(|| {
+        // SAFETY: IP Helper initialized the GUID on success.
+        let guid = unsafe { guid.assume_init() };
+        (u128::from(guid.data1) << 96)
+            | (u128::from(guid.data2) << 80)
+            | (u128::from(guid.data3) << 64)
+            | u128::from(u64::from_be_bytes(guid.data4))
+    });
+    // SAFETY: the interface-index conversion succeeded and initialized the LUID.
+    Ok(InterfaceIdentity {
+        luid: unsafe { luid.Value },
+        adapter_guid,
+    })
 }
 
 struct AddressTable(NonNull<MIB_UNICASTIPADDRESS_TABLE>);
@@ -104,17 +177,7 @@ pub fn ipv6_snapshot(interface_indices: impl IntoIterator<Item = u32>) -> io::Re
     let addresses = rows.iter().filter_map(copy_ipv6_row).collect();
     let interface_luids = interface_indices
         .into_iter()
-        .filter_map(|index| {
-            let mut luid = NET_LUID_LH { Value: 0 };
-            // SAFETY: `luid` is valid writable storage for the API's out parameter.
-            let status = unsafe { ConvertInterfaceIndexToLuid(index, &mut luid) };
-            if status != 0 {
-                return None;
-            }
-            // SAFETY: on success the API initialized the integer LUID.
-            let value = unsafe { luid.Value };
-            Some((index, value))
-        })
+        .filter_map(|index| interface_luid(index).ok().map(|luid| (index, luid)))
         .collect();
     Ok(Ipv6Snapshot {
         addresses,
@@ -197,5 +260,15 @@ mod tests {
             .addresses
             .iter()
             .any(|row| row.address == Ipv6Addr::LOCALHOST));
+    }
+
+    #[test]
+    fn windows_ip_helper_routes_ipv6_loopback_by_interface_identity() {
+        let best = best_interface(Ipv6Addr::LOCALHOST.into()).expect("loopback route");
+        let snapshot = ipv6_snapshot([]).expect("read the native unicast address table");
+        assert!(snapshot
+            .addresses
+            .iter()
+            .any(|row| { row.address == Ipv6Addr::LOCALHOST && row.interface_luid == best.luid }));
     }
 }

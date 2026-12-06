@@ -20,7 +20,6 @@ async fn remote_pairing_ops_vectors_are_built_by_the_handlers() {
     hub.configure(crate::cpair_runtime::CpairConfig {
         keypair: Arc::clone(&fixture.local),
         relay_control: None,
-        profile: None,
         shutdown: tokio_util::sync::CancellationToken::new(),
     });
     let id = "ab".repeat(16);

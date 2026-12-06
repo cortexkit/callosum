@@ -1,5 +1,5 @@
 use super::*;
-use crate::{cpair_runtime::CpairProfile, runtime::qr_pairing_tests::Fixture};
+use crate::runtime::qr_pairing_tests::Fixture;
 use fed_core::{
     frame::FedHeader,
     identity::DeviceKeypair,
@@ -14,13 +14,24 @@ mod batch_tests;
 
 const WAIT: Duration = Duration::from_secs(30);
 
+fn assign_group(store: &FedStore, class: &str, name: &str) {
+    store
+        .edit_device_configuration(|state| {
+            state
+                .groups
+                .insert(name.into(), crate::store::PermissionGroup::default());
+            state.remote_pair_groups.insert(class.into(), name.into());
+            Ok(())
+        })
+        .unwrap();
+}
+
 struct Rig {
     fixture: Fixture,
     hub: Arc<RemotePairHub>,
     confirmer: DeviceKeypair,
     device: DeviceKeypair,
     generation: u64,
-    profile: std::path::PathBuf,
     shutdown: CancellationToken,
     class: Class,
 }
@@ -72,9 +83,7 @@ impl Rig {
         conn.execute("INSERT INTO rdv_registry_platform (peer_pubkey_hex, platform, registry_name, updated_ms,
            enrollment_id, supersession_generation, capabilities) VALUES (?1, 'ios', 'A phone', 0, 'test', '0', '[]')",
             [device.public().to_hex()]).unwrap();
-        let profile = fixture.dir.join("profile.json");
-        std::fs::write(&profile, serde_json::json!({"device_key_path":"test.key", "peers":[],
-            "remote_pairing":{"profiles":{"phone":"phone"}}, "expose_profiles":{"phone":{"expose":[{"module":"claustrum","operation":"secret.home"}]}}}).to_string()).unwrap();
+        assign_group(store, "phone", "phone");
         let shutdown = CancellationToken::new();
         let hub = RemotePairHub::new(Arc::clone(store));
         let rig = Self {
@@ -83,7 +92,6 @@ impl Rig {
             confirmer,
             device,
             generation,
-            profile,
             shutdown,
             class: Class::Phone,
         };
@@ -95,11 +103,6 @@ impl Rig {
         CpairConfig {
             keypair: Arc::clone(&self.fixture.local),
             relay_control: None,
-            profile: Some(CpairProfile {
-                path: self.profile.clone(),
-                store_path: self.fixture.path.clone(),
-                lock: Arc::default(),
-            }),
             shutdown: self.shutdown.clone(),
         }
     }
@@ -541,7 +544,6 @@ mod ops_vectors {
                 cancelled: &active,
                 control_ended: &active,
                 session_id: &row.session_id,
-                profile_pending: false,
                 stored_device: None,
             })
             .unwrap()
@@ -703,7 +705,7 @@ async fn ended_session_cannot_grant(eof: bool) {
     *rig.hub.before_invalidate.lock().unwrap() = Some((invalidating, parked_invalidation));
     let (settling, before_settle) = tokio::sync::oneshot::channel();
     let (release_settle, parked_settle) = std::sync::mpsc::channel();
-    *rig.hub.before_profile_settle.lock().unwrap() = Some((settling, parked_settle));
+    *rig.hub.before_grant_result.lock().unwrap() = Some((settling, parked_settle));
     device.send(Frame::Match(true)).await;
     timeout(WAIT, waiting)
         .await
@@ -1321,110 +1323,6 @@ async fn remote_pair_op_confirm_uses_typed_decision_only_on_unsupported_platform
 }
 
 #[tokio::test]
-async fn remote_pair_drain_waits_for_a_committed_grant_to_settle() {
-    let rig = Rig::new();
-    let mut link = rig.control().await;
-    let mut device = rig.opened(&mut link).await;
-    let _attempt = rig.confirm(&mut link, &mut device).await;
-    let (entered, waiting) = tokio::sync::oneshot::channel();
-    let (release, parked) = std::sync::mpsc::channel();
-    *rig.hub.before_profile_settle.lock().unwrap() = Some((entered, parked));
-    device.send(Frame::Match(true)).await;
-    timeout(WAIT, waiting).await.unwrap().unwrap();
-    assert!(rig
-        .fixture
-        .store
-        .roster_entry(rig.device.public())
-        .unwrap()
-        .unwrap()
-        .effective_verified());
-    assert!(
-        !rig.fixture
-            .store
-            .remote_pair_has_receipt(rig.device.public())
-            .unwrap(),
-        "status cannot disclose an unsettled grant"
-    );
-    let pending = std::fs::read_to_string(&rig.profile).unwrap();
-    assert!(pending.contains("remote_pairing_pending"));
-    rig.shutdown.cancel();
-    let drain = rig.hub.drain(WAIT);
-    tokio::pin!(drain);
-    assert!(
-        futures_util::poll!(&mut drain).is_pending(),
-        "a committed unsettled grant keeps shutdown open"
-    );
-    release.send(()).unwrap();
-    assert!(drain.await);
-    assert!(rig
-        .fixture
-        .store
-        .remote_pair_has_receipt(rig.device.public())
-        .unwrap());
-    let settled: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&rig.profile).unwrap()).unwrap();
-    assert_eq!(settled["peers"][0]["expose_profile"], "phone");
-    assert!(settled["peers"][0].get("remote_pairing_pending").is_none());
-}
-
-#[tokio::test]
-async fn remote_pair_retries_settlement_without_returning_an_unsettled_grant() {
-    let rig = Rig::new();
-    let mut link = rig.control().await;
-    let mut device = rig.opened(&mut link).await;
-    let _attempt = rig.confirm(&mut link, &mut device).await;
-    let writer = rig.db();
-    writer.execute_batch("CREATE TRIGGER reject_profile_ack BEFORE DELETE ON remote_pair_profile_commits WHEN OLD.device IS NOT NULL
-        BEGIN SELECT RAISE(ABORT, 'profile acknowledgement unavailable'); END").unwrap();
-    device.send(Frame::Match(true)).await;
-    timeout(WAIT, async {
-        loop {
-            let document: serde_json::Value =
-                serde_json::from_str(&std::fs::read_to_string(&rig.profile).unwrap()).unwrap();
-            if document["peers"][0]["expose_profile"] == "phone" {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert!(!rig
-        .fixture
-        .store
-        .remote_pair_has_receipt(rig.device.public())
-        .unwrap());
-    let mut bytes = Vec::new();
-    let mut records = fed_core::transport::RecordReader::new();
-    assert!(
-        timeout(
-            Duration::from_millis(150),
-            records.recv_chunk(&mut device.noise, &mut device.client, &mut bytes)
-        )
-        .await
-        .is_err(),
-        "no result may be sent before settlement succeeds"
-    );
-    writer
-        .execute_batch("DROP TRIGGER reject_profile_ack")
-        .unwrap();
-    assert_eq!(
-        device.next().await,
-        Frame::Result(wire::Outcome::Granted {
-            target_key: *rig.fixture.local.public().as_bytes(),
-            machine_id: None,
-        })
-    );
-    assert!(rig
-        .fixture
-        .store
-        .remote_pair_has_receipt(rig.device.public())
-        .unwrap());
-    rig.shutdown.cancel();
-    assert!(rig.hub.drain(WAIT).await);
-}
-
-#[tokio::test]
 async fn remote_pair_post_claim_failures_only_send_done_and_audit_the_cause() {
     let rig = Rig::new();
     let mut link = rig.control().await;
@@ -1536,14 +1434,14 @@ async fn remote_pair_reap_racing_terminal_cleanup_sends_done() {
 }
 
 #[tokio::test]
-async fn remote_pair_committed_grant_wins_while_profile_settlement_is_paused() {
+async fn remote_pair_committed_grant_wins_while_its_result_is_paused() {
     let rig = Rig::new();
     let mut link = rig.control().await;
     let mut device = rig.opened(&mut link).await;
     let attempt = rig.confirm(&mut link, &mut device).await;
     let (entered, waiting) = tokio::sync::oneshot::channel();
     let (release, parked) = std::sync::mpsc::channel();
-    *rig.hub.before_profile_settle.lock().unwrap() = Some((entered, parked));
+    *rig.hub.before_grant_result.lock().unwrap() = Some((entered, parked));
     device.send(Frame::Match(true)).await;
     timeout(WAIT, waiting).await.unwrap().unwrap();
     assert!(rig
@@ -1840,9 +1738,7 @@ async fn remote_pair_live_and_status_grants_include_stored_machine_id() {
                     },
                 )
                 .unwrap();
-            let profile = serde_json::json!({"device_key_path":"test.key", "peers":[],
-                "remote_pairing":{"profiles":{"app":"desktop"}}, "expose_profiles":{"desktop":{"expose":[]}}}).to_string();
-            std::fs::write(&rig.profile, profile).unwrap();
+            assign_group(&rig.fixture.store, "app", "desktop");
         }
         if let Some(recorded) = recorded {
             assert!(rig
@@ -1928,10 +1824,7 @@ async fn ordinary_dial_after_app_grant(recover_status: bool) {
     let addr = listener.local_addr().unwrap();
     let router = Arc::new(router);
     let serving = router.remote_pairing();
-    let config = || CpairConfig {
-        profile: None,
-        ..rig.config()
-    };
+    let config = || rig.config();
     serving.configure(config());
     let listener = tokio::spawn(run_listener(
         listener,

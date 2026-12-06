@@ -499,11 +499,6 @@ impl RemotePairHub {
                 self.end_target(&window, failure).await;
                 session.send_result(wire::Outcome::NotGranted).await;
             }
-            #[cfg(test)]
-            Err(GrantFailure::Unsettled) => {
-                window.cancel.cancel();
-                self.remove_target(&window);
-            }
         }
     }
 }
@@ -613,8 +608,6 @@ fn typed_refusal(frame: &wire::ReceivedFrame) -> Option<EndFailure> {
 
 enum GrantFailure {
     Refused(EndFailure),
-    #[cfg(test)]
-    Unsettled,
 }
 
 impl From<RefusalCode> for GrantFailure {
@@ -836,19 +829,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
         attempt: wire::Attempt,
         attestation: Option<AttestedKey>,
     ) -> Result<(), GrantFailure> {
-        #[cfg(test)]
-        if config
-            .profile
-            .as_ref()
-            .is_some_and(|paths| paths.path.is_file())
-        {
-            return self.grant_file_fixture(config, attempt, attestation).await;
-        }
         let window = Arc::clone(&self.leg.window);
         let store = Arc::clone(&self.hub.store);
         let owner = self.leg.id.clone();
         let key = self.transport.noise.peer_static();
         let own = config.keypair.public();
+        #[cfg(test)]
+        let before_grant_result = self.hub.before_grant_result.lock().unwrap().take();
         run_blocking("commit remote pairing", move || {
             let row = &window.row;
             let name = safe_name(row.device.name.as_deref().unwrap_or_default(), key);
@@ -856,9 +843,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
                 window: row, owner: &owner, authenticated_key: key,
                 profile: None, transcript: &attempt.transcript_hash, attestation: attestation.as_ref(),
                 cancelled: &window.cancel, control_ended: &window.control.ended,
-                session_id: &hex::encode(window.control.session), profile_pending: false,
+                session_id: &hex::encode(window.control.session),
                 stored_device: Some((own, &name)),
             });
+            #[cfg(test)]
+            if let Some((entered, release)) = before_grant_result {
+                let _ = entered.send(());
+                release.recv_timeout(Duration::from_secs(30)).unwrap();
+            }
             match result {
                 Ok(Ok(())) => Ok(()),
                 Ok(Err(_)) if window.control.ended.is_cancelled() => Err(GrantFailure::Refused(EndFailure::SESSION_LOST)),
@@ -869,124 +861,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
                 }
             }
         }).await.unwrap_or(Err(GrantFailure::Refused(EndFailure::untyped("grant_worker_failed"))))
-    }
-
-    #[cfg(test)]
-    async fn grant_file_fixture(
-        &mut self,
-        config: &CpairConfig,
-        attempt: wire::Attempt,
-        attestation: Option<AttestedKey>,
-    ) -> Result<(), GrantFailure> {
-        let paths = config
-            .profile
-            .as_ref()
-            .ok_or(RefusalCode::ClassNotAllowed)?;
-        let window = Arc::clone(&self.leg.window);
-        let guard = tokio::select! {
-            biased;
-            () = window.control.ended.cancelled() => return Err(GrantFailure::Refused(EndFailure::SESSION_LOST)),
-            () = window.cancel.cancelled() => return Err(RefusalCode::Expired.into()),
-            () = tokio::time::sleep_until(window.deadline) => return Err(RefusalCode::Expired.into()),
-            guard = Arc::clone(&paths.lock).lock_owned() => guard,
-        };
-        let (path, db) = (paths.path.clone(), paths.store_path.clone());
-        let store = Arc::clone(&self.hub.store);
-        let owner = self.leg.id.clone();
-        let authenticated_key = self.transport.noise.peer_static();
-        let own = config.keypair.public();
-        #[cfg(test)]
-        let before_profile_settle = self.hub.before_profile_settle.lock().unwrap().take();
-        let settle_path = (path.clone(), db.clone());
-        let settle_store = Arc::clone(&store);
-        let result = run_blocking("remote pairing profile grant", move || {
-            let _guard = guard;
-            let row = &window.row;
-            let recover = || crate::cli::remote_pair::recover_profile(&path, &db, &store);
-            recover().map_err(|_| GrantFailure::Refused(EndFailure::untyped("profile_recovery_failed")))?;
-            let name = safe_name(row.device.name.as_deref().unwrap_or_default(), authenticated_key);
-            let current = crate::cli::remote_pair::remote_profile(&path, &db, row.class)
-                .map_err(|_| GrantFailure::Refused(EndFailure::untyped("profile_read_failed")))?;
-            if current != row.profile {
-                return Err(RefusalCode::ClassNotAllowed.into());
-            }
-            if let Some(profile) = &row.profile {
-                crate::cli::remote_pair::stage_peer(&path, &db, crate::cli::remote_pair::ProfilePeer {
-                    key: authenticated_key, name: &name, class: row.class, profile, window: row.wire,
-                }).map_err(|_| GrantFailure::Refused(EndFailure::untyped("profile_stage_failed")))?;
-            }
-            let result = store.remote_pair_grant(crate::store::RemotePairGrant {
-                window: row, owner: &owner, authenticated_key,
-                profile: current.as_ref(), transcript: &attempt.transcript_hash, attestation: attestation.as_ref(),
-                cancelled: &window.cancel, control_ended: &window.control.ended, session_id: &hex::encode(window.control.session),
-                profile_pending: row.profile.is_some(),
-                stored_device: row.profile.is_none().then_some((own, name.as_str())),
-            });
-            #[cfg(test)]
-            if let Some((entered, release)) = before_profile_settle {
-                let _ = entered.send(());
-                release.recv_timeout(Duration::from_secs(30)).unwrap();
-            }
-            for retry in 0..3 {
-                match recover() {
-                    Ok(_) => break,
-                    Err(error) if retry == 2 => {
-                        tracing::warn!(target: "runtime", "remote pairing profile recovery could not settle: {error}");
-                        if matches!(result, Ok(Ok(()))) { return Err(GrantFailure::Unsettled); }
-                    }
-                    Err(_) => std::thread::sleep(Duration::from_millis(25)),
-                }
-            }
-            match result {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(_)) if window.control.ended.is_cancelled() => Err(GrantFailure::Refused(EndFailure::SESSION_LOST)),
-                Ok(Err(code)) => Err(code.into()),
-                Err(error) => {
-                    tracing::warn!(target: "runtime", "remote pairing grant transaction failed: {error}");
-                    Err(GrantFailure::Refused(EndFailure::untyped("grant_store_failed")))
-                }
-            }
-        }).await.unwrap_or(Err(GrantFailure::Refused(EndFailure::untyped("grant_worker_failed"))));
-        if !matches!(result, Err(GrantFailure::Unsettled)) {
-            return result;
-        }
-        // The committed journal stays authoritative while the file is not
-        // writable. Keep retrying without telling the joining device it was granted.
-        let mut backoff = Duration::from_millis(100);
-        loop {
-            let guard = tokio::select! {
-                biased;
-                () = config.shutdown.cancelled() => return Err(GrantFailure::Unsettled),
-                guard = Arc::clone(&paths.lock).lock_owned() => guard,
-            };
-            let (path, db) = settle_path.clone();
-            let store = Arc::clone(&settle_store);
-            let settled = run_blocking("retry remote pairing profile settlement", move || {
-                let _guard = guard;
-                crate::cli::remote_pair::recover_profile(&path, &db, &store)
-            })
-            .await;
-            if matches!(settled, Ok(Ok(_))) {
-                let store = Arc::clone(&settle_store);
-                let own = config.keypair.public();
-                return if matches!(
-                    run_blocking("recheck settled remote pairing", move || store
-                        .remote_pair_status(authenticated_key, attempt, own))
-                    .await,
-                    Ok(Ok(wire::Outcome::Granted { .. }))
-                ) {
-                    Ok(())
-                } else {
-                    Err(GrantFailure::Unsettled)
-                };
-            }
-            tokio::select! {
-                biased;
-                () = config.shutdown.cancelled() => return Err(GrantFailure::Unsettled),
-                () = tokio::time::sleep(backoff) => {},
-            }
-            backoff = (backoff * 2).min(Duration::from_secs(3));
-        }
     }
 }
 
@@ -1059,7 +933,6 @@ mod tests {
         hub.configure(CpairConfig {
             keypair: Arc::clone(&own),
             relay_control: None,
-            profile: None,
             shutdown: CancellationToken::new(),
         });
         let db = rusqlite::Connection::open(&fixture.path).unwrap();

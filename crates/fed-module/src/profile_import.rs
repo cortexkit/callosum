@@ -51,6 +51,7 @@ pub struct LegacyProfile {
 #[serde(tag = "state", rename_all = "snake_case")]
 enum Import {
     Pending {
+        #[serde(with = "source_path")]
         path: PathBuf,
         digest: String,
         overrides: Value,
@@ -67,6 +68,65 @@ enum Import {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         notices: Vec<String>,
     },
+}
+
+mod source_path {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum NativePath {
+        UnixBytes(Vec<u8>),
+        WindowsWide(Vec<u16>),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StoredPath {
+        Utf8(PathBuf),
+        Native(NativePath),
+    }
+
+    pub(super) fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+        // Keep the original JSON string shape when it fully represents the path.
+        if let Some(text) = path.to_str() {
+            return serializer.serialize_str(text);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            NativePath::UnixBytes(path.as_os_str().as_bytes().into()).serialize(serializer)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            NativePath::WindowsWide(path.as_os_str().encode_wide().collect()).serialize(serializer)
+        }
+        #[cfg(not(any(unix, windows)))]
+        Err(serde::ser::Error::custom("unsupported native profile path"))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<PathBuf, D::Error> {
+        match StoredPath::deserialize(deserializer)? {
+            StoredPath::Utf8(path) => Ok(path),
+            #[cfg(unix)]
+            StoredPath::Native(NativePath::UnixBytes(bytes)) => {
+                use std::os::unix::ffi::OsStringExt;
+                Ok(std::ffi::OsString::from_vec(bytes).into())
+            }
+            #[cfg(windows)]
+            StoredPath::Native(NativePath::WindowsWide(units)) => {
+                use std::os::windows::ffi::OsStringExt;
+                Ok(std::ffi::OsString::from_wide(&units).into())
+            }
+            StoredPath::Native(_) => Err(serde::de::Error::custom(
+                "the legacy profile path belongs to a different operating system",
+            )),
+        }
+    }
 }
 
 fn record(value: &Import) -> Result<Value, String> {
@@ -271,16 +331,6 @@ fn parent(path: &Path) -> io::Result<&Path> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no directory"))
 }
 
-#[cfg(unix)]
-fn sync_dir(path: &Path) -> io::Result<()> {
-    fs::File::open(path)?.sync_all()
-}
-
-#[cfg(not(unix))]
-fn sync_dir(_: &Path) -> io::Result<()> {
-    Ok(())
-}
-
 /// Publish without replacing a person's concurrent edit. The temporary file
 /// lives in the destination directory even when the legacy file does not.
 fn publish_new(path: &Path, body: &[u8]) -> io::Result<bool> {
@@ -300,7 +350,7 @@ fn publish_new(path: &Path, body: &[u8]) -> io::Result<bool> {
         file.sync_all()?;
         match fs::hard_link(&temporary, path) {
             Ok(()) => {
-                sync_dir(dir)?;
+                cortexkit_lease::sync_dir(dir)?;
                 Ok(true)
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
@@ -312,31 +362,50 @@ fn publish_new(path: &Path, body: &[u8]) -> io::Result<bool> {
     result
 }
 
-fn archive(source: &Path, destination: &Path, digest: &str) -> io::Result<()> {
-    let different = || {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "old device configuration changed during import; keeping both files",
-        )
-    };
+enum ArchiveOutcome {
+    Complete,
+    Conflict,
+    SourceOpen,
+}
+
+fn archive(source: &Path, destination: &Path, digest: &str) -> io::Result<ArchiveOutcome> {
+    archive_with_sync(source, destination, digest, cortexkit_lease::sync_dir)
+}
+
+fn archive_with_sync(
+    source: &Path,
+    destination: &Path,
+    digest: &str,
+    sync_directory: impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<ArchiveOutcome> {
     match fs::read(source) {
         Ok(bytes) => {
             if hash(&bytes) != digest {
-                return Err(different());
+                return Ok(ArchiveOutcome::Conflict);
             }
             if !publish_new(destination, &bytes)? && hash(&fs::read(destination)?) != digest {
-                return Err(different());
+                return Ok(ArchiveOutcome::Conflict);
             }
             // The archive must survive loss of power before unlinking the old name.
-            sync_dir(parent(destination)?)?;
-            fs::remove_file(source)?;
-            sync_dir(parent(source)?)
+            sync_directory(parent(destination)?)?;
+            match fs::remove_file(source) {
+                Ok(()) => {}
+                // ERROR_SHARING_VIOLATION: a reader can allow the copy but deny deletion.
+                Err(error) if cfg!(windows) && error.raw_os_error() == Some(32) => {
+                    return Ok(ArchiveOutcome::SourceOpen);
+                }
+                Err(error) => return Err(error),
+            }
+            sync_directory(parent(source)?)?;
+            Ok(ArchiveOutcome::Complete)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             if hash(&fs::read(destination)?) == digest {
-                Ok(())
+                sync_directory(parent(destination)?)?;
+                sync_directory(parent(source)?)?;
+                Ok(ArchiveOutcome::Complete)
             } else {
-                Err(different())
+                Ok(ArchiveOutcome::Conflict)
             }
         }
         Err(error) => Err(error),
@@ -358,6 +427,15 @@ pub fn finish(
     store: &FedStore,
     user_file: &Path,
     unstamped: bool,
+) -> Result<FinishedImport, String> {
+    finish_with_archive(store, user_file, unstamped, archive)
+}
+
+fn finish_with_archive(
+    store: &FedStore,
+    user_file: &Path,
+    unstamped: bool,
+    archive: impl FnOnce(&Path, &Path, &str) -> io::Result<ArchiveOutcome>,
 ) -> Result<FinishedImport, String> {
     let persisted = store
         .legacy_device_import()
@@ -408,20 +486,27 @@ pub fn finish(
     let summary =
         (has_overrides && !published).then(|| format!("{IMPORT_SUMMARY_PREFIX}{overrides}"));
     let destination = store.data_dir().join("fed-profile.imported.json");
-    if let Err(error) = archive(&path, &destination, &digest) {
-        if error.kind() != io::ErrorKind::InvalidData {
-            return Err(format!(
-                "archive old device configuration {}: {error}",
-                path.display()
-            ));
-        }
-        // The imported paired devices and access lists are already committed to
-        // the store. Leave only the archive step pending, so a restart can finish
-        // it after the operator resolves the conflict, without importing again.
-        notices.insert(0, format!(
+    let outcome = archive(&path, &destination, &digest).map_err(|error| {
+        format!(
+            "archive old device configuration {}: {error}",
+            path.display()
+        )
+    })?;
+    let pending = match outcome {
+        ArchiveOutcome::Complete => None,
+        ArchiveOutcome::Conflict => Some(format!(
             "Legacy profile archive conflict: source {}; archive {}. Keep backups, move any conflicting archive aside or restore the original source, then restart Connected Devices",
             shown(&path), shown(&destination),
-        ));
+        )),
+        ArchiveOutcome::SourceOpen => Some(format!(
+            "Legacy profile {} is still open; the verified archive is at {}. Close the program using the profile and restart Connected Devices to finish cleanup",
+            shown(&path), shown(&destination),
+        )),
+    };
+    if let Some(notice) = pending {
+        // The imported policy is already committed. Leave the file step pending
+        // so that the next boot resumes cleanup without importing again.
+        notices.insert(0, notice);
         return Ok(FinishedImport {
             settings_written: published,
             summary,
@@ -612,6 +697,11 @@ mod tests {
         let original = json!({"device_key_path":"legacy-key","wan_port_mapping":false});
         let rig = Rig::new(&original);
         rig.commit(true);
+        let pending = rig.store.legacy_device_import().unwrap().unwrap();
+        assert!(
+            pending["path"].is_string(),
+            "keep the legacy UTF-8 record shape"
+        );
         assert!(rig.old_file.exists());
         assert!(!rig.archive_path().exists());
         assert!(!rig.user_file.exists());
@@ -632,6 +722,28 @@ mod tests {
         assert_eq!(fs::read(&rig.user_file).unwrap(), override_bytes);
         assert!(!rig.finish(true).settings_written);
         assert_eq!(rig.store.device_configuration_revision().unwrap(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_import_resumes_with_non_utf8_source_path() {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+        let mut rig = Rig::new(&json!({"wan_port_mapping":false}));
+        let source = rig
+            .root
+            .join(OsString::from_vec(b"profile-\xff.json".to_vec()));
+        fs::rename(&rig.old_file, &source).unwrap();
+        rig.old_file = source;
+        let legacy = fs::read(&rig.old_file).unwrap();
+        rig.commit(true);
+        assert!(rig.finish(true).settings_written);
+        assert!(!rig.old_file.exists());
+        assert_eq!(fs::read(rig.archive_path()).unwrap(), legacy);
+        assert_eq!(
+            rig.store.legacy_device_import().unwrap().unwrap()["state"],
+            "complete"
+        );
     }
 
     #[test]
@@ -669,6 +781,88 @@ mod tests {
         assert!(rig.finish(true).notices.is_empty());
         assert!(!rig.old_file.exists());
         assert_eq!(fs::read(&archive).unwrap(), legacy);
+        assert_eq!(rig.store.device_configuration_revision().unwrap(), 1);
+    }
+
+    #[test]
+    fn profile_import_archive_barrier_must_succeed_before_unlink_or_completion() {
+        let rig = Rig::new(&json!({"wan_port_mapping":false}));
+        rig.commit(false);
+        let original = fs::read(&rig.old_file).unwrap();
+        fs::write(rig.archive_path(), &original).unwrap();
+
+        let failed = finish_with_archive(
+            &rig.store,
+            &rig.user_file,
+            false,
+            |source, destination, digest| {
+                archive_with_sync(source, destination, digest, |directory| {
+                    assert_eq!(directory, destination.parent().unwrap());
+                    assert_eq!(
+                        fs::read(source).unwrap(),
+                        original,
+                        "source must still exist at the barrier"
+                    );
+                    Err(io::Error::other("archive directory barrier failed"))
+                })
+            },
+        );
+        let error = failed
+            .err()
+            .expect("lack of durability must stop completion");
+        assert!(
+            error.contains("archive directory barrier failed"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&rig.old_file).unwrap(), original);
+        assert_eq!(fs::read(rig.archive_path()).unwrap(), original);
+        assert_eq!(
+            rig.store.legacy_device_import().unwrap().unwrap()["state"],
+            "pending"
+        );
+
+        assert!(rig.finish(false).notices.is_empty());
+        assert!(!rig.old_file.exists());
+        assert_eq!(
+            rig.store.legacy_device_import().unwrap().unwrap()["state"],
+            "complete"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn profile_import_archive_sharing_violation_defers_only_cleanup() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let rig = Rig::new(&json!({"wan_port_mapping":false}));
+        let legacy = fs::read(&rig.old_file).unwrap();
+        rig.commit(true);
+        // FILE_SHARE_READ | FILE_SHARE_WRITE, not FILE_SHARE_DELETE.
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x3)
+            .open(&rig.old_file)
+            .unwrap();
+
+        let result = finish(&rig.store, &rig.user_file, true)
+            .expect("a no-delete reader must not block startup on the committed policy");
+        assert!(result.settings_written);
+        assert!(result.notices[0].contains("still open"));
+        assert_eq!(fs::read(&rig.old_file).unwrap(), legacy);
+        assert_eq!(fs::read(rig.archive_path()).unwrap(), legacy);
+        assert_eq!(
+            rig.store.legacy_device_import().unwrap().unwrap()["state"],
+            "pending"
+        );
+
+        drop(reader);
+        assert!(rig.finish(true).notices.is_empty());
+        assert!(!rig.old_file.exists());
+        assert_eq!(fs::read(rig.archive_path()).unwrap(), legacy);
+        assert_eq!(
+            rig.store.legacy_device_import().unwrap().unwrap()["state"],
+            "complete"
+        );
         assert_eq!(rig.store.device_configuration_revision().unwrap(), 1);
     }
 

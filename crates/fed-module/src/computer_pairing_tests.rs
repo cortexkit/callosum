@@ -364,7 +364,6 @@ fn ceremony_hub(f: &Fixture) -> Arc<CpairHub> {
     hub.configure(crate::cpair_runtime::CpairConfig {
         keypair: Arc::clone(&f.local),
         relay_control: None,
-        profile: None,
         shutdown: tokio_util::sync::CancellationToken::new(),
     });
     hub

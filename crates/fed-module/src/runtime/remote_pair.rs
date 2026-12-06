@@ -281,7 +281,7 @@ pub struct RemotePairHub {
     tasks: TaskTracker,
     task_admission: Mutex<()>,
     #[cfg(test)]
-    before_profile_settle: Mutex<Option<BlockingStage>>,
+    before_grant_result: Mutex<Option<BlockingStage>>,
     #[cfg(test)]
     before_invalidate: Mutex<Option<AsyncStage>>,
 }
@@ -296,14 +296,6 @@ type AsyncStage = (
     tokio::sync::oneshot::Sender<()>,
     tokio::sync::oneshot::Receiver<()>,
 );
-
-pub fn recover_profile(
-    store: &FedStore,
-    path: &std::path::Path,
-    db: &std::path::Path,
-) -> Result<String, String> {
-    crate::cli::remote_pair::recover_profile(path, db, store).map_err(|error| error.to_string())
-}
 
 impl RemotePairHub {
     async fn admit_leg(
@@ -350,7 +342,7 @@ impl RemotePairHub {
             tasks: TaskTracker::new(),
             task_admission: Mutex::new(()),
             #[cfg(test)]
-            before_profile_settle: Mutex::default(),
+            before_grant_result: Mutex::default(),
             #[cfg(test)]
             before_invalidate: Mutex::default(),
         })
@@ -528,11 +520,6 @@ impl RemotePairHub {
         let Some(config) = self.config.get() else {
             return;
         };
-        #[cfg(test)]
-        let legacy_fixture = config
-            .profile
-            .as_ref()
-            .map(|paths| (paths.path.clone(), paths.store_path.clone()));
         let store = Arc::clone(&self.store);
         let bound = control.clone();
         let own = config.keypair.public();
@@ -540,14 +527,6 @@ impl RemotePairHub {
             let profile = store
                 .remote_pair_profile(class)
                 .map_err(|error| error.to_string())?;
-            #[cfg(test)]
-            let profile = profile.or_else(|| {
-                legacy_fixture.and_then(|(path, db)| {
-                    crate::cli::remote_pair::remote_profile(&path, &db, class)
-                        .ok()
-                        .flatten()
-                })
-            });
             let mut id = [0; 16];
             rand::rngs::OsRng
                 .try_fill_bytes(&mut id)

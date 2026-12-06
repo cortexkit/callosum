@@ -6671,6 +6671,43 @@ fn linux_ipv6_flag_classification_covers_temporary_and_deprecated_lifetimes() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn linux_ipv6_netlink_attributes_prefer_the_local_address() {
+    use netlink_packet_route::{address::nlas::Nla, AddressMessage};
+    use std::net::Ipv6Addr;
+
+    let local: Ipv6Addr = "fd12:3456:789a::19".parse().unwrap();
+    let peer: Ipv6Addr = "fd12:3456:789a::20".parse().unwrap();
+    for (nlas, expected) in [
+        (vec![Nla::Address(local.octets().to_vec())], local),
+        (vec![Nla::Local(local.octets().to_vec())], local),
+        (
+            vec![
+                Nla::Local(local.octets().to_vec()),
+                Nla::Address(peer.octets().to_vec()),
+            ],
+            local,
+        ),
+        (
+            vec![
+                Nla::Address(peer.octets().to_vec()),
+                Nla::Local(local.octets().to_vec()),
+            ],
+            local,
+        ),
+    ] {
+        let mut row = AddressMessage::default();
+        row.nlas = nlas;
+        let mut result = Ipv6AddressFlagsByInterface::default();
+        record_linux_ipv6_row(&mut result, "test0", row).unwrap();
+        assert_eq!(
+            result.observed.unwrap()["test0"],
+            HashSet::from([IpAddr::V6(expected)])
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn linux_native_ipv6_flag_dump_is_complete() {
     let interfaces = default_net::get_interfaces();
     let flags =

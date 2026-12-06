@@ -238,42 +238,6 @@ async fn a_consume_failure_after_ownership_fails_the_window() {
     assert_eq!(b.roster(a.key()), None);
 }
 
-// ---- 4. the 120 s confirmation limit covers the grant ----
-
-/// The legacy grant fixture lets both confirmations reach a held writer lock.
-/// Neither side may grant after its confirmation deadline.
-#[tokio::test]
-async fn a_grant_waiting_past_the_deadline_grants_nothing_in_either_role() {
-    let (a, b) = ordered_keys();
-    let (key_a, key_b) = (a.public(), b.public());
-    let a =
-        Computer::with_grant_fixture(a, &[(key_b, "Computer B")], 0xaa, None, false, true).await;
-    let b =
-        Computer::with_grant_fixture(b, &[(key_a, "Computer A")], 0xbb, None, false, true).await;
-    let (id_a, id_b) = to_code(&a, &b).await;
-    let lock_a = Arc::clone(&a.profile_lock).lock_owned().await;
-    let lock_b = Arc::clone(&b.profile_lock).lock_owned().await;
-    confirm(&a, id_a, true).await;
-    confirm(&b, id_b, true).await;
-    // Let both sessions reach the grant and wait on the lock.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_millis(CONFIRM_DEADLINE_MS + 1_000)).await;
-    tokio::time::resume();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    drop((lock_a, lock_b));
-    for (computer, id, peer) in [(&a, id_a, b.key()), (&b, id_b, a.key())] {
-        let state = computer.wait_status(id, WatchState::is_terminal).await;
-        assert_eq!(state, WatchState::Expired { by: "here".into() });
-        assert_eq!(computer.roster(peer), None);
-        assert_eq!(
-            std::fs::read(&computer.profile).unwrap(),
-            br#"{"peers":[]}"#
-        );
-        assert!(computer.paired_devices().is_empty());
-    }
-}
-
 /// The grant transaction judges the deadline by the clock when it runs, not
 /// by a time sampled before it waited for its locks.
 #[tokio::test]

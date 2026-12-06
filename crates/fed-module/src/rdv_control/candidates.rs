@@ -1114,6 +1114,20 @@ impl InterfaceCache {
         self.last = Some((cheap, table.clone(), route.clone(), deadline));
         (table, route)
     }
+
+    #[cfg(target_os = "linux")]
+    fn refresh_with_live_inventory_route(
+        &mut self,
+        now: Instant,
+        cheap: Vec<InterfaceRecord>,
+        inspect: impl FnOnce() -> (InterfaceTable, Option<String>, bool),
+        route_lookup: impl FnOnce(&[InterfaceRecord]) -> Option<String>,
+    ) -> (InterfaceTable, Option<String>) {
+        let (table, _) = self.refresh(now, cheap, inspect);
+        // Policy rules and metrics can change while the interface records stay identical.
+        let route = route_lookup(&table.interfaces);
+        (table, route)
+    }
 }
 
 #[test]
@@ -1154,6 +1168,48 @@ fn interface_cache_inspects_only_on_change_or_rescue_deadline() {
     assert_eq!(updated.default_interface, "changed");
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn linux_inventory_route_refreshes_with_unchanged_address_records() {
+    let mut cache = InterfaceCache::default();
+    let now = Instant::now();
+    let records = [("first", 1), ("second", 2)]
+        .map(|(name, index)| InterfaceRecord {
+            name: name.into(),
+            index,
+            addresses: Vec::new(),
+            ipv4_subnets: Vec::new(),
+            ipv6_subnets: Vec::new(),
+            deprecated_addresses: HashSet::new(),
+            temporary_addresses: HashSet::new(),
+        })
+        .to_vec();
+    let (first_table, first_route) = cache.refresh_with_live_inventory_route(
+        now,
+        records.clone(),
+        || {
+            (
+                InterfaceTable {
+                    default_interface: "advertisement".into(),
+                    interfaces: records.clone(),
+                },
+                None,
+                true,
+            )
+        },
+        |interfaces| Some(interfaces[0].name.clone()),
+    );
+    let (second_table, second_route) = cache.refresh_with_live_inventory_route(
+        now + CANDIDATE_REFRESH_INTERVAL,
+        records,
+        || panic!("a route-only change must reuse the address records"),
+        |interfaces| Some(interfaces[1].name.clone()),
+    );
+    assert_eq!(first_table, second_table);
+    assert_eq!(first_route.as_deref(), Some("first"));
+    assert_eq!(second_route.as_deref(), Some("second"));
+}
+
 fn local_candidate_advertisement(
     listen_addr: Option<&str>,
     listener_families: ListenerFamilies,
@@ -1175,7 +1231,8 @@ fn local_candidate_advertisement(
         let readable = flags.is_ok();
         (interface_records(interfaces.clone(), flags), readable)
     };
-    let (table, default_interface) = cache.refresh(Instant::now(), cheap.clone(), || {
+    let snapshot = cheap.clone();
+    let inspect = || {
         #[cfg(target_os = "macos")]
         let (records, flags_readable) = {
             let flags = ipv6_address_flags_by_interface(&interfaces);
@@ -1184,6 +1241,9 @@ fn local_candidate_advertisement(
         };
         #[cfg(not(target_os = "macos"))]
         let records = cheap;
+        #[cfg(target_os = "linux")]
+        let default_interface = None;
+        #[cfg(not(target_os = "linux"))]
         let default_interface = default_route::interface_name(&records);
         let table = InterfaceTable {
             default_interface: default_net::get_default_interface()
@@ -1192,7 +1252,16 @@ fn local_candidate_advertisement(
             interfaces: records,
         };
         (table, default_interface, flags_readable)
-    });
+    };
+    #[cfg(target_os = "linux")]
+    let (table, default_interface) = cache.refresh_with_live_inventory_route(
+        Instant::now(),
+        snapshot,
+        inspect,
+        default_route::interface_name,
+    );
+    #[cfg(not(target_os = "linux"))]
+    let (table, default_interface) = cache.refresh(Instant::now(), snapshot, inspect);
     publish_private_subnets(own_private_subnets(), &table);
     // Keep the route-table preference separate from the existing advertisement
     // ranking hint so this display change cannot reorder cloud or mDNS data.
@@ -1785,7 +1854,7 @@ fn read_linux_ipv6_flags(
     use netlink_packet_core::{
         NetlinkMessage, NetlinkPayload, NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_REQUEST,
     };
-    use netlink_packet_route::{address::nlas::Nla, AddressMessage, RtnlMessage, AF_INET6};
+    use netlink_packet_route::{AddressMessage, RtnlMessage, AF_INET6};
     use netlink_sys::{protocols::NETLINK_ROUTE, Socket, SocketAddr as NetlinkAddr};
 
     let mut socket = Socket::new(NETLINK_ROUTE).map_err(|e| e.to_string())?;
@@ -1857,55 +1926,93 @@ fn read_linux_ipv6_flags(
                     let Some(name) = names.get(&address.header.index) else {
                         continue;
                     };
-                    let mut flags = u32::from(address.header.flags);
-                    let mut preferred = None;
-                    let mut ip = None;
-                    for nla in address.nlas {
-                        match nla {
-                            Nla::Address(bytes) => {
-                                let octets: [u8; 16] =
-                                    bytes.try_into().map_err(|_| "invalid IPv6 address")?;
-                                ip = Some(IpAddr::V6(octets.into()));
-                            }
-                            Nla::Flags(value) => flags = value,
-                            Nla::CacheInfo(bytes) => {
-                                let bytes: [u8; 16] =
-                                    bytes.try_into().map_err(|_| "invalid IPv6 cache info")?;
-                                preferred =
-                                    Some(u32::from_ne_bytes(bytes[..4].try_into().unwrap()));
-                            }
-                            _ => {}
-                        }
-                    }
-                    let ip = ip.ok_or("missing IPv6 address")?;
-                    let (temporary, deprecated) = classify_linux_ipv6_flags(flags, preferred);
-                    result
-                        .observed
-                        .as_mut()
-                        .unwrap()
-                        .entry((*name).into())
-                        .or_default()
-                        .insert(ip);
-                    if temporary {
-                        result
-                            .temporary
-                            .entry((*name).into())
-                            .or_default()
-                            .insert(ip);
-                    }
-                    if deprecated {
-                        result
-                            .deprecated
-                            .entry((*name).into())
-                            .or_default()
-                            .insert(ip);
-                    }
+                    record_linux_ipv6_row(&mut result, name, address)?;
                 }
                 _ => return Err("unexpected netlink dump message".into()),
             }
         }
     }
     Err("incomplete netlink address dump".into())
+}
+
+#[cfg(target_os = "linux")]
+fn record_linux_ipv6_row(
+    result: &mut Ipv6AddressFlagsByInterface,
+    name: &str,
+    address: netlink_packet_route::AddressMessage,
+) -> Result<(), &'static str> {
+    use netlink_packet_route::address::nlas::Nla;
+
+    let mut flags = u32::from(address.header.flags);
+    let mut preferred = None;
+    let mut address_bytes = None;
+    let mut local_bytes = None;
+    for nla in address.nlas {
+        match nla {
+            Nla::Address(bytes) => address_bytes = Some(bytes),
+            Nla::Local(bytes) => local_bytes = Some(bytes),
+            Nla::Flags(value) => flags = value,
+            Nla::CacheInfo(bytes) => {
+                let bytes: [u8; 16] = bytes.try_into().map_err(|_| "invalid IPv6 cache info")?;
+                preferred = Some(u32::from_ne_bytes(bytes[..4].try_into().unwrap()));
+            }
+            _ => {}
+        }
+    }
+    // On a point-to-point link IFA_ADDRESS names the peer if IFA_LOCAL exists.
+    let octets: [u8; 16] = local_bytes
+        .or(address_bytes)
+        .ok_or("missing IPv6 address")?
+        .try_into()
+        .map_err(|_| "invalid IPv6 address")?;
+    let ip = IpAddr::V6(octets.into());
+    // An address that has not passed duplicate address detection cannot
+    // advertise a listener even when it is present in the interface list.
+    const IFA_F_DADFAILED: u32 = 0x08;
+    const IFA_F_TENTATIVE: u32 = 0x40;
+    if flags & (IFA_F_DADFAILED | IFA_F_TENTATIVE) != 0 {
+        return Ok(());
+    }
+    let (temporary, deprecated) = classify_linux_ipv6_flags(flags, preferred);
+    result
+        .observed
+        .get_or_insert_with(HashMap::new)
+        .entry(name.into())
+        .or_default()
+        .insert(ip);
+    if temporary {
+        result.temporary.entry(name.into()).or_default().insert(ip);
+    }
+    if deprecated {
+        result.deprecated.entry(name.into()).or_default().insert(ip);
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn linux_ipv6_netlink_excludes_tentative_and_dad_failed_rows() {
+    use netlink_packet_route::{address::nlas::Nla, AddressMessage};
+    use std::net::Ipv6Addr;
+
+    for (flags, eligible) in [(0x80, true), (0xc0, false), (0x88, false)] {
+        let ip: Ipv6Addr = "fd12:3456:789a::19".parse().unwrap();
+        let mut row = AddressMessage::default();
+        row.nlas = vec![Nla::Address(ip.octets().to_vec()), Nla::Flags(flags)];
+        let mut result = Ipv6AddressFlagsByInterface {
+            observed: Some(HashMap::new()),
+            ..Default::default()
+        };
+        record_linux_ipv6_row(&mut result, "test0", row).unwrap();
+        let observed = result.observed.unwrap();
+        assert_eq!(
+            observed
+                .get("test0")
+                .is_some_and(|ips| ips.contains(&IpAddr::V6(ip))),
+            eligible,
+            "address flags {flags:#x}"
+        );
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
