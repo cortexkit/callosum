@@ -302,6 +302,42 @@ async fn a_burst_of_pairing_signals_is_folded_into_two_reads() {
 }
 
 #[tokio::test]
+async fn simultaneous_peer_key_watches_share_one_projection_per_change() {
+    let f = Fixture::new(Some("computer"));
+    f.announce(&[("msgsig_ed25519", "aa01", 1)]);
+    let mut ordinary = f.watch(None, SIGNAL_ONLY);
+    let mut vault = f.watch(reserved("claustrum"), SIGNAL_ONLY);
+    assert!(ordinary.next().await["peers"][0].get("class").is_none());
+    assert_eq!(vault.next().await["peers"][0]["class"], "computer");
+
+    let before = f.runtime.inventory_read_count();
+    f.announce(&[("msgsig_ed25519", "aa02", 2)]);
+    assert_ne!(ordinary.next().await, vault.next().await);
+    assert_eq!(f.runtime.inventory_read_count() - before, 1);
+    ordinary.close().await;
+    vault.close().await;
+}
+
+#[tokio::test]
+async fn opening_a_watch_does_not_send_a_snapshot_older_than_a_known_commit() {
+    let f = Fixture::new(Some("computer"));
+    f.announce(&[("msgsig_ed25519", "aa01", 1)]);
+    let mut existing = f.watch(None, SIGNAL_ONLY);
+    existing.next().await;
+
+    f.announce(&[("msgsig_ed25519", "aa02", 2)]);
+    let mut opened = f.watch(None, SIGNAL_ONLY);
+    let expected = handle_local_peer_keys_read(Some(&f.runtime), None);
+    let HandlerOutcome::Response(expected) = expected else {
+        panic!("the peer key read must be ready");
+    };
+    assert_eq!(opened.next_bytes().await, expected);
+    assert_eq!(existing.next_bytes().await, expected);
+    opened.close().await;
+    existing.close().await;
+}
+
+#[tokio::test]
 async fn class_backfill_notifies_only_a_vault_watch() {
     let f = Fixture::new(None);
     assert!(

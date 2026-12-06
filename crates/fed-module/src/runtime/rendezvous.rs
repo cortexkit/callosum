@@ -106,6 +106,14 @@ pub(super) fn serve_peer_keys_with(
     if !admission.serves_learned_facts() {
         return None;
     }
+    project_peer_keys(peer, facts, registry_platform)
+}
+
+fn project_peer_keys(
+    peer: PublicKey,
+    facts: crate::store::LearnedFacts,
+    registry_platform: Option<String>,
+) -> Option<PeerKeys> {
     let machine_id = facts.bound_machine_id.filter(|_| !facts.name_withheld);
     if machine_id.is_none() && facts.key_record.is_none() && registry_platform.is_none() {
         return None;
@@ -1067,6 +1075,7 @@ impl RendezvousRuntime {
             executor: tokio::runtime::Handle::try_current().ok(),
             registry_rows: Arc::new(StdMutex::new(HashMap::new())),
             devices_feed: Arc::default(),
+            peer_keys_feed: Arc::default(),
             #[cfg(test)]
             before_peer_insert: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
@@ -1544,10 +1553,25 @@ impl RendezvousRuntime {
             .map(|(pubkey, entry)| (*pubkey, Arc::clone(&entry.admission)))
             .collect();
         admissions.sort_by_key(|(pubkey, _)| pubkey.fingerprint());
+        let mut facts = match self
+            .shared
+            .store
+            .learned_facts_many(admissions.iter().map(|(key, _)| *key))
+        {
+            Ok(facts) => facts,
+            Err(error) => {
+                tracing::warn!(target: "runtime", "reading the peer key inventory failed; serving none: {error}");
+                return Vec::new();
+            }
+        };
         admissions
             .into_iter()
             .filter_map(|(pubkey, admission)| {
-                serve_peer_keys(&self.shared.store, pubkey, &admission)
+                let (facts, platform) = facts.remove(&pubkey)?;
+                if !admission.serves_learned_facts() {
+                    return None;
+                }
+                project_peer_keys(pubkey, facts, platform)
             })
             .collect()
     }
