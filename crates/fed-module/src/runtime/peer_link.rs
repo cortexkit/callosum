@@ -1300,30 +1300,70 @@ impl PeerLink {
         providers.release();
     }
 
-    pub(super) async fn invalidate_roster(&self, entry: RosterEntry) {
-        {
-            // Serialize class changes with acceptance so neither can miss the
-            // other's snapshot when a peer becomes a computer.
-            let mut latest = self.catalog_observation.lock().await;
-            if !entry.effective_verified() || entry.device_class != Some(DeviceClass::Computer) {
-                if !entry.effective_verified() {
-                    *latest = None;
-                }
-                self.forget_catalog().await;
-            } else if let Some(accepted) = latest.as_ref().filter(|accepted| {
-                self.admission
-                    .catalog_session_current(accepted.session_generation)
-            }) {
-                if let Err(error) = self.persist_catalog(accepted, entry.roster_version).await {
-                    tracing::error!(target: "runtime", "catalog persistence after roster update failed: {error}");
-                    self.shared.shutdown.cancel();
-                }
+    pub(super) async fn invalidate_roster(self: &Arc<Self>, entry: RosterEntry) {
+        let mut latest = self.catalog_observation.lock().await;
+        let eligible =
+            entry.effective_verified() && entry.device_class == Some(DeviceClass::Computer);
+        if !eligible {
+            if !entry.effective_verified() {
+                *latest = None;
+            }
+            self.forget_catalog().await;
+        } else if let Some(accepted) = latest.as_ref().filter(|accepted| {
+            self.admission
+                .catalog_session_current(accepted.session_generation)
+        }) {
+            if let Err(error) = self.persist_catalog(accepted, entry.roster_version).await {
+                tracing::error!(target: "runtime", "catalog persistence after roster update failed: {error}");
+                self.shared.shutdown.cancel();
             }
         }
-        let _peer_reconcile = self.catalog_processing.lock().await;
-        let mut providers = ProviderSetLease::take(&self.providers);
-        providers.providers_mut().invalidate_roster(entry).await;
-        providers.release();
+        drop(latest);
+        let promoted = {
+            let _peer_reconcile = self.catalog_processing.lock().await;
+            let mut providers = ProviderSetLease::take(&self.providers);
+            let promoted = eligible && !providers.providers_mut().roster.1;
+            providers.providers_mut().invalidate_roster(entry).await;
+            providers.release();
+            promoted
+        };
+        if promoted {
+            // Read the latest body after withdrawal, without holding the
+            // observation lock while a provider drains.
+            let latest = self.catalog_observation.lock().await;
+            if let Some(accepted) = latest.as_ref() {
+                self.replay_accepted_catalog(accepted).await;
+            }
+        }
+    }
+
+    async fn replay_accepted_catalog(self: &Arc<Self>, accepted: &AcceptedPeerCatalog) {
+        if !self
+            .admission
+            .catalog_session_current(accepted.session_generation)
+        {
+            return;
+        }
+        let subscriptions = self
+            .session
+            .origin_session(accepted.session_generation)
+            .is_some_and(|session| session.supported());
+        match self
+            .translate_catalog(
+                &accepted.body,
+                CatalogSource::Session(CatalogNegotiation { subscriptions }),
+            )
+            .await
+        {
+            Ok(modules) => self.enqueue_provider_reconcile(
+                accepted.session_generation,
+                accepted.generation,
+                modules,
+            ),
+            Err(error) => {
+                tracing::error!(target: "runtime", "could not replay accepted provider catalog: {error}")
+            }
+        }
     }
 
     pub(super) async fn complete_rotation(&self) {

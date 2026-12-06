@@ -138,6 +138,43 @@ async fn away_catalog_accepted_before_computer_classification_is_persisted() {
 }
 
 #[tokio::test]
+async fn round_18_class_promotion_applies_the_only_received_catalog() {
+    let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
+    let mut app = RosterEntry::local(LocalTrust::Verified, 1);
+    app.device_class = Some(DeviceClass::App);
+    assert!(harness.admission.publish_roster_entry(app));
+    let (_session, _events, _dispatch, link) = harness.peer_session(None, None);
+    link.enable_fake_provider_spawn();
+    let body = provider_catalog_body(vec![provider_catalog_module(
+        "promoted".into(),
+        serde_json::json!({"type":"object"}),
+    )]);
+    let session_generation = harness.admission.session_generation().unwrap();
+    link.process_catalog(session_generation, 1, &body)
+        .await
+        .unwrap();
+    link.wait_for_provider_reconcile_quiescence().await;
+    assert!(link.provider_snapshot().is_empty());
+
+    let computer = away_test_computer(&harness);
+    link.invalidate_roster(computer).await;
+    link.wait_for_provider_reconcile_quiescence().await;
+    let providers = link.provider_snapshot();
+    assert_eq!(
+        providers.len(),
+        1,
+        "promotion did not apply the retained catalog"
+    );
+    assert_eq!(providers[0].0, "promoted");
+    assert_eq!(
+        harness.admission.session_generation(),
+        Some(session_generation)
+    );
+    link.teardown_providers().await;
+    harness.cleanup();
+}
+
+#[tokio::test]
 async fn away_errors_preserve_detail_with_a_legacy_stored_catalog() {
     let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
     let entry = away_test_computer(&harness);
