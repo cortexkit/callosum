@@ -257,11 +257,16 @@ impl Claim {
     }
 
     pub(crate) fn refreshed_display_names(&self, stored: &RemoteClaim) -> Option<RemoteClaim> {
-        if self.agent_name.is_none() && self.flow_name.is_none() {
-            return None;
-        }
-        let updated = self.add_display_names(stored.clone());
-        (updated != *stored).then_some(updated)
+        self.display_names_over(stored)
+            .filter(|updated| updated != stored)
+    }
+
+    /// `stored` with this claim's display names, whether or not they differ:
+    /// `None` when this claim carries none, since omission never erases a
+    /// label.
+    pub(crate) fn display_names_over(&self, stored: &RemoteClaim) -> Option<RemoteClaim> {
+        (self.agent_name.is_some() || self.flow_name.is_some())
+            .then(|| self.add_display_names(stored.clone()))
     }
 
     pub(crate) fn canonical_value(&self) -> Value {

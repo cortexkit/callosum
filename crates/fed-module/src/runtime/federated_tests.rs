@@ -424,6 +424,7 @@ fn budget_claim(reference: &str, now: tokio::time::Instant, pinned: bool) -> Cla
     ClaimScope {
         record: ScopeRecord::new(reference, 1, ScopeKind::Federated),
         activity,
+        label_unknown: false,
     }
 }
 
@@ -1593,6 +1594,7 @@ async fn seed_scope_test_claim(
         ClaimScope {
             record,
             activity: ClaimActivity::new(tokio::time::Instant::now()),
+            label_unknown: false,
         },
     );
     key
@@ -1701,12 +1703,22 @@ async fn later_valid_display_names_update_the_same_claim() {
             .await
             .unwrap();
         assert_eq!(&prepared.selector.as_ref().unwrap().scope_ref, reference);
-        let live = control.live.lock().unwrap();
-        let stamp = live[reference].attributes.federated.as_ref().unwrap();
-        assert_eq!(
-            serde_json::to_value(&stamp.remote_claim).unwrap()["agent_name"],
-            expected
-        );
+        // The label is refreshed after the call is placed, not inside it.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let applied = {
+                    let live = control.live.lock().unwrap();
+                    let stamp = live[reference].attributes.federated.as_ref().unwrap();
+                    serde_json::to_value(&stamp.remote_claim).unwrap()["agent_name"] == expected
+                };
+                if applied && scopes.state.lock().unwrap().label_refreshes.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the label {expected} was never applied"));
     }
     assert_eq!(scopes.state.lock().unwrap().claims.len(), 1);
     {
@@ -3463,6 +3475,83 @@ async fn every_claim_scope_kind_is_stamp_required() {
             "the claim scope for {claim:?} / {origin:?} must require a stamp"
         );
     }
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A display label is never a reason to refuse or hold a call. A claim that
+/// already carries the provider places the call at once, and its label is
+/// refreshed afterwards. When a refresh's outcome is unknown, the next valid
+/// label is applied again even if it matches the label stored here.
+#[tokio::test(start_paused = true)]
+async fn label_refresh_never_holds_the_call_and_reapplies_after_an_unknown_outcome() {
+    let (scopes, control, _dispatch, mut harness, directory, provider) =
+        eviction_test_manager("label-refresh-background").await;
+    let peer = seed_scope_test_peer(&scopes, &directory);
+    seed_scope_test_base(&scopes, &control, peer, Some(provider.clone())).await;
+    let key = seed_scope_test_claim(&scopes, &control, peer, "sage", Some(provider)).await;
+    let reference = scopes.state.lock().unwrap().claims[&key]
+        .record
+        .scope_ref
+        .clone();
+    let live_label = || {
+        let live = control.live.lock().unwrap();
+        serde_json::to_value(
+            &live[&reference]
+                .attributes
+                .federated
+                .as_ref()
+                .unwrap()
+                .remote_claim,
+        )
+        .unwrap()["agent_name"]
+            .clone()
+    };
+    let place = |name: &'static str| {
+        let scopes = Arc::clone(&scopes);
+        async move {
+            scopes
+                .prepare_claim(
+                    peer,
+                    "stub",
+                    CallSurfaceKind::Tool,
+                    subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+                    Some(&serde_json::json!({"kind":"agent","agent_id":"sage","agent_name":name})),
+                    None,
+                    2,
+                    1,
+                )
+                .await
+                .map(drop)
+        }
+    };
+    let label_becomes = |expected: &'static str| async move {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while live_label() != expected {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the daemon's label never became {expected}"));
+    };
+
+    // Another scope change holds control; the call must not wait for it.
+    let held = scopes.control.lock().await;
+    let placed = tokio::time::timeout(Duration::from_secs(1), place("Sage")).await;
+    assert_eq!(placed, Ok(Ok(())), "a new label must not hold the call");
+    drop(held);
+    label_becomes("Sage").await;
+
+    // The daemon applies this refresh but its reply is lost.
+    control.lose_reply.lock().unwrap().push_back(true);
+    assert_eq!(place("Renamed").await, Ok(()));
+    label_becomes("Renamed").await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    // "Sage" is still the label stored here, but the daemon may hold another.
+    assert_eq!(place("Sage").await, Ok(()));
+    label_becomes("Sage").await;
+
     drop(scopes);
     harness.shutdown().await;
     std::fs::remove_dir_all(directory).unwrap();

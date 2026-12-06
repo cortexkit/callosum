@@ -212,6 +212,10 @@ struct ScopeState {
     /// Claims whose record a daemon call is changing. They take no calls
     /// until the reply is committed.
     applying_claims: HashSet<(PublicKey, String)>,
+    /// Display labels waiting to be applied to claims that already carry
+    /// their providers. A label never holds a call, so it is applied by a
+    /// background refresh, at most one running per claim.
+    label_refreshes: HashMap<(PublicKey, String), LabelRefresh>,
     /// Bumped by every committed change to `bases`, `claims` or
     /// `uncertain_claims`. A daemon reply is committed only while this still
     /// matches the revision its change was planned from.
@@ -612,6 +616,16 @@ struct BaseScope {
 struct ClaimScope {
     record: ScopeRecord,
     activity: Arc<ClaimActivity>,
+    /// A change to this claim's display label was sent but its outcome is
+    /// unknown, so the daemon may hold a label other than `record`'s. The
+    /// next valid label a call brings is applied even if it matches.
+    label_unknown: bool,
+}
+
+/// A display label waiting for [`FederatedScopes::refresh_claim_label`].
+struct LabelRefresh {
+    label: subc_protocol::scope::RemoteClaim,
+    running: bool,
 }
 
 struct ClaimRoute {
@@ -1979,6 +1993,9 @@ impl FederatedScopes {
         };
         drop(bridge);
         drop(order);
+        if let Some(key) = &key {
+            self.start_label_refresh(key);
+        }
         loop {
             let notify = Arc::clone(&self.route_changed);
             let changed = notify.notified();
@@ -2143,9 +2160,13 @@ impl FederatedScopes {
                 .as_ref()?
                 .remote_claim
                 .as_ref()?;
-            incoming.refreshed_display_names(stored)
+            if scope.label_unknown {
+                incoming.display_names_over(stored)
+            } else {
+                incoming.refreshed_display_names(stored)
+            }
         });
-        if (!carried || updated_names.is_some()) && !controlled {
+        if !carried && !controlled {
             return Ok(Placement::NeedControl);
         }
         // Pin the claim before any wait or daemon call releases the state
@@ -2160,15 +2181,25 @@ impl FederatedScopes {
             vec![Arc::clone(&scope.activity)],
             Arc::clone(&self.route_changed),
         );
-        if carried && updated_names.is_none() {
-            return Ok(Placement::Ready(
-                ScopeSelector::new(
-                    self.owner.clone(),
-                    &scope.record.scope_ref,
-                    Some(scope.record.scope_epoch),
-                ),
-                lease,
-            ));
+        if carried {
+            let selector = ScopeSelector::new(
+                self.owner.clone(),
+                &scope.record.scope_ref,
+                Some(scope.record.scope_epoch),
+            );
+            // A new label never holds the call: it is queued for a
+            // background refresh, which the caller starts.
+            if let Some(label) = updated_names {
+                state
+                    .label_refreshes
+                    .entry(key.clone())
+                    .and_modify(|refresh| refresh.label = label.clone())
+                    .or_insert(LabelRefresh {
+                        label,
+                        running: false,
+                    });
+            }
+            return Ok(Placement::Ready(selector, lease));
         }
         let mut record = scope.record.clone();
         if !carried {
@@ -2237,11 +2268,120 @@ impl FederatedScopes {
             ClaimScope {
                 record,
                 activity: Arc::clone(&activity),
+                label_unknown: false,
             },
         );
         drop(state);
         drop(marks);
         Ok(ClaimLease(vec![activity], Arc::clone(&self.route_changed)))
+    }
+
+    /// Start the background refresh of `key`'s queued display label, unless
+    /// none is queued or one is already running.
+    fn start_label_refresh(self: &Arc<Self>, key: &(PublicKey, String)) {
+        let Ok(mut state) = self.lock_state() else {
+            return;
+        };
+        let Some(refresh) = state.label_refreshes.get_mut(key) else {
+            return;
+        };
+        if std::mem::replace(&mut refresh.running, true) {
+            return;
+        }
+        drop(state);
+        let scopes = Arc::clone(self);
+        let key = key.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = scopes.shutdown.cancelled() => {}
+                () = scopes.refresh_claim_label(&key) => {}
+            }
+        });
+    }
+
+    /// Apply queued display labels to `key`'s claim at its current epoch,
+    /// one at a time, until none is left. Only `agent_name` and `flow_name`
+    /// change, so open routes and calls on the claim go on meanwhile; the
+    /// claim is not marked applying. A label whose outcome is unknown is
+    /// left marked unknown on the claim for the next call to apply again.
+    async fn refresh_claim_label(&self, key: &(PublicKey, String)) {
+        loop {
+            let order = self.control.lock().await;
+            let planned = {
+                let Ok(mut state) = self.lock_state() else {
+                    return;
+                };
+                let Some(label) = state.label_refreshes.get(key).map(|r| r.label.clone()) else {
+                    return;
+                };
+                let current = state
+                    .claims
+                    .get(key)
+                    .filter(|scope| !scope.activity.is_ending())
+                    .and_then(|scope| {
+                        let stored = scope.record.attributes.federated.as_ref()?;
+                        (scope.label_unknown || stored.remote_claim.as_ref() != Some(&label))
+                            .then(|| (scope.record.clone(), Arc::clone(&scope.activity)))
+                    });
+                let Some((mut record, activity)) = current else {
+                    state.label_refreshes.remove(key);
+                    return;
+                };
+                record
+                    .attributes
+                    .federated
+                    .as_mut()
+                    .expect("claim attributes")
+                    .remote_claim = Some(label.clone());
+                (record, label, activity, state.revision)
+            };
+            let (record, label, activity, revision) = planned;
+            let reply = self
+                .apply_scopes_held(&order, vec![record.clone()], vec![])
+                .await;
+            let Ok(mut state) = self.lock_state() else {
+                return;
+            };
+            let owned = state
+                .claims
+                .get(key)
+                .is_some_and(|scope| Arc::ptr_eq(&scope.activity, &activity));
+            match &reply {
+                Ok(reply)
+                    if reply.results.len() == 1
+                        && reply.results[0].scope_ref == record.scope_ref
+                        && reply.results[0].scope_epoch == record.scope_epoch =>
+                {
+                    if reply.results[0].outcome == ScopeRecordOutcome::Refused {
+                        // Nothing changed at the daemon.
+                    } else if owned && state.revision == revision {
+                        let scope = state.claims.get_mut(key).expect("owned claim");
+                        scope.record = record;
+                        scope.label_unknown = false;
+                        state.revision += 1;
+                    } else {
+                        mark_label_unknown(&mut state, key, &record);
+                    }
+                }
+                _ => {
+                    tracing::warn!(target: "runtime", "claim label refresh outcome is unknown; the next label is applied again");
+                    mark_label_unknown(&mut state, key, &record);
+                }
+            }
+            // A newer label queued meanwhile gets another pass; otherwise
+            // this refresh is done, applied or not.
+            if state
+                .label_refreshes
+                .get(key)
+                .is_none_or(|refresh| refresh.label == label)
+            {
+                state.label_refreshes.remove(key);
+                return;
+            }
+            drop(state);
+            drop(order);
+        }
     }
 
     /// Send a planned update for a pinned claim and commit it, unless
@@ -2258,17 +2398,23 @@ impl FederatedScopes {
     ) -> Result<(ScopeSelector, ClaimLease), &'static str> {
         let reply = self
             .apply_scopes_held(order, vec![record.clone()], vec![])
-            .await
-            .map_err(|_| "fed_busy")?;
-        if reply.results.len() != 1
-            || reply.results[0].scope_ref != record.scope_ref
-            || reply.results[0].scope_epoch != record.scope_epoch
-            || reply.results[0].outcome == ScopeRecordOutcome::Refused
-        {
-            return Err("fed_busy");
-        }
+            .await;
+        let applied = match &reply {
+            Ok(reply)
+                if reply.results.len() == 1
+                    && reply.results[0].scope_ref == record.scope_ref
+                    && reply.results[0].scope_epoch == record.scope_epoch =>
+            {
+                if reply.results[0].outcome == ScopeRecordOutcome::Refused {
+                    return Err("fed_busy");
+                }
+                true
+            }
+            _ => false,
+        };
         let mut state = self.lock_state().map_err(|_| "fed_busy")?;
-        if state.revision != planned {
+        if !applied || state.revision != planned {
+            mark_label_unknown(&mut state, key, &record);
             return Err("fed_busy");
         }
         let scope = state.claims.get_mut(key).ok_or("fed_busy")?;
@@ -2278,6 +2424,7 @@ impl FederatedScopes {
             Some(record.scope_epoch),
         );
         scope.record = record;
+        scope.label_unknown = false;
         state.revision += 1;
         drop(state);
         drop(marks);
@@ -3002,6 +3149,27 @@ impl FederatedScopes {
             &base.record.scope_ref,
             Some(base.record.scope_epoch),
         )))
+    }
+}
+
+/// Record that `key`'s claim may now hold `attempted`'s display label at the
+/// daemon though its stored record says otherwise.
+fn mark_label_unknown(state: &mut ScopeState, key: &(PublicKey, String), attempted: &ScopeRecord) {
+    let attempted = attempted
+        .attributes
+        .federated
+        .as_ref()
+        .and_then(|facts| facts.remote_claim.as_ref());
+    if let Some(scope) = state.claims.get_mut(key) {
+        let stored = scope
+            .record
+            .attributes
+            .federated
+            .as_ref()
+            .and_then(|facts| facts.remote_claim.as_ref());
+        if stored != attempted {
+            scope.label_unknown = true;
+        }
     }
 }
 
