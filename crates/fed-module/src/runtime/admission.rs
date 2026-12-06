@@ -2481,9 +2481,14 @@ impl PeerAdmission {
         accepted_clear && guards_clear
     }
 
-    pub(super) fn provider_has_no_ledgered_work(&self, generation: u64) -> bool {
-        let state = self.lock_state();
-        Self::provider_quiescent_locked(&state, generation)
+    pub(super) async fn wait_provider_work_quiescent(&self, generation: u64) {
+        loop {
+            let notified = self.changed.notified();
+            if Self::provider_quiescent_locked(&self.lock_state(), generation) {
+                return;
+            }
+            notified.await;
+        }
     }
 
     fn provider_fully_quiescent(&self, generation: u64) -> bool {

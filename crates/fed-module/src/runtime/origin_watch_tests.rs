@@ -475,6 +475,221 @@ async fn assert_origin_watch_session_closed(local: &mut TcpStream) {
     );
 }
 
+// The daemon half of a real SDK provider registration. Keep the listener so
+// tests can observe a replacement HELLO after the old stream ends.
+struct ProviderTestDaemon {
+    listener: TcpListener,
+    key: [u8; subc_transport::connection_file::MIN_KEY_LEN],
+}
+
+impl ProviderTestDaemon {
+    async fn new(connection_path: &Path) -> Self {
+        use subc_transport::connection_file as file;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let key = [7; file::MIN_KEY_LEN];
+        file::write_atomic(
+            connection_path,
+            &file::ConnectionInfo {
+                schema: file::SCHEMA_VERSION,
+                wire_version: Some(subc_protocol::PROTOCOL_VERSION),
+                endpoints: vec![file::Endpoint {
+                    host: "127.0.0.1".into(),
+                    port: listener.local_addr().unwrap().port(),
+                }],
+                key: key.to_vec(),
+                daemon_id: [0; file::DAEMON_ID_LEN],
+                pid: std::process::id(),
+                daemon_ver: "0.39.0".into(),
+            },
+        )
+        .unwrap();
+        Self { listener, key }
+    }
+
+    async fn registered(&self) -> TcpStream {
+        use crate::subc::scripted_daemon::reply;
+        use subc_protocol::FrameType;
+        use subc_transport::{connection_file, read_frame, write_frame};
+
+        timeout(Duration::from_secs(30), async {
+            let (mut stream, _) = self.listener.accept().await.unwrap();
+            subc_transport::authenticate_server(
+                &mut stream,
+                &self.key,
+                &[0; connection_file::DAEMON_ID_LEN],
+                "test",
+                Duration::from_secs(30),
+            )
+            .await
+            .unwrap();
+            let hello = read_frame(&mut stream).await.unwrap().unwrap();
+            assert_eq!(hello.header.ty, FrameType::Hello);
+            let ack = subc_protocol::ModuleHelloAckBody {
+                negotiated_ver: subc_protocol::PROTOCOL_VERSION,
+                subc_ops: Vec::new(),
+                subc_capabilities: Vec::new(),
+                storage: None,
+                machine_id: None,
+                resume_token: None,
+            };
+            write_frame(
+                &mut stream,
+                &reply(
+                    FrameType::HelloAck,
+                    0,
+                    0,
+                    hello.header.corr,
+                    serde_json::to_vec(&ack).unwrap(),
+                ),
+            )
+            .await
+            .unwrap();
+            stream
+        })
+        .await
+        .expect("the provider never registered with the daemon")
+    }
+}
+
+async fn start_provider_drain_call(local: &mut TcpStream, harness: &mut Harness) -> EffectRef {
+    use crate::subc::scripted_daemon::reply;
+    use subc_protocol::session::ModuleControlRequest;
+    use subc_protocol::{FrameType, RouteTarget};
+    use subc_transport::{read_frame, write_frame};
+
+    let bind = ModuleControlRequest::RouteBind {
+        route_channel: 12,
+        epoch: 1,
+        target: RouteTarget::ToolProvider {
+            module_id: format!(
+                "fed:{}:registration-race",
+                harness.peer_public.fingerprint()
+            ),
+        },
+        identity: subc_protocol::BindIdentity::new("direct-test", "local"),
+        principal: None,
+        consumer_capabilities: None,
+        role_versions: None,
+        admission_facts: None,
+        scope: None,
+        call_mode: None,
+    };
+    write_frame(
+        local,
+        &reply(
+            FrameType::Request,
+            0,
+            0,
+            1,
+            serde_json::to_vec(&bind).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    let bound = timeout(Duration::from_secs(30), read_frame(local))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(bound.header.ty, FrameType::Response, "{bound:?}");
+    write_frame(
+        local,
+        &reply(FrameType::Request, 12, 1, 2, call_body("read")),
+    )
+    .await
+    .unwrap();
+    let (effect, mutating, _) =
+        take_call(harness.next_peer_call_frame(Duration::from_secs(30)).await);
+    assert_eq!(mutating, Some(false));
+    effect
+}
+
+async fn provider_stop_crosses_an_accepted_call(demotion: bool) {
+    use subc_protocol::FrameType;
+    use subc_transport::read_frame;
+    use tokio::io::AsyncWriteExt;
+
+    let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+    let (session, _events, _, link) = harness.peer_session(None, None);
+    let daemon = ProviderTestDaemon::new(&session.shared.connection_file).await;
+    let module = provider_reconcile_test_module();
+    let ((), mut local) = tokio::join!(
+        link.reconcile_providers(1, vec![module.clone()]),
+        daemon.registered()
+    );
+    let generation = link.provider_snapshot()[0].1;
+    let effect = start_provider_drain_call(&mut local, &mut harness).await;
+    let started = harness.admission.lock_state().providers[&generation]
+        .drain_started
+        .clone();
+    let transition = tokio::spawn({
+        let link = Arc::clone(&link);
+        async move {
+            if demotion {
+                let mut app =
+                    RosterEntry::local(LocalTrust::Verified, link.admission.roster_version() + 1);
+                app.device_class = Some(DeviceClass::App);
+                assert!(link.admission.publish_roster_entry(app.clone()));
+                link.invalidate_roster(app).await;
+            } else {
+                link.reconcile_providers(2, Vec::new()).await;
+            }
+        }
+    });
+    timeout(Duration::from_secs(30), started.cancelled())
+        .await
+        .unwrap();
+    let pending = link
+        .outbound
+        .lock()
+        .await
+        .remove(&effect)
+        .expect("accepted provider call");
+    assert!(pending
+        .reply
+        .send(OutboundReply::Terminal(OutboundTerminal {
+            kind: CallFrameKind::Response,
+            binary: false,
+            body_omitted: false,
+            body: b"reply during drain".to_vec(),
+        }))
+        .is_ok());
+    let terminal = timeout(Duration::from_secs(30), read_frame(&mut local))
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("closed before the accepted reply");
+    assert_eq!(
+        (
+            terminal.header.ty,
+            terminal.header.channel,
+            terminal.header.corr
+        ),
+        (FrameType::Response, 12, 2)
+    );
+    assert_eq!(terminal.body, b"reply during drain");
+    let goodbye = timeout(Duration::from_secs(30), read_frame(&mut local))
+        .await
+        .expect("daemon never received provider deregistration")
+        .unwrap();
+    assert_eq!(
+        goodbye.map(|frame| (frame.header.ty, frame.header.channel)),
+        Some((FrameType::Goodbye, 0))
+    );
+    local.shutdown().await.unwrap();
+    timeout(Duration::from_secs(30), transition)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(link.provider_snapshot().is_empty());
+    harness.cleanup();
+}
+
+#[tokio::test]
+async fn round_18_demotion_flushes_reply_and_deregisters_provider() {
+    provider_stop_crosses_an_accepted_call(true).await;
+}
+
 #[tokio::test]
 async fn origin_watch_cap_counts_pending_across_providers_and_sends_nothing_at_cap() {
     let mut harness = Harness::new(&["mgmt-v1", "subscribe-v1"]).await;

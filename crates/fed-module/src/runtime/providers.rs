@@ -1,5 +1,38 @@
 use super::*;
 
+struct DrainingRegistration {
+    generation: u64,
+    _handle: Box<dyn ProviderModuleHandle>,
+    task: tokio_util::task::AbortOnDropHandle<()>,
+    stop: Option<ModuleStopHandle>,
+}
+
+impl DrainingRegistration {
+    fn new(entry: ProviderEntry) -> Self {
+        Self {
+            generation: entry.authority_generation,
+            _handle: entry.handle,
+            task: tokio_util::task::AbortOnDropHandle::new(entry.task),
+            stop: entry.stop,
+        }
+    }
+
+    async fn stop(&mut self, deadline: tokio::time::Instant) {
+        if let Some(stop) = &self.stop {
+            stop.stop();
+        } else {
+            // The test stand-in has no transport to drain.
+            self.task.abort();
+        }
+        if tokio::time::timeout_at(deadline, &mut self.task)
+            .await
+            .is_err()
+        {
+            self.task.abort();
+        }
+    }
+}
+
 impl RemovedProviderGuard {
     fn new(admission: Arc<PeerAdmission>, generation: u64) -> Self {
         Self {
@@ -274,21 +307,32 @@ impl ProviderSet {
     }
 
     async fn withdraw_all_for_roster(&mut self) {
+        let mut withdrawing = Vec::new();
         for (id, entry) in self.providers.drain() {
             let generation = entry.authority_generation;
             self.admission.freeze_provider(generation);
-            // Membership DRAIN closes the session after the bounded settlement
-            // wait. Dropping handles here is only provider withdrawal; unlike
-            // catalog replacement, this path never aborts or force-cancels a
-            // task that may own a ledgered effect.
-            drop(entry.handle);
-            if self.admission.provider_has_no_ledgered_work(generation) {
-                // With no admitted ledgered work, aborting only the idle provider
-                // serve task releases its registration promptly. The guarded
-                // path below never aborts a task that owns a ledger effect.
-                entry.task.abort();
-            }
-            drop(entry.task);
+            withdrawing.push((id, DrainingRegistration::new(entry)));
+        }
+        let settle_by = tokio::time::Instant::now() + PROVIDER_DRAIN_DEADLINE;
+        join_all(withdrawing.iter().map(|(_, registration)| {
+            tokio::time::timeout_at(
+                settle_by,
+                self.admission
+                    .wait_provider_work_quiescent(registration.generation),
+            )
+        }))
+        .await;
+        // The SDK needs the connection alive to write accepted replies and
+        // send its registration GOODBYE. The stop phase has its own bound.
+        let stop_by = tokio::time::Instant::now() + PROVIDER_SESSION_LOSS_STOP_BUDGET;
+        join_all(
+            withdrawing
+                .iter_mut()
+                .map(|(_, registration)| registration.stop(stop_by)),
+        )
+        .await;
+        for (id, registration) in withdrawing {
+            let generation = registration.generation;
             let admission = Arc::clone(&self.admission);
             tokio::spawn(async move {
                 admission.wait_provider_fully_quiescent(generation).await;
