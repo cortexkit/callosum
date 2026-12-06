@@ -2402,6 +2402,10 @@ one current device credential and uses that bearer for all its lookups. A missin
 or invalid credential produces an error on each target without making hosted GETs.
 Nothing is cached between discoveries.
 
+After the hosted lookups, callosum checks the returned targets against the
+current roster and tombstones again. It drops a target that no longer qualifies
+and does not add phones newly paired during the lookup.
+
 The transport key only names the target: the payload is sealed to
 `push.push_seal_pubkey`, not `target_x25519_pubkey_hex`. Generated discovery
 and refusal vectors live in `test-vectors/push-targets/`.
