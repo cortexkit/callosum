@@ -525,6 +525,37 @@ impl FedStore {
         })
     }
 
+    pub(crate) fn next_pairing_diagnostics_ms(
+        &self,
+        retention_ms: u64,
+    ) -> Result<Option<u64>, StoreError> {
+        self.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT
+                   (SELECT MIN(acked_at_ms) FROM rdv_join_notices n WHERE acked_at_ms IS NOT NULL
+                          AND NOT EXISTS (SELECT 1 FROM rdv_ack_outbox o WHERE o.join_event_id = n.join_event_id)),
+                   (SELECT MIN(MAX(expires_at_ms, COALESCE(claimed_at_ms, opened_at_ms) + 120000))
+                          FROM qr_pairing_windows WHERE state IN ('granted','declined','expired')),
+                   (SELECT MIN(ended_at_ms) FROM cpair_windows WHERE state IN ('granted','failed','declined','expired')),
+                   (SELECT MIN(expires_ms) FROM remote_pair_receipts),
+                   (SELECT MIN(CASE WHEN state = 'open' THEN expires_at_ms ELSE claimed_at_ms + 120000 END)
+                          FROM qr_pairing_windows WHERE state IN ('open','claimed','pending'))",
+                [],
+                |row| {
+                    let mut next = None;
+                    for col in 0..5 {
+                        if let Some(at) = row.get::<_, Option<i64>>(col)? {
+                            let at = nonnegative_i64(at, "pairing diagnostics expiry")?;
+                            let due = if col < 3 { at.saturating_add(retention_ms).saturating_add(1) } else { at };
+                            next = Some(next.map_or(due, |current: u64| current.min(due)));
+                        }
+                    }
+                    Ok(next)
+                },
+            )
+        })
+    }
+
     /// Run ONE bounded retention-prune batch against `fed_audit`.
     ///
     /// Retention prunes the oldest audit rows in bounded batches; the
@@ -567,6 +598,25 @@ impl FedStore {
         batch_rows: u64,
         continuation_target: Option<AuditPruneContinuation>,
     ) -> Result<AuditPruneOutcome, StoreError> {
+        self.fed_audit_prune_batch_with_snapshot(
+            cutoff_unix_ms,
+            max_rows,
+            low_water,
+            batch_rows,
+            continuation_target,
+            &mut None,
+        )
+    }
+
+    pub(crate) fn fed_audit_prune_batch_with_snapshot(
+        &self,
+        cutoff_unix_ms: i64,
+        max_rows: u64,
+        low_water: u64,
+        batch_rows: u64,
+        continuation_target: Option<AuditPruneContinuation>,
+        idle_oldest: &mut Option<Option<u64>>,
+    ) -> Result<AuditPruneOutcome, StoreError> {
         // A zero batch size cannot make progress and would loop forever in a
         // self-rescheduling worker, so reject it loudly rather than no-op.
         // debug_assert catches it in tests; the Err guards release builds.
@@ -588,6 +638,7 @@ impl FedStore {
             if count <= max_rows
                 && !oldest.is_some_and(|stamp| (stamp as i128) < i128::from(cutoff_unix_ms))
             {
+                *idle_oldest = Some(oldest);
                 return Ok(AuditPruneOutcome {
                     chain_broken_at: None,
                     break_preserved: false,

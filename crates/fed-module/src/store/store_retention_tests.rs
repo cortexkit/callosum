@@ -124,11 +124,26 @@ fn idle_pairing_diagnostics_retention_does_not_open_writer() {
     let transactions = prepared_actions(
         &store,
         |action| matches!(action, AuthAction::Transaction { .. }),
-        || assert_eq!(store.prune_pairing_diagnostics_batch(500, 500, 512).unwrap(), 0),
+        || {
+            assert_eq!(
+                store
+                    .prune_pairing_diagnostics_batch(500, 500, 512)
+                    .unwrap(),
+                0
+            )
+        },
     );
-    assert_eq!(transactions, 0, "fresh pairing rows must not take the writer slot");
+    assert_eq!(
+        transactions, 0,
+        "fresh pairing rows must not take the writer slot"
+    );
     let queries = capture_sql(&store, || {
-        assert_eq!(store.prune_pairing_diagnostics_batch(500, 500, 512).unwrap(), 0);
+        assert_eq!(
+            store
+                .prune_pairing_diagnostics_batch(500, 500, 512)
+                .unwrap(),
+            0
+        );
     });
     for (table, index) in [
         ("rdv_join_notices", "rdv_join_notices_acknowledged_age"),
@@ -136,7 +151,10 @@ fn idle_pairing_diagnostics_retention_does_not_open_writer() {
         ("cpair_windows", "cpair_windows_terminal_age"),
     ] {
         let query = queries.iter().find(|query| query.contains(table)).unwrap();
-        let plan = store.store.with_conn(|conn| issued_query_plan(conn, query)).unwrap();
+        let plan = store
+            .store
+            .with_conn(|conn| issued_query_plan(conn, query))
+            .unwrap();
         assert!(plan.iter().any(|step| step.contains(index)), "{plan:?}");
         if table == "cpair_windows" {
             assert!(
@@ -145,7 +163,12 @@ fn idle_pairing_diagnostics_retention_does_not_open_writer() {
             );
         }
     }
-    assert_eq!(store.prune_pairing_diagnostics_batch(999_999, 999_999, 512).unwrap(), 1);
+    assert_eq!(
+        store
+            .prune_pairing_diagnostics_batch(999_999, 999_999, 512)
+            .unwrap(),
+        1
+    );
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -166,17 +189,24 @@ fn pairing_retention_settles_an_expired_unwatched_qr_window() {
         Ok(())
     }).unwrap();
     let row = |store: &FedStore| {
-        store.store.with_conn(|conn| {
-            conn.query_row("SELECT state, psk FROM qr_pairing_windows", [], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        store
+            .store
+            .with_conn(|conn| {
+                conn.query_row("SELECT state, psk FROM qr_pairing_windows", [], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })
+                .optional()
             })
-            .optional()
-        }).unwrap()
+            .unwrap()
     };
     // Past the window's lifetime but not the diagnostics cutoff.
-    store.prune_pairing_diagnostics_batch(500, 3000, 512).unwrap();
+    store
+        .prune_pairing_diagnostics_batch(500, 3000, 512)
+        .unwrap();
     assert_eq!(row(&store), Some(("expired".to_owned(), vec![0; 32])));
-    store.prune_pairing_diagnostics_batch(999_999, 999_999, 512).unwrap();
+    store
+        .prune_pairing_diagnostics_batch(999_999, 999_999, 512)
+        .unwrap();
     assert_eq!(row(&store), None);
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
@@ -296,9 +326,24 @@ fn pairing_retention_preserves_obligations_and_recent_diagnostics() {
         }
         Ok(())
     }).unwrap();
-    assert_eq!(store.prune_pairing_diagnostics_batch(200000, 200000, 2).unwrap(), 3);
-    assert_eq!(store.prune_pairing_diagnostics_batch(200000, 200000, 2).unwrap(), 1);
-    assert_eq!(store.prune_pairing_diagnostics_batch(200000, 200000, 2).unwrap(), 0);
+    assert_eq!(
+        store
+            .prune_pairing_diagnostics_batch(200000, 200000, 2)
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        store
+            .prune_pairing_diagnostics_batch(200000, 200000, 2)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .prune_pairing_diagnostics_batch(200000, 200000, 2)
+            .unwrap(),
+        0
+    );
     store
         .store
         .with_conn(|conn| {

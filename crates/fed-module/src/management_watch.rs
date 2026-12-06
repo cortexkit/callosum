@@ -35,6 +35,7 @@ pub struct Signals {
     remote_pairing: watch::Sender<u64>,
     assertion_grace: tokio::sync::Notify,
     durable_roster: watch::Sender<u64>,
+    diagnostics_maintenance: tokio::sync::Notify,
     device_configuration: watch::Sender<u64>,
     /// Peer addresses changed: rendezvous candidates or live hub offers.
     /// Presence traffic, so only the watches that show addresses follow it.
@@ -96,6 +97,7 @@ impl Signals {
     }
     pub(crate) fn remote_pairing_changed(&self) {
         self.pairing_changed();
+        self.diagnostics_changed();
         self.remote_pairing
             .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
@@ -181,8 +183,17 @@ impl Signals {
     }
 
     pub(crate) fn qr_changed(&self) {
+        self.diagnostics_changed();
         self.qr
             .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
+    pub(crate) fn diagnostics_changed(&self) {
+        self.diagnostics_maintenance.notify_one();
+    }
+
+    pub(crate) async fn diagnostics_maintenance_requested(&self) {
+        self.diagnostics_maintenance.notified().await;
     }
 
     pub(crate) fn subscribe_qr(&self) -> watch::Receiver<u64> {

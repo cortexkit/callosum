@@ -352,6 +352,7 @@ struct BeforeIncompatibleCancel {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AuditRetentionWakeOutcome {
+    idle_oldest: Option<Option<u64>>,
     continuation_target: Option<AuditPruneContinuation>,
     self_reschedule: bool,
     chain_broken_at: Option<i64>,

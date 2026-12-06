@@ -177,9 +177,11 @@ pub(super) async fn run_audit_retention_batches(
     let mut wake_deleted_rows: u64 = 0;
     let mut wake_sealed_row_id: Option<i64> = None;
     let mut wake_cap_pruned = false;
+    let mut idle_oldest = None;
     for _ in 0..max_batches_per_wake {
         if shutdown.is_cancelled() {
             return AuditRetentionWakeOutcome {
+                idle_oldest: None,
                 continuation_target,
                 self_reschedule: false,
                 chain_broken_at: None,
@@ -206,6 +208,7 @@ pub(super) async fn run_audit_retention_batches(
             Ok(Err(error)) => {
                 tracing::error!(target: "runtime", "audit age base read failed: {error}");
                 return AuditRetentionWakeOutcome {
+                    idle_oldest: None,
                     continuation_target,
                     self_reschedule: false,
                     chain_broken_at: None,
@@ -215,6 +218,7 @@ pub(super) async fn run_audit_retention_batches(
             Err(error) => {
                 tracing::error!(target: "runtime", "audit age base task failed: {error}");
                 return AuditRetentionWakeOutcome {
+                    idle_oldest: None,
                     continuation_target,
                     self_reschedule: false,
                     chain_broken_at: None,
@@ -232,20 +236,24 @@ pub(super) async fn run_audit_retention_batches(
             if age_cutoff > base {
                 batch_store.audit_age_cutoff_advance(age_cutoff)?;
             }
-            batch_store.fed_audit_prune_batch(
+            let mut oldest = None;
+            let result = batch_store.fed_audit_prune_batch_with_snapshot(
                 age_cutoff,
                 max_rows,
                 low_water,
                 AUDIT_PRUNE_BATCH_ROWS,
                 incoming_target,
-            )
+                &mut oldest,
+            )?;
+            Ok::<_, StoreError>((result, oldest))
         })
         .await;
-        let outcome = match outcome {
+        let (outcome, oldest) = match outcome {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(error)) => {
                 tracing::error!(target: "runtime", "audit retention prune batch failed: {error}");
                 return AuditRetentionWakeOutcome {
+                    idle_oldest: None,
                     continuation_target,
                     self_reschedule: false,
                     chain_broken_at: None,
@@ -255,6 +263,7 @@ pub(super) async fn run_audit_retention_batches(
             Err(error) => {
                 tracing::error!(target: "runtime", "audit retention prune batch task failed: {error}");
                 return AuditRetentionWakeOutcome {
+                    idle_oldest: None,
                     continuation_target,
                     self_reschedule: false,
                     chain_broken_at: None,
@@ -264,6 +273,7 @@ pub(super) async fn run_audit_retention_batches(
         };
         if let Some(row_id) = outcome.chain_broken_at.filter(|_| !outcome.break_preserved) {
             return AuditRetentionWakeOutcome {
+                idle_oldest: None,
                 continuation_target: None,
                 self_reschedule: false,
                 chain_broken_at: Some(row_id),
@@ -277,6 +287,7 @@ pub(super) async fn run_audit_retention_batches(
                 .check(crate::store::FaultPoint::AfterAuditRetentionBatch);
         }
         wake_cap_pruned |= outcome.cap_pruned_within_window;
+        idle_oldest = oldest;
         wake_deleted_rows = wake_deleted_rows.saturating_add(outcome.deleted_rows);
         if let Some(sealed) = outcome.sealed_row_id {
             wake_sealed_row_id = Some(sealed);
@@ -303,6 +314,7 @@ pub(super) async fn run_audit_retention_batches(
     }
 
     AuditRetentionWakeOutcome {
+        idle_oldest,
         continuation_target,
         self_reschedule: continuation_target.is_some() && !shutdown.is_cancelled(),
         chain_broken_at: None,
@@ -372,15 +384,20 @@ pub(super) async fn run_audit_retention_task(
     let mut cap_prune_log = CapPruneLog::default();
     let mut previous_limits = (retention_ms, max_rows);
     let mut age_clock = AuditAgeClock::default();
+    let mut pairing_at = tokio::time::Instant::now();
+    let mut relay_at = pairing_at;
 
     loop {
         let notified = wake.notified();
-        tokio::select! {
+        let diagnostics_at = pairing_at.min(relay_at);
+        let diagnostics_dirty = tokio::select! {
             () = shutdown.cancelled() => return,
-            () = sleep(poll_interval) => {},
-            () = notified => {},
-            () = crate::settings::changed(&mut settings) => {},
-        }
+            () = sleep(poll_interval) => false,
+            () = notified => false,
+            () = crate::settings::changed(&mut settings) => true,
+            () = store.management_signals.diagnostics_maintenance_requested() => true,
+            () = tokio::time::sleep_until(diagnostics_at) => false,
+        };
 
         let read_limits = || {
             settings
@@ -394,6 +411,7 @@ pub(super) async fn run_audit_retention_task(
 
         let outcome = if audit_pruning_disabled {
             AuditRetentionWakeOutcome {
+                idle_oldest: None,
                 continuation_target: None,
                 self_reschedule: false,
                 chain_broken_at: None,
@@ -476,7 +494,8 @@ pub(super) async fn run_audit_retention_task(
             None => {}
         }
         continuation_target = outcome.continuation_target;
-        for _ in 0..max_batches_per_wake {
+        let pairing_due = diagnostics_dirty || pairing_at <= tokio::time::Instant::now();
+        for _ in 0..if pairing_due { max_batches_per_wake } else { 0 } {
             if shutdown.is_cancelled() {
                 return;
             }
@@ -504,13 +523,28 @@ pub(super) async fn run_audit_retention_task(
                 }
             }
         }
-        let maintenance_store = Arc::clone(&store);
-        let maintenance = run_blocking("audit retention snapshot", move || {
-            maintenance_store.audit_retention_snapshot()
-        })
-        .await;
+        if pairing_due {
+            let maintenance_store = Arc::clone(&store);
+            let retention = read_limits().0;
+            let next = run_blocking("pairing diagnostics expiry", move || {
+                maintenance_store.next_pairing_diagnostics_ms(retention)
+            })
+            .await;
+            pairing_at = diagnostics_deadline(next.ok().and_then(Result::ok).flatten());
+        }
+        let maintenance = if let Some(oldest) = outcome.idle_oldest {
+            Ok(Ok(oldest))
+        } else {
+            let maintenance_store = Arc::clone(&store);
+            run_blocking("audit retention snapshot", move || {
+                maintenance_store
+                    .audit_retention_snapshot()
+                    .map(|(_, oldest)| oldest)
+            })
+            .await
+        };
         match maintenance {
-            Ok(Ok((_, oldest))) => {
+            Ok(Ok(oldest)) => {
                 *health
                     .audit_oldest_retained_ms
                     .lock()
@@ -523,8 +557,11 @@ pub(super) async fn run_audit_retention_task(
                 tracing::error!(target: "runtime", "operational retention task failed: {error}")
             }
         }
-        run_relay_attempt_retention_wake(&store, read_limits, &shutdown, max_batches_per_wake)
-            .await;
+        if diagnostics_dirty || relay_at <= tokio::time::Instant::now() {
+            run_relay_attempt_retention_wake(&store, read_limits, &shutdown, max_batches_per_wake)
+                .await;
+            relay_at = diagnostics_deadline(store.next_relay_diagnostics_ms(read_limits().0));
+        }
         if outcome.self_reschedule {
             // Notify coalescing makes this a near-term self-reschedule without
             // allocating another timer for every bounded batch.
@@ -532,6 +569,20 @@ pub(super) async fn run_audit_retention_task(
             tokio::task::yield_now().await;
         }
     }
+}
+
+fn diagnostics_deadline(next: Option<u64>) -> tokio::time::Instant {
+    let recovery = Duration::from_secs(300);
+    let delay = next.map_or(recovery, |at| {
+        let remaining = at.saturating_sub(unix_now_ms());
+        if remaining == 0 {
+            // A saturated batch or failed write can leave already-due rows.
+            Duration::from_secs(30)
+        } else {
+            Duration::from_millis(remaining).min(recovery)
+        }
+    });
+    tokio::time::Instant::now() + delay
 }
 
 /// Spawn the one process-global operational retention worker and register its

@@ -932,6 +932,7 @@ impl FedStore {
             schedule.dirty = true;
         }
         self.notify_audit_prune_wake();
+        self.management_signals.diagnostics_changed();
         Ok(row_id)
     }
 
@@ -1067,6 +1068,7 @@ impl FedStore {
         })?;
         crate::lock_poison::lock(&self.relay_retention).dirty = true;
         self.notify_audit_prune_wake();
+        self.management_signals.diagnostics_changed();
         Ok(())
     }
 
@@ -1379,7 +1381,22 @@ impl FedStore {
                 rusqlite::params![join_event_id],
             )?;
             Ok(())
-        })
+        })?;
+        self.management_signals.diagnostics_changed();
+        Ok(())
+    }
+
+    pub(crate) fn next_relay_diagnostics_ms(&self, retention_ms: u64) -> Option<u64> {
+        let schedule = crate::lock_poison::lock(&self.relay_retention);
+        [schedule.oldest_terminal_ms, schedule.oldest_abandoned_ms]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|oldest| {
+                (oldest.max(0) as u64)
+                    .saturating_add(retention_ms)
+                    .saturating_add(1)
+            })
     }
 
     /// Append a locally enforced tombstone fact. The table is append-only:
