@@ -1466,22 +1466,29 @@ fn peers_array_mut(document: &mut Value) -> Result<&mut Vec<Value>, CliError> {
         })
 }
 
-fn parse_string_flag(args: &[OsString], index: &mut usize, flag: &str) -> Result<String, CliError> {
-    if *index + 1 >= args.len() {
-        return Err(CliError::usage(format!("missing value for {flag}")));
+fn flag_value<'a>(
+    args: &'a [OsString],
+    index: &mut usize,
+    flag: &str,
+) -> Result<&'a OsString, CliError> {
+    let value = args
+        .get(*index + 1)
+        .ok_or_else(|| CliError::usage(format!("missing value for {flag}")))?;
+    if value.as_encoded_bytes().starts_with(b"-") {
+        return Err(CliError::usage(format!(
+            "missing value for {flag} before option {value:?}"
+        )));
     }
-    let value = string_arg(&args[*index + 1], flag)?;
     *index += 2;
     Ok(value)
 }
 
+fn parse_string_flag(args: &[OsString], index: &mut usize, flag: &str) -> Result<String, CliError> {
+    string_arg(flag_value(args, index, flag)?, flag)
+}
+
 fn parse_path_flag(args: &[OsString], index: &mut usize, flag: &str) -> Result<PathBuf, CliError> {
-    if *index + 1 >= args.len() {
-        return Err(CliError::usage(format!("missing value for {flag}")));
-    }
-    let value = PathBuf::from(&args[*index + 1]);
-    *index += 2;
-    Ok(value)
+    flag_value(args, index, flag).map(PathBuf::from)
 }
 
 fn unexpected_argument(arg: impl AsRef<OsStr>) -> CliError {

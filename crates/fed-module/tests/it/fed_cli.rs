@@ -504,6 +504,29 @@ fn argument_errors_name_the_problem_and_point_to_level_help() {
     }
 }
 
+#[test]
+fn expose_rejects_an_option_in_place_of_the_tool_name() {
+    let output = cli_command()
+        .args([
+            "expose",
+            "add",
+            "--profile",
+            "unused",
+            "--module",
+            "stub",
+            "--tool",
+            "--typo",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr.contains("missing value for --tool") && stderr.contains("--typo"),
+        "{stderr}"
+    );
+}
+
 /// Placement on another computer runs `ck-callosum --version` to confirm which
 /// build landed, so it prints exactly one line naming the crate version and the
 /// 12-hex commit the binary was built from, and exits 0. A source snapshot
