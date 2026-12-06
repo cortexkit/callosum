@@ -494,7 +494,7 @@ impl SecretSource {
             Self::write_token_record(&state, state.path.as_deref(), &token, Some(&digest))
                 .and_then(|()| {
                     self.store
-                        .set_enrollment_fields(&[
+                        .set_sign_in_fields(&[
                             ("account_signing_key", json!(pin)),
                             ("account_id", json!(account)),
                         ])

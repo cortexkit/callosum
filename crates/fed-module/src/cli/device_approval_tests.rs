@@ -2816,6 +2816,56 @@ mod join_flow {
         }), &ed25519_hex(6), "Studio computer")).await.unwrap_err().0, REFUSED);
     }
 
+    #[tokio::test]
+    async fn join_status_does_not_report_a_replaced_sign_in_as_active() {
+        let h = harness("http://127.0.0.1:9", Some(ed25519_hex(6)));
+        let source = &h.context.secrets;
+        let pin = active().account_signing_key;
+        let token = |account: &str, id: &str| {
+            format!(
+                "{}.seal",
+                URL_SAFE_NO_PAD.encode(
+                    serde_json::to_vec(&json!({"account_id": account, "token_id": id,
+                "x25519_pubkey_hex": h.device.public().to_hex()}))
+                    .unwrap()
+                )
+            )
+        };
+        let original = token(ACCOUNT, "first");
+        source
+            .publish_sign_in(original.clone(), pin.clone())
+            .unwrap();
+        source
+            .store()
+            .set_enrollment_field(
+                "pair_join_result",
+                &json!({
+                    "state":"active", "enrollment_id":ID, "account":ACCOUNT
+                }),
+            )
+            .unwrap();
+        assert!(source
+            .renew_token(&original, token(ACCOUNT, "renewed"))
+            .unwrap());
+        assert_eq!(
+            call(&h, STATUS, json!({})).await.unwrap()["state"],
+            "active"
+        );
+
+        let replacement = token(ID, "separate-sign-in");
+        call(
+            &h,
+            crate::secret_ops::LOGIN,
+            json!({"device_token":replacement,"account_signing_key":pin}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            call(&h, STATUS, json!({})).await.unwrap(),
+            json!({"state":"none"})
+        );
+    }
+
     /// The second registration challenge `ck account` may ask for after a lost reply.
     const RETRY_CHALLENGE: &str = "01ARZ3NDEKTSV4RRFFQ69G5FB2";
 

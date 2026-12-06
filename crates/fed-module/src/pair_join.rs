@@ -586,10 +586,23 @@ async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
         // No join is waiting: answer for the last join that ended, and only for it.
         let context_for_store = Arc::clone(context);
         let ended = blocking("read join result", move || {
-            context_for_store
-                .secrets
-                .read_pair_join_result()
-                .map_err(unavailable)
+            let secrets = &context_for_store.secrets;
+            let result = secrets.read_pair_join_result().map_err(unavailable)?;
+            if let Some(result) = &result {
+                if result.state == PairJoinState::Active {
+                    let credential = secrets
+                        .optional_authentication_credential()
+                        .map_err(unavailable)?;
+                    let current_account = credential.as_ref().and_then(|current| {
+                        cortexkit_fed_client::enrollment::enrollment_account(&current.device_token)
+                            .ok()
+                    });
+                    if current_account.as_deref() != Some(result.account.as_str()) {
+                        return Ok(None);
+                    }
+                }
+            }
+            Ok(result)
         })
         .await?;
         return match ended {
