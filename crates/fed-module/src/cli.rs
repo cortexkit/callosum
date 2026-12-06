@@ -306,18 +306,55 @@ fn cmd_expose_edit(args: &[OsString], action: &str) -> Result<(), CliError> {
             "specify exactly one of --tool and --operation",
         ));
     }
+    let group = require_flag(group, "--profile")?;
+    let module = require_flag(module, "--module")?;
+    let entry = if let Some(tool) = tool.as_deref() {
+        ("tool", tool)
+    } else {
+        (
+            "operation",
+            operation.as_deref().expect("validated exposure axis"),
+        )
+    };
     let reply = trust_ops(
         crate::trust_management::EXPOSE_EDIT,
         serde_json::json!({
-            "add": action == "add", "group": require_flag(group, "--profile")?, "module": require_flag(module, "--module")?,
+            "add": action == "add", "group": group, "module": module,
             "tool": tool, "operation": operation,
         }),
     )?;
+    write_expose_edit_result(
+        action,
+        &group,
+        &module,
+        entry,
+        &reply,
+        &mut std::io::stdout().lock(),
+    )
+}
+
+fn write_expose_edit_result(
+    action: &str,
+    group: &str,
+    module: &str,
+    (axis, entry): (&str, &str),
+    reply: &Value,
+    mut output: impl Write,
+) -> Result<(), CliError> {
+    if action == "add" {
+        writeln!(output, "Added {axis} {module}/{entry} to profile {group}.")
+    } else {
+        writeln!(
+            output,
+            "Removed {axis} {module}/{entry} from profile {group}."
+        )
+    }
+    .map_err(device_store_error)?;
     for status in reply["devices"].as_array().into_iter().flatten() {
         if let (Some(name), Some(verified)) =
             (status["name"].as_str(), status["verified"].as_bool())
         {
-            println!("{name} verified={verified}");
+            writeln!(output, "{name} verified={verified}").map_err(device_store_error)?;
         }
     }
     Ok(())
