@@ -618,7 +618,21 @@ fn retire_roster_entry(
         .optional()
         .map_err(|error| StoreError::Backend(format!("read roster retirement row: {error}")))?;
     let outcome = match current_version {
-        None if removed => RosterRetirementOutcome::Retired,
+        None if removed => {
+            // The stored device row is restored trust too, so its removal is
+            // journaled like a roster retirement, before the commit; otherwise a
+            // restore from an older backup brings the device back. A key with no
+            // roster row has no roster version to record, so it records 0.
+            append_locked_roster_retirement_journal(
+                &mut journal,
+                &RosterJournalEntry::Retire {
+                    peer_pubkey_hex: peer_pubkey_hex.to_string(),
+                    roster_version_retired: 0,
+                    retired_at_ms: now_unix_ms(),
+                },
+            )?;
+            RosterRetirementOutcome::Retired
+        }
         None => RosterRetirementOutcome::NoSuchRow,
         Some(current_version) => {
             let actual = nonnegative_i64(current_version, "roster_version").map_err(|error| {

@@ -761,3 +761,66 @@ fn a_refused_verification_leaves_no_success_shaped_sidecar() {
         "a refused verification must leave no success-shaped sidecar"
     );
 }
+
+/// Unpairing a configured device that never reached the roster removes its
+/// stored row, and that removal must reach the retirement journal like any
+/// other: the device configuration is restored trust, so without the line a
+/// restore from a backup taken before the unpair puts the device back.
+#[test]
+fn unpairing_a_device_with_no_roster_row_survives_a_trust_restore() {
+    let source = temp_dir("unpair-configured-source");
+    let store = FedStore::open(&descriptor(&source)).unwrap();
+    let key = DeviceKeypair::generate().unwrap().public();
+    let path = source.join("store.db");
+    device_configuration_cli_write(&path, |state| {
+        state.devices.push(PairedDevice {
+            public_key: key,
+            name: "Old laptop".into(),
+            address: Some("laptop.local:7841".into()),
+            bind_session: "fed-peer-old-laptop".into(),
+            permission_group: None,
+        });
+        Ok(())
+    })
+    .unwrap();
+    drop(store);
+    let backup = export_trust_document(&path).unwrap();
+
+    assert_eq!(
+        rdv_cli_unpair_device(&path, key).unwrap(),
+        RosterRetirementOutcome::Retired
+    );
+    let journal = std::fs::read_to_string(source.join("roster-retirements.jsonl")).unwrap();
+    match parse_roster_retirement_journal(&journal).unwrap().as_slice() {
+        // A key with no roster row has no roster version to record.
+        [RosterJournalEntry::Retire {
+            peer_pubkey_hex,
+            roster_version_retired: 0,
+            ..
+        }] => assert_eq!(peer_pubkey_hex, &key.to_hex()),
+        other => panic!("expected one Retire line for the unpaired key, got {other:?}"),
+    }
+
+    let target = temp_dir("unpair-configured-restored");
+    std::fs::copy(
+        source.join("roster-retirements.jsonl"),
+        target.join("roster-retirements.jsonl"),
+    )
+    .unwrap();
+    let receipt = import_trust_document(&backup.bytes, &target, None).unwrap();
+    assert_eq!(receipt.retirements_reapplied, 1);
+    let restored = FedStore::open(&descriptor(&target)).unwrap();
+    assert!(
+        restored
+            .device_configuration()
+            .unwrap()
+            .devices
+            .iter()
+            .all(|device| device.public_key != key),
+        "an unpaired device must stay removed after a restore"
+    );
+    drop(restored);
+    for path in [source, target] {
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
