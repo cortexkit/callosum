@@ -27,7 +27,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    coordinator::{OriginMutation, QUEUE_TIMEOUT},
+    coordinator::{CatalogLease, OriginMutation, QUEUE_TIMEOUT},
     work::Work,
     ClientCoordinator, ClientStore, CoordinatorError, MutationVerdict, OperationKind,
     OriginSession, PendingStatusQueries, RecoverySettlement, RecoveryWaiters, Terminal,
@@ -364,6 +364,7 @@ struct SessionState {
     closed: bool,
     rotating: bool,
     snapshot: Option<PublishedSnapshot>,
+    catalog_lease: Option<CatalogLease>,
 }
 
 struct PublishedSnapshot {
@@ -373,8 +374,6 @@ struct PublishedSnapshot {
 
 pub(crate) struct OriginWire {
     negotiated: NegotiatedSession,
-    // The high-water mark belongs to the peer incarnation, not this transport.
-    highwater: Arc<Mutex<Option<u64>>>,
     state: Mutex<SessionState>,
     catalog_changed: Notify,
     live: Arc<ReplyMap<LiveReply>>,
@@ -393,14 +392,16 @@ impl OriginWire {
 
     pub(crate) fn new(
         negotiated: NegotiatedSession,
-        highwater: Arc<Mutex<Option<u64>>>,
+        catalog_lease: CatalogLease,
         recovered: Arc<RecoveryReplies>,
         pending: PendingStatusQueries,
     ) -> Self {
         Self {
             negotiated,
-            highwater,
-            state: Mutex::default(),
+            state: Mutex::new(SessionState {
+                catalog_lease: Some(catalog_lease),
+                ..SessionState::default()
+            }),
             catalog_changed: Notify::new(),
             live: Arc::default(),
             live_changed: Arc::default(),
@@ -527,8 +528,18 @@ impl OriginSession {
     pub(crate) fn publish_catalog(&self, snapshot: Snapshot) -> Result<bool, OriginCallError> {
         let wire = &self.origin;
         let generation = snapshot.generation;
-        let mut highwater = wire
-            .highwater
+        let highwater = {
+            let state = wire
+                .state
+                .lock()
+                .map_err(|_| OriginCallError::StateUnavailable)?;
+            let lease = state
+                .catalog_lease
+                .as_ref()
+                .ok_or(OriginCallError::SessionClosed)?;
+            Arc::clone(&lease.highwater)
+        };
+        let mut highwater = highwater
             .lock()
             .map_err(|_| OriginCallError::StateUnavailable)?;
         if highwater.is_some_and(|last| generation <= last) {
@@ -596,6 +607,9 @@ impl OriginSession {
         self.handle.fence();
         if let Ok(mut state) = self.origin.state.lock() {
             state.closed = true;
+            let retired = state.catalog_lease.take();
+            drop(state);
+            drop(retired);
         }
         self.origin.catalog_changed.notify_waiters();
         if let Ok(mut live) = self.origin.live.lock() {

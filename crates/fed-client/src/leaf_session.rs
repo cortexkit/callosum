@@ -25,12 +25,13 @@ use tokio::{
 };
 
 use crate::{
-    coordinator::QUEUE_TIMEOUT,
+    coordinator::{CatalogHistory, QUEUE_TIMEOUT},
     dial::{exchange_admitted_hello, AdmittedHelloError, DialError},
     origin::Snapshot,
-    pending_status_queries, read_epoch_watermark, route_status_reply, ClientCoordinator,
-    ClientStore, CoordinatorError, OriginCallError, OriginSession, PendingStatusQueries,
-    ReconcileResult,
+    pending_status_queries, read_epoch_watermark, route_status_reply,
+    work::Work,
+    ClientCoordinator, ClientStore, CoordinatorError, OriginCallError, OriginSession,
+    PendingStatusQueries, ReconcileResult,
 };
 
 /// Failure to establish an ordinary leaf session on an authenticated transport.
@@ -103,10 +104,31 @@ impl<S: ClientStore> ClientCoordinator<S> {
     }
 
     pub(crate) async fn leaf_peer_admitted(&self, peer: PublicKey) -> bool {
+        Self::leaf_admission(
+            &self.work,
+            Arc::clone(&self.store),
+            Arc::clone(&self.catalog_history),
+            peer,
+        )
+        .await
+    }
+
+    async fn leaf_admission(
+        work: &Arc<Work>,
+        store: Arc<S>,
+        catalog_history: Arc<CatalogHistory>,
+        peer: PublicKey,
+    ) -> bool {
         matches!(
-            self.store_call(move |store| Ok(store.is_pinned(peer)? && !store.is_tombstoned(peer)?))
-                .await,
-            Ok(true)
+            work.blocking(move || {
+                let admitted = store.is_pinned(peer)? && !store.is_tombstoned(peer)?;
+                if !admitted {
+                    catalog_history.remove_peer(&peer.fingerprint());
+                }
+                Ok::<_, crate::StoreError>(admitted)
+            })
+            .await,
+            Ok(Ok(true))
         )
     }
 
@@ -303,7 +325,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
 
         let work = Arc::clone(&self.work);
         let draining = session.clone();
-        let route_task = self.work.spawn(async move {
+        let routing = async move {
             let mut drain_deadline = None;
             loop {
                 tokio::select! {
@@ -352,13 +374,31 @@ impl<S: ClientStore> ClientCoordinator<S> {
                     }
                 }
             }
-            let code = if initiator { "fed_rekey" } else { "fed_rekey_needed" };
+            let code = if initiator {
+                "fed_rekey"
+            } else {
+                "fed_rekey_needed"
+            };
             let _ = timeout(QUEUE_TIMEOUT, async {
                 if router.handle.bye(code).await.is_ok() {
                     router.route_until_closed(&mut events).await;
                 }
-            }).await;
+            })
+            .await;
             LeafExit::Rotation
+        };
+        let work = Arc::clone(&self.work);
+        let store = Arc::clone(&self.store);
+        let history = Arc::clone(&self.catalog_history);
+        let route_task = self.work.spawn(async move {
+            let exit = routing.await;
+            // The host can withdraw a peer while this link is up. Recheck the
+            // pin in a separate task so a store read cannot delay the redial.
+            let cleanup_work = Arc::clone(&work);
+            let _ = work.spawn(async move {
+                Self::leaf_admission(&cleanup_work, store, history, peer).await;
+            });
+            exit
         })?;
         Ok((session, route_task))
     }

@@ -6,7 +6,7 @@ use std::{
     fmt,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, Weak,
     },
     time::Duration,
 };
@@ -44,7 +44,103 @@ pub(crate) const QUEUE_TIMEOUT: Duration = Duration::from_secs(10);
 const CATALOG_BODY_BUDGET: usize = 8 * 1024 * 1024;
 /// The bye a session gets when the coordinator shuts down.
 pub(crate) const SHUTDOWN_BYE: &str = "fed_shutdown";
-type CatalogHistory = Mutex<HashMap<(String, String), Arc<Mutex<Option<u64>>>>>;
+
+#[derive(Default)]
+pub(crate) struct CatalogHistory {
+    // Keep the latest watermark across ordinary reconnects and keep older ones
+    // only while their sessions are live. The host owns peer removal: when
+    // admission or retirement observes removal, it erases the peer. An offline
+    // peer removed without another dial may retain one entry until the coordinator drops.
+    peers: Mutex<HashMap<String, CatalogIncarnations>>,
+}
+
+#[derive(Default)]
+struct CatalogIncarnations {
+    latest: String,
+    by_id: HashMap<String, CatalogIncarnation>,
+}
+
+#[derive(Default)]
+struct CatalogIncarnation {
+    highwater: Arc<Mutex<Option<u64>>>,
+    live: usize,
+}
+
+impl CatalogIncarnations {
+    fn observe(&mut self, incarnation: &str) -> &mut CatalogIncarnation {
+        if !self.by_id.contains_key(incarnation) {
+            self.latest.clear();
+            self.latest.push_str(incarnation);
+            self.by_id.retain(|_, entry| entry.live > 0);
+        }
+        self.by_id.entry(incarnation.to_owned()).or_default()
+    }
+}
+
+impl CatalogHistory {
+    fn lease(
+        self: &Arc<Self>,
+        peer: &str,
+        incarnation: &str,
+    ) -> Result<CatalogLease, CoordinatorError> {
+        let mut peers = self
+            .peers
+            .lock()
+            .map_err(|_| CoordinatorError::LaneUnavailable)?;
+        let entry = peers
+            .entry(peer.to_owned())
+            .or_default()
+            .observe(incarnation);
+        entry.live = entry
+            .live
+            .checked_add(1)
+            .ok_or(CoordinatorError::LaneUnavailable)?;
+        Ok(CatalogLease {
+            history: Arc::downgrade(self),
+            peer: peer.to_owned(),
+            incarnation: incarnation.to_owned(),
+            highwater: Arc::clone(&entry.highwater),
+        })
+    }
+
+    pub(crate) fn remove_peer(&self, peer: &str) {
+        if let Ok(mut peers) = self.peers.lock() {
+            peers.remove(peer);
+        }
+    }
+}
+
+pub(crate) struct CatalogLease {
+    history: Weak<CatalogHistory>,
+    peer: String,
+    incarnation: String,
+    pub(crate) highwater: Arc<Mutex<Option<u64>>>,
+}
+
+impl Drop for CatalogLease {
+    fn drop(&mut self) {
+        let Some(history) = self.history.upgrade() else {
+            return;
+        };
+        let Ok(mut peers) = history.peers.lock() else {
+            return;
+        };
+        let Some(peer) = peers.get_mut(&self.peer) else {
+            return;
+        };
+        let Some(entry) = peer.by_id.get_mut(&self.incarnation) else {
+            return;
+        };
+        // A removed peer may have paired again and acquired a different slot.
+        if !Arc::ptr_eq(&entry.highwater, &self.highwater) {
+            return;
+        }
+        entry.live -= 1;
+        if entry.live == 0 && peer.latest != self.incarnation {
+            peer.by_id.remove(&self.incarnation);
+        }
+    }
+}
 
 /// Origin work was stopped or could not be established safely.
 #[derive(Debug)]
@@ -161,7 +257,7 @@ pub struct ClientCoordinator<S> {
     pub(crate) work: Arc<Work>,
     pub(crate) pairing: Arc<crate::remote_pairing::ActivePairing>,
     lanes: Mutex<HashMap<String, Arc<PeerLane>>>,
-    catalog_history: CatalogHistory,
+    pub(crate) catalog_history: Arc<CatalogHistory>,
     pub(crate) catalog_credits: CatalogCreditPool,
 }
 
@@ -205,9 +301,19 @@ impl<S: ClientStore> ClientCoordinator<S> {
             work: Arc::default(),
             pairing: Arc::default(),
             lanes: Mutex::default(),
-            catalog_history: Mutex::default(),
+            catalog_history: Arc::default(),
             catalog_credits: CatalogCreditPool::new(CATALOG_BODY_BUDGET),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn catalog_history_incarnations(&self, peer: &str) -> usize {
+        self.catalog_history
+            .peers
+            .lock()
+            .unwrap()
+            .get(peer)
+            .map_or(0, |peer| peer.by_id.len())
     }
 
     /// Read the machine name bound to the peer's pin at pairing. This does
@@ -310,6 +416,10 @@ impl<S: ClientStore> ClientCoordinator<S> {
         pending: PendingStatusQueries,
         context: RecoveryContext<A, O>,
     ) -> Result<OriginSession, CoordinatorError> {
+        // An installation waiting for recovery still belongs to this incarnation.
+        let catalog_lease = self
+            .catalog_history
+            .lease(&peer, &negotiated.peer_incarnation)?;
         let lane = self.peer_lane(&peer)?;
         let guard = self.peer_guard(&lane).await?;
         let generation = lane
@@ -374,16 +484,9 @@ impl<S: ClientStore> ClientCoordinator<S> {
         if handle.is_closed() {
             return Err(CoordinatorError::Recovery(ReconcileResult::SessionClosed));
         }
-        let highwater = Arc::clone(
-            self.catalog_history
-                .lock()
-                .map_err(|_| CoordinatorError::LaneUnavailable)?
-                .entry((peer.fingerprint.clone(), peer.incarnation.clone()))
-                .or_default(),
-        );
         let origin = OriginWire::new(
             negotiated.clone(),
-            highwater,
+            catalog_lease,
             Arc::clone(&lane.replies),
             pending,
         );

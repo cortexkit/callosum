@@ -2576,6 +2576,87 @@ async fn leaf_applied_catalog_projects_translated_entries_and_notifies_until_clo
 }
 
 #[tokio::test]
+async fn leaf_catalog_history_retains_only_current_and_live_incarnations() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let first = Wire::connect_origin(&client, true, true).await;
+    let first = first.install_origin(&client).await;
+    let overlap = Wire::connect_origin(&client, true, true).await;
+    let overlap = overlap.install_origin(&client).await;
+    let empty = br#"{"modules":[]}"#;
+    assert!(first.apply_catalog(10, empty).unwrap());
+    assert!(!overlap.apply_catalog(10, empty).unwrap());
+    first.close();
+
+    let successor = Wire::connect_origin(&client, true, true).await;
+    let mut hello = successor.negotiated.clone();
+    hello.peer_incarnation = ORIGIN_INCARNATION.into();
+    let session = client
+        .install_session(
+            PEER.into(),
+            &hello,
+            successor.origin.clone(),
+            Arc::clone(&successor.pending),
+        )
+        .await
+        .unwrap();
+    assert!(session.apply_catalog(1, empty).unwrap());
+    assert_eq!(client.catalog_history_incarnations(PEER), 2);
+    overlap.close();
+    assert_eq!(
+        client.catalog_history_incarnations(PEER),
+        1,
+        "closed handles must not keep an obsolete incarnation in the registry"
+    );
+    session.close();
+    assert_eq!(
+        client.catalog_history_incarnations(PEER),
+        1,
+        "retain the current watermark across a partition"
+    );
+    let redial = Wire::connect_origin(&client, true, true).await;
+    let redial = client
+        .install_session(
+            PEER.into(),
+            &hello,
+            redial.origin.clone(),
+            Arc::clone(&redial.pending),
+        )
+        .await
+        .unwrap();
+    assert!(!redial.apply_catalog(1, empty).unwrap());
+}
+
+#[tokio::test]
+async fn leaf_catalog_history_clears_a_tombstone_observed_during_admission() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let (session, _peer, _, _) = gated_leaf_session(&client).await;
+    let key = session.leaf_peer.unwrap();
+    let peer = key.fingerprint();
+    assert_eq!(client.catalog_history_incarnations(&peer), 1);
+    client.store.state.lock().unwrap().tombstones.insert(key);
+    assert!(!client.leaf_peer_admitted(key).await);
+    assert_eq!(client.catalog_history_incarnations(&peer), 0);
+}
+
+#[tokio::test]
+async fn leaf_catalog_history_clears_an_unpinned_peer_on_retirement() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let (session, peer, _, _) = gated_leaf_session(&client).await;
+    let key = session.leaf_peer.unwrap();
+    let fingerprint = key.fingerprint();
+    assert_eq!(client.catalog_history_incarnations(&fingerprint), 1);
+    client.store.state.lock().unwrap().pins.remove(&key);
+    peer.handle.fence();
+    timeout(GUARD, async {
+        while client.catalog_history_incarnations(&fingerprint) != 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn leaf_catalog_waits_for_shared_body_credit() {
     let max = fed_core::frame::MAX_CATALOG_BODY_BYTES as usize;
     let mut client = Client::new(MemoryStore::new());
