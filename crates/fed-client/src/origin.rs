@@ -1017,14 +1017,18 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 match work.run_origin_task(task.finish()).await {
                     Ok(result) => result,
                     Err(error) => {
-                        session.close();
+                        if !work.is_stopped() {
+                            session.close();
+                        }
                         Err(unknown_mutation(effect, error.to_string()))
                     }
                 }
             })
             .await
             .inspect_err(|_| {
-                session.close();
+                if !self.work.is_stopped() {
+                    session.close();
+                }
             })?
     }
 
@@ -1216,7 +1220,9 @@ impl<S: ClientStore> QueuedMutation<S> {
                         .settle_live(reply.terminal, reply.body_omitted)
                         .await
                         .map_err(|error| {
-                            session.close();
+                            if !work.is_stopped() {
+                                session.close();
+                            }
                             unknown_mutation(effect, error.to_string())
                         });
                 }
@@ -1232,13 +1238,21 @@ impl<S: ClientStore> QueuedMutation<S> {
                         Err(unsettled) => mutation = *unsettled,
                     }
                 }
+                // During shutdown the driver owns the farewell; fencing here
+                // would cut off its pending bye.
+                if work.is_stopped() {
+                    return Err(unknown_mutation(
+                        effect,
+                        CoordinatorError::Stopped.to_string(),
+                    ));
+                }
                 // Revoke this exact transport before releasing the lane.
                 session.close();
             }
             Err(OriginCallError::SessionClosed) => {}
             Err(error) => {
                 let timed_out = matches!(error, OriginCallError::Deadline);
-                if !timed_out || !session.is_rotating() {
+                if !work.is_stopped() && (!timed_out || !session.is_rotating()) {
                     session.close();
                 }
                 if timed_out

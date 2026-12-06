@@ -747,9 +747,15 @@ impl<S: ClientStore> OriginMutation<S> {
             })
             .await
             .and_then(|result| result.map_err(CoordinatorError::from))
-            .inspect_err(|_| handle.fence())?;
+            .inspect_err(|_| {
+                if !work.is_stopped() {
+                    handle.fence();
+                }
+            })?;
         if transition == SettlementTransition::Conflict {
-            handle.fence();
+            if !work.is_stopped() {
+                handle.fence();
+            }
             return Err(CoordinatorError::SettlementConflict);
         }
         if let Some(watermark) = watermark {

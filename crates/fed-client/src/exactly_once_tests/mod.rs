@@ -3129,6 +3129,53 @@ async fn leaf_shutdown_waits_for_a_bye_already_queued() {
     timeout(GUARD, shutdown).await.unwrap().unwrap();
 }
 
+#[tokio::test]
+async fn leaf_shutdown_with_pending_mutation_preserves_bye_and_unsettled_row() {
+    let store = MemoryStore::new();
+    let client = Arc::new(Client::new(Arc::clone(&store)));
+    let (session, mut peer, _, writes) = gated_leaf_session(&client).await;
+    session.apply_catalog(10, br#"{"modules":[{"module_id":"remote","management":{"operations":[{"name":"put","kind":"mutate"}]}}]}"#).unwrap();
+    let pending = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move {
+            client
+                .call_mutating_with_verdict(
+                    &session,
+                    "remote",
+                    OriginRequest::Unary {
+                        surface: CallSurface::Management,
+                        body: br#"{"method":"put","params":{}}"#.to_vec(),
+                    },
+                    ORIGIN_DEADLINE_MS,
+                )
+                .await
+        }
+    });
+    let FedHeader::Call { effect, .. } = peer.next_frame().await.header else {
+        panic!("expected a mutation on the wire");
+    };
+    writes.close();
+    let shutdown = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move { client.shutdown().await }
+    });
+    let result = timeout(GUARD, pending).await.unwrap().unwrap();
+    assert!(
+        matches!(result, Err(OriginCallError::OutcomeUnknown { effect: actual, .. }) if actual == effect)
+    );
+    writes.open();
+    let reason = peer_close_reason(&mut peer).await;
+    assert!(
+        matches!(&reason, Some(CloseReason::PeerBye { code }) if code == "fed_shutdown"),
+        "{reason:?}"
+    );
+    timeout(GUARD, shutdown).await.unwrap().unwrap();
+    let row = tokio::task::spawn_blocking(move || store.effect(&effect).unwrap().unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(row.state, SendLogState::Unsettled));
+}
+
 /// A notice the leaf has already read when shutdown starts still reaches its
 /// watch: the leaf keeps routing what its driver delivers until Closed,
 /// instead of dropping it while it waits.
