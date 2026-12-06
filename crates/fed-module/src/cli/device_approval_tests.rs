@@ -344,6 +344,7 @@ fn view(device: &DeviceKeypair, state: &str) -> EnrollmentView {
         automatic_hold: Some("coverage_incomplete".into()),
         predecessor: None,
         projection_failure: None,
+        machine: None,
     }
 }
 
@@ -367,7 +368,7 @@ fn path(suffix: &str) -> String {
 fn p_challenge(v: &EnrollmentView, purpose: &str) -> PossessionChallenge {
     PossessionChallenge { purpose: purpose.into(), challenge_id: CHALLENGE.into(), nonce: NONCE.into(), expires_at_ms: "2000000000000".into(), account: v.account.clone(), lifecycle_generation: "0".into(),
         enrollment_id: v.enrollment_id.clone(), enrollment_version: v.state_version.clone(), target_approval_generation: "1".into(), owner_generation: "1".into(), target_roster: v.roster.clone(), target_device_id: v.device_id.clone(),
-        target_approval_fingerprint: v.fingerprint.clone(), ed25519_pubkey_hex: v.ed25519_pubkey_hex.clone(), x25519_pubkey_hex: v.x25519_pubkey_hex.clone(),
+        target_approval_fingerprint: v.fingerprint.clone(), ed25519_pubkey_hex: v.ed25519_pubkey_hex.clone(), x25519_pubkey_hex: v.x25519_pubkey_hex.clone(), machine: v.machine.clone(),
         transcript: format!("ck-device-{purpose}-v1|account.cortexkit.io|{}|0|{}|{}|1|1|{}|{CHALLENGE}|{NONCE}|2000000000000", v.account, v.enrollment_id, v.state_version, v.fingerprint) }
 }
 
@@ -1043,7 +1044,7 @@ fn a_challenge(v: &EnrollmentView, actor: &DeviceKeypair, action: &str) -> Actio
     };
     ActionChallenge { challenge_id: CHALLENGE.into(), nonce: NONCE.into(), expires_at_ms: "2000000000000".into(), account: v.account.clone(), lifecycle_generation: "0".into(),
         enrollment_id: v.enrollment_id.clone(), enrollment_version: v.state_version.clone(), action: action.into(), target_roster: v.roster.clone(), target_device_id: v.device_id.clone(), target_approval_fingerprint: v.fingerprint.clone(),
-        ed25519_pubkey_hex: v.ed25519_pubkey_hex.clone(), x25519_pubkey_hex: v.x25519_pubkey_hex.clone(), approver_roster: "rendezvous".into(), approver_device_id: actor.clone(), approver_generation: "1".into(), actor_key_id: "-".into(), predecessor: None,
+        ed25519_pubkey_hex: v.ed25519_pubkey_hex.clone(), x25519_pubkey_hex: v.x25519_pubkey_hex.clone(), approver_roster: "rendezvous".into(), approver_device_id: actor.clone(), approver_generation: "1".into(), actor_key_id: "-".into(), predecessor: None, machine: v.machine.clone(),
         transcript: format!("ck-device-{tag}-v1|account.cortexkit.io|{}|0|{}|{}|{}|{}|{}|-|-|-|rendezvous|{actor}|1|-|{CHALLENGE}|{NONCE}|2000000000000", v.account, v.roster, v.enrollment_id, v.state_version, v.device_id, v.fingerprint) }
 }
 
@@ -2410,4 +2411,585 @@ fn removal_preflight_store_lookup_runs_off_the_async_worker_and_refuses_before_r
     );
     // A refused preflight never reaches credential renewal or the cloud.
     assert_eq!(server.finish(), 0);
+}
+
+/// The service's answer to an approve or cancel counts only when it names the card that
+/// was signed for and shows the action applied.
+#[test]
+fn an_answer_about_another_enrollment_is_not_success() {
+    let device = DeviceKeypair::generate().unwrap();
+    let pending = view(&device, "pending");
+    let with_state = |state: &str| {
+        let mut v = pending.clone();
+        v.state = state.into();
+        v
+    };
+    assert!(answered(&pending, "approve", with_state("active")).is_ok());
+    assert!(answered(&pending, "cancel", with_state("cancelled")).is_ok());
+    // Still pending, or the other action's result.
+    assert!(answered(&pending, "approve", pending.clone()).is_err());
+    assert!(answered(&pending, "cancel", with_state("active")).is_err());
+    let mut other = with_state("active");
+    other.enrollment_id = "01ARZ3NDEKTSV4RRFFQ69G5FB3".into();
+    assert!(answered(&pending, "approve", other).is_err());
+    let mut other_account = with_state("active");
+    other_account.account = "01ARZ3NDEKTSV4RRFFQ69G5FB1".into();
+    assert!(answered(&pending, "approve", other_account).is_err());
+}
+
+/// The joining computer's half of a computer pair, driven as `ck
+/// account` drives it: material, proofs, adopt, then status until the credential is in.
+mod join_flow {
+    use super::*;
+    use crate::pair_join::{ADOPT, CANCEL, MATERIAL, PROOFS, REFUSED, STATUS};
+    use ed25519_dalek::SigningKey;
+    use fed_core::rdv::{
+        approval_wire::PairMachine,
+        device_approval::{
+            Challenge, PairApprovalFingerprint, PairMetadata, PairProof, PairProofTag,
+        },
+    };
+    use subc_protocol::Principal;
+
+    const FLOW: &str = "01ARZ3NDEKTSV4RRFFQ69G5FB0";
+    const MACHINE_KEY_ID: &str = "signing:ck-account-machine:1";
+
+    /// The vault, holding (or not) this computer's account machine key.
+    struct MachineVault(Option<String>);
+
+    #[async_trait::async_trait]
+    impl crate::subc::LocalManagementCall for MachineVault {
+        async fn call_management(
+            &self,
+            module: &str,
+            body: Vec<u8>,
+            _: Duration,
+        ) -> Result<Vec<u8>, String> {
+            assert_eq!(module, crate::subc::VAULT_MODULE_ID);
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(request["params"]["credential_id"], MACHINE_KEY_ID);
+            let result = match (request["method"].as_str().unwrap(), &self.0) {
+                ("credential.status", Some(_)) => json!({"record_version": 1}),
+                ("credential.status", None) => json!({"last_error_code": "not_found"}),
+                ("credential.public_key", Some(public)) => json!({"public_key_hex": public}),
+                (method, _) => panic!("unexpected vault request {method}"),
+            };
+            Ok(serde_json::to_vec(&json!({ "result": result })).unwrap())
+        }
+    }
+
+    fn material_params() -> Value {
+        json!({ "machine_key_id": MACHINE_KEY_ID })
+    }
+
+    fn ed25519_hex(seed: u8) -> String {
+        hex::encode(
+            SigningKey::from_bytes(&[seed; 32])
+                .verifying_key()
+                .as_bytes(),
+        )
+    }
+
+    fn pair_view(device: &DeviceKeypair, machine: &str, state: &str) -> EnrollmentView {
+        let mut v = view(device, state);
+        let x = device.public().to_hex();
+        v.roster = "pair".into();
+        // The name and platform `ck account` registered: the proofs request's name, and
+        // this computer's platform as its material reports it.
+        v.device_name = "Studio computer".into();
+        v.platform = std::env::consts::OS.into();
+        v.automatic_hold = None;
+        v.machine = Some(PairMachine {
+            key_id: "01ARZ3NDEKTSV4RRFFQ69G5FAZ".into(),
+            ed25519_pubkey_hex: machine.into(),
+        });
+        v.fingerprint = PairApprovalFingerprint::new(
+            machine.parse().unwrap(),
+            x.parse().unwrap(),
+            v.ed25519_pubkey_hex.parse().unwrap(),
+        )
+        .unwrap()
+        .approval_fingerprint_hex();
+        v
+    }
+
+    struct Harness {
+        _dir: Dir,
+        device: Arc<DeviceKeypair>,
+        context: Arc<crate::secret_ops::Context>,
+    }
+
+    fn harness(url: &str, machine: Option<String>) -> Harness {
+        let dir = Dir::new();
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let source = dir.source_with(device.clone());
+        let context = crate::secret_ops::Context::new(
+            source.clone(),
+            dir.0.join("device.key"),
+            url,
+            true,
+            dir.0.join("store.db"),
+            Arc::new(crate::rdv_renew::production(source, url)),
+        )
+        .unwrap()
+        .with_vault(Arc::new(MachineVault(machine)));
+        Harness {
+            _dir: dir,
+            device,
+            context: Arc::new(context),
+        }
+    }
+
+    async fn call(h: &Harness, operation: &str, params: Value) -> Result<Value, (String, Value)> {
+        match h
+            .context
+            .handle(operation, Some(&Principal::Direct), params)
+            .await
+        {
+            subc_client_rs::HandlerOutcome::Response(bytes) => {
+                Ok(serde_json::from_slice(&bytes).unwrap())
+            }
+            subc_client_rs::HandlerOutcome::Error { code, message } => {
+                Err((code, json!({ "message": message })))
+            }
+            subc_client_rs::HandlerOutcome::ErrorWithDetail {
+                code,
+                message,
+                detail,
+            } => Err((code, json!({ "message": message, "detail": detail }))),
+            other => panic!("unexpected outcome {other:?}"),
+        }
+    }
+
+    /// The challenge reply `ck account` passes on, for this material, machine key and name.
+    fn proofs_request(material: &Value, machine: &str, name: &str) -> Value {
+        let s = |key: &str| material[key].as_str().unwrap().to_owned();
+        let metadata = PairMetadata::new(
+            name,
+            &s("platform"),
+            Some(&s("push_seal_pubkey_hex")),
+            vec!["fed-serve".into()],
+        )
+        .unwrap();
+        let fingerprint = PairApprovalFingerprint::new(
+            machine.parse().unwrap(),
+            s("x25519_pubkey_hex").parse().unwrap(),
+            s("ed25519_pubkey_hex").parse().unwrap(),
+        )
+        .unwrap();
+        json!({
+            "account": ACCOUNT, "flow_id": FLOW, "challenge_id": CHALLENGE, "nonce": NONCE,
+            "expires_at_ms": "2000000000000",
+            "server_eph_x25519_pubkey": DeviceKeypair::generate().unwrap().public().to_hex(),
+            "pair_approval_fingerprint": fingerprint.approval_fingerprint_hex(),
+            "metadata_sha256": metadata.sha256_hex(),
+            "machine_ed25519_pubkey_hex": machine, "name": name,
+            "machine_key_id": MACHINE_KEY_ID,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_computer_pair_joins_through_material_proofs_adopt_and_status() {
+        let machine = ed25519_hex(6);
+        let h = harness("http://127.0.0.1:9", Some(machine.clone()));
+
+        let material = call(&h, MATERIAL, material_params()).await.unwrap();
+        assert_eq!(material["x25519_pubkey_hex"], h.device.public().to_hex());
+        assert_eq!(material["capabilities"], json!(["fed-serve"]));
+        assert_eq!(material["rendezvous_url"], "http://127.0.0.1:9");
+        // A retry before the registration offers the same material.
+        assert_eq!(
+            call(&h, MATERIAL, material_params()).await.unwrap(),
+            material
+        );
+
+        // Proofs sign only beside this computer's own machine key, and only over the
+        // material staged above.
+        let request = proofs_request(&material, &machine, "Studio computer");
+        let other_machine = proofs_request(&material, &ed25519_hex(9), "Studio computer");
+        assert_eq!(
+            call(&h, PROOFS, other_machine).await.unwrap_err().0,
+            REFUSED
+        );
+        let mut other_name = request.clone();
+        other_name["name"] = json!("Another name");
+        assert_eq!(call(&h, PROOFS, other_name).await.unwrap_err().0, REFUSED);
+        let proofs = call(&h, PROOFS, request.clone()).await.unwrap();
+        let s = |key: &str| request[key].as_str().unwrap();
+        let line = PairProof {
+            account: s("account").parse().unwrap(),
+            flow_id: s("flow_id").parse().unwrap(),
+            challenge: Challenge {
+                id: s("challenge_id").parse().unwrap(),
+                nonce: s("nonce").parse().unwrap(),
+                expires_at_ms: s("expires_at_ms").parse().unwrap(),
+            },
+            server_eph_x25519: s("server_eph_x25519_pubkey").parse().unwrap(),
+            fingerprint: PairApprovalFingerprint::new(
+                machine.parse().unwrap(),
+                h.device.public().to_hex().parse().unwrap(),
+                material["ed25519_pubkey_hex"]
+                    .as_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap(),
+            )
+            .unwrap(),
+            metadata_sha256: s("metadata_sha256").parse().unwrap(),
+        }
+        .build(PairProofTag::DeviceEd25519);
+        let public: [u8; 32] = hex::decode(material["ed25519_pubkey_hex"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let signature: [u8; 64] = hex::decode(proofs["device_ed25519_sig_hex"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        VerifyingKey::from_bytes(&public)
+            .unwrap()
+            .verify_strict(line.as_bytes(), &Signature::from_bytes(&signature))
+            .unwrap();
+        assert_eq!(
+            proofs["device_x25519_proof_hex"].as_str().unwrap().len(),
+            64
+        );
+
+        // Adopt accepts only the join those proofs were made for.
+        let pending = pair_view(&h.device, &machine, "pending");
+        let adopt = |challenge: &str| json!({"status":"pending","enrollment":pending,"device_enrollment_token":"enrollment-secret","challenge_id":challenge});
+        assert_eq!(
+            call(&h, ADOPT, adopt(ID)).await.unwrap_err().0,
+            REFUSED,
+            "another challenge's registration"
+        );
+        let mut other_account = adopt(CHALLENGE);
+        other_account["enrollment"]["account"] = json!("01ARZ3NDEKTSV4RRFFQ69G5FB1");
+        assert!(call(&h, ADOPT, other_account).await.is_err());
+        assert_eq!(
+            call(&h, ADOPT, adopt(CHALLENGE)).await.unwrap(),
+            json!({"enrollment_id": ID, "already_saved": false})
+        );
+        assert_eq!(
+            call(&h, ADOPT, adopt(CHALLENGE)).await.unwrap(),
+            json!({"enrollment_id": ID, "already_saved": true})
+        );
+        // While that join waits, no second one can start.
+        let (code, refusal) = call(&h, MATERIAL, material_params()).await.unwrap_err();
+        assert_eq!(code, REFUSED);
+        assert_eq!(refusal["detail"]["enrollment_id"], ID);
+    }
+
+    #[tokio::test]
+    async fn status_collects_an_adopted_pair_once_approved() {
+        let machine = ed25519_hex(6);
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let ready = {
+            let mut v = pair_view(&device, &machine, "active");
+            v.state_version = "2".into();
+            // A pair reports access ready only once the account machine half is in too,
+            // which `ck account` collects separately; this half must not wait for it.
+            v.access_ready = false;
+            v
+        };
+        let challenge = p_challenge(&ready, "collect");
+        let mut credential = active();
+        credential.device_token = format!(
+            "{}.seal",
+            URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&json!({
+                    "account_id": ACCOUNT,
+                    "x25519_pubkey_hex": device.public().to_hex(),
+                    "token_id": "installed",
+                }))
+                .unwrap()
+            ),
+        );
+        let server = Server::new(vec![
+            Step::get(&path(""), status(&pair_view(&device, &machine, "pending"))),
+            Step::get(&path(""), status(&ready)),
+            Step::post(&path("/proof/challenge"), &challenge),
+            Step::post(&path("/collect"), EnrollmentSuccess::Active(credential)).check(
+                signature_check(&device, &challenge.transcript, "ed25519_sig_hex"),
+            ),
+        ]);
+        let dir = Dir::new();
+        let source = dir.source_with(device.clone());
+        let context = Arc::new(
+            crate::secret_ops::Context::new(
+                source.clone(),
+                dir.0.join("device.key"),
+                &server.url,
+                true,
+                dir.0.join("store.db"),
+                Arc::new(crate::rdv_renew::production(source, &server.url)),
+            )
+            .unwrap()
+            .with_vault(Arc::new(MachineVault(Some(machine.clone())))),
+        );
+        let h = Harness {
+            _dir: dir,
+            device,
+            context,
+        };
+        assert_eq!(
+            call(&h, STATUS, json!({})).await.unwrap(),
+            json!({"state":"none"})
+        );
+        let material = call(&h, MATERIAL, material_params()).await.unwrap();
+        call(
+            &h,
+            PROOFS,
+            proofs_request(&material, &machine, "Studio computer"),
+        )
+        .await
+        .unwrap();
+        call(
+            &h,
+            ADOPT,
+            json!({"status":"pending","enrollment":pair_view(&h.device, &machine, "pending"),"device_enrollment_token":"enrollment-secret","challenge_id":CHALLENGE}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            call(&h, STATUS, json!({})).await.unwrap(),
+            json!({"state":"pending","enrollment_id":ID})
+        );
+        assert_eq!(
+            call(&h, STATUS, json!({})).await.unwrap(),
+            json!({"state":"active","enrollment_id":ID,"account":ACCOUNT})
+        );
+        assert_eq!(
+            call(&h, STATUS, json!({})).await.unwrap(),
+            json!({"state":"active","enrollment_id":ID,"account":ACCOUNT})
+        );
+        assert_eq!(server.finish(), 4);
+    }
+
+    #[tokio::test]
+    async fn material_refuses_before_sign_in_when_the_vault_has_no_machine_key() {
+        let h = harness("http://127.0.0.1:9", None);
+        let (code, refusal) = call(&h, MATERIAL, material_params()).await.unwrap_err();
+        assert_eq!(code, REFUSED);
+        assert!(refusal["message"].as_str().unwrap().contains("ck account"));
+        // Nothing was staged.
+        assert_eq!(call(&h, PROOFS, proofs_request(&json!({
+            "platform": std::env::consts::OS, "push_seal_pubkey_hex": "11".repeat(32),
+            "x25519_pubkey_hex": h.device.public().to_hex(),
+            "ed25519_pubkey_hex": h.device.require_cloud_signing_key().unwrap().public_key_hex(),
+        }), &ed25519_hex(6), "Studio computer")).await.unwrap_err().0, REFUSED);
+    }
+
+    /// The second registration challenge `ck account` may ask for after a lost reply.
+    const RETRY_CHALLENGE: &str = "01ARZ3NDEKTSV4RRFFQ69G5FB2";
+
+    fn adopt_params(h: &Harness, machine: &str, challenge: &str) -> Value {
+        json!({"status":"pending","enrollment":pair_view(&h.device, machine, "pending"),
+            "device_enrollment_token":"enrollment-secret","challenge_id":challenge})
+    }
+
+    fn push(h: &Harness) -> crate::secret_source::PushSealVault {
+        crate::secret_source::PushSealVault {
+            secrets: h.context.secrets.clone(),
+            device_key_path: h.context.device_key_path.clone(),
+        }
+    }
+
+    /// The join owns the next sign-in: an ordinary login or enroll meanwhile would be
+    /// replaced when the join installs, or would replace it.
+    #[tokio::test]
+    async fn an_ordinary_sign_in_waits_until_the_join_ends() {
+        let h = harness("http://127.0.0.1:9", Some(ed25519_hex(6)));
+        call(&h, MATERIAL, material_params()).await.unwrap();
+        for operation in [crate::secret_ops::LOGIN, crate::secret_ops::ENROLL] {
+            let (code, refusal) = call(&h, operation, json!({})).await.unwrap_err();
+            assert_eq!(code, "fed_operation_failed", "{operation}");
+            assert!(
+                refusal["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("computer join"),
+                "{operation}: {refusal}"
+            );
+        }
+        call(&h, CANCEL, json!({})).await.unwrap();
+        // Stopped, so the login reaches its own parameter check.
+        let (_, refusal) = call(&h, crate::secret_ops::LOGIN, json!({}))
+            .await
+            .unwrap_err();
+        assert!(!refusal["message"]
+            .as_str()
+            .unwrap()
+            .contains("computer join"));
+    }
+
+    /// A join stopped before adopt leaves no staged key, no submission mark and no attempt.
+    #[tokio::test]
+    async fn cancel_before_adopt_discards_the_staged_key() {
+        use cortexkit_fed_client::enrollment::{EnrollmentStore, PushSealProvider};
+
+        let h = harness("http://127.0.0.1:9", Some(ed25519_hex(6)));
+        let first = call(&h, MATERIAL, material_params()).await.unwrap();
+        let key = first["push_seal_pubkey_hex"].as_str().unwrap().to_owned();
+        assert!(push(&h).find_staged(&key).unwrap().is_some());
+        assert_eq!(
+            call(&h, CANCEL, json!({})).await.unwrap(),
+            json!({"cancelled": true})
+        );
+        assert!(push(&h).find_staged(&key).unwrap().is_none());
+        assert!(!h
+            .context
+            .secrets
+            .uncertain_enrollment_keys()
+            .unwrap()
+            .contains(&key));
+        assert_eq!(
+            call(&h, CANCEL, json!({})).await.unwrap(),
+            json!({"cancelled": false})
+        );
+        let second = call(&h, MATERIAL, material_params()).await.unwrap();
+        assert_ne!(
+            second["push_seal_pubkey_hex"],
+            first["push_seal_pubkey_hex"]
+        );
+    }
+
+    /// A registration whose reply was lost may be the one the service kept, so it stays
+    /// adoptable after proofs for a retry challenge.
+    #[tokio::test]
+    async fn an_earlier_signed_registration_stays_adoptable() {
+        let machine = ed25519_hex(6);
+        let h = harness("http://127.0.0.1:9", Some(machine.clone()));
+        let material = call(&h, MATERIAL, material_params()).await.unwrap();
+        call(
+            &h,
+            PROOFS,
+            proofs_request(&material, &machine, "Studio computer"),
+        )
+        .await
+        .unwrap();
+        let mut retry = proofs_request(&material, &machine, "Studio computer");
+        retry["challenge_id"] = json!(RETRY_CHALLENGE);
+        call(&h, PROOFS, retry).await.unwrap();
+        assert_eq!(
+            call(&h, ADOPT, adopt_params(&h, &machine, CHALLENGE))
+                .await
+                .unwrap(),
+            json!({"enrollment_id": ID, "already_saved": false})
+        );
+    }
+
+    /// Adopt takes only the name the proofs signed for.
+    #[tokio::test]
+    async fn adopt_refuses_a_registration_under_another_name() {
+        let machine = ed25519_hex(6);
+        let h = harness("http://127.0.0.1:9", Some(machine.clone()));
+        let material = call(&h, MATERIAL, material_params()).await.unwrap();
+        call(
+            &h,
+            PROOFS,
+            proofs_request(&material, &machine, "Studio computer"),
+        )
+        .await
+        .unwrap();
+        let mut renamed = adopt_params(&h, &machine, CHALLENGE);
+        renamed["enrollment"]["device_name"] = json!("Another name");
+        assert_eq!(call(&h, ADOPT, renamed).await.unwrap_err().0, REFUSED);
+    }
+
+    /// A machine key id that isn't the one material was staged for is refused.
+    #[tokio::test]
+    async fn proofs_refuse_another_machine_key_id() {
+        let machine = ed25519_hex(6);
+        let h = harness("http://127.0.0.1:9", Some(machine.clone()));
+        let material = call(&h, MATERIAL, material_params()).await.unwrap();
+        let mut request = proofs_request(&material, &machine, "Studio computer");
+        request["machine_key_id"] = json!("signing:ck-account-machine:2");
+        assert_eq!(call(&h, PROOFS, request).await.unwrap_err().0, REFUSED);
+        let bad = json!({ "machine_key_id": "signing:ck-account-machine:01" });
+        assert_eq!(call(&h, MATERIAL, bad).await.unwrap_err().0, REFUSED);
+    }
+
+    /// A cloud that doesn't answer is unavailable (try again), never pending.
+    #[tokio::test]
+    async fn status_reports_an_unanswered_cloud_as_unavailable() {
+        let machine = ed25519_hex(6);
+        let h = harness("http://127.0.0.1:9", Some(machine.clone()));
+        let material = call(&h, MATERIAL, material_params()).await.unwrap();
+        call(
+            &h,
+            PROOFS,
+            proofs_request(&material, &machine, "Studio computer"),
+        )
+        .await
+        .unwrap();
+        call(&h, ADOPT, adopt_params(&h, &machine, CHALLENGE))
+            .await
+            .unwrap();
+        assert_eq!(
+            call(&h, STATUS, json!({})).await.unwrap_err().0,
+            "fed_target_unavailable"
+        );
+    }
+
+    /// A cancelled join is reported as ended, also on the next call after its record is
+    /// gone, and its staged key goes with it.
+    #[tokio::test]
+    async fn status_reports_a_cancelled_join_as_ended_and_discards_its_key() {
+        use cortexkit_fed_client::enrollment::PushSealProvider;
+
+        let machine = ed25519_hex(6);
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let server = Server::new(vec![Step::get(
+            &path(""),
+            status(&pair_view(&device, &machine, "cancelled")),
+        )]);
+        let dir = Dir::new();
+        let source = dir.source_with(device.clone());
+        let context = Arc::new(
+            crate::secret_ops::Context::new(
+                source.clone(),
+                dir.0.join("device.key"),
+                &server.url,
+                true,
+                dir.0.join("store.db"),
+                Arc::new(crate::rdv_renew::production(source, &server.url)),
+            )
+            .unwrap()
+            .with_vault(Arc::new(MachineVault(Some(machine.clone())))),
+        );
+        let h = Harness {
+            _dir: dir,
+            device,
+            context,
+        };
+        let material = call(&h, MATERIAL, material_params()).await.unwrap();
+        let key = material["push_seal_pubkey_hex"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        call(
+            &h,
+            PROOFS,
+            proofs_request(&material, &machine, "Studio computer"),
+        )
+        .await
+        .unwrap();
+        call(&h, ADOPT, adopt_params(&h, &machine, CHALLENGE))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let (code, refusal) = call(&h, STATUS, json!({})).await.unwrap_err();
+            assert_eq!(code, REFUSED);
+            assert_eq!(refusal["detail"]["enrollment_id"], ID);
+        }
+        assert!(push(&h).find_staged(&key).unwrap().is_none());
+        assert_eq!(server.finish(), 1);
+        // A new join starts clean.
+        call(&h, MATERIAL, material_params()).await.unwrap();
+        assert_eq!(
+            call(&h, STATUS, json!({})).await.unwrap(),
+            json!({"state": "none"})
+        );
+    }
 }

@@ -1,4 +1,12 @@
-//! Rendezvous computer transcripts from CLOUD's device-approval design, revision 3, §14 (frozen).
+//! The exact pipe-separated lines a computer signs or hashes in CortexKit Account's device
+//! approval protocol: the approval fingerprint (F) whose digest gives a device's 12-digit code,
+//! approve and cancel lines (A), possession lines (P), removal lines, and the computer pair's
+//! possession line (Q). The account service's published test vectors pin every one.
+//!
+//! A computer pair is one enrollment that adds a new computer's account machine key and its
+//! Connected Devices keys together, behind one code and one approval. `pair` appears only as a
+//! target roster (in views, notices and approval transcripts), never as an approver, actor,
+//! removal target or predecessor roster.
 //!
 //! These builders encode bytes, not authorization decisions. Callers must still bind the
 //! fields to stored challenge context and check eligibility, expiry and single use.
@@ -28,6 +36,16 @@ pub enum Error {
     Predecessor,
     RemovalKind,
     RotationRoster,
+    /// A computer pair used where only a single-roster device is allowed.
+    PairRoster,
+    /// A computer pair whose machine key equals its Connected Devices Ed25519 key.
+    PairKeys,
+    /// A computer name outside the machine label grammar.
+    PairName,
+    /// A platform other than `macos`, `linux` or `windows`.
+    PairPlatform,
+    /// Capabilities that are not sorted, unique and non-empty.
+    PairCapabilities,
 }
 
 impl fmt::Display for Error {
@@ -163,6 +181,8 @@ impl FromStr for Nonce {
 pub enum Roster {
     Rendezvous,
     Machine,
+    /// A computer pair: a target only. Its device id is the Connected Devices X25519 key.
+    Pair,
 }
 
 impl FromStr for Roster {
@@ -171,6 +191,7 @@ impl FromStr for Roster {
         match s {
             "rendezvous" => Ok(Self::Rendezvous),
             "machine" => Ok(Self::Machine),
+            "pair" => Ok(Self::Pair),
             _ => Err(Error::Roster),
         }
     }
@@ -195,6 +216,8 @@ impl FromStr for ComputerActorKeyId {
 pub enum DeviceId {
     Rendezvous(X25519PublicKey),
     Machine(Ulid),
+    /// A computer pair, named by its Connected Devices X25519 key (the rendezvous grammar).
+    Pair(X25519PublicKey),
 }
 
 impl DeviceId {
@@ -202,6 +225,7 @@ impl DeviceId {
         match roster {
             Roster::Rendezvous => Ok(Self::Rendezvous(id.parse()?)),
             Roster::Machine => Ok(Self::Machine(id.parse()?)),
+            Roster::Pair => Ok(Self::Pair(id.parse()?)),
         }
     }
 
@@ -209,12 +233,13 @@ impl DeviceId {
         match self {
             Self::Rendezvous(_) => "rendezvous",
             Self::Machine(_) => "machine",
+            Self::Pair(_) => "pair",
         }
     }
 
     fn id(&self) -> &str {
         match self {
-            Self::Rendezvous(key) => &key.0 .0,
+            Self::Rendezvous(key) | Self::Pair(key) => &key.0 .0,
             Self::Machine(id) => &id.0,
         }
     }
@@ -243,6 +268,8 @@ impl Predecessor {
             approval_fingerprint == "-",
         ) {
             (true, true, true) => Ok(Self::Addition),
+            // A computer pair only ever adds a computer; it never replaces one.
+            (false, false, false) if roster == Roster::Pair => Err(Error::PairRoster),
             (false, false, false) => Ok(Self::Replacement {
                 device: DeviceId::parse(roster, device)?,
                 approval_generation: generation.parse()?,
@@ -312,6 +339,53 @@ impl ApprovalFingerprint {
     }
 }
 
+/// Builds the pair approval fingerprint: one code over every key a new computer adds.
+///
+/// The order is fixed: the account machine key, then the Connected Devices X25519 key, then
+/// its Ed25519 key, which keeps the rendezvous line's X25519-before-Ed25519 order.
+pub struct PairApprovalFingerprint {
+    machine: Ed25519PublicKey,
+    x25519: X25519PublicKey,
+    ed25519: Ed25519PublicKey,
+}
+
+impl PairApprovalFingerprint {
+    /// Refuses a machine key equal to the Connected Devices Ed25519 key: the two halves must
+    /// be separate keys held by separate owners.
+    pub fn new(
+        machine: Ed25519PublicKey,
+        x25519: X25519PublicKey,
+        ed25519: Ed25519PublicKey,
+    ) -> Result<Self, Error> {
+        if machine == ed25519 {
+            return Err(Error::PairKeys);
+        }
+        Ok(Self {
+            machine,
+            x25519,
+            ed25519,
+        })
+    }
+
+    pub fn build(&self) -> Transcript {
+        transcript(&[
+            FINGERPRINT_DOMAIN,
+            "pair",
+            &self.machine.0 .0,
+            &self.x25519.0 .0,
+            &self.ed25519.0 .0,
+        ])
+    }
+
+    pub fn approval_fingerprint_hex(&self) -> String {
+        self.build().sha256_hex()
+    }
+
+    pub fn code(&self) -> String {
+        display_code(&self.build())
+    }
+}
+
 /// Machine approval cards hash the domain-tagged public-key text, not the older
 /// machine key fingerprint (which hashes decoded key bytes).
 pub struct MachineApprovalFingerprint {
@@ -329,6 +403,119 @@ impl MachineApprovalFingerprint {
 
     pub fn code(&self) -> String {
         display_code(&self.build())
+    }
+}
+
+/// What a computer pair binds into its possession lines besides the keys (device approval r4
+/// §5): the computer's one name, its platform, and Connected Devices' push-seal key and
+/// capabilities. The lines carry its hash, so free text never sits between delimiters.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PairMetadata {
+    name: String,
+    platform: String,
+    push_seal_pubkey_hex: Option<Hex32>,
+    capabilities: Vec<String>,
+}
+
+impl PairMetadata {
+    /// Refuses a name outside the machine label grammar (1 to 64 UTF-8 bytes, no control
+    /// characters, no `|`), a platform other than `macos`, `linux` or `windows`, and
+    /// capabilities that are not sorted, unique and non-empty strings.
+    pub fn new(
+        name: &str,
+        platform: &str,
+        push_seal_pubkey_hex: Option<&str>,
+        capabilities: Vec<String>,
+    ) -> Result<Self, Error> {
+        if name.is_empty()
+            || name.len() > 64
+            || name.contains('|')
+            || name.chars().any(char::is_control)
+        {
+            return Err(Error::PairName);
+        }
+        if !matches!(platform, "macos" | "linux" | "windows") {
+            return Err(Error::PairPlatform);
+        }
+        if capabilities.iter().any(String::is_empty)
+            || capabilities.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return Err(Error::PairCapabilities);
+        }
+        Ok(Self {
+            name: name.to_owned(),
+            platform: platform.to_owned(),
+            push_seal_pubkey_hex: push_seal_pubkey_hex.map(str::parse).transpose()?,
+            capabilities,
+        })
+    }
+
+    /// Lowercase hex SHA-256 of the RFC 8785 canonical JSON of exactly `capabilities`, `name`,
+    /// `platform` and `push_seal_pubkey_hex`, leaving out `capabilities` when empty and the
+    /// push-seal key when absent.
+    pub fn sha256_hex(&self) -> String {
+        hex::encode(Sha256::digest(self.canonical_json().as_bytes()))
+    }
+
+    /// Keys are written in sorted order and every value is a string or a list of strings,
+    /// which is all RFC 8785 asks of this object; serde_json escapes only what RFC 8785 does.
+    pub fn canonical_json(&self) -> String {
+        let mut object = serde_json::Map::new();
+        if !self.capabilities.is_empty() {
+            object.insert("capabilities".into(), self.capabilities.clone().into());
+        }
+        object.insert("name".into(), self.name.clone().into());
+        object.insert("platform".into(), self.platform.clone().into());
+        if let Some(key) = &self.push_seal_pubkey_hex {
+            object.insert("push_seal_pubkey_hex".into(), key.0.clone().into());
+        }
+        serde_json::Value::Object(object).to_string()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PairProofTag {
+    /// Signed by the account machine key, which the vault holds.
+    Machine,
+    /// Signed by Connected Devices' Ed25519 key.
+    DeviceEd25519,
+    /// Proved with Connected Devices' X25519 key.
+    DeviceX25519,
+}
+
+/// The computer pair possession line (family Q): one body under three tags, each proved by
+/// its own key's owner.
+pub struct PairProof {
+    pub account: Ulid,
+    pub flow_id: Ulid,
+    pub challenge: Challenge,
+    pub server_eph_x25519: X25519PublicKey,
+    pub fingerprint: PairApprovalFingerprint,
+    pub metadata_sha256: Hex32,
+}
+
+impl PairProof {
+    pub fn build(&self, tag: PairProofTag) -> Transcript {
+        let tag = match tag {
+            PairProofTag::Machine => "ck-pair-machine-v1",
+            PairProofTag::DeviceEd25519 => "ck-pair-device-ed25519-v1",
+            PairProofTag::DeviceX25519 => "ck-pair-device-x25519-v1",
+        };
+        transcript(&[
+            tag,
+            "account.cortexkit.io",
+            &self.account.0,
+            &self.flow_id.0,
+            &self.challenge.id.0,
+            &self.challenge.nonce.0,
+            &self.challenge.expires_at_ms.0.to_string(),
+            &self.server_eph_x25519.0 .0,
+            &self.fingerprint.approval_fingerprint_hex(),
+            &self.fingerprint.machine.0 .0,
+            &self.fingerprint.x25519.0 .0,
+            &self.fingerprint.ed25519.0 .0,
+            &self.metadata_sha256.0,
+        ])
     }
 }
 
@@ -373,6 +560,9 @@ impl Approval {
                 approval_generation,
                 approval_fingerprint,
             } => {
+                if matches!(self.target, DeviceId::Pair(_)) {
+                    return Err(Error::PairRoster);
+                }
                 if device.roster() != self.target.roster() {
                     return Err(Error::Predecessor);
                 }
@@ -489,6 +679,11 @@ pub struct Removal {
 
 impl Removal {
     pub fn build(&self, action: RemovalAction) -> Result<Transcript, Error> {
+        // Removing a computer stays two removals, one per half, so a pair is never a
+        // removal target.
+        if matches!(self.target, DeviceId::Pair(_)) {
+            return Err(Error::PairRoster);
+        }
         if self.kind == RemovalKind::RotateToken && matches!(self.target, DeviceId::Machine(_)) {
             return Err(Error::RotationRoster);
         }
@@ -525,3 +720,6 @@ impl Removal {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod pair_vectors_tests;

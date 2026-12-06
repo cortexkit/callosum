@@ -1,0 +1,669 @@
+{
+  "format": "device-approval-pair-flow-v1",
+  "generated_from": "rendezvous pair and enrollment routes plus the account machine enrollment routes, with the real account ApprovalAuthority; workers/rendezvous/test/pair-flow.integration.ts",
+  "test_only": "Every key, seed, token and MAC secret here is public test material, never a production secret.",
+  "clock_ms": 1900000000000,
+  "device_token_secret": "test-device-token-secret",
+  "computers": {
+    "off": {
+      "name": "Vector Mac (off)",
+      "platform": "macos",
+      "capabilities": [
+        "device-approval-v1"
+      ],
+      "machine_ed25519_seed_hex": "8181818181818181818181818181818181818181818181818181818181818181",
+      "device_ed25519_seed_hex": "8282828282828282828282828282828282828282828282828282828282828282",
+      "device_x25519_private_hex": "8383838383838383838383838383838383838383838383838383838383838383",
+      "device": {
+        "roster": "pair",
+        "device_id": "25a49f9c7574940704ee60da1039673652f090e974b254893df69f19f2989a7a",
+        "x25519_hex": "25a49f9c7574940704ee60da1039673652f090e974b254893df69f19f2989a7a",
+        "ed25519_hex": "fa01347a991e04ae0f1a6d81db29a5ea4eeb5965f577ac9efb44e7b1f2fbb028",
+        "machine_ed25519_hex": "93db9f2ee0f7e39e942fb59441190bf20b9c43cfcc8a051a152499cf392b7a37"
+      }
+    },
+    "enforced": {
+      "name": "Vector Mac",
+      "platform": "macos",
+      "capabilities": [
+        "device-approval-v1"
+      ],
+      "machine_ed25519_seed_hex": "9191919191919191919191919191919191919191919191919191919191919191",
+      "device_ed25519_seed_hex": "9292929292929292929292929292929292929292929292929292929292929292",
+      "device_x25519_private_hex": "9393939393939393939393939393939393939393939393939393939393939393",
+      "device": {
+        "roster": "pair",
+        "device_id": "d2ca53ca4103b5ec28e2e291cdc1ec2bfad45e56986acc4574dcc6223e233c01",
+        "x25519_hex": "d2ca53ca4103b5ec28e2e291cdc1ec2bfad45e56986acc4574dcc6223e233c01",
+        "ed25519_hex": "c6d0c796bb4c3c923615f8dc85e6fc35149eb6b1317de523d3a5085584f5c109",
+        "machine_ed25519_hex": "8ca63145907a2e6c5fb3dc0791c0189b8252da3e4143704b3b2ca4e526f25dd1"
+      }
+    },
+    "refusals": {
+      "name": "Vector Mac (refusals)",
+      "platform": "macos",
+      "capabilities": [
+        "device-approval-v1"
+      ],
+      "machine_ed25519_seed_hex": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "device_ed25519_seed_hex": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+      "device_x25519_private_hex": "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3",
+      "device": {
+        "roster": "pair",
+        "device_id": "5fc2f8a124437afcee7d4567fe31e02c2d042939de96f07b06e28c0c4c3af740",
+        "x25519_hex": "5fc2f8a124437afcee7d4567fe31e02c2d042939de96f07b06e28c0c4c3af740",
+        "ed25519_hex": "65e8f9b0bc6eae124169f0576f97362d295a8cf5f770b45e14357ce647d33eec",
+        "machine_ed25519_hex": "bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a5"
+      }
+    }
+  },
+  "approver": {
+    "name": "Vector approver Mac",
+    "platform": "macos",
+    "ed25519_seed_hex": "1515151515151515151515151515151515151515151515151515151515151515",
+    "ed25519_pubkey_hex": "d54207da194977dcf46adbfec2bc2e75b52d5a8a42184fedfdc00024f0e3e8da",
+    "x25519_private_hex": "1616161616161616161616161616161616161616161616161616161616161616",
+    "x25519_pubkey_hex": "7f442fb4ecc9dd6cde4635881fbe2bb433b67b004935c4330d21e36f681a0e12"
+  },
+  "cases": [
+    {
+      "name": "off: pair challenge",
+      "mode": "off",
+      "role": "joining-computer",
+      "service": "rendezvous",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/pair/challenge",
+        "authorization": null,
+        "body": "{\"enrollment_authorization\":\"ckma1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDEiLCJleHBpcmVzX2F0X21zIjoxOTAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFROUdENkUwMEJHTTIwUFowQzdDNjlFNEEiLCJqdGkiOiIwMVE5R0Q2RTAwMUhEUTZXSzJYRTBCTlBENCIsImtleV9maW5nZXJwcmludCI6IjJhZDI2OTRhY2UwNGFkYjA0ZjdjODllMzk0MTFjN2I2MzQ3ZmEyYzZhNWRiMDE4NDMxNmI3NTYxY2RmNDI1YjMiLCJraWQiOiJ0ZXN0LWF1dGgtMSIsInBhaXIiOnRydWUsInB1cnBvc2UiOiJtYWNoaW5lX2Vucm9sbG1lbnRfYXV0aG9yaXphdGlvbiIsInYiOjF9.3CipqYvOfR830G9R_WjScxUJI_s5eG2b_qvfS2va8Q4\",\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay1tYWNoaW5lLWVucm9sbCtqd3QifQ.eyJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWFjY291bnQ6bWFjaGluZS1lbnJvbGwiLCJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDEiLCJwdXJwb3NlIjoibWFjaGluZV9lbnJvbGwiLCJmbG93IjoiMDFROUdENkUwMEJHTTIwUFowQzdDNjlFNEEiLCJrZXlfZmluZ2VycHJpbnQiOiIyYWQyNjk0YWNlMDRhZGIwNGY3Yzg5ZTM5NDExYzdiNjM0N2ZhMmM2YTVkYjAxODQzMTZiNzU2MWNkZjQyNWIzIiwibGFiZWxfaGFzaCI6IjQ4MjQ5MDUxMDIyZjI2MzAxZWQwZTZiNDRhYzg1NzY1ZGFjOTM2M2NjNzk0NjQyYzk0YWIxZjZiZjY5N2ZmMDAiLCJyZXBsYWNlcyI6bnVsbCwiaWF0IjoxOTAwMDAwMDAwLCJleHAiOjE5MDAwMDAzMDAsImp0aSI6IjAxUTlHRDZFMDAxSERRNldLMlhFMEJOUEQ0In0.rKyNG_YJu__7vQFrbOgJI0YRF6Jy8g9Cr4HtqVuALVml679lI18J_GlNTev_Svr9iVHEa4l8qbBcWCGaf92HCQ\",\"machine_ed25519_pubkey_hex\":\"93db9f2ee0f7e39e942fb59441190bf20b9c43cfcc8a051a152499cf392b7a37\",\"x25519_pubkey_hex\":\"25a49f9c7574940704ee60da1039673652f090e974b254893df69f19f2989a7a\",\"ed25519_pubkey_hex\":\"fa01347a991e04ae0f1a6d81db29a5ea4eeb5965f577ac9efb44e7b1f2fbb028\",\"platform\":\"macos\",\"capabilities\":[\"device-approval-v1\"]}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"challenge_id\":\"01Q9GD6E00XDRGGMZKQ66FMS7V\",\"account\":\"01K00000000000000000000F01\",\"flow_id\":\"01Q9GD6E00BGM20PZ0C7C69E4A\",\"nonce\":\"G23dC0g9f3u0EQ7JkiPjQ9-dZ06uO1UeGYBwD5FmIac\",\"server_eph_x25519_pubkey\":\"26e605ff9ac418a1edbd6078c71050c62f43316f70ae5e8c069b7e4f6134cc79\",\"expires_at_ms\":\"1900000300000\",\"pair_approval_fingerprint\":\"c8687ab229ffc23519deea1da3667025c4a1009de441808d92604facd87a580e\",\"metadata_sha256\":\"1228267b9c85d257c4e9962a03e9bdfb68d1a96dcd2d4c6eeadcb9035fe175f1\",\"transcript_body\":\"account.cortexkit.io|01K00000000000000000000F01|01Q9GD6E00BGM20PZ0C7C69E4A|01Q9GD6E00XDRGGMZKQ66FMS7V|G23dC0g9f3u0EQ7JkiPjQ9-dZ06uO1UeGYBwD5FmIac|1900000300000|26e605ff9ac418a1edbd6078c71050c62f43316f70ae5e8c069b7e4f6134cc79|c8687ab229ffc23519deea1da3667025c4a1009de441808d92604facd87a580e|93db9f2ee0f7e39e942fb59441190bf20b9c43cfcc8a051a152499cf392b7a37|25a49f9c7574940704ee60da1039673652f090e974b254893df69f19f2989a7a|fa01347a991e04ae0f1a6d81db29a5ea4eeb5965f577ac9efb44e7b1f2fbb028|1228267b9c85d257c4e9962a03e9bdfb68d1a96dcd2d4c6eeadcb9035fe175f1\"}"
+      }
+    },
+    {
+      "name": "off: pair",
+      "mode": "off",
+      "role": "joining-computer",
+      "service": "rendezvous",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/pair",
+        "authorization": null,
+        "body": "{\"enrollment_authorization\":\"ckma1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDEiLCJleHBpcmVzX2F0X21zIjoxOTAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFROUdENkUwMEJHTTIwUFowQzdDNjlFNEEiLCJqdGkiOiIwMVE5R0Q2RTAwMUhEUTZXSzJYRTBCTlBENCIsImtleV9maW5nZXJwcmludCI6IjJhZDI2OTRhY2UwNGFkYjA0ZjdjODllMzk0MTFjN2I2MzQ3ZmEyYzZhNWRiMDE4NDMxNmI3NTYxY2RmNDI1YjMiLCJraWQiOiJ0ZXN0LWF1dGgtMSIsInBhaXIiOnRydWUsInB1cnBvc2UiOiJtYWNoaW5lX2Vucm9sbG1lbnRfYXV0aG9yaXphdGlvbiIsInYiOjF9.3CipqYvOfR830G9R_WjScxUJI_s5eG2b_qvfS2va8Q4\",\"challenge_id\":\"01Q9GD6E00XDRGGMZKQ66FMS7V\",\"machine_sig_hex\":\"b40c57b9072118409e35c7d64a41c7eef266a3bb39fb6572701bbddb50743935b0e22c5089e5c98acd5802580ef87ea0f2fadb61c78eb8d19cf15e0bae669108\",\"device_ed25519_sig_hex\":\"1f94d67b2ddba537b1fdf424562219bee4f47fc956c4eda1890ab3b35d7b0c447f7233df414e53a9a17b555353cc8ffab326b63db5bfdb66a680a086cacd3c01\",\"device_x25519_proof_hex\":\"72c23481f931c379b60d7c6c8fcb351f9c99e54023332882092b4b0c42586f1a\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"status\":\"active\",\"enrollment\":{\"enrollment_id\":\"01Q9GD6E00XDRGGMZKQ66FMS7W\",\"account\":\"01K00000000000000000000F01\",\"roster\":\"pair\",\"device_id\":\"25a49f9c7574940704ee60da1039673652f090e974b254893df69f19f2989a7a\",\"fingerprint\":\"c8687ab229ffc23519deea1da3667025c4a1009de441808d92604facd87a580e\",\"ed25519_pubkey_hex\":\"fa01347a991e04ae0f1a6d81db29a5ea4eeb5965f577ac9efb44e7b1f2fbb028\",\"x25519_pubkey_hex\":\"25a49f9c7574940704ee60da1039673652f090e974b254893df69f19f2989a7a\",\"machine\":{\"key_id\":\"01Q9GD6E00C6P205DHASBSP5VE\",\"ed25519_pubkey_hex\":\"93db9f2ee0f7e39e942fb59441190bf20b9c43cfcc8a051a152499cf392b7a37\"},\"device_name\":\"Vector Mac (off)\",\"platform\":\"macos\",\"signin_method\":\"github\",\"created_at_ms\":\"1900000000000\",\"activate_after_ms\":\"1900172800000\",\"state\":\"active\",\"state_version\":\"1\",\"installation_acknowledged\":true,\"access_ready\":false,\"automatic_hold\":null,\"predecessor\":null,\"projection_failure\":null},\"device_enrollment_token\":\"rdv-enrollment-v1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDEiLCJhcHByb3ZhbF9nZW5lcmF0aW9uIjoiMSIsImVucm9sbG1lbnRfaWQiOiIwMVE5R0Q2RTAwWERSR0dNWktRNjZGTVM3VyIsImV4cGlyZXNfYXRfbXMiOiIxOTAwNjA0ODAwMDAwIiwibGlmZWN5Y2xlX2dlbmVyYXRpb24iOiIxIiwib3duZXJfZ2VuZXJhdGlvbiI6IjEifQ.0kurcFTmISlW2AAd9g0EeffDEFbWm-81EmRyyLAqisc\",\"machine_enrollment_token\":\"ckme1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDEiLCJlbnJvbGxtZW50X2lkIjoiMDFROUdENkUwMFhEUkdHTVpLUTY2Rk1TN1ciLCJleHBpcmVzX2F0X21zIjoiMTkwMDYwNDgwMDAwMCIsImlzc3VlZF9hdF9tcyI6IjE5MDAwMDAwMDAwMDAiLCJraWQiOiJ0ZXN0LXRva2VuLTEiLCJwdXJwb3NlIjoibWFjaGluZV9lbnJvbGxtZW50X3Rva2VuIiwidGFyZ2V0X2FwcHJvdmFsX2ZpbmdlcnByaW50IjoiYzg2ODdhYjIyOWZmYzIzNTE5ZGVlYTFkYTM2NjcwMjVjNGExMDA5ZGU0NDE4MDhkOTI2MDRmYWNkODdhNTgwZSIsInYiOjF9.uOpuaQw4mvKoGcT97HK2fUpOuqmJse-jgwIPPJcswRY\",\"retry_after_s\":60}"
+      }
+    },
+    {
+      "name": "off: pair retried byte for byte",
+      "mode": "off",
+      "role": "joining-computer",
+      "service": "rendezvous",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/pair",
+        "authorization": null,
+        "body": "{\"enrollment_authorization\":\"ckma1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDEiLCJleHBpcmVzX2F0X21zIjoxOTAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFROUdENkUwMEJHTTIwUFowQzdDNjlFNEEiLCJqdGkiOiIwMVE5R0Q2RTAwMUhEUTZXSzJYRTBCTlBENCIsImtleV9maW5nZXJwcmludCI6IjJhZDI2OTRhY2UwNGFkYjA0ZjdjODllMzk0MTFjN2I2MzQ3ZmEyYzZhNWRiMDE4NDMxNmI3NTYxY2RmNDI1YjMiLCJraWQiOiJ0ZXN0LWF1dGgtMSIsInBhaXIiOnRydWUsInB1cnBvc2UiOiJtYWNoaW5lX2Vucm9sbG1lbnRfYXV0aG9yaXphdGlvbiIsInYiOjF9.3CipqYvOfR830G9R_WjScxUJI_s5eG2b_qvfS2va8Q4\",\"challenge_id\":\"01Q9GD6E00XDRGGMZKQ66FMS7V\",\"machine_sig_hex\":\"b40c57b9072118409e35c7d64a41c7eef266a3bb39fb6572701bbddb50743935b0e22c5089e5c98acd5802580ef87ea0f2fadb61c78eb8d19cf15e0bae669108\",\"device_ed25519_sig_hex\":\"1f94d67b2ddba537b1fdf424562219bee4f47fc956c4eda1890ab3b35d7b0c447f7233df414e53a9a17b555353cc8ffab326b63db5bfdb66a680a086cacd3c01\",\"device_x25519_proof_hex\":\"72c23481f931c379b60d7c6c8fcb351f9c99e54023332882092b4b0c42586f1a\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"status\":\"active\",\"enrollment\":{\"enrollment_id\":\"01Q9GD6E00XDRGGMZKQ66FMS7W\",\"account\":\"01K00000000000000000000F01\",\"roster\":\"pair\",\"device_id\":\"25a49f9c7574940704ee60da1039673652f090e974b254893df69f19f2989a7a\",\"fingerprint\":\"c8687ab229ffc23519deea1da3667025c4a1009de441808d92604facd87a580e\",\"ed25519_pubkey_hex\":\"fa01347a991e04ae0f1a6d81db29a5ea4eeb5965f577ac9efb44e7b1f2fbb028\",\"x25519_pubkey_hex\":\"25a49f9c7574940704ee60da1039673652f090e974b254893df69f19f2989a7a\",\"machine\":{\"key_id\":\"01Q9GD6E00C6P205DHASBSP5VE\",\"ed25519_pubkey_hex\":\"93db9f2ee0f7e39e942fb59441190bf20b9c43cfcc8a051a152499cf392b7a37\"},\"device_name\":\"Vector Mac (off)\",\"platform\":\"macos\",\"signin_method\":\"github\",\"created_at_ms\":\"1900000000000\",\"activate_after_ms\":\"1900172800000\",\"state\":\"active\",\"state_version\":\"1\",\"installation_acknowledged\":false,\"access_ready\":false,\"automatic_hold\":null,\"predecessor\":null,\"projection_failure\":null},\"device_enrollment_token\":\"rdv-enrollment-v1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDEiLCJhcHByb3ZhbF9nZW5lcmF0aW9uIjoiMSIsImVucm9sbG1lbnRfaWQiOiIwMVE5R0Q2RTAwWERSR0dNWktRNjZGTVM3VyIsImV4cGlyZXNfYXRfbXMiOiIxOTAwNjA0ODAwMDAwIiwibGlmZWN5Y2xlX2dlbmVyYXRpb24iOiIxIiwib3duZXJfZ2VuZXJhdGlvbiI6IjEifQ.0kurcFTmISlW2AAd9g0EeffDEFbWm-81EmRyyLAqisc\",\"machine_enrollment_token\":\"ckme1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDEiLCJlbnJvbGxtZW50X2lkIjoiMDFROUdENkUwMFhEUkdHTVpLUTY2Rk1TN1ciLCJleHBpcmVzX2F0X21zIjoiMTkwMDYwNDgwMDAwMCIsImlzc3VlZF9hdF9tcyI6IjE5MDAwMDAwMDAwMDAiLCJraWQiOiJ0ZXN0LXRva2VuLTEiLCJwdXJwb3NlIjoibWFjaGluZV9lbnJvbGxtZW50X3Rva2VuIiwidGFyZ2V0X2FwcHJvdmFsX2ZpbmdlcnByaW50IjoiYzg2ODdhYjIyOWZmYzIzNTE5ZGVlYTFkYTM2NjcwMjVjNGExMDA5ZGU0NDE4MDhkOTI2MDRmYWNkODdhNTgwZSIsInYiOjF9.uOpuaQw4mvKoGcT97HK2fUpOuqmJse-jgwIPPJcswRY\",\"retry_after_s\":60}"
+      }
+    },
+    {
+      "name": "off: pair retried with another proof",
+      "mode": "off",
+      "role": "joining-computer",
+      "service": "rendezvous",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/pair",
+        "authorization": null,
+        "body": "{\"enrollment_authorization\":\"ckma1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDEiLCJleHBpcmVzX2F0X21zIjoxOTAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFROUdENkUwMEJHTTIwUFowQzdDNjlFNEEiLCJqdGkiOiIwMVE5R0Q2RTAwMUhEUTZXSzJYRTBCTlBENCIsImtleV9maW5nZXJwcmludCI6IjJhZDI2OTRhY2UwNGFkYjA0ZjdjODllMzk0MTFjN2I2MzQ3ZmEyYzZhNWRiMDE4NDMxNmI3NTYxY2RmNDI1YjMiLCJraWQiOiJ0ZXN0LWF1dGgtMSIsInBhaXIiOnRydWUsInB1cnBvc2UiOiJtYWNoaW5lX2Vucm9sbG1lbnRfYXV0aG9yaXphdGlvbiIsInYiOjF9.3CipqYvOfR830G9R_WjScxUJI_s5eG2b_qvfS2va8Q4\",\"challenge_id\":\"01Q9GD6E00XDRGGMZKQ66FMS7V\",\"machine_sig_hex\":\"00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\",\"device_ed25519_sig_hex\":\"1f94d67b2ddba537b1fdf424562219bee4f47fc956c4eda1890ab3b35d7b0c447f7233df414e53a9a17b555353cc8ffab326b63db5bfdb66a680a086cacd3c01\",\"device_x25519_proof_hex\":\"72c23481f931c379b60d7c6c8fcb351f9c99e54023332882092b4b0c42586f1a\"}"
+      },
+      "reply": {
+        "status": 401,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"error\":\"auth_failed\"}"
+      }
+    },
+    {
+      "name": "off: device collect challenge",
+      "mode": "off",
+      "role": "joining-computer",
+      "service": "rendezvous",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/enrollments/01Q9GD6E00XDRGGMZKQ66FMS7W/proof/challenge",
+        "authorization": "Bearer rdv-enrollment-v1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDEiLCJhcHByb3ZhbF9nZW5lcmF0aW9uIjoiMSIsImVucm9sbG1lbnRfaWQiOiIwMVE5R0Q2RTAwWERSR0dNWktRNjZGTVM3VyIsImV4cGlyZXNfYXRfbXMiOiIxOTAwNjA0ODAwMDAwIiwibGlmZWN5Y2xlX2dlbmVyYXRpb24iOiIxIiwib3duZXJfZ2VuZXJhdGlvbiI6IjEifQ.0kurcFTmISlW2AAd9g0EeffDEFbWm-81EmRyyLAqisc",
+        "body": "{\"purpose\":\"collect\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"purpose\":\"collect\",\"account\":\"01K00000000000000000000F01\",\"lifecycle_generation\":\"1\",\"enrollment_id\":\"01Q9GD6E00XDRGGMZKQ66FMS7W\",\"enrollment_version\":\"1\",\"target_approval_generation\":\"1\",\"owner_generation\":\"1\",\"target_approval_fingerprint\":\"c8687ab229ffc23519deea1da3667025c4a1009de441808d92604facd87a580e\",\"challenge_id\":\"01Q9GD6E00XDRGGMZKQ66FMS7Z\",\"nonce\":\"Xw2vqYMfMQbBJawoU1YjJ-aBG15ueRO7Nx3pKJfDSt4\",\"expires_at_ms\":\"1900000300000\",\"target_roster\":\"pair\",\"target_device_id\":\"25a49f9c7574940704ee60da1039673652f090e974b254893df69f19f2989a7a\",\"ed25519_pubkey_hex\":\"fa01347a991e04ae0f1a6d81db29a5ea4eeb5965f577ac9efb44e7b1f2fbb028\",\"x25519_pubkey_hex\":\"25a49f9c7574940704ee60da1039673652f090e974b254893df69f19f2989a7a\",\"machine\":{\"key_id\":\"01Q9GD6E00C6P205DHASBSP5VE\",\"ed25519_pubkey_hex\":\"93db9f2ee0f7e39e942fb59441190bf20b9c43cfcc8a051a152499cf392b7a37\"},\"transcript\":\"ck-device-collect-v1|account.cortexkit.io|01K00000000000000000000F01|1|01Q9GD6E00XDRGGMZKQ66FMS7W|1|1|1|c8687ab229ffc23519deea1da3667025c4a1009de441808d92604facd87a580e|01Q9GD6E00XDRGGMZKQ66FMS7Z|Xw2vqYMfMQbBJawoU1YjJ-aBG15ueRO7Nx3pKJfDSt4|1900000300000\"}"
+      }
+    },
+    {
+      "name": "off: device collect",
+      "mode": "off",
+      "role": "joining-computer",
+      "service": "rendezvous",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/enrollments/01Q9GD6E00XDRGGMZKQ66FMS7W/collect",
+        "authorization": "Bearer rdv-enrollment-v1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDEiLCJhcHByb3ZhbF9nZW5lcmF0aW9uIjoiMSIsImVucm9sbG1lbnRfaWQiOiIwMVE5R0Q2RTAwWERSR0dNWktRNjZGTVM3VyIsImV4cGlyZXNfYXRfbXMiOiIxOTAwNjA0ODAwMDAwIiwibGlmZWN5Y2xlX2dlbmVyYXRpb24iOiIxIiwib3duZXJfZ2VuZXJhdGlvbiI6IjEifQ.0kurcFTmISlW2AAd9g0EeffDEFbWm-81EmRyyLAqisc",
+        "body": "{\"challenge_id\":\"01Q9GD6E00XDRGGMZKQ66FMS7Z\",\"ed25519_sig_hex\":\"a9d20df33f46a5d780fb495bd5d7198d0c1adf4caa71662b03c44f4dbdbef5df93fd4d2108a88e8425188aa9bd68fadc7a2381fb0b83dacf0e6f3050b10c2b06\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"status\":\"active\",\"enrollment_id\":\"01Q9GD6E00XDRGGMZKQ66FMS7W\",\"device_token\":\"eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDEiLCJleHBpcmVzX2F0X21zIjoiMTkwNzc3NjAwMDAwMCIsInRva2VuX2lkIjoiMDFROUdENkUwMFhEUkdHTVpLUTY2Rk1TN1giLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiMjVhNDlmOWM3NTc0OTQwNzA0ZWU2MGRhMTAzOTY3MzY1MmYwOTBlOTc0YjI1NDg5M2RmNjlmMTlmMjk4OWE3YSJ9.hKnjQO-ki6w2hDiIAekFG9pU2beJbyfG79ksRARbq6o\",\"token_expires_at_ms\":\"1907776000000\",\"account_signing_key\":{\"key_id\":\"6e38ce19bf59546a\",\"ed25519_pubkey_hex\":\"aeb104aba3f59bb03edb2b586a2e977fce21016cafd961941f757ccf2265e351\"},\"registry_snapshot\":{\"type\":\"signed\",\"key_id\":\"6e38ce19bf59546a\",\"payload\":{\"type\":\"registry_snapshot\",\"devices\":[{\"x25519_pubkey_hex\":\"25a49f9c7574940704ee60da1039673652f090e974b254893df69f19f2989a7a\",\"ed25519_pubkey_hex\":\"fa01347a991e04ae0f1a6d81db29a5ea4eeb5965f577ac9efb44e7b1f2fbb028\",\"name\":\"Vector Mac (off)\",\"platform\":\"macos\",\"capabilities\":[\"device-approval-v1\"],\"candidates\":[{\"kind\":\"relay\",\"provenance\":\"observed\",\"generation\":\"1\",\"observed_at_ms\":\"1900000000000\",\"expires_at_ms\":\"1900086400000\"}],\"last_seen_ms\":\"1900000000000\",\"online\":false,\"reenrolled_after_tombstone\":false,\"enrollment_id\":\"01Q9GD6E00XDRGGMZKQ66FMS7W\",\"supersession_generation\":\"1\"}]},\"sig_hex\":\"7415ac961e20568076e472cebc22ff213b8c669d1ac9b98a5a63b6ed3dc18f248e6d1989eaaed3ae871571d90e5a11727b428b54628d041d56d9889d60a25506\"}}"
+      }
+    },
+    {
+      "name": "off: machine collect challenge",
+      "mode": "off",
+      "role": "vault",
+      "service": "account",
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/enrollments/01Q9GD6E00XDRGGMZKQ66FMS7W/proof/challenge",
+        "authorization": "Bearer ckme1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDEiLCJlbnJvbGxtZW50X2lkIjoiMDFROUdENkUwMFhEUkdHTVpLUTY2Rk1TN1ciLCJleHBpcmVzX2F0X21zIjoiMTkwMDYwNDgwMDAwMCIsImlzc3VlZF9hdF9tcyI6IjE5MDAwMDAwMDAwMDAiLCJraWQiOiJ0ZXN0LXRva2VuLTEiLCJwdXJwb3NlIjoibWFjaGluZV9lbnJvbGxtZW50X3Rva2VuIiwidGFyZ2V0X2FwcHJvdmFsX2ZpbmdlcnByaW50IjoiYzg2ODdhYjIyOWZmYzIzNTE5ZGVlYTFkYTM2NjcwMjVjNGExMDA5ZGU0NDE4MDhkOTI2MDRmYWNkODdhNTgwZSIsInYiOjF9.uOpuaQw4mvKoGcT97HK2fUpOuqmJse-jgwIPPJcswRY",
+        "body": "{\"purpose\":\"collect\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"purpose\":\"collect\",\"challenge_id\":\"01Q9GD6E00BXVD8J099F2RN1SF\",\"nonce\":\"Pnf12f0CHSAVuTzY99FzWcZeuLJOEajPGetzhGtK-nk\",\"expires_at_ms\":\"1900000300000\",\"account\":\"01K00000000000000000000F01\",\"lifecycle_generation\":\"1\",\"enrollment_id\":\"01Q9GD6E00XDRGGMZKQ66FMS7W\",\"enrollment_version\":\"1\",\"target_approval_generation\":\"1\",\"owner_generation\":\"1\",\"target_approval_fingerprint\":\"c8687ab229ffc23519deea1da3667025c4a1009de441808d92604facd87a580e\",\"target_roster\":\"pair\",\"target_device_id\":\"25a49f9c7574940704ee60da1039673652f090e974b254893df69f19f2989a7a\",\"ed25519_pubkey_hex\":\"fa01347a991e04ae0f1a6d81db29a5ea4eeb5965f577ac9efb44e7b1f2fbb028\",\"x25519_pubkey_hex\":\"25a49f9c7574940704ee60da1039673652f090e974b254893df69f19f2989a7a\",\"machine\":{\"key_id\":\"01Q9GD6E00C6P205DHASBSP5VE\",\"ed25519_pubkey_hex\":\"93db9f2ee0f7e39e942fb59441190bf20b9c43cfcc8a051a152499cf392b7a37\"},\"transcript\":\"cortexkit-machine-collect|v1|account.cortexkit.io|01K00000000000000000000F01|1|01Q9GD6E00XDRGGMZKQ66FMS7W|1|1|1|c8687ab229ffc23519deea1da3667025c4a1009de441808d92604facd87a580e|01Q9GD6E00BXVD8J099F2RN1SF|Pnf12f0CHSAVuTzY99FzWcZeuLJOEajPGetzhGtK-nk|1900000300000\"}"
+      }
+    },
+    {
+      "name": "off: machine collect",
+      "mode": "off",
+      "role": "vault",
+      "service": "account",
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/enrollments/01Q9GD6E00XDRGGMZKQ66FMS7W/collect",
+        "authorization": "Bearer ckme1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDEiLCJlbnJvbGxtZW50X2lkIjoiMDFROUdENkUwMFhEUkdHTVpLUTY2Rk1TN1ciLCJleHBpcmVzX2F0X21zIjoiMTkwMDYwNDgwMDAwMCIsImlzc3VlZF9hdF9tcyI6IjE5MDAwMDAwMDAwMDAiLCJraWQiOiJ0ZXN0LXRva2VuLTEiLCJwdXJwb3NlIjoibWFjaGluZV9lbnJvbGxtZW50X3Rva2VuIiwidGFyZ2V0X2FwcHJvdmFsX2ZpbmdlcnByaW50IjoiYzg2ODdhYjIyOWZmYzIzNTE5ZGVlYTFkYTM2NjcwMjVjNGExMDA5ZGU0NDE4MDhkOTI2MDRmYWNkODdhNTgwZSIsInYiOjF9.uOpuaQw4mvKoGcT97HK2fUpOuqmJse-jgwIPPJcswRY",
+        "body": "{\"challenge_id\":\"01Q9GD6E00BXVD8J099F2RN1SF\",\"sig_hex\":\"c8adcadfe9221bb5e43aa25881b8b36828b2460c5e974d91dac6d99724443c716928e96badde2b89199855230936da9b82535578b1af82486dccb266cccf8f0b\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"status\":\"active\",\"enrollment_id\":\"01Q9GD6E00XDRGGMZKQ66FMS7W\",\"key_id\":\"01Q9GD6E00C6P205DHASBSP5VE\",\"created_at_ms\":1900000000000}"
+      }
+    },
+    {
+      "name": "approver: enroll challenge",
+      "mode": "enforced",
+      "role": "approver",
+      "service": "rendezvous",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/enroll/challenge",
+        "authorization": "Bearer fake:01K00000000000000000000F02",
+        "body": "{\"ed25519_pubkey_hex\":\"d54207da194977dcf46adbfec2bc2e75b52d5a8a42184fedfdc00024f0e3e8da\",\"x25519_pubkey_hex\":\"7f442fb4ecc9dd6cde4635881fbe2bb433b67b004935c4330d21e36f681a0e12\",\"device_name\":\"Vector approver Mac\",\"platform\":\"macos\",\"signin_context\":\"eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDIiLCJhdXRoX3RpbWVfbXMiOiIxOTAwMDAwMDAwMDAwIiwiZXhwaXJlc19hdF9tcyI6IjE5MDAwMDAzMDAwMDAiLCJodW1hbl9qd3Rfc2hhMjU2IjoiMDlkNTE1OWNiZmM5MmUxZGIxZWU2NTFlY2M0N2I4MGJmNTA0NzgzZGZlZjAwNmFjNjU5YTJmYTZhYWIzZGVkYiIsImlzc3VlZF9hdF9tcyI6IjE5MDAwMDAwMDAwMDAiLCJraWQiOiJ0ZXN0LXYxIiwibWV0aG9kIjoiZW1haWwiLCJwdXJwb3NlIjoiZGV2aWNlX3NpZ25pbl9jb250ZXh0IiwidiI6MX0.OY9zHqhx-iPJtwmuia0Svjri4oxcMDnJ57ZMljyha_U\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"challenge_id\":\"01Q9GD6E00XDRGGMZKQ66FMS80\",\"nonce\":\"f895f7cd7e8880a51afe44e2fa24fed6cb01c998bdcc269bde5664b0f8ed46f5\",\"server_eph_x25519_pubkey\":\"d5b1d107e77ed900b86fa3bf2fafbb3855c5ba87c5124334c5ca6076b6ae081c\",\"expires_at_ms\":\"1900000060000\"}"
+      }
+    },
+    {
+      "name": "approver: enroll",
+      "mode": "enforced",
+      "role": "approver",
+      "service": "rendezvous",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/enroll",
+        "authorization": "Bearer fake:01K00000000000000000000F02",
+        "body": "{\"challenge_id\":\"01Q9GD6E00XDRGGMZKQ66FMS80\",\"ed25519_sig_hex\":\"1388851698f0373e48a9ad4fc94c3af3a6737bd76e6fdb29ae8135ac875e5311c9113cd21e6e8c7bb5ae96e5ee2c856f269dc0a4d92b228cca6e3fdcb1bd5a09\",\"x25519_proof_hex\":\"180c657ef236b870235c38c471e0bd26c4e313534189996c52118f923981aa16\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"status\":\"active\",\"enrollment_id\":\"01Q9GD6E00XDRGGMZKQ66FMS81\",\"device_token\":\"eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDIiLCJleHBpcmVzX2F0X21zIjoiMTkwNzc3NjAwMDAwMCIsInRva2VuX2lkIjoiMDFROUdENkUwMFhEUkdHTVpLUTY2Rk1TODIiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiN2Y0NDJmYjRlY2M5ZGQ2Y2RlNDYzNTg4MWZiZTJiYjQzM2I2N2IwMDQ5MzVjNDMzMGQyMWUzNmY2ODFhMGUxMiJ9.nQw9FFO5q0FsBxVSxigSBYcU61LtbROej-E4dIezomI\",\"token_expires_at_ms\":\"1907776000000\",\"account_signing_key\":{\"key_id\":\"198c61169b8259d3\",\"ed25519_pubkey_hex\":\"01aa6ec0cc71f7848ddc07d19f2880950deb9161b98c8c19929e79c042494be8\"},\"registry_snapshot\":{\"type\":\"signed\",\"key_id\":\"198c61169b8259d3\",\"payload\":{\"type\":\"registry_snapshot\",\"devices\":[{\"x25519_pubkey_hex\":\"7f442fb4ecc9dd6cde4635881fbe2bb433b67b004935c4330d21e36f681a0e12\",\"ed25519_pubkey_hex\":\"d54207da194977dcf46adbfec2bc2e75b52d5a8a42184fedfdc00024f0e3e8da\",\"name\":\"Vector approver Mac\",\"platform\":\"macos\",\"candidates\":[{\"kind\":\"relay\",\"provenance\":\"observed\",\"generation\":\"1\",\"observed_at_ms\":\"1900000000000\",\"expires_at_ms\":\"1900086400000\"}],\"last_seen_ms\":\"1900000000000\",\"online\":false,\"reenrolled_after_tombstone\":false,\"enrollment_id\":\"01Q9GD6E00XDRGGMZKQ66FMS81\",\"supersession_generation\":\"1\"}]},\"sig_hex\":\"4bf176c691bb07b56c13492dde069524ed04be13e68608028625dccf8c63a986a1fd7c65bf8c8161fd2bd97c27500a46b22d607a1fd6fbdeb0f017fca1fa0d01\"}}"
+      }
+    },
+    {
+      "name": "enforced: pair challenge",
+      "mode": "enforced",
+      "role": "joining-computer",
+      "service": "rendezvous",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/pair/challenge",
+        "authorization": null,
+        "body": "{\"enrollment_authorization\":\"ckma1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDIiLCJleHBpcmVzX2F0X21zIjoxOTAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFROUdENkUwMFNWNU41UDVESDBYQUgxNEMiLCJqdGkiOiIwMVE5R0Q2RTAwVzJXWllCOFBaSlJCNjJWSCIsImtleV9maW5nZXJwcmludCI6IjljZjAzNmYyNWIyN2E0OWM5Yjc5NGRjMDFlNzUwZGVjYThmYzEyYTNlZTYxYWVjZWQ3NzQ2ZGJhOGQ3MzAxODAiLCJraWQiOiJ0ZXN0LWF1dGgtMSIsInBhaXIiOnRydWUsInB1cnBvc2UiOiJtYWNoaW5lX2Vucm9sbG1lbnRfYXV0aG9yaXphdGlvbiIsInYiOjF9.i_LVdOyNjEOQ_0n2KDpAQxWTXxsjLqGxXvgUJk-veeY\",\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay1tYWNoaW5lLWVucm9sbCtqd3QifQ.eyJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWFjY291bnQ6bWFjaGluZS1lbnJvbGwiLCJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDIiLCJwdXJwb3NlIjoibWFjaGluZV9lbnJvbGwiLCJmbG93IjoiMDFROUdENkUwMFNWNU41UDVESDBYQUgxNEMiLCJrZXlfZmluZ2VycHJpbnQiOiI5Y2YwMzZmMjViMjdhNDljOWI3OTRkYzAxZTc1MGRlY2E4ZmMxMmEzZWU2MWFlY2VkNzc0NmRiYThkNzMwMTgwIiwibGFiZWxfaGFzaCI6ImFjZDQ2MWE2MTE5ODFkOTkxOGMyOTdjYzdhZmUxNGE3OTQ2MDg3MDY5NzkwYzM4OTkyYmJiYTAxN2M5ZjcxYzIiLCJyZXBsYWNlcyI6bnVsbCwiaWF0IjoxOTAwMDAwMDAwLCJleHAiOjE5MDAwMDAzMDAsImp0aSI6IjAxUTlHRDZFMDBXMldaWUI4UFpKUkI2MlZIIn0.AOVtUUc4aUhO_HcGpHLHtOZgf1WW2c2EHpiM-mXF1vyIUCQr_IPY_FPjq0gfc1ZDsJpNktoAAfO4YG0PUFNtDQ\",\"machine_ed25519_pubkey_hex\":\"8ca63145907a2e6c5fb3dc0791c0189b8252da3e4143704b3b2ca4e526f25dd1\",\"x25519_pubkey_hex\":\"d2ca53ca4103b5ec28e2e291cdc1ec2bfad45e56986acc4574dcc6223e233c01\",\"ed25519_pubkey_hex\":\"c6d0c796bb4c3c923615f8dc85e6fc35149eb6b1317de523d3a5085584f5c109\",\"platform\":\"macos\",\"capabilities\":[\"device-approval-v1\"]}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"challenge_id\":\"01Q9GD6E00XDRGGMZKQ66FMS84\",\"account\":\"01K00000000000000000000F02\",\"flow_id\":\"01Q9GD6E00SV5N5P5DH0XAH14C\",\"nonce\":\"nZBVAKEv2ODB9a4mHqwuMvUiDPJNIjcXGfEhAIBYOjM\",\"server_eph_x25519_pubkey\":\"083652dc02a752ebc21a61f233c22f11014e56bd53357d24607e751ad0422143\",\"expires_at_ms\":\"1900000300000\",\"pair_approval_fingerprint\":\"2b962523606032db28b6f80807f3d5126917c6f6dda626f8a35337cda5ac9652\",\"metadata_sha256\":\"50e9f402fe1851c32d33886d5652c44b98587e46878db80fd3738b46a8523afa\",\"transcript_body\":\"account.cortexkit.io|01K00000000000000000000F02|01Q9GD6E00SV5N5P5DH0XAH14C|01Q9GD6E00XDRGGMZKQ66FMS84|nZBVAKEv2ODB9a4mHqwuMvUiDPJNIjcXGfEhAIBYOjM|1900000300000|083652dc02a752ebc21a61f233c22f11014e56bd53357d24607e751ad0422143|2b962523606032db28b6f80807f3d5126917c6f6dda626f8a35337cda5ac9652|8ca63145907a2e6c5fb3dc0791c0189b8252da3e4143704b3b2ca4e526f25dd1|d2ca53ca4103b5ec28e2e291cdc1ec2bfad45e56986acc4574dcc6223e233c01|c6d0c796bb4c3c923615f8dc85e6fc35149eb6b1317de523d3a5085584f5c109|50e9f402fe1851c32d33886d5652c44b98587e46878db80fd3738b46a8523afa\"}"
+      }
+    },
+    {
+      "name": "enforced: pair",
+      "mode": "enforced",
+      "role": "joining-computer",
+      "service": "rendezvous",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/pair",
+        "authorization": null,
+        "body": "{\"enrollment_authorization\":\"ckma1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDIiLCJleHBpcmVzX2F0X21zIjoxOTAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFROUdENkUwMFNWNU41UDVESDBYQUgxNEMiLCJqdGkiOiIwMVE5R0Q2RTAwVzJXWllCOFBaSlJCNjJWSCIsImtleV9maW5nZXJwcmludCI6IjljZjAzNmYyNWIyN2E0OWM5Yjc5NGRjMDFlNzUwZGVjYThmYzEyYTNlZTYxYWVjZWQ3NzQ2ZGJhOGQ3MzAxODAiLCJraWQiOiJ0ZXN0LWF1dGgtMSIsInBhaXIiOnRydWUsInB1cnBvc2UiOiJtYWNoaW5lX2Vucm9sbG1lbnRfYXV0aG9yaXphdGlvbiIsInYiOjF9.i_LVdOyNjEOQ_0n2KDpAQxWTXxsjLqGxXvgUJk-veeY\",\"challenge_id\":\"01Q9GD6E00XDRGGMZKQ66FMS84\",\"machine_sig_hex\":\"3df0a73e5045a7f3b3982a463dbdfa72a8c49035421d1eb8c9f9d84185550dea5a775fd006b7b8fb749144dcc4e1f9d4889eb50fb9612c3c486a90ce00d8c30f\",\"device_ed25519_sig_hex\":\"0ba4dd3e5b6b5d2349cb50280d06e116489ab081719a9df86e995f4b695e9ff66747d8000176cd4c4a6eef795adb7c8d98055e89e7ffca8e5bb72d2453a63605\",\"device_x25519_proof_hex\":\"ab7a89d33264db9578e55e585d560bde5ae3536276be4083727f220ec6e1966d\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"status\":\"pending\",\"enrollment\":{\"enrollment_id\":\"01Q9GD6E00XDRGGMZKQ66FMS85\",\"account\":\"01K00000000000000000000F02\",\"roster\":\"pair\",\"device_id\":\"d2ca53ca4103b5ec28e2e291cdc1ec2bfad45e56986acc4574dcc6223e233c01\",\"fingerprint\":\"2b962523606032db28b6f80807f3d5126917c6f6dda626f8a35337cda5ac9652\",\"ed25519_pubkey_hex\":\"c6d0c796bb4c3c923615f8dc85e6fc35149eb6b1317de523d3a5085584f5c109\",\"x25519_pubkey_hex\":\"d2ca53ca4103b5ec28e2e291cdc1ec2bfad45e56986acc4574dcc6223e233c01\",\"machine\":{\"key_id\":\"01Q9GD6E00AQWJ8DSJR02ESB0E\",\"ed25519_pubkey_hex\":\"8ca63145907a2e6c5fb3dc0791c0189b8252da3e4143704b3b2ca4e526f25dd1\"},\"device_name\":\"Vector Mac\",\"platform\":\"macos\",\"signin_method\":\"github\",\"created_at_ms\":\"1900000000000\",\"activate_after_ms\":\"1900172800000\",\"state\":\"pending\",\"state_version\":\"1\",\"installation_acknowledged\":false,\"access_ready\":false,\"automatic_hold\":null,\"predecessor\":null,\"projection_failure\":null},\"device_enrollment_token\":\"rdv-enrollment-v1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDIiLCJhcHByb3ZhbF9nZW5lcmF0aW9uIjoiMSIsImVucm9sbG1lbnRfaWQiOiIwMVE5R0Q2RTAwWERSR0dNWktRNjZGTVM4NSIsImV4cGlyZXNfYXRfbXMiOiIxOTAwNjA0ODAwMDAwIiwibGlmZWN5Y2xlX2dlbmVyYXRpb24iOiIxIiwib3duZXJfZ2VuZXJhdGlvbiI6IjEifQ.EcdoZKuQfBw65rIAGZfUD8GVzxkwERP8aYBQnfnoPI8\",\"machine_enrollment_token\":\"ckme1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDIiLCJlbnJvbGxtZW50X2lkIjoiMDFROUdENkUwMFhEUkdHTVpLUTY2Rk1TODUiLCJleHBpcmVzX2F0X21zIjoiMTkwMDYwNDgwMDAwMCIsImlzc3VlZF9hdF9tcyI6IjE5MDAwMDAwMDAwMDAiLCJraWQiOiJ0ZXN0LXRva2VuLTEiLCJwdXJwb3NlIjoibWFjaGluZV9lbnJvbGxtZW50X3Rva2VuIiwidGFyZ2V0X2FwcHJvdmFsX2ZpbmdlcnByaW50IjoiMmI5NjI1MjM2MDYwMzJkYjI4YjZmODA4MDdmM2Q1MTI2OTE3YzZmNmRkYTYyNmY4YTM1MzM3Y2RhNWFjOTY1MiIsInYiOjF9.yQARmvL8XB8cCG63W6p30PV3ZN7w7McPyBRfRMXI3KI\",\"retry_after_s\":60}"
+      }
+    },
+    {
+      "name": "enforced: before approval: device collect challenge",
+      "mode": "enforced",
+      "role": "joining-computer",
+      "service": "rendezvous",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/enrollments/01Q9GD6E00XDRGGMZKQ66FMS85/proof/challenge",
+        "authorization": "Bearer rdv-enrollment-v1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDIiLCJhcHByb3ZhbF9nZW5lcmF0aW9uIjoiMSIsImVucm9sbG1lbnRfaWQiOiIwMVE5R0Q2RTAwWERSR0dNWktRNjZGTVM4NSIsImV4cGlyZXNfYXRfbXMiOiIxOTAwNjA0ODAwMDAwIiwibGlmZWN5Y2xlX2dlbmVyYXRpb24iOiIxIiwib3duZXJfZ2VuZXJhdGlvbiI6IjEifQ.EcdoZKuQfBw65rIAGZfUD8GVzxkwERP8aYBQnfnoPI8",
+        "body": "{\"purpose\":\"collect\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"purpose\":\"collect\",\"account\":\"01K00000000000000000000F02\",\"lifecycle_generation\":\"1\",\"enrollment_id\":\"01Q9GD6E00XDRGGMZKQ66FMS85\",\"enrollment_version\":\"1\",\"target_approval_generation\":\"1\",\"owner_generation\":\"1\",\"target_approval_fingerprint\":\"2b962523606032db28b6f80807f3d5126917c6f6dda626f8a35337cda5ac9652\",\"challenge_id\":\"01Q9GD6E00XDRGGMZKQ66FMS86\",\"nonce\":\"8ZRkGWD84BRiIoFDQ3Pl6RFLBu-mFlK1OOZpPGnwdsI\",\"expires_at_ms\":\"1900000300000\",\"target_roster\":\"pair\",\"target_device_id\":\"d2ca53ca4103b5ec28e2e291cdc1ec2bfad45e56986acc4574dcc6223e233c01\",\"ed25519_pubkey_hex\":\"c6d0c796bb4c3c923615f8dc85e6fc35149eb6b1317de523d3a5085584f5c109\",\"x25519_pubkey_hex\":\"d2ca53ca4103b5ec28e2e291cdc1ec2bfad45e56986acc4574dcc6223e233c01\",\"machine\":{\"key_id\":\"01Q9GD6E00AQWJ8DSJR02ESB0E\",\"ed25519_pubkey_hex\":\"8ca63145907a2e6c5fb3dc0791c0189b8252da3e4143704b3b2ca4e526f25dd1\"},\"transcript\":\"ck-device-collect-v1|account.cortexkit.io|01K00000000000000000000F02|1|01Q9GD6E00XDRGGMZKQ66FMS85|1|1|1|2b962523606032db28b6f80807f3d5126917c6f6dda626f8a35337cda5ac9652|01Q9GD6E00XDRGGMZKQ66FMS86|8ZRkGWD84BRiIoFDQ3Pl6RFLBu-mFlK1OOZpPGnwdsI|1900000300000\"}"
+      }
+    },
+    {
+      "name": "enforced: before approval: device collect",
+      "mode": "enforced",
+      "role": "joining-computer",
+      "service": "rendezvous",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/enrollments/01Q9GD6E00XDRGGMZKQ66FMS85/collect",
+        "authorization": "Bearer rdv-enrollment-v1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDIiLCJhcHByb3ZhbF9nZW5lcmF0aW9uIjoiMSIsImVucm9sbG1lbnRfaWQiOiIwMVE5R0Q2RTAwWERSR0dNWktRNjZGTVM4NSIsImV4cGlyZXNfYXRfbXMiOiIxOTAwNjA0ODAwMDAwIiwibGlmZWN5Y2xlX2dlbmVyYXRpb24iOiIxIiwib3duZXJfZ2VuZXJhdGlvbiI6IjEifQ.EcdoZKuQfBw65rIAGZfUD8GVzxkwERP8aYBQnfnoPI8",
+        "body": "{\"challenge_id\":\"01Q9GD6E00XDRGGMZKQ66FMS86\",\"ed25519_sig_hex\":\"57b6a695bf394ff8f1c83606bc79cbcb8c83eda3918ab7f9f97aad959dffa874439cd0bfae64667bf07e8d94f5e6b43733a10ffcaf5441d538db8d8c1cb9c506\"}"
+      },
+      "reply": {
+        "status": 403,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"error\":\"device_pending\"}"
+      }
+    },
+    {
+      "name": "approver: list approvals",
+      "mode": "enforced",
+      "role": "approver",
+      "service": "rendezvous",
+      "request": {
+        "method": "GET",
+        "path": "/v1/device/approvals",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDIiLCJleHBpcmVzX2F0X21zIjoiMTkwNzc3NjAwMDAwMCIsInRva2VuX2lkIjoiMDFROUdENkUwMFhEUkdHTVpLUTY2Rk1TODIiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiN2Y0NDJmYjRlY2M5ZGQ2Y2RlNDYzNTg4MWZiZTJiYjQzM2I2N2IwMDQ5MzVjNDMzMGQyMWUzNmY2ODFhMGUxMiJ9.nQw9FFO5q0FsBxVSxigSBYcU61LtbROej-E4dIezomI",
+        "body": null
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"enrollments\":[{\"enrollment_id\":\"01Q9GD6E00XDRGGMZKQ66FMS85\",\"account\":\"01K00000000000000000000F02\",\"roster\":\"pair\",\"device_id\":\"d2ca53ca4103b5ec28e2e291cdc1ec2bfad45e56986acc4574dcc6223e233c01\",\"fingerprint\":\"2b962523606032db28b6f80807f3d5126917c6f6dda626f8a35337cda5ac9652\",\"ed25519_pubkey_hex\":\"c6d0c796bb4c3c923615f8dc85e6fc35149eb6b1317de523d3a5085584f5c109\",\"x25519_pubkey_hex\":\"d2ca53ca4103b5ec28e2e291cdc1ec2bfad45e56986acc4574dcc6223e233c01\",\"machine\":{\"key_id\":\"01Q9GD6E00AQWJ8DSJR02ESB0E\",\"ed25519_pubkey_hex\":\"8ca63145907a2e6c5fb3dc0791c0189b8252da3e4143704b3b2ca4e526f25dd1\"},\"device_name\":\"Vector Mac\",\"platform\":\"macos\",\"signin_method\":\"github\",\"created_at_ms\":\"1900000000000\",\"activate_after_ms\":\"1900172800000\",\"state\":\"pending\",\"state_version\":\"1\",\"installation_acknowledged\":false,\"access_ready\":false,\"automatic_hold\":null,\"predecessor\":null,\"projection_failure\":null}],\"cursor\":null}"
+      }
+    },
+    {
+      "name": "approver: approval challenge",
+      "mode": "enforced",
+      "role": "approver",
+      "service": "rendezvous",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/approvals/01Q9GD6E00XDRGGMZKQ66FMS85/challenge",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDIiLCJleHBpcmVzX2F0X21zIjoiMTkwNzc3NjAwMDAwMCIsInRva2VuX2lkIjoiMDFROUdENkUwMFhEUkdHTVpLUTY2Rk1TODIiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiN2Y0NDJmYjRlY2M5ZGQ2Y2RlNDYzNTg4MWZiZTJiYjQzM2I2N2IwMDQ5MzVjNDMzMGQyMWUzNmY2ODFhMGUxMiJ9.nQw9FFO5q0FsBxVSxigSBYcU61LtbROej-E4dIezomI",
+        "body": "{\"action\":\"approve\",\"target_roster\":\"pair\",\"target_approval_fingerprint\":\"2b962523606032db28b6f80807f3d5126917c6f6dda626f8a35337cda5ac9652\",\"enrollment_version\":\"1\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"challenge_id\":\"01Q9GD6E004KERARQSKT3AAW0B\",\"nonce\":\"LbF9-xOdjYDanJWUDMT9b6wQKxMeXm-Z53X5QPKeg2o\",\"expires_at_ms\":\"1900000300000\",\"account\":\"01K00000000000000000000F02\",\"lifecycle_generation\":\"1\",\"enrollment_id\":\"01Q9GD6E00XDRGGMZKQ66FMS85\",\"enrollment_version\":\"1\",\"action\":\"approve\",\"target_roster\":\"pair\",\"target_device_id\":\"d2ca53ca4103b5ec28e2e291cdc1ec2bfad45e56986acc4574dcc6223e233c01\",\"target_approval_fingerprint\":\"2b962523606032db28b6f80807f3d5126917c6f6dda626f8a35337cda5ac9652\",\"ed25519_pubkey_hex\":\"c6d0c796bb4c3c923615f8dc85e6fc35149eb6b1317de523d3a5085584f5c109\",\"x25519_pubkey_hex\":\"d2ca53ca4103b5ec28e2e291cdc1ec2bfad45e56986acc4574dcc6223e233c01\",\"machine\":{\"key_id\":\"01Q9GD6E00AQWJ8DSJR02ESB0E\",\"ed25519_pubkey_hex\":\"8ca63145907a2e6c5fb3dc0791c0189b8252da3e4143704b3b2ca4e526f25dd1\"},\"approver_roster\":\"rendezvous\",\"approver_device_id\":\"7f442fb4ecc9dd6cde4635881fbe2bb433b67b004935c4330d21e36f681a0e12\",\"approver_generation\":\"1\",\"actor_key_id\":\"-\",\"predecessor\":null,\"transcript\":\"ck-device-approval-v1|account.cortexkit.io|01K00000000000000000000F02|1|pair|01Q9GD6E00XDRGGMZKQ66FMS85|1|d2ca53ca4103b5ec28e2e291cdc1ec2bfad45e56986acc4574dcc6223e233c01|2b962523606032db28b6f80807f3d5126917c6f6dda626f8a35337cda5ac9652|-|-|-|rendezvous|7f442fb4ecc9dd6cde4635881fbe2bb433b67b004935c4330d21e36f681a0e12|1|-|01Q9GD6E004KERARQSKT3AAW0B|LbF9-xOdjYDanJWUDMT9b6wQKxMeXm-Z53X5QPKeg2o|1900000300000\"}"
+      }
+    },
+    {
+      "name": "approver: approve",
+      "mode": "enforced",
+      "role": "approver",
+      "service": "rendezvous",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/approvals/01Q9GD6E00XDRGGMZKQ66FMS85/approve",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDIiLCJleHBpcmVzX2F0X21zIjoiMTkwNzc3NjAwMDAwMCIsInRva2VuX2lkIjoiMDFROUdENkUwMFhEUkdHTVpLUTY2Rk1TODIiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiN2Y0NDJmYjRlY2M5ZGQ2Y2RlNDYzNTg4MWZiZTJiYjQzM2I2N2IwMDQ5MzVjNDMzMGQyMWUzNmY2ODFhMGUxMiJ9.nQw9FFO5q0FsBxVSxigSBYcU61LtbROej-E4dIezomI",
+        "body": "{\"challenge_id\":\"01Q9GD6E004KERARQSKT3AAW0B\",\"signature\":\"d09d20ba386427e2ae810230bc15b251a913866f96d55a27171520fea0f87e9e972cf688833c51930c919c3612102bb62f90cbbac3a3109a6eca63191d76f008\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"enrollment\":{\"enrollment_id\":\"01Q9GD6E00XDRGGMZKQ66FMS85\",\"account\":\"01K00000000000000000000F02\",\"roster\":\"pair\",\"device_id\":\"d2ca53ca4103b5ec28e2e291cdc1ec2bfad45e56986acc4574dcc6223e233c01\",\"fingerprint\":\"2b962523606032db28b6f80807f3d5126917c6f6dda626f8a35337cda5ac9652\",\"ed25519_pubkey_hex\":\"c6d0c796bb4c3c923615f8dc85e6fc35149eb6b1317de523d3a5085584f5c109\",\"x25519_pubkey_hex\":\"d2ca53ca4103b5ec28e2e291cdc1ec2bfad45e56986acc4574dcc6223e233c01\",\"machine\":{\"key_id\":\"01Q9GD6E00AQWJ8DSJR02ESB0E\",\"ed25519_pubkey_hex\":\"8ca63145907a2e6c5fb3dc0791c0189b8252da3e4143704b3b2ca4e526f25dd1\"},\"device_name\":\"Vector Mac\",\"platform\":\"macos\",\"signin_method\":\"github\",\"created_at_ms\":\"1900000000000\",\"activate_after_ms\":\"1900172800000\",\"state\":\"active\",\"state_version\":\"2\",\"installation_acknowledged\":false,\"access_ready\":false,\"automatic_hold\":null,\"predecessor\":null,\"projection_failure\":null}}"
+      }
+    },
+    {
+      "name": "enforced: after approval: device collect challenge",
+      "mode": "enforced",
+      "role": "joining-computer",
+      "service": "rendezvous",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/enrollments/01Q9GD6E00XDRGGMZKQ66FMS85/proof/challenge",
+        "authorization": "Bearer rdv-enrollment-v1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDIiLCJhcHByb3ZhbF9nZW5lcmF0aW9uIjoiMSIsImVucm9sbG1lbnRfaWQiOiIwMVE5R0Q2RTAwWERSR0dNWktRNjZGTVM4NSIsImV4cGlyZXNfYXRfbXMiOiIxOTAwNjA0ODAwMDAwIiwibGlmZWN5Y2xlX2dlbmVyYXRpb24iOiIxIiwib3duZXJfZ2VuZXJhdGlvbiI6IjEifQ.EcdoZKuQfBw65rIAGZfUD8GVzxkwERP8aYBQnfnoPI8",
+        "body": "{\"purpose\":\"collect\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"purpose\":\"collect\",\"account\":\"01K00000000000000000000F02\",\"lifecycle_generation\":\"1\",\"enrollment_id\":\"01Q9GD6E00XDRGGMZKQ66FMS85\",\"enrollment_version\":\"2\",\"target_approval_generation\":\"1\",\"owner_generation\":\"1\",\"target_approval_fingerprint\":\"2b962523606032db28b6f80807f3d5126917c6f6dda626f8a35337cda5ac9652\",\"challenge_id\":\"01Q9GD6E00XDRGGMZKQ66FMS8C\",\"nonce\":\"E_I1ds6D2_vO0k8w0HcsvV9SUL7TYkaOAYh10Muv6lU\",\"expires_at_ms\":\"1900000300000\",\"target_roster\":\"pair\",\"target_device_id\":\"d2ca53ca4103b5ec28e2e291cdc1ec2bfad45e56986acc4574dcc6223e233c01\",\"ed25519_pubkey_hex\":\"c6d0c796bb4c3c923615f8dc85e6fc35149eb6b1317de523d3a5085584f5c109\",\"x25519_pubkey_hex\":\"d2ca53ca4103b5ec28e2e291cdc1ec2bfad45e56986acc4574dcc6223e233c01\",\"machine\":{\"key_id\":\"01Q9GD6E00AQWJ8DSJR02ESB0E\",\"ed25519_pubkey_hex\":\"8ca63145907a2e6c5fb3dc0791c0189b8252da3e4143704b3b2ca4e526f25dd1\"},\"transcript\":\"ck-device-collect-v1|account.cortexkit.io|01K00000000000000000000F02|1|01Q9GD6E00XDRGGMZKQ66FMS85|2|1|1|2b962523606032db28b6f80807f3d5126917c6f6dda626f8a35337cda5ac9652|01Q9GD6E00XDRGGMZKQ66FMS8C|E_I1ds6D2_vO0k8w0HcsvV9SUL7TYkaOAYh10Muv6lU|1900000300000\"}"
+      }
+    },
+    {
+      "name": "enforced: after approval: device collect",
+      "mode": "enforced",
+      "role": "joining-computer",
+      "service": "rendezvous",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/enrollments/01Q9GD6E00XDRGGMZKQ66FMS85/collect",
+        "authorization": "Bearer rdv-enrollment-v1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDIiLCJhcHByb3ZhbF9nZW5lcmF0aW9uIjoiMSIsImVucm9sbG1lbnRfaWQiOiIwMVE5R0Q2RTAwWERSR0dNWktRNjZGTVM4NSIsImV4cGlyZXNfYXRfbXMiOiIxOTAwNjA0ODAwMDAwIiwibGlmZWN5Y2xlX2dlbmVyYXRpb24iOiIxIiwib3duZXJfZ2VuZXJhdGlvbiI6IjEifQ.EcdoZKuQfBw65rIAGZfUD8GVzxkwERP8aYBQnfnoPI8",
+        "body": "{\"challenge_id\":\"01Q9GD6E00XDRGGMZKQ66FMS8C\",\"ed25519_sig_hex\":\"ac39200a1cba68d3c5c7d288bdb0fdb3ce321da4c9abd2d505f4ec75babd1386f7bc27a1552177de3c947ef41bb4edb314774764c87cfd3ea20cb6cdbaf92b0f\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"status\":\"active\",\"enrollment_id\":\"01Q9GD6E00XDRGGMZKQ66FMS85\",\"device_token\":\"eyJhY2NvdW50X2lkIjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDIiLCJleHBpcmVzX2F0X21zIjoiMTkwNzc3NjAwMDAwMCIsInRva2VuX2lkIjoiMDFROUdENkUwMFhEUkdHTVpLUTY2Rk1TODkiLCJ0b2tlbl92ZXJzaW9uIjoiMSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiZDJjYTUzY2E0MTAzYjVlYzI4ZTJlMjkxY2RjMWVjMmJmYWQ0NWU1Njk4NmFjYzQ1NzRkY2M2MjIzZTIzM2MwMSJ9.sOMhvH8vptwSUZapnBQ3zZWPobIBMuZT82T5x4IGTZo\",\"token_expires_at_ms\":\"1907776000000\",\"account_signing_key\":{\"key_id\":\"198c61169b8259d3\",\"ed25519_pubkey_hex\":\"01aa6ec0cc71f7848ddc07d19f2880950deb9161b98c8c19929e79c042494be8\"},\"registry_snapshot\":{\"type\":\"signed\",\"key_id\":\"198c61169b8259d3\",\"payload\":{\"type\":\"registry_snapshot\",\"devices\":[{\"x25519_pubkey_hex\":\"7f442fb4ecc9dd6cde4635881fbe2bb433b67b004935c4330d21e36f681a0e12\",\"ed25519_pubkey_hex\":\"d54207da194977dcf46adbfec2bc2e75b52d5a8a42184fedfdc00024f0e3e8da\",\"name\":\"Vector approver Mac\",\"platform\":\"macos\",\"candidates\":[{\"kind\":\"relay\",\"provenance\":\"observed\",\"generation\":\"1\",\"observed_at_ms\":\"1900000000000\",\"expires_at_ms\":\"1900086400000\"}],\"last_seen_ms\":\"1900000000000\",\"online\":false,\"reenrolled_after_tombstone\":false,\"enrollment_id\":\"01Q9GD6E00XDRGGMZKQ66FMS81\",\"supersession_generation\":\"1\"},{\"x25519_pubkey_hex\":\"d2ca53ca4103b5ec28e2e291cdc1ec2bfad45e56986acc4574dcc6223e233c01\",\"ed25519_pubkey_hex\":\"c6d0c796bb4c3c923615f8dc85e6fc35149eb6b1317de523d3a5085584f5c109\",\"name\":\"Vector Mac\",\"platform\":\"macos\",\"capabilities\":[\"device-approval-v1\"],\"candidates\":[{\"kind\":\"relay\",\"provenance\":\"observed\",\"generation\":\"1\",\"observed_at_ms\":\"1900000000000\",\"expires_at_ms\":\"1900086400000\"}],\"last_seen_ms\":\"1900000000000\",\"online\":false,\"reenrolled_after_tombstone\":false,\"enrollment_id\":\"01Q9GD6E00XDRGGMZKQ66FMS85\",\"supersession_generation\":\"1\"}]},\"sig_hex\":\"e3dcb0ed124a4fd6a8b465436a0275134e925c98648380ed6329d3ea2f426fd7579fb5426b57505fc214bfd51192d4f956947578be100daf6f1e55331ac27804\"}}"
+      }
+    },
+    {
+      "name": "enforced: after approval: machine collect challenge",
+      "mode": "enforced",
+      "role": "vault",
+      "service": "account",
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/enrollments/01Q9GD6E00XDRGGMZKQ66FMS85/proof/challenge",
+        "authorization": "Bearer ckme1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDIiLCJlbnJvbGxtZW50X2lkIjoiMDFROUdENkUwMFhEUkdHTVpLUTY2Rk1TODUiLCJleHBpcmVzX2F0X21zIjoiMTkwMDYwNDgwMDAwMCIsImlzc3VlZF9hdF9tcyI6IjE5MDAwMDAwMDAwMDAiLCJraWQiOiJ0ZXN0LXRva2VuLTEiLCJwdXJwb3NlIjoibWFjaGluZV9lbnJvbGxtZW50X3Rva2VuIiwidGFyZ2V0X2FwcHJvdmFsX2ZpbmdlcnByaW50IjoiMmI5NjI1MjM2MDYwMzJkYjI4YjZmODA4MDdmM2Q1MTI2OTE3YzZmNmRkYTYyNmY4YTM1MzM3Y2RhNWFjOTY1MiIsInYiOjF9.yQARmvL8XB8cCG63W6p30PV3ZN7w7McPyBRfRMXI3KI",
+        "body": "{\"purpose\":\"collect\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"purpose\":\"collect\",\"challenge_id\":\"01Q9GD6E00BBXRAZQBXDFZXBN9\",\"nonce\":\"0o_5wu8VyJm1POdkUgIuXesTNF2Hcj7EMYYFOk79U0U\",\"expires_at_ms\":\"1900000300000\",\"account\":\"01K00000000000000000000F02\",\"lifecycle_generation\":\"1\",\"enrollment_id\":\"01Q9GD6E00XDRGGMZKQ66FMS85\",\"enrollment_version\":\"2\",\"target_approval_generation\":\"1\",\"owner_generation\":\"1\",\"target_approval_fingerprint\":\"2b962523606032db28b6f80807f3d5126917c6f6dda626f8a35337cda5ac9652\",\"target_roster\":\"pair\",\"target_device_id\":\"d2ca53ca4103b5ec28e2e291cdc1ec2bfad45e56986acc4574dcc6223e233c01\",\"ed25519_pubkey_hex\":\"c6d0c796bb4c3c923615f8dc85e6fc35149eb6b1317de523d3a5085584f5c109\",\"x25519_pubkey_hex\":\"d2ca53ca4103b5ec28e2e291cdc1ec2bfad45e56986acc4574dcc6223e233c01\",\"machine\":{\"key_id\":\"01Q9GD6E00AQWJ8DSJR02ESB0E\",\"ed25519_pubkey_hex\":\"8ca63145907a2e6c5fb3dc0791c0189b8252da3e4143704b3b2ca4e526f25dd1\"},\"transcript\":\"cortexkit-machine-collect|v1|account.cortexkit.io|01K00000000000000000000F02|1|01Q9GD6E00XDRGGMZKQ66FMS85|2|1|1|2b962523606032db28b6f80807f3d5126917c6f6dda626f8a35337cda5ac9652|01Q9GD6E00BBXRAZQBXDFZXBN9|0o_5wu8VyJm1POdkUgIuXesTNF2Hcj7EMYYFOk79U0U|1900000300000\"}"
+      }
+    },
+    {
+      "name": "enforced: after approval: machine collect",
+      "mode": "enforced",
+      "role": "vault",
+      "service": "account",
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/enrollments/01Q9GD6E00XDRGGMZKQ66FMS85/collect",
+        "authorization": "Bearer ckme1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDIiLCJlbnJvbGxtZW50X2lkIjoiMDFROUdENkUwMFhEUkdHTVpLUTY2Rk1TODUiLCJleHBpcmVzX2F0X21zIjoiMTkwMDYwNDgwMDAwMCIsImlzc3VlZF9hdF9tcyI6IjE5MDAwMDAwMDAwMDAiLCJraWQiOiJ0ZXN0LXRva2VuLTEiLCJwdXJwb3NlIjoibWFjaGluZV9lbnJvbGxtZW50X3Rva2VuIiwidGFyZ2V0X2FwcHJvdmFsX2ZpbmdlcnByaW50IjoiMmI5NjI1MjM2MDYwMzJkYjI4YjZmODA4MDdmM2Q1MTI2OTE3YzZmNmRkYTYyNmY4YTM1MzM3Y2RhNWFjOTY1MiIsInYiOjF9.yQARmvL8XB8cCG63W6p30PV3ZN7w7McPyBRfRMXI3KI",
+        "body": "{\"challenge_id\":\"01Q9GD6E00BBXRAZQBXDFZXBN9\",\"sig_hex\":\"2f25b84dacae93a7365a31e89e9ddeb031f247db210ffdd989ab4f43b8515880d6f0d6305ed665a470e3ac8567cefb1fdcb7f71b847fa6440dc8100ae5e1d504\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"status\":\"active\",\"enrollment_id\":\"01Q9GD6E00XDRGGMZKQ66FMS85\",\"key_id\":\"01Q9GD6E00AQWJ8DSJR02ESB0E\",\"created_at_ms\":1900000000000}"
+      }
+    },
+    {
+      "name": "enforced: status after both halves collected",
+      "mode": "enforced",
+      "role": "joining-computer",
+      "service": "rendezvous",
+      "request": {
+        "method": "GET",
+        "path": "/v1/device/enrollments/01Q9GD6E00XDRGGMZKQ66FMS85",
+        "authorization": "Bearer rdv-enrollment-v1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDIiLCJhcHByb3ZhbF9nZW5lcmF0aW9uIjoiMSIsImVucm9sbG1lbnRfaWQiOiIwMVE5R0Q2RTAwWERSR0dNWktRNjZGTVM4NSIsImV4cGlyZXNfYXRfbXMiOiIxOTAwNjA0ODAwMDAwIiwibGlmZWN5Y2xlX2dlbmVyYXRpb24iOiIxIiwib3duZXJfZ2VuZXJhdGlvbiI6IjEifQ.EcdoZKuQfBw65rIAGZfUD8GVzxkwERP8aYBQnfnoPI8",
+        "body": null
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"enrollment\":{\"enrollment_id\":\"01Q9GD6E00XDRGGMZKQ66FMS85\",\"account\":\"01K00000000000000000000F02\",\"roster\":\"pair\",\"device_id\":\"d2ca53ca4103b5ec28e2e291cdc1ec2bfad45e56986acc4574dcc6223e233c01\",\"fingerprint\":\"2b962523606032db28b6f80807f3d5126917c6f6dda626f8a35337cda5ac9652\",\"ed25519_pubkey_hex\":\"c6d0c796bb4c3c923615f8dc85e6fc35149eb6b1317de523d3a5085584f5c109\",\"x25519_pubkey_hex\":\"d2ca53ca4103b5ec28e2e291cdc1ec2bfad45e56986acc4574dcc6223e233c01\",\"machine\":{\"key_id\":\"01Q9GD6E00AQWJ8DSJR02ESB0E\",\"ed25519_pubkey_hex\":\"8ca63145907a2e6c5fb3dc0791c0189b8252da3e4143704b3b2ca4e526f25dd1\"},\"device_name\":\"Vector Mac\",\"platform\":\"macos\",\"signin_method\":\"github\",\"created_at_ms\":\"1900000000000\",\"activate_after_ms\":\"1900172800000\",\"state\":\"active\",\"state_version\":\"2\",\"installation_acknowledged\":true,\"access_ready\":true,\"automatic_hold\":null,\"predecessor\":null,\"projection_failure\":null},\"retry_after_s\":60}"
+      }
+    },
+    {
+      "name": "refusals: platform other than the sign-in",
+      "mode": "off",
+      "role": "joining-computer",
+      "service": "rendezvous",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/pair/challenge",
+        "authorization": null,
+        "body": "{\"enrollment_authorization\":\"ckma1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDMiLCJleHBpcmVzX2F0X21zIjoxOTAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFROUdENkUwMFhDMDBZUlQwRktCREtWRFMiLCJqdGkiOiIwMVE5R0Q2RTAwRzhXUEtWUzdLNEFURFE4UiIsImtleV9maW5nZXJwcmludCI6IjczMGE1ZWRjMjhjMmY4ZGFmMmQ5ZGNlM2EwMWQ1ZjIwNWUzNWU1NTU4MmVlZDJiYTI2MjE5ZmFiZGQ0Y2M5YTgiLCJraWQiOiJ0ZXN0LWF1dGgtMSIsInBhaXIiOnRydWUsInB1cnBvc2UiOiJtYWNoaW5lX2Vucm9sbG1lbnRfYXV0aG9yaXphdGlvbiIsInYiOjF9.tYQPRBf9i7LQ_7RIG3KPoKqXoVWGa31ZDx5tGAQNvkg\",\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay1tYWNoaW5lLWVucm9sbCtqd3QifQ.eyJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWFjY291bnQ6bWFjaGluZS1lbnJvbGwiLCJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDMiLCJwdXJwb3NlIjoibWFjaGluZV9lbnJvbGwiLCJmbG93IjoiMDFROUdENkUwMFhDMDBZUlQwRktCREtWRFMiLCJrZXlfZmluZ2VycHJpbnQiOiI3MzBhNWVkYzI4YzJmOGRhZjJkOWRjZTNhMDFkNWYyMDVlMzVlNTU1ODJlZWQyYmEyNjIxOWZhYmRkNGNjOWE4IiwibGFiZWxfaGFzaCI6ImIzYmNlODViNjVmMWFmZDc4Y2UyYjk0MmM3YmJhNWY1NGNkMjcwYTU1MGE4ZWVjZjY4MmRiNjYyODhkMzZiMzgiLCJyZXBsYWNlcyI6bnVsbCwiaWF0IjoxOTAwMDAwMDAwLCJleHAiOjE5MDAwMDAzMDAsImp0aSI6IjAxUTlHRDZFMDBHOFdQS1ZTN0s0QVREUThSIn0.WB-mo3SR0P4XqE_upbXpmSrseUnf4DTV0ySG7f0sgQO0gurrucna8gAm_85Td42P5-5Sbr-vjXM76m9LtZa8Ag\",\"machine_ed25519_pubkey_hex\":\"bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a5\",\"x25519_pubkey_hex\":\"5fc2f8a124437afcee7d4567fe31e02c2d042939de96f07b06e28c0c4c3af740\",\"ed25519_pubkey_hex\":\"65e8f9b0bc6eae124169f0576f97362d295a8cf5f770b45e14357ce647d33eec\",\"platform\":\"linux\",\"capabilities\":[\"device-approval-v1\"]}"
+      },
+      "reply": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"error\":\"invalid_platform\"}"
+      }
+    },
+    {
+      "name": "refusals: platform outside the grammar",
+      "mode": "off",
+      "role": "joining-computer",
+      "service": "rendezvous",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/pair/challenge",
+        "authorization": null,
+        "body": "{\"enrollment_authorization\":\"ckma1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDMiLCJleHBpcmVzX2F0X21zIjoxOTAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFROUdENkUwMFhDMDBZUlQwRktCREtWRFMiLCJqdGkiOiIwMVE5R0Q2RTAwRzhXUEtWUzdLNEFURFE4UiIsImtleV9maW5nZXJwcmludCI6IjczMGE1ZWRjMjhjMmY4ZGFmMmQ5ZGNlM2EwMWQ1ZjIwNWUzNWU1NTU4MmVlZDJiYTI2MjE5ZmFiZGQ0Y2M5YTgiLCJraWQiOiJ0ZXN0LWF1dGgtMSIsInBhaXIiOnRydWUsInB1cnBvc2UiOiJtYWNoaW5lX2Vucm9sbG1lbnRfYXV0aG9yaXphdGlvbiIsInYiOjF9.tYQPRBf9i7LQ_7RIG3KPoKqXoVWGa31ZDx5tGAQNvkg\",\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay1tYWNoaW5lLWVucm9sbCtqd3QifQ.eyJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWFjY291bnQ6bWFjaGluZS1lbnJvbGwiLCJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDMiLCJwdXJwb3NlIjoibWFjaGluZV9lbnJvbGwiLCJmbG93IjoiMDFROUdENkUwMFhDMDBZUlQwRktCREtWRFMiLCJrZXlfZmluZ2VycHJpbnQiOiI3MzBhNWVkYzI4YzJmOGRhZjJkOWRjZTNhMDFkNWYyMDVlMzVlNTU1ODJlZWQyYmEyNjIxOWZhYmRkNGNjOWE4IiwibGFiZWxfaGFzaCI6ImIzYmNlODViNjVmMWFmZDc4Y2UyYjk0MmM3YmJhNWY1NGNkMjcwYTU1MGE4ZWVjZjY4MmRiNjYyODhkMzZiMzgiLCJyZXBsYWNlcyI6bnVsbCwiaWF0IjoxOTAwMDAwMDAwLCJleHAiOjE5MDAwMDAzMDAsImp0aSI6IjAxUTlHRDZFMDBHOFdQS1ZTN0s0QVREUThSIn0.WB-mo3SR0P4XqE_upbXpmSrseUnf4DTV0ySG7f0sgQO0gurrucna8gAm_85Td42P5-5Sbr-vjXM76m9LtZa8Ag\",\"machine_ed25519_pubkey_hex\":\"bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a5\",\"x25519_pubkey_hex\":\"5fc2f8a124437afcee7d4567fe31e02c2d042939de96f07b06e28c0c4c3af740\",\"ed25519_pubkey_hex\":\"65e8f9b0bc6eae124169f0576f97362d295a8cf5f770b45e14357ce647d33eec\",\"platform\":\"ios\",\"capabilities\":[\"device-approval-v1\"]}"
+      },
+      "reply": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"error\":\"invalid_platform\"}"
+      }
+    },
+    {
+      "name": "refusals: machine key other than the signed-in one",
+      "mode": "off",
+      "role": "joining-computer",
+      "service": "rendezvous",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/pair/challenge",
+        "authorization": null,
+        "body": "{\"enrollment_authorization\":\"ckma1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDMiLCJleHBpcmVzX2F0X21zIjoxOTAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFROUdENkUwMFhDMDBZUlQwRktCREtWRFMiLCJqdGkiOiIwMVE5R0Q2RTAwRzhXUEtWUzdLNEFURFE4UiIsImtleV9maW5nZXJwcmludCI6IjczMGE1ZWRjMjhjMmY4ZGFmMmQ5ZGNlM2EwMWQ1ZjIwNWUzNWU1NTU4MmVlZDJiYTI2MjE5ZmFiZGQ0Y2M5YTgiLCJraWQiOiJ0ZXN0LWF1dGgtMSIsInBhaXIiOnRydWUsInB1cnBvc2UiOiJtYWNoaW5lX2Vucm9sbG1lbnRfYXV0aG9yaXphdGlvbiIsInYiOjF9.tYQPRBf9i7LQ_7RIG3KPoKqXoVWGa31ZDx5tGAQNvkg\",\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay1tYWNoaW5lLWVucm9sbCtqd3QifQ.eyJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWFjY291bnQ6bWFjaGluZS1lbnJvbGwiLCJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDMiLCJwdXJwb3NlIjoibWFjaGluZV9lbnJvbGwiLCJmbG93IjoiMDFROUdENkUwMFhDMDBZUlQwRktCREtWRFMiLCJrZXlfZmluZ2VycHJpbnQiOiI3MzBhNWVkYzI4YzJmOGRhZjJkOWRjZTNhMDFkNWYyMDVlMzVlNTU1ODJlZWQyYmEyNjIxOWZhYmRkNGNjOWE4IiwibGFiZWxfaGFzaCI6ImIzYmNlODViNjVmMWFmZDc4Y2UyYjk0MmM3YmJhNWY1NGNkMjcwYTU1MGE4ZWVjZjY4MmRiNjYyODhkMzZiMzgiLCJyZXBsYWNlcyI6bnVsbCwiaWF0IjoxOTAwMDAwMDAwLCJleHAiOjE5MDAwMDAzMDAsImp0aSI6IjAxUTlHRDZFMDBHOFdQS1ZTN0s0QVREUThSIn0.WB-mo3SR0P4XqE_upbXpmSrseUnf4DTV0ySG7f0sgQO0gurrucna8gAm_85Td42P5-5Sbr-vjXM76m9LtZa8Ag\",\"machine_ed25519_pubkey_hex\":\"65e8f9b0bc6eae124169f0576f97362d295a8cf5f770b45e14357ce647d33eec\",\"x25519_pubkey_hex\":\"5fc2f8a124437afcee7d4567fe31e02c2d042939de96f07b06e28c0c4c3af740\",\"ed25519_pubkey_hex\":\"65e8f9b0bc6eae124169f0576f97362d295a8cf5f770b45e14357ce647d33eec\",\"platform\":\"macos\",\"capabilities\":[\"device-approval-v1\"]}"
+      },
+      "reply": {
+        "status": 401,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"error\":\"auth_failed\"}"
+      }
+    },
+    {
+      "name": "refusals: equal machine and device keys",
+      "mode": "off",
+      "role": "joining-computer",
+      "service": "rendezvous",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/pair/challenge",
+        "authorization": null,
+        "body": "{\"enrollment_authorization\":\"ckma1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDMiLCJleHBpcmVzX2F0X21zIjoxOTAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFROUdENkUwMFhDMDBZUlQwRktCREtWRFMiLCJqdGkiOiIwMVE5R0Q2RTAwRzhXUEtWUzdLNEFURFE4UiIsImtleV9maW5nZXJwcmludCI6IjczMGE1ZWRjMjhjMmY4ZGFmMmQ5ZGNlM2EwMWQ1ZjIwNWUzNWU1NTU4MmVlZDJiYTI2MjE5ZmFiZGQ0Y2M5YTgiLCJraWQiOiJ0ZXN0LWF1dGgtMSIsInBhaXIiOnRydWUsInB1cnBvc2UiOiJtYWNoaW5lX2Vucm9sbG1lbnRfYXV0aG9yaXphdGlvbiIsInYiOjF9.tYQPRBf9i7LQ_7RIG3KPoKqXoVWGa31ZDx5tGAQNvkg\",\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay1tYWNoaW5lLWVucm9sbCtqd3QifQ.eyJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWFjY291bnQ6bWFjaGluZS1lbnJvbGwiLCJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDMiLCJwdXJwb3NlIjoibWFjaGluZV9lbnJvbGwiLCJmbG93IjoiMDFROUdENkUwMFhDMDBZUlQwRktCREtWRFMiLCJrZXlfZmluZ2VycHJpbnQiOiI3MzBhNWVkYzI4YzJmOGRhZjJkOWRjZTNhMDFkNWYyMDVlMzVlNTU1ODJlZWQyYmEyNjIxOWZhYmRkNGNjOWE4IiwibGFiZWxfaGFzaCI6ImIzYmNlODViNjVmMWFmZDc4Y2UyYjk0MmM3YmJhNWY1NGNkMjcwYTU1MGE4ZWVjZjY4MmRiNjYyODhkMzZiMzgiLCJyZXBsYWNlcyI6bnVsbCwiaWF0IjoxOTAwMDAwMDAwLCJleHAiOjE5MDAwMDAzMDAsImp0aSI6IjAxUTlHRDZFMDBHOFdQS1ZTN0s0QVREUThSIn0.WB-mo3SR0P4XqE_upbXpmSrseUnf4DTV0ySG7f0sgQO0gurrucna8gAm_85Td42P5-5Sbr-vjXM76m9LtZa8Ag\",\"machine_ed25519_pubkey_hex\":\"bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a5\",\"x25519_pubkey_hex\":\"5fc2f8a124437afcee7d4567fe31e02c2d042939de96f07b06e28c0c4c3af740\",\"ed25519_pubkey_hex\":\"bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a5\",\"platform\":\"macos\",\"capabilities\":[\"device-approval-v1\"]}"
+      },
+      "reply": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"error\":\"bad_request\"}"
+      }
+    },
+    {
+      "name": "refusals: unknown member",
+      "mode": "off",
+      "role": "joining-computer",
+      "service": "rendezvous",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/pair/challenge",
+        "authorization": null,
+        "body": "{\"enrollment_authorization\":\"ckma1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDMiLCJleHBpcmVzX2F0X21zIjoxOTAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFROUdENkUwMFhDMDBZUlQwRktCREtWRFMiLCJqdGkiOiIwMVE5R0Q2RTAwRzhXUEtWUzdLNEFURFE4UiIsImtleV9maW5nZXJwcmludCI6IjczMGE1ZWRjMjhjMmY4ZGFmMmQ5ZGNlM2EwMWQ1ZjIwNWUzNWU1NTU4MmVlZDJiYTI2MjE5ZmFiZGQ0Y2M5YTgiLCJraWQiOiJ0ZXN0LWF1dGgtMSIsInBhaXIiOnRydWUsInB1cnBvc2UiOiJtYWNoaW5lX2Vucm9sbG1lbnRfYXV0aG9yaXphdGlvbiIsInYiOjF9.tYQPRBf9i7LQ_7RIG3KPoKqXoVWGa31ZDx5tGAQNvkg\",\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay1tYWNoaW5lLWVucm9sbCtqd3QifQ.eyJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWFjY291bnQ6bWFjaGluZS1lbnJvbGwiLCJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDMiLCJwdXJwb3NlIjoibWFjaGluZV9lbnJvbGwiLCJmbG93IjoiMDFROUdENkUwMFhDMDBZUlQwRktCREtWRFMiLCJrZXlfZmluZ2VycHJpbnQiOiI3MzBhNWVkYzI4YzJmOGRhZjJkOWRjZTNhMDFkNWYyMDVlMzVlNTU1ODJlZWQyYmEyNjIxOWZhYmRkNGNjOWE4IiwibGFiZWxfaGFzaCI6ImIzYmNlODViNjVmMWFmZDc4Y2UyYjk0MmM3YmJhNWY1NGNkMjcwYTU1MGE4ZWVjZjY4MmRiNjYyODhkMzZiMzgiLCJyZXBsYWNlcyI6bnVsbCwiaWF0IjoxOTAwMDAwMDAwLCJleHAiOjE5MDAwMDAzMDAsImp0aSI6IjAxUTlHRDZFMDBHOFdQS1ZTN0s0QVREUThSIn0.WB-mo3SR0P4XqE_upbXpmSrseUnf4DTV0ySG7f0sgQO0gurrucna8gAm_85Td42P5-5Sbr-vjXM76m9LtZa8Ag\",\"machine_ed25519_pubkey_hex\":\"bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a5\",\"x25519_pubkey_hex\":\"5fc2f8a124437afcee7d4567fe31e02c2d042939de96f07b06e28c0c4c3af740\",\"ed25519_pubkey_hex\":\"65e8f9b0bc6eae124169f0576f97362d295a8cf5f770b45e14357ce647d33eec\",\"platform\":\"macos\",\"capabilities\":[\"device-approval-v1\"],\"device_name\":\"Vector Mac (refusals)\"}"
+      },
+      "reply": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"error\":\"bad_request\",\"message\":\"pair challenge request contains unknown or missing top-level fields\"}"
+      }
+    },
+    {
+      "name": "refusals: pair challenge",
+      "mode": "off",
+      "role": "joining-computer",
+      "service": "rendezvous",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/pair/challenge",
+        "authorization": null,
+        "body": "{\"enrollment_authorization\":\"ckma1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDMiLCJleHBpcmVzX2F0X21zIjoxOTAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFROUdENkUwMFhDMDBZUlQwRktCREtWRFMiLCJqdGkiOiIwMVE5R0Q2RTAwRzhXUEtWUzdLNEFURFE4UiIsImtleV9maW5nZXJwcmludCI6IjczMGE1ZWRjMjhjMmY4ZGFmMmQ5ZGNlM2EwMWQ1ZjIwNWUzNWU1NTU4MmVlZDJiYTI2MjE5ZmFiZGQ0Y2M5YTgiLCJraWQiOiJ0ZXN0LWF1dGgtMSIsInBhaXIiOnRydWUsInB1cnBvc2UiOiJtYWNoaW5lX2Vucm9sbG1lbnRfYXV0aG9yaXphdGlvbiIsInYiOjF9.tYQPRBf9i7LQ_7RIG3KPoKqXoVWGa31ZDx5tGAQNvkg\",\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay1tYWNoaW5lLWVucm9sbCtqd3QifQ.eyJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWFjY291bnQ6bWFjaGluZS1lbnJvbGwiLCJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDMiLCJwdXJwb3NlIjoibWFjaGluZV9lbnJvbGwiLCJmbG93IjoiMDFROUdENkUwMFhDMDBZUlQwRktCREtWRFMiLCJrZXlfZmluZ2VycHJpbnQiOiI3MzBhNWVkYzI4YzJmOGRhZjJkOWRjZTNhMDFkNWYyMDVlMzVlNTU1ODJlZWQyYmEyNjIxOWZhYmRkNGNjOWE4IiwibGFiZWxfaGFzaCI6ImIzYmNlODViNjVmMWFmZDc4Y2UyYjk0MmM3YmJhNWY1NGNkMjcwYTU1MGE4ZWVjZjY4MmRiNjYyODhkMzZiMzgiLCJyZXBsYWNlcyI6bnVsbCwiaWF0IjoxOTAwMDAwMDAwLCJleHAiOjE5MDAwMDAzMDAsImp0aSI6IjAxUTlHRDZFMDBHOFdQS1ZTN0s0QVREUThSIn0.WB-mo3SR0P4XqE_upbXpmSrseUnf4DTV0ySG7f0sgQO0gurrucna8gAm_85Td42P5-5Sbr-vjXM76m9LtZa8Ag\",\"machine_ed25519_pubkey_hex\":\"bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a5\",\"x25519_pubkey_hex\":\"5fc2f8a124437afcee7d4567fe31e02c2d042939de96f07b06e28c0c4c3af740\",\"ed25519_pubkey_hex\":\"65e8f9b0bc6eae124169f0576f97362d295a8cf5f770b45e14357ce647d33eec\",\"platform\":\"macos\",\"capabilities\":[\"device-approval-v1\"]}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"challenge_id\":\"01Q9GD6E00XDRGGMZKQ66FMS8D\",\"account\":\"01K00000000000000000000F03\",\"flow_id\":\"01Q9GD6E00XC00YRT0FKBDKVDS\",\"nonce\":\"incweRqWdfQpQRuTjLArqZTEuena-_9Kbaq5TR17E6g\",\"server_eph_x25519_pubkey\":\"76ae0dd491309cc5baefdd7c8958f08e6f0ca550189ac0110f6cb4a33a62c00f\",\"expires_at_ms\":\"1900000300000\",\"pair_approval_fingerprint\":\"c6ddecd6ab5af6d4addd124545645d19b3c0a2f27e58c16b7750f1e67431caa9\",\"metadata_sha256\":\"3b5d3ff60e951174a50d9ce4092c121cf06f03acdacbd38c24f3eeffd8390857\",\"transcript_body\":\"account.cortexkit.io|01K00000000000000000000F03|01Q9GD6E00XC00YRT0FKBDKVDS|01Q9GD6E00XDRGGMZKQ66FMS8D|incweRqWdfQpQRuTjLArqZTEuena-_9Kbaq5TR17E6g|1900000300000|76ae0dd491309cc5baefdd7c8958f08e6f0ca550189ac0110f6cb4a33a62c00f|c6ddecd6ab5af6d4addd124545645d19b3c0a2f27e58c16b7750f1e67431caa9|bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a5|5fc2f8a124437afcee7d4567fe31e02c2d042939de96f07b06e28c0c4c3af740|65e8f9b0bc6eae124169f0576f97362d295a8cf5f770b45e14357ce647d33eec|3b5d3ff60e951174a50d9ce4092c121cf06f03acdacbd38c24f3eeffd8390857\"}"
+      }
+    },
+    {
+      "name": "refusals: machine proof replaced by the device proof",
+      "mode": "off",
+      "role": "joining-computer",
+      "service": "rendezvous",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/pair",
+        "authorization": null,
+        "body": "{\"enrollment_authorization\":\"ckma1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDMiLCJleHBpcmVzX2F0X21zIjoxOTAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFROUdENkUwMFhDMDBZUlQwRktCREtWRFMiLCJqdGkiOiIwMVE5R0Q2RTAwRzhXUEtWUzdLNEFURFE4UiIsImtleV9maW5nZXJwcmludCI6IjczMGE1ZWRjMjhjMmY4ZGFmMmQ5ZGNlM2EwMWQ1ZjIwNWUzNWU1NTU4MmVlZDJiYTI2MjE5ZmFiZGQ0Y2M5YTgiLCJraWQiOiJ0ZXN0LWF1dGgtMSIsInBhaXIiOnRydWUsInB1cnBvc2UiOiJtYWNoaW5lX2Vucm9sbG1lbnRfYXV0aG9yaXphdGlvbiIsInYiOjF9.tYQPRBf9i7LQ_7RIG3KPoKqXoVWGa31ZDx5tGAQNvkg\",\"challenge_id\":\"01Q9GD6E00XDRGGMZKQ66FMS8D\",\"machine_sig_hex\":\"756ff9a0308855efa21ada0e9f2c18969d4081e0294e55015ae52f9eba589819d76ad91ee6a9faa960aa2f525dcbef986ec2d4ffa7317caf03750afac9dbcb0b\",\"device_ed25519_sig_hex\":\"756ff9a0308855efa21ada0e9f2c18969d4081e0294e55015ae52f9eba589819d76ad91ee6a9faa960aa2f525dcbef986ec2d4ffa7317caf03750afac9dbcb0b\",\"device_x25519_proof_hex\":\"e34a7e7fc3ab4fd6cd9eb692406f72e6b72deb11620361fc00eda4e0f7392309\"}"
+      },
+      "reply": {
+        "status": 400,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"error\":\"bad_request\"}"
+      }
+    },
+    {
+      "name": "refusals: challenge after the sign-in expired",
+      "mode": "off",
+      "role": "joining-computer",
+      "service": "rendezvous",
+      "request": {
+        "method": "POST",
+        "path": "/v1/device/pair/challenge",
+        "authorization": null,
+        "body": "{\"enrollment_authorization\":\"ckma1.eyJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDMiLCJleHBpcmVzX2F0X21zIjoxOTAwMDAwMzAwMDAwLCJmbG93X2lkIjoiMDFROUdENkUwMFhDMDBZUlQwRktCREtWRFMiLCJqdGkiOiIwMVE5R0Q2RTAwRzhXUEtWUzdLNEFURFE4UiIsImtleV9maW5nZXJwcmludCI6IjczMGE1ZWRjMjhjMmY4ZGFmMmQ5ZGNlM2EwMWQ1ZjIwNWUzNWU1NTU4MmVlZDJiYTI2MjE5ZmFiZGQ0Y2M5YTgiLCJraWQiOiJ0ZXN0LWF1dGgtMSIsInBhaXIiOnRydWUsInB1cnBvc2UiOiJtYWNoaW5lX2Vucm9sbG1lbnRfYXV0aG9yaXphdGlvbiIsInYiOjF9.tYQPRBf9i7LQ_7RIG3KPoKqXoVWGa31ZDx5tGAQNvkg\",\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay1tYWNoaW5lLWVucm9sbCtqd3QifQ.eyJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWFjY291bnQ6bWFjaGluZS1lbnJvbGwiLCJhY2NvdW50IjoiMDFLMDAwMDAwMDAwMDAwMDAwMDAwMDBGMDMiLCJwdXJwb3NlIjoibWFjaGluZV9lbnJvbGwiLCJmbG93IjoiMDFROUdENkUwMFhDMDBZUlQwRktCREtWRFMiLCJrZXlfZmluZ2VycHJpbnQiOiI3MzBhNWVkYzI4YzJmOGRhZjJkOWRjZTNhMDFkNWYyMDVlMzVlNTU1ODJlZWQyYmEyNjIxOWZhYmRkNGNjOWE4IiwibGFiZWxfaGFzaCI6ImIzYmNlODViNjVmMWFmZDc4Y2UyYjk0MmM3YmJhNWY1NGNkMjcwYTU1MGE4ZWVjZjY4MmRiNjYyODhkMzZiMzgiLCJyZXBsYWNlcyI6bnVsbCwiaWF0IjoxOTAwMDAwMDAwLCJleHAiOjE5MDAwMDAzMDAsImp0aSI6IjAxUTlHRDZFMDBHOFdQS1ZTN0s0QVREUThSIn0.WB-mo3SR0P4XqE_upbXpmSrseUnf4DTV0ySG7f0sgQO0gurrucna8gAm_85Td42P5-5Sbr-vjXM76m9LtZa8Ag\",\"machine_ed25519_pubkey_hex\":\"bc7cbcb5636375fa1d82434d466724d92377f53b980695dd49d26d0ce12205a5\",\"x25519_pubkey_hex\":\"5fc2f8a124437afcee7d4567fe31e02c2d042939de96f07b06e28c0c4c3af740\",\"ed25519_pubkey_hex\":\"65e8f9b0bc6eae124169f0576f97362d295a8cf5f770b45e14357ce647d33eec\",\"platform\":\"macos\",\"capabilities\":[\"device-approval-v1\"]}"
+      },
+      "reply": {
+        "status": 401,
+        "headers": {
+          "content-type": "application/json",
+          "cache-control": "no-store"
+        },
+        "body": "{\"error\":\"auth_failed\"}"
+      }
+    }
+  ]
+}

@@ -574,6 +574,84 @@ impl EnrollmentClient {
         self.discard_pending(&pending).await
     }
 
+    /// The enrollment this computer has saved and is waiting on, if any. Makes no
+    /// network request.
+    pub async fn saved_pending(&self) -> Result<Option<PendingEnrollment>, EnrollmentError> {
+        let writer = self.reserve_writer().await;
+        self.recover_unlocked(&writer).await?;
+        self.pending().await
+    }
+
+    /// Take custody of an enrollment that another program registered for this
+    /// computer's keys, and save it as this computer's own pending enrollment;
+    /// [`poll`](Self::poll) then collects it as usual. Device approval uses this when
+    /// a sign-in program registers a whole computer (a `pair`) and hands over the half
+    /// these keys own.
+    ///
+    /// Returns `true` when that same enrollment was already saved; the saved copy is
+    /// kept. Refuses an enrollment for other keys, a different enrollment already
+    /// saved, and a push-seal key this computer has not staged.
+    pub async fn adopt(&self, pending: PendingEnrollment) -> Result<bool, EnrollmentError> {
+        let writer = self.reserve_writer().await;
+        self.recover_unlocked(&writer).await?;
+        self.owner_matches(&pending)?;
+        if !matches!(pending.enrollment.state.as_str(), "pending" | "active")
+            || pending.enrollment_token.is_empty()
+        {
+            return Err(invalid(
+                "handed-over enrollment is not waiting to be collected",
+            ));
+        }
+        if let Some(saved) = self.pending().await? {
+            if saved.enrollment.enrollment_id != pending.enrollment.enrollment_id {
+                return Err(invalid("a different pending enrollment already exists"));
+            }
+            // A retry of the same handover. The enrollment token may since have been
+            // refreshed, so the saved copy is kept, but only if the retry
+            // describes the same enrollment and staged key.
+            if saved.enrollment.roster != pending.enrollment.roster
+                || saved.enrollment.account != pending.enrollment.account
+                || saved.enrollment.fingerprint != pending.enrollment.fingerprint
+                || saved.enrollment.machine != pending.enrollment.machine
+                || saved.push_seal_pubkey_hex != pending.push_seal_pubkey_hex
+            {
+                return Err(invalid(
+                    "a different enrollment is saved under this enrollment id",
+                ));
+            }
+            // Finish what a crash after the save may have left: the staged key's
+            // submission mark is cleared once a pending record owns the key.
+            if let Some(public) = saved.push_seal_pubkey_hex {
+                let store = self.store.clone();
+                self.storage(move || {
+                    store
+                        .clear_enrollment_submission(&public)
+                        .map_err(EnrollmentError::Store)
+                })
+                .await?;
+            }
+            return Ok(true);
+        }
+        match (self.push.clone(), pending.push_seal_pubkey_hex.clone()) {
+            (Some(push), Some(public)) => {
+                let staged = self
+                    .storage(move || push.find_staged(&public).map_err(EnrollmentError::Store))
+                    .await?;
+                if staged.is_none() {
+                    return Err(invalid(
+                        "handed-over enrollment names a sealing key this computer did not stage",
+                    ));
+                }
+            }
+            (Some(_), None) => {
+                return Err(invalid("handed-over enrollment has no sealing key"));
+            }
+            (None, _) => {}
+        }
+        self.save_pending(&pending).await?;
+        Ok(false)
+    }
+
     /// Fence new store work and drain blocking calls already started.
     pub async fn shutdown(&self) {
         self.work.drain().await;
@@ -706,7 +784,9 @@ impl EnrollmentClient {
             .public_key()
             .map(hex::encode)
             .map_err(EnrollmentError::Provider)?;
-        if pending.enrollment.roster != "rendezvous"
+        // A computer pair's Connected Devices half is this computer's own enrollment
+        // too: the account sign-in registers it and hands it over to be collected here.
+        if !matches!(pending.enrollment.roster.as_str(), "rendezvous" | "pair")
             || !pending.matches_keys(self.identity.public_key(), Some(&ed))
         {
             return Err(invalid("stored enrollment is not for this computer's keys"));
@@ -826,7 +906,7 @@ impl EnrollmentClient {
                 Some(next) => pending_card(pending, next.as_secs(), errors).map(Poll::Waiting),
                 None => {
                     if let Some(reason) = terminal_poll_refusal_reason(&error) {
-                        self.delete_pending().await?;
+                        self.discard_pending(pending).await?;
                         return Err(EnrollmentError::Terminal {
                             reason,
                             message: error.to_string(),
@@ -846,21 +926,28 @@ impl EnrollmentClient {
         let retry = self
             .read_status(http, pending, "status changed enrollment identity")
             .await?;
+        // An ended enrollment discards its staged sealing key with the record;
+        // nothing can install it any more.
         if pending.enrollment.state == "cancelled" {
-            self.delete_pending().await?;
+            self.discard_pending(pending).await?;
             return Err(EnrollmentError::Terminal {
                 reason: TerminalReason::Cancelled,
                 message: "enrollment cancelled; this computer was not enrolled".into(),
             });
         }
         if let Some(detail) = &pending.enrollment.projection_failure {
-            self.delete_pending().await?;
+            self.discard_pending(pending).await?;
             return Err(EnrollmentError::Terminal {
                 reason: TerminalReason::Refused,
                 message: format!("enrollment refused: {detail}"),
             });
         }
-        if pending.enrollment.state == "active" && pending.enrollment.access_ready {
+        // A computer pair's view reports access ready only once both halves are
+        // in, the account machine half included, which another program collects.
+        // So this half collects as soon as it is active; the service answers 503
+        // `activation_pending` until it is installed, which retries as waiting.
+        let ready = pending.enrollment.access_ready || pending.enrollment.roster == "pair";
+        if pending.enrollment.state == "active" && ready {
             let active = self.possession(http, pending, "collect", "collect").await?;
             let EnrollmentSuccess::Active(active) = active else {
                 return Err(invalid(

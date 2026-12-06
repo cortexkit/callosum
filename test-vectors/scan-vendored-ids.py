@@ -1035,9 +1035,44 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "cortexkit-cloud (enroll-flow-vectors-v1)",
         "source_path": "test-vectors/device-approval-server/enroll-flow.json",
     },
+    "test-vectors/device-approval-pair/SHA256SUMS": {
+        "sha256": "2d8d0b74211bab0a1e86b5bade67237b1297be8b3b4b67d6c444511a73261aa4",
+        "source_repo": "cortexkit-cloud (device-approval-pair-vectors-v2)",
+        "source_path": "test-vectors/device-approval-pair/SHA256SUMS",
+    },
+    "test-vectors/device-approval-pair/README.md": {
+        "sha256": "7f2d3b40bbd1703d9d5c1423c30747995b111e7ef727eab16052b48829702d5d",
+        "source_repo": "cortexkit-cloud (device-approval-pair-vectors-v2)",
+        "source_path": "test-vectors/device-approval-pair/README.md",
+    },
+    "test-vectors/device-approval-pair/pair-flow.json": {
+        "sha256": "c60a517ef131fee711f3a138aedeb9853b4accbb5f32e60dfef5d7ca94c0817d",
+        "source_repo": "cortexkit-cloud (device-approval-pair-vectors-v2)",
+        "source_path": "test-vectors/device-approval-pair/pair-flow.json",
+    },
+    "test-vectors/device-approval-pair/pair-actions.json": {
+        "sha256": "16e6504b4c9fcd4bcd78fd04c486bcda993aebf06ab200106abce3881307fce8",
+        "source_repo": "cortexkit-cloud (device-approval-pair-vectors-v1)",
+        "source_path": "test-vectors/device-approval-pair/pair-actions.json",
+    },
+    "test-vectors/device-approval-pair/pair-fingerprint.json": {
+        "sha256": "e711fcb9051b8c7846c31da8bf1d76e34e0d84d5626a067fe38a2f6c89eee4a3",
+        "source_repo": "cortexkit-cloud (device-approval-pair-vectors-v1)",
+        "source_path": "test-vectors/device-approval-pair/pair-fingerprint.json",
+    },
+    "test-vectors/device-approval-pair/pair-possession.json": {
+        "sha256": "2f9e3169f5a2f7331a07e3375a07a439eac3d4bf84a79ada0568a2b7f5d3f11b",
+        "source_repo": "cortexkit-cloud (device-approval-pair-vectors-v1)",
+        "source_path": "test-vectors/device-approval-pair/pair-possession.json",
+    },
+    "test-vectors/device-approval-pair/pair-proofs.json": {
+        "sha256": "2f07d01c33dbbede87ff55031f0196f701fa3800c78f3550dbc9b1fb7b6aabf9",
+        "source_repo": "cortexkit-cloud (device-approval-pair-vectors-v1)",
+        "source_path": "test-vectors/device-approval-pair/pair-proofs.json",
+    },
     "test-vectors/device-approval-ops-v1/cases.json": {
-        "sha256": "3cf0319e3475dd86487137913e13476ffc65d2a21feeaccdbc2be905c15f7030",
-        "source_repo": "callosum (production-generated device-approval management operations v1.2)",
+        "sha256": "5eb008de20c4a3578d41f4477d854281625121ea25513dc6ffc840ff8ca1d57a",
+        "source_repo": "callosum (production-generated device-approval management operations v1.3)",
         "source_path": "crates/fed-module/src/device_approvals_tests.rs",
     },
     "test-vectors/declared-operations-v1/cases.json": {
@@ -1085,8 +1120,8 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-module/src/management_watch_tests.rs",
     },
     "test-vectors/local-management-watches-v2/cases.json": {
-        "sha256": "901c918f8bb053a70124757526e72e9652aafefa4e1d446f66fa9b9aa491481f",
-        "source_repo": "callosum (production-generated local management watch sequences v2)",
+        "sha256": "0969ed67d920bb5536ade4be61c0d02f674b24a137476b48c95fd0e746e6d274",
+        "source_repo": "callosum (production-generated local management watch sequences v2.1)",
         "source_path": "crates/fed-module/src/management_watch_tests.rs",
     },
     **{

@@ -3,7 +3,14 @@
 Compared with [`local-management-watches-v1`](../local-management-watches-v1/README.md),
 each `callosum.pairing_candidates_watch` notice includes `automatic_shares`,
 matching the read reply. This sequence has no live sharing declarations, so the
-list is empty. The `callosum.device_approvals_watch` sequence is unchanged.
+list is empty. The `callosum.device_approvals_watch` sequence is unchanged from v1
+in `local-management-watches-vectors-v2.0`.
+
+From `local-management-watches-vectors-v2.1`, join cards in the
+`callosum.device_approvals_watch` notices no longer carry `fingerprint`: the
+12-digit code is derived from it, so a local program reading the card could answer
+without a person comparing codes. Removal cards keep it. A client recognises its
+own join by `id`.
 
 The production vector test generates `cases.json` and `SHA256SUMS`. To regenerate
 on the Linux build server without writing tracked files, set

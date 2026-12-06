@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+use fed_module::pair_join;
 use fed_module::secret_ops;
 
 #[cfg(test)]
@@ -515,6 +516,31 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
+                    name: pair_join::MATERIAL.to_string(),
+                    description: Some("Stages and returns this computer's public join material for ck account; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: pair_join::PROOFS.to_string(),
+                    description: Some("Proves possession of this computer's keys for a computer join challenge; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: pair_join::ADOPT.to_string(),
+                    description: Some("Takes custody of this computer's half of a registered computer join; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: pair_join::STATUS.to_string(),
+                    description: Some("Checks this computer's join and collects its credential once approved; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: pair_join::CANCEL.to_string(),
+                    description: Some("Stops this computer's join and discards its staged key; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
                     name: device_approvals::READ.to_string(),
                     description: Some("Reads pending enrollment and removal approvals from the cloud; direct operator only.".into()),
                     kind: ManagementOperationKind::Query,
@@ -971,7 +997,8 @@ async fn run_module(
                 config.allow_insecure_enrollment,
                 PathBuf::from(path),
                 Arc::clone(renewal),
-            )?;
+            )?
+            .with_vault(Arc::clone(&dispatch) as Arc<dyn fed_module::subc::LocalManagementCall>);
             let _ = handler_state.secret_commands.set(Arc::new(context));
         }
     }
@@ -2219,7 +2246,12 @@ impl ModuleHandler for FedModuleHandler {
             | secret_ops::LOGIN
             | secret_ops::REMOVE
             | secret_ops::REMOVAL_CANCEL
-            | secret_ops::WITHDRAW => {
+            | secret_ops::WITHDRAW
+            | pair_join::MATERIAL
+            | pair_join::PROOFS
+            | pair_join::ADOPT
+            | pair_join::STATUS
+            | pair_join::CANCEL => {
                 secret_ops::handle(
                     self.state.secret_commands.get().cloned(),
                     &request.method,

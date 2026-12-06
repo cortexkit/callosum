@@ -237,10 +237,36 @@ pub(crate) fn submit_enrollment_action(
         );
         match result {
             Err(e) if attempt == 0 && stale(&e) => continue,
-            other => return other.map(|r| r.value.enrollment),
+            other => return other.and_then(|r| answered(view, action, r.value.enrollment)),
         }
     }
     unreachable!()
+}
+
+/// The service's answer to an approve or cancel, accepted only when it names the card that
+/// was checked and signed for and shows the action applied. A well-formed reply about
+/// another enrollment, or one still pending, must not read as success.
+fn answered(
+    view: &EnrollmentView,
+    action: &str,
+    result: EnrollmentView,
+) -> Result<EnrollmentView, Failure> {
+    let expected = if action == "approve" {
+        "active"
+    } else {
+        "cancelled"
+    };
+    if result.enrollment_id != view.enrollment_id
+        || result.account != view.account
+        || result.roster != view.roster
+        || result.fingerprint != view.fingerprint
+        || result.state != expected
+    {
+        return Err(invalid(format!(
+            "the service's answer does not show this enrollment {expected}"
+        )));
+    }
+    Ok(result)
 }
 
 fn removal_action(

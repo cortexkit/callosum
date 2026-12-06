@@ -16,7 +16,6 @@
             "automatic_hold": "coverage_incomplete",
             "created_at_ms": "4000000000000",
             "device_name": "Office computer",
-            "fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
             "id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
             "kind": "join",
             "platform": "macos",
@@ -142,7 +141,6 @@
           "automatic_hold": "coverage_incomplete",
           "created_at_ms": "4000000000000",
           "device_name": "Office computer",
-          "fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
           "id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
           "kind": "join",
           "platform": "macos",
@@ -174,7 +172,6 @@
           "automatic_hold": "coverage_incomplete",
           "created_at_ms": "4000000000000",
           "device_name": "Office computer",
-          "fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
           "id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
           "kind": "join",
           "platform": "macos",
@@ -206,7 +203,6 @@
           "automatic_hold": "coverage_incomplete",
           "created_at_ms": "4000000000000",
           "device_name": "Office computer",
-          "fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
           "id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
           "kind": "join",
           "platform": "macos",
@@ -329,6 +325,184 @@
           "id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
           "kind": "join"
         }
+      }
+    },
+    {
+      "caller": "direct",
+      "effects": {
+        "cloud_reads": 1,
+        "cloud_writes": 0,
+        "credential_renewals": 0,
+        "operator_prompts": 0
+      },
+      "id": "pair_read_marks_a_computer",
+      "reply": {
+        "approvals": [
+          {
+            "activate_after_ms": "4000172800000",
+            "automatic_hold": "coverage_incomplete",
+            "created_at_ms": "4000000000000",
+            "device_name": "Office computer",
+            "id": "01ARZ3NDEKTSV4RRFFQ69G5FAW",
+            "kind": "join",
+            "platform": "macos",
+            "predecessor": null
+          },
+          {
+            "automatic_hold": null,
+            "code": "877037854794",
+            "created_at_ms": "4000000000000",
+            "device_name": "Old computer",
+            "execute_after_ms": "4000172800000",
+            "fingerprint": "8b5391699779104ad11d3b6f1eac7bd57ff27610650560a3177a3da8b9dc8dd9",
+            "id": "01ARZ3NDEKTSV4RRFFQ69G5FAX",
+            "kind": "removal",
+            "platform": "linux"
+          },
+          {
+            "activate_after_ms": "4000172800000",
+            "automatic_hold": null,
+            "computer_pair": true,
+            "created_at_ms": "4000000000000",
+            "device_name": "Studio computer",
+            "id": "01ARZ3NDEKTSV4RRFFQ69G5FAY",
+            "kind": "join",
+            "platform": "macos",
+            "predecessor": null
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.device_approvals_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "effects": {
+        "cloud_reads": 1,
+        "cloud_writes": 0,
+        "credential_renewals": 0,
+        "operator_prompts": 0
+      },
+      "error": {
+        "code": "fed_bad_request",
+        "message": "device approval code does not match"
+      },
+      "id": "pair_bad_code_nothing_sent",
+      "request": {
+        "method": "callosum.device_approval_answer",
+        "params": {
+          "code": "000000000000",
+          "decision": "approve",
+          "id": "01ARZ3NDEKTSV4RRFFQ69G5FAY",
+          "kind": "join"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "effects": {
+        "cloud_reads": 1,
+        "cloud_writes": 0,
+        "credential_renewals": 0,
+        "operator_prompts": 0
+      },
+      "error": {
+        "code": "fed_bad_request",
+        "message": "device approval code does not match"
+      },
+      "id": "pair_join_code_is_refused",
+      "request": {
+        "method": "callosum.device_approval_answer",
+        "params": {
+          "code": "877037854794",
+          "decision": "approve",
+          "id": "01ARZ3NDEKTSV4RRFFQ69G5FAY",
+          "kind": "join"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "effects": {
+        "cloud_reads": 1,
+        "cloud_writes": 1,
+        "credential_renewals": 0,
+        "operator_prompts": 1
+      },
+      "id": "pair_approve_success",
+      "reply": {
+        "approval": {
+          "activate_after_ms": "4000172800000",
+          "automatic_hold": null,
+          "computer_pair": true,
+          "created_at_ms": "4000000000000",
+          "device_name": "Studio computer",
+          "id": "01ARZ3NDEKTSV4RRFFQ69G5FAY",
+          "kind": "join",
+          "platform": "macos",
+          "predecessor": null
+        }
+      },
+      "request": {
+        "method": "callosum.device_approval_answer",
+        "params": {
+          "code": "672945872477",
+          "decision": "approve",
+          "id": "01ARZ3NDEKTSV4RRFFQ69G5FAY",
+          "kind": "join"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "effects": {
+        "cloud_reads": 1,
+        "cloud_writes": 1,
+        "credential_renewals": 0,
+        "operator_prompts": 0
+      },
+      "id": "pair_cancel_success",
+      "reply": {
+        "approval": {
+          "activate_after_ms": "4000172800000",
+          "automatic_hold": null,
+          "computer_pair": true,
+          "created_at_ms": "4000000000000",
+          "device_name": "Studio computer",
+          "id": "01ARZ3NDEKTSV4RRFFQ69G5FAY",
+          "kind": "join",
+          "platform": "macos",
+          "predecessor": null
+        }
+      },
+      "request": {
+        "method": "callosum.device_approval_answer",
+        "params": {
+          "code": "672945872477",
+          "decision": "cancel",
+          "id": "01ARZ3NDEKTSV4RRFFQ69G5FAY",
+          "kind": "join"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "effects": {
+        "cloud_reads": 1,
+        "cloud_writes": 0,
+        "credential_renewals": 0,
+        "operator_prompts": 0
+      },
+      "error": {
+        "code": "fed_target_unavailable",
+        "message": "invalid cloud approval keys or fingerprint"
+      },
+      "id": "pair_fingerprint_mismatch_refuses_the_read",
+      "request": {
+        "method": "callosum.device_approvals_read",
+        "params": {}
       }
     }
   ],

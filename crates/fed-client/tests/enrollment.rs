@@ -325,6 +325,7 @@ fn view(device: &DeviceKeypair, active: bool) -> EnrollmentView {
         automatic_hold: None,
         predecessor: None,
         projection_failure: None,
+        machine: None,
     }
 }
 
@@ -336,6 +337,7 @@ fn possession_challenge(enrollment: &EnrollmentView, purpose: &str) -> Possessio
         owner_generation: "1".into(), target_roster: enrollment.roster.clone(), target_device_id: enrollment.device_id.clone(),
         target_approval_fingerprint: enrollment.fingerprint.clone(), ed25519_pubkey_hex: enrollment.ed25519_pubkey_hex.clone(),
         x25519_pubkey_hex: enrollment.x25519_pubkey_hex.clone(),
+        machine: enrollment.machine.clone(),
         transcript: format!("ck-device-{purpose}-v1|account.cortexkit.io|{ACCOUNT}|0|{ENROLLMENT}|{}|1|1|{}|{CHALLENGE}|{NONCE}|{EXPIRY}", enrollment.state_version, enrollment.fingerprint),
     }
 }
@@ -938,6 +940,71 @@ async fn poll_ends_on_collect_cancelled_refusal() {
     })
     .await
     .unwrap();
+}
+
+/// An enrollment that ends discards its staged sealing key with its record: nothing can
+/// install that key any more, and keeping it would strand one private key per failed join.
+#[tokio::test]
+async fn terminal_poll_discards_the_staged_sealing_key() {
+    timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let push = Arc::new(LimitedPush::new(1));
+        let key = push.stage().unwrap().to_hex();
+        let store = Arc::new(Memory::default());
+        store.0.lock().unwrap().active = Some((token(&device, EXPIRY, "current"), pin()));
+        store.mark_enrollment_submission(&key).unwrap();
+        let mut enrollment = view(&device, false);
+        let pending = PendingEnrollment {
+            enrollment: enrollment.clone(),
+            enrollment_token: "staged".into(),
+            enrollment_token_issued_at_ms: None,
+            control_url: format!("http://{}", listener.local_addr().unwrap()),
+            push_seal_pubkey_hex: Some(key.clone()),
+        };
+        store
+            .write_pending(&serde_json::to_vec(&pending).unwrap())
+            .unwrap();
+        let client = staged_enrollment_client(store.clone(), device, push.clone());
+        enrollment.state = "cancelled".into();
+        let peer =
+            tokio::spawn(async move { reply_enrollment_status(&listener, enrollment).await });
+        let result = client.poll(None, 0).await;
+        peer.await.unwrap();
+        assert_terminal(
+            result,
+            TerminalReason::Cancelled,
+            "enrollment cancelled; this computer was not enrolled",
+        );
+        assert!(push.find_staged(&key).unwrap().is_none());
+        assert!(store.uncertain_enrollment_keys().unwrap().is_empty());
+        assert!(store.read_pending().unwrap().is_none());
+    })
+    .await
+    .unwrap();
+}
+
+/// A repeated handover is acknowledged only when it describes the saved enrollment.
+#[tokio::test]
+async fn adopt_acknowledges_only_the_same_enrollment_under_its_id() {
+    let device = Arc::new(DeviceKeypair::generate().unwrap());
+    let store = Arc::new(Memory::default());
+    let client = client(store.clone(), device.clone(), false);
+    let pending = PendingEnrollment {
+        enrollment: view(&device, false),
+        enrollment_token: "staged".into(),
+        enrollment_token_issued_at_ms: None,
+        control_url: "http://127.0.0.1:9".into(),
+        push_seal_pubkey_hex: None,
+    };
+    assert!(!client.adopt(pending.clone()).await.unwrap());
+    assert!(client.adopt(pending.clone()).await.unwrap());
+    let mut other = pending;
+    other.enrollment.account = "01ARZ3NDEKTSV4RRFFQ69G5FB1".into();
+    assert!(matches!(
+        client.adopt(other).await,
+        Err(EnrollmentError::Invalid(_))
+    ));
 }
 
 #[tokio::test]

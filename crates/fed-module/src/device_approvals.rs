@@ -67,10 +67,13 @@ impl Pending {
     fn card(&self) -> Result<Value, HandlerOutcome> {
         // Join cards omit the code: the approver must compare against the
         // code shown on the joining device itself, and displaying it here
-        // would let the approver copy it without comparing. Removal cards
-        // keep the code: a lost device has no screen to compare against.
-        // Keys and fingerprint are still validated for both kinds, so a
-        // corrupt view refuses rather than rendering a card.
+        // would let the approver copy it without comparing. They omit the
+        // approval fingerprint too, because the code is derived from it, so
+        // any local program reading this card could compute the code and
+        // answer without a person comparing. Removal cards keep both: a lost
+        // device has no screen to compare against. Keys and fingerprint are
+        // still validated for both kinds, so a corrupt view refuses rather
+        // than rendering a card.
         let expected = self.expected_code()?;
         let (name, platform, fingerprint, created, due, hold) = match self {
             Self::Join(v) => (
@@ -90,8 +93,9 @@ impl Pending {
                 &v.automatic_hold,
             ),
         };
-        let mut card = json!({"kind":self.kind(), "id":self.id(), "device_name":display_safe(name), "platform":display_safe(platform), "fingerprint":fingerprint, "created_at_ms":created, "automatic_hold":hold});
+        let mut card = json!({"kind":self.kind(), "id":self.id(), "device_name":display_safe(name), "platform":display_safe(platform), "created_at_ms":created, "automatic_hold":hold});
         if matches!(self, Self::Removal(_)) {
+            card["fingerprint"] = json!(fingerprint);
             card["code"] = json!(expected);
         }
         let due_field = if matches!(self, Self::Join(_)) {
@@ -102,6 +106,12 @@ impl Pending {
         card[due_field] = json!(due);
         if let Self::Join(v) = self {
             card["predecessor"] = json!(v.predecessor);
+            // A computer pair adds a whole computer (its account sign-in and its
+            // Connected Devices) under one code. The member is present only on
+            // those cards, so a reader that predates it never sees a changed join.
+            if v.is_computer_pair() {
+                card["computer_pair"] = json!(true);
+            }
         }
         Ok(card)
     }
@@ -338,7 +348,9 @@ where
     if approve {
         let name = card["device_name"].as_str().unwrap_or("");
         let platform = card["platform"].as_str().unwrap_or("");
-        let summary = if matches!(row, Pending::Join(_)) {
+        let summary = if matches!(&row, Pending::Join(v) if v.is_computer_pair()) {
+            format!("Let the computer \"{name}\" ({platform}) join your account and connect to your other devices?")
+        } else if matches!(row, Pending::Join(_)) {
             format!("Let \"{name}\" ({platform}) join your account?")
         } else {
             format!("Remove \"{name}\" ({platform}) from your account?")

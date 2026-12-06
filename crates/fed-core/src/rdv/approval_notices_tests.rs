@@ -34,6 +34,7 @@ fn enrollment() -> EnrollmentView {
         automatic_hold: None,
         predecessor: None,
         projection_failure: None,
+        machine: None,
     }
 }
 

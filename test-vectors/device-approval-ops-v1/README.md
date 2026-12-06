@@ -49,6 +49,21 @@ update the `cases.json` pin in `test-vectors/scan-vendored-ids.py` too.
 
 ## Changes
 
+- `device-approval-ops-v1.3`: computer pair cards. A join
+  that adds a whole computer (its account sign-in key and its Connected Devices
+  keys under one code) carries `"computer_pair": true`; no other card has the
+  member. Join cards no longer carry `fingerprint`: the 12-digit code is derived
+  from it, so a local program reading the card could answer without a person
+  comparing codes. Removal cards keep it. Every earlier case's join card changes
+  by that one member. A client recognises its own join by `id`. Adds
+  `pair_read_marks_a_computer`, `pair_bad_code_nothing_sent`,
+  `pair_join_code_is_refused` (the plain join's code covers two keys, not three),
+  `pair_approve_success`, `pair_cancel_success` and
+  `pair_fingerprint_mismatch_refuses_the_read` (a pair card whose fingerprint is
+  not the pair line over its three keys makes the whole read fail, as for any
+  card). The pair approval prompt reads "Let the computer … join your account and
+  connect to your other devices?".
+
 - v1.2: reads make no credential renewal; effects only, reply bytes unchanged.
   Valid-token answers also make no credential renewal; their fresh action
   challenge signatures do not require a newly renewed bearer.

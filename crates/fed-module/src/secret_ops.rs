@@ -72,6 +72,9 @@ pub struct Context {
     pub(crate) control_url: String,
     pub(crate) allow_insecure_enrollment: bool,
     pub(crate) store_path: PathBuf,
+    /// The vault, for the public half of this computer's account machine key when it
+    /// joins an account (`pair_join`). Absent until the daemon's vault route is set.
+    pub(crate) vault: Option<Arc<dyn crate::subc::LocalManagementCall>>,
     renewal: Arc<Renewal>,
     // Enrollment, login and withdrawal share staged state. Serialize local
     // operations so one invocation cannot publish or delete another's journal.
@@ -107,9 +110,15 @@ impl Context {
             control_url: base.to_string(),
             allow_insecure_enrollment,
             store_path,
+            vault: None,
             renewal,
             writer: Default::default(),
         })
+    }
+
+    pub fn with_vault(mut self, vault: Arc<dyn crate::subc::LocalManagementCall>) -> Self {
+        self.vault = Some(vault);
+        self
     }
 
     pub async fn handle(
@@ -122,6 +131,9 @@ impl Context {
             return refusal;
         }
         let _writer = self.writer.lock().await;
+        if crate::pair_join::is_operation(operation) {
+            return crate::pair_join::handle(self, operation, params).await;
+        }
         if matches!(operation, REMOVE | REMOVAL_CANCEL) {
             let removal: RemovalParams = match serde_json::from_value(params.clone()) {
                 Ok(removal) => removal,
@@ -160,6 +172,21 @@ impl Context {
                     "fed_target_unavailable",
                     "device credential possession renewal did not succeed; retry later",
                 );
+            }
+        }
+        // A computer join in progress owns the next sign-in on this computer. Another one
+        // now would be replaced when the join installs, or would replace the join's.
+        if matches!(operation, ENROLL | LOGIN) {
+            match crate::pair_join::in_flight(self).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    return error(
+                        "fed_operation_failed",
+                        "a computer join is in progress on this computer; finish it with \
+                         ck account login, or stop it with ck callosum join cancel",
+                    )
+                }
+                Err(reason) => return error("fed_target_unavailable", &reason),
             }
         }
         let context = Arc::clone(self);

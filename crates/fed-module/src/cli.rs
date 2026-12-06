@@ -25,6 +25,7 @@ pub(crate) mod device_approval;
 mod device_approval_ops;
 pub(crate) mod enrollment;
 mod help;
+mod join;
 pub(crate) mod remote_pair;
 mod remote_pair_ops;
 mod secret_ops;
@@ -131,6 +132,7 @@ fn dispatch(args: &[OsString]) -> Result<(), CliError> {
         "vault-hold" => remote_pair_ops::run_vault_hold(args),
         "share" => computer_pair::run_share(args),
         "hub" => computer_pair::run_hub(args),
+        "join" => join::run(args),
         "roster" => cmd_roster(args),
         "trust" => cmd_trust(args),
         other => Err(CliError::usage(format!("unknown command '{other}'"))),
