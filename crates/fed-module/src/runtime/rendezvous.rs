@@ -981,8 +981,29 @@ impl RendezvousRuntime {
                 .map_err(|error| (vec![error], true))?;
         }
         self.shared.sharing.publish_access_profiles(profile);
+        let next_names = pairing_names(profile);
+        let names_changed = {
+            let mut names = self.paired_names.write().unwrap_or_else(|p| p.into_inner());
+            if *names == next_names {
+                false
+            } else {
+                *names = next_names;
+                true
+            }
+        };
+        if names_changed {
+            self.shared.store.management_signals.pairing_changed();
+        }
         Ok(())
     }
+}
+
+fn pairing_names(profile: &Profile) -> HashMap<PublicKey, String> {
+    profile
+        .peers
+        .iter()
+        .map(|peer| (peer.public_key, peer.name.clone()))
+        .collect()
 }
 
 impl RendezvousRuntime {
@@ -996,6 +1017,7 @@ impl RendezvousRuntime {
 
     pub(super) fn new(shared: Arc<Shared>, router: AcceptRouter) -> Self {
         Self {
+            paired_names: Arc::new(StdRwLock::new(pairing_names(&shared.profile))),
             shared,
             router,
             peers: Arc::new(StdMutex::new(HashMap::new())),
@@ -1580,6 +1602,11 @@ impl RendezvousRuntime {
     pub fn devices_read(&self) -> Result<serde_json::Value, StoreError> {
         let hub = self.shared.store.hub_inventory()?;
         let health = self.shared.health.snapshot();
+        let paired_names = self
+            .paired_names
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         let names: HashMap<_, _> = self
             .peers
             .lock()
@@ -1622,15 +1649,10 @@ impl RendezvousRuntime {
                 continue;
             }
             let fingerprint = key.fingerprint();
-            let name = names
+            let name = paired_names
                 .get(&key)
+                .or_else(|| names.get(&key))
                 .cloned()
-                .or_else(|| {
-                    self.shared
-                        .profile
-                        .peer_by_key(&key)
-                        .map(|peer| peer.name.clone())
-                })
                 .unwrap_or_else(|| fingerprint.clone());
             let tombstoned = self.router.transiently_tombstoned(key)
                 || durable_tombstones.get(&key).copied().unwrap_or(true)

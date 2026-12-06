@@ -63,6 +63,11 @@ impl RendezvousRuntime {
         // Serialize complete reads so concurrent read/watch requests cannot
         // publish an older sampled inventory under a newer revision.
         let mut revision = crate::lock_poison::lock(&registrations.revision);
+        let names = self
+            .paired_names
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         let modules = registrations.registered_modules();
         let admissions: HashMap<_, _> = self
             .peers
@@ -88,13 +93,13 @@ impl RendezvousRuntime {
         for (key, box_id) in self.shared.store.remote_provider_computers(&candidates)? {
             let fingerprint = key.fingerprint();
             let admission = admissions.get(&key);
-            let name = admission
-                .and_then(|admission| admission.health.as_ref().map(|(_, _, name)| name.clone()))
+            let name = names
+                .get(&key)
+                .cloned()
                 .or_else(|| {
-                    self.shared
-                        .profile
-                        .peer_by_key(&key)
-                        .map(|peer| peer.name.clone())
+                    admission.and_then(|admission| {
+                        admission.health.as_ref().map(|(_, _, name)| name.clone())
+                    })
                 })
                 .unwrap_or_else(|| fingerprint.clone());
             let reachable = self

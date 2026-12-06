@@ -782,6 +782,7 @@ pub struct RendezvousRuntime {
     peer_tasks: Arc<StdMutex<Option<tokio::task::JoinSet<()>>>>,
     executor: Option<tokio::runtime::Handle>,
     registry_rows: Arc<StdMutex<HashMap<PublicKey, RegistryRow>>>,
+    paired_names: Arc<StdRwLock<HashMap<PublicKey, String>>>,
     #[cfg(test)]
     before_peer_insert: Arc<StdMutex<Option<OneShotTestHook>>>,
     #[cfg(test)]

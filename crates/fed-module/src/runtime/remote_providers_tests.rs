@@ -546,7 +546,7 @@ async fn remote_providers_runtime_restores_asleep_computer_from_stored_catalog()
 }
 
 #[tokio::test]
-async fn remote_providers_runtime_watch_emits_registered_add_remove_and_rename() {
+async fn remote_providers_runtime_watch_emits_registered_add_and_remove() {
     let mut harness = Harness::new_with_exposure_context(&[FEATURE_EFFECTS_V1], true).await;
     let entry = away_test_computer(&harness);
     let (session, _events, _dispatch, link) = harness.peer_session(None, None);
@@ -578,10 +578,8 @@ async fn remote_providers_runtime_watch_emits_registered_add_remove_and_rename()
             .await
         }
     });
-    assert_eq!(
-        remote_providers_next(&mut rx).await["computers"][0]["modules"],
-        serde_json::json!([])
-    );
+    let mut latest = remote_providers_next(&mut rx).await;
+    assert_eq!(latest["computers"][0]["modules"], serde_json::json!([]));
     for (catalog_generation, modules) in [(1, vec!["aft", "occipital"]), (2, vec!["occipital"])] {
         let body = provider_catalog_body(
             modules
@@ -595,22 +593,12 @@ async fn remote_providers_runtime_watch_emits_registered_add_remove_and_rename()
             .await
             .unwrap();
         link.wait_for_provider_reconcile_quiescence().await;
+        latest = remote_providers_next(&mut rx).await;
         assert_eq!(
-            remote_providers_next(&mut rx).await["computers"][0]["modules"],
+            latest["computers"][0]["modules"],
             serde_json::json!(modules)
         );
     }
-    // Devices reads take names from the runtime's current peer entries.
-    let renamed = PeerAdmission::new_for_peer_with_exposure_seeding_verified(
-        Arc::clone(&harness.store),
-        harness.peer_public,
-        Arc::clone(&harness.health),
-        "Fixture renamed computer".into(),
-        DEFAULT_MAX_BODY_BYTES,
-    );
-    remote_providers_register_test_peer(&runtime, harness.peer_public, renamed);
-    let renamed = remote_providers_next(&mut rx).await;
-    assert_eq!(renamed["computers"][0]["name"], "Fixture renamed computer");
     let read = crate::remote_providers::handle_value(
         Some(&runtime),
         Some(&subc_protocol::Principal::Reserved {
@@ -624,7 +612,7 @@ async fn remote_providers_runtime_watch_emits_registered_add_remove_and_rename()
     };
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&read).unwrap(),
-        renamed,
+        latest,
         "read and watch share the revision"
     );
     session
@@ -643,6 +631,90 @@ async fn remote_providers_runtime_watch_emits_registered_add_remove_and_rename()
         subc_client_rs::HandlerOutcome::Streamed
     ));
     link.teardown_providers().await;
+    harness.cleanup();
+}
+
+#[tokio::test]
+async fn committed_pairing_rename_updates_inventory_reads_and_wakes_the_watch() {
+    let (harness, runtime, manager) = remote_providers_away_fixture().await;
+    let key = harness.peer_public;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let stop = CancellationToken::new();
+    let task =
+        tokio::spawn({
+            let runtime = Arc::clone(&runtime);
+            let stop = stop.clone();
+            async move {
+                crate::remote_providers::serve_watch(
+                Some(&runtime),
+                Some(&subc_protocol::Principal::Reserved { module_id: "prefrontal".into() }),
+                &serde_json::json!({"method":crate::REMOTE_PROVIDERS_WATCH_OPERATION,"params":{}}),
+                |body| std::future::ready(tx.send(body).is_ok()),
+                stop.cancelled(),
+                Duration::ZERO,
+                Duration::from_secs(3600),
+            ).await
+            }
+        });
+    let before = remote_providers_next(&mut rx).await;
+    let previous_name = before["computers"][0]["name"].as_str().unwrap().to_string();
+    let worker = Arc::clone(&runtime);
+    tokio::task::spawn_blocking(move || {
+        worker
+            .shared
+            .store
+            .edit_device_configuration(|state| {
+                state.devices.retain(|device| device.public_key != key);
+                state.devices.push(crate::store::PairedDevice {
+                    public_key: key,
+                    name: previous_name,
+                    address: None,
+                    bind_session: "same-session".into(),
+                    permission_group: None,
+                });
+                Ok(())
+            })
+            .unwrap();
+        let revision = worker.shared.store.device_configuration_revision().unwrap();
+        worker
+            .shared
+            .store
+            .edit_device_configuration(|state| {
+                state
+                    .devices
+                    .iter_mut()
+                    .find(|device| device.public_key == key)
+                    .unwrap()
+                    .name = "Fixture renamed computer".into();
+                Ok(())
+            })
+            .unwrap();
+        assert!(worker
+            .reload_device_configuration(revision)
+            .unwrap()
+            .is_some());
+    })
+    .await
+    .unwrap();
+    assert!(Arc::ptr_eq(
+        &runtime.peers.lock().unwrap()[&key].admission,
+        &harness.admission
+    ));
+    let after = runtime.remote_providers_read().unwrap();
+    assert_eq!(after["computers"][0]["name"], "Fixture renamed computer");
+    assert_eq!(
+        runtime.devices_read().unwrap()["devices"][0]["name"],
+        "Fixture renamed computer"
+    );
+    assert_eq!(
+        before["computers"][0]["modules"],
+        after["computers"][0]["modules"]
+    );
+    assert_ne!(before["version"], after["version"]);
+    assert_eq!(remote_providers_next(&mut rx).await, after);
+    stop.cancel();
+    task.await.unwrap();
+    manager.link.teardown_providers().await;
     harness.cleanup();
 }
 
