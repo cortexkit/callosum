@@ -1071,7 +1071,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "test-vectors/device-approval-pair/pair-proofs.json",
     },
     "test-vectors/device-approval-ops-v1/cases.json": {
-        "sha256": "bf67bbe3d584966fc06728c5c684ef31a18201503031b7ce93b2861666c26a5f",
+        "sha256": "5eb008de20c4a3578d41f4477d854281625121ea25513dc6ffc840ff8ca1d57a",
         "source_repo": "callosum (production-generated device-approval management operations v1.3)",
         "source_path": "crates/fed-module/src/device_approvals_tests.rs",
     },
@@ -1120,8 +1120,8 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-module/src/management_watch_tests.rs",
     },
     "test-vectors/local-management-watches-v2/cases.json": {
-        "sha256": "901c918f8bb053a70124757526e72e9652aafefa4e1d446f66fa9b9aa491481f",
-        "source_repo": "callosum (production-generated local management watch sequences v2)",
+        "sha256": "0969ed67d920bb5536ade4be61c0d02f674b24a137476b48c95fd0e746e6d274",
+        "source_repo": "callosum (production-generated local management watch sequences v2.1)",
         "source_path": "crates/fed-module/src/management_watch_tests.rs",
     },
     **{

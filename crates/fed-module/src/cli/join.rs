@@ -1,18 +1,20 @@
-//! `ck callosum join material|proofs|adopt|status`: the joining computer's half when `ck
-//! account` adds it to an account in one step (`crate::pair_join` holds the operations).
+//! `ck callosum join material|proofs|adopt|status|cancel`: the joining computer's half when
+//! `ck account` adds it to an account in one step (`crate::pair_join` holds the operations).
 //!
 //! `ck account` runs these as subprocesses, so the contract is the process interface: JSON
-//! in on stdin (`proofs`, `adopt`) and one JSON object out on stdout. Exit 0 is success;
-//! [`EXIT_REFUSED`] means nothing was saved and the same input would be refused again;
-//! [`EXIT_UNAVAILABLE`] means the daemon, the vault or the cloud did not answer, so a retry
-//! may succeed. On both, stdout carries `{"error": {"code", "message", "detail"?}}`.
+//! in on stdin (`material`, `proofs`, `adopt`) and one JSON object out on stdout. Exit 0 is
+//! success; [`EXIT_REFUSED`] means the join step is refused and the same input would be
+//! refused again; [`EXIT_UNAVAILABLE`] means the daemon, the vault or the cloud did not
+//! answer, so a retry may succeed. On both, stdout carries
+//! `{"error": {"code", "message", "detail"?}}`, also when the input itself is refused.
+//! Only a command line naming no known step is a usage error on stderr.
 
 use std::io::Read;
 
 use serde_json::json;
 
 use super::*;
-use crate::pair_join::{ADOPT, MATERIAL, PROOFS, REFUSED, STATUS};
+use crate::pair_join::{ADOPT, CANCEL, MATERIAL, PROOFS, REFUSED, STATUS};
 
 pub(super) const EXIT_REFUSED: u8 = 3;
 pub(super) const EXIT_UNAVAILABLE: u8 = 4;
@@ -25,23 +27,34 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
         .split_first()
         .ok_or_else(|| missing_argument("join step"))?;
     let (method, reads_input) = match string_arg(verb, "join step")?.as_str() {
-        "material" => (MATERIAL, false),
+        "material" => (MATERIAL, true),
         "proofs" => (PROOFS, true),
         "adopt" => (ADOPT, true),
         "status" => (STATUS, false),
+        "cancel" => (CANCEL, false),
         other => return Err(CliError::usage(format!("unknown join step '{other}'"))),
     };
     no_extra_arguments(rest.first())?;
+    let reply = request(method, reads_input);
+    finish(reply, &mut std::io::stdout().lock())
+}
+
+/// Reads the input and calls the daemon. Every failure from here on is an error object,
+/// so the caller always gets one JSON reply to decide on.
+fn request(method: &str, reads_input: bool) -> Result<Value, subc_protocol::ErrorBody> {
     let params = if reads_input {
-        read_input(std::io::stdin().lock())?
+        read_input(std::io::stdin().lock())
+            .map_err(|reason| subc_protocol::ErrorBody::new(REFUSED, reason))?
     } else {
         json!({})
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|error| CliError::new(EXIT_UNAVAILABLE, error.to_string()))?;
-    let reply = runtime.block_on(async {
+        .map_err(|error| {
+            subc_protocol::ErrorBody::new("fed_target_unavailable", error.to_string())
+        })?;
+    runtime.block_on(async {
         let consumer = subc_client_rs::SubcConsumer::connect_default(
             subc_client_rs::ConsumerOptions::default(),
         )
@@ -57,35 +70,22 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
         }
         .call_management(method, params)
         .await
-    });
-    finish(reply, &mut std::io::stdout().lock())
+    })
 }
 
-fn read_input(input: impl Read) -> Result<Value, CliError> {
+fn read_input(input: impl Read) -> Result<Value, String> {
     let mut bytes = Vec::new();
     input
         .take(MAX_INPUT_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|error| {
-            CliError::new(
-                EXIT_REFUSED,
-                format!("could not read standard input: {error}"),
-            )
-        })?;
+        .map_err(|error| format!("could not read standard input: {error}"))?;
     if bytes.len() as u64 > MAX_INPUT_BYTES {
-        return Err(CliError::new(
-            EXIT_REFUSED,
-            "standard input is larger than 64 KiB",
-        ));
+        return Err("standard input is larger than 64 KiB".into());
     }
-    let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
-        CliError::new(EXIT_REFUSED, format!("standard input is not JSON: {error}"))
-    })?;
+    let value: Value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("standard input is not JSON: {error}"))?;
     if !value.is_object() {
-        return Err(CliError::new(
-            EXIT_REFUSED,
-            "standard input must be one JSON object",
-        ));
+        return Err("standard input must be one JSON object".into());
     }
     Ok(value)
 }
@@ -153,10 +153,24 @@ mod tests {
     #[test]
     fn input_must_be_one_small_json_object() {
         assert!(read_input(&b"{\"a\":1}"[..]).is_ok());
-        for bad in [&b"[1]"[..], b"not json", b""] {
-            assert_eq!(read_input(bad).unwrap_err().exit_code, EXIT_REFUSED);
-        }
         let large = vec![b' '; MAX_INPUT_BYTES as usize + 1];
-        assert_eq!(read_input(&large[..]).unwrap_err().exit_code, EXIT_REFUSED);
+        for bad in [&b"[1]"[..], b"not json", b"", &large[..]] {
+            assert!(read_input(bad).is_err());
+        }
+    }
+
+    /// A refused input still prints the error object the caller decides on.
+    #[test]
+    fn refused_input_prints_an_error_object() {
+        let reason = read_input(&b"not json"[..]).unwrap_err();
+        let mut output = Vec::new();
+        let error = finish(
+            Err(subc_protocol::ErrorBody::new(REFUSED, reason)),
+            &mut output,
+        )
+        .unwrap_err();
+        assert_eq!(error.exit_code, EXIT_REFUSED);
+        let printed: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(printed["error"]["code"], REFUSED);
     }
 }

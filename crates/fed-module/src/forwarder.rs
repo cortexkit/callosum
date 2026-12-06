@@ -109,6 +109,7 @@ pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::pair_join::PROOFS,
     crate::pair_join::ADOPT,
     crate::pair_join::STATUS,
+    crate::pair_join::CANCEL,
     crate::DEVICES_READ_OPERATION,
     crate::DEVICES_WATCH_OPERATION,
     crate::PAIRING_QR_OPEN_OPERATION,

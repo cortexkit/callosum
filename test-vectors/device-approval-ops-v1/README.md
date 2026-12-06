@@ -52,7 +52,10 @@ update the `cases.json` pin in `test-vectors/scan-vendored-ids.py` too.
 - `device-approval-ops-v1.3`: computer pair cards. A join
   that adds a whole computer (its account sign-in key and its Connected Devices
   keys under one code) carries `"computer_pair": true`; no other card has the
-  member, so every earlier case's bytes are unchanged. Adds
+  member. Join cards no longer carry `fingerprint`: the 12-digit code is derived
+  from it, so a local program reading the card could answer without a person
+  comparing codes. Removal cards keep it. Every earlier case's join card changes
+  by that one member. A client recognises its own join by `id`. Adds
   `pair_read_marks_a_computer`, `pair_bad_code_nothing_sent`,
   `pair_join_code_is_refused` (the plain join's code covers two keys, not three),
   `pair_approve_success`, `pair_cancel_success` and

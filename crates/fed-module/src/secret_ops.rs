@@ -174,6 +174,21 @@ impl Context {
                 );
             }
         }
+        // A computer join in progress owns the next sign-in on this computer. Another one
+        // now would be replaced when the join installs, or would replace the join's.
+        if matches!(operation, ENROLL | LOGIN) {
+            match crate::pair_join::in_flight(self).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    return error(
+                        "fed_operation_failed",
+                        "a computer join is in progress on this computer; finish it with \
+                         ck account login, or stop it with ck callosum join cancel",
+                    )
+                }
+                Err(reason) => return error("fed_target_unavailable", &reason),
+            }
+        }
         let context = Arc::clone(self);
         let operation = operation.to_owned();
         let result = match operation.as_str() {

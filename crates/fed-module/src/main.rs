@@ -536,6 +536,11 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
+                    name: pair_join::CANCEL.to_string(),
+                    description: Some("Stops this computer's join and discards its staged key; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
                     name: device_approvals::READ.to_string(),
                     description: Some("Reads pending enrollment and removal approvals from the cloud; direct operator only.".into()),
                     kind: ManagementOperationKind::Query,
@@ -2247,7 +2252,8 @@ impl ModuleHandler for FedModuleHandler {
             | pair_join::MATERIAL
             | pair_join::PROOFS
             | pair_join::ADOPT
-            | pair_join::STATUS => {
+            | pair_join::STATUS
+            | pair_join::CANCEL => {
                 secret_ops::handle(
                     self.state.secret_commands.get().cloned(),
                     &request.method,

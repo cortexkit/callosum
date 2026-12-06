@@ -29,6 +29,7 @@ impl Help {
                 | "join proofs"
                 | "join adopt"
                 | "join status"
+                | "join cancel"
         )
     }
 
@@ -111,21 +112,23 @@ Import or repair an existing device token through the running daemon.
   --account-key-id <key-label>     Use this label for the account signing key.
   --account-key-pubkey <hex>       Use this account signing public key in hexadecimal."),
         ("withdraw", _) => ("withdraw", "\n\nWithdraw this computer's pending enrollment through the running daemon."),
-        ("join", "material") => ("join material", "\n\nStage and print this computer's public keys, platform, sealing key and capabilities for\nck account, before it opens the sign-in page. Prints one JSON object."),
-        ("join", "proofs") => ("join proofs", "\n\nRead a computer join challenge as JSON on standard input and print this computer's two\npossession proofs. Signs only over this computer's own keys and staged material, and only\nbeside this computer's own account machine key."),
-        ("join", "adopt") => ("join adopt", "\n\nRead a registered computer join as JSON on standard input and save this computer's half\nas its pending enrollment. Accepts only the join its last proofs were made for."),
-        ("join", "status") => ("join status", "\n\nCheck this computer's join once, collecting its credential if the join is approved.\nPrints {\"state\": \"none\" | \"pending\" | \"active\"}."),
-        ("join", _) => ("join", " <material|proofs|adopt|status>
+        ("join", "material") => ("join material", "\n\nRead {\"machine_key_id\"} as JSON on standard input, then stage and print this computer's\npublic keys, platform, sealing key and capabilities for ck account, before it opens the\nsign-in page. Prints one JSON object."),
+        ("join", "proofs") => ("join proofs", "\n\nRead a computer join challenge as JSON on standard input and print this computer's two\npossession proofs. Signs only over this computer's own keys and staged material, and only\nbeside the account machine key the material was staged for."),
+        ("join", "adopt") => ("join adopt", "\n\nRead a registered computer join as JSON on standard input and save this computer's half\nas its pending enrollment. Accepts only a join its proofs were made for."),
+        ("join", "status") => ("join status", "\n\nCheck this computer's join once, collecting its credential if the join is approved.\nPrints {\"state\": \"none\" | \"pending\" | \"active\"}; a join that ended exits 3."),
+        ("join", "cancel") => ("join cancel", "\n\nStop this computer's join. Before it is saved, forget it and discard its staged key;\nafter, withdraw it from the cloud. Prints {\"cancelled\": true | false}."),
+        ("join", _) => ("join", " <material|proofs|adopt|status|cancel>
 
 Give ck account this computer's half when it adds this computer to an account in one step.
-JSON in on standard input (proofs, adopt) and out on standard output. Exit status 3 means
-refused with nothing saved; 4 means unavailable, so try again.
+JSON in on standard input (material, proofs, adopt) and out on standard output. Exit
+status 3 means refused; 4 means unavailable, so try again.
 
 Commands:
   material      Stage and print this computer's join material.
   proofs        Prove this computer's keys for a join challenge.
   adopt         Save this computer's half of a registered join.
-  status        Check the join and collect its credential once approved."),
+  status        Check the join and collect its credential once approved.
+  cancel        Stop the join and discard its staged key."),
         ("pair", _) => ("pair", " --qr --class <phone|sim|app> --expose-profile <group>
        ck callosum pair --qr --attest <fingerprint>
        ck callosum pair --computer <name-or-fingerprint>

@@ -1138,51 +1138,75 @@ A failure reported by the cloud or the enrollment client returns
 `fed_operation_failed` with its message. A local failure to complete the
 operation returns `fed_target_unavailable`.
 
-## Local computer join: `callosum.join_material`, `join_proofs`, `join_adopt`, `join_status`
+## Local computer join: `callosum.join_material`, `join_proofs`, `join_adopt`, `join_status`, `join_cancel`
 
 These give `ck account` this computer's half when it adds the whole computer to an
 account with one sign-in and one approval (a "computer pair" in CortexKit Account
 device approval). `ck account` holds the account machine key and drives the cloud
 requests; this computer's keys stay in callosum. The terminal form is `ck callosum
-join material|proofs|adopt|status`, with JSON in on standard input (proofs, adopt)
-and one JSON object out. Its exit status is 0 on success, 3 when refused with
-nothing saved, and 4 when the daemon, vault or cloud did not answer; on 3 and 4 it
-prints `{"error":{"code","message","detail"?}}`.
+join material|proofs|adopt|status|cancel`, with JSON in on standard input
+(material, proofs, adopt) and one JSON object out. Its exit status is 0 on
+success, 3 when the step is refused, and 4 when the daemon, vault or cloud did not
+answer, so the same call may pass later; on 3 and 4 it prints
+`{"error":{"code","message","detail"?}}`, also when the input is refused.
 
-The four operations follow the rules of the section above: direct caller only,
-never federated, run one at a time with enrollment and withdrawal. A refusal is
-`fed_join_refused`; an unanswered vault, store or cloud is `fed_target_unavailable`.
+The five operations follow the rules of the section above: direct caller only,
+never federated, run one at a time with enrollment, login and withdrawal. A refusal
+is `fed_join_refused`; an unanswered vault, store or cloud is
+`fed_target_unavailable`. The boundary is the local user: any program the person
+runs can call them, and the vault signs with the account machine key for any such
+program.
 
-- `callosum.join_material` takes `{}` and replies `{"rendezvous_url",
+From `join_material` until the join ends (installed, ended, or cancelled), an
+ordinary `callosum.enroll` or `callosum.login` is refused with
+`fed_operation_failed`, so the join cannot install over another sign-in, nor
+another sign-in over the join.
+
+- `callosum.join_material` takes exactly `{"machine_key_id"}`, the vault id of
+  this computer's current account machine key, `signing:ck-account-machine:<n>`
+  (`n` a positive decimal with no leading zero). Callosum reads that key from the
+  vault itself and keeps the id. It replies `{"rendezvous_url",
   "x25519_pubkey_hex","ed25519_pubkey_hex","platform","push_seal_pubkey_hex",
   "capabilities"}`. `rendezvous_url` is the https base this computer's device
   half uses; the registration goes there. The push-seal key is staged and stays
-  the same on every retry until a join is adopted. It refuses when this computer
-  already has a credential, when a join is already waiting (with
-  `detail.enrollment_id`), and when the vault holds no account machine key
-  (`signing:ck-account-machine:1`), so `ck account` calls it before the sign-in
-  page opens.
-- `callosum.join_proofs` takes exactly `{"account","flow_id","challenge_id",
-  "nonce","expires_at_ms","server_eph_x25519_pubkey","pair_approval_fingerprint",
-  "metadata_sha256","machine_ed25519_pubkey_hex","name"}` and replies
-  `{"device_ed25519_sig_hex","device_x25519_proof_hex"}`. Callosum builds both
-  possession lines itself, over its own keys and the staged material, and refuses
-  when the machine key is not the one this computer's vault holds, or when the
-  fingerprint or metadata hash it recomputes differs. It records the account and
-  challenge it signed for before replying.
+  the same on every retry until a join is adopted or cancelled. It refuses when
+  this computer already has a credential, when a join is already waiting (with
+  `detail.enrollment_id`), and when the vault holds no key under that id, so `ck
+  account` calls it before the sign-in page opens.
+- `callosum.join_proofs` takes exactly `{"machine_key_id","account","flow_id",
+  "challenge_id","nonce","expires_at_ms","server_eph_x25519_pubkey",
+  "pair_approval_fingerprint","metadata_sha256","machine_ed25519_pubkey_hex",
+  "name"}` and replies `{"device_ed25519_sig_hex","device_x25519_proof_hex"}`.
+  Callosum builds both possession lines itself, over its own keys and the staged
+  material, and refuses when the machine key id is not the one material was staged
+  for, when the machine key is not the one the vault holds under it, or when the
+  fingerprint or metadata hash it recomputes differs. Before replying it records
+  the challenge, account, machine key and name it signed for. It keeps the last
+  four, so a registration whose reply was lost stays adoptable after a retry with
+  a new challenge.
 - `callosum.join_adopt` takes exactly `{"status","enrollment",
   "device_enrollment_token","challenge_id"}`: the registration reply without the
   machine token, plus the challenge id. It accepts only a `pair` view of this
-  computer's own keys for the account, challenge and machine key its proofs were
-  made for, saves it durably as this computer's pending enrollment, and replies
-  `{"enrollment_id","already_saved"}`. Adopting the same enrollment again replies
-  `already_saved: true`.
+  computer's own keys and platform whose account, machine key and name match what
+  its proofs for that challenge signed for, and only while this computer has no
+  credential. It saves the view durably as this computer's pending enrollment and
+  replies `{"enrollment_id","already_saved"}`. Adopting the same enrollment again
+  replies `already_saved: true`; a different enrollment under that id is refused.
 - `callosum.join_status` takes `{}` and runs one status round of the saved join,
-  collecting and installing the credential once it is approved. It replies
-  `{"state":"none"}`, `{"state":"pending","enrollment_id"}` or
-  `{"state":"active"}`. A join that ended (cancelled, refused or expired) is
-  `fed_join_refused`. Nothing else polls a saved join, so `ck account` calls this
-  each time it checks its own half.
+  collecting and installing the credential once its view is `active`. A pair's
+  view reports `access_ready` only once both halves are in, so this half does not
+  wait for it. It replies `{"state":"pending","enrollment_id"}` or
+  `{"state":"active","enrollment_id","account"}`, and with no join saved, how the
+  last join ended: `active` again, or `fed_join_refused` with
+  `detail.enrollment_id` for a join that ended (cancelled, refused or expired);
+  `{"state":"none"}` when no join has run since the last `join_material`. A cloud
+  that does not answer is `fed_target_unavailable`, with the join kept. Nothing
+  else polls a saved join, so `ck account` calls this each time it checks its own
+  half.
+- `callosum.join_cancel` takes `{}` and stops the join. Before adopt it forgets
+  the attempt and discards the staged push-seal key; after adopt it withdraws the
+  saved join from the cloud, which discards the key with it. It replies
+  `{"cancelled": true}`, or `false` when there was nothing to stop.
 
 ## Local device approvals: `callosum.device_approvals_read`, `callosum.device_approvals_watch`, `callosum.device_approval_answer`
 
@@ -1198,12 +1222,15 @@ keys. It replies `{"approvals":[...]}`. A computer that has never enrolled repli
 Missing credentials for a previously enrolled computer still report a failure.
 Each card has `kind` (`join` for an
 enrollment, including replacement, or `removal`), `id`, `device_name`, `platform`,
-`fingerprint`, `created_at_ms`, `automatic_hold`, and
+`created_at_ms`, `automatic_hold`, and
 either `activate_after_ms` or `execute_after_ms`. Removal cards also carry
-`code` (12 ASCII digits). Join cards carry no `code` field: the person
+`fingerprint` and `code` (12 ASCII digits). Join cards carry neither: the person
 approving a join must prove they compared against the code shown on the
 joining device itself, and displaying it here would let them copy it without
-comparing, so the retype would prove nothing. This is the same rule as QR
+comparing, so the retype would prove nothing. The fingerprint is left out too,
+because the code is derived from it: any local program reading the card could
+compute the code and answer without a person comparing. A client recognises its
+own join by `id`. This is the same rule as QR
 pairing, where this computer never displays the pairing confirmation words. A
 client must ask for the code shown on the joining device and must never display
 a code for a join.
