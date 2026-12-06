@@ -432,7 +432,12 @@ async fn assert_remote_pair_vault_hold(exposed: bool, release: bool) {
             .iter()
             .all(|module| module["module_id"] != "claustrum"));
     } else {
-        assert!(held_modules.is_empty());
+        assert_eq!(held_modules.len(), 1);
+        assert_eq!(held_modules[0]["module_id"], "callosum");
+        assert_eq!(
+            held_modules[0]["management"]["operations"],
+            serde_json::json!([{"name": "callosum.own_declared_operations_read", "kind": "query"}])
+        );
     }
     tokio::time::timeout(
         Duration::from_secs(30),

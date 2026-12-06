@@ -702,7 +702,7 @@ pub(crate) fn device_class_identity(
 
 /// The deduplication key of the last catalog snapshot a session sent; see
 /// `PeerSession::sent_catalog_key`.
-pub(super) type SentCatalogKey = ((u64, u64, u64), bool, bool, bool);
+pub(super) type SentCatalogKey = ((u64, u64, u64), bool, bool, bool, bool);
 
 pub(super) fn peer_bind_identity(
     peer: &Peer,
@@ -1856,6 +1856,7 @@ impl PeerSession {
         }
         #[cfg(test)]
         self.snapshot_build_attempts.fetch_add(1, Ordering::Relaxed);
+        let (_, offer_consent_key, hold_phone_vault, _, offer_own_declared) = catalog_key;
         let class = authority.device_class;
         let mut static_expose: Vec<_> = authority
             .static_expose
@@ -1873,7 +1874,7 @@ impl PeerSession {
                         return false;
                     }
                     if fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&operation.as_str()) {
-                        class == Some(DeviceClass::Phone) && !catalog_key.2
+                        class == Some(DeviceClass::Phone) && !hold_phone_vault
                     } else {
                         !fed_core::profile::CONSUMED_SERVICES.contains(&module.as_str())
                             || class == Some(DeviceClass::Computer)
@@ -1895,7 +1896,7 @@ impl PeerSession {
                 *org_grant = device_access::filtered_profile(org_grant, enabled);
                 // Pending pairing approval can hold back vault access even
                 // when the operator's saved choices allow it.
-                if catalog_key.2 {
+                if hold_phone_vault {
                     org_grant.retain(|entry| {
                         !matches!(entry, ExposeEntry::Operation { operation, .. }
                         if fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&operation.as_str()))
@@ -1944,7 +1945,7 @@ impl PeerSession {
                 });
             crate::consent_key::add_management_operations(&mut body_value, version, rows);
         }
-        if catalog_key.1 {
+        if offer_consent_key || offer_own_declared {
             let version = local
                 .modules
                 .iter()
@@ -1952,12 +1953,16 @@ impl PeerSession {
                 .map_or(env!("CARGO_PKG_VERSION"), |module| {
                     module.module_version.as_str()
                 });
-            crate::consent_key::add_to_snapshot(&mut body_value, version);
-            declared_operations::add_to_snapshot(
-                &mut body_value,
-                version,
-                self.negotiated.peer_supports_subscriptions(),
-            );
+            if offer_consent_key {
+                crate::consent_key::add_to_snapshot(&mut body_value, version);
+            }
+            if offer_own_declared {
+                declared_operations::add_to_snapshot(
+                    &mut body_value,
+                    version,
+                    self.negotiated.peer_supports_subscriptions(),
+                );
+            }
         }
         let full_body =
             serde_json::to_vec(&body_value).expect("snapshot serialization cannot fail");
@@ -2059,10 +2064,9 @@ impl PeerSession {
             != catalog_key
     }
 
-    /// What a sent snapshot depended on: the authority's catalog key, and
-    /// whether this session is offered the built-in release phone operations.
-    /// The second part changes within a session when its release-build
-    /// proof verifies, so it is part of the deduplication key.
+    /// A verified App Attest assertion can add consent-key registration and
+    /// status to a live catalog. The own-declared read and watch do not depend
+    /// on that assertion, so their offer is tracked separately.
     async fn sent_catalog_key(
         &self,
         authority: &DispatchAuthoritySnapshot,
@@ -2080,14 +2084,16 @@ impl PeerSession {
         } else {
             false
         };
+        let verified_management =
+            authority.effective_verified && self.negotiated.peer_supports_mgmt();
         (
             authority.catalog_key(local_generation),
-            authority.device_class == Some(DeviceClass::Phone)
-                && authority.effective_verified
-                && self.release_build.load(Ordering::Acquire)
-                && self.negotiated.peer_supports_mgmt(),
+            verified_management
+                && authority.device_class == Some(DeviceClass::Phone)
+                && self.release_build.load(Ordering::Acquire),
             held,
             authority.declared_grants.is_some(),
+            verified_management && declared_operations::class_admits_read(authority.device_class),
         )
     }
 

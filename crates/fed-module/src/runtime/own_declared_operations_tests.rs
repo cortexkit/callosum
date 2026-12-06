@@ -794,6 +794,38 @@ async fn empty_operations(class: DeviceClass, release: bool, file: &str) {
     p.finish(file).await;
 }
 
+async fn assert_unproven_catalog_offers_own_declared_operations(class: DeviceClass) {
+    let mut peer = SwitchPeer::new(class, false).await;
+    let frame = peer.harness.next_peer_catalog_frame().await;
+    assert!(matches!(frame.header, FedHeader::Catalog { .. }));
+    let snapshot: Value = serde_json::from_slice(&frame.body).unwrap();
+    let offered = snapshot["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|module| module["module_id"] == "callosum")
+        .map(|module| &module["management"]["operations"]);
+    assert_eq!(
+        offered,
+        Some(&json!([
+            {"name": READ, "kind": "query"},
+            {"name": WATCH, "kind": "query", "delivery": "watch"},
+        ])),
+        "{class:?} should discover only the two own-declared operations on callosum"
+    );
+    peer.close().await;
+}
+
+#[tokio::test]
+async fn own_declared_operations_catalog_offers_simulator_read_and_watch() {
+    assert_unproven_catalog_offers_own_declared_operations(DeviceClass::Sim).await;
+}
+
+#[tokio::test]
+async fn own_declared_operations_catalog_offers_unproven_phone_read_and_watch() {
+    assert_unproven_catalog_offers_own_declared_operations(DeviceClass::Phone).await;
+}
+
 #[tokio::test]
 async fn own_declared_operations_unproven_phone_gets_no_rows() {
     empty_operations(DeviceClass::Phone, false, "unproven-phone").await;

@@ -289,7 +289,13 @@ async fn a_late_verified_assertion_resends_the_catalog_with_consent_key_and_swit
     };
     let mut last_sent = None;
     session.send_snapshot(&local, &mut last_sent).await;
-    assert_eq!(operations(harness.next_peer_catalog_frame().await), None);
+    assert_eq!(
+        operations(harness.next_peer_catalog_frame().await),
+        Some(serde_json::json!([
+            {"name": "callosum.own_declared_operations_read", "kind": "query"},
+            {"name": "callosum.own_declared_operations_watch", "kind": "query", "delivery": "watch"},
+        ]))
+    );
 
     let admission = Arc::clone(&session.link.admission);
     let woken = admission.catalog_authority_changed.notified();
