@@ -1205,7 +1205,8 @@ another sign-in over the join.
   `{"state":"none"}` when no join has run since the last `join_material`. A cloud
   that does not answer is `fed_target_unavailable`, with the join kept. Nothing
   else polls a saved join, so `ck account` calls this each time it checks its own
-  half.
+  half. While the daemon is running, a call before the saved join's poll delay
+  elapses answers `pending` without another cloud request.
 - `callosum.join_cancel` takes `{}` and stops the join. Before adopt it forgets
   the attempt and discards the staged push-seal key; after adopt it withdraws the
   saved join from the cloud, which discards the key with it. It replies

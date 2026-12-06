@@ -1044,6 +1044,11 @@ impl EnrollmentClient {
                 }
                 other => other?,
             };
+        let retry = if pending.enrollment.is_computer_pair() {
+            reply.retry.max(reply.value.retry_after_s)
+        } else {
+            reply.retry
+        };
         let view = reply.value.enrollment;
         if view.account != pending.enrollment.account
             || view.enrollment_id != pending.enrollment.enrollment_id
@@ -1054,7 +1059,7 @@ impl EnrollmentClient {
         }
         pending.enrollment = view;
         self.owner_matches(pending)?;
-        Ok(reply.retry)
+        Ok(retry)
     }
 
     async fn poll_once(

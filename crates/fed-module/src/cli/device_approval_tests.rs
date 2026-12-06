@@ -2791,6 +2791,9 @@ mod join_flow {
             call(&h, STATUS, json!({})).await.unwrap(),
             json!({"state":"pending","enrollment_id":ID})
         );
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(90)).await;
+        tokio::time::resume();
         assert_eq!(
             call(&h, STATUS, json!({})).await.unwrap(),
             json!({"state":"active","enrollment_id":ID,"account":ACCOUNT})
@@ -3158,6 +3161,36 @@ mod join_flow {
             call(&h, STATUS, json!({})).await.unwrap_err().0,
             "fed_target_unavailable"
         );
+    }
+
+    #[tokio::test]
+    async fn join_status_respects_the_cloud_retry_floor() {
+        let machine = ed25519_hex(6);
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        for (status_code, refusal) in [(429, "rate_limited"), (503, "activation_pending")] {
+            let server = Server::new(vec![
+                Step::get(&path(""), json!({}))
+                    .refusal(status_code, refusal)
+                    .retry(600),
+                Step::get(
+                    &path(""),
+                    status(&pair_view(&device, &machine, "cancelled")),
+                ),
+            ]);
+            let h = harness_with_device(&server.url, Some(machine.clone()), device.clone());
+            seed_pending(&h, &machine);
+            for _ in 0..2 {
+                assert_eq!(
+                    call(&h, STATUS, json!({})).await.unwrap(),
+                    json!({"state":"pending", "enrollment_id": ID})
+                );
+            }
+            tokio::time::pause();
+            tokio::time::advance(std::time::Duration::from_secs(600)).await;
+            tokio::time::resume();
+            assert_eq!(call(&h, STATUS, json!({})).await.unwrap_err().0, REFUSED);
+            assert_eq!(server.finish(), 2);
+        }
     }
 
     /// A cancelled join is reported as ended, also on the next call after its record is

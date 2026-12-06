@@ -25,7 +25,7 @@
 //! started, an ordinary enroll or login is refused until it ends, so the join cannot install
 //! over another sign-in.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use cortexkit_fed_client::enrollment::{
     EnrollmentError, EnrollmentOutcome, EnrollmentStore, PairJoinState, PendingEnrollment,
@@ -71,6 +71,12 @@ pub(crate) const RESULT_FIELD: &str = "pair_join_result";
 /// challenge when a registration reply is lost, so an earlier registration may be the one
 /// the service accepted; each stays adoptable until it falls off this list.
 const SIGNED_KEPT: usize = 4;
+
+pub(crate) struct PollFloor {
+    enrollment_id: String,
+    since: tokio::time::Instant,
+    delay: Duration,
+}
 
 /// Refused: the step cannot succeed with this input or in this state.
 pub const REFUSED: &str = "fed_join_refused";
@@ -597,6 +603,7 @@ async fn adopt(context: &Arc<Context>, params: AdoptParams) -> Result<Value, Joi
 async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
     let client = client(context);
     let Some(saved) = client.saved_pending().await.map_err(unavailable)? else {
+        *crate::lock_poison::lock(&context.join_poll_floor) = None;
         // No join is waiting: answer for the last join that ended, and only for it.
         let context_for_store = Arc::clone(context);
         let ended = blocking("read join result", move || {
@@ -641,6 +648,15 @@ async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
         ));
     }
     let enrollment_id = saved.enrollment.enrollment_id.clone();
+    {
+        let mut floor = crate::lock_poison::lock(&context.join_poll_floor);
+        if floor.as_ref().is_some_and(|floor| {
+            floor.enrollment_id == enrollment_id && floor.since.elapsed() < floor.delay
+        }) {
+            return Ok(json!({"state": "pending", "enrollment_id": enrollment_id}));
+        }
+        *floor = None;
+    }
     match client.poll(None, 0).await {
         Ok(Some(EnrollmentOutcome::Active { .. })) => Ok(
             json!({"state": "active", "enrollment_id": enrollment_id, "account": saved.enrollment.account}),
@@ -652,7 +668,14 @@ async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
         })) if poll_errors > 0 => Err(unavailable(format!(
             "the cloud did not answer; check again in {retry_after_s} s"
         ))),
-        Ok(Some(EnrollmentOutcome::Pending { .. })) => {
+        Ok(Some(EnrollmentOutcome::Pending { retry_after_s, .. })) => {
+            // Use an elapsed time so a clock correction or very large delay
+            // cannot shorten the cloud's retry floor.
+            *crate::lock_poison::lock(&context.join_poll_floor) = Some(PollFloor {
+                enrollment_id: enrollment_id.clone(),
+                since: tokio::time::Instant::now(),
+                delay: Duration::from_secs(retry_after_s),
+            });
             Ok(json!({"state": "pending", "enrollment_id": enrollment_id}))
         }
         // The writer lock is held since the record above was read, so it can't have
