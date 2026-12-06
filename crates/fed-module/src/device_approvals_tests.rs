@@ -430,6 +430,43 @@ async fn join_cancel_takes_no_code_while_join_approve_requires_it() {
     assert!(backend.writes.lock().unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn stale_pair_card_revision_is_refused_before_any_answer() {
+    let pair = pair_row();
+    let Pending::Join(view) = &pair else {
+        unreachable!()
+    };
+    for (revision, succeeds) in [("9999", false), (view.state_version.as_str(), true)] {
+        let backend = Fixture {
+            extra: vec![pair.clone()],
+            ..Fixture::default()
+        };
+        let mut answer = pair_request(&pair, false);
+        answer["params"]["revision"] = json!(revision);
+        let result = outcome(
+            answer_with(
+                Some(&backend),
+                Some(&Principal::Direct),
+                &answer,
+                |_| async { panic!("cancellation must not prompt") },
+                std::future::pending(),
+            )
+            .await,
+        );
+        assert_eq!(backend.reads.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.writes.lock().unwrap().len(), usize::from(succeeds));
+        if succeeds {
+            assert!(result.get("reply").is_some());
+        } else {
+            assert_eq!(result["error"]["code"], "fed_bad_request");
+            assert!(result["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("refresh"));
+        }
+    }
+}
+
 async fn vectors() -> Value {
     let direct = Principal::Direct;
     let module = Principal::Reserved {
@@ -546,7 +583,16 @@ async fn vectors() -> Value {
     ] {
         cases.push(vector_case(id, &direct, value, false, extra).await);
     }
-    json!({"version":"device-approval-ops-v1","clock_ms":NOW,"cases":cases})
+    let revision = pair.card().ok().unwrap()["revision"].clone();
+    for (id, revision) in [
+        ("pair_approve_matching_revision", revision),
+        ("pair_approve_stale_revision", json!("9999")),
+    ] {
+        let mut answer = pair_request(&pair, true);
+        answer["params"]["revision"] = revision;
+        cases.push(vector_case(id, &direct, answer, false, vec![pair.clone()]).await);
+    }
+    json!({"version":"device-approval-ops-v1.4","clock_ms":NOW,"cases":cases})
 }
 
 async fn vector_case(
@@ -606,7 +652,7 @@ async fn vectors_match_production() {
     expected.push('\n');
     if std::env::var_os("UPDATE_DEVICE_APPROVAL_VECTORS").is_some() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/device-approval-ops-v1");
+            .join("../../test-vectors/device-approval-ops-v1.4");
         std::fs::write(root.join("cases.json"), &expected).unwrap();
         let mut sums = String::new();
         for name in ["README.md", "cases.json"] {
@@ -618,7 +664,7 @@ async fn vectors_match_production() {
     }
     assert_eq!(
         expected,
-        include_str!("../../../test-vectors/device-approval-ops-v1/cases.json")
+        include_str!("../../../test-vectors/device-approval-ops-v1.4/cases.json")
     );
     let cases = vectors().await;
     let cases = cases["cases"].as_array().unwrap();
@@ -690,8 +736,13 @@ async fn vectors_match_production() {
 }
 #[test]
 fn vector_checksums() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/device-approval-ops-v1");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors");
+    for version in ["device-approval-ops-v1", "device-approval-ops-v1.4"] {
+        assert_vector_checksums(&root.join(version));
+    }
+}
+
+fn assert_vector_checksums(root: &std::path::Path) {
     let manifest = std::fs::read_to_string(root.join("SHA256SUMS")).unwrap();
     let mut listed = Vec::new();
     for line in manifest.lines() {

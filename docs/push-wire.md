@@ -1227,7 +1227,7 @@ keys. It replies `{"approvals":[...]}`. A computer that has never enrolled repli
 Missing credentials for a previously enrolled computer still report a failure.
 Each card has `kind` (`join` for an
 enrollment, including replacement, or `removal`), `id`, `device_name`, `platform`,
-`created_at_ms`, `automatic_hold`, and
+`revision` (the non-secret canonical decimal view version), `created_at_ms`, `automatic_hold`, and
 either `activate_after_ms` or `execute_after_ms`. Removal cards also carry
 `fingerprint` and `code` (12 ASCII digits). Join cards carry neither: the person
 approving a join must prove they compared against the code shown on the
@@ -1280,10 +1280,16 @@ backoff from five seconds up to one minute, and a new subscriber requests a
 read unless one is already in flight. It does not invent an empty list.
 Cancellation, route teardown, module draining or process shutdown
 ends the watch with `StreamEnd`. Production-generated notice sequences for both
-local inventory watches are in `test-vectors/local-management-watches-v1/`.
+local inventory watches are in `test-vectors/local-management-watches-v3/`.
 
 `callosum.device_approval_answer` is a mutation taking
-`{"kind":"join"|"removal","id":"<ULID>","decision":"approve"|"cancel","code":"<12 digits>"}`.
+`{"kind":"join"|"removal","id":"<ULID>","decision":"approve"|"cancel","code":"<12 digits>","revision":"<decimal>"}`.
+Use the card's [canonical uppercase ULID](rdv-wire.md#36-approval-before-a-new-computer-gets-access)
+as `id`.
+The optional `revision` is the value from the card the person answered. When
+present it must match the freshly fetched card, or the daemon returns
+`fed_bad_request` and asks the caller to refresh before any prompt or action
+proof. The CLI always sends it; older desktop clients can omit it.
 `code` is required for a join approve and for both removal decisions, and
 optional for a join cancel: the joins worth cancelling are the ones the person
 did not start, whose screen they cannot see, and cancel only refuses entry, so
@@ -2160,7 +2166,7 @@ every 10 seconds on the blocking pool, rereading only when that revision moves.
 This local backstop makes no cloud request and stops when the watch closes.
 Store errors use the read's typed refusal. Cancellation, route teardown, module
 draining and process shutdown end the watch with `StreamEnd`. Notice sequences
-are pinned in `test-vectors/local-management-watches-v2/`.
+are pinned in `test-vectors/local-management-watches-v3/`.
 
 `callosum.unpair` (mutate) takes `{"fingerprint": <32 lowercase hex>}` and
 replies `{}`. It removes that peer's entry from the live profile, written

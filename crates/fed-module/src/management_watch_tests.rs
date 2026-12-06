@@ -834,14 +834,14 @@ async fn published_management_watch_vectors_match_production() {
     shutdown.cancel();
     settle().await;
 
-    let cases = json!({"version":2,"cases":[
+    let cases = json!({"version":3,"cases":[
         {"id":"pairing_candidates_watch_registry_change","caller":"direct","request":{"method":crate::PAIRING_CANDIDATES_WATCH_OPERATION,"params":{}},"notices":[candidates_first,candidates_changed]},
         {"id":"device_approvals_watch_resolved","caller":"direct","request":{"method":device_approvals::WATCH,"params":{}},"notices":[approvals_first,approvals_changed]}
     ]});
     let mut bytes = serde_json::to_vec_pretty(&cases).unwrap();
     bytes.push(b'\n');
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/local-management-watches-v2");
+        .join("../../test-vectors/local-management-watches-v3");
     let sums = format!(
         "{:x}  README.md\n{:x}  cases.json\n",
         Sha256::digest(std::fs::read(dir.join("README.md")).unwrap()),

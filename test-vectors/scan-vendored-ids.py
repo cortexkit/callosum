@@ -1090,6 +1090,11 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated device-approval management operations v1.3)",
         "source_path": "crates/fed-module/src/device_approvals_tests.rs",
     },
+    "test-vectors/device-approval-ops-v1.4/cases.json": {
+        "sha256": "fb8823e291df25cdeb326f43eb378431e10a6ba22d8ff76bd4b6eba8262fb5fc",
+        "source_repo": "callosum (production-generated device-approval management operations v1.4)",
+        "source_path": "crates/fed-module/src/device_approvals_tests.rs",
+    },
     "test-vectors/declared-operations-v1/cases.json": {
         "sha256": "c71afaa924f388eb5ad9c05b6c297f5852b389df4f4e689ce435eec0b96d9369",
         "source_repo": "callosum (production-generated declared operation switches v1)",
@@ -1137,6 +1142,11 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/local-management-watches-v2/cases.json": {
         "sha256": "0969ed67d920bb5536ade4be61c0d02f674b24a137476b48c95fd0e746e6d274",
         "source_repo": "callosum (production-generated local management watch sequences v2.1)",
+        "source_path": "crates/fed-module/src/management_watch_tests.rs",
+    },
+    "test-vectors/local-management-watches-v3/cases.json": {
+        "sha256": "b5bd9d42ac504572fe37ebf7483ecb00d147ac9e76f20673a3083692a4fc7907",
+        "source_repo": "callosum (production-generated local management watch sequences v3)",
         "source_path": "crates/fed-module/src/management_watch_tests.rs",
     },
     **{

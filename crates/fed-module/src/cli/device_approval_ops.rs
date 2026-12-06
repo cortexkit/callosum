@@ -69,6 +69,12 @@ async fn execute(
             "pending approval not found or ambiguous; refresh devices list and specify its kind",
         ));
     };
+    let revision = card["revision"].as_str().ok_or_else(|| {
+        CliError::new(
+            EXIT_FAILURE,
+            "approval card has no revision; refresh device approvals",
+        )
+    })?;
     writeln!(
         output,
         "{}",
@@ -99,7 +105,7 @@ async fn execute(
         let reply = ops
             .call(
                 crate::device_approvals::ANSWER,
-                json!({"kind":card["kind"], "id":card["id"], "decision":decision}),
+                json!({"kind":card["kind"], "id":card["id"], "decision":decision, "revision":revision}),
             )
             .await
             .map_err(ops_error)?;
@@ -155,7 +161,7 @@ async fn execute(
     let reply = ops
         .call(
             crate::device_approvals::ANSWER,
-            json!({"kind":card["kind"], "id":card["id"], "decision":decision, "code":typed}),
+            json!({"kind":card["kind"], "id":card["id"], "decision":decision, "code":typed, "revision":revision}),
         )
         .await
         .map_err(ops_error)?;
@@ -193,7 +199,7 @@ mod tests {
         async fn call(&self, method: &str, params: Value) -> Result<Value, (String, String)> {
             self.calls.lock().unwrap().push((method.into(), params));
             Ok(
-                json!({"approvals":[{"id":ID,"kind":"removal","code":"123456789012","device_name":"Old computer","platform":"linux"}]}),
+                json!({"approvals":[{"id":ID,"kind":"removal","code":"123456789012","device_name":"Old computer","platform":"linux","revision":"7"}]}),
             )
         }
         async fn watch(
@@ -223,7 +229,7 @@ mod tests {
                     calls[1],
                     (
                         crate::device_approvals::ANSWER.into(),
-                        json!({"kind":"removal","id":ID,"decision":action,"code":"123456789012"})
+                        json!({"kind":"removal","id":ID,"decision":action,"code":"123456789012","revision":"7"})
                     )
                 );
             }
@@ -254,7 +260,7 @@ mod tests {
             async fn call(&self, method: &str, params: Value) -> Result<Value, (String, String)> {
                 self.calls.lock().unwrap().push((method.into(), params));
                 Ok(
-                    json!({"approvals":[{"id":JOIN_ID,"kind":"join","device_name":"Office computer","platform":"macos"}]}),
+                    json!({"approvals":[{"id":JOIN_ID,"kind":"join","device_name":"Office computer","platform":"macos","revision":"5"}]}),
                 )
             }
             async fn watch(
@@ -293,7 +299,7 @@ mod tests {
             calls[1],
             (
                 crate::device_approvals::ANSWER.into(),
-                json!({"kind":"join","id":JOIN_ID,"decision":"approve","code":"123456789012"})
+                json!({"kind":"join","id":JOIN_ID,"decision":"approve","code":"123456789012","revision":"5"})
             )
         );
     }
@@ -306,7 +312,7 @@ mod tests {
             async fn call(&self, method: &str, params: Value) -> Result<Value, (String, String)> {
                 self.calls.lock().unwrap().push((method.into(), params));
                 Ok(
-                    json!({"approvals":[{"id":JOIN_ID,"kind":"join","device_name":"Office computer","platform":"macos"}]}),
+                    json!({"approvals":[{"id":JOIN_ID,"kind":"join","device_name":"Office computer","platform":"macos","revision":"3"}]}),
                 )
             }
             async fn watch(
@@ -341,7 +347,7 @@ mod tests {
                 calls[1],
                 (
                     crate::device_approvals::ANSWER.into(),
-                    json!({"kind":"join","id":JOIN_ID,"decision":"cancel"})
+                    json!({"kind":"join","id":JOIN_ID,"decision":"cancel","revision":"3"})
                 )
             );
         }
