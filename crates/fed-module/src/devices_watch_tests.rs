@@ -30,6 +30,60 @@ fn fixture_with_phone(tag: &str) -> (InventoryFixture, PublicKey) {
     (fixture, peer)
 }
 
+fn count_approval_queries(fixture: &InventoryFixture) -> Arc<std::sync::atomic::AtomicUsize> {
+    use rusqlite::hooks::{AuthAction, Authorization};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let queries = Arc::new(AtomicUsize::new(0));
+    fixture
+        .shared
+        .store
+        .observe_sql_for_test({
+            let queries = Arc::clone(&queries);
+            move |ctx| {
+                if matches!(
+                    ctx.action,
+                    AuthAction::Read {
+                        table_name: "peer_sharing",
+                        column_name: "approval_kind"
+                    }
+                ) {
+                    queries.fetch_add(1, Ordering::Relaxed);
+                }
+                Authorization::Allow
+            }
+        })
+        .unwrap();
+    queries
+}
+
+#[test]
+fn devices_inventory_skips_approval_reads_without_declarations() {
+    let (fixture, _) = fixture_with_phone("inventory-without-sharing");
+    let queries = count_approval_queries(&fixture);
+    let body = fixture.runtime.devices_read().unwrap();
+    assert_eq!(body["devices"][0]["shares"], json!([]));
+    assert_eq!(queries.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+#[test]
+fn devices_inventory_batches_eligible_switches_in_one_query() {
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let fixture = crate::sharing::tests::setup(peer);
+    let other = DeviceKeypair::generate().unwrap().public();
+    let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+    entry.device_class = Some(DeviceClass::Computer);
+    fixture.runtime.publish_roster_entry_startup(other, entry);
+    let queries = count_approval_queries(&fixture);
+    let body = fixture.runtime.devices_read().unwrap();
+    let devices = body["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 2);
+    for row in devices {
+        assert_eq!(row["shares"][0]["module"], "claustrum");
+        assert_eq!(row["shares"][0]["enabled"], false);
+    }
+    assert_eq!(queries.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
 /// Run the production watch for `caller` on its own task. Notices arrive on
 /// the returned channel; cancelling the token stands in for the request's
 /// cancellation.
