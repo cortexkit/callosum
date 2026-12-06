@@ -2548,8 +2548,16 @@ mod join_flow {
     }
 
     fn harness(url: &str, machine: Option<String>) -> Harness {
+        harness_with_device(url, machine, Arc::new(DeviceKeypair::generate().unwrap()))
+    }
+
+    fn harness_with_device(
+        url: &str,
+        machine: Option<String>,
+        device: Arc<DeviceKeypair>,
+    ) -> Harness {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let dir = Dir::new();
-        let device = Arc::new(DeviceKeypair::generate().unwrap());
         let source = dir.source_with(device.clone());
         let context = crate::secret_ops::Context::new(
             source.clone(),
@@ -2821,6 +2829,95 @@ mod join_flow {
             secrets: h.context.secrets.clone(),
             device_key_path: h.context.device_key_path.clone(),
         }
+    }
+
+    fn seed_pending(h: &Harness, machine: &str) -> PendingEnrollment {
+        use cortexkit_fed_client::enrollment::{EnrollmentStore, PushSealProvider};
+
+        let pending = PendingEnrollment {
+            enrollment: pair_view(&h.device, machine, "pending"),
+            enrollment_token: "enrollment-secret".into(),
+            enrollment_token_issued_at_ms: None,
+            control_url: h.context.control_url.clone(),
+            push_seal_pubkey_hex: Some(push(h).stage().unwrap().to_hex()),
+        };
+        h.context
+            .secrets
+            .write_pending(&serde_json::to_vec(&pending).unwrap())
+            .unwrap();
+        pending
+    }
+
+    #[tokio::test]
+    async fn join_recovers_the_active_result_with_its_credential() {
+        use cortexkit_fed_client::enrollment::EnrollmentStore;
+
+        let machine = ed25519_hex(6);
+        for recover_before_status in [false, true] {
+            let h = harness("http://127.0.0.1:9", Some(machine.clone()));
+            let pending = seed_pending(&h, &machine);
+            let source = &h.context.secrets;
+            let token = format!(
+                "{}.seal",
+                URL_SAFE_NO_PAD.encode(
+                    serde_json::to_vec(&json!({"account_id": ACCOUNT,
+                        "x25519_pubkey_hex": h.device.public().to_hex()}))
+                    .unwrap()
+                )
+            );
+            source
+                .write_transition(
+                    &serde_json::to_vec(&json!({
+                        "credential": {"device_token": token,
+                            "account_signing_key": active().account_signing_key},
+                        "pending_enrollment_id": ID,
+                        "push_seal_pubkey_hex": pending.push_seal_pubkey_hex,
+                        "previous_push_seal_pubkey_hex": null,
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+            if recover_before_status {
+                crate::cli::enrollment::client(source.clone(), &h.context.device_key_path)
+                    .recover()
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                call(&h, STATUS, json!({})).await.unwrap(),
+                json!({"state":"active","enrollment_id": ID,"account": ACCOUNT})
+            );
+            assert_eq!(source.token().as_deref(), Ok(token.as_str()));
+            assert!(source.read_pending().unwrap().is_none());
+            assert!(source.read_transition().unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn join_recovers_an_interrupted_terminal_cleanup() {
+        use cortexkit_fed_client::enrollment::{EnrollmentStore, PushSealProvider};
+
+        let machine = ed25519_hex(6);
+        let h = harness("http://127.0.0.1:9", Some(machine.clone()));
+        let pending = seed_pending(&h, &machine);
+        let source = &h.context.secrets;
+        source
+            .store()
+            .set_enrollment_field(
+                "pair_join_result",
+                &json!({
+                    "state":"ended", "enrollment_id":ID, "account":ACCOUNT, "reason":"cancelled"
+                }),
+            )
+            .unwrap();
+        let (code, refusal) = call(&h, STATUS, json!({})).await.unwrap_err();
+        assert_eq!(code, REFUSED);
+        assert_eq!(refusal["detail"]["enrollment_id"], ID);
+        assert!(source.read_pending().unwrap().is_none());
+        assert!(push(&h)
+            .find_staged(pending.push_seal_pubkey_hex.as_deref().unwrap())
+            .unwrap()
+            .is_none());
     }
 
     /// The join owns the next sign-in: an ordinary login or enroll meanwhile would be

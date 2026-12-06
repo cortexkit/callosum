@@ -28,8 +28,8 @@
 use std::sync::Arc;
 
 use cortexkit_fed_client::enrollment::{
-    EnrollmentError, EnrollmentOutcome, EnrollmentStore, PendingEnrollment, PushSealProvider,
-    TerminalReason,
+    EnrollmentError, EnrollmentOutcome, EnrollmentStore, PairJoinResult, PairJoinState,
+    PendingEnrollment, PushSealProvider, TerminalReason,
 };
 use fed_core::rdv::{
     approval_wire::EnrollmentView,
@@ -61,11 +61,11 @@ const MACHINE_KEY_PREFIX: &str = "signing:ck-account-machine:";
 
 /// Kept in the enrollment state table: the staged push-seal key, and once proofs were made,
 /// what they were made for.
-const ATTEMPT_FIELD: &str = "pair_join_attempt";
+pub(crate) const ATTEMPT_FIELD: &str = "pair_join_attempt";
 
 /// Kept in the enrollment state table: how the last join ended, so `status` answers for
 /// that join after its pending record is gone, and only for it.
-const RESULT_FIELD: &str = "pair_join_result";
+pub(crate) const RESULT_FIELD: &str = "pair_join_result";
 
 /// How many signed registrations an attempt remembers. `ck account` asks for a fresh
 /// challenge when a registration reply is lost, so an earlier registration may be the one
@@ -95,17 +95,6 @@ struct Signed {
     account: String,
     machine_ed25519_pubkey_hex: String,
     name: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct JoinResult {
-    enrollment_id: String,
-    account: String,
-    /// `active`, or `ended` with the reason it ended.
-    state: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    reason: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -404,7 +393,7 @@ async fn material(context: &Arc<Context>, params: MaterialParams) -> Result<Valu
         };
         write_attempt(&context, Some(&attempt))?;
         // A new join: what an earlier one ended with no longer answers `status`.
-        write_field::<JoinResult>(&context, RESULT_FIELD, None)?;
+        write_field::<PairJoinResult>(&context, RESULT_FIELD, None)?;
         Ok(attempt.push_seal_pubkey_hex)
     })
     .await?;
@@ -597,11 +586,14 @@ async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
         // No join is waiting: answer for the last join that ended, and only for it.
         let context_for_store = Arc::clone(context);
         let ended = blocking("read join result", move || {
-            read_field::<JoinResult>(&context_for_store, RESULT_FIELD)
+            context_for_store
+                .secrets
+                .read_pair_join_result()
+                .map_err(unavailable)
         })
         .await?;
         return match ended {
-            Some(result) if result.state == "active" => Ok(json!({
+            Some(result) if result.state == PairJoinState::Active => Ok(json!({
                 "state": "active",
                 "enrollment_id": result.enrollment_id,
                 "account": result.account,
@@ -622,18 +614,10 @@ async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
         ));
     }
     let enrollment_id = saved.enrollment.enrollment_id.clone();
-    let account = saved.enrollment.account.clone();
-    let record = |state: &str, reason: Option<String>| JoinResult {
-        enrollment_id: enrollment_id.clone(),
-        account: account.clone(),
-        state: state.to_owned(),
-        reason,
-    };
     match client.poll(None, 0).await {
-        Ok(Some(EnrollmentOutcome::Active { .. })) => {
-            save_result(context, record("active", None)).await?;
-            Ok(json!({"state": "active", "enrollment_id": enrollment_id, "account": account}))
-        }
+        Ok(Some(EnrollmentOutcome::Active { .. })) => Ok(
+            json!({"state": "active", "enrollment_id": enrollment_id, "account": saved.enrollment.account}),
+        ),
         Ok(Some(EnrollmentOutcome::Pending {
             poll_errors,
             retry_after_s,
@@ -647,17 +631,10 @@ async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
         // The writer lock is held since the record above was read, so it can't have
         // gone; report it as unavailable rather than guess what happened.
         Ok(None) => Err(unavailable("the join's record changed; check again")),
-        Err(EnrollmentError::Terminal { reason, message }) => {
-            save_result(
-                context,
-                record("ended", Some(terminal_reason(reason).into())),
-            )
-            .await?;
-            Err(JoinError::Refused(
-                message,
-                Some(json!({"enrollment_id": enrollment_id})),
-            ))
-        }
+        Err(EnrollmentError::Terminal { message, .. }) => Err(JoinError::Refused(
+            message,
+            Some(json!({"enrollment_id": enrollment_id})),
+        )),
         Err(
             error @ (EnrollmentError::ActiveCredentialMismatch
             | EnrollmentError::AccountKeyMismatch { .. }),
@@ -667,27 +644,6 @@ async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
         )),
         // Anything else leaves the join saved, so the next round may pass.
         Err(error) => Err(unavailable(error)),
-    }
-}
-
-/// Records how the join ended. Its attempt goes too: `adopt` clears it once the enrollment
-/// is saved, but a crash between those two writes can leave it, and an ended join must not
-/// keep later enrollments refused or keep a key `cancel` would discard.
-async fn save_result(context: &Arc<Context>, result: JoinResult) -> Result<(), JoinError> {
-    let context_for_store = Arc::clone(context);
-    blocking("record join result", move || {
-        write_field(&context_for_store, RESULT_FIELD, Some(&result))?;
-        write_attempt(&context_for_store, None)
-    })
-    .await
-}
-
-fn terminal_reason(reason: TerminalReason) -> &'static str {
-    match reason {
-        TerminalReason::Cancelled | TerminalReason::AlreadyCancelled => "cancelled",
-        TerminalReason::AccountNotActive => "account not active",
-        TerminalReason::NotFound => "not found",
-        _ => "refused",
     }
 }
 
@@ -703,7 +659,7 @@ async fn cancel(context: &Arc<Context>) -> Result<Value, JoinError> {
                 "an ordinary enrollment is waiting on this computer, not a computer join",
             ));
         }
-        match client.withdraw().await {
+        match client.withdraw_pair().await {
             Ok(())
             | Err(EnrollmentError::Terminal {
                 reason: TerminalReason::AlreadyCancelled,
@@ -711,16 +667,6 @@ async fn cancel(context: &Arc<Context>) -> Result<Value, JoinError> {
             }) => {}
             Err(error) => return Err(unavailable(error)),
         }
-        save_result(
-            context,
-            JoinResult {
-                enrollment_id: saved.enrollment.enrollment_id,
-                account: saved.enrollment.account,
-                state: "ended".into(),
-                reason: Some("cancelled".into()),
-            },
-        )
-        .await?;
         stopped = true;
     }
     let context_for_store = Arc::clone(context);
