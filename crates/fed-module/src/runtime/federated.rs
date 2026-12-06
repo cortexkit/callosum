@@ -2063,7 +2063,7 @@ impl FederatedScopes {
                 return Ok(Placement::NeedControl);
             }
             let base = state.bases.get(&peer).ok_or("fed_busy")?;
-            let attributes = base
+            let mut attributes = base
                 .record
                 .attributes
                 .federated
@@ -2072,6 +2072,12 @@ impl FederatedScopes {
                 .with_remote_claim(claim.map(crate::claims::Claim::remote_claim))
                 .with_origin_principal(origin.map(|origin| origin.principal.clone()))
                 .with_project(origin.and_then(|origin| origin.project.clone()));
+            // Every claim scope, whatever its attribution, requires a stamp.
+            // A route opened under it to a target that does not declare
+            // scope-federated/v1 (a replacement registration, say) is then
+            // refused by the daemon at route open, before anything is sent,
+            // instead of running the call without the facts it carries.
+            attributes.stamp_required = true;
             let record = ScopeRecord::new(
                 format!("fed-claim:{}", uuid::Uuid::new_v4()),
                 1,

@@ -1899,8 +1899,12 @@ Receiver order is normative:
 6. A flow/run claim to a provider not declaring `scope-federated/v1` is refused
    `fed_claim_unsupported`, with no ledger row or claim-budget spend. Agent and
    worker claims to such a provider use legacy claimless provider behavior.
-   Declarations come from local `catalog.list` `capabilities.provides`. The daemon
-   also refuses a flow/run bind if the target loses the declaration meanwhile.
+   Declarations come from local `catalog.list` `capabilities.provides`. Every
+   claim scope (agent, worker, run, flow or origin-only) is created
+   `stamp_required`, so the daemon refuses a route opened under it to a target
+   that no longer declares the capability, such as a replacement registration
+   (`federated_stamp_required` at route open, before anything is sent), rather
+   than running the call unstamped.
 7. Find/create the claim scope and install a carrier naming the provider's
    daemon-verified principal, permitting it to open onward routes under this
    scope to Cingulate only, before dispatch. Any placement failure answers

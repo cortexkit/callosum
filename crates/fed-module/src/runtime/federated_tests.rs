@@ -120,7 +120,7 @@ async fn ordinary_claim_scopes_share_budget_and_keep_legacy_fallback() {
                 .find(|scope| scope.record.scope_ref == selected.scope_ref)
                 .unwrap();
             let attributes = record.record.attributes.federated.as_ref().unwrap();
-            assert!(!attributes.stamp_required);
+            assert!(attributes.stamp_required);
             assert!(attributes.remote_claim.is_some());
             assert_eq!(record.record.carriers.len(), 1);
         }
@@ -3195,6 +3195,69 @@ async fn eviction_that_fails_before_sending_its_end_leaves_the_claim_usable() {
     .await;
     assert!(matches!(reused, Ok(Ok(_))), "the claim takes calls again");
     drop(reused);
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// Every claim scope requires a stamp, whatever the attribution: if the
+/// target is replaced by a registration that does not declare
+/// scope-federated/v1, the daemon refuses the route instead of running the
+/// call unstamped.
+#[tokio::test]
+async fn every_claim_scope_kind_is_stamp_required() {
+    use serde_json::json;
+    let (scopes, control, _dispatch, mut harness, directory, provider) =
+        eviction_test_manager("claim-stamp-required").await;
+    let peer = seed_scope_test_peer(&scopes, &directory);
+    seed_scope_test_base(&scopes, &control, peer, Some(provider)).await;
+    let origin = json!({"principal":"reserved:source","project":{"project_id":"project-1","root_key":{"kind":"remote","key":"team/repo"}}});
+    let attributions = [
+        (Some(json!({"kind":"agent","agent_id":"sage"})), None),
+        (
+            Some(
+                json!({"kind":"worker","owner_module_id":"prefrontal","worker_ref":"a".repeat(64)}),
+            ),
+            None,
+        ),
+        (
+            Some(json!({"kind":"run","agent_id":"sage","run_id":"run-1"})),
+            None,
+        ),
+        (
+            Some(
+                json!({"kind":"flow","flow_id":"flow-1","flow_version":1,"flow_install_id":"install-1","flow_code_hash":"a".repeat(64),"agent_id":"sage"}),
+            ),
+            None,
+        ),
+        (None, Some(origin)),
+    ];
+    for (claim, origin) in &attributions {
+        let prepared = scopes
+            .prepare_claim(
+                peer,
+                "stub",
+                CallSurfaceKind::Tool,
+                subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+                claim.as_ref(),
+                origin.as_ref(),
+                64,
+                32,
+            )
+            .await
+            .unwrap();
+        let selector = prepared.selector.clone().unwrap();
+        let live = control.live.lock().unwrap();
+        let facts = live[&selector.scope_ref]
+            .attributes
+            .federated
+            .as_ref()
+            .unwrap();
+        assert!(
+            facts.stamp_required,
+            "the claim scope for {claim:?} / {origin:?} must require a stamp"
+        );
+    }
     drop(scopes);
     harness.shutdown().await;
     std::fs::remove_dir_all(directory).unwrap();
