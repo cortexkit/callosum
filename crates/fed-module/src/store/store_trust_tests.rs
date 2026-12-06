@@ -773,7 +773,7 @@ fn a_daemon_starting_once_the_lease_is_free_does_not_fail_the_import() {
     let daemon_directory = target.clone();
     arm_trust_import_fault(
         &target,
-        TrustImportFaultPoint::AfterLeaseRelease,
+        TrustImportFaultPoint::LeaseReleased,
         move || {
             // What a starting daemon does: take the lease and serve.
             let daemon = FedStore::open(&descriptor(&daemon_directory)).unwrap();

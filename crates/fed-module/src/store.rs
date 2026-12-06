@@ -737,7 +737,7 @@ pub(crate) enum TrustImportFaultPoint {
     /// After this import's transaction committed.
     AfterCommit,
     /// Once this import has released the target store's lease.
-    AfterLeaseRelease,
+    LeaseReleased,
 }
 
 /// The peers whose roster-retirement journal gets a test point armed by

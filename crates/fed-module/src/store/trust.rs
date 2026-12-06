@@ -1591,7 +1591,7 @@ pub(crate) fn arm_trust_import_fault(
     let slot = match point {
         TrustImportFaultPoint::AfterLease => &TRUST_IMPORT_AFTER_LEASE_HOOK,
         TrustImportFaultPoint::AfterCommit => &TRUST_IMPORT_AFTER_COMMIT_HOOK,
-        TrustImportFaultPoint::AfterLeaseRelease => &TRUST_IMPORT_AFTER_LEASE_RELEASE_HOOK,
+        TrustImportFaultPoint::LeaseReleased => &TRUST_IMPORT_AFTER_LEASE_RELEASE_HOOK,
     };
     let mut pending = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     assert!(
