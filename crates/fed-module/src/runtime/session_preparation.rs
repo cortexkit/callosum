@@ -345,7 +345,7 @@ impl SessionPreparation {
         // Read before the record itself: a change that lands after this read
         // then shows as a newer generation when the session is installed, and
         // the session is rotated instead of keeping a stale record.
-        let own_record_generation = self.shared.health.own_record_sessions().generation();
+        let mut own_record_hello = self.shared.health.own_record_sessions().hello_stamp();
         let announce = self.local_announcement().await.ok()?;
 
         use cortexkit_fed_client::dial::{exchange_admitted_hello, AdmittedHelloError};
@@ -479,6 +479,8 @@ impl SessionPreparation {
             },
         };
 
+        own_record_hello.announced = announce.key_record;
+        own_record_hello.seen = negotiated.peer_announcement.key_record_seen.clone();
         Some(PreparedSession {
             limits,
             stream: raw.stream,
@@ -488,7 +490,7 @@ impl SessionPreparation {
             candidate,
             source: raw.source,
             carrier: raw.carrier,
-            own_record_generation,
+            own_record_hello,
             remote_pairing_generation: captured_ceremony_counter
                 .and_then(|counter| counter.try_into().ok()),
             settled_hello_log: Some(settled_hello_log),

@@ -876,7 +876,7 @@
             },
             source: CandidateSource::StaticProfile,
             carrier: CarrierKind::Tcp,
-            own_record_generation: 0,
+            own_record_hello: OwnRecordHello::default(),
         };
         (root, store, manager, prepared, peer_wire, health)
     }

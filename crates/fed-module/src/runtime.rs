@@ -521,13 +521,26 @@ struct OwnRecordSessionsState {
     /// Bumped on every change that rotates sessions. A session prepared
     /// under an older value announced a record that may already be stale.
     generation: u64,
+    recovery_generation: u64,
+    /// Currently available recovered kinds, with their recovery stamp and version.
+    recovered: BTreeMap<String, (u64, u64)>,
     sessions: HashMap<PublicKey, OwnRecordSession>,
+}
+
+#[derive(Default)]
+struct OwnRecordHello {
+    generation: u64,
+    recovery_generation: u64,
+    announced: Option<KeyRecord>,
+    seen: Option<KeyRecordSeen>,
 }
 
 struct OwnRecordSession {
     rotate: fed_core::session::RekeyTrigger,
     /// Read at rotation time, so the peer's current device class decides.
     admission: std::sync::Weak<PeerAdmission>,
+    health: std::sync::Weak<HealthState>,
+    hello: OwnRecordHello,
 }
 
 struct OwnKeyWatchFallback {
@@ -1074,8 +1087,8 @@ struct PreparedSession {
     candidate: SessionCandidate,
     source: CandidateSource,
     carrier: CarrierKind,
-    /// [`OwnRecordSessions::generation`] read before our hello was built.
-    own_record_generation: u64,
+    /// The own-record stamp sampled before building the hello, and its key maps.
+    own_record_hello: OwnRecordHello,
     remote_pairing_generation: Option<u64>,
     /// Keeps this hello counted until its driver is bound or the attempt is
     /// dropped. Used only to classify hello failure logs.

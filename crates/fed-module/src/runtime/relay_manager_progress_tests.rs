@@ -1303,6 +1303,14 @@ mod relay_manager_progress {
         }
 
         async fn live_session(class: DeviceClass, vault: &Vault) -> Live {
+            live_session_after_vault_read(class, vault, false).await
+        }
+
+        async fn live_session_after_vault_read(
+            class: DeviceClass,
+            vault: &Vault,
+            omit_msgsig: bool,
+        ) -> Live {
             let (mut fixture, mut manager) = idle_fixture();
             let entry = fixture
                 .shared
@@ -1346,6 +1354,10 @@ mod relay_manager_progress {
                 .health
                 .set_own_key_record_source(Arc::clone(&source) as Arc<dyn OwnKeyRecordSource>);
             source.refresh(vault).await;
+            if omit_msgsig {
+                *vault.msgsig.lock().unwrap() = None;
+                source.refresh(vault).await;
+            }
             let task = tokio::spawn(manager.run());
             let (mut wire, announced) = connect(&fixture).await;
             assert!(
@@ -1364,6 +1376,24 @@ mod relay_manager_progress {
         /// How long a session that should not rotate is watched for a bye. An
         /// idle session that does rotate sends its bye within milliseconds.
         const NO_ROTATION_WINDOW: Duration = Duration::from_secs(2);
+
+        #[tokio::test]
+        async fn a_returning_key_rotates_a_session_started_while_it_was_omitted() {
+            let vault = Vault::serving(("abcd", 7));
+            let mut live = live_session_after_vault_read(DeviceClass::Computer, &vault, true).await;
+            assert_eq!(live.announced, None);
+
+            *vault.msgsig.lock().unwrap() = Some(("abcd".to_string(), 7));
+            live.source.refresh(&vault).await;
+            let frame = timeout(HANG_GUARD, next_frame(&mut live.wire))
+                .await
+                .expect("the omitted key did not rotate this session");
+            assert!(matches!(frame.header, FedHeader::Bye { code, .. } if code == FED_REKEY_NEEDED_BYE));
+
+            let (_, announced) = connect(&live.fixture).await;
+            assert_eq!(announced, Some(record(&[(MSGSIG_KIND, "abcd", 7)])));
+            finish(live.fixture, live.task).await;
+        }
 
         /// The vault gains a transfer key while a computer peer's session is
         /// up: the session rotates (this side answered the peer's dial, so
