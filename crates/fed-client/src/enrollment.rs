@@ -606,7 +606,7 @@ impl EnrollmentClient {
             if saved.enrollment.enrollment_id != pending.enrollment.enrollment_id {
                 return Err(invalid("a different pending enrollment already exists"));
             }
-            // A retry of the same handover. Its bearer may since have been
+            // A retry of the same handover. The enrollment token may since have been
             // refreshed, so the saved copy is kept, but only if the retry
             // describes the same enrollment and staged key.
             if saved.enrollment.roster != pending.enrollment.roster

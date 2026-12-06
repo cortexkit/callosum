@@ -645,7 +645,7 @@ async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
             Ok(json!({"state": "pending", "enrollment_id": enrollment_id}))
         }
         // The writer lock is held since the record above was read, so it can't have
-        // gone; report it as a passing fault rather than guess what happened.
+        // gone; report it as unavailable rather than guess what happened.
         Ok(None) => Err(unavailable("the join's record changed; check again")),
         Err(EnrollmentError::Terminal { reason, message }) => {
             save_result(
