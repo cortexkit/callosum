@@ -125,6 +125,9 @@ pub(crate) struct FederatedScopes {
     catalog: tokio::sync::watch::Receiver<CatalogWatchValue>,
     #[cfg(test)]
     roster_reads: AtomicU64,
+    /// Fails the next scope generation allocation, once.
+    #[cfg(test)]
+    fail_next_generation: std::sync::atomic::AtomicBool,
 }
 
 type ModuleWindowKey = (PublicKey, String, bool);
@@ -914,6 +917,8 @@ impl RendezvousRuntime {
             catalog: self.shared.catalog_tx.subscribe(),
             #[cfg(test)]
             roster_reads: AtomicU64::new(0),
+            #[cfg(test)]
+            fail_next_generation: Default::default(),
             state: StdMutex::new(ScopeState {
                 names: self
                     .shared
@@ -1456,7 +1461,13 @@ impl FederatedScopes {
         // this eviction still owns it. If a roster change retired the claim
         // meanwhile, that retirement already ended its scope and nothing is
         // left to do here.
-        let order = self.control.lock().await;
+        let _order = self.control.lock().await;
+        // The generation is allocated before the claim is handed over: if
+        // that fails, or the runtime shuts down meanwhile, no end has gone
+        // out, and dropping the eviction makes the claim usable again. Once
+        // a `ClaimEnd` holds the claim, the end is sent at once and may have
+        // reached the daemon whatever happens next.
+        let generation = self.generation().await?;
         let mut end = {
             let state = self.lock_state()?;
             let Some(scope) = state
@@ -1469,13 +1480,11 @@ impl FederatedScopes {
             eviction.clear_on_drop = false;
             ClaimEnd::start(self, eviction.key.clone(), scope)
         };
-        let reply = self
-            .apply_scopes_held(
-                &order,
-                vec![],
-                vec![ScopeEnd::new(&end.reference, end.epoch)],
-            )
-            .await?;
+        let ends = vec![ScopeEnd::new(&end.reference, end.epoch)];
+        let reply =
+            retry_busy_scope_call(|| self.handle.scope_apply(generation, vec![], ends.clone()))
+                .await
+                .map_err(|error| error.to_string())?;
         if reply.end_results.len() != 1 {
             return Err("claim eviction end was not acknowledged".into());
         }
@@ -2385,6 +2394,10 @@ impl FederatedScopes {
     }
 
     async fn generation(&self) -> Result<u64, String> {
+        #[cfg(test)]
+        if self.fail_next_generation.swap(false, Ordering::SeqCst) {
+            return Err("test failed the scope generation".into());
+        }
         let store = Arc::clone(&self.store);
         crate::blocking::run_blocking("federated scope generation", move || {
             store.next_catalog_generation()

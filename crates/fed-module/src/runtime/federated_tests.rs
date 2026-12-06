@@ -689,6 +689,7 @@ async fn scope_test_manager(
         shutdown: CancellationToken::new(),
         catalog,
         roster_reads: AtomicU64::new(0),
+        fail_next_generation: Default::default(),
         state: StdMutex::new(ScopeState::default()),
         control: Mutex::new(()),
     });
@@ -3154,6 +3155,46 @@ async fn hung_route_close_bounds_the_eviction_and_quarantines_the_claim() {
     );
     drop(placed);
     assert!(scopes.state.lock().unwrap().uncertain_claims.is_empty());
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// An eviction that gives up before its end goes out leaves the claim
+/// usable: nothing may have ended its scope.
+#[tokio::test(start_paused = true)]
+async fn eviction_that_fails_before_sending_its_end_leaves_the_claim_usable() {
+    let (scopes, control, _dispatch, mut harness, directory, provider) =
+        eviction_test_manager("eviction-unsent-end").await;
+    let peer = seed_scope_test_peer(&scopes, &directory);
+    seed_scope_test_base(&scopes, &control, peer, Some(provider.clone())).await;
+    let old = seed_scope_test_claim(&scopes, &control, peer, "old", Some(provider.clone())).await;
+    scopes.fail_next_generation.store(true, Ordering::SeqCst);
+    let refused = tokio::time::timeout(
+        Duration::from_secs(5),
+        place_agent_call(&scopes, peer, "new", 1),
+    )
+    .await
+    .expect("the failed eviction is reported");
+    assert_eq!(refused.map(drop), Err("fed_busy"));
+    {
+        let state = scopes.state.lock().unwrap();
+        assert!(state.uncertain_claims.is_empty(), "no end went out");
+        assert!(!state.claims[&old].activity.is_ending());
+    }
+    assert!(control
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|call| call.end.is_empty()));
+    let reused = tokio::time::timeout(
+        Duration::from_secs(5),
+        place_agent_call(&scopes, peer, "old", 1),
+    )
+    .await;
+    assert!(matches!(reused, Ok(Ok(_))), "the claim takes calls again");
+    drop(reused);
     drop(scopes);
     harness.shutdown().await;
     std::fs::remove_dir_all(directory).unwrap();
