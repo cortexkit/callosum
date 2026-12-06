@@ -5,17 +5,23 @@ use fed_core::share::*;
 use rusqlite::params;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
+
+const SHARE_PRUNE_BATCH: usize = 128;
 
 pub(crate) struct ShareStoreState {
     ready: AtomicBool,
     process: String,
     counter: AtomicU64,
     orphan_scan: Mutex<(u64, u64)>,
+    prune_wake: Notify,
     live: Arc<Mutex<BTreeSet<String>>>,
     #[cfg(test)]
     before_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     sweeps_completed: AtomicU64,
+    #[cfg(test)]
+    cap_count_queries: AtomicU64,
 }
 
 impl Default for ShareStoreState {
@@ -25,12 +31,29 @@ impl Default for ShareStoreState {
             process: uuid::Uuid::new_v4().to_string(),
             counter: AtomicU64::new(0),
             orphan_scan: Mutex::new((0, 0)),
+            prune_wake: Notify::new(),
             live: Arc::new(Mutex::new(BTreeSet::new())),
             #[cfg(test)]
             before_commit: Mutex::new(None),
             #[cfg(test)]
             sweeps_completed: AtomicU64::new(0),
+            #[cfg(test)]
+            cap_count_queries: AtomicU64::new(0),
         }
+    }
+}
+
+pub(crate) struct SharePruneBatch {
+    removed_rows: usize,
+    cleared_bodies: usize,
+    scanning_orphans: bool,
+}
+
+impl SharePruneBatch {
+    pub(crate) fn needs_another_batch(&self) -> bool {
+        self.removed_rows == SHARE_PRUNE_BATCH
+            || self.cleared_bodies == SHARE_PRUNE_BATCH
+            || self.scanning_orphans
     }
 }
 
@@ -234,8 +257,10 @@ impl FedStore {
                     Ok(resources) => resources,
                     Err(code) => return Ok(ShareAdmit::Reply(ShareReply::error(code, true))),
                 };
-                let count: usize = tx.query_row("SELECT COUNT(*) FROM share_calls WHERE peer_fp=?1", [request.peer], |r| sql_unsigned(r, 0))?;
-                if !existing && count >= SHARE_ROWS_MAX {
+                // A not_run retry already owns a row, so it cannot make the
+                // store exceed the cap and need not count its peer's rows.
+                if !existing && self.count_share_rows_for_cap(&tx, request.peer)? >= SHARE_ROWS_MAX {
+                    self.share.prune_wake.notify_one();
                     return Ok(ShareAdmit::Reply(ShareReply::error("fed_busy", true)));
                 }
                 let owner = ShareOwner {
@@ -268,6 +293,20 @@ impl FedStore {
             let reset = conn.busy_timeout(Duration::from_secs(5));
             result.and_then(|value| reset.map(|()| value))
         })
+    }
+
+    fn count_share_rows_for_cap(
+        &self,
+        conn: &rusqlite::Connection,
+        peer: &str,
+    ) -> rusqlite::Result<usize> {
+        #[cfg(test)]
+        self.share.cap_count_queries.fetch_add(1, Ordering::Relaxed);
+        conn.query_row(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM share_calls WHERE peer_fp=?1 LIMIT ?2)",
+            params![peer, SHARE_ROWS_MAX as i64],
+            |row| sql_unsigned(row, 0),
+        )
     }
 }
 
@@ -309,7 +348,17 @@ impl FedStore {
         })
     }
 
+    pub(crate) async fn share_prune_requested(&self) {
+        self.share.prune_wake.notified().await;
+    }
+
+    #[cfg(test)]
     pub(crate) fn share_prune(&self, now_ms: u64) -> Result<usize, StoreError> {
+        self.share_prune_batch(now_ms)
+            .map(|batch| batch.removed_rows)
+    }
+
+    pub(crate) fn share_prune_batch(&self, now_ms: u64) -> Result<SharePruneBatch, StoreError> {
         let deadline = Instant::now() + SHARE_STORE_BOUND;
         // Serialize scan progress before taking the store, never in the opposite order.
         let mut scan = self
@@ -317,15 +366,16 @@ impl FedStore {
             .orphan_scan
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let (pruned, cursor, ceiling) = self.with_share_maintenance_transaction(deadline, |tx| {
+        let (pruned, bodies, cursor, ceiling) = self.with_share_maintenance_transaction(deadline, |tx| {
             let (cursor, ceiling) = *scan;
             // Freeze the pass boundary so new arrivals cannot postpone revisiting older owners.
             let ceiling = if ceiling == 0 {
                 tx.query_row("SELECT COALESCE(MAX(rowid),0) FROM share_calls INDEXED BY share_calls_running WHERE state='running'", [], |row| sql_unsigned(row, 0))?
             } else { ceiling };
             let live = self.share.live.lock().unwrap_or_else(|p| p.into_inner()).clone();
-            let mut candidates = tx.prepare("SELECT rowid, peer_fp, share_id, owner FROM share_calls INDEXED BY share_calls_running WHERE state='running' AND rowid > ?1 AND rowid <= ?2 ORDER BY rowid LIMIT 128")?;
-            let running = candidates.query_map([sql_integer(cursor)?, sql_integer(ceiling)?], |row| Ok((sql_unsigned::<u64>(row, 0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)))?
+            let limit = SHARE_PRUNE_BATCH as i64;
+            let mut candidates = tx.prepare("SELECT rowid, peer_fp, share_id, owner FROM share_calls INDEXED BY share_calls_running WHERE state='running' AND rowid > ?1 AND rowid <= ?2 ORDER BY rowid LIMIT ?3")?;
+            let running = candidates.query_map([sql_integer(cursor)?, sql_integer(ceiling)?, limit], |row| Ok((sql_unsigned::<u64>(row, 0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for (_, peer, id, owner) in &running {
                 within_bound(deadline)?;
@@ -335,13 +385,13 @@ impl FedStore {
                 }
             }
             // Advance across live rows too, so they cannot hide later abandoned owners.
-            let (cursor, ceiling) = if running.len() == 128 && running.last().unwrap().0 < ceiling {
+            let (cursor, ceiling) = if running.len() == SHARE_PRUNE_BATCH && running.last().unwrap().0 < ceiling {
                 (running.last().unwrap().0, ceiling)
             } else { (0, 0) };
             let cutoff = now_ms.saturating_sub(SHARE_ROW_RETENTION.as_millis() as u64);
-            let mut stmt = tx.prepare("SELECT peer_fp, share_id, uuid_ms FROM share_calls WHERE state!='running' AND created_ms < ?1 ORDER BY created_ms LIMIT 128")?;
+            let mut stmt = tx.prepare("SELECT peer_fp, share_id, uuid_ms FROM share_calls WHERE state!='running' AND created_ms < ?1 ORDER BY created_ms LIMIT ?2")?;
             let rows = stmt
-                .query_map([sql_integer(cutoff)?], |r| {
+                .query_map([sql_integer(cutoff)?, limit], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -356,10 +406,14 @@ impl FedStore {
                     params![peer, id],
                 )?;
             }
-            tx.execute("UPDATE share_calls SET outcome_body=NULL WHERE rowid IN (SELECT rowid FROM share_calls WHERE state='recorded' AND outcome_body IS NOT NULL AND settled_ms < ?1 ORDER BY settled_ms LIMIT 128)", [sql_integer(now_ms.saturating_sub(SHARE_BODY_RETENTION.as_millis() as u64))?])?;
-            Ok((rows.len(), cursor, ceiling))
+            let bodies = tx.execute("UPDATE share_calls SET outcome_body=NULL WHERE rowid IN (SELECT rowid FROM share_calls WHERE state='recorded' AND outcome_body IS NOT NULL AND settled_ms < ?1 ORDER BY settled_ms LIMIT ?2)", [sql_integer(now_ms.saturating_sub(SHARE_BODY_RETENTION.as_millis() as u64))?, limit])?;
+            Ok((rows.len(), bodies, cursor, ceiling))
         })?;
         *scan = (cursor, ceiling);
-        Ok(pruned)
+        Ok(SharePruneBatch {
+            removed_rows: pruned,
+            cleared_bodies: bodies,
+            scanning_orphans: cursor != 0,
+        })
     }
 }

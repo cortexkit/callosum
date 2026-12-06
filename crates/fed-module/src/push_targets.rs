@@ -1,9 +1,13 @@
-use super::{push_submit, read_push_device, HandlerOutcome, PushDeviceReader, Value};
+use super::{
+    push_device_lookup_error, push_device_read_unavailable, push_submit, HandlerOutcome,
+    PushDeviceReader, Value,
+};
 use fed_core::identity::PublicKey;
 use fed_module::blocking::run_blocking;
 use fed_module::runtime::{PushTarget, RendezvousRuntime};
 use fed_module::PUSH_TARGETS_READ_OPERATION;
 use futures_util::{stream, StreamExt};
+use std::collections::BTreeSet;
 use std::future::Future;
 use subc_protocol::Principal;
 
@@ -50,27 +54,80 @@ pub(super) async fn handle_value(
     roster_targets_reply(reader, move || runtime.push_targets_read()).await
 }
 
-/// Run the roster lookup on the blocking pool, then read each target's push
-/// device. A panicked lookup gets the same refusal as a store error.
 async fn roster_targets_reply<E: Send + 'static>(
     reader: Option<&PushDeviceReader>,
-    lookup: impl FnOnce() -> Result<Vec<PushTarget>, E> + Send + 'static,
+    lookup: impl Fn() -> Result<Vec<PushTarget>, E> + Clone + Send + 'static,
 ) -> HandlerOutcome {
+    let targets = match read_roster(lookup.clone()).await {
+        Ok(targets) => targets,
+        Err(error) => return error,
+    };
+    let replies = lookup_target_replies(reader, targets).await;
+    if replies.is_empty() {
+        return build_reply([]);
+    }
+    // The hosted lookup can finish after a local unpair. Recheck the roster
+    // and tombstones before publishing any result from the original fan-out.
+    let current = match read_roster(lookup).await {
+        Ok(current) => current
+            .into_iter()
+            .map(|target| target.public_key)
+            .collect::<BTreeSet<_>>(),
+        Err(error) => return error,
+    };
+    build_reply(
+        replies
+            .into_iter()
+            .filter(|(target, _)| current.contains(&target.public_key)),
+    )
+}
+
+/// A panicked roster lookup gets the same refusal as a store error.
+async fn read_roster<E: Send + 'static>(
+    lookup: impl FnOnce() -> Result<Vec<PushTarget>, E> + Send + 'static,
+) -> Result<Vec<PushTarget>, HandlerOutcome> {
     match run_blocking(PUSH_TARGETS_ROSTER_LOOKUP, lookup).await {
-        Ok(Ok(targets)) => lookup_targets(reader, targets).await,
-        Ok(Err(_)) | Err(_) => HandlerOutcome::Error {
+        Ok(Ok(targets)) => Ok(targets),
+        Ok(Err(_)) | Err(_) => Err(HandlerOutcome::Error {
             code: "fed_target_unavailable".into(),
             message: "could not read push target roster".into(),
-        },
+        }),
     }
 }
 
-async fn lookup_targets(
+type TargetReply = (PushTarget, Result<Vec<u8>, HandlerOutcome>);
+
+async fn lookup_target_replies(
     reader: Option<&PushDeviceReader>,
     targets: Vec<PushTarget>,
-) -> HandlerOutcome {
+) -> Vec<TargetReply> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let credential = match reader {
+        Some(reader) => match reader.credential().await {
+            Ok(credential) => Some((reader, credential.device_token)),
+            Err(error) => {
+                let _ = push_device_lookup_error(error);
+                None
+            }
+        },
+        None => None,
+    };
+    let Some((reader, bearer)) = credential else {
+        return targets
+            .into_iter()
+            .map(|target| (target, Err(push_device_read_unavailable())))
+            .collect();
+    };
+    let bearer = bearer.as_str();
+    // Keep the entire batch in the account selected before the fan-out, even
+    // if the local credential changes while requests are in flight.
     lookup_targets_with(targets, |key| async move {
-        read_push_device(reader, &key.to_hex()).await
+        reader
+            .read_with_bearer(&key.to_hex(), bearer)
+            .await
+            .map_err(push_device_lookup_error)
     })
     .await
 }
@@ -78,7 +135,7 @@ async fn lookup_targets(
 async fn lookup_targets_with<F>(
     targets: Vec<PushTarget>,
     read: impl Fn(PublicKey) -> F,
-) -> HandlerOutcome
+) -> Vec<TargetReply>
 where
     F: Future<Output = Result<Vec<u8>, HandlerOutcome>>,
 {
@@ -92,12 +149,10 @@ where
         .await;
     // Replies follow roster order, but a completed lookup frees its slot immediately.
     replies.sort_unstable_by_key(|(index, _)| *index);
-    build_reply(replies.into_iter().map(|(_, reply)| reply))
+    replies.into_iter().map(|(_, reply)| reply).collect()
 }
 
-fn build_reply(
-    replies: impl IntoIterator<Item = (PushTarget, Result<Vec<u8>, HandlerOutcome>)>,
-) -> HandlerOutcome {
+fn build_reply(replies: impl IntoIterator<Item = TargetReply>) -> HandlerOutcome {
     let mut body = b"{\"targets\":[".to_vec();
     for (index, (target, reply)) in replies.into_iter().enumerate() {
         if index != 0 {
@@ -133,7 +188,10 @@ fn build_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{response_value, temp_dir, test_push_device_reader};
+    use crate::{
+        read_push_device,
+        tests::{response_value, temp_dir, test_push_device_reader, test_secret_source},
+    };
     use serde_json::json;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -163,6 +221,13 @@ mod tests {
 
     fn ready() -> Vec<u8> {
         format!(r#"{{ "state": "ready", "push_seal_pubkey": "{}", "routes": [{{"environment":"sandbox","platform_token":"{}"}}] }}"#, "e1".repeat(32), "d2".repeat(32)).into_bytes()
+    }
+
+    async fn lookup_targets(
+        reader: Option<&PushDeviceReader>,
+        targets: Vec<PushTarget>,
+    ) -> HandlerOutcome {
+        build_reply(lookup_target_replies(reader, targets).await)
     }
 
     fn refusal(outcome: HandlerOutcome) -> Value {
@@ -371,7 +436,7 @@ mod tests {
             "the fifth lookup must start before the first finishes"
         );
         release_first.notify_one();
-        let reply = response_value(lookup.await);
+        let reply = response_value(build_reply(lookup.await));
         assert_eq!(
             reply["targets"]
                 .as_array()
@@ -424,6 +489,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn push_targets_uses_one_bearer_across_lookup_waves() {
+        let root = temp_dir("push-targets-bearer-wave");
+        let phones: Vec<_> = (1..=5).map(|id| target(id, "handset")).collect();
+        let gate = Arc::new(Semaphore::new(0));
+        let (url, mut events, _, worker) = worker(
+            phones
+                .iter()
+                .map(|phone| (phone.clone(), "200 OK", ready()))
+                .collect(),
+            Some(Arc::clone(&gate)),
+        )
+        .await;
+        let reader = test_push_device_reader(&url, &root);
+        let secrets = reader.secrets.clone();
+        let loads = reader.credential_loads.clone();
+        let lookup = tokio::spawn(async move { lookup_targets(Some(&reader), phones).await });
+        for _ in 0..4 {
+            tokio::time::timeout(std::time::Duration::from_secs(30), events.recv())
+                .await
+                .expect("first wave did not reach the worker")
+                .unwrap();
+        }
+        assert!(secrets
+            .renew_token("test-device-bearer", "next-bearer".into())
+            .unwrap());
+        gate.add_permits(5);
+        let value = response_value(lookup.await.unwrap());
+        let entries = value["targets"].as_array().unwrap();
+        assert_eq!(entries.len(), 5);
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry["push"]["state"] == "ready"),
+            "all five lookups should use the first wave's bearer: {value}"
+        );
+        worker.await.unwrap();
+        assert_eq!(loads.load(Ordering::Relaxed), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn push_targets_missing_bearer_loads_once_and_errors_each_phone() {
+        let root = temp_dir("push-targets-no-credential");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/v1/ws", listener.local_addr().unwrap());
+        let reader =
+            PushDeviceReader::from_control_url(&url, test_secret_source(&root.join("absent.json")))
+                .unwrap();
+        let targets = vec![target(0x21, "first"), target(0x32, "second")];
+        let result = response_value(lookup_targets(Some(&reader), targets).await);
+        assert_eq!(result["targets"].as_array().unwrap().len(), 2);
+        for entry in result["targets"].as_array().unwrap() {
+            assert_eq!(entry["error"]["code"], "fed_target_unavailable");
+            assert!(entry.get("push").is_none());
+        }
+        assert_eq!(reader.credential_loads.load(Ordering::Relaxed), 1);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+        drop(reader);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn push_targets_worker_is_read_on_every_call() {
         let root = temp_dir("push-targets-no-cache");
         let phone = target(0x64, "fresh lookup handset");
@@ -447,6 +578,51 @@ mod tests {
         assert!(events.recv().await.is_some());
         assert!(events.recv().await.is_some());
         drop(reader);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn push_targets_drops_phone_removed_during_lookup() {
+        let root = temp_dir("push-targets-unpair-in-flight");
+        let unpaired = target(0x21, "unpaired handset");
+        let paired = target(0x32, "paired handset");
+        let gate = Arc::new(Semaphore::new(0));
+        let (url, mut events, _, worker) = worker(
+            vec![
+                (unpaired.clone(), "200 OK", ready()),
+                (paired.clone(), "200 OK", ready()),
+            ],
+            Some(Arc::clone(&gate)),
+        )
+        .await;
+        let reader = test_push_device_reader(&url, &root);
+        let roster = Arc::new(std::sync::Mutex::new(vec![unpaired, paired.clone()]));
+        let lookup = tokio::spawn({
+            let roster = roster.clone();
+            async move {
+                roster_targets_reply(Some(&reader), move || {
+                    Ok::<_, ()>(roster.lock().unwrap().clone())
+                })
+                .await
+            }
+        });
+        for _ in 0..2 {
+            tokio::time::timeout(std::time::Duration::from_secs(30), events.recv())
+                .await
+                .expect("both lookups must be waiting on the hosted worker")
+                .unwrap();
+        }
+        *roster.lock().unwrap() = vec![paired.clone()];
+        gate.add_permits(2);
+        let value = response_value(lookup.await.unwrap());
+        let targets = value["targets"].as_array().unwrap();
+        assert_eq!(
+            targets.len(),
+            1,
+            "a ready hosted route does not restore local pairing: {value}"
+        );
+        assert_eq!(targets[0]["fingerprint"], paired.public_key.fingerprint());
+        worker.await.unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 

@@ -2397,7 +2397,14 @@ credential), embedded unchanged. A failed lookup instead supplies
 on that entry without failing other targets. Callosum reloads the roster and
 reads the hosted service on every call, with at most four concurrent lookups and the
 same validation and timeout as `callosum.push_device_read`. A completed lookup frees
-a slot immediately; the reply remains ordered by fingerprint. Nothing is cached.
+a slot immediately; the reply remains ordered by fingerprint. A discovery checks
+one current device credential and uses that bearer for all its lookups. A missing
+or invalid credential produces an error on each target without making hosted GETs.
+Nothing is cached between discoveries.
+
+After the hosted lookups, callosum checks the returned targets against the
+current roster and tombstones again. It drops a target that no longer qualifies
+and does not add phones newly paired during the lookup.
 
 The transport key only names the target: the payload is sealed to
 `push.push_seal_pubkey`, not `target_x25519_pubkey_hex`. Generated discovery
@@ -2421,7 +2428,9 @@ and refused above it. Without a configured rendezvous reader the reply is
 `fed_target_unavailable` with the message
 `rendezvous push device read is unavailable`. A failed request or an invalid
 reply returns `fed_target_unavailable` with the message
-`could not read push device state`. The operation is never federated.
+`could not read push device state`. If the service returns HTTP 401 and the
+current device bearer has changed since the request, callosum retries the read
+once with the replacement. The operation is never federated.
 
 ### Local management caller policy
 
@@ -2938,6 +2947,11 @@ Non-200 response bodies are ignored. A missing rendezvous configuration or
 credential returns `fed_target_unavailable`, as for push-device reads. Each
 validated submission logs its kind, the outcome code and the first eight hex
 characters of the target fingerprint, never the payload or a token.
+
+On HTTP 401, callosum checks the current device credential. It retries the
+submission once only if the bearer changed; the 401 proves nothing reached the
+platform. The outcome table applies to the final attempt. No other outcome
+triggers a second submit.
 
 Local-operation vectors live in `test-vectors/push-submit/`.
 `worker-replies.json` vendors the exact route replies produced by the hosted

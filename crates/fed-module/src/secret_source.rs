@@ -689,6 +689,16 @@ impl cortexkit_fed_client::enrollment::EnrollmentStore for SecretSource {
             .map_err(|error| client_store_error(error.to_string()))
     }
 
+    fn mark_challenged_enrollment_submission(
+        &self,
+        public_hex: &str,
+        challenge_id: &str,
+    ) -> Result<bool, cortexkit_fed_client::StoreError> {
+        self.store
+            .mark_challenged_enrollment_submission(public_hex, challenge_id)
+            .map_err(|error| client_store_error(error.to_string()))
+    }
+
     fn clear_enrollment_submission(
         &self,
         public_hex: &str,

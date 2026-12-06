@@ -13,6 +13,31 @@ impl FedStore {
         })
     }
 
+    pub(crate) fn mark_challenged_enrollment_submission(
+        &self,
+        public_hex: &str,
+        challenge_id: &str,
+    ) -> Result<bool, StoreError> {
+        with_write_transaction(self, |tx| {
+            // Only unresolved POSTs can make a later 401 ambiguous. A 400
+            // saved nothing; a successful POST consumed the challenge and
+            // hands custody to its pending record or install journal. Old
+            // intents have no challenge id and could have used this one.
+            let earlier = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM fed_enrollment_seal_intent
+                    WHERE challenge_id = ?1 OR challenge_id IS NULL)",
+                [challenge_id],
+                |row| row.get::<_, bool>(0),
+            )?;
+            tx.execute(
+                "INSERT INTO fed_enrollment_seal_intent (public_key_hex, challenge_id)
+                 VALUES (?1, ?2) ON CONFLICT (public_key_hex) DO NOTHING",
+                [public_hex, challenge_id],
+            )?;
+            Ok(earlier)
+        })
+    }
+
     pub(crate) fn clear_enrollment_submission(&self, public_hex: &str) -> Result<(), StoreError> {
         self.store.with_conn(|conn| {
             conn.execute(

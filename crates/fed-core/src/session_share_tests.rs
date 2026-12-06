@@ -1096,7 +1096,7 @@ mod share {
             !driver.admit_share_body(CALL_BODY.len(), false),
             "share call before ready must close"
         );
-        driver.share_ready_sent = true;
+        driver.note_share_frame_written(&share_ready_header(), false);
         assert!(driver.admit_share_body(CALL_BODY.len(), false));
         let credit = BodyCredit::Share(ShareBodyOwnership::Unframed);
         assert!(matches!(

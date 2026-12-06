@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -49,7 +49,7 @@ struct State {
     active: Option<(String, AccountSigningKeyPin)>,
     pending: Option<Vec<u8>>,
     transition: Option<Vec<u8>>,
-    uncertain: BTreeSet<String>,
+    uncertain: BTreeMap<String, Option<String>>,
     staged_key: Option<PublicKey>,
     active_key: Option<PublicKey>,
     failed_replacement: Option<String>,
@@ -161,8 +161,26 @@ impl EnrollmentStore for Memory {
             .lock()
             .unwrap()
             .uncertain
-            .insert(public_hex.to_owned());
+            .entry(public_hex.to_owned())
+            .or_insert(None);
         Ok(())
+    }
+
+    fn mark_challenged_enrollment_submission(
+        &self,
+        public_hex: &str,
+        challenge_id: &str,
+    ) -> Result<bool, StoreError> {
+        let mut state = self.0.lock().unwrap();
+        let earlier = state
+            .uncertain
+            .values()
+            .any(|id| id.as_deref().is_none_or(|id| id == challenge_id));
+        state
+            .uncertain
+            .entry(public_hex.to_owned())
+            .or_insert_with(|| Some(challenge_id.to_owned()));
+        Ok(earlier)
     }
 
     fn clear_enrollment_submission(&self, public_hex: &str) -> Result<(), StoreError> {
@@ -171,7 +189,7 @@ impl EnrollmentStore for Memory {
     }
 
     fn uncertain_enrollment_keys(&self) -> Result<Vec<String>, StoreError> {
-        Ok(self.0.lock().unwrap().uncertain.iter().cloned().collect())
+        Ok(self.0.lock().unwrap().uncertain.keys().cloned().collect())
     }
 }
 
@@ -636,7 +654,7 @@ fn staged_enrollment_client(
         .with_insecure_http(true)
 }
 
-async fn reply_to_start(listener: &TcpListener, reply: impl serde::Serialize) -> PublicKey {
+async fn reply_to_start_challenge(listener: &TcpListener) -> PublicKey {
     let (_, request) = exchange(
         listener,
         "POST /v1/device/enroll/challenge HTTP/1.1",
@@ -649,8 +667,13 @@ async fn reply_to_start(listener: &TcpListener, reply: impl serde::Serialize) ->
         },
     )
     .await;
-    exchange(listener, "POST /v1/device/enroll HTTP/1.1", "human", reply).await;
     PublicKey::from_hex(request["push_seal_pubkey_hex"].as_str().unwrap()).unwrap()
+}
+
+async fn reply_to_start(listener: &TcpListener, reply: impl serde::Serialize) -> PublicKey {
+    let key = reply_to_start_challenge(listener).await;
+    exchange(listener, "POST /v1/device/enroll HTTP/1.1", "human", reply).await;
+    key
 }
 
 #[tokio::test]
@@ -699,6 +722,107 @@ async fn challenge_refusals_do_not_exhaust_staged_key_quota() {
         ));
         let pending_key = peer.await.unwrap();
         assert_eq!(*push.keys.lock().unwrap(), vec![pending_key]);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn enroll_post_refusals_release_staged_key_and_intent() {
+    timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let enrollment = view(&device, false);
+        let store = Arc::new(Memory::default());
+        let push = Arc::new(LimitedPush::new(1));
+        let client = staged_enrollment_client(store.clone(), device, push.clone());
+        let refusals = [
+            (401, "401 Unauthorized", "auth_failed"),
+            (400, "400 Bad Request", "bad_request"),
+        ];
+        let peer = tokio::spawn(async move {
+            for (_, status, code) in refusals {
+                reply_to_start_challenge(&listener).await;
+                exchange_status(
+                    &listener,
+                    "POST /v1/device/enroll HTTP/1.1",
+                    "human",
+                    status,
+                    json!({"error":code,"message":"enrollment refused"}),
+                )
+                .await;
+            }
+            reply_to_start(
+                &listener,
+                EnrollmentSuccess::Pending {
+                    enrollment: Box::new(enrollment),
+                    enrollment_token: "pending".into(),
+                    retry_after_s: 60,
+                },
+            )
+            .await
+        });
+        for (expected, _, _) in refusals {
+            assert!(matches!(
+                client.start(start_params(base.clone(), ACCOUNT)).await,
+                Err(EnrollmentError::StartRefusal { stage: "enrollment", status, .. }) if status == expected
+            ));
+            assert!(store.uncertain_enrollment_keys().unwrap().is_empty(), "definitive {expected} refusal left an intent");
+            assert!(push.keys.lock().unwrap().is_empty(), "definitive {expected} refusal left a staged key");
+        }
+        assert!(matches!(
+            client.start(start_params(base, ACCOUNT)).await,
+            Ok(EnrollmentOutcome::Pending { .. })
+        ));
+        let pending_key = peer.await.unwrap();
+        assert_eq!(*push.keys.lock().unwrap(), vec![pending_key]);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn enroll_post_unproven_refusals_keep_staged_keys() {
+    timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let store = Arc::new(Memory::default());
+        let push = Arc::new(LimitedPush::new(6));
+        let client = staged_enrollment_client(store.clone(), device, push.clone());
+        let replies = [
+            ("429 Too Many Requests", json!({"error":"backlog_capacity"})),
+            // This is the same challenge as the request above, whose intent
+            // cannot be cleared just because the next POST gets a 401.
+            ("401 Unauthorized", json!({"error":"auth_failed"})),
+            ("401 Unauthorized", json!("auth_failed")),
+            ("401 Unauthorized", json!({"error":"other"})),
+            ("429 Too Many Requests", json!({"error":"backlog_capacity","message":25})),
+            ("503 Service Unavailable", json!({"error":"backlog_capacity"})),
+        ];
+        let peer = tokio::spawn(async move {
+            let mut keys = Vec::new();
+            for (status, reply) in replies {
+                keys.push(reply_to_start_challenge(&listener).await);
+                exchange_status(&listener, "POST /v1/device/enroll HTTP/1.1", "human", status, reply)
+                    .await;
+            }
+            keys
+        });
+        for expected in [429, 401, 401, 401, 429, 503] {
+            assert!(matches!(
+                client.start(start_params(base.clone(), ACCOUNT)).await,
+                Err(EnrollmentError::StartRefusal { stage: "enrollment", status, .. }) if status == expected
+            ));
+        }
+        let keys = peer.await.unwrap();
+        assert_eq!(*push.keys.lock().unwrap(), keys);
+        let mut recorded = store.uncertain_enrollment_keys().unwrap();
+        recorded.sort_unstable();
+        let mut expected = keys.iter().map(|key| key.to_hex()).collect::<Vec<_>>();
+        expected.sort_unstable();
+        assert_eq!(recorded, expected);
     })
     .await
     .unwrap();

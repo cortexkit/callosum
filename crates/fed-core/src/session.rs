@@ -1323,7 +1323,7 @@ pub struct SessionDriver<S> {
     share_calls: u32,
     share_bytes: usize,
     share_credits: Arc<Semaphore>,
-    share_ready_sent: bool,
+    share_deadline: Option<Instant>,
     share_ready_receipt: Option<tokio::sync::oneshot::Sender<Instant>>,
     /// Whether any frame has arrived since `hello`. Only the first one may
     /// carry the session assertion (fed-wire §3.6.1).
@@ -1600,7 +1600,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 share_calls: 0,
                 share_bytes: 0,
                 share_credits: Arc::new(Semaphore::new(crate::share::SHARE_PEER_BYTES_MAX)),
-                share_ready_sent: false,
+                share_deadline: None,
                 share_ready_receipt: None,
                 inbound_frame_seen: false,
                 rekey_request: Arc::new(Notify::new()),
@@ -1619,7 +1619,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
     }
 
     /// Serve only the phone-to-computer share vocabulary, without session rotation.
-    /// The composition layer still owns durable admission and the share lifetime.
+    /// The session driver refuses new declarations at or after expiry.
+    /// In fed-module, `share_serving` admits each assembled call and records its outcome.
     pub fn serving_shares(mut self) -> Self {
         self.share_serving = true;
         self
@@ -1631,8 +1632,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         self
     }
 
-    /// Report when the last byte of `share_ready` is written, so the serving
-    /// layer can start the lifetime budget there instead of at queue admission.
+    /// Report when the last byte of `share_ready` is written, which is when
+    /// the driver starts the lifetime budget.
     pub fn with_share_ready_receipt(
         mut self,
         receipt: tokio::sync::oneshot::Sender<Instant>,
@@ -1838,6 +1839,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 };
             }
             let now = Instant::now();
+            if closing.is_none() && self.share_idle_deadline().is_some_and(|at| now >= at) {
+                close!(CloseReason::LocalBye {
+                    code: crate::share::BYE_SHARE_EXPIRED.into()
+                });
+            }
             // One sample of the queue's free slots serves both the byte
             // recount and the wait below for the consumer's next take: a take
             // that lands after this sample must complete that wait, or the
@@ -1949,7 +1955,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     } else if closing.is_none() {
                         credit_needed = assembler.pending_catalog_body_len();
                         if let Some(len) = assembler.pending_share_body_len() {
-                            if !self.admit_share_body(len, share_v2) {
+                            // Parsing the declaration may straddle the deadline.
+                            // Charge the slot only if it is still open now.
+                            if self
+                                .share_idle_deadline()
+                                .is_some_and(|at| Instant::now() >= at)
+                            {
+                                close!(CloseReason::LocalBye {
+                                    code: crate::share::BYE_SHARE_EXPIRED.into()
+                                });
+                            } else if !self.admit_share_body(len, share_v2) {
                                 close!(CloseReason::Violation { what: "share declaration exceeds session budget or overlaps a call".into() });
                             } else if assembler.pending_share_is_framed() {
                                 credit_needed = Some(len);
@@ -2127,6 +2142,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             } else {
                 assembly_at.unwrap_or_else(far_future)
             };
+            let share_expiry = self.share_idle_deadline();
             // Keep command FIFO ordering across an ordinary outbound frame:
             // a later bye must not overtake a queued refusal. Credit-only waits
             // still admit commands so local shutdown can end their suspension.
@@ -2174,6 +2190,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 () = sleep_until(write_deadline.unwrap_or_else(far_future)), if write_deadline.is_some() => {},
                 () = sleep_until(stale_timer) => {},
                 () = sleep_until(assembly_timer), if closing.is_none() => {},
+                () = sleep_until(share_expiry.unwrap_or_else(far_future)), if share_expiry.is_some() && closing.is_none() => {},
                 () = shutdown.notified(), if closing.is_none() => {
                     close!(CloseReason::LocalBye { code: "fed_shutdown".into() });
                 },
@@ -2275,7 +2292,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                             if flushing
                                 && outbound.as_ref().is_some_and(|frame| frame.plan.is_exhausted())
                             {
-                                self.note_share_frame_written(&outbound.as_ref().unwrap().header);
+                                self.note_share_frame_written(&outbound.as_ref().unwrap().header, share_v2);
                             }
                         },
                         Err(error) => break 'pump closing.take().map_or_else(|| close_reason_from_transport(TransportError::Io(error)), bye_not_sent),
@@ -2402,20 +2419,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
     /// has been handed to the writer. The phone can answer a frame the moment
     /// it arrives, so waiting for the later flush turn would let the pump read
     /// a valid share call first and refuse it as a protocol violation.
-    fn note_share_frame_written(&mut self, header: &[u8]) {
+    fn note_share_frame_written(&mut self, header: &[u8], share_v2: bool) {
         if !self.share_serving {
             return;
         }
         match crate::frame::parse_header(header) {
             Ok(FedHeader::ShareReady) => {
-                self.share_ready_sent = true;
+                let written = Instant::now();
+                let lifetime = if share_v2 {
+                    crate::share::SHARE_V2_LIFETIME
+                } else {
+                    crate::share::SHARE_LIFETIME
+                };
+                self.share_deadline.get_or_insert(written + lifetime);
                 if let Some(receipt) = self.share_ready_receipt.take() {
-                    let _ = receipt.send(Instant::now());
+                    let _ = receipt.send(written);
                 }
             }
             Ok(FedHeader::ShareResult { .. }) => self.share_outstanding = false,
             _ => {}
         }
+    }
+
+    // A declaration owns the slot through assembly, dispatch, and the final
+    // result write. Expiry closes only an idle slot; assembly keeps its own
+    // deadline and does not inherit the session's remaining lifetime.
+    fn share_idle_deadline(&self) -> Option<Instant> {
+        self.share_deadline.filter(|_| !self.share_outstanding)
     }
 
     /// Charge at the declaration, so rejected or replayed calls cannot bypass the budget.
@@ -2425,7 +2455,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         } else {
             crate::share::SHARE_CALLS_MAX
         };
-        if !self.share_ready_sent
+        if self.share_deadline.is_none()
             || self.share_outstanding
             || self.share_calls >= calls_max
             || v2 && len > crate::share::SHARE_V2_BYTES_MAX.saturating_sub(self.share_bytes)

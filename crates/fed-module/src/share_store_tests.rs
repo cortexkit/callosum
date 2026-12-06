@@ -432,6 +432,31 @@ fn share_row_cap_refuses_without_eviction_and_replays_at_capacity() {
 }
 
 #[test]
+fn share_cap_query_skips_readmission_and_stops_at_the_cap() {
+    let f = Fixture::new();
+    let share_id = id(NOW, 1);
+    let (owner, _) = run(f.admit(&share_id, b"r", NOW, None));
+    f.finish(&share_id, &owner.id, "not_run", None).unwrap();
+    // Include a store already over capacity to distinguish a bounded query
+    // from a full count that merely checks whether it is at least the cap.
+    f.sql(&format!("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<{}) INSERT INTO share_calls(peer_fp,share_id,uuid_ms,digest,epoch,state,attempt,owner,created_ms) SELECT 'phone','extra-'||x,0,x,'e','ambiguous',1,'dead',0 FROM n", SHARE_ROWS_MAX));
+    let observed = f
+        .store
+        .store
+        .with_conn(|conn| f.store.count_share_rows_for_cap(conn, "phone"))
+        .unwrap();
+    let before = f.store.share.cap_count_queries.load(Ordering::Relaxed);
+    let (_, attempt) = run(f.admit(&share_id, b"r", NOW, None));
+    let after = f.store.share.cap_count_queries.load(Ordering::Relaxed);
+    assert_eq!(attempt, 2);
+    assert_eq!(
+        (observed, after - before),
+        (SHARE_ROWS_MAX, 0),
+        "count at most the cap and don't count readmission"
+    );
+}
+
+#[test]
 fn share_body_retention_withholds_after_twenty_five_hours_without_deleting_barrier() {
     let f = Fixture::new();
     let id = id(NOW, 1);

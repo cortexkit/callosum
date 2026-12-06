@@ -146,7 +146,7 @@ mod session_assertion {
         };
         // Before share_ready, and again after it, as the first and a later frame.
         assert!(matches!(driver.dispatch(frame(), None), Dispatch::Continue));
-        driver.share_ready_sent = true;
+        driver.note_share_frame_written(&crate::share::share_ready_header(), false);
         assert!(matches!(driver.dispatch(frame(), None), Dispatch::Continue));
     }
 
