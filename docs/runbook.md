@@ -963,6 +963,14 @@ if the whole computer is lost, the journal is restored from the same backup as
 the store and has the same gap; only a store replacement on a surviving
 computer is covered.
 
+A power cut during an append can leave the journal ending in a partial line
+with no newline. Callosum treats that line as never written: an import applies
+the complete lines, and the next append cuts the partial line off first (it
+logs once when it does). A partial retirement line belongs to a retirement that
+never committed, so nothing changes. A partial re-pair line can belong to a
+re-pair that did commit; without it, a later restore retires that device again,
+and you pair it again. Either way nothing you removed comes back.
+
 ### Do not hand-write the roster row
 
 A re-key is structurally a first contact: there is no roster row for the new

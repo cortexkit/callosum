@@ -867,3 +867,62 @@ fn unpairing_a_device_with_no_roster_row_survives_a_trust_restore() {
         std::fs::remove_dir_all(path).unwrap();
     }
 }
+
+/// A crash during a journal append can leave a final line with no newline.
+/// It is treated as never written: the import applies the complete lines, and
+/// the next append cuts the torn bytes off first. A torn line used to refuse
+/// every later import and pairing until someone edited the journal by hand.
+#[test]
+fn a_torn_final_journal_line_is_dropped_and_cut_off_by_the_next_append() {
+    let source = temp_dir("torn-journal-source");
+    let store = FedStore::open(&descriptor(&source)).unwrap();
+    let [retired, torn, next] =
+        std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+    for peer in [retired, torn] {
+        store
+            .roster_commit(peer, RosterEntry::local(LocalTrust::Verified, 0))
+            .unwrap();
+    }
+    drop(store);
+    let backup = export_trust_document(&source.join("store.db")).unwrap();
+
+    let complete = format!(
+        "{{\"peer_pubkey_hex\":\"{}\",\"roster_version_retired\":1,\"retired_at_ms\":5}}\n",
+        retired.to_hex()
+    );
+    let torn_tail = format!("{{\"peer_pubkey_hex\":\"{}\",\"roster_ver", torn.to_hex());
+    let target = temp_dir("torn-journal-target");
+    let journal = target.join("roster-retirements.jsonl");
+    std::fs::write(&journal, format!("{complete}{torn_tail}")).unwrap();
+
+    let receipt = import_trust_document(&backup.bytes, &target, None).unwrap();
+    assert_eq!(receipt.retirements_reapplied, 1);
+    let restored = FedStore::open(&descriptor(&target)).unwrap();
+    assert!(restored.roster_entry(retired).unwrap().is_none());
+    assert!(
+        restored.roster_entry(torn).unwrap().is_some(),
+        "a torn line was never a committed retirement"
+    );
+    drop(restored);
+
+    append_roster_retirement_journal(
+        &target,
+        &RosterJournalEntry::Retire {
+            peer_pubkey_hex: next.to_hex(),
+            roster_version_retired: 1,
+            retired_at_ms: 6,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&journal).unwrap(),
+        format!(
+            "{complete}{{\"peer_pubkey_hex\":\"{}\",\"roster_version_retired\":1,\"retired_at_ms\":6}}\n",
+            next.to_hex()
+        ),
+        "the next append cuts the torn bytes off before writing"
+    );
+    for path in [source, target] {
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}

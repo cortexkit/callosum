@@ -1770,6 +1770,13 @@
         // Positive control: the table exercises the accepting arm.
         assert_eq!(accepted, 2);
     }
+    /// Every journal write goes through `append_locked_roster_retirement_journal`,
+    /// which seeks to the end before writing: even with the handle moved to
+    /// the start elsewhere, an append lands at the end and nothing earlier
+    /// changes. Windows opens the journal without append mode (so a torn final
+    /// line can be cut off), which makes that seek the only thing keeping old
+    /// records intact there. The handle also keeps the read access Windows
+    /// locking needs.
     #[cfg(test)]
     #[test]
     fn windows_journal_append_handle_supports_locking_without_overwriting() {
@@ -1779,6 +1786,12 @@
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(ROSTER_RETIREMENTS_JOURNAL);
         std::fs::write(&path, b"older\n").unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public().to_hex();
+        let entry = |at| RosterJournalEntry::Repair {
+            peer_pubkey_hex: peer.clone(),
+            at_ms: at,
+        };
+        let line = |at| format!("{{\"peer_pubkey_hex\":\"{peer}\",\"repaired\":true,\"at_ms\":{at}}}\n");
         // Request the Windows access mode on every runner, so removing its
         // read access is caught on Unix too rather than only cross-compiled.
         let mut file = roster_retirement_journal_open_options(true)
@@ -1787,23 +1800,27 @@
         file.lock()
             .expect("Windows journal append handle must support locking and reading");
         file.seek(SeekFrom::Start(0)).unwrap();
-        file.write_all(b"newer\n").unwrap();
+        append_locked_roster_retirement_journal(&mut file, &entry(1)).unwrap();
         file.seek(SeekFrom::Start(0)).unwrap();
         let mut contents = String::new();
         file.read_to_string(&mut contents)
             .expect("Windows journal append handle must support locking and reading");
         assert_eq!(
-            contents, "older\nnewer\n",
+            contents,
+            format!("older\n{}", line(1)),
             "append must not overwrite existing records"
         );
         drop(file);
 
         std::fs::write(dir.join("store.db"), b"").unwrap();
         let mut file = lock_roster_retirement_journal(&dir).unwrap();
-        file.write_all(b"last\n").unwrap();
-        file.sync_all().unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        append_locked_roster_retirement_journal(&mut file, &entry(2)).unwrap();
         drop(file);
-        assert_eq!(std::fs::read(&path).unwrap(), b"older\nnewer\nlast\n");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("older\n{}{}", line(1), line(2))
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[cfg(test)]
