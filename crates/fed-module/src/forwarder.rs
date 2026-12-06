@@ -6418,9 +6418,10 @@ mod tests {
         .expect("admission must commit a live reservation");
     }
 
-    /// Wait until a committed row whose call was released before promotion
-    /// is recorded as never dispatched, and check that it took no orphan
-    /// release and kept no reservation.
+    /// Wait until a committed row whose call was released before its
+    /// dispatch task took the row over (promotion) is recorded as never
+    /// dispatched, and check that it took no orphan release and kept no
+    /// reservation.
     async fn wait_for_not_dispatched(store: &FedStore, effect: &EffectRef) {
         tokio::time::timeout(Duration::from_secs(30), async {
             while store.ledger_lookup("fp", effect).unwrap() != LedgerAnswer::NotDispatched {

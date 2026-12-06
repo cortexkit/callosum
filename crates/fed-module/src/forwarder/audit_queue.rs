@@ -72,11 +72,11 @@ async fn run(
             .collect();
         if !events.is_empty() {
             let store = Arc::clone(&store);
-            // Audit failure must not take down the data plane, but it must
-            // scream: it means the tamper-evident record has a gap. A failed
-            // group commit writes its rows again one at a time, so one bad
-            // row (or one transient failure) costs at most that row, as an
-            // inline write did, not the whole group.
+            // A failed audit write must not stop call terminals from going
+            // out, but it must scream: it means the tamper-evident record has
+            // a gap. A failed group commit writes its rows again one at a
+            // time, so one bad row (or one transient failure) costs at most
+            // that row, as an inline write did, not the whole group.
             let written = crate::blocking::run_blocking("audit queue append", move || {
                 let Err(error) = store.append_audit_rows(&events) else {
                     return;
