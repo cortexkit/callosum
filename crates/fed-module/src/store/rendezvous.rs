@@ -1507,9 +1507,14 @@ impl FedStore {
             .check(FaultPoint::AfterRdvTombstoneBeforeSummary);
         update_tombstone_summary_tx(tx, record, supersession_generation)?;
         // A durably tombstoned key's serving ledger goes in this same write;
-        // see `retire_serving_ledger_conn`.
-        if let Ok(key) = PublicKey::from_hex(&record.x25519_pubkey_hex) {
-            super::ledger::retire_serving_ledger_conn(tx, &key.fingerprint())?;
+        // see `retire_serving_ledger_conn`. Only a tombstone that applies to
+        // the key's current enrollment retires it: superseded history (a late
+        // retry, an older generation arriving after the re-enrollment) must
+        // not wipe the ledger of a device that was paired again.
+        if rdv_is_tombstoned_conn(tx, &record.x25519_pubkey_hex)? {
+            if let Ok(key) = PublicKey::from_hex(&record.x25519_pubkey_hex) {
+                super::ledger::retire_serving_ledger_conn(tx, &key.fingerprint())?;
+            }
         }
         let mut outbox_inserted = false;
         if known_computer {

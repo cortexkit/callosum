@@ -1113,6 +1113,53 @@
             })
             .unwrap()
     }
+    /// A tombstone that is already superseded by the key's re-enrollment is
+    /// only history. Storing it must not wipe the serving ledger of the device
+    /// that was paired again.
+    #[cfg(test)]
+    #[test]
+    fn a_superseded_tombstone_keeps_the_serving_ledger() {
+        let dir = temp_dir("ledger-superseded-tombstone");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        store
+            .roster_commit(peer, RosterEntry::local(LocalTrust::Verified, 0))
+            .unwrap();
+        store
+            .rdv_apply_authoritative_registry_snapshot(
+                &[(peer, &[], Some(5), Some("enrollment-new"), false)],
+                1,
+            )
+            .unwrap();
+        let effect = EffectRef {
+            incarnation: "77777777-7777-4777-8777-777777777777".to_string(),
+            seq: 1,
+        };
+        assert_eq!(
+            admit_running(&store, peer, &effect),
+            crate::store::LedgerAdmitDecision::Admit
+        );
+
+        store
+            .rdv_append_tombstone_classified(&supersession_tombstone(
+                peer,
+                1,
+                Some(3),
+                "enrollment-old",
+            ))
+            .unwrap();
+        assert!(
+            !store.rdv_is_tombstoned(peer).unwrap(),
+            "the re-enrollment supersedes the older tombstone"
+        );
+        assert_eq!(
+            ledger_rows(&store, &peer.fingerprint()),
+            vec![(1, "admitted".to_string())],
+            "superseded history must not retire the ledger"
+        );
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
     /// Retirement leaves running dispatches alone. When one settles, its
     /// outcome and audit rows commit as usual and the row goes in the same
     /// commit; a new effect from the removed device is refused before it runs.
