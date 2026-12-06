@@ -805,7 +805,7 @@ fn trust_export_destination(source: &Path, output: &Path) -> Result<PathBuf, Cli
 /// Write the export by temp file and rename, so an interrupted write never
 /// leaves a truncated document where an earlier, complete export used to be.
 fn write_trust_export(output_path: &Path, bytes: &[u8]) -> Result<(), CliError> {
-    atomic_replace(output_path, bytes).map_err(|error| {
+    atomic_replace_with_owner_only(output_path, bytes, true).map_err(|error| {
         CliError::new(
             EXIT_FAILURE,
             format!(
@@ -1402,6 +1402,14 @@ impl ProfileEditLock {
 /// replaced and the link is kept: renaming over the link itself would turn it
 /// into a regular file and silently detach it from the file it pointed to.
 pub fn atomic_replace(path: &Path, contents: &[u8]) -> Result<(), CliError> {
+    atomic_replace_with_owner_only(path, contents, false)
+}
+
+fn atomic_replace_with_owner_only(
+    path: &Path,
+    contents: &[u8],
+    owner_only: bool,
+) -> Result<(), CliError> {
     let resolved = resolve_symlink_target(path)?;
     let path = resolved.as_path();
     if let Some(parent) = path.parent() {
@@ -1421,17 +1429,20 @@ pub fn atomic_replace(path: &Path, contents: &[u8]) -> Result<(), CliError> {
 
     use fed_core::atomic_file::{AtomicFile, FileMode};
 
-    let permissions = match fs::metadata(path) {
-        Ok(metadata) => Some(metadata.permissions()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => {
-            return Err(CliError::new(
-                EXIT_FAILURE,
-                format!("could not read permissions for '{}': {e}", path.display()),
-            ))
+    let mode = if owner_only {
+        FileMode::OwnerOnly
+    } else {
+        match fs::metadata(path) {
+            Ok(metadata) => FileMode::Preserve(metadata.permissions()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileMode::OwnerOnly,
+            Err(e) => {
+                return Err(CliError::new(
+                    EXIT_FAILURE,
+                    format!("could not read permissions for '{}': {e}", path.display()),
+                ))
+            }
         }
     };
-    let mode = permissions.map_or(FileMode::OwnerOnly, FileMode::Preserve);
     let mut staged = AtomicFile::new(path, mode).map_err(|e| {
         CliError::new(
             EXIT_FAILURE,

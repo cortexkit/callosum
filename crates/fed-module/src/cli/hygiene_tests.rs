@@ -78,6 +78,65 @@ fn trust_export_replaces_the_output_file_instead_of_truncating_it() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn trust_export_replacement_is_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = temp_root("trust-export-mode");
+    let output = root.join("trust.json");
+    fs::write(&output, b"earlier export\n").unwrap();
+    fs::set_permissions(&output, fs::Permissions::from_mode(0o644)).unwrap();
+    write_trust_export(&output, b"new export\n").unwrap();
+    assert_eq!(
+        fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn trust_export_replacement_preserves_owner_only_dacl() {
+    fn protected(path: &Path) -> bool {
+        let output = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$ErrorActionPreference = 'Stop'; (Get-Acl -LiteralPath $env:CALLOSUM_TEST_ACL_PATH).AreAccessRulesProtected",
+            ])
+            .env("CALLOSUM_TEST_ACL_PATH", path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        match String::from_utf8(output.stdout).unwrap().trim() {
+            "True" => true,
+            "False" => false,
+            result => panic!("unexpected ACL status: {result}"),
+        }
+    }
+
+    let root = temp_root("trust-export-acl");
+    let plain = root.join("inherits.json");
+    let output = root.join("trust.json");
+    fs::write(&plain, b"control").unwrap();
+    assert!(!protected(&plain), "control must inherit access rules");
+    write_trust_export(&output, b"earlier export\n").unwrap();
+    assert!(protected(&output), "first export must disable inheritance");
+    write_trust_export(&output, b"new export\n").unwrap();
+    assert_eq!(fs::read(&output).unwrap(), b"new export\n");
+    assert!(
+        protected(&output),
+        "the replacement must disable inheritance"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
 fn tombstone() -> LocalTombstoneRecord {
     LocalTombstoneRecord {
         x25519_pubkey_hex: "22".repeat(32),
