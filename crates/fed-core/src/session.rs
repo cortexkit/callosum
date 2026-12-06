@@ -1073,6 +1073,7 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
                         && *feature != "deferred-v1"
                         && (*feature != FEATURE_EFFECTS_V2
                             || (theirs.features.iter().any(|f| f == FEATURE_EFFECTS_V1)
+                                && ours.features.iter().any(|f| f == FEATURE_EFFECTS_V1)
                                 && ours.features.iter().any(|f| f == FEATURE_EFFECTS_V2)))
                         && (*feature != FEATURE_LEAF_BRIDGE_V1
                             || leaf_bridge_negotiated(&ours.features, &theirs.features))
@@ -5610,12 +5611,16 @@ mod tests {
                     peer_features.contains(&FEATURE_EFFECTS_V1)
                 );
                 assert_eq!(ours.peer_supports_effects_v2(), both);
-                assert_eq!(
-                    theirs.peer_supports_effects_v2(),
-                    peer_features.contains(&FEATURE_EFFECTS_V2)
-                );
+                assert_eq!(theirs.peer_supports_effects_v2(), both);
                 assert_eq!(
                     ours.peer_features
+                        .iter()
+                        .any(|feature| feature == FEATURE_EFFECTS_V2),
+                    both
+                );
+                assert_eq!(
+                    theirs
+                        .peer_features
                         .iter()
                         .any(|feature| feature == FEATURE_EFFECTS_V2),
                     both
