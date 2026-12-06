@@ -238,8 +238,8 @@ fn device_record_vectors() -> Vec<DeviceRecordVector> {
         .collect()
 }
 
-fn epoch_push_vectors() -> Vec<EpochPushVector> {
-    fs::read_to_string(vectors_dir().join("epoch-push-claims.jsonl"))
+fn epoch_push_vectors_from(file: &str) -> Vec<EpochPushVector> {
+    fs::read_to_string(vectors_dir().join(file))
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -1868,17 +1868,23 @@ fn epoch_push_parser_preserves_claims_and_refuses_unknown_reason() {
 
 #[test]
 fn epoch_push_claim_vectors_pin_number_and_string_shapes() {
-    let vectors = epoch_push_vectors();
-    assert!(
-        !vectors.is_empty(),
-        "epoch-push-claims.jsonl must carry at least one shared fixture"
-    );
-    assert_eq!(
-        vectors.len(),
-        15,
-        "the complete epoch-push-claims fixture set must be present; a truncated file must fail loudly"
-    );
+    // The published v1.0 set stays byte-for-byte unchanged; v1.1 repeats it and
+    // adds the decimal-string bound. Both must hold against the same parser.
+    for (file, count) in [
+        ("epoch-push-claims.jsonl", 15),
+        ("epoch-push-claims-v1.1.jsonl", 18),
+    ] {
+        let vectors = epoch_push_vectors_from(file);
+        assert_eq!(
+            vectors.len(),
+            count,
+            "the complete {file} fixture set must be present; a truncated file must fail loudly"
+        );
+        check_epoch_push_vectors(vectors);
+    }
+}
 
+fn check_epoch_push_vectors(vectors: Vec<EpochPushVector>) {
     for vector in vectors {
         let jws = epoch_push_jws(&vector.jws_payload);
         match vector.expected.as_str() {

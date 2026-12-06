@@ -36,7 +36,7 @@ use crate::{
     frame::{
         checked_frame_lengths, encode_frame, CallFrameKind, CallSurface, ConfirmedRange, EffectRef,
         EffectStatusKind, EffectStatusListItem, FedFrame, FedHeader, FrameAssembler,
-        FrameEncodeError, FrameError, HelloAnnouncement, MAX_CATALOG_BODY_BYTES,
+        FrameEncodeError, FrameError, HelloAnnouncement, HelloRangeError, MAX_CATALOG_BODY_BYTES,
         MAX_CONFIRMED_RANGES, MAX_LIST_EFFECTS,
     },
     share::{SessionKind, SESSION_KIND_SHARE},
@@ -1008,6 +1008,12 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
         let FedHeader::Hello(theirs) = frame.header else {
             unreachable!("the hello-only assembler refuses every other first frame");
         };
+        // An empty `versions` list is outside the hello's valid ranges
+        // (fed-wire §6), a limits refusal. Checked before negotiating, which
+        // would otherwise report it as a version mismatch.
+        if theirs.versions.is_empty() {
+            return Err(limits(HelloRangeError::BadVersions.to_string()));
+        }
         let Some(version) = theirs.negotiate_version(SUPPORTED_VERSIONS) else {
             return Err(HelloError::VersionUnsupported { deadline });
         };
@@ -7947,6 +7953,15 @@ mod tests {
             Some("fed_limits_unsupported"),
             "{field} = {shown} was refused as {error}, not as a limits violation"
         );
+    }
+
+    /// fed-wire §6 lists a non-empty `versions` among the hello's valid
+    /// ranges, so an empty list is a limits refusal. It must not be answered
+    /// as a version mismatch, which is for a non-empty list with no common
+    /// entry.
+    #[tokio::test]
+    async fn hello_with_empty_versions_is_a_limits_refusal() {
+        assert_refused("versions", serde_json::json!([])).await;
     }
 
     /// Both hello maps accept up to eight kinds; the ninth is a limits refusal.

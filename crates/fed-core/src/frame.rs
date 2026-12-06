@@ -385,23 +385,23 @@ impl FedHeader {
     }
 
     /// The list body is the concatenation of included recorded item bodies.
-    pub fn declared_body_len(&self) -> Option<usize> {
+    ///
+    /// Item lengths are 64-bit safe integers, so the sum is taken in 64 bits
+    /// with checked additions. A sum that overflows is returned as `u64::MAX`,
+    /// which no four-byte frame length can equal, so the frame is a mismatch.
+    pub fn declared_body_len(&self) -> Option<u64> {
         match self {
             Self::EffectStatusListResult { busy: true, .. } => Some(0),
             Self::EffectStatusListResult { items, .. } => Some(
                 items
                     .iter()
-                    .map(|item| {
-                        if item.status == EffectStatusKind::Recorded
+                    .filter(|item| {
+                        item.status == EffectStatusKind::Recorded
                             && !item.body_omitted
                             && !item.body_deferred
-                        {
-                            item.body_len as usize
-                        } else {
-                            0
-                        }
                     })
-                    .sum(),
+                    .try_fold(0u64, |sum, item| sum.checked_add(item.body_len))
+                    .unwrap_or(u64::MAX),
             ),
             _ => None,
         }
@@ -1639,13 +1639,16 @@ pub fn subscription_header(header: &FedHeader) -> Result<Vec<u8>, HeaderError> {
 
 fn validate_subscription_body(header: &FedHeader, body: &[u8]) -> Result<(), FrameError> {
     if matches!(header, FedHeader::End { reason, .. } if reason == "module_error") {
-        let valid = strict_json::parse(body).ok().is_some_and(|value| {
-            let obj = value.as_object().expect("strict parse guarantees object");
-            obj.get("code")
-                .and_then(Value::as_str)
-                .is_some_and(|code| !code.is_empty())
-                && obj.get("message").is_none_or(Value::is_string)
-        });
+        // The body may be as large as the negotiated body cap and only its
+        // validity and two members matter, so it is checked without building
+        // a JSON tree of it.
+        use strict_json::TopLevelMember;
+        let valid = strict_json::validate_top_level_strings(body, ["code", "message"]).is_ok_and(
+            |[code, message]| {
+                matches!(code, TopLevelMember::String(code) if !code.is_empty())
+                    && !matches!(message, TopLevelMember::Other)
+            },
+        );
         if !valid {
             return Err(FrameError::Header(HeaderError::FieldRange {
                 field: "module_error body",
@@ -2299,7 +2302,7 @@ impl FrameAssembler {
                     if body_len > 0 && !header.allows_nonempty_body()
                         || header
                             .declared_body_len()
-                            .is_some_and(|declared| declared != body_len)
+                            .is_some_and(|declared| declared != body_len as u64)
                     {
                         return Err(FrameError::UnexpectedBody {
                             type_name: header_type_name(&header),
@@ -3744,5 +3747,42 @@ mod tests {
             name.validate_ranges(),
             Err(HelloRangeError::DeviceNameTooLong)
         );
+    }
+
+    /// An `effect_status_list_result` frame must carry exactly the sum of its
+    /// included item lengths (fed-wire §5.1 note 1). Item lengths are 64-bit,
+    /// so the sum is taken in 64 bits and an overflow is a mismatch: no
+    /// four-byte frame length can equal it. Summing in `usize` panicked on
+    /// overflow in debug builds and, on a 32-bit target, truncated each item.
+    #[test]
+    fn list_result_body_sum_overflow_is_a_mismatch_not_a_panic() {
+        let item = |seq, body_len| EffectStatusListItem {
+            effect: EffectRef {
+                incarnation: TEST_INCARNATION.into(),
+                seq,
+            },
+            status: EffectStatusKind::Recorded,
+            ledger_complete: true,
+            k: Some(CallFrameKind::Response),
+            body_omitted: false,
+            body_deferred: false,
+            body_len,
+        };
+        let header = |items| FedHeader::EffectStatusListResult {
+            query_id: 1,
+            ledger_epoch: "epoch".into(),
+            busy: false,
+            items,
+        };
+        let overflowing = header(vec![item(1, u64::MAX), item(2, 1)])
+            .declared_body_len()
+            .expect("a list result declares its body length");
+        assert_eq!(overflowing, u64::MAX);
+        // One item of 4 GiB: a 32-bit `usize` would truncate it to 0 and match
+        // an empty body.
+        let four_gib = header(vec![item(1, 1 << 32)])
+            .declared_body_len()
+            .expect("a list result declares its body length");
+        assert_eq!(four_gib, 1 << 32);
     }
 }

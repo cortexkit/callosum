@@ -1030,6 +1030,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated device-approval notices, CLOUD design r3.2)",
         "source_path": "crates/fed-core/src/rdv/approval_notices_tests.rs",
     },
+    "test-vectors/rdv-wire/SHA256SUMS": {
+        "sha256": "826d07b9ed01cd9f1f5b994bc59dbdab521d1318e0d14a580dd15c2a027a7665",
+        "source_repo": "callosum (rdv-wire versioned vectors)",
+        "source_path": "test-vectors/rdv-wire/SHA256SUMS",
+    },
+    "test-vectors/rdv-wire/epoch-push-claims-v1.1.jsonl": {
+        "sha256": "41d11d2dc5cf7d1d5085850d82520fe40312674143e6ddffebe407bac06b90f9",
+        "source_repo": "callosum (rdv-wire-epoch-push-claims-v1.1, hand-authored)",
+        "source_path": "test-vectors/rdv-wire/epoch-push-claims-v1.1.jsonl",
+    },
+    "test-vectors/rdv-wire/registry-capabilities-v1.1.jsonl": {
+        "sha256": "3dfe31f9b0f13e4600b13e9cc6fdc57b1f5a9da81177ef56ac59d2846e65615b",
+        "source_repo": "callosum (production-generated registry-capabilities-vectors-v1.1)",
+        "source_path": "crates/fed-core/src/rdv/message.rs:registry_capabilities_generated_vectors_match",
+    },
     "test-vectors/device-approval-server/enroll-flow.json": {
         "sha256": "8556df675150789cf3139df97206e5e23171e00aaf59a2aaea25636b321c24f1",
         "source_repo": "cortexkit-cloud (enroll-flow-vectors-v1)",

@@ -130,3 +130,66 @@ fn registry_row_key_must_be_64_lowercase_hex_and_not_small_order() {
         );
     }
 }
+
+/// The order-1 Ed25519 point (the identity), spelled as 64 lowercase hex
+/// characters. The row check is on spelling only, so it is accepted here; a
+/// signature check with it fails wherever the key is used.
+const WEAK_ED25519_KEY: &str = "0100000000000000000000000000000000000000000000000000000000000000";
+
+const ED25519_MESSAGE: &str = "registry row ed25519_pubkey_hex";
+
+/// A registry row's Ed25519 key must be spelled as exactly 64 lowercase hex
+/// characters, the form the account service always sends. A row that breaks
+/// it refuses the whole signed payload, as a bad X25519 key does. Whether the
+/// key is a usable curve point is not checked, because the service does not
+/// check it either.
+#[test]
+fn registry_row_ed25519_key_must_be_64_lowercase_hex() {
+    let real = AccountSigningKeyPair::from_seed("row-key", [7; 32])
+        .pin()
+        .ed25519_pubkey_hex;
+    assert!(real.bytes().any(|b| b.is_ascii_lowercase()));
+    let cases: Vec<(&str, String, Option<&str>)> = vec![
+        ("real-key", real.clone(), None),
+        (
+            "uppercase",
+            real.to_ascii_uppercase(),
+            Some(ED25519_MESSAGE),
+        ),
+        ("62-chars", real[..62].to_string(), Some(ED25519_MESSAGE)),
+        ("65-chars", format!("{real}a"), Some(ED25519_MESSAGE)),
+        ("non-hex", format!("g{}", &real[1..]), Some(ED25519_MESSAGE)),
+        ("empty", String::new(), Some(ED25519_MESSAGE)),
+        ("weak-point", WEAK_ED25519_KEY.to_string(), None),
+    ];
+    for (case, key, expected) in cases {
+        let mut device = registry_row(Vec::new());
+        device.ed25519_pubkey_hex = key;
+        let joined = SignedPayload::DeviceJoined(DeviceJoined {
+            server_seq: DecimalString::from(7),
+            device: device.clone(),
+            issued_at_ms: DecimalString::from(1_700_000_000_000),
+            join_event_id: "01J4K9P5M7Q8R2S3T4V6W1X0YZ".into(),
+        });
+        assert_key_case(
+            "joined row",
+            case,
+            parse_signed_payload_value(serde_json::to_value(joined).unwrap()),
+            expected,
+        );
+        // The snapshot parser that tolerates oversized rows still refuses a
+        // malformed key: only the candidate count is tolerated.
+        let snapshot = serde_json::to_value(SignedPayload::RegistrySnapshot(RegistrySnapshot {
+            server_seq: DecimalString::from(7),
+            devices: vec![device],
+        }))
+        .unwrap();
+        assert_key_case(
+            "tolerant snapshot row",
+            case,
+            parse_signed_payload_value_tolerating_oversized_snapshot_rows(snapshot)
+                .map(|(payload, _)| payload),
+            expected,
+        );
+    }
+}

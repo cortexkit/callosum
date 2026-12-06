@@ -267,6 +267,23 @@ impl RegistryRow {
     /// once instead of parsing every address again here.
     fn validate_structure(&self) -> Result<(), MessageError> {
         validate_x25519_pubkey_hex(&self.x25519_pubkey_hex, "registry row x25519_pubkey_hex")?;
+        // Spelling only: exactly 64 lowercase hex characters, the form the
+        // account service always sends. Whether the key is a usable curve
+        // point is not checked, because the service does not check it either,
+        // and refusing a row on a rule it does not enforce could drop a live
+        // device. Anything that verifies a signature with this key already
+        // fails on a bad point.
+        if self.ed25519_pubkey_hex.len() != 64
+            || !self
+                .ed25519_pubkey_hex
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(MessageError::Validation(
+                "registry row ed25519_pubkey_hex must be exactly 64 lowercase hex characters"
+                    .into(),
+            ));
+        }
         if self.capabilities.len() > 8 {
             return Err(MessageError::Validation(
                 "registry row capabilities allows at most 8 tokens".into(),
@@ -737,7 +754,10 @@ where
             E: de::Error,
         {
             let decimal = DecimalString::new(value).map_err(de::Error::custom)?;
-            decimal.parse_u64().map_err(de::Error::custom)
+            let parsed = decimal.parse_u64().map_err(de::Error::custom)?;
+            // The string spelling has the same bound as the number: one epoch
+            // must never be refused in one spelling and accepted in the other.
+            self.visit_u64(parsed)
         }
 
         fn visit_u64<E>(self, value: u64) -> Result<u64, E>
@@ -1736,7 +1756,34 @@ mod tests {
     struct CapabilityCase {
         name: &'static str,
         capabilities: Option<Value>,
+        /// Replaces the fixture row's `ed25519_pubkey_hex` when set.
+        ed25519_pubkey_hex: Option<String>,
         validation_message: Option<&'static str>,
+    }
+
+    /// Row cases published from v1.1 of the registry vectors on: the row's
+    /// Ed25519 key spelling. The fixture key `22..22` stays accepted, since
+    /// only the spelling is checked.
+    fn row_key_cases() -> Vec<CapabilityCase> {
+        let spelling =
+            "registry row ed25519_pubkey_hex must be exactly 64 lowercase hex characters";
+        [
+            ("ed25519-uppercase", "AB".repeat(32), Some(spelling)),
+            ("ed25519-62-characters", "22".repeat(31), Some(spelling)),
+            (
+                "ed25519-non-hex",
+                format!("g{}", "2".repeat(63)),
+                Some(spelling),
+            ),
+        ]
+        .into_iter()
+        .map(|(name, key, validation_message)| CapabilityCase {
+            name,
+            capabilities: None,
+            ed25519_pubkey_hex: Some(key),
+            validation_message,
+        })
+        .collect()
     }
 
     fn capability_cases() -> Vec<CapabilityCase> {
@@ -1820,6 +1867,7 @@ mod tests {
         .map(|(name, capabilities, validation_message)| CapabilityCase {
             name,
             capabilities,
+            ed25519_pubkey_hex: None,
             validation_message,
         })
         .collect()
@@ -1829,6 +1877,9 @@ mod tests {
         let mut row = serde_json::to_value(registry_row(Vec::new())).unwrap();
         if let Some(capabilities) = &case.capabilities {
             row["capabilities"] = capabilities.clone();
+        }
+        if let Some(key) = &case.ed25519_pubkey_hex {
+            row["ed25519_pubkey_hex"] = Value::String(key.clone());
         }
         match kind {
             "registry_snapshot" => serde_json::json!({
@@ -1920,14 +1971,15 @@ mod tests {
         check_capability_case("unknown-well-formed");
     }
 
-    #[test]
-    fn registry_capabilities_generated_vectors_match() {
+    /// One generated vector line per case, after checking each case through
+    /// every signed payload kind and both snapshot parsers.
+    fn generated_registry_vectors(cases: &[CapabilityCase]) -> String {
         let mut generated = String::new();
-        for case in capability_cases() {
-            let payload = capability_payload(&case, "registry_snapshot");
+        for case in cases {
+            let payload = capability_payload(case, "registry_snapshot");
             let raw = canonical_json(&payload).unwrap();
             let message = check_capability_result(
-                &case,
+                case,
                 parse_signed_payload_value(json::parse(raw.as_bytes()).unwrap()),
             );
             generated.push_str(
@@ -1941,10 +1993,10 @@ mod tests {
             );
             generated.push('\n');
             for kind in ["registry_snapshot", "registry_delta", "device_joined"] {
-                let value = capability_payload(&case, kind);
-                check_capability_result(&case, parse_signed_payload_value(value.clone()));
+                let value = capability_payload(case, kind);
+                check_capability_result(case, parse_signed_payload_value(value.clone()));
                 check_capability_result(
-                    &case,
+                    case,
                     parse_signed_payload_value_tolerating_oversized_snapshot_rows(value).map(
                         |(payload, dropped)| {
                             assert!(dropped.is_empty());
@@ -1954,12 +2006,28 @@ mod tests {
                 );
             }
         }
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/rdv-wire/registry-capabilities.jsonl");
+        generated
+    }
+
+    /// v1.0 is published and only compared. v1.1 repeats its cases and adds
+    /// the row key cases; the update variable writes v1.1 only.
+    #[test]
+    fn registry_capabilities_generated_vectors_match() {
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/rdv-wire");
+        let v1_0 = generated_registry_vectors(&capability_cases());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("registry-capabilities.jsonl")).unwrap(),
+            v1_0
+        );
+        let mut cases = capability_cases();
+        cases.extend(row_key_cases());
+        let v1_1 = generated_registry_vectors(&cases);
+        let path = dir.join("registry-capabilities-v1.1.jsonl");
         if std::env::var_os("UPDATE_REGISTRY_CAPABILITIES_VECTORS").is_some() {
-            std::fs::write(&path, &generated).unwrap();
+            std::fs::write(&path, &v1_1).unwrap();
         }
-        assert_eq!(std::fs::read_to_string(path).unwrap(), generated);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), v1_1);
     }
 
     #[test]
