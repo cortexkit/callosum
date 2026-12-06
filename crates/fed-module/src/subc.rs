@@ -2477,6 +2477,19 @@ impl PeerDispatch {
             .await
     }
 
+    /// The provider registration a placement for `module` is made against:
+    /// `None` when this dispatch has no peer scopes, so nothing is checked.
+    fn current_provider_registration(
+        &self,
+        module: &str,
+    ) -> Option<Option<FederatedProviderRegistration>> {
+        self.federated_peer?;
+        self.inner
+            .federated_scopes
+            .get()
+            .and_then(|scopes| scopes.provider_registration(module).ok())
+    }
+
     /// Bind one admitted route. The returned handle is permanently tied to the
     /// current subc connection and is never put through the managed cache.
     ///
@@ -3309,6 +3322,9 @@ impl LocalDispatch for PeerDispatch {
         body: Vec<u8>,
         framed: bool,
     ) -> DispatchOutcome {
+        // Recorded before the selector is chosen, so a provider replaced
+        // before the call goes out is caught as in `call_prepared`.
+        let provider_registration = self.current_provider_registration(module);
         let selector = match self.prepare_federated_scope_selector(module).await {
             Ok(selector) => selector,
             Err(error) => return DispatchOutcome::NotDispatched(error, None),
@@ -3331,6 +3347,7 @@ impl LocalDispatch for PeerDispatch {
             framed,
             crate::forwarder::PreparedDispatch {
                 selector,
+                provider_registration,
                 ..Default::default()
             },
         )
@@ -3413,7 +3430,8 @@ impl LocalDispatch for PeerDispatch {
             finish!(operations.serve(&name, &body).await);
         }
         let declaration_fence = prepared.declaration_fence.take();
-        let provider_registration = prepared.provider_registration.take();
+        let placed = prepared.provider_registration.is_some();
+        let mut provider_registration = prepared.provider_registration.take();
         macro_rules! check_prepared_provider {
             () => {
                 if let Some(expected) = &provider_registration {
@@ -3440,18 +3458,25 @@ impl LocalDispatch for PeerDispatch {
                 module_id: module.to_string(),
             },
         };
-        let scope_selector = match (prepared.selector.clone(), provider_registration.is_some()) {
+        let scope_selector = match (prepared.selector.clone(), placed) {
             (selector, true) | (selector @ Some(_), false) => selector,
-            (None, false) => match timings
-                .measure(
-                    PeerDispatchStage::Scope,
-                    self.prepare_federated_scope_selector(module),
-                )
-                .await
-            {
-                Ok(selector) => selector,
-                Err(error) => finish!(DispatchOutcome::NotDispatched(error, None)),
-            },
+            (None, false) => {
+                // A call without attribution is placed here, under the peer's
+                // base scope or none. Record the registration this placement
+                // is for, so the checks below refuse the call if the provider
+                // is replaced while it waits, in either opt-in direction.
+                provider_registration = self.current_provider_registration(module);
+                match timings
+                    .measure(
+                        PeerDispatchStage::Scope,
+                        self.prepare_federated_scope_selector(module),
+                    )
+                    .await
+                {
+                    Ok(selector) => selector,
+                    Err(error) => finish!(DispatchOutcome::NotDispatched(error, None)),
+                }
+            }
         };
         let _placement = prepared;
         // A verified session must not travel on a route bound without its

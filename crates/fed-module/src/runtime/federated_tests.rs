@@ -902,6 +902,103 @@ async fn provider_opt_in_change_after_placement_does_not_dispatch() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+/// A call without attribution is placed at dispatch, under the peer's base
+/// scope or none. If the provider is replaced while the call waits for its
+/// module window, in either opt-in direction, the call must not go out under
+/// the placement made for the old registration.
+#[tokio::test]
+async fn unattributed_call_waiting_for_its_window_rechecks_the_provider() {
+    use crate::forwarder::{DispatchOutcome, LocalDispatch};
+
+    let (mut scopes, mut harness, directory) =
+        scope_test_manager("unattributed-provider-change").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    let shared = ConsumerDispatchShared::disconnected();
+    let manager = Arc::get_mut(&mut scopes).unwrap();
+    manager.handle = control.clone();
+    manager.dispatch = Arc::downgrade(&shared);
+    let provider = Principal::Reserved {
+        module_id: "stub".into(),
+    };
+    let key = seed_scope_test_peer(&scopes, &directory);
+    seed_scope_test_base(&scopes, &control, key, Some(provider.clone())).await;
+    shared
+        .federated_scopes
+        .set(Arc::clone(&scopes))
+        .ok()
+        .unwrap();
+    shared.set_scripted_outcome(DispatchOutcome::Response {
+        body: b"ok".to_vec(),
+        binary: false,
+    });
+    let dispatch = Arc::new(
+        crate::subc::PeerDispatch::new(
+            Arc::clone(&shared),
+            subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+        )
+        .with_federated_peer(key),
+    );
+    let set_registration = |enabled: bool, spawn| {
+        scopes.providers.write().unwrap().insert(
+            "stub".into(),
+            crate::subc::FederatedProviderRegistration {
+                declares_federated: enabled,
+                principal: enabled.then(|| provider.clone()),
+                incarnation: Some("fixture-daemon".into()),
+                spawn: Some(spawn),
+            },
+        );
+    };
+    let mut refused = Vec::new();
+    for (seq, (before, after)) in [(true, false), (false, true)].into_iter().enumerate() {
+        set_registration(before, 1);
+        let window = scopes
+            .acquire_module_window(key, "stub", CallSurfaceKind::Tool)
+            .await;
+        let memos = shared.route_build_class_count();
+        let call = tokio::spawn({
+            let dispatch = Arc::clone(&dispatch);
+            async move {
+                dispatch
+                    .call_prepared(
+                        &fed_core::frame::EffectRef {
+                            incarnation: uuid::Uuid::nil().to_string(),
+                            seq: seq as u64 + 1,
+                        },
+                        "stub",
+                        "read",
+                        CallSurfaceKind::Tool,
+                        br#"{"name":"read","arguments":{}}"#.to_vec(),
+                        false,
+                        crate::forwarder::PreparedDispatch::default(),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while shared.route_build_class_count() == memos {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the call chose its scope and waits for the module window");
+        set_registration(after, 2);
+        drop(window);
+        let outcome = tokio::time::timeout(Duration::from_secs(30), call)
+            .await
+            .unwrap()
+            .unwrap();
+        refused.push(matches!(outcome, DispatchOutcome::NotDispatched(_, None)));
+    }
+    assert_eq!(refused, [true, true]);
+    assert_eq!(shared.dispatched_calls(), 0);
+    drop(dispatch);
+    drop(shared);
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 #[tokio::test]
 async fn base_and_claim_routes_share_a_window_of_two_and_third_waits() {
     let (scopes, mut harness, directory) = scope_test_manager("shared-window").await;
