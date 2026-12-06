@@ -529,6 +529,136 @@
         }
     }
 
+    /// A refusal the calling machine reads as "never ran" is checked against
+    /// another copy of the same effect first. Here a copy is recorded while
+    /// this call waits at its final start, and the rename that pauses new
+    /// calls makes the final start refuse: the call must be answered with the
+    /// recorded outcome, not `fed_busy`.
+    #[tokio::test]
+    async fn never_ran_refusal_answers_for_a_copy_recorded_meanwhile() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let exposure = vec![ExposeEntry::Tool {
+            module: "remote".into(),
+            tool: "mutate".into(),
+        }];
+        let (session, _events, _, link) = harness.peer_session_with_catalog_and_exposure(
+            None,
+            None,
+            &exposure,
+            CatalogClient::new(&harness.root.join("missing-connection.json")),
+        );
+        let peer = Arc::clone(&session.peer);
+        let reachability = Arc::new(LedgerReachability::new(
+            Arc::clone(&harness.store),
+            harness.peer_fp.clone(),
+        ));
+        let ledger_admission: Arc<dyn EffectAdmission> =
+            Arc::new(LedgerAdmission::with_reachability(
+                Arc::clone(&harness.store),
+                harness
+                    .store
+                    .ledger_test_peer_key("ledger-admission")
+                    .unwrap(),
+                peer.max_ledger_rows_per_peer,
+                peer.max_ledger_bytes_per_peer,
+                reachability,
+                Arc::clone(&link.effect_registry),
+            ));
+        let dispatch = Arc::new(CountingPureDispatch {
+            calls: AtomicUsize::new(0),
+        });
+        let (out, mut terminals) = mpsc::channel(1);
+        let forwarder = Arc::new(Forwarder::with_execution_budget_and_authority(
+            Arc::clone(&dispatch),
+            ledger_admission,
+            Arc::clone(&harness.store),
+            harness.peer_fp.clone(),
+            Arc::clone(&link.execution_budget),
+            Duration::from_millis(peer.ledger_dispatch_max_ms),
+            true,
+            session.negotiated.peer_max_body_bytes,
+            Some(Arc::clone(&harness.admission)),
+            crate::forwarder::test_catalog_watch(),
+            out,
+        ));
+        let permit = harness
+            .admission
+            .inbound_permit(session.admission_generation, session.authority_generation)
+            .unwrap();
+        let (entered, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release) = tokio::sync::oneshot::channel();
+        forwarder.install_final_start_wait(crate::forwarder::TestInlineOutputWait {
+            entered,
+            release,
+        });
+        let effect = EffectRef {
+            incarnation: INC_B.into(),
+            seq: 48,
+        };
+        let serving = tokio::spawn({
+            let forwarder = Arc::clone(&forwarder);
+            let peer = Arc::clone(&peer);
+            let call = InboundCall {
+                on_behalf_of: None,
+                origin: None,
+                peer_call_origin_v1: false,
+                effect: effect.clone(),
+                module: "remote".into(),
+                surface: CallSurface::Tool,
+                mutating: Some(true),
+                confirmed_watermark: None,
+                peer_mgmt_v1: false,
+                authority_snapshot: permit.snapshot.clone(),
+                deadline_ms: 30_000,
+                framed: false,
+                body: call_body("mutate"),
+            };
+            async move { forwarder.on_call(&peer, call).await }
+        });
+        timeout(Duration::from_secs(30), entered_rx)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Another copy of the effect is admitted and recorded meanwhile.
+        assert!(
+            harness
+                .store
+                .ledger_admit_typed(
+                    &harness.peer_fp,
+                    &effect,
+                    1024,
+                    100,
+                    1 << 30,
+                    0,
+                    None,
+                    &mut || true,
+                )
+                .unwrap()
+                .committed
+        );
+        harness
+            .store
+            .ledger_record(&harness.peer_fp, &effect, "response", b"done", false, 0)
+            .unwrap();
+        harness.admission.lock_state().scope_rename_pending = true;
+        release_tx.send(()).unwrap();
+
+        let terminal = timeout(Duration::from_secs(30), terminals.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (terminal.kind, terminal.body.as_slice()),
+            ("response", b"done".as_slice()),
+            "the copy's recorded outcome must answer, not a never-ran refusal"
+        );
+        assert_eq!(dispatch.calls.load(AtomicOrdering::SeqCst), 0);
+        serving.await.unwrap();
+        forwarder.shutdown();
+        harness.cleanup();
+    }
+
     /// fed-wire §8.3 makes `mutating` REQUIRED on every call once effects-v1 is
     /// negotiated, and §10.5 classes a header-schema violation as fail-loud:
     /// `fed_protocol_violation` and close, never a per-call refusal.

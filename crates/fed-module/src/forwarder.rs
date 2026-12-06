@@ -1817,6 +1817,34 @@ impl<D: LocalDispatch> Forwarder<D> {
         })
     }
 
+    /// Refuse `call` with `code`, unless the code tells the calling machine
+    /// the call never ran and another copy of the same effect has been
+    /// admitted or recorded since this call was classified, on this session
+    /// or another of the peer's. That copy's answer is given instead, so a
+    /// change that did run is never reported as unsent. A ledgered caller
+    /// must end its own registry entry first, or it would find itself.
+    #[allow(clippy::too_many_arguments)]
+    async fn refuse_unless_other_copy(
+        &self,
+        peer: &Peer,
+        call: &InboundCall,
+        call_meta: &CallMeta,
+        canonical_name: &str,
+        code: &str,
+        message: &str,
+        payload_len: Option<usize>,
+    ) -> OutboundCallFrame {
+        if refusal_proves_never_ran(code) {
+            if let Some(decision) = self.answer_for_other_copy(call_meta).await {
+                if let Some(frame) = self.existing_call_frame(peer, call, decision).await {
+                    return frame;
+                }
+            }
+        }
+        self.refuse_with_payload_len(peer, call, canonical_name, code, message, payload_len)
+            .await
+    }
+
     /// Handle one inbound `call`. Admission is decided inline; an admitted call
     /// spawns its dispatch task and returns. Immediate terminals are returned to
     /// the session so it can place them on the bounded output queue itself.
@@ -1885,8 +1913,16 @@ impl<D: LocalDispatch> Forwarder<D> {
             .is_err()
         {
             return Some(
-                self.refuse(peer, &call, "", "fed_bad_call", "invalid call origin facts")
-                    .await,
+                self.refuse_unless_other_copy(
+                    peer,
+                    &call,
+                    &call_meta,
+                    "",
+                    "fed_bad_call",
+                    "invalid call origin facts",
+                    None,
+                )
+                .await,
             );
         }
         if let Some(value) = &call.on_behalf_of {
@@ -1894,12 +1930,14 @@ impl<D: LocalDispatch> Forwarder<D> {
                 || crate::claims::Claim::parse(value).is_err()
             {
                 return Some(
-                    self.refuse(
+                    self.refuse_unless_other_copy(
                         peer,
                         &call,
+                        &call_meta,
                         "",
                         "fed_bad_call",
                         "invalid claim or non-computer claimant",
+                        None,
                     )
                     .await,
                 );
@@ -1914,9 +1952,10 @@ impl<D: LocalDispatch> Forwarder<D> {
             Ok(checked) => checked,
             Err(refusal) => {
                 return Some(
-                    self.refuse_with_payload_len(
+                    self.refuse_unless_other_copy(
                         peer,
                         &call,
+                        &call_meta,
                         &refusal.name,
                         refusal.code,
                         &refusal.message,
@@ -1957,12 +1996,14 @@ impl<D: LocalDispatch> Forwarder<D> {
                 Some(guard) => Some(Arc::new(guard)),
                 None => {
                     return Some(
-                        self.refuse(
+                        self.refuse_unless_other_copy(
                             peer,
                             &call,
+                            &call_meta,
                             &canonical.name,
                             "fed_busy",
                             "scope rename is pending",
+                            None,
                         )
                         .await,
                     )
@@ -2549,9 +2590,20 @@ impl<D: LocalDispatch> Forwarder<D> {
                     &canonical.name,
                     "authority changed before ledger admission",
                 );
+                // Nothing was admitted for this call. End its registry entry
+                // so the check for another copy does not find this one.
+                hold.end();
                 return Some(
-                    self.refuse(peer, &call, &canonical.name, refusal.0, refusal.1)
-                        .await,
+                    self.refuse_unless_other_copy(
+                        peer,
+                        &call,
+                        &call_meta,
+                        &canonical.name,
+                        refusal.0,
+                        refusal.1,
+                        None,
+                    )
+                    .await,
                 );
             }
         };
@@ -3056,8 +3108,16 @@ impl<D: LocalDispatch> Forwarder<D> {
                     "authority changed before dispatch",
                 );
                 return Some(
-                    self.refuse(peer, &call, &canonical.name, refusal.0, refusal.1)
-                        .await,
+                    self.refuse_unless_other_copy(
+                        peer,
+                        &call,
+                        &call_meta,
+                        &canonical.name,
+                        refusal.0,
+                        refusal.1,
+                        None,
+                    )
+                    .await,
                 );
             }
         };
@@ -4383,6 +4443,26 @@ fn dispatch_outcome_to_frame(
         outcome_code,
         detail,
     }
+}
+
+/// Whether the calling machine settles a ledgered call refused with `code` as
+/// never run (`ledgered_terminal_disposition` in `cortexkit-fed-client`, which
+/// a test keeps this list equal to).
+fn refusal_proves_never_ran(code: &str) -> bool {
+    matches!(
+        code,
+        "fed_not_exposed"
+            | "fed_unknown_module"
+            | "fed_bad_call"
+            | "fed_claim_unsupported"
+            | FED_PAYLOAD_NOT_ACCEPTED
+            | FED_PAYLOAD_TOO_LARGE
+            | "fed_busy"
+            | "fed_duplicate_effect"
+            | "fed_ledger_full"
+            | FED_NOT_READY
+            | FED_TARGET_UNAVAILABLE
+    )
 }
 
 fn cap_compliant_terminal(
@@ -12278,6 +12358,53 @@ mod tests {
         );
         assert!(rx.try_recv().is_err());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// The forwarder re-reads for another copy of an effect exactly before
+    /// the refusals the calling machine settles as never run.
+    #[test]
+    fn never_ran_refusals_match_the_origin_classifier() {
+        use cortexkit_fed_client::LedgeredTerminalDisposition;
+        let effect = effect(1);
+        for code in [
+            "fed_not_exposed",
+            "fed_unknown_module",
+            "fed_bad_call",
+            "fed_claim_unsupported",
+            FED_PAYLOAD_NOT_ACCEPTED,
+            FED_PAYLOAD_TOO_LARGE,
+            "fed_busy",
+            "fed_duplicate_effect",
+            "fed_ledger_full",
+            FED_NOT_READY,
+            FED_TARGET_UNAVAILABLE,
+            "fed_admission_fenced",
+            "fed_internal",
+            "fed_deadline",
+            "fed_cancelled",
+            "fed_session_closed",
+            "fed_seq_fenced",
+            "fed_outcome_expired",
+            "fed_claim_mismatch",
+            "fed_tombstoned",
+            "fed_mutability_stale",
+            "fed_not_authorized",
+            FED_DISPATCH_AMBIGUOUS,
+        ] {
+            let body = serde_json::to_vec(&json!({"code": code, "message": "m"})).unwrap();
+            let origin_never_ran = cortexkit_fed_client::nonsettling_terminal(
+                fed_core::frame::CallFrameKind::Error,
+                &body,
+                false,
+            )
+            .is_none()
+                && cortexkit_fed_client::ledgered_terminal_disposition(
+                    &effect,
+                    fed_core::frame::CallFrameKind::Error,
+                    &body,
+                ) == LedgeredTerminalDisposition::NotSent;
+            assert_eq!(refusal_proves_never_ran(code), origin_never_ran, "{code}");
+        }
     }
 
     #[tokio::test]
