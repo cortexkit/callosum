@@ -13,7 +13,6 @@
 //! no semantics.
 
 use std::{
-    collections::{HashMap, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
         Arc, Mutex as StdMutex,
@@ -22,7 +21,7 @@ use std::{
 };
 
 #[cfg(test)]
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 #[cfg(test)]
 use std::time::Instant;
 
@@ -51,15 +50,20 @@ use crate::store::FaultPoint;
 
 mod audit_queue;
 mod canonical;
+mod effect_registry;
 
 pub(crate) use audit_queue::AuditJob;
 pub use canonical::{canonicalize_call_body, CanonicalCall};
 pub(crate) use canonical::{canonicalize_framed_management_body, canonicalize_management_body};
 #[cfg(test)]
 use canonical::{number_round_trips, ExactDecimal};
+#[cfg(test)]
+use effect_registry::SETTLED_RING;
+pub use effect_registry::{EffectRegistry, RingAdmission};
+use effect_registry::{
+    LedgeredHold, OtherCopy, Promotion, PureReservationGuard, ReserveError, SessionOwner,
+};
 
-/// Settled-effect memory per peer (fed-wire §8.2): bounded ring, not a ledger.
-const SETTLED_RING: usize = 4096;
 const FED_DISPATCH_AMBIGUOUS: &str = "fed_dispatch_ambiguous";
 const FED_MUTABILITY_STALE: &str = "fed_mutability_stale";
 /// A framed call (fed-wire §8.1) to an operation that declares no payload
@@ -169,6 +173,10 @@ const DRAINING_MESSAGE: &str = "serving module is draining";
 /// slow placement stall the session for minutes. Nothing has run when the
 /// budget ends, so the refusal is a never-sent answer the origin may retry.
 const CLAIM_PLACEMENT_BUDGET: Duration = Duration::from_secs(5);
+/// How many times a pure call classifies its effect before it gives up and
+/// answers `fed_dispatch_ambiguous`. Each repeat follows another copy of the
+/// effect taking or releasing it while the ledger was being read.
+const PURE_CLASSIFY_ATTEMPTS: usize = 3;
 
 /// Process-wide serving drain state, shared by every session's forwarder.
 ///
@@ -601,7 +609,7 @@ pub trait EffectAdmission: Send + Sync + 'static {
         Err("admission policy cannot persist non-dispatch".to_string())
     }
     /// Peer-scoped authority for pure reservations and settled effects.
-    fn pure_dedup(&self) -> Arc<PureDedupTracker>;
+    fn effect_registry(&self) -> Arc<EffectRegistry>;
 
     /// Classify a pure call without durable writes.
     fn admit(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision;
@@ -638,7 +646,7 @@ pub trait EffectAdmission: Send + Sync + 'static {
 
     /// Durable settlement before the forwarder can externalize a terminal.
     /// The forwarder calls it only for ledgered calls: a pure call's terminal
-    /// settles in the peer's [`PureDedupTracker`] through the call's
+    /// settles in the peer's [`EffectRegistry`] through the call's
     /// reservation, never through this.
     fn settle(
         &self,
@@ -664,357 +672,6 @@ pub trait EffectAdmission: Send + Sync + 'static {
     ) -> Result<bool, String> {
         self.settle(peer_fp, call, outcome_kind, body, binary)
             .map(|()| false)
-    }
-}
-
-/// A capability identifying one pure-effect reservation.
-///
-/// The token prevents cleanup from an older session from releasing a newer
-/// reservation for the same effect.
-#[derive(Debug, Clone)]
-pub(crate) struct PureReservation {
-    effect: EffectRef,
-    token: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PureOwner(u64);
-
-/// Owns one pure reservation until its terminal settles or releases it.
-///
-/// Dropping it unsettled releases the reservation as ambiguous, the same
-/// thing an explicit `release` does. That covers a panic between admission
-/// and the terminal: without it the effect would stay reserved in the
-/// peer-wide tracker, counted in flight and refused as a duplicate, for the
-/// life of the peer's runtime.
-struct PureReservationGuard {
-    tracker: Arc<PureDedupTracker>,
-    reservation: Option<PureReservation>,
-}
-
-impl PureReservationGuard {
-    fn new(tracker: Arc<PureDedupTracker>, reservation: PureReservation) -> Self {
-        Self {
-            tracker,
-            reservation: Some(reservation),
-        }
-    }
-
-    /// Move the effect from in flight to the settled ring.
-    fn settle(mut self) {
-        if let Some(reservation) = self.reservation.take() {
-            self.tracker.settle_and_release(&reservation);
-        }
-    }
-
-    /// Give the effect up without settling it, so the origin may retry it.
-    fn release(mut self) {
-        if let Some(reservation) = self.reservation.take() {
-            self.tracker.release_ambiguous(&reservation);
-        }
-    }
-}
-
-impl Drop for PureReservationGuard {
-    fn drop(&mut self) {
-        if let Some(reservation) = self.reservation.take() {
-            self.tracker.release_ambiguous(&reservation);
-        }
-    }
-}
-
-struct PureInFlight {
-    token: u64,
-    claim: Option<Value>,
-    owner: PureOwner,
-    cancel: CancellationToken,
-}
-
-struct PureDedupState {
-    next_token: u64,
-    next_owner: u64,
-    in_flight: HashMap<EffectRef, PureInFlight>,
-    settled: VecDeque<EffectRef>,
-    settled_members: HashMap<EffectRef, Option<Value>>,
-}
-
-/// Peer-scoped authority for pure-effect reservations and settled effects.
-///
-/// This tracker lives on `PeerLink`, so session replacement, rekey, reconnect,
-/// and dormancy preserve both live reservations and the settled ring. Process
-/// restart or full peer-runtime withdrawal creates a new tracker.
-pub struct PureDedupTracker {
-    state: StdMutex<PureDedupState>,
-}
-
-impl PureDedupTracker {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: StdMutex::new(PureDedupState {
-                next_token: 0,
-                next_owner: 0,
-                in_flight: HashMap::new(),
-                settled: VecDeque::with_capacity(SETTLED_RING),
-                settled_members: HashMap::with_capacity(SETTLED_RING),
-            }),
-        })
-    }
-
-    pub(crate) fn new_owner(&self) -> PureOwner {
-        let Ok(mut state) = self.state.lock() else {
-            // This sentinel is never allocated and cannot own a reservation.
-            return PureOwner(u64::MAX);
-        };
-        let owner = PureOwner(state.next_owner);
-        state.next_owner = state
-            .next_owner
-            .checked_add(1)
-            .expect("pure dedup owner id overflow");
-        owner
-    }
-
-    #[cfg(test)]
-    pub(crate) fn reserve(
-        &self,
-        effect: &EffectRef,
-        owner: PureOwner,
-        cancel: CancellationToken,
-    ) -> Option<PureReservation> {
-        self.reserve_claim(effect, owner, cancel, None).ok()
-    }
-
-    pub(crate) fn reserve_claim(
-        &self,
-        effect: &EffectRef,
-        owner: PureOwner,
-        cancel: CancellationToken,
-        claim: Option<Value>,
-    ) -> Result<PureReservation, AdmissionDecision> {
-        let claim = crate::claims::identity(&claim);
-        let mut state = self.state.lock().map_err(|_| Self::unavailable())?;
-        if let Some(refusal) = Self::refusal(&state, effect, &claim) {
-            return Err(refusal);
-        }
-        let token = state.next_token;
-        state.next_token = state
-            .next_token
-            .checked_add(1)
-            .expect("pure dedup reservation token overflow");
-        state.in_flight.insert(
-            effect.clone(),
-            PureInFlight {
-                token,
-                claim,
-                owner,
-                cancel,
-            },
-        );
-        Ok(PureReservation {
-            effect: effect.clone(),
-            token,
-        })
-    }
-
-    // A poisoned tracker cannot establish either a free ID or a duplicate.
-    // Neither dispatching the call nor answering that it never ran is safe then.
-    fn unavailable() -> AdmissionDecision {
-        AdmissionDecision::Refuse {
-            code: "fed_dispatch_ambiguous",
-            message: "effect replay state is unavailable".into(),
-        }
-    }
-
-    pub(crate) fn classify(&self, call: &CallMeta) -> AdmissionDecision {
-        let incoming = crate::claims::identity(&call.on_behalf_of);
-        self.state.lock().map_or_else(
-            |_| Self::unavailable(),
-            |state| {
-                Self::refusal(&state, &call.effect, &incoming).unwrap_or(AdmissionDecision::Admit)
-            },
-        )
-    }
-
-    fn refusal(
-        state: &PureDedupState,
-        effect: &EffectRef,
-        incoming: &Option<Value>,
-    ) -> Option<AdmissionDecision> {
-        let claim = state
-            .in_flight
-            .get(effect)
-            .map(|entry| &entry.claim)
-            .or_else(|| state.settled_members.get(effect))?;
-        Some(if claim != incoming {
-            AdmissionDecision::Refuse {
-                code: "fed_claim_mismatch",
-                message: "effect claim differs from the original call".into(),
-            }
-        } else {
-            AdmissionDecision::Refuse {
-                code: "fed_duplicate_effect",
-                message: "effect id already used".into(),
-            }
-        })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn contains(&self, effect: &EffectRef) -> bool {
-        let state = self.state.lock().unwrap();
-        state.in_flight.contains_key(effect) || state.settled_members.contains_key(effect)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_settled(&self, effect: &EffectRef) -> bool {
-        self.state
-            .lock()
-            .unwrap()
-            .settled_members
-            .contains_key(effect)
-    }
-
-    pub(crate) fn cancellation(
-        &self,
-        effect: &EffectRef,
-        owner: PureOwner,
-    ) -> Option<CancellationToken> {
-        self.state
-            .lock()
-            .ok()?
-            .in_flight
-            .get(effect)
-            .filter(|entry| entry.owner == owner)
-            .map(|entry| entry.cancel.clone())
-    }
-
-    pub(crate) fn settle_and_release(&self, reservation: &PureReservation) -> bool {
-        let Ok(mut state) = self.state.lock() else {
-            return false;
-        };
-        let claim = state
-            .in_flight
-            .get(&reservation.effect)
-            .and_then(|entry| entry.claim.clone());
-        if !Self::remove_matching(&mut state, reservation) {
-            return false;
-        }
-        Self::remember_settled(&mut state, &reservation.effect, claim);
-        true
-    }
-
-    pub(crate) fn release_ambiguous(&self, reservation: &PureReservation) -> bool {
-        self.state
-            .lock()
-            .is_ok_and(|mut state| Self::remove_matching(&mut state, reservation))
-    }
-
-    pub(crate) fn in_flight_for(&self, owner: PureOwner) -> usize {
-        // A drain must not infer idleness from an unreadable tracker.
-        self.state.lock().map_or(1, |state| {
-            state
-                .in_flight
-                .values()
-                .filter(|entry| entry.owner == owner)
-                .count()
-        })
-    }
-
-    fn remove_matching(state: &mut PureDedupState, reservation: &PureReservation) -> bool {
-        if !state
-            .in_flight
-            .get(&reservation.effect)
-            .is_some_and(|entry| entry.token == reservation.token)
-        {
-            return false;
-        }
-        state.in_flight.remove(&reservation.effect).is_some()
-    }
-
-    pub(crate) fn settle_without_reservation(
-        &self,
-        effect: &EffectRef,
-        claim: Option<Value>,
-    ) -> Result<(), String> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| "effect replay state is unavailable".to_string())?;
-        Self::remember_settled(&mut state, effect, claim);
-        Ok(())
-    }
-
-    fn remember_settled(state: &mut PureDedupState, effect: &EffectRef, claim: Option<Value>) {
-        let claim = crate::claims::identity(&claim);
-        if state.settled_members.contains_key(effect) {
-            return;
-        }
-        if state.settled.len() == SETTLED_RING {
-            let evicted = state
-                .settled
-                .pop_front()
-                .expect("full settled-effect ring must have an oldest entry");
-            let removed = state.settled_members.remove(&evicted);
-            debug_assert!(
-                removed.is_some(),
-                "settled-effect membership must track FIFO eviction"
-            );
-        }
-        state.settled.push_back(effect.clone());
-        state.settled_members.insert(effect.clone(), claim);
-        debug_assert_eq!(state.settled_members.len(), state.settled.len());
-    }
-}
-
-/// Admission backed by the peer-scoped pure-effect tracker.
-pub struct RingAdmission {
-    pure_dedup: Arc<PureDedupTracker>,
-}
-
-impl RingAdmission {
-    /// A ring with its own tracker. Sessions share their peer's tracker
-    /// through [`RingAdmission::with_tracker`]; only tests want a fresh one.
-    #[cfg(test)]
-    pub(crate) fn new() -> Self {
-        Self::with_tracker(PureDedupTracker::new())
-    }
-
-    pub(crate) fn with_tracker(pure_dedup: Arc<PureDedupTracker>) -> Self {
-        Self { pure_dedup }
-    }
-
-    /// Whether `effect` is in the settled ring. No I/O.
-    #[cfg(test)]
-    pub(crate) fn pure_is_settled(&self, effect: &EffectRef) -> bool {
-        self.pure_dedup.is_settled(effect)
-    }
-
-    /// Record `effect` in the settled ring. No I/O.
-    #[cfg(test)]
-    pub(crate) fn settle_pure(&self, effect: &EffectRef) {
-        self.pure_dedup
-            .settle_without_reservation(effect, None)
-            .unwrap();
-    }
-}
-
-impl EffectAdmission for RingAdmission {
-    fn pure_dedup(&self) -> Arc<PureDedupTracker> {
-        Arc::clone(&self.pure_dedup)
-    }
-
-    fn admit(&self, _peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
-        self.pure_dedup.classify(call)
-    }
-
-    fn settle(
-        &self,
-        _peer_fp: &str,
-        call: &CallMeta,
-        _outcome_kind: &str,
-        _body: &[u8],
-        _binary: bool,
-    ) -> Result<(), String> {
-        self.pure_dedup
-            .settle_without_reservation(&call.effect, call.on_behalf_of.clone())
     }
 }
 
@@ -1390,11 +1047,12 @@ impl Drop for PrecommitFailureGuard {
 }
 
 struct PendingOwnerGuard {
-    state: Arc<StdMutex<ForwarderState>>,
+    /// Dropped with the guard; other clones keep the registry entry until
+    /// the admission thread and any never-dispatched write have finished.
+    hold: Option<Arc<LedgeredHold>>,
     admission: Arc<dyn EffectAdmission>,
     peer_fp: String,
     effect: EffectRef,
-    pending_id: u64,
     precommit: Arc<PrecommitState>,
     transferred: bool,
     /// Set while a release would prove the call never ran: from the start of
@@ -1415,11 +1073,7 @@ impl Drop for PendingOwnerGuard {
         if self.transferred {
             return;
         }
-        remove_pending(
-            &mut self.state.lock().unwrap_or_else(|p| p.into_inner()),
-            &self.effect,
-            self.pending_id,
-        );
+        let hold = self.hold.take();
         let Some(AdmissionSlot { permit, ledgered }) = self.precommit.release_committed() else {
             return;
         };
@@ -1441,6 +1095,7 @@ impl Drop for PendingOwnerGuard {
                     move || {
                         let _ledgered = ledgered;
                         released.record_not_dispatched(admission.as_ref(), &peer_fp);
+                        drop(hold);
                     },
                 ));
             }
@@ -1503,19 +1158,6 @@ fn log_refused_abandon(queued: bool, effect: &EffectRef) {
             effect.seq
         );
     }
-}
-
-fn remove_pending(state: &mut ForwarderState, effect: &EffectRef, pending_id: u64) -> bool {
-    let Some(entries) = state.pending_admissions.get_mut(effect) else {
-        return false;
-    };
-    let original_len = entries.len();
-    entries.retain(|entry| entry.id != pending_id);
-    let removed = entries.len() != original_len;
-    if entries.is_empty() {
-        state.pending_admissions.remove(effect);
-    }
-    removed
 }
 
 /// The local catalog a forwarder from the test-only constructors starts with.
@@ -1607,8 +1249,10 @@ pub(crate) struct TestInlineOutputWait {
 pub struct Forwarder<D> {
     dispatch: Arc<D>,
     admission: Arc<dyn EffectAdmission>,
-    pure_dedup: Arc<PureDedupTracker>,
-    pure_owner: PureOwner,
+    /// The peer-wide owner of every effect id, shared by all of the peer's
+    /// sessions; this session's calls are registered under `session_owner`.
+    effect_registry: Arc<EffectRegistry>,
+    session_owner: SessionOwner,
     store: Arc<FedStore>,
     peer_fingerprint: String,
     execution_budget: Arc<ExecutionBudget>,
@@ -1618,9 +1262,6 @@ pub struct Forwarder<D> {
     /// Live receiver from `Shared::catalog_tx`. Each call borrows the latest
     /// local daemon catalog rather than trusting the peer's possibly stale snapshot.
     local_catalog_rx: watch::Receiver<CatalogWatchValue>,
-    /// Ledgered ownership remains session-local. Whenever this lock and the
-    /// peer-wide pure tracker are both needed, this lock is acquired first.
-    state: Arc<StdMutex<ForwarderState>>,
     out: mpsc::Sender<OutboundCallFrame>,
     /// Writes the audit rows of refusals, replays and pure-call terminals
     /// that keep a row of their own, then sends their frames (see
@@ -1642,42 +1283,6 @@ pub struct Forwarder<D> {
     final_start_wait: Arc<StdMutex<Option<TestInlineOutputWait>>>,
     #[cfg(test)]
     output_attempt_order: Arc<StdMutex<Vec<u64>>>,
-}
-
-struct ForwarderState {
-    pending_admissions: HashMap<EffectRef, Vec<PendingAdmission>>,
-    next_pending_id: u64,
-    /// This session's admitted ledgered calls, by effect. Pure calls are
-    /// owned by the peer-wide `PureDedupTracker` instead.
-    in_flight: HashMap<EffectRef, InFlightEntry>,
-}
-
-struct InFlightEntry {
-    cancel: CancellationToken,
-    claim: Option<Value>,
-}
-
-impl ForwarderState {
-    fn claim_mismatch(&self, call: &CallMeta) -> bool {
-        let incoming = crate::claims::identity(&call.on_behalf_of);
-        self.in_flight
-            .get(&call.effect)
-            .is_some_and(|entry| entry.claim != incoming)
-            || self
-                .pending_admissions
-                .get(&call.effect)
-                .is_some_and(|entries| entries.iter().any(|entry| entry.claim != incoming))
-    }
-    /// Stop tracking a ledgered call. False when it was no longer tracked.
-    fn remove_owner(&mut self, effect: &EffectRef) -> bool {
-        self.in_flight.remove(effect).is_some()
-    }
-}
-
-struct PendingAdmission {
-    id: u64,
-    cancel: CancellationToken,
-    claim: Option<Value>,
 }
 
 /// A call refused before any admission state exists: the name to audit
@@ -1711,7 +1316,9 @@ struct DispatchTask<D> {
     dispatch: Arc<D>,
     prepared: PreparedDispatch,
     admission: Arc<dyn EffectAdmission>,
-    state: Arc<StdMutex<ForwarderState>>,
+    /// A ledgered call's registry entry, ended once its row says what
+    /// happened; pure calls hold their reservation instead.
+    registry_hold: Option<Arc<LedgeredHold>>,
     out: mpsc::Sender<OutboundCallFrame>,
     /// Where the terminal goes when it carries an audit row of its own.
     audit_queue: mpsc::Sender<AuditJob>,
@@ -1871,13 +1478,13 @@ impl<D: LocalDispatch> Forwarder<D> {
         local_catalog_rx: watch::Receiver<CatalogWatchValue>,
         out: mpsc::Sender<OutboundCallFrame>,
     ) -> Self {
-        let pure_dedup = admission.pure_dedup();
-        let pure_owner = pure_dedup.new_owner();
+        let effect_registry = admission.effect_registry();
+        let session_owner = effect_registry.new_owner();
         Self {
             dispatch,
             admission,
-            pure_dedup,
-            pure_owner,
+            effect_registry,
+            session_owner,
             store,
             peer_fingerprint,
             execution_budget,
@@ -1885,11 +1492,6 @@ impl<D: LocalDispatch> Forwarder<D> {
             effects_v1,
             peer_max_body_bytes,
             local_catalog_rx,
-            state: Arc::new(StdMutex::new(ForwarderState {
-                pending_admissions: HashMap::new(),
-                next_pending_id: 0,
-                in_flight: HashMap::new(),
-            })),
             out,
             audit_queue: std::sync::OnceLock::new(),
             shutdown: CancellationToken::new(),
@@ -2120,7 +1722,8 @@ impl<D: LocalDispatch> Forwarder<D> {
         let metadata = CallMeta::from(call);
         let decision = self.lookup_existing_decision(&metadata).await;
         if matches!(decision, AdmissionDecision::Admit) {
-            self.pure_dedup.classify(&metadata)
+            let ledgered = self.effects_v1 && matches!(metadata.mutating, Some(true));
+            self.effect_registry.classify(&metadata, ledgered)
         } else {
             decision
         }
@@ -2176,25 +1779,41 @@ impl<D: LocalDispatch> Forwarder<D> {
         if !matches!(decision, AdmissionDecision::Admit) {
             return decision;
         }
-        let local_mismatch = self
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .claim_mismatch(metadata);
-        if local_mismatch {
+        // A duplicate is answered at admission instead, which checks the
+        // registry again.
+        match self.effect_registry.classify(metadata, ledgered) {
             AdmissionDecision::Refuse {
-                code: "fed_claim_mismatch",
-                message: "effect claim differs from the original call".into(),
+                code: "fed_duplicate_effect",
+                ..
+            } => AdmissionDecision::Admit,
+            decision => decision,
+        }
+    }
+
+    /// What another copy of `call_meta`'s effect calls for, read just before
+    /// the call would be refused as never run: the ledger's answer, or the
+    /// registry's when a copy on any of the peer's sessions owns the effect.
+    /// `None` when there is no copy and the refusal stands. The registry is
+    /// watched across the ledger read, so a copy that is admitted, recorded
+    /// and gone within it is found by reading the ledger again.
+    async fn answer_for_other_copy(&self, call_meta: &CallMeta) -> Option<AdmissionDecision> {
+        let ledgered = self.effects_v1 && matches!(call_meta.mutating, Some(true));
+        let watch = self.effect_registry.watch(&call_meta.effect);
+        for _ in 0..PURE_CLASSIFY_ATTEMPTS {
+            let decision = self.lookup_existing_decision(call_meta).await;
+            if !matches!(decision, AdmissionDecision::Admit) {
+                return Some(decision);
             }
-        } else {
-            match self.pure_dedup.classify(metadata) {
-                AdmissionDecision::Refuse {
-                    code: "fed_duplicate_effect",
-                    ..
-                } => AdmissionDecision::Admit,
-                decision => decision,
+            match self.effect_registry.other_copy(call_meta, ledgered, &watch) {
+                OtherCopy::Found(decision) => return Some(decision),
+                OtherCopy::Changed => continue,
+                OtherCopy::None => return None,
             }
         }
+        Some(AdmissionDecision::Refuse {
+            code: FED_DISPATCH_AMBIGUOUS,
+            message: "effect ownership kept changing".into(),
+        })
     }
 
     /// Handle one inbound `call`. Admission is decided inline; an admitted call
@@ -2377,6 +1996,14 @@ impl<D: LocalDispatch> Forwarder<D> {
             match placement {
                 Ok(prepared) => prepared,
                 Err(code) => {
+                    // Every placement refusal tells the peer the call never
+                    // ran. Placement can take seconds, long enough for a copy
+                    // of this effect on another session to be admitted or
+                    // recorded, so the classification made before it is
+                    // read again first.
+                    if let Some(decision) = self.answer_for_other_copy(&call_meta).await {
+                        return self.existing_call_frame(peer, &call, decision).await;
+                    }
                     return Some(
                         self.refuse(
                             peer,
@@ -2386,7 +2013,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                             "claim placement unavailable",
                         )
                         .await,
-                    )
+                    );
                 }
             }
         };
@@ -2859,58 +2486,35 @@ impl<D: LocalDispatch> Forwarder<D> {
         }
 
         let cancel = CancellationToken::new();
-        let pending_id = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            // docs/fed-wire.md §8.8 requires rejecting an incoming ledgered call
-            // whose effect key is pure-owned, before SQLite or dispatch. A
-            // ledgered-owned key is not rejected here because SQLite must classify
-            // it as a replay, fence, or expiry instead of a cross-class duplicate.
-            // Lock order is session-local ForwarderState, then the peer-wide
-            // pure tracker. Pure admission uses the same order below.
-            let decision = if state.claim_mismatch(&call_meta) {
-                AdmissionDecision::Refuse {
-                    code: "fed_claim_mismatch",
-                    message: "effect claim differs from the original call".into(),
-                }
-            } else {
-                self.pure_dedup.classify(&call_meta)
-            };
-            if let AdmissionDecision::Refuse { code, message } = decision {
-                Err((code, message))
-            } else {
-                let id = state.next_pending_id;
-                state.next_pending_id = state
-                    .next_pending_id
-                    .checked_add(1)
-                    .expect("pending admission id overflow");
-                state
-                    .pending_admissions
-                    .entry(effect.clone())
-                    .or_default()
-                    .push(PendingAdmission {
-                        id,
-                        cancel: cancel.clone(),
-                        claim: call_meta.on_behalf_of.clone(),
-                    });
-                Ok(id)
-            }
-        };
-        let pending_id = match pending_id {
-            Ok(id) => id,
-            Err((code, message)) => {
+        // docs/fed-wire.md §8.8 requires rejecting an incoming ledgered call
+        // whose effect key is pure-owned, before SQLite or dispatch. A
+        // ledgered-owned key, on this session or another of the peer's, is
+        // not rejected here because SQLite must classify it as a replay,
+        // fence, or expiry instead of a cross-class duplicate.
+        let hold = match self.effect_registry.begin_ledgered(
+            &effect,
+            self.session_owner,
+            cancel.clone(),
+            call_meta.on_behalf_of.clone(),
+        ) {
+            Ok(hold) => Arc::new(hold),
+            Err(refusal) => {
+                let (code, message) = match refusal {
+                    AdmissionDecision::Refuse { code, message } => (code, message),
+                    _ => ("fed_dispatch_ambiguous", INTERNAL_WIRE_MESSAGE.to_string()),
+                };
                 return Some(
                     self.refuse(peer, &call, &canonical.name, code, &message)
                         .await,
-                )
+                );
             }
         };
         let precommit = PrecommitState::new();
         let mut owner_guard = PendingOwnerGuard {
-            state: Arc::clone(&self.state),
+            hold: Some(Arc::clone(&hold)),
             admission: Arc::clone(&self.admission),
             peer_fp: self.peer_fingerprint.clone(),
             effect: effect.clone(),
-            pending_id,
             precommit: Arc::clone(&precommit),
             transferred: false,
             released_unrun: None,
@@ -2978,11 +2582,16 @@ impl<D: LocalDispatch> Forwarder<D> {
         let blocking_precommit = Arc::clone(&precommit);
         let reservation_bytes = self.peer_max_body_bytes;
         let blocking_released = released_call.clone();
+        // Ends the registry entry no earlier than the transaction: a row this
+        // thread commits after its call gave up is recorded as never
+        // dispatched before another copy can find the effect free.
+        let blocking_hold = Arc::clone(&hold);
         // From here until promotion, a release means the call never reached
         // its dispatch task: a committed row it leaves is recorded as never
         // dispatched, here or by the admission thread below.
         owner_guard.released_unrun = Some(released_call);
         let mut admission_task = crate::blocking::start_blocking("ledger admission", move || {
+            let _hold = blocking_hold;
             let mut failure_guard = PrecommitFailureGuard::new(Arc::clone(&blocking_precommit));
             // After the daemon's drain notice no new call may start, so
             // no execution slot is granted. The check sits in the slot
@@ -3186,32 +2795,13 @@ impl<D: LocalDispatch> Forwarder<D> {
             );
         }
 
-        let (slot, occupied) = {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let active = remove_pending(&mut state, &effect, pending_id);
-            if !active {
-                (None, false)
-            } else {
-                match state.in_flight.entry(effect.clone()) {
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        if !matches!(
-                            self.pure_dedup.classify(&call_meta),
-                            AdmissionDecision::Admit
-                        ) {
-                            (None, true)
-                        } else if let Some(slot) = precommit.transfer() {
-                            entry.insert(InFlightEntry {
-                                cancel: cancel.clone(),
-                                claim: call_meta.on_behalf_of.clone(),
-                            });
-                            (Some(slot), false)
-                        } else {
-                            (None, false)
-                        }
-                    }
-                    std::collections::hash_map::Entry::Occupied(_) => (None, true),
-                }
-            }
+        let (slot, occupied) = match self
+            .effect_registry
+            .promote_ledgered(&hold, || precommit.transfer())
+        {
+            Promotion::Promoted(slot) => (Some(slot), false),
+            Promotion::Occupied => (None, true),
+            Promotion::NotPromoted => (None, false),
         };
         let Some(AdmissionSlot { permit, ledgered }) = slot else {
             // Promotion failed on an internal inconsistency, not a release:
@@ -3246,7 +2836,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         // once the outcome is recorded or the row abandoned.
         let admitted_at = tokio::time::Instant::now();
         prepared.timings = Some(timings);
-        let task = self.dispatch_task(
+        let mut task = self.dispatch_task(
             &call,
             surface_kind,
             canonical,
@@ -3255,6 +2845,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             ledger_final_start_guard,
             prepared,
         );
+        task.registry_hold = Some(hold);
         tokio::spawn(Self::run_ledgered(
             task,
             permit,
@@ -3284,117 +2875,142 @@ impl<D: LocalDispatch> Forwarder<D> {
             .take()
             .unwrap_or_else(|| PeerDispatchTimings::from_started(received_at));
         let effect = call.effect.clone();
-        // Pure admission can read the serving ledger (effects sessions use
-        // `LedgerAdmission`), which is store I/O, so it runs on a blocking
-        // thread rather than on this async worker. Nothing is held across
-        // the await: the session-local state lock is taken only below.
-        let policy_decision = {
-            let admission = Arc::clone(&self.admission);
-            let peer_fingerprint = self.peer_fingerprint.clone();
-            let admission_call = call_meta.clone();
-            match timings
-                .measure(
-                    PeerDispatchStage::Admission,
-                    ledger_completion_unit(move || {
-                        admission.admit(&peer_fingerprint, &admission_call)
-                    }),
-                )
-                .await
-            {
-                Ok(decision) => decision,
-                Err(error) => AdmissionDecision::Refuse {
-                    code: "fed_internal",
-                    message: format!("pure admission task failed: {error}"),
-                },
-            }
-        };
-        let pure_admission = timings.measure_sync(PeerDispatchStage::Permit, || 'admission: {
-            match policy_decision {
-                AdmissionDecision::Admit => {}
-                decision => break 'admission Err(decision),
-            }
-            let elapsed_ms = u64::try_from(received_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-            if elapsed_ms >= call.deadline_ms {
-                break 'admission Err(AdmissionDecision::Refuse {
-                    code: "fed_deadline",
-                    message: "deadline exceeded".to_string(),
-                });
-            }
-            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            // Repeat the session-local ledgered checks before reserving in
-            // the peer-wide tracker. Both cross-class paths take locks in
-            // this ForwarderState-then-tracker order. These checks must
-            // stay after the admission await above: a ledgered call for
-            // the same effect can publish its pending admission while the
-            // pure classification runs, and only a check made now sees it.
-            if state.in_flight.contains_key(&effect)
-                || state.pending_admissions.contains_key(&effect)
-            {
-                break 'admission Err(AdmissionDecision::Refuse {
-                    code: if state.claim_mismatch(&call_meta) {
-                        "fed_claim_mismatch"
-                    } else {
-                        "fed_duplicate_effect"
+        // Counts every change of this effect's owners from before the ledger
+        // read below until the reservation, on any of the peer's sessions.
+        // A copy elsewhere can be admitted, run, record its row and leave
+        // the registry entirely in that window; the reservation then finds
+        // the change and the ledger is read again, so the recorded row is
+        // seen instead of a stale miss.
+        let watch = self.effect_registry.watch(&effect);
+        let mut attempts = 0;
+        let (cancel, permit, reservation) = loop {
+            attempts += 1;
+            // Pure admission can read the serving ledger (effects sessions use
+            // `LedgerAdmission`), which is store I/O, so it runs on a blocking
+            // thread rather than on this async worker. Nothing is held across
+            // the await: the registry lock is taken only below.
+            let policy_decision = {
+                let admission = Arc::clone(&self.admission);
+                let peer_fingerprint = self.peer_fingerprint.clone();
+                let admission_call = call_meta.clone();
+                match timings
+                    .measure(
+                        PeerDispatchStage::Admission,
+                        ledger_completion_unit(move || {
+                            admission.admit(&peer_fingerprint, &admission_call)
+                        }),
+                    )
+                    .await
+                {
+                    Ok(decision) => decision,
+                    Err(error) => AdmissionDecision::Refuse {
+                        code: "fed_internal",
+                        message: format!("pure admission task failed: {error}"),
                     },
-                    message: "effect id already used".to_string(),
-                });
-            }
-            // After the drain notice a pure call gets no execution slot
-            // either. It is answered `fed_busy` before any dispatch, the
-            // refusal the calling machine reads as "never ran", at the
-            // same step as the ledgered refusal above.
-            if self.drain.is_draining() {
-                break 'admission Err(AdmissionDecision::Refuse {
-                    code: "fed_busy",
-                    message: DRAINING_MESSAGE.to_string(),
-                });
-            }
-            let Some(permit) = self.execution_budget.try_acquire() else {
-                break 'admission Err(AdmissionDecision::Refuse {
-                    code: "fed_busy",
-                    message: "max_in_flight reached".to_string(),
-                });
+                }
             };
-            let cancel = CancellationToken::new();
-            let reservation = match self.pure_dedup.reserve_claim(
-                &effect,
-                self.pure_owner,
-                cancel.clone(),
-                call_meta.on_behalf_of.clone(),
-            ) {
-                Ok(reservation) => reservation,
-                Err(refusal) => break 'admission Err(refusal),
-            };
-            let reservation = PureReservationGuard::new(Arc::clone(&self.pure_dedup), reservation);
-            break 'admission Ok((cancel, permit, reservation));
-        });
-        let (cancel, permit, reservation) = match pure_admission {
-            Ok(admitted) => admitted,
-            Err(AdmissionDecision::Refuse { code, message }) => {
-                if code == "fed_internal" {
-                    tracing::error!(target: "forwarder",
-                        "forwarder admission refused for {}:{}: {message}",
-                        effect.incarnation,
-                        effect.seq
-                    );
+            let pure_admission = timings.measure_sync(PeerDispatchStage::Permit, || 'admission: {
+                match policy_decision {
+                    AdmissionDecision::Admit => {}
+                    decision => break 'admission Err(decision),
+                }
+                let elapsed_ms =
+                    u64::try_from(received_at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                if elapsed_ms >= call.deadline_ms {
+                    break 'admission Err(AdmissionDecision::Refuse {
+                        code: "fed_deadline",
+                        message: "deadline exceeded".to_string(),
+                    });
+                }
+                // Check the effect's current owners before the drain and slot
+                // checks, so a copy that collides with another is answered as
+                // a duplicate rather than as busy. A ledgered copy can have
+                // registered while the classification above ran, and only a
+                // check made now sees it; the reservation repeats it under
+                // the same lock that reserves.
+                if let refusal @ AdmissionDecision::Refuse { .. } =
+                    self.effect_registry.classify(&call_meta, false)
+                {
+                    break 'admission Err(refusal);
+                }
+                // After the drain notice a pure call gets no execution slot
+                // either. It is answered `fed_busy` before any dispatch, the
+                // refusal the calling machine reads as "never ran", at the
+                // same step as the ledgered refusal above.
+                if self.drain.is_draining() {
+                    break 'admission Err(AdmissionDecision::Refuse {
+                        code: "fed_busy",
+                        message: DRAINING_MESSAGE.to_string(),
+                    });
+                }
+                let Some(permit) = self.execution_budget.try_acquire() else {
+                    break 'admission Err(AdmissionDecision::Refuse {
+                        code: "fed_busy",
+                        message: "max_in_flight reached".to_string(),
+                    });
+                };
+                let cancel = CancellationToken::new();
+                match self.effect_registry.reserve_watched(
+                    &effect,
+                    self.session_owner,
+                    cancel.clone(),
+                    call_meta.on_behalf_of.clone(),
+                    Some(&watch),
+                ) {
+                    Ok(reservation) => Ok(Some((
+                        cancel,
+                        permit,
+                        PureReservationGuard::new(Arc::clone(&self.effect_registry), reservation),
+                    ))),
+                    Err(ReserveError::Refused(refusal)) => Err(refusal),
+                    Err(ReserveError::OwnershipChanged) => Ok(None),
+                }
+            });
+            match pure_admission {
+                Ok(Some(admitted)) => break admitted,
+                Ok(None) if attempts < PURE_CLASSIFY_ATTEMPTS => continue,
+                // The effect kept changing hands between each ledger read and
+                // the reservation. Neither running the call nor saying it
+                // never ran is safe without a stable read.
+                Ok(None) => {
                     return Some(
-                        self.refuse(peer, &call, &canonical.name, code, INTERNAL_WIRE_MESSAGE)
+                        self.refuse(
+                            peer,
+                            &call,
+                            &canonical.name,
+                            FED_DISPATCH_AMBIGUOUS,
+                            "effect ownership kept changing",
+                        )
+                        .await,
+                    )
+                }
+                Err(AdmissionDecision::Refuse { code, message }) => {
+                    if code == "fed_internal" {
+                        tracing::error!(target: "forwarder",
+                            "forwarder admission refused for {}:{}: {message}",
+                            effect.incarnation,
+                            effect.seq
+                        );
+                        return Some(
+                            self.refuse(peer, &call, &canonical.name, code, INTERNAL_WIRE_MESSAGE)
+                                .await,
+                        );
+                    }
+                    return Some(
+                        self.refuse(peer, &call, &canonical.name, code, &message)
                             .await,
                     );
                 }
-                return Some(
-                    self.refuse(peer, &call, &canonical.name, code, &message)
-                        .await,
-                );
+                Err(AdmissionDecision::ReplayRecorded { kind, body, binary }) => {
+                    return Some(
+                        self.replay_recorded(&effect, &call, kind, body, binary)
+                            .await,
+                    );
+                }
+                Err(AdmissionDecision::Admit) => unreachable!(),
             }
-            Err(AdmissionDecision::ReplayRecorded { kind, body, binary }) => {
-                return Some(
-                    self.replay_recorded(&effect, &call, kind, body, binary)
-                        .await,
-                );
-            }
-            Err(AdmissionDecision::Admit) => unreachable!(),
         };
+        drop(watch);
 
         let elapsed_ms = u64::try_from(received_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         let release = if elapsed_ms >= call.deadline_ms {
@@ -3494,7 +3110,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             prepared,
             dispatch: Arc::clone(&self.dispatch),
             admission: Arc::clone(&self.admission),
-            state: Arc::clone(&self.state),
+            registry_hold: None,
             out: self.out.clone(),
             audit_queue: self.audit_queue(),
             #[cfg(test)]
@@ -3725,7 +3341,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             dispatch,
             prepared,
             admission,
-            state,
+            registry_hold,
             out,
             shutdown,
             store,
@@ -3793,7 +3409,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 // paired in-memory authority step; only the fault hook and send stay async.
                 let settlement_store = Arc::clone(&store);
                 let settlement_admission = Arc::clone(&admission);
-                let settlement_state = Arc::clone(&state);
+                let settlement_hold = registry_hold.clone();
                 let settlement_effect = effect.clone();
                 let settlement_peer_fingerprint = peer_fingerprint.clone();
                 let settlement_module = module.clone();
@@ -3836,10 +3452,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                             (frame, outcome_code, None, false, false)
                         }
                     };
-                    let settled = settlement_state
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .remove_owner(&settlement_effect)
+                    let settled = settlement_hold.as_ref().is_some_and(|hold| hold.end())
                         && should_settle;
                     if settled {
                         if let Err(error) = audit.settle(
@@ -3915,10 +3528,9 @@ impl<D: LocalDispatch> Forwarder<D> {
                             effect.incarnation,
                             effect.seq
                         );
-                        state
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .remove_owner(&effect);
+                        if let Some(hold) = &registry_hold {
+                            hold.end();
+                        }
                         if !admission.abandon_admitted(&peer_fingerprint, &effect) {
                             tracing::error!(target: "forwarder",
                                 "serving ledger orphan release queue refused the release of {}:{}",
@@ -3956,10 +3568,9 @@ impl<D: LocalDispatch> Forwarder<D> {
                     _ => unreachable!(),
                 };
 
-                state
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .remove_owner(&effect);
+                if let Some(hold) = &registry_hold {
+                    hold.end();
+                }
                 let frame = frame.with_wire_handoff(wire_handoff.take());
                 let _ = out.send(frame).await;
 
@@ -4101,10 +3712,9 @@ impl<D: LocalDispatch> Forwarder<D> {
                         &call_name,
                         payload_len,
                     );
-                    state
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .remove_owner(&effect);
+                    if let Some(hold) = &registry_hold {
+                        hold.end();
+                    }
                     log_refused_abandon(
                         admission.abandon_admitted(&peer_fingerprint, &effect),
                         &effect,
@@ -4128,23 +3738,9 @@ impl<D: LocalDispatch> Forwarder<D> {
     /// admissions are still cancelled here for a caller that runs both
     /// concurrently.
     pub fn on_cancel(&self, effect: &EffectRef) {
-        let tokens = {
-            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let mut tokens = state
-                .pending_admissions
-                .get(effect)
-                .into_iter()
-                .flatten()
-                .map(|pending| pending.cancel.clone())
-                .collect::<Vec<_>>();
-            if let Some(entry) = state.in_flight.get(effect) {
-                tokens.push(entry.cancel.clone());
-            }
-            if let Some(cancel) = self.pure_dedup.cancellation(effect, self.pure_owner) {
-                tokens.push(cancel);
-            }
-            tokens
-        };
+        let tokens = self
+            .effect_registry
+            .cancellations(effect, self.session_owner);
         for token in tokens {
             token.cancel();
         }
@@ -4175,13 +3771,7 @@ impl<D: LocalDispatch> Forwarder<D> {
 
     /// In-flight count (health reporting).
     pub fn in_flight(&self) -> usize {
-        let ledgered = self
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .in_flight
-            .len();
-        ledgered + self.pure_dedup.in_flight_for(self.pure_owner)
+        self.effect_registry.in_flight_for(self.session_owner)
     }
 
     /// Refusal before the effect was admitted to in-flight (duplicate/busy or
@@ -5458,8 +5048,8 @@ mod tests {
             assert!(!self.panic, "scripted non-dispatch completion panic");
             Err("private storage failure".into())
         }
-        fn pure_dedup(&self) -> Arc<PureDedupTracker> {
-            self.inner.pure_dedup()
+        fn effect_registry(&self) -> Arc<EffectRegistry> {
+            self.inner.effect_registry()
         }
 
         fn admit(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
@@ -5497,15 +5087,15 @@ mod tests {
     impl DelayedLedgerAdmission {
         fn new(store: Arc<FedStore>, delay: Duration) -> Self {
             Self {
-                inner: LedgerAdmission::new(store, 64, u64::MAX, PureDedupTracker::new()),
+                inner: LedgerAdmission::new(store, 64, u64::MAX, EffectRegistry::new()),
                 delay,
             }
         }
     }
 
     impl EffectAdmission for DelayedLedgerAdmission {
-        fn pure_dedup(&self) -> Arc<PureDedupTracker> {
-            self.inner.pure_dedup()
+        fn effect_registry(&self) -> Arc<EffectRegistry> {
+            self.inner.effect_registry()
         }
 
         /// Production's never-dispatched record, so a released call that
@@ -5582,8 +5172,8 @@ mod tests {
     }
 
     impl EffectAdmission for ParkBeforeLedgerAdmission {
-        fn pure_dedup(&self) -> Arc<PureDedupTracker> {
-            self.inner.pure_dedup()
+        fn effect_registry(&self) -> Arc<EffectRegistry> {
+            self.inner.effect_registry()
         }
 
         fn admit(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
@@ -5668,7 +5258,7 @@ mod tests {
             let (abandoned, abandoned_rx) = std::sync::mpsc::channel();
             (
                 Self {
-                    inner: LedgerAdmission::new(store, 64, u64::MAX, PureDedupTracker::new()),
+                    inner: LedgerAdmission::new(store, 64, u64::MAX, EffectRegistry::new()),
                     park,
                     parked,
                     release: StdMutex::new(release_rx),
@@ -5697,8 +5287,8 @@ mod tests {
     }
 
     impl EffectAdmission for SteppedLedgerAdmission {
-        fn pure_dedup(&self) -> Arc<PureDedupTracker> {
-            self.inner.pure_dedup()
+        fn effect_registry(&self) -> Arc<EffectRegistry> {
+            self.inner.effect_registry()
         }
 
         fn admit(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
@@ -5789,8 +5379,8 @@ mod tests {
     }
 
     impl EffectAdmission for ParkSecondPureAdmit {
-        fn pure_dedup(&self) -> Arc<PureDedupTracker> {
-            self.inner.pure_dedup()
+        fn effect_registry(&self) -> Arc<EffectRegistry> {
+            self.inner.effect_registry()
         }
 
         fn admit(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
@@ -5836,8 +5426,8 @@ mod tests {
     struct RefusingAdmission;
 
     impl EffectAdmission for RefusingAdmission {
-        fn pure_dedup(&self) -> Arc<PureDedupTracker> {
-            PureDedupTracker::new()
+        fn effect_registry(&self) -> Arc<EffectRegistry> {
+            EffectRegistry::new()
         }
 
         fn admit(&self, _peer_fp: &str, _call: &CallMeta) -> AdmissionDecision {
@@ -6300,7 +5890,7 @@ mod tests {
 
     fn session_pure_forwarder<D: LocalDispatch>(
         dispatch: Arc<D>,
-        pure_dedup: Arc<PureDedupTracker>,
+        effect_registry: Arc<EffectRegistry>,
         store: Arc<FedStore>,
         execution_budget: Arc<ExecutionBudget>,
     ) -> (Forwarder<D>, mpsc::Receiver<OutboundCallFrame>) {
@@ -6308,7 +5898,7 @@ mod tests {
         (
             Forwarder::with_execution_budget(
                 dispatch,
-                Arc::new(RingAdmission::with_tracker(pure_dedup)),
+                Arc::new(RingAdmission::with_tracker(effect_registry)),
                 store,
                 "fp".to_string(),
                 execution_budget,
@@ -6483,7 +6073,7 @@ mod tests {
                     store.clone(),
                     max_rows,
                     max_bytes,
-                    PureDedupTracker::new(),
+                    EffectRegistry::new(),
                 )),
                 store,
                 "fp".to_string(),
@@ -6588,7 +6178,7 @@ mod tests {
 
             assert!(admission.pure_is_settled(&current));
             let state = admission
-                .pure_dedup
+                .effect_registry
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -6642,7 +6232,7 @@ mod tests {
         admission.settle_pure(&settled);
         let before = {
             let state = admission
-                .pure_dedup
+                .effect_registry
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -6652,7 +6242,7 @@ mod tests {
         admission.settle_pure(&settled);
 
         let state = admission
-            .pure_dedup
+            .effect_registry
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -6670,17 +6260,17 @@ mod tests {
             binary: false,
         }));
         let (store, dir) = temp_store("pure-replacement-settled");
-        let pure_dedup = PureDedupTracker::new();
+        let effect_registry = EffectRegistry::new();
         let budget = ExecutionBudget::new(2);
         let (loser, mut loser_rx) = session_pure_forwarder(
             Arc::clone(&dispatch),
-            Arc::clone(&pure_dedup),
+            Arc::clone(&effect_registry),
             Arc::clone(&store),
             Arc::clone(&budget),
         );
         let (winner, mut winner_rx) = session_pure_forwarder(
             Arc::clone(&dispatch),
-            Arc::clone(&pure_dedup),
+            Arc::clone(&effect_registry),
             Arc::clone(&store),
             Arc::clone(&budget),
         );
@@ -6716,17 +6306,17 @@ mod tests {
         let peer = &profile.peers[0];
         let dispatch = Arc::new(ShutdownGatedDispatch::new());
         let (store, dir) = temp_store("pure-replacement-in-flight");
-        let pure_dedup = PureDedupTracker::new();
+        let effect_registry = EffectRegistry::new();
         let budget = ExecutionBudget::new(2);
         let (loser, mut loser_rx) = session_pure_forwarder(
             Arc::clone(&dispatch),
-            Arc::clone(&pure_dedup),
+            Arc::clone(&effect_registry),
             Arc::clone(&store),
             Arc::clone(&budget),
         );
         let (winner, mut winner_rx) = session_pure_forwarder(
             Arc::clone(&dispatch),
-            Arc::clone(&pure_dedup),
+            Arc::clone(&effect_registry),
             Arc::clone(&store),
             Arc::clone(&budget),
         );
@@ -6755,7 +6345,7 @@ mod tests {
 
     #[test]
     fn pure_dedup_poison_refuses_fresh_reservation_and_classification() {
-        let tracker = PureDedupTracker::new();
+        let tracker = EffectRegistry::new();
         let owner = tracker.new_owner();
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _state = tracker.state.lock().unwrap();
@@ -6799,7 +6389,7 @@ mod tests {
 
     #[test]
     fn stale_reservation_release_cannot_remove_newer_owner() {
-        let tracker = PureDedupTracker::new();
+        let tracker = EffectRegistry::new();
         let old_owner = tracker.new_owner();
         let new_owner = tracker.new_owner();
         let old_cancel = CancellationToken::new();
@@ -6823,7 +6413,7 @@ mod tests {
 
     #[test]
     fn pure_reservation_to_ring_handoff_never_exposes_an_unowned_gap() {
-        let tracker = PureDedupTracker::new();
+        let tracker = EffectRegistry::new();
         let effect = effect(1);
         let original = tracker
             .reserve(&effect, tracker.new_owner(), CancellationToken::new())
@@ -7220,7 +6810,7 @@ mod tests {
         assert_eq!(error_code(&refusal), "fed_bad_call");
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         assert!(admission
-            .pure_dedup
+            .effect_registry
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -7229,6 +6819,83 @@ mod tests {
         assert_eq!(store.ledger_quota_usage("fp").unwrap(), (0, 0));
         assert_eq!(store.ledger_meta_get("fp", INC).unwrap(), None);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A session without effects-v1 can carry an effect id the serving
+    /// ledger already answers for (its mutating calls are refused, but the
+    /// id itself is the peer's choice). Running it would leave the ledger's
+    /// answer wrong, so the id is refused without dispatch.
+    #[tokio::test]
+    async fn legacy_session_refuses_an_effect_id_the_ledger_knows() {
+        let profile = test_peer();
+        let (store, dir) = temp_store("legacy-ledger-known");
+        let registry = EffectRegistry::new();
+        let budget = ExecutionBudget::new(4);
+        let (ledgered_tx, mut ledgered_rx) = mpsc::channel(4);
+        let ledgered = Forwarder::with_execution_budget(
+            Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+                body: b"recorded".to_vec(),
+                binary: false,
+            })),
+            Arc::new(LedgerAdmission::new(
+                Arc::clone(&store),
+                64,
+                u64::MAX,
+                Arc::clone(&registry),
+            )),
+            Arc::clone(&store),
+            "fp".into(),
+            Arc::clone(&budget),
+            Duration::from_secs(30),
+            true,
+            4096,
+            ledgered_tx,
+        );
+        ledgered
+            .on_call(
+                &profile.peers[0],
+                effects_call(1, "stub", "stub_echo", true),
+            )
+            .await;
+        assert_eq!(
+            recv_frame(&mut ledgered_rx, "ledgered response").await.body,
+            b"recorded"
+        );
+
+        let legacy_dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"ran again".to_vec(),
+            binary: false,
+        }));
+        let (legacy_tx, mut legacy_rx) = mpsc::channel(4);
+        let legacy = Forwarder::with_execution_budget(
+            Arc::clone(&legacy_dispatch),
+            Arc::new(RingAdmission::with_ledger(Arc::clone(&store), registry)),
+            Arc::clone(&store),
+            "fp".into(),
+            budget,
+            Duration::from_secs(30),
+            false,
+            4096,
+            legacy_tx,
+        );
+        legacy
+            .on_call(&profile.peers[0], call(1, "stub", "stub_echo"))
+            .await;
+        assert_eq!(
+            error_code(&recv_frame(&mut legacy_rx, "legacy copy").await),
+            "fed_duplicate_effect"
+        );
+        assert_eq!(legacy_dispatch.calls.load(Ordering::SeqCst), 0);
+        legacy
+            .on_call(&profile.peers[0], call(2, "stub", "stub_echo"))
+            .await;
+        assert_eq!(
+            recv_frame(&mut legacy_rx, "unknown id still runs")
+                .await
+                .body,
+            b"ran again"
+        );
+        drop_forwarder_test_store(store, dir, (ledgered, legacy)).await;
     }
 
     #[tokio::test]
@@ -7367,7 +7034,7 @@ mod tests {
             Arc::clone(&store),
             64,
             u64::MAX,
-            PureDedupTracker::new(),
+            EffectRegistry::new(),
         ));
         let (forwarder, mut incoming, budget, _catalog_tx) = catalog_forwarder(
             Arc::clone(&dispatch),
@@ -7397,7 +7064,7 @@ mod tests {
             }
         );
         assert_eq!(store.ledger_quota_usage("fp").unwrap(), (0, 0));
-        assert!(!forwarder.pure_dedup.contains(&call_effect));
+        assert!(!forwarder.effect_registry.contains(&call_effect));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -7414,7 +7081,7 @@ mod tests {
             Arc::clone(&store),
             64,
             u64::MAX,
-            PureDedupTracker::new(),
+            EffectRegistry::new(),
         ));
         let (forwarder, mut incoming, budget, _catalog_tx) = catalog_forwarder(
             Arc::clone(&dispatch),
@@ -7433,7 +7100,7 @@ mod tests {
         assert_eq!(incoming.recv().await.unwrap().kind, "response");
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
         assert_eq!(budget.available_permits(), 1);
-        assert!(forwarder.pure_dedup.is_settled(&call_effect));
+        assert!(forwarder.effect_registry.is_settled(&call_effect));
         assert_eq!(
             store.ledger_lookup("fp", &call_effect).unwrap(),
             LedgerAnswer::NotFound {
@@ -7457,7 +7124,7 @@ mod tests {
             Arc::clone(&store),
             64,
             u64::MAX,
-            PureDedupTracker::new(),
+            EffectRegistry::new(),
         ));
         let (forwarder, mut incoming, _budget, _catalog_tx) = catalog_forwarder(
             Arc::clone(&dispatch),
@@ -7733,7 +7400,7 @@ mod tests {
                 Arc::clone(&store),
                 64,
                 u64::MAX,
-                PureDedupTracker::new(),
+                EffectRegistry::new(),
             ))
         } else {
             Arc::new(RingAdmission::new())
@@ -7805,7 +7472,7 @@ mod tests {
                 Arc::clone(&store),
                 64,
                 u64::MAX,
-                PureDedupTracker::new(),
+                EffectRegistry::new(),
             ))
         } else {
             Arc::new(RingAdmission::new())
@@ -7858,6 +7525,351 @@ mod tests {
         assert_authoritative_pure_recheck_rejects_stale_admit("pure-recheck-effects", true).await;
     }
 
+    #[tokio::test]
+    async fn replacement_pure_copy_with_stale_admit_cannot_hide_a_running_ledgered_copy() {
+        let profile = Arc::new(test_peer());
+        let (store, dir) = temp_store("replacement-ledger-owner");
+        let budget = ExecutionBudget::new(4);
+        let admission: Arc<dyn EffectAdmission> = Arc::new(LedgerAdmission::new(
+            Arc::clone(&store),
+            64,
+            u64::MAX,
+            EffectRegistry::new(),
+        ));
+        let (policy, parked, resume) = ParkSecondPureAdmit::new(Arc::clone(&admission));
+        policy.calls.store(1, Ordering::SeqCst);
+        let running = Arc::new(ControlledDispatch::new(DispatchOutcome::Response {
+            body: b"ran once".to_vec(),
+            binary: false,
+        }));
+        let never_sent = Arc::new(FakeDispatch::quick(DispatchOutcome::NotDispatched(
+            "replacement provider changed".into(),
+            None,
+        )));
+        let (old_tx, mut old_rx) = mpsc::channel(4);
+        let (new_tx, mut new_rx) = mpsc::channel(4);
+        let old = Forwarder::with_execution_budget(
+            Arc::clone(&running),
+            admission,
+            Arc::clone(&store),
+            "fp".into(),
+            Arc::clone(&budget),
+            Duration::from_secs(30),
+            true,
+            4096,
+            old_tx,
+        );
+        let replacement = Arc::new(Forwarder::with_execution_budget(
+            Arc::clone(&never_sent),
+            Arc::new(policy),
+            Arc::clone(&store),
+            "fp".into(),
+            budget,
+            Duration::from_secs(30),
+            true,
+            4096,
+            new_tx,
+        ));
+        let duplicate = tokio::spawn({
+            let profile = Arc::clone(&profile);
+            let replacement = Arc::clone(&replacement);
+            async move {
+                replacement
+                    .on_call(
+                        &profile.peers[0],
+                        effects_call(1, "stub", "stub_echo", false),
+                    )
+                    .await
+            }
+        });
+        wait_for_test_signal(parked, "replacement read a stale pre-admission miss").await;
+        old.on_call(
+            &profile.peers[0],
+            effects_call(1, "stub", "stub_echo", true),
+        )
+        .await;
+        running.wait_call_entered().await;
+        resume.send(()).unwrap();
+        let refusal = recv_frame(&mut new_rx, "replacement must not dispatch").await;
+        duplicate.await.unwrap();
+        running.release_call();
+        assert_eq!(
+            recv_frame(&mut old_rx, "original ledgered response")
+                .await
+                .kind,
+            "response"
+        );
+        assert_eq!(error_code(&refusal), "fed_duplicate_effect");
+        assert_eq!(never_sent.calls.load(Ordering::SeqCst), 0);
+        drop_forwarder_test_store(store, dir, (old, replacement)).await;
+    }
+
+    /// The original copy can be admitted, run, record its outcome and leave
+    /// the registry entirely while the replacement copy still holds the
+    /// ledger miss it read before. The replacement must notice that the
+    /// effect's ownership changed and classify again, which finds the
+    /// recorded outcome, instead of reserving the effect as free.
+    #[tokio::test]
+    async fn replacement_pure_copy_reclassifies_after_the_original_settles_and_leaves() {
+        let profile = Arc::new(test_peer());
+        let (store, dir) = temp_store("replacement-ledger-owner-left");
+        let budget = ExecutionBudget::new(4);
+        let admission: Arc<dyn EffectAdmission> = Arc::new(LedgerAdmission::new(
+            Arc::clone(&store),
+            64,
+            u64::MAX,
+            EffectRegistry::new(),
+        ));
+        let (policy, parked, resume) = ParkSecondPureAdmit::new(Arc::clone(&admission));
+        policy.calls.store(1, Ordering::SeqCst);
+        let running = Arc::new(ControlledDispatch::new(DispatchOutcome::Response {
+            body: b"ran once".to_vec(),
+            binary: false,
+        }));
+        let never_sent = Arc::new(FakeDispatch::quick(DispatchOutcome::NotDispatched(
+            "replacement provider changed".into(),
+            None,
+        )));
+        let (old_tx, mut old_rx) = mpsc::channel(4);
+        let (new_tx, mut new_rx) = mpsc::channel(4);
+        let old = Forwarder::with_execution_budget(
+            Arc::clone(&running),
+            admission,
+            Arc::clone(&store),
+            "fp".into(),
+            Arc::clone(&budget),
+            Duration::from_secs(30),
+            true,
+            4096,
+            old_tx,
+        );
+        let replacement = Arc::new(Forwarder::with_execution_budget(
+            Arc::clone(&never_sent),
+            Arc::new(policy),
+            Arc::clone(&store),
+            "fp".into(),
+            budget,
+            Duration::from_secs(30),
+            true,
+            4096,
+            new_tx,
+        ));
+        let duplicate = tokio::spawn({
+            let profile = Arc::clone(&profile);
+            let replacement = Arc::clone(&replacement);
+            async move {
+                replacement
+                    .on_call(
+                        &profile.peers[0],
+                        effects_call(1, "stub", "stub_echo", false),
+                    )
+                    .await
+            }
+        });
+        wait_for_test_signal(parked, "replacement read a stale pre-admission miss").await;
+        old.on_call(
+            &profile.peers[0],
+            effects_call(1, "stub", "stub_echo", true),
+        )
+        .await;
+        running.wait_call_entered().await;
+        running.release_call();
+        assert_eq!(
+            recv_frame(&mut old_rx, "original ledgered response")
+                .await
+                .kind,
+            "response"
+        );
+        resume.send(()).unwrap();
+        let answer = recv_frame(&mut new_rx, "replacement answer").await;
+        duplicate.await.unwrap();
+        assert_eq!(
+            answer.kind,
+            "response",
+            "the replacement must replay the recorded outcome, got {}",
+            String::from_utf8_lossy(&answer.body)
+        );
+        assert_eq!(answer.body, b"ran once");
+        assert_eq!(never_sent.calls.load(Ordering::SeqCst), 0);
+        drop_forwarder_test_store(store, dir, (old, replacement)).await;
+    }
+
+    /// Pure admission whose every classification races another copy of the
+    /// same effect that takes the effect and gives it up again before the
+    /// classification returns.
+    struct ChurningPureAdmit {
+        inner: Arc<dyn EffectAdmission>,
+        admits: AtomicUsize,
+    }
+
+    impl EffectAdmission for ChurningPureAdmit {
+        fn effect_registry(&self) -> Arc<EffectRegistry> {
+            self.inner.effect_registry()
+        }
+
+        fn admit(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
+            self.admits.fetch_add(1, Ordering::SeqCst);
+            let registry = self.inner.effect_registry();
+            let other = registry
+                .reserve(&call.effect, registry.new_owner(), CancellationToken::new())
+                .expect("the racing copy takes the free effect");
+            registry.release_ambiguous(&other);
+            self.inner.admit(peer_fp, call)
+        }
+
+        fn settle(
+            &self,
+            peer_fp: &str,
+            call: &CallMeta,
+            outcome_kind: &str,
+            body: &[u8],
+            binary: bool,
+        ) -> Result<(), String> {
+            self.inner.settle(peer_fp, call, outcome_kind, body, binary)
+        }
+    }
+
+    #[tokio::test]
+    async fn pure_copy_whose_effect_keeps_changing_owner_is_outcome_unknown() {
+        let profile = test_peer();
+        let (store, dir) = temp_store("pure-owner-churn");
+        let admission = Arc::new(ChurningPureAdmit {
+            inner: Arc::new(LedgerAdmission::new(
+                Arc::clone(&store),
+                64,
+                u64::MAX,
+                EffectRegistry::new(),
+            )),
+            admits: AtomicUsize::new(0),
+        });
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"ok".to_vec(),
+            binary: false,
+        }));
+        let (tx, mut rx) = mpsc::channel(4);
+        let fwd = Forwarder::with_execution_budget(
+            Arc::clone(&dispatch),
+            Arc::clone(&admission) as Arc<dyn EffectAdmission>,
+            Arc::clone(&store),
+            "fp".into(),
+            ExecutionBudget::new(4),
+            Duration::from_secs(30),
+            true,
+            4096,
+            tx,
+        );
+        fwd.on_call(
+            &profile.peers[0],
+            effects_call(1, "stub", "stub_echo", false),
+        )
+        .await;
+        let answer = recv_frame(&mut rx, "churned pure copy").await;
+        assert_eq!(error_code(&answer), "fed_dispatch_ambiguous");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
+        assert!(
+            admission.admits.load(Ordering::SeqCst) > 1,
+            "the copy must classify again before giving up"
+        );
+        drop_forwarder_test_store(store, dir, (fwd, admission)).await;
+    }
+
+    #[tokio::test]
+    async fn replacement_pure_copy_cannot_admit_while_another_session_owns_pending_admission() {
+        let profile = Arc::new(test_peer());
+        let (store, dir) = temp_store("replacement-pending-ledger-owner");
+        let budget = ExecutionBudget::new(4);
+        let admission: Arc<dyn EffectAdmission> = Arc::new(LedgerAdmission::new(
+            Arc::clone(&store),
+            64,
+            u64::MAX,
+            EffectRegistry::new(),
+        ));
+        let (pending, parked, resume) = ParkBeforeLedgerAdmission::new(Arc::clone(&admission));
+        let original = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"ok".to_vec(),
+            binary: false,
+        }));
+        let never_sent = Arc::new(FakeDispatch::quick(DispatchOutcome::NotDispatched(
+            "replacement provider changed".into(),
+            None,
+        )));
+        let (old_tx, mut old_rx) = mpsc::channel(4);
+        let (new_tx, mut new_rx) = mpsc::channel(4);
+        let old = Arc::new(Forwarder::with_execution_budget(
+            original,
+            Arc::new(pending),
+            Arc::clone(&store),
+            "fp".into(),
+            Arc::clone(&budget),
+            Duration::from_secs(30),
+            true,
+            4096,
+            old_tx,
+        ));
+        let replacement = Forwarder::with_execution_budget(
+            Arc::clone(&never_sent),
+            admission,
+            Arc::clone(&store),
+            "fp".into(),
+            budget,
+            Duration::from_secs(30),
+            true,
+            4096,
+            new_tx,
+        );
+        let pending_call = tokio::spawn({
+            let old = Arc::clone(&old);
+            let profile = Arc::clone(&profile);
+            async move {
+                old.on_call(
+                    &profile.peers[0],
+                    effects_call(1, "stub", "stub_echo", true),
+                )
+                .await
+            }
+        });
+        wait_for_test_signal(
+            parked,
+            "original owns admission but has not written a ledger row",
+        )
+        .await;
+        replacement
+            .on_call(
+                &profile.peers[0],
+                effects_call(1, "stub", "stub_echo", false),
+            )
+            .await;
+        let refusal = recv_frame(&mut new_rx, "replacement pending-admission refusal").await;
+        resume.send(()).unwrap();
+        pending_call.await.unwrap();
+        assert_eq!(
+            recv_frame(&mut old_rx, "original must still run")
+                .await
+                .kind,
+            "response"
+        );
+        assert_eq!(error_code(&refusal), "fed_duplicate_effect");
+        assert_eq!(never_sent.calls.load(Ordering::SeqCst), 0);
+        drop_forwarder_test_store(store, dir, (old, replacement)).await;
+    }
+
+    async fn drop_forwarder_test_store(
+        store: Arc<FedStore>,
+        dir: std::path::PathBuf,
+        owners: impl Sized,
+    ) {
+        let gone = Arc::downgrade(&store);
+        drop((owners, store));
+        tokio::time::timeout(TEST_EVENT_DEADLINE, async {
+            while gone.strong_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all test store owners must release the directory");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pure_in_flight_owner_refuses_ledgered_collision_before_durable_admission() {
         let profile = test_peer();
@@ -7871,7 +7883,7 @@ mod tests {
             Arc::clone(&store),
             64,
             u64::MAX,
-            PureDedupTracker::new(),
+            EffectRegistry::new(),
         ));
         let (forwarder, mut rx) = pure_forwarder_with_admission(
             Arc::clone(&dispatch),
@@ -7927,7 +7939,7 @@ mod tests {
             Arc::clone(&store),
             64,
             u64::MAX,
-            PureDedupTracker::new(),
+            EffectRegistry::new(),
         ));
         let (forwarder, mut rx) = pure_forwarder_with_admission(
             Arc::clone(&dispatch),
@@ -7969,7 +7981,7 @@ mod tests {
             Arc::clone(&store),
             64,
             u64::MAX,
-            PureDedupTracker::new(),
+            EffectRegistry::new(),
         ));
         let (admission, admission_parked, release_admission) =
             ParkBeforeLedgerAdmission::new(inner);
@@ -8092,10 +8104,12 @@ mod tests {
         )
         .await;
 
-        let occupant = CancellationToken::new();
-        let _occupant_reservation = forwarder
-            .pure_dedup
-            .reserve(&effect(1), forwarder.pure_owner, occupant.clone())
+        // A pure reservation can no longer be made while the ledgered call
+        // holds the effect in the registry, so the occupant is put straight
+        // into the settled ring, which promotion must also treat as taken.
+        forwarder
+            .effect_registry
+            .settle_without_reservation(&effect(1), None)
             .expect("test must install a pure owner before ledgered promotion");
         release_promotion
             .send(())
@@ -8107,8 +8121,7 @@ mod tests {
             "fed_dispatch_ambiguous"
         );
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
-        assert!(!occupant.is_cancelled());
-        assert!(forwarder.pure_dedup.contains(&effect(1)));
+        assert!(forwarder.effect_registry.contains(&effect(1)));
         assert_eq!(forwarder.execution_budget.available_permits(), 4);
         assert_eq!(store.queued_orphan_releases("fp"), 1);
         assert_eq!(
@@ -8430,7 +8443,7 @@ mod tests {
         }));
         let (store, dir) = temp_store("execution-advisory");
         let budget = ExecutionBudget::new(1);
-        let pure_dedup = PureDedupTracker::new();
+        let effect_registry = EffectRegistry::new();
         let (first_tx, mut first_rx) = mpsc::channel(4);
         let first = Forwarder::with_execution_budget(
             Arc::clone(&dispatch),
@@ -8438,7 +8451,7 @@ mod tests {
                 Arc::clone(&store),
                 64,
                 u64::MAX,
-                Arc::clone(&pure_dedup),
+                Arc::clone(&effect_registry),
             )),
             Arc::clone(&store),
             "fp".to_string(),
@@ -8455,7 +8468,7 @@ mod tests {
                 Arc::clone(&store),
                 64,
                 u64::MAX,
-                Arc::clone(&pure_dedup),
+                Arc::clone(&effect_registry),
             )),
             Arc::clone(&store),
             "fp".to_string(),
@@ -8766,6 +8779,93 @@ mod tests {
             "the drain unit is given back once the proof is written"
         );
         std::fs::remove_dir_all(&run.dir).ok();
+    }
+
+    /// A ledgered call that gave up before its admission transaction ran
+    /// keeps its effect registered until that transaction has ended, so a
+    /// pure copy of the effect cannot run while the transaction could still
+    /// commit a row. Once it has rolled back, the effect is free.
+    #[tokio::test(start_paused = true)]
+    async fn released_ledgered_admission_holds_its_effect_until_the_transaction_ends() {
+        let profile = Arc::new(test_peer());
+        let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+            body: b"must-not-run".to_vec(),
+            binary: false,
+        }));
+        let (store, dir) = temp_store("released-admission-hold");
+        let (admission, handles) =
+            SteppedLedgerAdmission::new(Arc::clone(&store), AdmissionPark::BeforeTransaction);
+        let (tx, mut rx) = mpsc::channel(1);
+        let forwarder = Arc::new(Forwarder::new(
+            Arc::clone(&dispatch),
+            Arc::new(admission),
+            Arc::clone(&store),
+            "fp".to_string(),
+            2,
+            Duration::from_secs(5),
+            true,
+            4096,
+            tx,
+        ));
+        let mut inbound = effects_call(1, "stub", "stub_echo", true);
+        inbound.deadline_ms = PARKED_ADMISSION_DEADLINE_MS;
+        let owner = {
+            let forwarder = Arc::clone(&forwarder);
+            let profile = Arc::clone(&profile);
+            tokio::spawn(async move { forwarder.on_call(&profile.peers[0], inbound).await })
+        };
+        wait_for_test_signal(handles.parked, "ledger admission must park").await;
+        tokio::time::advance(Duration::from_millis(PARKED_ADMISSION_DEADLINE_MS)).await;
+        assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_deadline");
+        owner.await.expect("call owner task");
+
+        forwarder
+            .on_call(
+                &profile.peers[0],
+                effects_call(1, "stub", "stub_echo", false),
+            )
+            .await;
+        assert_eq!(
+            error_code(&rx.recv().await.unwrap()),
+            "fed_duplicate_effect",
+            "the parked transaction may still commit, so the effect is not free"
+        );
+
+        handles
+            .release
+            .send(())
+            .expect("ledger admission must still be parked");
+        let returned = handles.returned;
+        let committed =
+            tokio::task::spawn_blocking(move || returned.recv_timeout(Duration::from_secs(30)))
+                .await
+                .unwrap()
+                .expect("released ledger admission must return");
+        assert!(!committed, "a released call's transaction commits nothing");
+        let registry = Arc::clone(&forwarder.effect_registry);
+        let released = tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + TERMINAL_HANG_GUARD;
+            while !registry.ledgered_dispatching(&effect(1)).is_empty() {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            true
+        })
+        .await
+        .unwrap();
+        assert!(released, "the entry ends once the transaction thread ends");
+
+        forwarder
+            .on_call(
+                &profile.peers[0],
+                effects_call(1, "stub", "stub_echo", false),
+            )
+            .await;
+        assert_eq!(rx.recv().await.unwrap().kind, "response");
+        assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
+        drop_forwarder_test_store(store, dir, forwarder).await;
     }
 
     /// The deadline wins before the admission transaction has taken its
@@ -9883,7 +9983,7 @@ mod tests {
             Arc::clone(&store),
             100,
             100_000,
-            PureDedupTracker::new(),
+            EffectRegistry::new(),
         ));
         let (parked, entered, release) = ParkBeforeLedgerAdmission::new(policy);
         let (out, mut rx) = mpsc::channel(64);
@@ -10145,6 +10245,196 @@ mod tests {
         async fn cancel(&self, effect: &EffectRef) {
             self.inner.cancel(effect).await;
         }
+    }
+
+    struct RefusedPlacementGate {
+        started: Semaphore,
+        release: Semaphore,
+        refusal: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl LocalDispatch for RefusedPlacementGate {
+        async fn prepare_claim(
+            &self,
+            _module: &str,
+            _surface: CallSurfaceKind,
+            _claim: Option<&Value>,
+            _origin: Option<&Value>,
+            _max_claims: usize,
+            _module_window: usize,
+        ) -> Result<PreparedDispatch, &'static str> {
+            self.started.add_permits(1);
+            self.release.acquire().await.unwrap().forget();
+            Err(self.refusal)
+        }
+
+        async fn call(
+            &self,
+            _effect: &EffectRef,
+            _module: &str,
+            _surface: CallSurfaceKind,
+            _body: Vec<u8>,
+            _framed: bool,
+        ) -> DispatchOutcome {
+            panic!("a duplicate effect cannot reach dispatch")
+        }
+
+        async fn cancel(&self, _effect: &EffectRef) {}
+    }
+
+    #[tokio::test]
+    async fn stale_placement_refusals_replay_the_original_effect_instead_of_proving_never_ran() {
+        for refusal in ["fed_busy", "fed_claim_unsupported"] {
+            let profile = Arc::new(test_peer());
+            let (store, dir) = temp_store(refusal);
+            let admission: Arc<dyn EffectAdmission> = Arc::new(LedgerAdmission::new(
+                Arc::clone(&store),
+                64,
+                u64::MAX,
+                EffectRegistry::new(),
+            ));
+            let budget = ExecutionBudget::new(4);
+            let dispatch = Arc::new(RefusedPlacementGate {
+                started: Semaphore::new(0),
+                release: Semaphore::new(0),
+                refusal,
+            });
+            let (old_tx, mut old_rx) = mpsc::channel(4);
+            let (new_tx, _new_rx) = mpsc::channel(4);
+            let old = Forwarder::with_execution_budget(
+                Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+                    body: b"recorded".to_vec(),
+                    binary: false,
+                })),
+                Arc::clone(&admission),
+                Arc::clone(&store),
+                "fp".into(),
+                Arc::clone(&budget),
+                Duration::from_secs(30),
+                true,
+                4096,
+                old_tx,
+            );
+            let replacement = Arc::new(Forwarder::with_execution_budget(
+                Arc::clone(&dispatch),
+                admission,
+                Arc::clone(&store),
+                "fp".into(),
+                budget,
+                Duration::from_secs(30),
+                true,
+                4096,
+                new_tx,
+            ));
+            let mut effect = effects_call(1, "stub", "stub_echo", true);
+            effect.authority_snapshot.device_class = Some(crate::roster::DeviceClass::Computer);
+            effect.on_behalf_of = Some(json!({"kind":"agent","agent_id":"sage"}));
+            let copy = tokio::spawn({
+                let effect = effect.clone();
+                let replacement = Arc::clone(&replacement);
+                let profile = Arc::clone(&profile);
+                async move {
+                    replacement
+                        .on_session_call(&profile.peers[0], effect)
+                        .await
+                        .unwrap()
+                }
+            });
+            tokio::time::timeout(TEST_EVENT_DEADLINE, dispatch.started.acquire())
+                .await
+                .unwrap()
+                .unwrap()
+                .forget();
+            old.on_call(&profile.peers[0], effect).await;
+            assert_eq!(
+                recv_frame(&mut old_rx, "original ledger response")
+                    .await
+                    .body,
+                b"recorded"
+            );
+            dispatch.release.add_permits(1);
+            let terminal = copy.await.unwrap();
+            assert_eq!(
+                terminal.kind, "response",
+                "must not return a stale {refusal} after the original ran"
+            );
+            assert_eq!(terminal.body, b"recorded");
+            drop_forwarder_test_store(store, dir, (old, replacement)).await;
+        }
+    }
+
+    /// A placement refusal says the call never ran. When a ledgered copy of
+    /// the effect is still being admitted on another session, that copy may
+    /// yet run, so the refusal becomes an outcome-unknown answer the peer
+    /// settles through reconciliation.
+    #[tokio::test]
+    async fn placement_refusal_while_another_copy_is_admitting_is_outcome_unknown() {
+        let profile = Arc::new(test_peer());
+        let (store, dir) = temp_store("placement-refusal-pending-copy");
+        let admission: Arc<dyn EffectAdmission> = Arc::new(LedgerAdmission::new(
+            Arc::clone(&store),
+            64,
+            u64::MAX,
+            EffectRegistry::new(),
+        ));
+        let (pending, parked, resume) = ParkBeforeLedgerAdmission::new(Arc::clone(&admission));
+        let budget = ExecutionBudget::new(4);
+        let (old_tx, mut old_rx) = mpsc::channel(4);
+        let (new_tx, _new_rx) = mpsc::channel(4);
+        let old = Arc::new(Forwarder::with_execution_budget(
+            Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
+                body: b"ran".to_vec(),
+                binary: false,
+            })),
+            Arc::new(pending),
+            Arc::clone(&store),
+            "fp".into(),
+            Arc::clone(&budget),
+            Duration::from_secs(30),
+            true,
+            4096,
+            old_tx,
+        ));
+        let replacement = Forwarder::with_execution_budget(
+            Arc::new(RefusedPlacementGate {
+                started: Semaphore::new(0),
+                release: Semaphore::new(1),
+                refusal: "fed_busy",
+            }),
+            admission,
+            Arc::clone(&store),
+            "fp".into(),
+            budget,
+            Duration::from_secs(30),
+            true,
+            4096,
+            new_tx,
+        );
+        let mut effect = effects_call(1, "stub", "stub_echo", true);
+        effect.authority_snapshot.device_class = Some(crate::roster::DeviceClass::Computer);
+        effect.on_behalf_of = Some(json!({"kind":"agent","agent_id":"sage"}));
+        let original = tokio::spawn({
+            let old = Arc::clone(&old);
+            let profile = Arc::clone(&profile);
+            let effect = effect.clone();
+            async move { old.on_call(&profile.peers[0], effect).await }
+        });
+        wait_for_test_signal(parked, "the original owns its admission").await;
+        let answer = replacement
+            .on_session_call(&profile.peers[0], effect)
+            .await
+            .expect("the copy is answered inline");
+        resume.send(()).unwrap();
+        original.await.unwrap();
+        assert_eq!(
+            recv_frame(&mut old_rx, "the original still runs")
+                .await
+                .body,
+            b"ran"
+        );
+        assert_eq!(error_code(&answer), "fed_dispatch_ambiguous");
+        drop_forwarder_test_store(store, dir, (old, replacement)).await;
     }
 
     /// The session's frame loop awaits claim placement, so a placement that
@@ -11726,7 +12016,7 @@ mod tests {
             Duration::from_secs(30),
         );
         forwarder.admission = Arc::new(FailingSettlementAdmission {
-            inner: LedgerAdmission::new(Arc::clone(&store), 64, u64::MAX, PureDedupTracker::new()),
+            inner: LedgerAdmission::new(Arc::clone(&store), 64, u64::MAX, EffectRegistry::new()),
             panic,
         });
         let call = effects_call(1, "stub", "stub_echo", true);
@@ -11829,7 +12119,7 @@ mod tests {
                 Arc::clone(&store),
                 64,
                 u64::MAX,
-                PureDedupTracker::new(),
+                EffectRegistry::new(),
             ));
             let (fwd, mut rx, _, _catalog) =
                 catalog_forwarder(dispatch, admission, Arc::clone(&store), 4, true, catalog);

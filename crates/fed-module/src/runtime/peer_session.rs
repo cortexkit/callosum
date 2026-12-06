@@ -810,7 +810,7 @@ impl PeerSession {
                     peer.max_ledger_rows_per_peer,
                     peer.max_ledger_bytes_per_peer,
                     reachability,
-                    Arc::clone(&self.link.pure_dedup),
+                    Arc::clone(&self.link.effect_registry),
                 )
                 .with_settings(self.shared.settings.clone())
                 .with_quota_observer(
@@ -820,9 +820,10 @@ impl PeerSession {
                 ),
             )
         } else {
-            Arc::new(RingAdmission::with_tracker(Arc::clone(
-                &self.link.pure_dedup,
-            )))
+            Arc::new(RingAdmission::with_ledger(
+                Arc::clone(&self.shared.store),
+                Arc::clone(&self.link.effect_registry),
+            ))
         }
     }
 

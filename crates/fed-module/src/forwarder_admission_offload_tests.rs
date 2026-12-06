@@ -26,8 +26,8 @@ impl PureAdmitGate {
 }
 
 impl EffectAdmission for PureAdmitGate {
-    fn pure_dedup(&self) -> Arc<PureDedupTracker> {
-        self.inner.pure_dedup()
+    fn effect_registry(&self) -> Arc<EffectRegistry> {
+        self.inner.effect_registry()
     }
 
     fn admit(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
@@ -87,7 +87,7 @@ fn plain_ledger_admission(store: &Arc<FedStore>) -> Arc<dyn EffectAdmission> {
         Arc::clone(store),
         64,
         u64::MAX,
-        PureDedupTracker::new(),
+        EffectRegistry::new(),
     ))
 }
 
@@ -393,14 +393,11 @@ async fn ledgered_admission_completes_before_on_session_call_returns() {
         },
         "the admitted row is durable once on_session_call returns"
     );
-    {
-        let state = fwd.state.lock().unwrap();
-        assert!(
-            state.pending_admissions.is_empty(),
-            "no admission is left pending for a later CANCEL to find"
-        );
-        assert!(state.in_flight.contains_key(&effect(1)));
-    }
+    assert_eq!(
+        fwd.effect_registry.ledgered_dispatching(&effect(1)),
+        vec![true],
+        "the call is in flight, and no admission is left pending for a later CANCEL to find"
+    );
 
     // So the CANCEL the loop reads next reaches the in-flight call: the peer
     // gets the advisory and the mutation still runs to its recorded outcome.
@@ -482,7 +479,7 @@ async fn failed_settlement_still_audits_the_dispatch_as_allowed() {
         Duration::from_secs(30),
     );
     fwd.admission = Arc::new(FailingSettlementAdmission {
-        inner: LedgerAdmission::new(Arc::clone(&store), 64, u64::MAX, PureDedupTracker::new()),
+        inner: LedgerAdmission::new(Arc::clone(&store), 64, u64::MAX, EffectRegistry::new()),
         panic: false,
     });
     fwd.on_call(

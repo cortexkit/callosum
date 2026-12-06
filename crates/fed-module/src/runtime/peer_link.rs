@@ -476,7 +476,7 @@ impl PeerLink {
         let session = PeerLinkHandle::new();
         let admission = Arc::clone(&runtime.admission);
         let execution_budget = ExecutionBudget::new(runtime.peer.max_in_flight as usize);
-        let pure_dedup = PureDedupTracker::new();
+        let effect_registry = EffectRegistry::new();
         let outbound = Arc::new(Mutex::new(HashMap::new()));
         let live_recovery = LiveRecovery::new();
         let providers = ProviderSet::new(
@@ -497,7 +497,7 @@ impl PeerLink {
             admission,
             execution_budget,
             share_slot: Arc::new(share_serving::ShareSlot::default()),
-            pure_dedup,
+            effect_registry,
             outbound,
             pending_status: Arc::clone(&live_recovery.pending_status),
             providers: StdMutex::new(Some(providers)),

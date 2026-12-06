@@ -120,7 +120,7 @@ async fn ordinary_claim_scopes_share_budget_and_keep_legacy_fallback() {
                 .find(|scope| scope.record.scope_ref == selected.scope_ref)
                 .unwrap();
             let attributes = record.record.attributes.federated.as_ref().unwrap();
-            assert!(!attributes.stamp_required);
+            assert!(attributes.stamp_required);
             assert!(attributes.remote_claim.is_some());
             assert_eq!(record.record.carriers.len(), 1);
         }
@@ -424,6 +424,7 @@ fn budget_claim(reference: &str, now: tokio::time::Instant, pinned: bool) -> Cla
     ClaimScope {
         record: ScopeRecord::new(reference, 1, ScopeKind::Federated),
         activity,
+        label_unknown: false,
     }
 }
 
@@ -689,6 +690,7 @@ async fn scope_test_manager(
         shutdown: CancellationToken::new(),
         catalog,
         roster_reads: AtomicU64::new(0),
+        fail_next_generation: Default::default(),
         state: StdMutex::new(ScopeState::default()),
         control: Mutex::new(()),
     });
@@ -819,6 +821,82 @@ async fn candidate_only_updates_do_not_read_scope_roster_but_renames_and_revocat
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+/// A registry row that changes a known peer's standing (a tombstone, a
+/// cleared tombstone, a new enrollment lineage) rescans the scope roster
+/// even when its name is unchanged. Only liveness and routing hints are
+/// skipped.
+#[tokio::test]
+async fn registry_rows_that_change_a_peers_standing_rescan_scopes_with_an_unchanged_name() {
+    let (mut scopes, mut harness, directory) = scope_test_manager("scope-registry-standing").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    Arc::get_mut(&mut scopes).unwrap().handle = control;
+    let key = seed_scope_test_peer(&scopes, &directory);
+    let keypair = Arc::new(DeviceKeypair::generate().unwrap());
+    let mut profile = Profile::parse(
+        &serde_json::json!({"peers": [{"name":"peer","public_key_hex":key.to_hex(),"bind_identity":{"session":"fed"}}]}).to_string(),
+        keypair.public(),
+    ).unwrap();
+    let peer = profile.peers.pop().unwrap();
+    let shared = Arc::new(Shared::for_test(
+        keypair,
+        profile,
+        Arc::clone(&scopes.store),
+        &directory,
+    ));
+    shared
+        .dispatch
+        .federated_scopes
+        .set(Arc::clone(&scopes))
+        .ok()
+        .unwrap();
+    let runtime = RendezvousRuntime::new(
+        Arc::clone(&shared),
+        AcceptRouter::new(Arc::clone(&scopes.store)),
+    );
+    let peer_runtime = runtime.add_peer_runtime(peer, PeerOrigin::RendezvousDiscovered);
+    let mut row = RegistryRow {
+        x25519_pubkey_hex: key.to_hex(),
+        ed25519_pubkey_hex: "22".repeat(32),
+        name: "peer".into(),
+        platform: "test".into(),
+        capabilities: vec![],
+        candidates: vec![],
+        last_seen_ms: 1.into(),
+        online: true,
+        reenrolled_after_tombstone: false,
+        enrollment_id: "old".into(),
+        supersession_generation: Some(5.into()),
+    };
+    let reads = || scopes.roster_reads.load(Ordering::SeqCst);
+    runtime.apply_registry_row(&row, 1).await.unwrap();
+    let mut expected = reads();
+    assert!(expected > 0);
+    row.last_seen_ms = 2.into();
+    row.online = false;
+    runtime.apply_registry_row(&row, 2).await.unwrap();
+    assert_eq!(reads(), expected, "liveness hints alone do not rescan");
+    runtime
+        .apply_tombstone(&LocalTombstoneRecord {
+            x25519_pubkey_hex: key.to_hex(),
+            enrollment_id: "old".into(),
+            generation: 3.into(),
+            supersession_generation: Some(5.into()),
+            issued_at_ms: 3.into(),
+        })
+        .await;
+    expected = reads();
+    // The rendezvous re-sends the same row; applying it tombstones the peer.
+    runtime.apply_registry_row(&row, 3).await.unwrap();
+    assert_eq!(
+        reads(),
+        expected + 1,
+        "a row that tombstones the peer must rescan with an unchanged name"
+    );
+    drop((peer_runtime, runtime, shared, scopes));
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 #[tokio::test]
 async fn provider_opt_in_change_after_placement_does_not_dispatch() {
     use crate::forwarder::{DispatchOutcome, LocalDispatch};
@@ -894,6 +972,211 @@ async fn provider_opt_in_change_after_placement_does_not_dispatch() {
         "both opt-in directions and same-state provider restarts need a local never-sent proof"
     );
     assert_eq!(shared.dispatched_calls(), 0);
+    drop(dispatch);
+    drop(shared);
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A call without attribution is placed at dispatch, under the peer's base
+/// scope or none. If the provider is replaced while the call waits for its
+/// module window, in either opt-in direction, the call must not go out under
+/// the placement made for the old registration.
+#[tokio::test]
+async fn unattributed_call_waiting_for_its_window_rechecks_the_provider() {
+    use crate::forwarder::{DispatchOutcome, LocalDispatch};
+
+    let (mut scopes, mut harness, directory) =
+        scope_test_manager("unattributed-provider-change").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    let shared = ConsumerDispatchShared::disconnected();
+    let manager = Arc::get_mut(&mut scopes).unwrap();
+    manager.handle = control.clone();
+    manager.dispatch = Arc::downgrade(&shared);
+    let provider = Principal::Reserved {
+        module_id: "stub".into(),
+    };
+    let key = seed_scope_test_peer(&scopes, &directory);
+    seed_scope_test_base(&scopes, &control, key, Some(provider.clone())).await;
+    shared
+        .federated_scopes
+        .set(Arc::clone(&scopes))
+        .ok()
+        .unwrap();
+    shared.set_scripted_outcome(DispatchOutcome::Response {
+        body: b"ok".to_vec(),
+        binary: false,
+    });
+    let dispatch = Arc::new(
+        crate::subc::PeerDispatch::new(
+            Arc::clone(&shared),
+            subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+        )
+        .with_federated_peer(key),
+    );
+    let set_registration = |enabled: bool, spawn| {
+        scopes.providers.write().unwrap().insert(
+            "stub".into(),
+            crate::subc::FederatedProviderRegistration {
+                declares_federated: enabled,
+                principal: enabled.then(|| provider.clone()),
+                incarnation: Some("fixture-daemon".into()),
+                spawn: Some(spawn),
+            },
+        );
+    };
+    let mut refused = Vec::new();
+    for (seq, (before, after)) in [(true, false), (false, true)].into_iter().enumerate() {
+        set_registration(before, 1);
+        let window = scopes
+            .acquire_module_window(key, "stub", CallSurfaceKind::Tool)
+            .await;
+        let memos = shared.route_build_class_count();
+        let call = tokio::spawn({
+            let dispatch = Arc::clone(&dispatch);
+            async move {
+                dispatch
+                    .call_prepared(
+                        &fed_core::frame::EffectRef {
+                            incarnation: uuid::Uuid::nil().to_string(),
+                            seq: seq as u64 + 1,
+                        },
+                        "stub",
+                        "read",
+                        CallSurfaceKind::Tool,
+                        br#"{"name":"read","arguments":{}}"#.to_vec(),
+                        false,
+                        crate::forwarder::PreparedDispatch::default(),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while shared.route_build_class_count() == memos {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the call chose its scope and waits for the module window");
+        set_registration(after, 2);
+        drop(window);
+        let outcome = tokio::time::timeout(Duration::from_secs(30), call)
+            .await
+            .unwrap()
+            .unwrap();
+        refused.push(matches!(outcome, DispatchOutcome::NotDispatched(_, None)));
+    }
+    assert_eq!(refused, [true, true]);
+    assert_eq!(shared.dispatched_calls(), 0);
+    drop(dispatch);
+    drop(shared);
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A call refused after its module window, before it bound a route, leaves
+/// no build-class record behind: no route credit for its bind key will ever
+/// expire and prune it.
+#[tokio::test]
+async fn call_refused_before_binding_leaves_no_build_class_record() {
+    use crate::forwarder::{DispatchOutcome, LocalDispatch};
+
+    let (mut scopes, mut harness, directory) = scope_test_manager("refused-call-build-class").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    let shared = ConsumerDispatchShared::disconnected();
+    let manager = Arc::get_mut(&mut scopes).unwrap();
+    manager.handle = control.clone();
+    manager.dispatch = Arc::downgrade(&shared);
+    let key = seed_scope_test_peer(&scopes, &directory);
+    seed_scope_test_base(&scopes, &control, key, None).await;
+    shared
+        .federated_scopes
+        .set(Arc::clone(&scopes))
+        .ok()
+        .unwrap();
+    shared.set_scripted_outcome(DispatchOutcome::Response {
+        body: b"ok".to_vec(),
+        binary: false,
+    });
+    let dispatch = Arc::new(
+        crate::subc::PeerDispatch::new(
+            Arc::clone(&shared),
+            subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+        )
+        .with_federated_peer(key),
+    );
+    let set_registration = |spawn| {
+        scopes.providers.write().unwrap().insert(
+            "stub".into(),
+            crate::subc::FederatedProviderRegistration {
+                declares_federated: false,
+                principal: None,
+                incarnation: Some("fixture-daemon".into()),
+                spawn: Some(spawn),
+            },
+        );
+    };
+    set_registration(1);
+    let start_call = |seq: u64| {
+        let dispatch = Arc::clone(&dispatch);
+        tokio::spawn(async move {
+            dispatch
+                .call_prepared(
+                    &fed_core::frame::EffectRef {
+                        incarnation: uuid::Uuid::nil().to_string(),
+                        seq,
+                    },
+                    "stub",
+                    "read",
+                    CallSurfaceKind::Tool,
+                    br#"{"name":"read","arguments":{}}"#.to_vec(),
+                    false,
+                    crate::forwarder::PreparedDispatch::default(),
+                )
+                .await
+        })
+    };
+    let window = scopes
+        .acquire_module_window(key, "stub", CallSurfaceKind::Tool)
+        .await;
+    let refused = start_call(1);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while shared.route_build_class_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the call recorded its bind key's class and waits for the window");
+    set_registration(2);
+    drop(window);
+    let outcome = tokio::time::timeout(Duration::from_secs(30), refused)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(outcome, DispatchOutcome::NotDispatched(_, None)));
+    assert_eq!(
+        shared.route_build_class_count(),
+        0,
+        "a bind key that never got a route credit keeps no record"
+    );
+    assert_eq!(shared.dispatched_calls(), 0);
+    // Another call still on its way to binding the same key keeps the
+    // record when the first call using it ends.
+    let target = subc_protocol::RouteTarget::ToolProvider {
+        module_id: "stub".into(),
+    };
+    let identity = subc_protocol::BindIdentity::new("fed-computer:peer", "fed");
+    let first = shared.use_route_build_class(&target, &identity, None);
+    let second = shared.use_route_build_class(&target, &identity, None);
+    shared
+        .rebind_route_for_build_class(&target, &identity, None)
+        .await;
+    drop(first);
+    assert_eq!(shared.route_build_class_count(), 1);
+    drop(second);
+    assert_eq!(shared.route_build_class_count(), 0);
     drop(dispatch);
     drop(shared);
     drop(scopes);
@@ -1387,6 +1670,7 @@ async fn seed_scope_test_claim(
         ClaimScope {
             record,
             activity: ClaimActivity::new(tokio::time::Instant::now()),
+            label_unknown: false,
         },
     );
     key
@@ -1495,12 +1779,22 @@ async fn later_valid_display_names_update_the_same_claim() {
             .await
             .unwrap();
         assert_eq!(&prepared.selector.as_ref().unwrap().scope_ref, reference);
-        let live = control.live.lock().unwrap();
-        let stamp = live[reference].attributes.federated.as_ref().unwrap();
-        assert_eq!(
-            serde_json::to_value(&stamp.remote_claim).unwrap()["agent_name"],
-            expected
-        );
+        // The label is refreshed after the call is placed, not inside it.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let applied = {
+                    let live = control.live.lock().unwrap();
+                    let stamp = live[reference].attributes.federated.as_ref().unwrap();
+                    serde_json::to_value(&stamp.remote_claim).unwrap()["agent_name"] == expected
+                };
+                if applied && scopes.state.lock().unwrap().label_refreshes.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the label {expected} was never applied"));
     }
     assert_eq!(scopes.state.lock().unwrap().claims.len(), 1);
     {
@@ -2909,6 +3203,431 @@ async fn an_eviction_end_with_an_unknown_outcome_keeps_the_claim_unusable_until_
             >= 2,
         "the uncertain end is sent again before the claim is replaced"
     );
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A scope manager with a scripted daemon, a disconnected local dispatch and
+/// one opted-in provider, `stub`, for the claim-eviction tests below.
+async fn eviction_test_manager(
+    tag: &str,
+) -> (
+    Arc<FederatedScopes>,
+    Arc<ScriptedScopeControl>,
+    Arc<ConsumerDispatchShared>,
+    subc_client_rs::test_support::ModuleHarness,
+    PathBuf,
+    Principal,
+) {
+    let (mut scopes, harness, directory) = scope_test_manager(tag).await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    let dispatch = ConsumerDispatchShared::disconnected();
+    let manager = Arc::get_mut(&mut scopes).unwrap();
+    manager.handle = control.clone();
+    manager.dispatch = Arc::downgrade(&dispatch);
+    let provider = Principal::Reserved {
+        module_id: "stub".into(),
+    };
+    manager
+        .providers
+        .write()
+        .unwrap()
+        .insert("stub".into(), opted_in(provider.clone()));
+    (scopes, control, dispatch, harness, directory, provider)
+}
+
+/// Place an attributed tool call for `agent` from `peer` on `stub`.
+async fn place_agent_call(
+    scopes: &Arc<FederatedScopes>,
+    peer: PublicKey,
+    agent: &str,
+    max_claims: usize,
+) -> Result<crate::forwarder::PreparedDispatch, &'static str> {
+    scopes
+        .prepare_claim(
+            peer,
+            "stub",
+            CallSurfaceKind::Tool,
+            subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+            Some(&serde_json::json!({"kind":"agent","agent_id":agent})),
+            None,
+            max_claims,
+            32,
+        )
+        .await
+}
+
+/// A peer at its own claim cap evicts its own idle claim, which frees room
+/// under both caps. Waiting for another peer's eviction cannot lower its own
+/// count, and that eviction may wait out the 30 s provider route-close grace.
+#[tokio::test(start_paused = true)]
+async fn peer_at_its_cap_evicts_its_own_claim_instead_of_waiting_for_another_peers() {
+    let (scopes, control, _dispatch, mut harness, directory, provider) =
+        eviction_test_manager("evict-own-at-stack-cap").await;
+    let full = seed_scope_test_peer(&scopes, &directory);
+    let other = seed_scope_test_peer(&scopes, &directory);
+    for peer in [full, other] {
+        seed_scope_test_base(&scopes, &control, peer, Some(provider.clone())).await;
+    }
+    let old = seed_scope_test_claim(&scopes, &control, full, "old", Some(provider.clone())).await;
+    let draining =
+        seed_scope_test_claim(&scopes, &control, other, "draining", Some(provider.clone())).await;
+    {
+        let mut state = scopes.state.lock().unwrap();
+        // Fill the stack cap with pinned claims of a third device, and give
+        // the other peer an eviction still draining after its caller left.
+        let filler = DeviceKeypair::generate().unwrap().public();
+        let now = tokio::time::Instant::now();
+        while state.bases.len() + state.live_claim_count() < 2048 {
+            let index = state.claims.len();
+            state.claims.insert(
+                (filler, index.to_string()),
+                budget_claim(&format!("filler:{index}"), now, true),
+            );
+        }
+        state.claims[&draining]
+            .activity
+            .ending
+            .store(true, Ordering::SeqCst);
+        state.evictions.push(EvictionSlot {
+            victim: draining.clone(),
+            requester: other,
+            waiter: Weak::new(),
+            completed: None,
+        });
+    }
+    let placed = tokio::time::timeout(
+        Duration::from_secs(5),
+        place_agent_call(&scopes, full, "new", 1),
+    )
+    .await;
+    assert!(
+        matches!(placed, Ok(Ok(_))),
+        "the full peer must evict its own idle claim, not wait for another peer's"
+    );
+    drop(placed);
+    {
+        let state = scopes.state.lock().unwrap();
+        assert!(!state.claims.contains_key(&old));
+        assert_eq!(state.peer_claim_count(full), 1);
+        assert!(state.claims.contains_key(&draining));
+    }
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// An open, idle route on `claim`'s scope, so evicting the claim waits for
+/// the route's close and its provider grace.
+fn open_claim_route(scopes: &FederatedScopes, peer: PublicKey, claim: &(PublicKey, String)) {
+    let mut state = scopes.state.lock().unwrap();
+    let reference = state.claims[claim].record.scope_ref.clone();
+    state.routes.push(ClaimRoute {
+        peer,
+        module: "stub".into(),
+        surface: CallSurfaceKind::Tool,
+        watch: false,
+        selector: Some(ScopeSelector::new(
+            scopes.owner.clone(),
+            &reference,
+            Some(1),
+        )),
+        identity: subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+        activity: ClaimActivity::new(tokio::time::Instant::now()),
+        closed_at: None,
+        close_task: None,
+    });
+}
+
+/// A placement waiting for its own eviction looks again on every wake. Here
+/// it could not clean up an uncertain claim at first because another change
+/// held control; once control is free, the cleanup frees a slot and the call
+/// is placed without waiting out the eviction's close grace.
+#[tokio::test(start_paused = true)]
+async fn booked_placement_cleans_up_and_replans_on_every_wake() {
+    let (scopes, control, _dispatch, mut harness, directory, provider) =
+        eviction_test_manager("booked-placement-replans").await;
+    let peer = seed_scope_test_peer(&scopes, &directory);
+    seed_scope_test_base(&scopes, &control, peer, Some(provider.clone())).await;
+    let idle = seed_scope_test_claim(&scopes, &control, peer, "idle", Some(provider.clone())).await;
+    open_claim_route(&scopes, peer, &idle);
+    let lost = (peer, "lost".to_string());
+    scopes.state.lock().unwrap().uncertain_claims.insert(
+        lost.clone(),
+        ScopeRecord::new("claim:lost", 1, ScopeKind::Federated),
+    );
+    let held = scopes.control.lock().await;
+    let call = tokio::spawn({
+        let scopes = Arc::clone(&scopes);
+        async move { place_agent_call(&scopes, peer, "new", 2).await.map(drop) }
+    });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while scopes.state.lock().unwrap().evictions.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the call books an eviction of the idle claim");
+    drop(held);
+    scopes.route_changed.notify_waiters();
+    let placed = tokio::time::timeout(Duration::from_secs(5), call).await;
+    assert!(
+        matches!(placed, Ok(Ok(Ok(())))),
+        "the cleaned-up slot must place the call before the eviction finishes"
+    );
+    {
+        let state = scopes.state.lock().unwrap();
+        assert!(!state.uncertain_claims.contains_key(&lost));
+        assert!(
+            state.claims.contains_key(&idle),
+            "the eviction is still draining"
+        );
+        assert_eq!(state.peer_claim_count(peer), 2);
+    }
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A route close that unwinds still reports that it finished, so nothing
+/// waiting for it hangs.
+#[tokio::test]
+async fn route_close_task_reports_finished_when_its_close_unwinds() {
+    let task = crate::subc::RouteCloseTask::new(None);
+    task.start(async { panic!("route close unwound") });
+    let result = tokio::time::timeout(Duration::from_secs(30), task.wait())
+        .await
+        .expect("an unwound close must still finish");
+    assert!(!result.closed);
+    assert!(task.is_finished());
+}
+
+/// An eviction whose route close never returns gives up at its bound. The
+/// claim is quarantined, budgeted and unusable until cleanup ends it, and
+/// the peer is free to evict again.
+#[tokio::test(start_paused = true)]
+async fn hung_route_close_bounds_the_eviction_and_quarantines_the_claim() {
+    let (scopes, control, dispatch, mut harness, directory, provider) =
+        eviction_test_manager("hung-eviction-close").await;
+    let peer = seed_scope_test_peer(&scopes, &directory);
+    seed_scope_test_base(&scopes, &control, peer, Some(provider.clone())).await;
+    let old = seed_scope_test_claim(&scopes, &control, peer, "old", Some(provider.clone())).await;
+    open_claim_route(&scopes, peer, &old);
+    let (entered, _hold_close_forever) = dispatch.pause_next_close();
+    let call = tokio::spawn({
+        let scopes = Arc::clone(&scopes);
+        async move { place_agent_call(&scopes, peer, "new", 1).await.map(drop) }
+    });
+    tokio::time::timeout(Duration::from_secs(1), entered)
+        .await
+        .expect("the eviction starts closing the route")
+        .unwrap();
+    let refused = tokio::time::timeout(Duration::from_secs(120), call)
+        .await
+        .expect("the eviction must give up at its bound")
+        .unwrap();
+    assert_eq!(refused, Err("fed_busy"));
+    {
+        let state = scopes.state.lock().unwrap();
+        assert!(!state.claims.contains_key(&old));
+        assert!(
+            state.uncertain_claims.contains_key(&old),
+            "the claim stays budgeted until its end is acknowledged"
+        );
+        assert!(!state.eviction_running(peer));
+    }
+    let placed = tokio::time::timeout(
+        Duration::from_secs(5),
+        place_agent_call(&scopes, peer, "new", 1),
+    )
+    .await;
+    assert!(
+        matches!(placed, Ok(Ok(_))),
+        "cleanup ends the quarantined claim"
+    );
+    drop(placed);
+    assert!(scopes.state.lock().unwrap().uncertain_claims.is_empty());
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// An eviction that gives up before its end goes out leaves the claim
+/// usable: nothing may have ended its scope.
+#[tokio::test(start_paused = true)]
+async fn eviction_that_fails_before_sending_its_end_leaves_the_claim_usable() {
+    let (scopes, control, _dispatch, mut harness, directory, provider) =
+        eviction_test_manager("eviction-unsent-end").await;
+    let peer = seed_scope_test_peer(&scopes, &directory);
+    seed_scope_test_base(&scopes, &control, peer, Some(provider.clone())).await;
+    let old = seed_scope_test_claim(&scopes, &control, peer, "old", Some(provider.clone())).await;
+    scopes.fail_next_generation.store(true, Ordering::SeqCst);
+    let refused = tokio::time::timeout(
+        Duration::from_secs(5),
+        place_agent_call(&scopes, peer, "new", 1),
+    )
+    .await
+    .expect("the failed eviction is reported");
+    assert_eq!(refused.map(drop), Err("fed_busy"));
+    {
+        let state = scopes.state.lock().unwrap();
+        assert!(state.uncertain_claims.is_empty(), "no end went out");
+        assert!(!state.claims[&old].activity.is_ending());
+    }
+    assert!(control
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|call| call.end.is_empty()));
+    let reused = tokio::time::timeout(
+        Duration::from_secs(5),
+        place_agent_call(&scopes, peer, "old", 1),
+    )
+    .await;
+    assert!(matches!(reused, Ok(Ok(_))), "the claim takes calls again");
+    drop(reused);
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// Every claim scope requires a stamp, whatever the attribution: if the
+/// target is replaced by a registration that does not declare
+/// scope-federated/v1, the daemon refuses the route instead of running the
+/// call unstamped.
+#[tokio::test]
+async fn every_claim_scope_kind_is_stamp_required() {
+    use serde_json::json;
+    let (scopes, control, _dispatch, mut harness, directory, provider) =
+        eviction_test_manager("claim-stamp-required").await;
+    let peer = seed_scope_test_peer(&scopes, &directory);
+    seed_scope_test_base(&scopes, &control, peer, Some(provider)).await;
+    let origin = json!({"principal":"reserved:source","project":{"project_id":"project-1","root_key":{"kind":"remote","key":"team/repo"}}});
+    let attributions = [
+        (Some(json!({"kind":"agent","agent_id":"sage"})), None),
+        (
+            Some(
+                json!({"kind":"worker","owner_module_id":"prefrontal","worker_ref":"a".repeat(64)}),
+            ),
+            None,
+        ),
+        (
+            Some(json!({"kind":"run","agent_id":"sage","run_id":"run-1"})),
+            None,
+        ),
+        (
+            Some(
+                json!({"kind":"flow","flow_id":"flow-1","flow_version":1,"flow_install_id":"install-1","flow_code_hash":"a".repeat(64),"agent_id":"sage"}),
+            ),
+            None,
+        ),
+        (None, Some(origin)),
+    ];
+    for (claim, origin) in &attributions {
+        let prepared = scopes
+            .prepare_claim(
+                peer,
+                "stub",
+                CallSurfaceKind::Tool,
+                subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+                claim.as_ref(),
+                origin.as_ref(),
+                64,
+                32,
+            )
+            .await
+            .unwrap();
+        let selector = prepared.selector.clone().unwrap();
+        let live = control.live.lock().unwrap();
+        let facts = live[&selector.scope_ref]
+            .attributes
+            .federated
+            .as_ref()
+            .unwrap();
+        assert!(
+            facts.stamp_required,
+            "the claim scope for {claim:?} / {origin:?} must require a stamp"
+        );
+    }
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+/// A display label is never a reason to refuse or hold a call. A claim that
+/// already carries the provider places the call at once, and its label is
+/// refreshed afterwards. When a refresh's outcome is unknown, the next valid
+/// label is applied again even if it matches the label stored here.
+#[tokio::test(start_paused = true)]
+async fn label_refresh_never_holds_the_call_and_reapplies_after_an_unknown_outcome() {
+    let (scopes, control, _dispatch, mut harness, directory, provider) =
+        eviction_test_manager("label-refresh-background").await;
+    let peer = seed_scope_test_peer(&scopes, &directory);
+    seed_scope_test_base(&scopes, &control, peer, Some(provider.clone())).await;
+    let key = seed_scope_test_claim(&scopes, &control, peer, "sage", Some(provider)).await;
+    let reference = scopes.state.lock().unwrap().claims[&key]
+        .record
+        .scope_ref
+        .clone();
+    let live_label = || {
+        let live = control.live.lock().unwrap();
+        serde_json::to_value(
+            &live[&reference]
+                .attributes
+                .federated
+                .as_ref()
+                .unwrap()
+                .remote_claim,
+        )
+        .unwrap()["agent_name"]
+            .clone()
+    };
+    let place = |name: &'static str| {
+        let scopes = Arc::clone(&scopes);
+        async move {
+            scopes
+                .prepare_claim(
+                    peer,
+                    "stub",
+                    CallSurfaceKind::Tool,
+                    subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+                    Some(&serde_json::json!({"kind":"agent","agent_id":"sage","agent_name":name})),
+                    None,
+                    2,
+                    1,
+                )
+                .await
+                .map(drop)
+        }
+    };
+    let label_becomes = |expected: &'static str| async move {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while live_label() != expected {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the daemon's label never became {expected}"));
+    };
+
+    // Another scope change holds control; the call must not wait for it.
+    let held = scopes.control.lock().await;
+    let placed = tokio::time::timeout(Duration::from_secs(1), place("Sage")).await;
+    assert_eq!(placed, Ok(Ok(())), "a new label must not hold the call");
+    drop(held);
+    label_becomes("Sage").await;
+
+    // The daemon applies this refresh but its reply is lost.
+    control.lose_reply.lock().unwrap().push_back(true);
+    assert_eq!(place("Renamed").await, Ok(()));
+    label_becomes("Renamed").await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    // "Sage" is still the label stored here, but the daemon may hold another.
+    assert_eq!(place("Sage").await, Ok(()));
+    label_becomes("Sage").await;
+
     drop(scopes);
     harness.shutdown().await;
     std::fs::remove_dir_all(directory).unwrap();

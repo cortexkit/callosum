@@ -1472,11 +1472,52 @@ pub struct ConsumerDispatchShared {
     /// whose class never changes is never touched, so caching is otherwise
     /// exactly as before.
     route_build_classes: std::sync::Mutex<HashMap<RouteBuildClassKey, RouteBuildClassState>>,
+    /// Calls between choosing a bind key and finishing, per key. A key's
+    /// build-class record is kept while any of them may still bind a route
+    /// under it, even before that route holds credit.
+    route_build_class_users: std::sync::Mutex<HashMap<RouteBuildClassKey, usize>>,
 }
 
 struct RouteBuildClassState {
     class: Option<String>,
     closing: Option<Arc<RouteCloseTask>>,
+}
+
+/// One call's use of a bind key; see
+/// [`ConsumerDispatchShared::use_route_build_class`].
+pub(crate) struct RouteBuildClassUse {
+    shared: std::sync::Weak<ConsumerDispatchShared>,
+    key: RouteBuildClassKey,
+}
+
+impl Drop for RouteBuildClassUse {
+    fn drop(&mut self) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        let last = {
+            let mut users = shared
+                .route_build_class_users
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match users.get_mut(&self.key) {
+                Some(count) if *count > 1 => {
+                    *count -= 1;
+                    false
+                }
+                Some(_) => {
+                    users.remove(&self.key);
+                    true
+                }
+                None => false,
+            }
+        };
+        if last {
+            if let Some(scopes) = shared.federated_scopes.get() {
+                scopes.forget_unbound_build_class(&self.key);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1507,20 +1548,44 @@ impl RouteCloseTask {
         self: &Arc<Self>,
         close: impl std::future::Future<Output = bool> + Send + 'static,
     ) {
-        let task = Arc::clone(self);
+        let finish = FinishRouteClose {
+            task: Arc::clone(self),
+            closed: false,
+        };
         tokio::spawn(async move {
-            let closed = close.await;
-            *task.finished.lock().unwrap_or_else(|p| p.into_inner()) = Some(RouteCloseResult {
-                at: tokio::time::Instant::now(),
-                closed,
-            });
-            task.changed.notify_waiters();
-            if let Some(wake) = &task.route_wake {
-                wake.notify_waiters();
-            }
+            let mut finish = finish;
+            finish.closed = close.await;
         });
     }
+}
 
+/// Publishes a route close as finished when it is dropped: after the close
+/// returns, and also when the close unwinds or its task is dropped, so
+/// nothing waiting for the close waits forever. A close that did not return
+/// is reported as failed.
+struct FinishRouteClose {
+    task: Arc<RouteCloseTask>,
+    closed: bool,
+}
+
+impl Drop for FinishRouteClose {
+    fn drop(&mut self) {
+        self.task
+            .finished
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_or_insert(RouteCloseResult {
+                at: tokio::time::Instant::now(),
+                closed: self.closed,
+            });
+        self.task.changed.notify_waiters();
+        if let Some(wake) = &self.task.route_wake {
+            wake.notify_waiters();
+        }
+    }
+}
+
+impl RouteCloseTask {
     pub(crate) fn finished_at(&self) -> Option<tokio::time::Instant> {
         self.finished
             .lock()
@@ -2074,6 +2139,29 @@ impl ConsumerDispatchShared {
             });
     }
 
+    /// Count one call using a bind key until the returned guard drops. When
+    /// the last such call ends, a record for a key no route credit holds is
+    /// forgotten: a call refused before it bound a route would otherwise
+    /// leave a record that no route expiry ever prunes.
+    pub(crate) fn use_route_build_class(
+        self: &Arc<Self>,
+        target: &RouteTarget,
+        identity: &BindIdentity,
+        scope: Option<&subc_protocol::scope::ScopeSelector>,
+    ) -> RouteBuildClassUse {
+        let key = RouteBuildClassKey::new(target, identity, scope);
+        *self
+            .route_build_class_users
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(key.clone())
+            .or_default() += 1;
+        RouteBuildClassUse {
+            shared: Arc::downgrade(self),
+            key,
+        }
+    }
+
     /// Forget a bind's class once no open or draining channel uses its key.
     /// A class change may already be closing that same bind: return its task
     /// so the channel still counts against its route limit until the close
@@ -2087,9 +2175,13 @@ impl ConsumerDispatchShared {
             .route_build_classes
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        let users = self
+            .route_build_class_users
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let mut closing = HashMap::new();
         for key in expired {
-            if retained.contains(&key) {
+            if retained.contains(&key) || users.contains_key(&key) {
                 continue;
             }
             match classes.get(&key).and_then(|state| state.closing.as_ref()) {
@@ -2228,6 +2320,7 @@ impl ConsumerDispatchShared {
             test_hooks: DispatchTestHooks::default(),
             route_endings: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             route_build_classes: std::sync::Mutex::new(HashMap::new()),
+            route_build_class_users: std::sync::Mutex::new(HashMap::new()),
             federated_scopes: Default::default(),
             consent_keys: Default::default(),
         }))
@@ -2324,6 +2417,7 @@ impl ConsumerDispatchShared {
             test_hooks: DispatchTestHooks::default(),
             route_endings: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             route_build_classes: std::sync::Mutex::new(HashMap::new()),
+            route_build_class_users: std::sync::Mutex::new(HashMap::new()),
             federated_scopes: Default::default(),
             consent_keys: Default::default(),
         })
@@ -2451,6 +2545,19 @@ impl PeerDispatch {
         self.inner
             .prepare_federated_scope_selector(self.federated_peer, module)
             .await
+    }
+
+    /// The provider registration a placement for `module` is made against:
+    /// `None` when this dispatch has no peer scopes, so nothing is checked.
+    fn current_provider_registration(
+        &self,
+        module: &str,
+    ) -> Option<Option<FederatedProviderRegistration>> {
+        self.federated_peer?;
+        self.inner
+            .federated_scopes
+            .get()
+            .and_then(|scopes| scopes.provider_registration(module).ok())
     }
 
     /// Bind one admitted route. The returned handle is permanently tied to the
@@ -3285,6 +3392,9 @@ impl LocalDispatch for PeerDispatch {
         body: Vec<u8>,
         framed: bool,
     ) -> DispatchOutcome {
+        // Recorded before the selector is chosen, so a provider replaced
+        // before the call goes out is caught as in `call_prepared`.
+        let provider_registration = self.current_provider_registration(module);
         let selector = match self.prepare_federated_scope_selector(module).await {
             Ok(selector) => selector,
             Err(error) => return DispatchOutcome::NotDispatched(error, None),
@@ -3307,6 +3417,7 @@ impl LocalDispatch for PeerDispatch {
             framed,
             crate::forwarder::PreparedDispatch {
                 selector,
+                provider_registration,
                 ..Default::default()
             },
         )
@@ -3389,7 +3500,8 @@ impl LocalDispatch for PeerDispatch {
             finish!(operations.serve(&name, &body).await);
         }
         let declaration_fence = prepared.declaration_fence.take();
-        let provider_registration = prepared.provider_registration.take();
+        let placed = prepared.provider_registration.is_some();
+        let mut provider_registration = prepared.provider_registration.take();
         macro_rules! check_prepared_provider {
             () => {
                 if let Some(expected) = &provider_registration {
@@ -3416,20 +3528,30 @@ impl LocalDispatch for PeerDispatch {
                 module_id: module.to_string(),
             },
         };
-        let scope_selector = match (prepared.selector.clone(), provider_registration.is_some()) {
+        let scope_selector = match (prepared.selector.clone(), placed) {
             (selector, true) | (selector @ Some(_), false) => selector,
-            (None, false) => match timings
-                .measure(
-                    PeerDispatchStage::Scope,
-                    self.prepare_federated_scope_selector(module),
-                )
-                .await
-            {
-                Ok(selector) => selector,
-                Err(error) => finish!(DispatchOutcome::NotDispatched(error, None)),
-            },
+            (None, false) => {
+                // A call without attribution is placed here, under the peer's
+                // base scope or none. Record the registration this placement
+                // is for, so the checks below refuse the call if the provider
+                // is replaced while it waits, in either opt-in direction.
+                provider_registration = self.current_provider_registration(module);
+                match timings
+                    .measure(
+                        PeerDispatchStage::Scope,
+                        self.prepare_federated_scope_selector(module),
+                    )
+                    .await
+                {
+                    Ok(selector) => selector,
+                    Err(error) => finish!(DispatchOutcome::NotDispatched(error, None)),
+                }
+            }
         };
         let _placement = prepared;
+        let _class_use =
+            self.inner
+                .use_route_build_class(&target, &identity, scope_selector.as_ref());
         // A verified session must not travel on a route bound without its
         // class, nor an unverified one on a verified route: close the cached
         // route when the class changed so the SDK reopens with this bind.

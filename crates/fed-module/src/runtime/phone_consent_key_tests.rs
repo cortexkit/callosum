@@ -57,7 +57,7 @@ impl ConsentPeer {
                 Arc::clone(&harness.store),
                 1024,
                 1 << 20,
-                crate::forwarder::PureDedupTracker::new(),
+                crate::forwarder::EffectRegistry::new(),
             )),
             Arc::clone(&harness.store),
             harness.peer_fp.clone(),

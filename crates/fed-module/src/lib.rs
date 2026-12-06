@@ -153,6 +153,11 @@ mod logger_name_tests {
             include_str!("forwarder/audit_queue.rs"),
             "forwarder",
         ),
+        (
+            "forwarder/effect_registry.rs",
+            include_str!("forwarder/effect_registry.rs"),
+            "forwarder",
+        ),
         ("ledger.rs", include_str!("ledger.rs"), "ledger"),
         ("main.rs", include_str!("main.rs"), "callosum"),
         (

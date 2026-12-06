@@ -655,7 +655,7 @@ async fn declared_mutation_lost_after_send_is_ambiguous_and_never_resent() {
             Arc::clone(&store),
             64,
             u64::MAX,
-            PureDedupTracker::new(),
+            EffectRegistry::new(),
         )),
         Arc::clone(&store),
         4,

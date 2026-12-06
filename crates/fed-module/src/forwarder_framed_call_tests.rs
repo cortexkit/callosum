@@ -121,7 +121,7 @@ impl Rig {
                 Arc::clone(&store),
                 64,
                 u64::MAX,
-                PureDedupTracker::new(),
+                EffectRegistry::new(),
             ))
         } else {
             Arc::new(RingAdmission::new())
@@ -160,7 +160,7 @@ impl Rig {
             },
             "a refused call must leave no ledger row"
         );
-        assert!(!self.forwarder.pure_dedup.contains(&effect(seq)));
+        assert!(!self.forwarder.effect_registry.contains(&effect(seq)));
         assert_eq!(audit_decisions(&self.dir, &effect(seq)), vec![code.to_string()]);
     }
 

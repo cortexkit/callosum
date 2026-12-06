@@ -8,7 +8,7 @@ use std::{
 use crate::runtime::DispatchAuthoritySnapshot;
 use crate::{
     forwarder::{
-        AdmissionDecision, CallMeta, EffectAdmission, PureDedupTracker, TypedAdmissionResult,
+        AdmissionDecision, CallMeta, EffectAdmission, EffectRegistry, TypedAdmissionResult,
     },
     store::{AuditEvent, FedStore, LedgerAdmitDecision, LedgerRetentionResult},
 };
@@ -387,7 +387,7 @@ pub trait LedgerQuotaObserver: Send + Sync + 'static {
 /// id cannot be replayed later as `mutating:false`.
 pub struct LedgerAdmission {
     store: Arc<FedStore>,
-    pure_dedup: Arc<PureDedupTracker>,
+    effect_registry: Arc<EffectRegistry>,
     max_rows_per_peer: u64,
     max_bytes_per_peer: u64,
     reachability: Arc<LedgerReachability>,
@@ -403,13 +403,13 @@ impl LedgerAdmission {
         store: Arc<FedStore>,
         max_rows_per_peer: u64,
         max_bytes_per_peer: u64,
-        pure_dedup: Arc<PureDedupTracker>,
+        effect_registry: Arc<EffectRegistry>,
     ) -> Self {
         let reachability = Arc::new(LedgerReachability::new(Arc::clone(&store), String::new()));
         reachability.lock_state().unwrap().active = false;
         Self {
             store,
-            pure_dedup,
+            effect_registry,
             max_rows_per_peer,
             max_bytes_per_peer,
             reachability,
@@ -423,11 +423,11 @@ impl LedgerAdmission {
         max_rows_per_peer: u64,
         max_bytes_per_peer: u64,
         reachability: Arc<LedgerReachability>,
-        pure_dedup: Arc<PureDedupTracker>,
+        effect_registry: Arc<EffectRegistry>,
     ) -> Self {
         Self {
             store,
-            pure_dedup,
+            effect_registry,
             max_rows_per_peer,
             max_bytes_per_peer,
             reachability,
@@ -528,7 +528,7 @@ impl EffectAdmission for LedgerAdmission {
         );
         match result {
             Ok(LedgerAdmitDecision::Admit) => {
-                let decision = self.pure_dedup.classify(call);
+                let decision = self.effect_registry.classify(call, ledgered);
                 if matches!(decision, AdmissionDecision::Admit)
                     && self.reachability.state.is_poisoned()
                 {
@@ -539,7 +539,7 @@ impl EffectAdmission for LedgerAdmission {
                 }
                 decision
             }
-            Ok(decision) => match self.pure_dedup.classify(call) {
+            Ok(decision) => match self.effect_registry.classify(call, ledgered) {
                 refusal @ AdmissionDecision::Refuse {
                     code: "fed_claim_mismatch" | "fed_dispatch_ambiguous",
                     ..
@@ -570,8 +570,8 @@ impl EffectAdmission for LedgerAdmission {
             .map(|_| ())
             .map_err(|error| format!("serving ledger non-dispatch write failed: {error}"))
     }
-    fn pure_dedup(&self) -> Arc<PureDedupTracker> {
-        Arc::clone(&self.pure_dedup)
+    fn effect_registry(&self) -> Arc<EffectRegistry> {
+        Arc::clone(&self.effect_registry)
     }
 
     fn admit(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
@@ -649,7 +649,7 @@ impl EffectAdmission for LedgerAdmission {
                 )
             })
         } else {
-            self.pure_dedup
+            self.effect_registry
                 .settle_without_reservation(&call.effect, call.on_behalf_of.clone())?;
             Ok(false)
         }
@@ -957,7 +957,7 @@ mod tests {
             4,
             1024 * 1024 + 7,
             Arc::clone(&clock),
-            PureDedupTracker::new(),
+            EffectRegistry::new(),
         );
         let mut call = CallMeta {
             effect: effect(INCARNATION, 1),
@@ -1397,7 +1397,7 @@ mod tests {
             64,
             u64::MAX,
             Arc::clone(&reachability),
-            PureDedupTracker::new(),
+            EffectRegistry::new(),
         );
         let call = CallMeta {
             on_behalf_of: None,
@@ -1826,7 +1826,7 @@ mod tests {
                 Arc::clone(&store),
                 64,
                 u64::MAX,
-                PureDedupTracker::new(),
+                EffectRegistry::new(),
             )),
             Arc::clone(&store),
             "peer-fp".to_string(),
@@ -1954,7 +1954,7 @@ mod claims_tests {
 
     #[test]
     fn claims_pure_inflight_ring_and_mutating_collision_compare_claims() {
-        let tracker = PureDedupTracker::new();
+        let tracker = EffectRegistry::new();
         let effect = EffectRef {
             incarnation: "00112233-4455-6677-8899-aabbccddeeff".into(),
             seq: 1,
@@ -2068,12 +2068,12 @@ mod pure_claim_settlement_regression_tests {
     fn federated_claim_regression_pure_settlement_keeps_the_real_claim() {
         let (store, root) = temp_store("pure-claim-settle");
         let policies: Vec<Arc<dyn EffectAdmission>> = vec![
-            Arc::new(RingAdmission::with_tracker(PureDedupTracker::new())),
+            Arc::new(RingAdmission::with_tracker(EffectRegistry::new())),
             Arc::new(LedgerAdmission::new(
                 Arc::clone(&store),
                 100,
                 100_000,
-                PureDedupTracker::new(),
+                EffectRegistry::new(),
             )),
         ];
         for policy in policies {

@@ -241,7 +241,7 @@
                 peer.max_ledger_rows_per_peer,
                 peer.max_ledger_bytes_per_peer,
                 reachability,
-                Arc::clone(&link.pure_dedup),
+                Arc::clone(&link.effect_registry),
             ));
         let dispatch = Arc::new(CountingPureDispatch {
             calls: AtomicUsize::new(0),
@@ -321,7 +321,7 @@
                 peer.max_ledger_rows_per_peer,
                 peer.max_ledger_bytes_per_peer,
                 reachability,
-                Arc::clone(&link.pure_dedup),
+                Arc::clone(&link.effect_registry),
             ));
         let dispatch = Arc::new(CountingPureDispatch {
             calls: AtomicUsize::new(0),
@@ -419,7 +419,7 @@
             let reachability = Arc::new(LedgerReachability::new(Arc::clone(&harness.store), harness.peer_fp.clone()));
             let ledger_admission: Arc<dyn EffectAdmission> = Arc::new(LedgerAdmission::with_reachability(
                 Arc::clone(&harness.store), peer.max_ledger_rows_per_peer, peer.max_ledger_bytes_per_peer,
-                reachability, Arc::clone(&link.pure_dedup)));
+                reachability, Arc::clone(&link.effect_registry)));
             let dispatch = Arc::new(CountingPureDispatch { calls: AtomicUsize::new(0) });
             let (out, mut terminals) = mpsc::channel(1);
             let forwarder = Arc::new(Forwarder::with_execution_budget_and_authority(
