@@ -81,10 +81,17 @@ pub(super) fn for_args(args: &[OsString]) -> Help {
   --pubkey <hex>          The device's public key in hexadecimal.
   --address <host:port>   Address to use when connecting to the device.
   --store <store-path>    Use this store instead of the default."),
+        ("audit", "acknowledge-break") => ("audit acknowledge-break", " [--store <store-path>]
+
+Acknowledge preserved audit chain breaks and clear the health warning. Audit
+records and evidence files are kept.
+
+  --store <store-path>    Use this store instead of the default."),
         ("audit", _) => ("audit", " [--store <store-path>]
 
 Show the latest 100 audit records.
 
+  acknowledge-break      Clear the warning about preserved audit chain breaks.
   --store <store-path>    Use this store instead of the default."),
         ("fingerprint", _) => ("fingerprint", " [--store <store-path>]
 

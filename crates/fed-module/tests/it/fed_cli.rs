@@ -64,6 +64,21 @@ fn help_lists_the_commands_and_exits_zero() {
 }
 
 #[test]
+fn audit_acknowledge_break_help_describes_the_mutation() {
+    let output = cli_command()
+        .args(["audit", "acknowledge-break", "--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("usage: ck callosum audit acknowledge-break"),
+        "{text}"
+    );
+    assert!(text.contains("evidence"), "{text}");
+}
+
+#[test]
 fn help_at_every_command_level_without_a_store() {
     let dir = TempDir::new("all-cli-help");
     let store = dir.path.join("store.db");
