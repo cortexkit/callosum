@@ -572,6 +572,10 @@ pub enum SessionCommand {
     Bye {
         code: String,
     },
+    /// Close for a protocol violation detected after frame decoding.
+    ProtocolViolation {
+        what: String,
+    },
 }
 
 /// Sender half handed to the composition layer.
@@ -725,6 +729,12 @@ impl SessionHandle {
             code: code.to_string(),
         })
         .await
+    }
+
+    /// Request the driver's protocol-violation bye and close.
+    pub async fn protocol_violation(&self, what: String) -> Result<(), SessionClosed> {
+        self.enqueue(SessionCommand::ProtocolViolation { what })
+            .await
     }
 
     /// True once the session has stopped accepting commands. The driver may
@@ -2314,6 +2324,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                         },
                         Some(SessionCommand::SetWatermark(watermark)) => self.confirmed_watermark = Some(watermark),
                         Some(SessionCommand::Bye { code }) => close!(CloseReason::LocalBye { code }),
+                        Some(SessionCommand::ProtocolViolation { what }) => close!(CloseReason::Violation { what }),
                         None => close!(CloseReason::LocalBye { code: "fed_shutdown".into() }),
                     }
                     },

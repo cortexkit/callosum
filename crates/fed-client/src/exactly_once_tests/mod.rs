@@ -79,6 +79,7 @@ struct MemoryStore<const MACHINE_IDS: bool = true> {
     state: Mutex<State>,
     next_settlement_pause: Mutex<Option<CommitPause>>,
     next_intent_pause: Mutex<Option<CommitPause>>,
+    next_sequence_pause: Mutex<Option<CommitPause>>,
     next_pair_consume_pause: Mutex<Option<CommitPause>>,
     next_pair_match_pause: Mutex<Option<CommitPause>>,
     next_pair_commit_pause: Mutex<Option<CommitPause>>,
@@ -110,6 +111,7 @@ impl<const MACHINE_IDS: bool> MemoryStore<MACHINE_IDS> {
             state: Mutex::default(),
             next_settlement_pause: Mutex::default(),
             next_intent_pause: Mutex::default(),
+            next_sequence_pause: Mutex::default(),
             next_pair_consume_pause: Mutex::default(),
             next_pair_match_pause: Mutex::default(),
             next_pair_commit_pause: Mutex::default(),
@@ -147,6 +149,11 @@ impl<const MACHINE_IDS: bool> ClientStore for MemoryStore<MACHINE_IDS> {
     }
 
     fn next_sequence(&self) -> Result<u64, StoreError> {
+        let pause = self.next_sequence_pause.lock().unwrap().take();
+        if let Some(CommitPause { entered, resume }) = pause {
+            entered.send(()).unwrap();
+            self.runtime.block_on(resume).unwrap();
+        }
         let mut log = self.state.lock().unwrap();
         log.sequence += 1;
         Ok(log.sequence)
@@ -1662,6 +1669,157 @@ async fn assert_dropped_mutation_lifecycle(late_terminal: bool) {
 }
 
 #[tokio::test]
+async fn origin_deadline_during_pure_sequence_allocation() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let mut wire = Wire::connect_origin(&client, true, true).await;
+    let session = wire.install_origin(&client).await;
+    assert!(wire.catalog(1, "query").await);
+    let (entered, release) = MemoryStore::pause_commit(&client.store.next_sequence_pause);
+    let mut pending = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move {
+            client
+                .call_unary(
+                    &session,
+                    "remote",
+                    CallSurface::Management,
+                    br#"{"method":"chunk","params":{}}"#.to_vec(),
+                    SHORT_CALL_MS,
+                )
+                .await
+        }
+    });
+    timeout(GUARD, entered).await.unwrap().unwrap();
+    let result = observe_call_deadline(&mut pending).await;
+    release.send(()).unwrap();
+    assert!(
+        matches!(result, Some(Err(OriginCallError::Deadline))),
+        "{result:?}"
+    );
+}
+
+const SHORT_CALL_MS: u64 = 1_000;
+
+async fn observe_call_deadline<T>(pending: &mut JoinHandle<T>) -> Option<T> {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(2 * SHORT_CALL_MS)).await;
+    tokio::time::resume();
+    // Let the caller's timer run without reaching the independent status timeout.
+    timeout(ABSENCE, pending).await.ok().map(Result::unwrap)
+}
+
+fn spawn_short_mutation(
+    client: &Arc<Client>,
+    session: OriginSession,
+) -> JoinHandle<Result<(Terminal, MutationVerdict), OriginCallError>> {
+    let client = Arc::clone(client);
+    tokio::spawn(async move {
+        client
+            .call_mutating_with_verdict(&session, "remote", framed_chunk(), SHORT_CALL_MS)
+            .await
+    })
+}
+
+#[tokio::test]
+async fn origin_deadline_during_intent_commit_settles_without_handoff() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let mut wire = Wire::connect_origin(&client, true, true).await;
+    let session = wire.install_origin(&client).await;
+    assert!(wire.catalog(1, "mutate").await);
+    let (entered, release) = MemoryStore::pause_commit(&client.store.next_intent_pause);
+    let mut pending = spawn_short_mutation(&client, session);
+    timeout(GUARD, entered).await.unwrap().unwrap();
+    let result = observe_call_deadline(&mut pending).await;
+    release.send(()).unwrap();
+    assert!(
+        matches!(result, Some(Err(OriginCallError::Deadline))),
+        "{result:?}"
+    );
+    timeout(GUARD, async {
+        loop {
+            let settled = client
+                .store
+                .state
+                .lock()
+                .unwrap()
+                .rows
+                .values()
+                .any(|(_, row)| matches!(row.state, SendLogState::NotSent));
+            if settled {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn origin_deadline_during_recorded_settlement_reports_the_effect() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let mut wire = Wire::connect_origin(&client, true, true).await;
+    let session = wire.install_origin(&client).await;
+    assert!(wire.catalog(1, "mutate").await);
+    let (entered, release) = client.store.pause_settlement();
+    let mut pending = spawn_short_mutation(&client, session);
+    let effect = wire.chunk(true).await;
+    wire.write_terminal(
+        &effect,
+        &Terminal {
+            kind: CallFrameKind::Response,
+            binary: false,
+            body: b"{}".to_vec(),
+        },
+    )
+    .await;
+    timeout(GUARD, entered).await.unwrap().unwrap();
+    let result = observe_call_deadline(&mut pending).await;
+    release.send(()).unwrap();
+    assert!(
+        matches!(&result, Some(Err(OriginCallError::OutcomeUnknown { effect: actual, .. })) if *actual == effect),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn origin_deadline_during_live_status_releases_the_lane() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let mut wire = Wire::connect_origin(&client, true, true).await;
+    let session = wire.install_origin(&client).await;
+    assert!(wire.catalog(1, "mutate").await);
+    let mut pending = spawn_short_mutation(&client, session);
+    let effect = wire.chunk(true).await;
+    wire.write_terminal(
+        &effect,
+        &Terminal {
+            kind: CallFrameKind::Error,
+            binary: false,
+            body: br#"{"code":"fed_dispatch_ambiguous","message":"lost local result"}"#.to_vec(),
+        },
+    )
+    .await;
+    wire.expect_status(&effect).await;
+    let result = observe_call_deadline(&mut pending).await;
+    assert!(
+        matches!(&result, Some(Err(OriginCallError::OutcomeUnknown { effect: actual, .. })) if *actual == effect),
+        "{result:?}"
+    );
+    assert!(matches!(
+        row_state(&client, effect.clone()).await,
+        SendLogState::Unsettled
+    ));
+
+    let mut successor = Wire::connect_origin(&client, true, true).await;
+    let installing = successor.spawn_install(Arc::clone(&client));
+    successor.expect_status(&effect).await;
+    successor
+        .status(&effect, EffectStatusKind::Recorded, false)
+        .await;
+    timeout(GUARD, installing).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn origin_mutation_advisory_times_out_and_leaves_row_unsettled() {
     assert_uncertain_mutation_retires_transport(true).await;
 }
@@ -2253,7 +2411,7 @@ impl LeafPeer {
         let opened = tokio::spawn(async move {
             if let Some(rekey) = rekey {
                 client
-                    .open_leaf(local, leaf_noise, "leaf".into(), None, |driver| {
+                    .open_leaf(local, leaf_noise, "leaf".into(), None, None, |driver| {
                         let _ = rekey.send(driver.rekey_trigger());
                     })
                     .await
@@ -2418,6 +2576,188 @@ async fn leaf_applied_catalog_projects_translated_entries_and_notifies_until_clo
 }
 
 #[tokio::test]
+async fn leaf_catalog_history_retains_only_current_and_live_incarnations() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let first = Wire::connect_origin(&client, true, true).await;
+    let first = first.install_origin(&client).await;
+    let overlap = Wire::connect_origin(&client, true, true).await;
+    let overlap = overlap.install_origin(&client).await;
+    let empty = br#"{"modules":[]}"#;
+    assert!(first.apply_catalog(10, empty).unwrap());
+    assert!(!overlap.apply_catalog(10, empty).unwrap());
+    first.close();
+
+    let successor = Wire::connect_origin(&client, true, true).await;
+    let mut hello = successor.negotiated.clone();
+    hello.peer_incarnation = ORIGIN_INCARNATION.into();
+    let session = client
+        .install_session(
+            PEER.into(),
+            &hello,
+            successor.origin.clone(),
+            Arc::clone(&successor.pending),
+        )
+        .await
+        .unwrap();
+    assert!(session.apply_catalog(1, empty).unwrap());
+    assert_eq!(client.catalog_history_incarnations(PEER), 2);
+    overlap.close();
+    assert_eq!(
+        client.catalog_history_incarnations(PEER),
+        1,
+        "closed handles must not keep an obsolete incarnation in the registry"
+    );
+    session.close();
+    assert_eq!(
+        client.catalog_history_incarnations(PEER),
+        1,
+        "retain the current watermark across a partition"
+    );
+    let redial = Wire::connect_origin(&client, true, true).await;
+    let redial = client
+        .install_session(
+            PEER.into(),
+            &hello,
+            redial.origin.clone(),
+            Arc::clone(&redial.pending),
+        )
+        .await
+        .unwrap();
+    assert!(!redial.apply_catalog(1, empty).unwrap());
+}
+
+#[tokio::test]
+async fn leaf_catalog_history_clears_a_tombstone_observed_during_admission() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let (session, _peer, _, _) = gated_leaf_session(&client).await;
+    let key = session.leaf_peer.unwrap();
+    let peer = key.fingerprint();
+    assert_eq!(client.catalog_history_incarnations(&peer), 1);
+    client.store.state.lock().unwrap().tombstones.insert(key);
+    assert!(!client.leaf_peer_admitted(key).await);
+    assert_eq!(client.catalog_history_incarnations(&peer), 0);
+}
+
+#[tokio::test]
+async fn leaf_catalog_history_clears_an_unpinned_peer_on_retirement() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let (session, peer, _, _) = gated_leaf_session(&client).await;
+    let key = session.leaf_peer.unwrap();
+    let fingerprint = key.fingerprint();
+    assert_eq!(client.catalog_history_incarnations(&fingerprint), 1);
+    client.store.state.lock().unwrap().pins.remove(&key);
+    peer.handle.fence();
+    timeout(GUARD, async {
+        while client.catalog_history_incarnations(&fingerprint) != 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn leaf_catalog_waits_for_shared_body_credit() {
+    let max = fed_core::frame::MAX_CATALOG_BODY_BYTES as usize;
+    let mut client = Client::new(MemoryStore::new());
+    client.catalog_credits = fed_core::session::CatalogCreditPool::new(max);
+    let client = Arc::new(client);
+
+    let ((mut first, mut first_noise), (mut source, mut source_noise)) = leaf_transport().await;
+    let first_hello = serving_hello();
+    let source_hello = serving_hello();
+    let (first_session, source_session) = tokio::join!(
+        exchange_hello(&mut first, &mut first_noise, &first_hello),
+        exchange_hello(&mut source, &mut source_noise, &source_hello),
+    );
+    let (first, _first_handle, mut first_events) = SessionDriver::new_with_catalog_credit_pool(
+        first,
+        first_noise,
+        first_session.unwrap(),
+        first_hello,
+        client.catalog_credits.clone(),
+    );
+    let (source, sender, _source_events) =
+        SessionDriver::new(source, source_noise, source_session.unwrap(), source_hello);
+    tokio::spawn(first.run());
+    tokio::spawn(source.run());
+    let mut body = br#"{"modules":[]}"#.to_vec();
+    body.resize(max, b' ');
+    sender
+        .send(OutboundFrame {
+            header_json: catalog_header(1),
+            body,
+        })
+        .await
+        .unwrap();
+    let held = timeout(GUARD, first_events.recv()).await.unwrap();
+    assert!(matches!(held, Some(SessionEvent::CatalogFrame { .. })));
+
+    let (session, peer, _, _) = gated_leaf_session(&client).await;
+    peer.send(
+        serde_json::json!({"type":"catalog","generation":1}),
+        br#"{"modules":[]}"#,
+    )
+    .await;
+    let mut catalog = Box::pin(session.wait_for_catalog_change(None));
+    assert!(
+        timeout(ABSENCE, &mut catalog).await.is_err(),
+        "one full catalog already owns the shared pool"
+    );
+    drop(held);
+    assert_eq!(
+        timeout(GUARD, catalog).await.unwrap().unwrap().generation,
+        1
+    );
+}
+
+#[tokio::test]
+async fn leaf_catalog_projection_is_built_once_at_publication() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let mut wire = Wire::connect_origin(&client, true, true).await;
+    let session = wire.install_origin(&client).await;
+    crate::origin::CATALOG_PROJECTION_BUILDS.with(|builds| builds.set(0));
+    assert!(wire.catalog(1, "query").await);
+    let builds = || crate::origin::CATALOG_PROJECTION_BUILDS.with(std::cell::Cell::get);
+    assert_eq!(builds(), 1, "publication must build the ordered view");
+    let first = session.applied_catalog().unwrap();
+    assert_eq!(session.wait_for_catalog_change(None).await.unwrap(), first);
+    assert_eq!(session.applied_catalog().unwrap(), first);
+    assert_eq!(builds(), 1, "reads must reuse the ordered view");
+    assert!(!wire.catalog(1, "mutate").await);
+    assert_eq!(builds(), 1, "a stale catalog cannot create a projection");
+}
+
+#[tokio::test]
+async fn leaf_catalog_checks_class_a_before_freshness_and_sends_bye() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let (session, mut peer, _, _) = gated_leaf_session(&client).await;
+    assert!(session.apply_catalog(10, br#"{"modules":[]}"#).unwrap());
+    let modules = (0..65)
+        .map(|n| {
+            serde_json::json!({"module_id": format!("module-{n}"),
+            "management":{"operations":[{"name":"get", "kind":"query"}]}})
+        })
+        .collect::<Vec<_>>();
+    let body = serde_json::to_vec(&serde_json::json!({"modules": modules})).unwrap();
+    for generation in [9, 11] {
+        assert!(matches!(
+            session.apply_catalog(generation, &body),
+            Err(OriginCallError::InvalidCatalog(_))
+        ));
+        assert_eq!(session.applied_catalog().unwrap().generation, 10);
+    }
+    peer.send(serde_json::json!({"type":"catalog", "generation":9}), &body)
+        .await;
+    let reason = peer_close_reason(&mut peer).await;
+    assert!(
+        matches!(&reason, Some(CloseReason::PeerBye { code }) if code == "fed_protocol_violation"),
+        "{reason:?}"
+    );
+    assert_eq!(session.applied_catalog().unwrap().generation, 10);
+}
+
+#[tokio::test]
 async fn leaf_rekey_drains_an_admitted_pure_call_before_rotation_bye() {
     let client = Arc::new(Client::new(MemoryStore::new()));
     let (local, remote) = leaf_transport().await;
@@ -2470,6 +2810,83 @@ async fn leaf_rekey_drains_an_admitted_pure_call_before_rotation_bye() {
     let closed = timeout(GUARD, peer.events.recv()).await.unwrap();
     assert!(
         matches!(closed, Some(SessionEvent::Closed(CloseReason::PeerBye { code })) if code == "fed_rekey")
+    );
+}
+
+#[tokio::test]
+async fn leaf_rekey_routes_watch_end_read_before_its_bye() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let (trigger, rekey) = oneshot::channel();
+    let (session, mut peer, reads, writes) =
+        gated_leaf_session_with_rekey(&client, Some(trigger)).await;
+    let mut watch = session
+        .open_watch("remote", "get.watch", b"{}".to_vec())
+        .await
+        .unwrap();
+    let FedHeader::Subscribe { id, .. } = peer.next_frame().await.header else {
+        panic!("expected a subscribe");
+    };
+    peer.send(serde_json::json!({"type":"open","id":id}), &[])
+        .await;
+    peer.send(serde_json::json!({"type":"notice","id":id}), b"first")
+        .await;
+    assert_eq!(
+        timeout(GUARD, watch.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        b"first"
+    );
+    writes.close();
+    session
+        .handle
+        .send(OutboundFrame {
+            header_json: br#"{"type":"keepalive"}"#.to_vec(),
+            body: Vec::new(),
+        })
+        .await
+        .unwrap();
+    timeout(GUARD, async {
+        while writes.0.waker.lock().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(rekey.await.unwrap().request());
+    timeout(GUARD, async {
+        while session.accepting_calls() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // The blocked write keeps the driver's queued bye from stopping reads.
+    let end = serde_json::json!({"type":"end","id":id,"reason":"completed"});
+    let wire_len = serde_json::to_vec(&end).unwrap().len() + 8 + 16 + 4;
+    let before = reads
+        .0
+        .received_bytes
+        .load(std::sync::atomic::Ordering::Relaxed);
+    peer.send(end, &[]).await;
+    timeout(GUARD, async {
+        while reads
+            .0
+            .received_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
+            < before + wire_len
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    writes.open();
+    let result = timeout(GUARD, watch.next()).await.unwrap();
+    assert!(result.is_none(), "the received clean end became {result:?}");
+    assert!(
+        matches!(peer_close_reason(&mut peer).await, Some(CloseReason::PeerBye { code }) if code == "fed_rekey")
     );
 }
 
@@ -2951,6 +3368,7 @@ struct Gate(Arc<GateState>);
 struct GateState {
     closed: std::sync::atomic::AtomicBool,
     waker: Mutex<Option<std::task::Waker>>,
+    received_bytes: std::sync::atomic::AtomicUsize,
 }
 
 impl Gate {
@@ -2998,7 +3416,13 @@ impl tokio::io::AsyncRead for GatedStream {
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         std::task::ready!(self.reads.poll_open(cx));
-        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let result = std::task::ready!(std::pin::Pin::new(&mut self.inner).poll_read(cx, buf));
+        self.reads.0.received_bytes.fetch_add(
+            buf.filled().len() - before,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        std::task::Poll::Ready(result)
     }
 }
 
@@ -3030,6 +3454,13 @@ impl tokio::io::AsyncWrite for GatedStream {
 /// Open a leaf session over a [`GatedStream`]; returns the session, the
 /// peer, and the read and write gates.
 async fn gated_leaf_session(client: &Arc<Client>) -> (OriginSession, LeafPeer, Gate, Gate) {
+    gated_leaf_session_with_rekey(client, None).await
+}
+
+async fn gated_leaf_session_with_rekey(
+    client: &Arc<Client>,
+    rekey: Option<oneshot::Sender<fed_core::session::RekeyTrigger>>,
+) -> (OriginSession, LeafPeer, Gate, Gate) {
     let ((local, leaf_noise), remote) = leaf_transport().await;
     let (reads, writes) = (Gate::default(), Gate::default());
     let local = GatedStream {
@@ -3037,11 +3468,41 @@ async fn gated_leaf_session(client: &Arc<Client>) -> (OriginSession, LeafPeer, G
         reads: reads.clone(),
         writes: writes.clone(),
     };
-    let (opened, mut peer) =
-        LeafPeer::connect_transport(client, (local, leaf_noise), remote, serving_hello()).await;
+    let (opened, mut peer) = LeafPeer::connect_transport_with_rekey(
+        client,
+        (local, leaf_noise),
+        remote,
+        serving_hello(),
+        rekey,
+    )
+    .await;
     peer.empty_catalog().await;
     let session = timeout(GUARD, opened).await.unwrap().unwrap().unwrap();
     (session, peer, reads, writes)
+}
+
+#[tokio::test]
+async fn leaf_watch_notice_before_open_gets_protocol_bye() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let (session, mut peer, _, _) = gated_leaf_session(&client).await;
+    let mut watch = session
+        .open_watch("remote", "get.watch", b"{}".to_vec())
+        .await
+        .unwrap();
+    let FedHeader::Subscribe { id, .. } = peer.next_frame().await.header else {
+        panic!("expected a subscribe");
+    };
+    peer.send(serde_json::json!({"type":"notice", "id":id}), b"unopened")
+        .await;
+    let reason = peer_close_reason(&mut peer).await;
+    assert!(
+        matches!(&reason, Some(CloseReason::PeerBye { code }) if code == "fed_protocol_violation"),
+        "{reason:?}"
+    );
+    assert!(matches!(
+        watch.next().await,
+        Some(Err(WatchError::SessionClosed))
+    ));
 }
 
 /// A shutdown that finds a bye already queued on the leaf session (as the
@@ -3074,6 +3535,53 @@ async fn leaf_shutdown_waits_for_a_bye_already_queued() {
         "the leaf's peer saw {closed:?}"
     );
     timeout(GUARD, shutdown).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn leaf_shutdown_with_pending_mutation_preserves_bye_and_unsettled_row() {
+    let store = MemoryStore::new();
+    let client = Arc::new(Client::new(Arc::clone(&store)));
+    let (session, mut peer, _, writes) = gated_leaf_session(&client).await;
+    session.apply_catalog(10, br#"{"modules":[{"module_id":"remote","management":{"operations":[{"name":"put","kind":"mutate"}]}}]}"#).unwrap();
+    let pending = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move {
+            client
+                .call_mutating_with_verdict(
+                    &session,
+                    "remote",
+                    OriginRequest::Unary {
+                        surface: CallSurface::Management,
+                        body: br#"{"method":"put","params":{}}"#.to_vec(),
+                    },
+                    ORIGIN_DEADLINE_MS,
+                )
+                .await
+        }
+    });
+    let FedHeader::Call { effect, .. } = peer.next_frame().await.header else {
+        panic!("expected a mutation on the wire");
+    };
+    writes.close();
+    let shutdown = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move { client.shutdown().await }
+    });
+    let result = timeout(GUARD, pending).await.unwrap().unwrap();
+    assert!(
+        matches!(result, Err(OriginCallError::OutcomeUnknown { effect: actual, .. }) if actual == effect)
+    );
+    writes.open();
+    let reason = peer_close_reason(&mut peer).await;
+    assert!(
+        matches!(&reason, Some(CloseReason::PeerBye { code }) if code == "fed_shutdown"),
+        "{reason:?}"
+    );
+    timeout(GUARD, shutdown).await.unwrap().unwrap();
+    let row = tokio::task::spawn_blocking(move || store.effect(&effect).unwrap().unwrap())
+        .await
+        .unwrap();
+    assert!(matches!(row.state, SendLogState::Unsettled));
 }
 
 /// A notice the leaf has already read when shutdown starts still reaches its

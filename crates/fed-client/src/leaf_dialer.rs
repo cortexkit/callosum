@@ -1,6 +1,9 @@
 //! Dial-only transport acquisition, relay routing, and reconnect lifetime.
 
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 use async_trait::async_trait;
 use fed_core::{
@@ -19,6 +22,7 @@ use crate::{
         connect_direct_candidate, next_dial_delay, request_admitted_relay_grant, DialError,
         DIAL_BACKOFF_CAP, DIAL_BACKOFF_INITIAL,
     },
+    leaf_session::ObserveEpoch,
     map_relay_noise_error,
     relay_pipe::{initiate_relay_noise, open_relay_pipe},
     AppliedCatalog, ClientCoordinator, ClientStore, CoordinatorError, LeafSessionError,
@@ -53,7 +57,7 @@ pub struct ReconnectingSession<S> {
 enum LeafLinkState {
     Disconnected,
     Connected(OriginSession),
-    PoisonedEpoch,
+    PoisonedEpoch(String),
 }
 
 impl<S> Clone for ReconnectingSession<S> {
@@ -74,7 +78,7 @@ impl<S: ClientStore> ReconnectingSession<S> {
     pub fn applied_catalog(&self) -> Option<AppliedCatalog> {
         let session = match &*self.current.borrow() {
             LeafLinkState::Connected(session) => session.clone(),
-            LeafLinkState::Disconnected | LeafLinkState::PoisonedEpoch => return None,
+            LeafLinkState::Disconnected | LeafLinkState::PoisonedEpoch(_) => return None,
         };
         if !session.accepting_calls() {
             return None;
@@ -98,13 +102,13 @@ impl<S: ClientStore> ReconnectingSession<S> {
             () = self.engine.work.stopping() => return Err(CoordinatorError::Stopped),
             session = current.wait_for(|session| match session {
                 LeafLinkState::Connected(session) => session.accepting_calls(),
-                LeafLinkState::PoisonedEpoch => true,
+                LeafLinkState::PoisonedEpoch(_) => true,
                 LeafLinkState::Disconnected => false,
             }) => session.map_err(|_| CoordinatorError::Stopped)?,
         };
         match &*session {
             LeafLinkState::Connected(session) => Ok(session.clone()),
-            LeafLinkState::PoisonedEpoch => Err(CoordinatorError::PoisonedEpoch),
+            LeafLinkState::PoisonedEpoch(_) => Err(CoordinatorError::PoisonedEpoch),
             LeafLinkState::Disconnected => Err(CoordinatorError::Stopped),
         }
     }
@@ -122,17 +126,6 @@ impl<S: ClientStore> ReconnectingSession<S> {
     }
 }
 
-#[cfg(test)]
-impl<S> ReconnectingSession<S> {
-    pub(crate) async fn wait_for_session_publication(&self) {
-        let mut current = self.current.clone();
-        let _published = current
-            .wait_for(|state| matches!(state, LeafLinkState::Connected(_)))
-            .await
-            .expect("leaf link stopped before publishing a session");
-    }
-}
-
 impl<S: ClientStore> ClientCoordinator<S> {
     /// Dial and install one ordinary leaf session. Direct candidates are tried
     /// in order; relay is a fallback available only to the lower static key.
@@ -140,7 +133,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         &self,
         config: &LeafDialConfig,
     ) -> Result<OriginSession, LeafSessionError> {
-        self.dial_leaf_attempt(config, &config.direct)
+        self.dial_leaf_attempt(config, &config.direct, None)
             .await
             .map(|(session, _)| session)
     }
@@ -149,13 +142,14 @@ impl<S: ClientStore> ClientCoordinator<S> {
         &self,
         config: &LeafDialConfig,
         direct: &[String],
+        observe_epoch: ObserveEpoch<'_>,
     ) -> Result<(OriginSession, JoinHandle<crate::leaf_session::LeafExit>), LeafSessionError> {
         self.work
             .run_ordered(async {
                 tokio::select! {
                     biased;
                     () = self.work.stopping() => Err(CoordinatorError::Stopped.into()),
-                    result = self.try_leaf_carriers(config, direct) => result,
+                    result = self.try_leaf_carriers(config, direct, observe_epoch) => result,
                 }
             })
             .await?
@@ -165,6 +159,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         &self,
         config: &LeafDialConfig,
         direct: &[String],
+        observe_epoch: ObserveEpoch<'_>,
     ) -> Result<(OriginSession, JoinHandle<crate::leaf_session::LeafExit>), LeafSessionError> {
         let admitted = || self.leaf_peer_admitted(config.peer);
         let mut last_error = LeafSessionError::NoCandidates;
@@ -184,6 +179,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
                             noise,
                             config.device_name.clone(),
                             Some(attempt_id()),
+                            observe_epoch,
                         )
                         .await;
                     match opened {
@@ -245,6 +241,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
             noise,
             config.device_name.clone(),
             Some(attempt_id()),
+            observe_epoch,
         )
         .await
     }
@@ -291,11 +288,35 @@ impl<S: ClientStore> ClientCoordinator<S> {
         let mut backoff = DIAL_BACKOFF_INITIAL;
         loop {
             let direct = addresses.borrow_and_update().clone();
+            let reset_backoff = AtomicBool::new(false);
+            let observe_epoch = |epoch: &str, poisoned| {
+                let changed = current.send_if_modified(|state| {
+                    if poisoned {
+                        if matches!(state, LeafLinkState::PoisonedEpoch(previous) if previous.as_str() == epoch) {
+                            return false;
+                        }
+                        *state = LeafLinkState::PoisonedEpoch(epoch.to_owned());
+                    } else if matches!(state, LeafLinkState::PoisonedEpoch(previous) if previous.as_str() != epoch) {
+                        *state = LeafLinkState::Disconnected;
+                    } else {
+                        return false;
+                    }
+                    true
+                });
+                if changed && poisoned {
+                    tracing::error!(target: "fed_client", peer = %config.peer.fingerprint(), %epoch, "leaf activation refused for poisoned ledger epoch");
+                } else if changed {
+                    reset_backoff.store(true, Ordering::Relaxed);
+                }
+            };
             let attempt = tokio::select! {
                 biased;
                 () = self.work.stopping() => return,
-                attempt = self.dial_leaf_attempt(&config, &direct) => attempt,
+                attempt = self.dial_leaf_attempt(&config, &direct, Some(&observe_epoch)) => attempt,
             };
+            if reset_backoff.load(Ordering::Relaxed) {
+                backoff = DIAL_BACKOFF_INITIAL;
+            }
             match attempt {
                 Ok((session, routed)) => {
                     current.send_replace(LeafLinkState::Connected(session));
@@ -316,17 +337,12 @@ impl<S: ClientStore> ClientCoordinator<S> {
                         continue;
                     }
                 }
-                Err(LeafSessionError::Coordinator(CoordinatorError::PoisonedEpoch)) => {
-                    if !matches!(*current.borrow(), LeafLinkState::PoisonedEpoch) {
-                        tracing::error!(target: "fed_client", peer = %config.peer.fingerprint(), "leaf activation refused for poisoned ledger epoch");
-                        current.send_replace(LeafLinkState::PoisonedEpoch);
-                    }
-                }
+                Err(LeafSessionError::Coordinator(CoordinatorError::PoisonedEpoch)) => {}
                 Err(error) => {
                     tracing::debug!(target: "fed_client", "leaf reconnect attempt failed: {error}")
                 }
             }
-            let wait = if matches!(*current.borrow(), LeafLinkState::PoisonedEpoch) {
+            let wait = if matches!(*current.borrow(), LeafLinkState::PoisonedEpoch(_)) {
                 DIAL_BACKOFF_CAP
             } else {
                 next_dial_delay(&mut backoff, DIAL_BACKOFF_CAP)

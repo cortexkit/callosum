@@ -25,11 +25,13 @@ use tokio::{
 };
 
 use crate::{
-    coordinator::QUEUE_TIMEOUT,
+    coordinator::{CatalogHistory, QUEUE_TIMEOUT},
     dial::{exchange_admitted_hello, AdmittedHelloError, DialError},
-    pending_status_queries, read_epoch_watermark, route_status_reply, ClientCoordinator,
-    ClientStore, CoordinatorError, OriginCallError, OriginSession, PendingStatusQueries,
-    ReconcileResult,
+    origin::Snapshot,
+    pending_status_queries, read_epoch_watermark, route_status_reply,
+    work::Work,
+    ClientCoordinator, ClientStore, CoordinatorError, OriginCallError, OriginSession,
+    PendingStatusQueries, ReconcileResult,
 };
 
 /// Failure to establish an ordinary leaf session on an authenticated transport.
@@ -79,6 +81,8 @@ impl From<CoordinatorError> for LeafSessionError {
     }
 }
 
+pub(crate) type ObserveEpoch<'a> = Option<&'a (dyn Fn(&str, bool) + Sync)>;
+
 impl<S: ClientStore> ClientCoordinator<S> {
     /// Open an ordinary origin-only session over an authenticated Noise transport.
     /// The coordinator checks the peer's pin and tombstone before and after hello.
@@ -94,16 +98,37 @@ impl<S: ClientStore> ClientCoordinator<S> {
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        self.open_leaf_with_attempt(stream, noise, device_name, None)
+        self.open_leaf_with_attempt(stream, noise, device_name, None, None)
             .await
             .map(|(session, _)| session)
     }
 
     pub(crate) async fn leaf_peer_admitted(&self, peer: PublicKey) -> bool {
+        Self::leaf_admission(
+            &self.work,
+            Arc::clone(&self.store),
+            Arc::clone(&self.catalog_history),
+            peer,
+        )
+        .await
+    }
+
+    async fn leaf_admission(
+        work: &Arc<Work>,
+        store: Arc<S>,
+        catalog_history: Arc<CatalogHistory>,
+        peer: PublicKey,
+    ) -> bool {
         matches!(
-            self.store_call(move |store| Ok(store.is_pinned(peer)? && !store.is_tombstoned(peer)?))
-                .await,
-            Ok(true)
+            work.blocking(move || {
+                let admitted = store.is_pinned(peer)? && !store.is_tombstoned(peer)?;
+                if !admitted {
+                    catalog_history.remove_peer(&peer.fingerprint());
+                }
+                Ok::<_, crate::StoreError>(admitted)
+            })
+            .await,
+            Ok(Ok(true))
         )
     }
 
@@ -113,6 +138,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         noise: NoiseSession,
         device_name: String,
         attempt_id: Option<String>,
+        observe_epoch: ObserveEpoch<'_>,
     ) -> Result<(OriginSession, JoinHandle<LeafExit>), LeafSessionError>
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -122,7 +148,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 tokio::select! {
                     biased;
                     () = self.work.stopping() => Err(CoordinatorError::Stopped.into()),
-                    session = self.open_leaf(stream, noise, device_name, attempt_id, |_| {}) => session,
+                    session = self.open_leaf(stream, noise, device_name, attempt_id, observe_epoch, |_| {}) => session,
                 }
             })
             .await?
@@ -134,6 +160,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         mut noise: NoiseSession,
         device_name: String,
         attempt_id: Option<String>,
+        observe_epoch: ObserveEpoch<'_>,
         on_driver: impl FnOnce(&SessionDriver<T>) + Send,
     ) -> Result<(OriginSession, JoinHandle<LeafExit>), LeafSessionError>
     where
@@ -185,10 +212,13 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 Ok(_) => {}
             }
         }
-        if self
+        let poisoned = self
             .leaf_epoch_poisoned(fingerprint.clone(), negotiated.peer_ledger_epoch.clone())
-            .await?
-        {
+            .await?;
+        if let Some(observe) = observe_epoch {
+            observe(&negotiated.peer_ledger_epoch, poisoned);
+        }
+        if poisoned {
             return Err(CoordinatorError::PoisonedEpoch.into());
         }
 
@@ -196,8 +226,13 @@ impl<S: ClientStore> ClientCoordinator<S> {
             .store_call(ClientStore::next_catalog_generation)
             .await?;
         let initiator = noise.is_initiator();
-        let (driver, handle, mut events) =
-            SessionDriver::new(stream, noise, negotiated.clone(), ours);
+        let (driver, handle, mut events) = SessionDriver::new_with_catalog_credit_pool(
+            stream,
+            noise,
+            negotiated.clone(),
+            ours,
+            self.catalog_credits.clone(),
+        );
         on_driver(&driver);
         let mut router = LeafRouter {
             handle: handle.clone(),
@@ -229,7 +264,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
             tokio::select! {
                 biased;
                 result = &mut install => break result,
-                event = events.recv() => router.route(event).await?,
+                event = events.recv() => router.route(event, &mut events).await?,
             }
         };
         if matches!(result, Err(CoordinatorError::FeatureDowngrade)) {
@@ -246,11 +281,16 @@ impl<S: ClientStore> ClientCoordinator<S> {
         }
         if matches!(
             result,
-            Err(CoordinatorError::Recovery(ReconcileResult::Incomplete))
+            Err(CoordinatorError::Recovery(
+                ReconcileResult::Incomplete | ReconcileResult::SessionClosed
+            ))
         ) && self
             .leaf_epoch_poisoned(fingerprint, negotiated.peer_ledger_epoch.clone())
             .await?
         {
+            if let Some(observe) = observe_epoch {
+                observe(&negotiated.peer_ledger_epoch, true);
+            }
             return Err(CoordinatorError::PoisonedEpoch.into());
         }
         let mut session = result?;
@@ -277,15 +317,15 @@ impl<S: ClientStore> ClientCoordinator<S> {
             }
         }
         router.installed = Some(session.clone());
-        if let Some((generation, body)) = router.early_catalog.take() {
+        if let Some(snapshot) = router.early_catalog.take() {
             session
-                .apply_catalog(generation, &body)
+                .publish_catalog(snapshot)
                 .map_err(LeafSessionError::Catalog)?;
         }
 
         let work = Arc::clone(&self.work);
         let draining = session.clone();
-        let route_task = self.work.spawn(async move {
+        let routing = async move {
             let mut drain_deadline = None;
             loop {
                 tokio::select! {
@@ -300,17 +340,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
                         // the driver delivers meanwhile (replies, watch
                         // notices): it was read before the close, and its
                         // waiters are still listening.
-                        let _ = timeout(QUEUE_TIMEOUT, async {
-                            while let Some(event) = events.recv().await {
-                                if matches!(event, SessionEvent::Closed(_)) {
-                                    break;
-                                }
-                                // A frame this router refuses during shutdown
-                                // ends nothing early; the wait is for Closed.
-                                let _ = router.route(Some(event)).await;
-                            }
-                        })
-                        .await;
+                        let _ = timeout(QUEUE_TIMEOUT, router.route_until_closed(&mut events)).await;
                         return LeafExit::Closed;
                     }
                     drained = async { timeout_at(drain_deadline.unwrap(), draining.calls_drained()).await }, if drain_deadline.is_some() => {
@@ -335,7 +365,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
                             Some(SessionEvent::Closed(CloseReason::PeerBye { code }))
                                 if code == "fed_rekey_needed" || code == "fed_rekey" => return LeafExit::Rotation,
                             event => {
-                                if let Err(error) = router.route(event).await {
+                                if let Err(error) = router.route(event, &mut events).await {
                                     tracing::debug!(target: "fed_client", "leaf session retired: {error}");
                                     return LeafExit::Closed;
                                 }
@@ -344,17 +374,31 @@ impl<S: ClientStore> ClientCoordinator<S> {
                     }
                 }
             }
-            let code = if initiator { "fed_rekey" } else { "fed_rekey_needed" };
+            let code = if initiator {
+                "fed_rekey"
+            } else {
+                "fed_rekey_needed"
+            };
             let _ = timeout(QUEUE_TIMEOUT, async {
                 if router.handle.bye(code).await.is_ok() {
-                    while let Some(event) = events.recv().await {
-                        if matches!(event, SessionEvent::Closed(_)) {
-                            break;
-                        }
-                    }
+                    router.route_until_closed(&mut events).await;
                 }
-            }).await;
+            })
+            .await;
             LeafExit::Rotation
+        };
+        let work = Arc::clone(&self.work);
+        let store = Arc::clone(&self.store);
+        let history = Arc::clone(&self.catalog_history);
+        let route_task = self.work.spawn(async move {
+            let exit = routing.await;
+            // The host can withdraw a peer while this link is up. Recheck the
+            // pin in a separate task so a store read cannot delay the redial.
+            let cleanup_work = Arc::clone(&work);
+            let _ = work.spawn(async move {
+                Self::leaf_admission(&cleanup_work, store, history, peer).await;
+            });
+            exit
         })?;
         Ok((session, route_task))
     }
@@ -379,14 +423,36 @@ struct LeafRouter {
     handle: SessionHandle,
     negotiated: NegotiatedSession,
     pending: PendingStatusQueries,
-    early_catalog: Option<(u64, Vec<u8>)>,
+    early_catalog: Option<Snapshot>,
     installed: Option<OriginSession>,
 }
 
 impl LeafRouter {
-    async fn route(&mut self, event: Option<SessionEvent>) -> Result<(), LeafSessionError> {
-        let frame = match event {
-            Some(SessionEvent::Frame(frame) | SessionEvent::CatalogFrame { frame, .. }) => frame,
+    /// Deliver received frames before turning the driver's close into session loss.
+    async fn route_until_closed(&mut self, events: &mut tokio::sync::mpsc::Receiver<SessionEvent>) {
+        while let Some(event) = events.recv().await {
+            if matches!(event, SessionEvent::Closed(_)) {
+                break;
+            }
+            let _ = self.route(Some(event), events).await;
+        }
+    }
+
+    async fn route(
+        &mut self,
+        event: Option<SessionEvent>,
+        events: &mut tokio::sync::mpsc::Receiver<SessionEvent>,
+    ) -> Result<(), LeafSessionError> {
+        let (frame, _credit) = match event {
+            Some(SessionEvent::Frame(frame)) => (frame, None),
+            Some(SessionEvent::CatalogFrame { frame, credit }) => {
+                let credit = if let Some(reacquirer) = credit.reacquirer_if_released() {
+                    reacquirer.acquire(frame.body.len()).await
+                } else {
+                    credit
+                };
+                (frame, Some(credit))
+            }
             Some(SessionEvent::Closed(_) | SessionEvent::RekeyDue { .. }) | None => {
                 return Err(LeafSessionError::SessionClosed);
             }
@@ -403,18 +469,30 @@ impl LeafRouter {
         };
         match frame.header {
             FedHeader::Catalog { generation } => {
+                let snapshot = match Snapshot::translate(generation, &frame.body, &self.negotiated)
+                {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        self.reject_protocol(error.to_string(), events).await;
+                        return Err(LeafSessionError::Catalog(OriginCallError::InvalidCatalog(
+                            error,
+                        )));
+                    }
+                };
                 if let Some(session) = &self.installed {
                     session
-                        .apply_catalog(generation, &frame.body)
+                        .publish_catalog(snapshot)
                         .map_err(LeafSessionError::Catalog)?;
                 } else if self
                     .early_catalog
                     .as_ref()
-                    .is_none_or(|(last, _)| generation > *last)
+                    .is_none_or(|last| generation > last.generation)
                 {
-                    // Snapshots replace one another; retain only the newest while
-                    // reconciliation reads replies on this same transport.
-                    self.early_catalog = Some((generation, frame.body));
+                    // Retain one validated snapshot per recovering session, not
+                    // the raw body or its byte reservation. Holding that
+                    // reservation could block a later catalog in front of a
+                    // status reply on the same connection.
+                    self.early_catalog = Some(snapshot);
                 }
             }
             FedHeader::CallFrame { .. } => {
@@ -422,21 +500,51 @@ impl LeafRouter {
                     session.route_call_reply(frame);
                 }
             }
-            FedHeader::Open { .. }
-            | FedHeader::SubscriptionRefused { .. }
-            | FedHeader::Notice { .. }
-            | FedHeader::End { .. } => {
-                return self
+            FedHeader::Open { id }
+            | FedHeader::SubscriptionRefused { id, .. }
+            | FedHeader::Notice { id }
+            | FedHeader::End { id, .. } => {
+                let kind = match &frame.header {
+                    FedHeader::Open { .. } => "open",
+                    FedHeader::SubscriptionRefused { .. } => "subscription_refused",
+                    FedHeader::Notice { .. } => "notice",
+                    _ => "end",
+                };
+                if !self
                     .installed
                     .as_ref()
                     .is_some_and(|session| session.route_watch_reply(frame))
-                    .then_some(())
-                    .ok_or(LeafSessionError::Protocol);
+                {
+                    self.reject_protocol(
+                        format!("unexpected subscription {kind} for id {id}"),
+                        events,
+                    )
+                    .await;
+                    return Err(LeafSessionError::Protocol);
+                }
             }
             // This device advertises no exported operations and dispatches nothing.
             _ => {}
         }
         Ok(())
+    }
+
+    async fn reject_protocol(
+        &self,
+        what: String,
+        events: &mut tokio::sync::mpsc::Receiver<SessionEvent>,
+    ) {
+        tracing::warn!(target: "fed_client", %what, "leaf peer violated the session protocol");
+        let _ = timeout(QUEUE_TIMEOUT, async {
+            if self.handle.protocol_violation(what).await.is_ok() {
+                while let Some(event) = events.recv().await {
+                    if matches!(event, SessionEvent::Closed(_)) {
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
     }
 }
 
