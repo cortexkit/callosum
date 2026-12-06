@@ -558,9 +558,8 @@ enum Placement<'a> {
         record: ScopeRecord,
         marks: ApplyingMarks<'a>,
     },
-    /// Add the call's provider as a carrier of the pinned claim, planned at
-    /// state revision `planned`.
-    Carry {
+    /// Add a carrier or refresh the display label of a pinned claim.
+    Update {
         key: (PublicKey, String),
         record: ScopeRecord,
         lease: ClaimLease,
@@ -1845,16 +1844,18 @@ impl FederatedScopes {
                     // needs this call's provider as a carrier.
                     bridge = Some(self.create_claim(held, &key, record, now, marks).await?);
                 }
-                Placement::Carry {
+                Placement::Update {
                     key,
                     record,
                     lease,
                     marks,
                     planned,
                 } => {
-                    let held = order.as_ref().expect("a carrier is planned under control");
+                    let held = order
+                        .as_ref()
+                        .expect("a claim update is planned under control");
                     break self
-                        .carry_claim(held, &key, record, lease, marks, planned)
+                        .update_claim(held, &key, record, lease, marks, planned)
                         .await?;
                 }
             }
@@ -2011,7 +2012,17 @@ impl FederatedScopes {
             .carriers
             .iter()
             .any(|carrier| carrier.principal == principal);
-        if !carried && !controlled {
+        let updated_names = claim.and_then(|incoming| {
+            let stored = scope
+                .record
+                .attributes
+                .federated
+                .as_ref()?
+                .remote_claim
+                .as_ref()?;
+            incoming.refreshed_display_names(stored)
+        });
+        if (!carried || updated_names.is_some()) && !controlled {
             return Ok(Placement::NeedControl);
         }
         // Pin the claim before any wait or daemon call releases the state
@@ -2026,7 +2037,7 @@ impl FederatedScopes {
             vec![Arc::clone(&scope.activity)],
             Arc::clone(&self.route_changed),
         );
-        if carried {
+        if carried && updated_names.is_none() {
             return Ok(Placement::Ready(
                 ScopeSelector::new(
                     self.owner.clone(),
@@ -2037,11 +2048,22 @@ impl FederatedScopes {
             ));
         }
         let mut record = scope.record.clone();
-        record
-            .carriers
-            .push(ScopeCarrier::new(principal).with_targets(Some(vec!["cingulate".into()])));
+        if !carried {
+            record
+                .carriers
+                .push(ScopeCarrier::new(principal).with_targets(Some(vec!["cingulate".into()])));
+        }
+        if let Some(remote_claim) = updated_names {
+            // The peer name and pairing identity stay fixed for this epoch.
+            record
+                .attributes
+                .federated
+                .as_mut()
+                .expect("claim attributes")
+                .remote_claim = Some(remote_claim);
+        }
         let marks = ApplyingMarks::new(self, state, vec![], vec![key.clone()]);
-        Ok(Placement::Carry {
+        Ok(Placement::Update {
             key: key.clone(),
             record,
             lease,
@@ -2099,10 +2121,10 @@ impl FederatedScopes {
         Ok(ClaimLease(vec![activity], Arc::clone(&self.route_changed)))
     }
 
-    /// Send a planned carrier change for a pinned claim and commit it, unless
+    /// Send a planned update for a pinned claim and commit it, unless
     /// the scope state changed since the plan. `order` is held from planning
     /// on.
-    async fn carry_claim(
+    async fn update_claim(
         &self,
         order: &tokio::sync::MutexGuard<'_, ()>,
         key: &(PublicKey, String),
@@ -2115,7 +2137,11 @@ impl FederatedScopes {
             .apply_scopes_held(order, vec![record.clone()], vec![])
             .await
             .map_err(|_| "fed_busy")?;
-        if reply.results.len() != 1 || reply.results[0].outcome == ScopeRecordOutcome::Refused {
+        if reply.results.len() != 1
+            || reply.results[0].scope_ref != record.scope_ref
+            || reply.results[0].scope_epoch != record.scope_epoch
+            || reply.results[0].outcome == ScopeRecordOutcome::Refused
+        {
             return Err("fed_busy");
         }
         let mut state = self.lock_state().map_err(|_| "fed_busy")?;

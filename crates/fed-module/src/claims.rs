@@ -243,7 +243,10 @@ impl Claim {
     }
 
     pub(crate) fn remote_claim(&self) -> RemoteClaim {
-        let mut remote = self.remote.clone();
+        self.add_display_names(self.remote.clone())
+    }
+
+    fn add_display_names(&self, mut remote: RemoteClaim) -> RemoteClaim {
         if let Some(name) = &self.agent_name {
             remote = remote.with_agent_name(name);
         }
@@ -251,6 +254,14 @@ impl Claim {
             remote = remote.with_flow_name(name);
         }
         remote
+    }
+
+    pub(crate) fn refreshed_display_names(&self, stored: &RemoteClaim) -> Option<RemoteClaim> {
+        if self.agent_name.is_none() && self.flow_name.is_none() {
+            return None;
+        }
+        let updated = self.add_display_names(stored.clone());
+        (updated != *stored).then_some(updated)
     }
 
     pub(crate) fn canonical_value(&self) -> Value {

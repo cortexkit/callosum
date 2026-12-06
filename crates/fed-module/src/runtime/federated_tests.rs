@@ -1455,6 +1455,90 @@ async fn claims_display_names_reuse_identity_scope_and_reach_provider_stamp() {
 }
 
 #[tokio::test]
+async fn later_valid_display_names_update_the_same_claim() {
+    let (mut scopes, mut harness, directory) = scope_test_manager("claim-display-refresh").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    Arc::get_mut(&mut scopes).unwrap().handle = control.clone();
+    let peer = seed_scope_test_peer(&scopes, &directory);
+    let provider = Principal::Reserved {
+        module_id: "stub".into(),
+    };
+    scopes
+        .providers
+        .write()
+        .unwrap()
+        .insert("stub".into(), opted_in(provider.clone()));
+    seed_scope_test_base(&scopes, &control, peer, None).await;
+    let key = seed_scope_test_claim(&scopes, &control, peer, "sage", Some(provider)).await;
+    let original = scopes.state.lock().unwrap().claims[&key].record.clone();
+    let reference = &original.scope_ref;
+    for (incoming, expected) in [
+        (Some("Sage"), "Sage"),
+        (Some("New name"), "New name"),
+        (None, "New name"),
+    ] {
+        let mut claim = serde_json::json!({"kind":"agent","agent_id":"sage"});
+        if let Some(name) = incoming {
+            claim["agent_name"] = name.into();
+        }
+        let prepared = scopes
+            .prepare_claim(
+                peer,
+                "stub",
+                CallSurfaceKind::Tool,
+                subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
+                Some(&claim),
+                None,
+                2,
+                1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(&prepared.selector.as_ref().unwrap().scope_ref, reference);
+        let live = control.live.lock().unwrap();
+        let stamp = live[reference].attributes.federated.as_ref().unwrap();
+        assert_eq!(
+            serde_json::to_value(&stamp.remote_claim).unwrap()["agent_name"],
+            expected
+        );
+    }
+    assert_eq!(scopes.state.lock().unwrap().claims.len(), 1);
+    {
+        let sent = control.calls.lock().unwrap();
+        assert_eq!(
+            sent.len(),
+            2,
+            "only the two new labels require a scope.apply"
+        );
+        let old_attributes = original.attributes.federated.as_ref().unwrap();
+        for call in &*sent {
+            assert!(call.end.is_empty());
+            let [record] = call.upsert.as_slice() else {
+                panic!("expected one claim upsert")
+            };
+            let mut unchanged = record.clone();
+            let facts = unchanged.attributes.federated.as_mut().unwrap();
+            assert_eq!(
+                facts.peer_name, old_attributes.peer_name,
+                "a same-epoch label refresh must not rename the peer"
+            );
+            assert_eq!(
+                serde_json::to_value(&facts.remote_claim).unwrap()["agent_id"],
+                "sage"
+            );
+            facts.remote_claim = old_attributes.remote_claim.clone();
+            assert_eq!(
+                unchanged, original,
+                "only the claim label can change at this epoch"
+            );
+        }
+    }
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
 async fn call_origin_placement_keys_claim_and_project_and_stamps_provider_facts() {
     use serde_json::json;
     let (mut scopes, mut harness, directory) = scope_test_manager("call-origin-placement").await;
