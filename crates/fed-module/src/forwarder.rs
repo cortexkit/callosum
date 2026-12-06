@@ -5927,6 +5927,30 @@ mod tests {
             .unwrap()
     }
 
+    /// Drop the test's handle on the store, then remove its directory once no
+    /// task still holds the store. A session's audit queue task keeps its own
+    /// handle until it sees that its forwarder is gone, and Windows refuses to
+    /// delete a database file that is still open.
+    async fn remove_store_dir(store: Arc<FedStore>, dir: std::path::PathBuf) {
+        let closed = Arc::downgrade(&store);
+        drop(store);
+        remove_closed_store_dir(closed, dir).await;
+    }
+
+    /// [`remove_store_dir`] for a test whose store handle moved into the
+    /// forwarder: waits on a weak handle taken when the store was opened.
+    async fn remove_closed_store_dir(closed: std::sync::Weak<FedStore>, dir: std::path::PathBuf) {
+        let started = std::time::Instant::now();
+        while closed.strong_count() > 0 {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "a task kept the store open"
+            );
+            tokio::task::yield_now().await;
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn temp_store(tag: &str) -> (Arc<FedStore>, std::path::PathBuf) {
         temp_store_at(
             tag,
@@ -9912,8 +9936,7 @@ mod tests {
         })
         .await
         .expect("ledgered dispatch did not release its store references");
-        drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        remove_store_dir(store, dir).await;
     }
 
     #[tokio::test]
@@ -9982,8 +10005,7 @@ mod tests {
             drop(fwd);
             drop(dispatch);
             drop(rx);
-            drop(store);
-            std::fs::remove_dir_all(dir).unwrap();
+            remove_store_dir(store, dir).await;
         }
     }
 
@@ -10037,6 +10059,7 @@ mod tests {
                 preparations: AtomicUsize::new(0),
             });
             let (store, dir) = temp_store("claimless-placement-quota");
+            let store_closed = Arc::downgrade(&store);
             let (fwd, mut rx) = ledger_forwarder(
                 Arc::clone(&dispatch),
                 store,
@@ -10073,7 +10096,7 @@ mod tests {
             drop(dispatch);
             drop(inner);
             drop(rx);
-            std::fs::remove_dir_all(dir).unwrap();
+            remove_closed_store_dir(store_closed, dir).await;
         }
     }
 
@@ -10176,8 +10199,7 @@ mod tests {
         drop(dispatch);
         drop(inner);
         drop(rx);
-        drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        remove_store_dir(store, dir).await;
     }
 
     /// A slow final-start fence (the phone-vault operations wait there for
@@ -10237,8 +10259,7 @@ mod tests {
             );
             drop(fwd);
             drop(rx);
-            drop(store);
-            std::fs::remove_dir_all(dir).unwrap();
+            remove_store_dir(store, dir).await;
         }
     }
 
@@ -10286,8 +10307,7 @@ mod tests {
         drop(fwd);
         drop(dispatch);
         drop(rx);
-        drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        remove_store_dir(store, dir).await;
     }
 
     #[tokio::test]
@@ -10342,8 +10362,7 @@ mod tests {
         drop(fwd);
         drop(dispatch);
         drop(rx);
-        drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        remove_store_dir(store, dir).await;
     }
 
     #[tokio::test]
@@ -10356,6 +10375,7 @@ mod tests {
                 binary: false,
             }));
             let (store, dir) = temp_store("call-origin-replay");
+            let store_closed = Arc::downgrade(&store);
             let (fwd, mut rx) = ledger_forwarder(
                 Arc::clone(&dispatch),
                 store,
@@ -10395,7 +10415,7 @@ mod tests {
             }
             assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
             drop(fwd);
-            std::fs::remove_dir_all(dir).unwrap();
+            remove_closed_store_dir(store_closed, dir).await;
         }
     }
 
@@ -10455,8 +10475,7 @@ mod tests {
         );
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 1);
         drop(fwd);
-        drop(store);
-        std::fs::remove_dir_all(dir).unwrap();
+        remove_store_dir(store, dir).await;
     }
 
     #[tokio::test]
