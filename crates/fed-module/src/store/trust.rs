@@ -2059,7 +2059,8 @@ impl FedStore {
             return self.trust_restore_unconfirmed_keys();
         }
         let released = with_write_transaction(self, |tx| {
-            let mut rows = tx.prepare("DELETE FROM trust_restore_unconfirmed RETURNING peer_pubkey_hex")?;
+            let mut rows =
+                tx.prepare("DELETE FROM trust_restore_unconfirmed RETURNING peer_pubkey_hex")?;
             let released = rows
                 .query_map([], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>();
@@ -2102,8 +2103,9 @@ impl FedStore {
             if !super::pairing::binding_matches(tx, binding)? {
                 return Ok(Vec::new());
             }
-            let mut release = tx
-                .prepare_cached("DELETE FROM trust_restore_unconfirmed WHERE peer_pubkey_hex = ?1")?;
+            let mut release = tx.prepare_cached(
+                "DELETE FROM trust_restore_unconfirmed WHERE peer_pubkey_hex = ?1",
+            )?;
             let mut released = Vec::new();
             for key in candidates {
                 if release.execute([key.to_hex()])? > 0 {
