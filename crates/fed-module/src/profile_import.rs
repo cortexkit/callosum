@@ -51,6 +51,7 @@ pub struct LegacyProfile {
 #[serde(tag = "state", rename_all = "snake_case")]
 enum Import {
     Pending {
+        #[serde(with = "source_path")]
         path: PathBuf,
         digest: String,
         overrides: Value,
@@ -67,6 +68,65 @@ enum Import {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         notices: Vec<String>,
     },
+}
+
+mod source_path {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum NativePath {
+        UnixBytes(Vec<u8>),
+        WindowsWide(Vec<u16>),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StoredPath {
+        Utf8(PathBuf),
+        Native(NativePath),
+    }
+
+    pub(super) fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+        // Keep the original JSON string shape when it fully represents the path.
+        if let Some(text) = path.to_str() {
+            return serializer.serialize_str(text);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            NativePath::UnixBytes(path.as_os_str().as_bytes().into()).serialize(serializer)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            NativePath::WindowsWide(path.as_os_str().encode_wide().collect()).serialize(serializer)
+        }
+        #[cfg(not(any(unix, windows)))]
+        Err(serde::ser::Error::custom("unsupported native profile path"))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<PathBuf, D::Error> {
+        match StoredPath::deserialize(deserializer)? {
+            StoredPath::Utf8(path) => Ok(path),
+            #[cfg(unix)]
+            StoredPath::Native(NativePath::UnixBytes(bytes)) => {
+                use std::os::unix::ffi::OsStringExt;
+                Ok(std::ffi::OsString::from_vec(bytes).into())
+            }
+            #[cfg(windows)]
+            StoredPath::Native(NativePath::WindowsWide(units)) => {
+                use std::os::windows::ffi::OsStringExt;
+                Ok(std::ffi::OsString::from_wide(&units).into())
+            }
+            StoredPath::Native(_) => Err(serde::de::Error::custom(
+                "the legacy profile path belongs to a different operating system",
+            )),
+        }
+    }
 }
 
 fn record(value: &Import) -> Result<Value, String> {
@@ -627,6 +687,11 @@ mod tests {
         let original = json!({"device_key_path":"legacy-key","wan_port_mapping":false});
         let rig = Rig::new(&original);
         rig.commit(true);
+        let pending = rig.store.legacy_device_import().unwrap().unwrap();
+        assert!(
+            pending["path"].is_string(),
+            "keep the legacy UTF-8 record shape"
+        );
         assert!(rig.old_file.exists());
         assert!(!rig.archive_path().exists());
         assert!(!rig.user_file.exists());
@@ -647,6 +712,28 @@ mod tests {
         assert_eq!(fs::read(&rig.user_file).unwrap(), override_bytes);
         assert!(!rig.finish(true).settings_written);
         assert_eq!(rig.store.device_configuration_revision().unwrap(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_import_resumes_with_non_utf8_source_path() {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+
+        let mut rig = Rig::new(&json!({"wan_port_mapping":false}));
+        let source = rig
+            .root
+            .join(OsString::from_vec(b"profile-\xff.json".to_vec()));
+        fs::rename(&rig.old_file, &source).unwrap();
+        rig.old_file = source;
+        let legacy = fs::read(&rig.old_file).unwrap();
+        rig.commit(true);
+        assert!(rig.finish(true).settings_written);
+        assert!(!rig.old_file.exists());
+        assert_eq!(fs::read(rig.archive_path()).unwrap(), legacy);
+        assert_eq!(
+            rig.store.legacy_device_import().unwrap().unwrap()["state"],
+            "complete"
+        );
     }
 
     #[test]
