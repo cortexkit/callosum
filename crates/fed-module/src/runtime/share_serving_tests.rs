@@ -1946,7 +1946,7 @@ fn share_v2_catalog_for_module(context: &SessionPreparation, module: &str, limit
             module_id: module.into(), module_version: "1.0.0".into(),
             management_concurrency: fed_core::catalog::WireConcurrency::Serial,
             operation_payload: limit.map(|n| [("messages.send".into(), n)].into()).unwrap_or_default(),
-            confirm_operations: Default::default(), operation_delivery: Default::default(),
+            operation_delivery: Default::default(),
             concurrency: None, tools: Vec::new(),
             management: Some(fed_core::catalog::ManagementSurface {
                 operations: vec![fed_core::catalog::ManagementOp { payload_max_bytes: None, name: "messages.send".into(), kind: fed_core::catalog::WireOpKind::Mutate }],

@@ -3127,7 +3127,6 @@ mod tests {
             }),
             management_concurrency: concurrency,
             operation_payload: Default::default(),
-            confirm_operations: Default::default(),
             operation_delivery: ops
                 .iter()
                 .filter_map(|(name, delivery)| {

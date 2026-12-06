@@ -1054,7 +1054,6 @@
                 module_id: "remote".to_string(),
                 management_concurrency: fed_core::catalog::WireConcurrency::Serial,
                 operation_payload: Default::default(),
-                confirm_operations: Default::default(),
                 operation_delivery: Default::default(),
                 module_version: "1".to_string(),
                 concurrency: Some(fed_core::catalog::WireConcurrency::Serial),

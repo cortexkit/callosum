@@ -156,9 +156,6 @@ pub struct LocalModule {
     /// from the module's `operation_payload` declaration. Only an entry that
     /// [`LocalModule::payload_max_bytes`] accepts is ever used.
     pub operation_payload: BTreeMap<String, u64>,
-    /// Management operation names advertised with a caller-confirmation hint.
-    /// Only declared, exposed operations receive the wire mark.
-    pub confirm_operations: Vec<String>,
 }
 
 /// The largest `max_bytes` a module may declare for one operation (8 MiB),
@@ -299,9 +296,6 @@ pub fn build_snapshot_with_exposure(
                         });
                         if module.is_watch_operation(&op.name) {
                             operation["delivery"] = json!("watch");
-                        }
-                        if module.confirm_operations.contains(&op.name) {
-                            operation["confirm"] = json!(true);
                         }
                         if peer_framed_calls_v1 {
                             if let Some(max_bytes) = module.payload_max_bytes(&op.name) {
@@ -772,7 +766,6 @@ mod tests {
                 module_id: "stub".into(),
                 management_concurrency: WireConcurrency::Serial,
                 operation_payload: Default::default(),
-                confirm_operations: Default::default(),
                 operation_delivery: Default::default(),
                 module_version: "1.0.0".into(),
                 concurrency: Some(WireConcurrency::StatelessParallel),
@@ -810,7 +803,6 @@ mod tests {
                 module_id: "aft".into(),
                 management_concurrency: WireConcurrency::Serial,
                 operation_payload: Default::default(),
-                confirm_operations: Default::default(),
                 operation_delivery: Default::default(),
                 module_version: "0.39.2".into(),
                 concurrency: Some(WireConcurrency::ModuleManaged),
@@ -826,7 +818,6 @@ mod tests {
                 module_id: "quota".into(),
                 management_concurrency: WireConcurrency::Serial,
                 operation_payload: Default::default(),
-                confirm_operations: Default::default(),
                 operation_delivery: Default::default(),
                 module_version: "2.0.0".into(),
                 concurrency: None,
@@ -1299,71 +1290,6 @@ mod tests {
             true,
         );
         assert_eq!(without_mgmt, json!({"modules": []}));
-    }
-
-    #[test]
-    fn confirm_marks_declared_operations_without_a_feature_gate() {
-        let peer = peer_with_expose(&[
-            r#"{ "module": "stub", "operation": "usage.get" }"#,
-            r#"{ "module": "stub", "operation": "usage.reset" }"#,
-        ]);
-        let mut local = local_catalog();
-        local[0].confirm_operations = vec!["usage.reset".into()];
-
-        for subscribe in [false, true] {
-            for framed_calls in [false, true] {
-                for computer in [false, true] {
-                    let snapshot = build_snapshot_with_exposure(
-                        &local,
-                        &peer,
-                        true,
-                        &peer.expose,
-                        None,
-                        true,
-                        subscribe,
-                        framed_calls,
-                        computer,
-                    );
-                    assert_eq!(
-                        snapshot["modules"][0]["management"]["operations"],
-                        json!([
-                            {"name": "usage.get", "kind": "query"},
-                            {"name": "usage.reset", "kind": "mutate", "confirm": true}
-                        ])
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn confirm_never_exposes_operations_or_changes_unmarked_snapshot_bytes() {
-        let peer = peer_with_expose(&[
-            r#"{ "module": "stub", "operation": "usage.get" }"#,
-            r#"{ "module": "stub", "tool": "stub_echo" }"#,
-        ]);
-        let mut local = local_catalog();
-        let baseline =
-            serde_json::to_vec(&build_snapshot(&local, &peer, true, true, false)).unwrap();
-        local[0].confirm_operations = vec![
-            "usage.reset".into(),
-            "undeclared".into(),
-            "stub_echo".into(),
-        ];
-        local[2].confirm_operations = vec!["usage.get".into()];
-        assert_eq!(
-            serde_json::to_vec(&build_snapshot(&local, &peer, true, true, false)).unwrap(),
-            baseline,
-            "hidden operations, undeclared names, tools, and hidden modules have no wire effect"
-        );
-
-        local[0].confirm_operations.push("usage.get".into());
-        let snapshot = build_snapshot(&local, &peer, true, true, false);
-        assert_eq!(snapshot["modules"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            snapshot["modules"][0]["management"]["operations"],
-            json!([{"name": "usage.get", "kind": "query", "confirm": true}])
-        );
     }
 
     #[test]
