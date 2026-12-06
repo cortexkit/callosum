@@ -762,6 +762,49 @@ fn a_refused_verification_leaves_no_success_shaped_sidecar() {
     );
 }
 
+/// The import verifies what it committed before it lets go of the store's
+/// lease. A daemon can start the moment the lease is free, and the first
+/// thing it writes (audit and counter rows) is exactly what the verification
+/// refuses, so verifying after that point made a correct import report
+/// "committed, but verification failed".
+#[test]
+fn a_daemon_starting_once_the_lease_is_free_does_not_fail_the_import() {
+    let (target, document) = import_target("trust-import-daemon-start");
+    let daemon_directory = target.clone();
+    arm_trust_import_fault(
+        &target,
+        TrustImportFaultPoint::AfterLeaseRelease,
+        move || {
+            // What a starting daemon does: take the lease and serve.
+            let daemon = FedStore::open(&descriptor(&daemon_directory)).unwrap();
+            daemon
+                .append_audit(&AuditEvent {
+                    ts_unix_ms: now_unix_ms(),
+                    peer_fingerprint: "daemon".into(),
+                    incarnation: String::new(),
+                    seq: 1,
+                    module: "callosum".into(),
+                    tool: "startup".into(),
+                    decision: "allowed".into(),
+                    outcome: None,
+                    duration_ms: None,
+                    detail: None,
+                })
+                .unwrap();
+            None
+        },
+    );
+
+    let receipt = import_trust_document(&document, &target, None);
+    assert!(
+        receipt.is_ok(),
+        "a daemon that starts after the import let go of the lease must not \
+         fail the import: {:?}",
+        receipt.err()
+    );
+    assert!(target.join("trust-import.json").exists());
+}
+
 /// Unpairing a configured device that never reached the roster removes its
 /// stored row, and that removal must reach the retirement journal like any
 /// other: the device configuration is restored trust, so without the line a

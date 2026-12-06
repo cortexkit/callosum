@@ -1518,6 +1518,7 @@ pub(crate) fn arm_trust_import_fault(
     let slot = match point {
         TrustImportFaultPoint::AfterLease => &TRUST_IMPORT_AFTER_LEASE_HOOK,
         TrustImportFaultPoint::AfterCommit => &TRUST_IMPORT_AFTER_COMMIT_HOOK,
+        TrustImportFaultPoint::AfterLeaseRelease => &TRUST_IMPORT_AFTER_LEASE_RELEASE_HOOK,
     };
     let mut pending = slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     assert!(
@@ -1765,8 +1766,11 @@ pub(super) fn import_trust_document_with_clock(
         return Err(fault);
     }
 
-    drop(store);
-    drop(shared_leases);
+    let committed_failure = |step, error| {
+        trust_error(format!(
+            "trust import committed, but {step} failed: {error}; do not retry on this target. Inspect the result or move the target directory aside and import into a fresh one"
+        ))
+    };
     // Verify BEFORE writing the sidecar. The commit above is durable either
     // way, so the sidecar is the only thing on disk that says what happened;
     // writing it first made a refused verification leave a file shaped exactly
@@ -1774,19 +1778,29 @@ pub(super) fn import_trust_document_with_clock(
     // store from one the verification rejected. Ordered this way, the sidecar's
     // presence means verified and its absence means look at the exit code.
     //
+    // Verify while this import still holds the store's lease, on its own read
+    // connection. A daemon can start the moment the lease is free, and the
+    // rows it writes first (counters, audit) are exactly what the
+    // verification refuses, so verifying after the release could report a
+    // correct import as failed.
+    //
     // A crash anywhere in this tail is recoverable without reading the sidecar
     // at all: the commit already wrote trust, so the target now fails the
     // preflight trust gate and the next import refuses it by name with the
     // remedy. That is why there is no resume path here -- the recovery is to
     // import into a fresh directory, and the store's own state is what
     // enforces it.
-    let committed_failure = |step, error| {
-        trust_error(format!(
-            "trust import committed, but {step} failed: {error}; do not retry on this target. Inspect the result or move the target directory aside and import into a fresh one"
-        ))
-    };
-    verify_trust_import(&store_path, &document, &retired_keys)
-        .map_err(|error| committed_failure("verification", error))?;
+    let verified = verify_trust_import(&store_path, &document, &retired_keys);
+    drop(store);
+    drop(shared_leases);
+    // A test point at the first moment a daemon could start on the directory.
+    #[cfg(test)]
+    if let Some(fault) =
+        run_trust_import_fault(&TRUST_IMPORT_AFTER_LEASE_RELEASE_HOOK, store_directory)
+    {
+        return Err(fault);
+    }
+    verified.map_err(|error| committed_failure("verification", error))?;
     write_trust_import_sidecar(
         store_directory,
         &document.source_incarnation,

@@ -719,6 +719,13 @@ static TRUST_IMPORT_AFTER_LEASE_HOOK: Mutex<Vec<TrustImportFaultHook>> = Mutex::
 #[cfg(test)]
 static TRUST_IMPORT_AFTER_COMMIT_HOOK: Mutex<Vec<TrustImportFaultHook>> = Mutex::new(Vec::new());
 
+/// Armed by [`arm_trust_import_fault`]: runs once, right after the import has
+/// released the target store's lease, which is the first moment a daemon can
+/// start on the directory.
+#[cfg(test)]
+static TRUST_IMPORT_AFTER_LEASE_RELEASE_HOOK: Mutex<Vec<TrustImportFaultHook>> =
+    Mutex::new(Vec::new());
+
 /// Where in an import [`arm_trust_import_fault`] arms the fault.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -727,6 +734,8 @@ pub(crate) enum TrustImportFaultPoint {
     AfterLease,
     /// After this import's transaction committed.
     AfterCommit,
+    /// Once this import has released the target store's lease.
+    AfterLeaseRelease,
 }
 
 /// The peers whose roster-retirement journal gets a test point armed by
