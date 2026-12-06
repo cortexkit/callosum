@@ -2428,6 +2428,7 @@ it.
 | `callosum.join_proofs` | Direct caller (`ck account`) | Never federated |
 | `callosum.join_adopt` | Direct caller (`ck account`) | Never federated |
 | `callosum.join_status` | Direct caller (`ck account`) | Never federated |
+| `callosum.join_cancel` | Direct caller (`ck account`) | Never federated |
 | `callosum.devices_read` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.devices_watch` | Direct caller (`ck` terminal app, desktop app) | Never federated |
 | `callosum.sharing_set` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
