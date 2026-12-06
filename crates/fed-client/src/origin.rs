@@ -280,6 +280,11 @@ pub(crate) struct Snapshot {
     modules: HashMap<String, ModuleCalls>,
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static CATALOG_PROJECTION_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Snapshot {
     pub(crate) fn translate(
         generation: u64,
@@ -303,6 +308,8 @@ impl Snapshot {
     }
 
     fn applied(&self) -> AppliedCatalog {
+        #[cfg(test)]
+        CATALOG_PROJECTION_BUILDS.with(|builds| builds.set(builds.get() + 1));
         let mut modules = Vec::with_capacity(self.modules.len());
         for (module_id, module) in &self.modules {
             let mut tools: Vec<_> = module
@@ -356,7 +363,12 @@ struct LiveReply {
 struct SessionState {
     closed: bool,
     rotating: bool,
-    snapshot: Option<Snapshot>,
+    snapshot: Option<PublishedSnapshot>,
+}
+
+struct PublishedSnapshot {
+    modules: HashMap<String, ModuleCalls>,
+    ordered: Arc<AppliedCatalog>,
 }
 
 pub(crate) struct OriginWire {
@@ -402,13 +414,11 @@ impl OriginSession {
     /// Copy the last catalog applied on this session, even after it closes.
     /// Returns `None` before the first catalog is applied or if the state is unavailable.
     pub fn applied_catalog(&self) -> Option<AppliedCatalog> {
-        self.origin
-            .state
-            .lock()
-            .ok()?
-            .snapshot
-            .as_ref()
-            .map(Snapshot::applied)
+        let ordered = {
+            let state = self.origin.state.lock().ok()?;
+            Arc::clone(&state.snapshot.as_ref()?.ordered)
+        };
+        Some((*ordered).clone())
     }
 
     /// Wait for an applied catalog newer than `after`, or pass `None` for the
@@ -426,7 +436,7 @@ impl OriginSession {
         loop {
             // Register before checking state so an apply or close cannot be missed.
             let changed = self.origin.catalog_changed.notified();
-            {
+            let ordered = {
                 let state = self
                     .origin
                     .state
@@ -435,13 +445,14 @@ impl OriginSession {
                 if state.closed || self.handle.is_closed() {
                     return Err(OriginCallError::SessionClosed);
                 }
-                if let Some(snapshot) = state
+                state
                     .snapshot
                     .as_ref()
-                    .filter(|snapshot| after.is_none_or(|last| snapshot.generation > last))
-                {
-                    return Ok(snapshot.applied());
-                }
+                    .filter(|snapshot| after.is_none_or(|last| snapshot.ordered.generation > last))
+                    .map(|snapshot| Arc::clone(&snapshot.ordered))
+            };
+            if let Some(ordered) = ordered {
+                return Ok((*ordered).clone());
             }
             changed.await;
         }
@@ -523,6 +534,7 @@ impl OriginSession {
         if highwater.is_some_and(|last| generation <= last) {
             return Ok(false);
         }
+        let ordered = Arc::new(snapshot.applied());
         let mut state = wire
             .state
             .lock()
@@ -530,7 +542,10 @@ impl OriginSession {
         if state.closed {
             return Err(OriginCallError::SessionClosed);
         }
-        state.snapshot = Some(snapshot);
+        state.snapshot = Some(PublishedSnapshot {
+            modules: snapshot.modules,
+            ordered,
+        });
         *highwater = Some(generation);
         drop(state);
         wire.catalog_changed.notify_waiters();

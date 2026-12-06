@@ -2576,6 +2576,23 @@ async fn leaf_applied_catalog_projects_translated_entries_and_notifies_until_clo
 }
 
 #[tokio::test]
+async fn leaf_catalog_projection_is_built_once_at_publication() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let mut wire = Wire::connect_origin(&client, true, true).await;
+    let session = wire.install_origin(&client).await;
+    crate::origin::CATALOG_PROJECTION_BUILDS.with(|builds| builds.set(0));
+    assert!(wire.catalog(1, "query").await);
+    let builds = || crate::origin::CATALOG_PROJECTION_BUILDS.with(std::cell::Cell::get);
+    assert_eq!(builds(), 1, "publication must build the ordered view");
+    let first = session.applied_catalog().unwrap();
+    assert_eq!(session.wait_for_catalog_change(None).await.unwrap(), first);
+    assert_eq!(session.applied_catalog().unwrap(), first);
+    assert_eq!(builds(), 1, "reads must reuse the ordered view");
+    assert!(!wire.catalog(1, "mutate").await);
+    assert_eq!(builds(), 1, "a stale catalog cannot create a projection");
+}
+
+#[tokio::test]
 async fn leaf_catalog_checks_class_a_before_freshness_and_sends_bye() {
     let client = Arc::new(Client::new(MemoryStore::new()));
     let (session, mut peer, _, _) = gated_leaf_session(&client).await;
