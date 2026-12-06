@@ -1475,7 +1475,7 @@ live hello and answer epochs agree, and must settle `ambiguous` otherwise.
 
 **Ledgered terminal disposition (exhaustive).** Before consumer delivery, the origin durably classifies a ledgered effect's terminal as exactly one of:
 - **`recorded`** — a body-present `response`, a module-originated `error`, a recorded replay, or the serving-recorded `fed_body_too_large` cap substitution (the cap-compliant terminal IS the recorded outcome, stored==transmitted).
-- **`not_sent`**: a refusal that proves non-execution: `fed_claim_unsupported` (always before admission), `fed_not_exposed`, `fed_unknown_module`, `fed_bad_call`, `fed_payload_not_accepted`, `fed_payload_too_large` (§8.3), `fed_busy` (§8.7 step 5, or the final authority fence before ledger admission; no admitted row exists), `fed_ledger_full` (quota refusals precede permit, admitted row, and dispatch), `fed_duplicate_effect` (the cross-class collision below, refused before any admitted row or dispatch), `fed_not_ready` (§8.3: the serving side sends it only from checks that run before ledger admission and before the dispatch fence lets the call run, so the module never saw the call), and `fed_target_unavailable`/`fed_internal` only when emitted under the §8.5 provably-before-dispatch rule.
+- **`not_sent`**: a refusal that proves non-execution: `fed_claim_unsupported` (always before admission), `fed_not_exposed`, `fed_unknown_module`, `fed_bad_call`, `fed_payload_not_accepted`, `fed_payload_too_large` (§8.3), `fed_busy` (§8.7 step 5; no admitted row exists), `fed_ledger_full` (quota refusals precede permit, admitted row, and dispatch), `fed_duplicate_effect` (the cross-class collision below, refused before any admitted row or dispatch), `fed_not_ready` (§8.3: the serving side sends it only from checks that run before ledger admission and before the dispatch fence lets the call run, so the module never saw the call), and `fed_target_unavailable`/`fed_internal` only when emitted under the §8.5 provably-before-dispatch rule.
 - **`ambiguous`** — `fed_claim_mismatch` (the effect belongs to a different claim), `fed_seq_fenced` (a fenced seq may be an admitted orphan whose outcome is unknown) or `fed_outcome_expired` (the effect may have been executed and pruned). Neither proves non-execution; neither is retried.
 - **Unsettled, pending reconciliation** — the four non-settling control advisories `fed_deadline`, `fed_cancelled`, `fed_shutdown`, `fed_dispatch_ambiguous`, and any `body_omitted:true` replay: receipt MUST NOT settle the send-log or advance the confirmed watermark; §8.8 recovery reconciliation is the settler. `fed_dispatch_ambiguous` is reserved for a serving side that cannot prove whether dispatch executed.
 
@@ -1567,11 +1567,11 @@ retry a **change request**. Branch on `code`, never on `message`:
 | Code | Class | Meaning |
 | --- | --- | --- |
 | `executor_error` | module answer | The module returned an error; this also covers a module error wrapped for using a reserved code. |
-| `fed_admission_fenced` | possibly forwarded | An older serving peer's authority check fenced the call. A current serving peer answers an authority fence that trips before admission with `fed_busy` instead. The origin does not settle this code as never sent. |
+| `fed_admission_fenced` | possibly forwarded | The serving side's authority check fenced the call; the origin does not settle it as never sent on this code alone. |
 | `fed_bad_call` | never sent | The request, operation name, or call framing was invalid. |
 | `fed_bad_route` | never sent | The local route had no usable tool or management surface. |
 | `fed_body_too_large` | possibly forwarded | A request exceeded a frame size limit, or a remote result exceeded the receiving side's cap. |
-| `fed_busy` | never sent | A call could not enter a local queue in time, or the peer refused admission at capacity, during rotation, or because its authority for the call changed before admission. |
+| `fed_busy` | never sent | A call could not enter a local queue in time, or the peer refused admission at capacity or during rotation. |
 | `fed_cancelled` | possibly forwarded | The caller cancelled, but the module may already have received the request. |
 | `fed_claim_mismatch` | possibly forwarded | The effect is already associated with a different claim. |
 | `fed_claim_unsupported` | never sent | The route attribution was not accepted, or the call could not carry its claim. |

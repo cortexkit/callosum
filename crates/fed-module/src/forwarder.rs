@@ -2006,9 +2006,7 @@ impl<D: LocalDispatch> Forwarder<D> {
     /// The terminal for a call the final-start fence refused. A route that no
     /// longer permits the call is a definite refusal; a module whose sharing
     /// became unavailable after the call was checked is transient, like the
-    /// same verdict at the first check. Any other fence is answered
-    /// `fed_busy` with `retry_message`: the fence runs before ledger admission
-    /// and before dispatch, so nothing ran and the caller may retry.
+    /// same verdict at the first check; anything else is a fence.
     fn final_start_refusal(
         &self,
         code: &'static str,
@@ -2016,7 +2014,6 @@ impl<D: LocalDispatch> Forwarder<D> {
         surface: CallSurfaceKind,
         name: &str,
         fenced_message: &'static str,
-        retry_message: &'static str,
     ) -> (&'static str, &'static str) {
         if matches!(code, "fed_busy" | "fed_not_exposed") {
             (code, fenced_message)
@@ -2025,7 +2022,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         } else if code == FED_NOT_READY {
             (FED_NOT_READY, MODULE_NOT_READY_MESSAGE)
         } else {
-            ("fed_busy", retry_message)
+            ("fed_admission_fenced", fenced_message)
         }
     }
 
@@ -2910,7 +2907,6 @@ impl<D: LocalDispatch> Forwarder<D> {
                     surface_kind,
                     &canonical.name,
                     "authority changed before ledger admission",
-                    "authority changed before admission; retry",
                 );
                 return Some(
                     self.refuse(peer, &call, &canonical.name, refusal.0, refusal.1)
@@ -3402,7 +3398,6 @@ impl<D: LocalDispatch> Forwarder<D> {
                     surface_kind,
                     &canonical.name,
                     "authority changed before dispatch",
-                    "authority changed before dispatch; retry",
                 );
                 return Some(
                     self.refuse(peer, &call, &canonical.name, refusal.0, refusal.1)
@@ -10908,18 +10903,15 @@ mod tests {
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
 
         // The final-start fence keeps the transient answer, but a route that
-        // no longer permits the call stays a definite refusal. Any other
-        // fence trips before admission and is a retryable `fed_busy`.
+        // no longer permits the call stays a definite refusal.
         let message = "authority changed before dispatch";
-        let retry = "authority changed before dispatch; retry";
         assert_eq!(
             fwd.final_start_refusal(
                 FED_NOT_READY,
                 "stub",
                 CallSurfaceKind::Management,
                 "op",
-                message,
-                retry
+                message
             ),
             (FED_NOT_READY, MODULE_NOT_READY_MESSAGE)
         );
@@ -10929,10 +10921,9 @@ mod tests {
                 "stub",
                 CallSurfaceKind::Management,
                 "op",
-                message,
-                retry
+                message
             ),
-            ("fed_busy", retry)
+            ("fed_admission_fenced", message)
         );
         assert_eq!(
             fwd.final_start_refusal(
@@ -10940,8 +10931,7 @@ mod tests {
                 "claustrum",
                 CallSurfaceKind::Management,
                 "op",
-                message,
-                retry
+                message
             ),
             ("fed_not_exposed", message)
         );
