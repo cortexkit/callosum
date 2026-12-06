@@ -1882,6 +1882,107 @@
         };
         tokio::join!(accept, dial);
     }
+    /// A trust import into an account-enrolled store holds every restored
+    /// device, and accepting a connection checks the hold. Before any signed
+    /// registry snapshot no restored device gets a session; a snapshot that
+    /// lists Y releases Y while X stays refused on every later attempt; a later
+    /// snapshot listing X releases it. The reloads mirror what the daemon does
+    /// at startup and after it commits each registry snapshot.
+    #[cfg(test)]
+    #[tokio::test]
+    async fn restored_devices_are_refused_until_the_account_registry_lists_them() {
+        let source = temp_dir("restore-hold-accept-source");
+        let source_store = FedStore::open(&descriptor(&source)).unwrap();
+        source_store
+            .set_enrollment_field("account_id", &serde_json::json!("account-restore"))
+            .unwrap();
+        source_store
+            .set_enrollment_field(
+                "account_signing_key",
+                &serde_json::json!(fed_core::rdv::AccountSigningKeyPair::from_seed(
+                    "restore-hold",
+                    [9; 32]
+                )
+                .pin()),
+            )
+            .unwrap();
+        let x = DeviceKeypair::generate().unwrap();
+        let y = DeviceKeypair::generate().unwrap();
+        for peer in [&x, &y] {
+            source_store
+                .roster_commit(peer.public(), RosterEntry::local(LocalTrust::Verified, 0))
+                .unwrap();
+        }
+        drop(source_store);
+        let backup = crate::store::export_trust_document(&source.join("store.db")).unwrap();
+        let root = temp_dir("restore-hold-accept-target");
+        crate::store::import_trust_document(&backup.bytes, &root, None).unwrap();
+
+        // An import writes the store under callosum's own module identity.
+        let store = Arc::new(
+            FedStore::open(&cortexkit_store::StorageDescriptor {
+                module_id: "callosum".into(),
+                storage_namespace: "default".into(),
+                isolation: cortexkit_store::Isolation::Module,
+                backend: cortexkit_store::StorageBackend::Sqlite {
+                    path: root.join("store.db").to_string_lossy().into_owned(),
+                },
+            })
+            .unwrap(),
+        );
+        let roster = RosterAuthority::new();
+        let reload =
+            || roster.set_restore_unconfirmed(store.trust_restore_unconfirmed_keys().unwrap());
+        reload();
+        let local_membership = LocalMembershipAuthority::new();
+        local_membership.publish_entry(RosterEntry::local(LocalTrust::Verified, 0));
+        let router = AcceptRouter::new_with_roster(
+            Arc::clone(&store),
+            Arc::clone(&roster),
+            Some(local_membership),
+        );
+        let (x_tx, x_rx) = mpsc::channel(8);
+        let (y_tx, y_rx) = mpsc::channel(8);
+        router.register(x.public(), x_tx);
+        router.register(y.public(), y_tx);
+
+        route_authenticated_connection_for_test(&router, &x).await;
+        route_authenticated_connection_for_test(&router, &y).await;
+        assert_eq!(
+            (x_rx.len(), y_rx.len()),
+            (0, 0),
+            "no restored device is admitted before a registry snapshot"
+        );
+
+        store
+            .rdv_apply_authoritative_registry_snapshot(&[(y.public(), &[], None, None, false)], 1)
+            .unwrap();
+        reload();
+        for _ in 0..3 {
+            route_authenticated_connection_for_test(&router, &x).await;
+        }
+        route_authenticated_connection_for_test(&router, &y).await;
+        assert_eq!(x_rx.len(), 0, "a device the snapshot omits stays refused");
+        assert_eq!(y_rx.len(), 1, "a device the snapshot lists is admitted");
+
+        store
+            .rdv_apply_authoritative_registry_snapshot(
+                &[
+                    (x.public(), &[], None, None, false),
+                    (y.public(), &[], None, None, false),
+                ],
+                2,
+            )
+            .unwrap();
+        reload();
+        route_authenticated_connection_for_test(&router, &x).await;
+        assert_eq!(x_rx.len(), 1, "a later snapshot listing the device releases it");
+
+        drop((x_rx, y_rx, router, store));
+        for path in [source, root] {
+            std::fs::remove_dir_all(path).ok();
+        }
+    }
     #[cfg(test)]
     #[test]
     fn accept_drop_log_decision_logs_once_per_interval_per_peer() {

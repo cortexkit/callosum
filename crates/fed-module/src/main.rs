@@ -1039,6 +1039,25 @@ async fn run_module(
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| format!("pairing restart recovery: {e}"))?;
+    // Devices a trust import restored stay refused until a signed account
+    // registry snapshot lists them or they are paired again; load them before
+    // any peer can dial or be accepted.
+    let restore_store = store.clone();
+    let restore_unconfirmed = run_blocking("restored device hold", move || {
+        restore_store.trust_restore_unconfirmed_keys()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("read restored devices awaiting the account registry: {e}"))?;
+    if !restore_unconfirmed.is_empty() {
+        tracing::warn!(target: "runtime",
+            "{} device(s) restored from a trust backup stay refused until the account's \
+             registry lists them or they are paired again",
+            restore_unconfirmed.len()
+        );
+    }
+    let roster = fed_module::roster::RosterAuthority::new();
+    roster.set_restore_unconfirmed(restore_unconfirmed);
     let (relay_control, relay_requests) = relay_control_channel();
     let relay_control = if profile.rendezvous.is_some() {
         Some(relay_control)
@@ -1061,7 +1080,7 @@ async fn run_module(
         connection_file: connection_file.clone(),
         own_module_id: module_id,
         store: Arc::clone(&store),
-        roster: fed_module::roster::RosterAuthority::new(),
+        roster,
         local_membership: fed_module::roster::LocalMembershipAuthority::new(),
         authority_domains,
         profile,

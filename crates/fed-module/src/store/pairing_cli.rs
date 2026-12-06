@@ -927,6 +927,10 @@ pub(super) fn roster_cli_compare_and_grant_tx(
         0
     };
     if changed == 1 {
+        // The person paired this device again, so a restore no longer holds it.
+        release_repaired_device_tx(transaction, peer_pubkey_hex).map_err(|error| {
+            StoreError::Backend(format!("release a re-paired restored device: {error}"))
+        })?;
         // A new pairing ceremony must agree on a hub again, even if it updated an
         // existing roster row instead of deleting it and firing its trigger.
         if row_present

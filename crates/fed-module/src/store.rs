@@ -468,6 +468,8 @@ const EPHEMERAL_TABLES: &[&str] = &[
     // An import replaces the pairings, so phones register their keys again.
     "consent_keys",
     "device_access_replays",
+    // Written fresh by the import itself after this table set is cleared.
+    "trust_restore_unconfirmed",
 ];
 const AUTHORITY_TABLES: &[&str] = &[
     "account_standing",

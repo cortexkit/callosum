@@ -1063,6 +1063,34 @@ Do not adopt the id that the refusal names when this computer is not the
 restore of the computer the backup came from. Peers that paired with that
 computer would then see this one under its name.
 
+### What a restore brings back
+
+A restore brings back the access settings exactly as they were in the backup:
+sharing switches, device-access choices and permission groups. A change you
+made after the backup, such as turning a switch off or narrowing a group, is
+not reapplied; check those settings after the restore. The only later changes
+the import reapplies are the retirements and unpairings recorded in
+`roster-retirements.jsonl` beside the target.
+
+### Restored devices wait for the account
+
+The account tells each computer about a removed device once, and the computer
+forgets the notice after acknowledging it. A store restored from an older
+backup therefore does not know about devices removed from the account since.
+So when the restored store is enrolled in an account, every device the import
+restored, of any type, is refused new connections until either:
+
+- the computer connects to the account and receives its signed list of the
+  account's devices, and that list includes the device, or
+- you pair the device again.
+
+A device missing from the account's list stays refused, across restarts. In
+health its tunnel shows `closed:restore_unconfirmed`, and the log names it once
+per daemon start. Phones and desktop apps that are not in the account's device
+list need to be paired again after a restore. A store with no account
+enrollment receives no such list and no removals, so its restored devices are
+not held.
+
 ## Local prefrontal integration
 
 The daemon catalog must register the prefrontal module as `prefrontal`.

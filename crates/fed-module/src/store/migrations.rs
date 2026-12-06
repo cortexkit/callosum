@@ -1785,4 +1785,18 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    // Devices a trust import restored that no signed account registry
+    // snapshot has listed since, and that have not been paired again. Each is
+    // refused new sessions until one of those happens, because a device the
+    // account removed after the backup would otherwise come back trusted.
+    // Written only by an import into an account-enrolled store.
+    Migration {
+        version: 88,
+        statements: "
+            CREATE TABLE IF NOT EXISTS trust_restore_unconfirmed (
+                peer_pubkey_hex TEXT PRIMARY KEY,
+                restored_at_ms INTEGER NOT NULL
+            );
+        ",
+    },
 ];

@@ -1041,6 +1041,9 @@ impl DialAttempt {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TurnGate {
     Tombstoned,
+    /// Restored by a trust import and not yet listed by a signed account
+    /// registry snapshot or paired again; refused new sessions.
+    RestoreUnconfirmed,
     Membership(PeerMembershipStatus),
 }
 
@@ -1783,6 +1786,9 @@ struct ConnectionManager {
     winning_transport: Option<CandidateSource>,
     has_connected_before: bool,
     withdrawn: bool,
+    /// The restored-device hold has been logged for this peer, so each
+    /// refused turn does not log it again.
+    restore_hold_logged: bool,
     relay_dials: tokio::task::JoinSet<Option<RawConnection>>,
     relay_pipes: HashMap<tokio::task::Id, String>,
     relay_cancel: CancellationToken,

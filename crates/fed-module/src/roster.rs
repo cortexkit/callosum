@@ -4,7 +4,7 @@
 //! the live trust decision so a pairing or revocation can take effect without
 //! rewriting that profile or restarting the daemon.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -435,6 +435,13 @@ pub struct RosterAuthority {
     entries_poison_logged: AtomicBool,
     reconnect: RwLock<ReconnectFreshness>,
     reconnect_poison_logged: AtomicBool,
+    /// Devices a trust import restored that no signed account registry
+    /// snapshot has listed since and that have not been paired again. They
+    /// are refused new sessions: a device the account removed after the
+    /// backup must not come back trusted. Mirrors the store's
+    /// `trust_restore_unconfirmed` table.
+    restore_unconfirmed: Mutex<HashSet<PublicKey>>,
+    restore_poison_logged: AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -548,6 +555,9 @@ impl RosterAuthority {
         entry: &RosterEntry,
         now_ms: u64,
     ) -> bool {
+        if self.restore_unconfirmed(peer) {
+            return false;
+        }
         if !org_session_admission_fresh(entry, now_ms) {
             return false;
         }
@@ -570,6 +580,38 @@ impl RosterAuthority {
             .iter()
             .map(|(peer, entry)| (*peer, entry.clone()))
             .collect()
+    }
+
+    /// Lock the restored-device hold. A poisoned lock may hide a half-applied
+    /// release, so its `true` makes every reader refuse.
+    fn lock_restore(&self) -> (MutexGuard<'_, HashSet<PublicKey>>, bool) {
+        match crate::lock_poison::lock_or_refuse(&self.restore_unconfirmed) {
+            Ok(keys) => (keys, false),
+            Err(poisoned) => {
+                note_poisoned_admission_lock(&self.restore_poison_logged, "restored device hold");
+                (poisoned.into_inner(), true)
+            }
+        }
+    }
+
+    /// Replace the restored-device hold with the store's current set.
+    pub fn set_restore_unconfirmed(&self, keys: HashSet<PublicKey>) {
+        *self.lock_restore().0 = keys;
+    }
+
+    /// Release devices a signed registry snapshot just listed.
+    pub fn release_restore_unconfirmed<'a>(&self, keys: impl IntoIterator<Item = &'a PublicKey>) {
+        let (mut held, _) = self.lock_restore();
+        for key in keys {
+            held.remove(key);
+        }
+    }
+
+    /// Whether `peer` was restored by a trust import and is still waiting for
+    /// the account registry to list it or for a new pairing.
+    pub fn restore_unconfirmed(&self, peer: PublicKey) -> bool {
+        let (held, poisoned) = self.lock_restore();
+        poisoned || held.contains(&peer)
     }
 }
 

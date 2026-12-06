@@ -697,6 +697,7 @@ impl ConnectionManager {
             winning_transport: None,
             has_connected_before: false,
             withdrawn: false,
+            restore_hold_logged: false,
             relay_dials: tokio::task::JoinSet::new(),
             relay_pipes: HashMap::new(),
             relay_cancel: CancellationToken::new(),
@@ -848,6 +849,34 @@ impl ConnectionManager {
                         self.peer().public_key,
                         &peer_name,
                         "closed:tombstoned",
+                    );
+                    tokio::select! {
+                        () = sleep(TOMBSTONED_BACKOFF) => {},
+                        Some(command) = self.runtime.control_rx.recv() => {
+                            self.apply_control(command, &mut active, &mut dormant).await;
+                        }
+                        () = self.runtime.shared.shutdown.cancelled() => {
+                            self.close_active_for_shutdown(active, dormant).await;
+                            return;
+                        }
+                    }
+                    continue;
+                }
+                TurnGate::RestoreUnconfirmed => {
+                    if !std::mem::replace(&mut self.restore_hold_logged, true) {
+                        tracing::warn!(target: "runtime",
+                            "peer {} was restored from a trust backup and stays refused until \
+                             the account's registry lists it or it is paired again",
+                            self.peer().public_key.fingerprint()
+                        );
+                    }
+                    self.cancel_pending_connections().await;
+                    self.close_active_for_roster(&mut active, &mut dormant)
+                        .await;
+                    self.runtime.shared.health.set_for_peer(
+                        self.peer().public_key,
+                        &peer_name,
+                        "closed:restore_unconfirmed",
                     );
                     tokio::select! {
                         () = sleep(TOMBSTONED_BACKOFF) => {},
@@ -1126,6 +1155,7 @@ impl ConnectionManager {
         let peer = self.peer().clone();
         let admission = Arc::clone(&self.runtime.admission);
         let origin = self.runtime.origin;
+        let roster = Arc::clone(&self.runtime.shared.roster);
         #[cfg(test)]
         count_manager_blocking_hop();
         // A failed lookup answers Tombstoned, the same fail-closed answer a
@@ -1133,6 +1163,8 @@ impl ConnectionManager {
         run_blocking("manager turn gate lookup", move || {
             if Self::is_tombstoned(&store, &peer, &admission) {
                 TurnGate::Tombstoned
+            } else if roster.restore_unconfirmed(peer.public_key) {
+                TurnGate::RestoreUnconfirmed
             } else {
                 TurnGate::Membership(PeerAdmission::membership_status_with_store(
                     &store, &peer, &admission, origin,

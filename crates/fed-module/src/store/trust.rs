@@ -1806,6 +1806,21 @@ pub(super) fn import_trust_document_with_clock(
         }
 
         rebuild_rdv_tombstone_summaries_conn(&transaction)?;
+        let imported_at = sql_seq(clock(), "trust import time")?;
+        // A device the account removed after the backup would come back
+        // trusted, because account removals are delivered once and this store
+        // has forgotten the ones it received. Every restored device therefore
+        // waits for a signed registry snapshot to list it, or for a new
+        // pairing. A store with no account enrollment gets no snapshot and no
+        // account removals, so it gets no hold.
+        if super::enrollment::account_binding(&transaction)?.is_some() {
+            transaction.execute(
+                "INSERT OR IGNORE INTO trust_restore_unconfirmed (peer_pubkey_hex, restored_at_ms)
+                 SELECT peer_pubkey_hex, ?1 FROM roster
+                 UNION SELECT public_key_hex, ?1 FROM paired_devices",
+                [imported_at],
+            )?;
+        }
         // Imported trust history is not a verified live account snapshot.
         transaction.execute("DELETE FROM rdv_registry_approval_keys", [])?;
         let ledger_epoch = uuid::Uuid::new_v4().to_string();
@@ -1825,7 +1840,7 @@ pub(super) fn import_trust_document_with_clock(
         transaction.execute(
             "INSERT INTO fed_migration_markers (name, applied_ms) VALUES (?1, ?2)
              ON CONFLICT(name) DO UPDATE SET applied_ms = excluded.applied_ms",
-            rusqlite::params![TRUST_IMPORT_MARKER, sql_seq(clock(), "trust import time")?],
+            rusqlite::params![TRUST_IMPORT_MARKER, imported_at],
         )?;
         transaction.commit()?;
         Ok((reapplied, retired_keys))
@@ -1907,5 +1922,68 @@ fn check_trust_tables_empty_conn(conn: &rusqlite::Connection) -> rusqlite::Resul
             already_holds_trust_error(table).to_string(),
         )),
         None => Ok(()),
+    }
+}
+
+/// Release restored devices a signed account registry snapshot lists, in the
+/// snapshot's own transaction. See `trust_restore_unconfirmed` in the
+/// migrations.
+pub(super) fn release_restored_devices_tx(
+    conn: &rusqlite::Connection,
+    listed: &[PublicKey],
+) -> rusqlite::Result<()> {
+    let mut release =
+        conn.prepare_cached("DELETE FROM trust_restore_unconfirmed WHERE peer_pubkey_hex = ?1")?;
+    for key in listed {
+        release.execute([key.to_hex()])?;
+    }
+    Ok(())
+}
+
+/// Release a restored device the person has just paired again, in the
+/// pairing's own transaction.
+pub(super) fn release_repaired_device_tx(
+    conn: &rusqlite::Connection,
+    peer_pubkey_hex: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM trust_restore_unconfirmed WHERE peer_pubkey_hex = ?1",
+        [peer_pubkey_hex],
+    )?;
+    Ok(())
+}
+
+impl FedStore {
+    /// Record `peer` as restored and unconfirmed, as an import into an
+    /// account-enrolled store does.
+    #[cfg(test)]
+    pub(crate) fn hold_restored_device_for_test(&self, peer: PublicKey) {
+        self.store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT OR IGNORE INTO trust_restore_unconfirmed (peer_pubkey_hex, restored_at_ms)
+                     VALUES (?1, 0)",
+                    [peer.to_hex()],
+                )
+            })
+            .unwrap();
+    }
+
+    /// Devices a trust import restored that no signed account registry
+    /// snapshot has listed since and that have not been paired again. A row
+    /// whose key does not parse names no device that could connect.
+    pub fn trust_restore_unconfirmed_keys(
+        &self,
+    ) -> Result<std::collections::HashSet<PublicKey>, StoreError> {
+        self.store.with_conn(|conn| {
+            let mut rows = conn.prepare("SELECT peer_pubkey_hex FROM trust_restore_unconfirmed")?;
+            let keys = rows
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(keys
+                .iter()
+                .filter_map(|key| PublicKey::from_hex(key).ok())
+                .collect())
+        })
     }
 }

@@ -203,6 +203,48 @@
             .unwrap());
         harness.cleanup();
     }
+    /// Once a registry snapshot is committed, the daemon's in-memory hold on
+    /// restored devices follows the store: a device the snapshot lists is
+    /// released at once, and one it omits stays refused new sessions.
+    #[cfg(test)]
+    #[tokio::test]
+    async fn a_committed_registry_snapshot_releases_listed_restored_devices() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
+        let peer = Arc::clone(&session.peer);
+        let shared = Arc::clone(&session.shared);
+        let omitted = DeviceKeypair::generate().unwrap().public();
+        for key in [peer.public_key, omitted] {
+            shared.store.hold_restored_device_for_test(key);
+        }
+        shared
+            .roster
+            .set_restore_unconfirmed(shared.store.trust_restore_unconfirmed_keys().unwrap());
+        // The roster row's content does not matter here; only the hold does.
+        let entry = RosterEntry::local(LocalTrust::Verified, 1);
+        let (control_tx, _control_rx) = mpsc::channel(1);
+        let snapshot_runtime = snapshot_runtime_for_test(
+            Arc::clone(&shared),
+            &peer,
+            Arc::clone(&harness.admission),
+            control_tx,
+        );
+        assert!(!shared
+            .roster
+            .org_session_admission_fresh(peer.public_key, &entry, unix_now_ms()));
+
+        assert!(
+            snapshot_runtime
+                .apply_registry_snapshot(&[snapshot_registry_row(peer.public_key)], 1)
+                .await
+        );
+        assert!(!shared.roster.restore_unconfirmed(peer.public_key));
+        assert!(shared.roster.restore_unconfirmed(omitted));
+        assert!(shared
+            .roster
+            .org_session_admission_fresh(peer.public_key, &entry, unix_now_ms()));
+        harness.cleanup();
+    }
     #[cfg(test)]
     #[tokio::test]
     async fn authoritative_snapshot_present_peer_keeps_serving_and_ledgers_mutation() {

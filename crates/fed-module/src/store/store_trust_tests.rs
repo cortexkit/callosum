@@ -926,3 +926,108 @@ fn a_torn_final_journal_line_is_dropped_and_cut_off_by_the_next_append() {
         std::fs::remove_dir_all(path).unwrap();
     }
 }
+
+/// Give a source store an account enrollment, the state that makes an
+/// import hold its restored devices.
+fn enroll_for_restore_hold(store: &FedStore) {
+    store
+        .set_enrollment_field("account_id", &serde_json::json!("account-restore"))
+        .unwrap();
+    store
+        .set_enrollment_field(
+            "account_signing_key",
+            &serde_json::json!(
+                fed_core::rdv::AccountSigningKeyPair::from_seed("restore-hold", [9; 32]).pin()
+            ),
+        )
+        .unwrap();
+}
+
+/// Account removals reach a computer once, so a store restored from an older
+/// backup has forgotten the ones it received since. Every device an import
+/// restores into an account-enrolled store is therefore held until a signed
+/// registry snapshot lists it or the person pairs it again; a snapshot that
+/// omits a device leaves it held.
+#[test]
+fn restored_devices_wait_for_the_account_registry_or_a_new_pairing() {
+    let source = temp_dir("restore-hold-source");
+    let store = FedStore::open(&descriptor(&source)).unwrap();
+    enroll_for_restore_hold(&store);
+    let [x, y, configured] = std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+    for peer in [x, y] {
+        store
+            .roster_commit(peer, RosterEntry::local(LocalTrust::Verified, 0))
+            .unwrap();
+    }
+    device_configuration_cli_write(&source.join("store.db"), |state| {
+        state.devices.push(PairedDevice {
+            public_key: configured,
+            name: "Configured".into(),
+            address: Some("configured.local:7841".into()),
+            bind_session: "fed-peer-configured".into(),
+            permission_group: None,
+        });
+        Ok(())
+    })
+    .unwrap();
+    drop(store);
+    let backup = export_trust_document(&source.join("store.db")).unwrap();
+
+    let target = temp_dir("restore-hold-target");
+    import_trust_document(&backup.bytes, &target, None).unwrap();
+    let restored = FedStore::open(&descriptor(&target)).unwrap();
+    assert_eq!(
+        restored.trust_restore_unconfirmed_keys().unwrap(),
+        std::collections::HashSet::from([x, y, configured]),
+        "every restored device row is held, whatever its class or roster state"
+    );
+
+    restored
+        .rdv_apply_authoritative_registry_snapshot(&[(y, &[], None, None, false)], 1)
+        .unwrap();
+    assert_eq!(
+        restored.trust_restore_unconfirmed_keys().unwrap(),
+        std::collections::HashSet::from([x, configured]),
+        "a signed snapshot releases only the devices it lists"
+    );
+
+    let current = restored.roster_entry(x).unwrap().unwrap();
+    assert!(roster_cli_compare_and_grant(
+        &target.join("store.db"),
+        &x.to_hex(),
+        None,
+        current.roster_version,
+    )
+    .unwrap());
+    assert_eq!(
+        restored.trust_restore_unconfirmed_keys().unwrap(),
+        std::collections::HashSet::from([configured]),
+        "pairing a device again releases it"
+    );
+    drop(restored);
+    for path in [source, target] {
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+/// A store with no account enrollment receives no registry snapshot and no
+/// account removals, so an import into it holds nothing.
+#[test]
+fn an_import_without_account_enrollment_holds_no_device() {
+    let source = temp_dir("restore-hold-unenrolled-source");
+    let store = FedStore::open(&descriptor(&source)).unwrap();
+    let peer = DeviceKeypair::generate().unwrap().public();
+    store
+        .roster_commit(peer, RosterEntry::local(LocalTrust::Verified, 0))
+        .unwrap();
+    drop(store);
+    let backup = export_trust_document(&source.join("store.db")).unwrap();
+    let target = temp_dir("restore-hold-unenrolled-target");
+    import_trust_document(&backup.bytes, &target, None).unwrap();
+    let restored = FedStore::open(&descriptor(&target)).unwrap();
+    assert!(restored.trust_restore_unconfirmed_keys().unwrap().is_empty());
+    drop(restored);
+    for path in [source, target] {
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}

@@ -2846,6 +2846,11 @@ impl RendezvousRuntime {
             if !persisted {
                 return (false, Vec::new(), _lifecycle, standing_changed);
             }
+            // The committed snapshot released every restored device it lists;
+            // on a read error the hold stays, which only refuses longer.
+            if let Ok(restored) = store.trust_restore_unconfirmed_keys() {
+                runtime.shared.roster.set_restore_unconfirmed(restored);
+            }
             {
                 let mut previous = runtime.registry_rows.lock().unwrap_or_else(|p| p.into_inner());
                 for key in &retained {
@@ -4360,6 +4365,9 @@ impl RendezvousRuntime {
         let refreshed = run_supervised_blocking(&self.shared, "roster batch refresh", move || {
             let loaded = runtime.shared.roster.entries();
             let entries = runtime.shared.store.roster_entries()?;
+            // A pairing made by another process releases a restored device.
+            let restored = runtime.shared.store.trust_restore_unconfirmed_keys()?;
+            runtime.shared.roster.set_restore_unconfirmed(restored);
             let durable_pubkeys = entries
                 .iter()
                 .map(|(pubkey, _)| *pubkey)
