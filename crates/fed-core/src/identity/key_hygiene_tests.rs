@@ -220,6 +220,24 @@ fn assert_refused_as_not_regular<T: fmt::Debug>(result: Result<T, IdentityError>
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn key_file_mode_refusal_reports_special_bits() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = test_dir("special-mode");
+    let path = dir.join("device.key");
+    let key = DeviceKeypair::generate().unwrap();
+    key.save(&path).unwrap();
+    assert_eq!(DeviceKeypair::load(&path).unwrap().public(), key.public());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o1600)).unwrap();
+    let result = DeviceKeypair::load(&path);
+    fs::remove_dir_all(dir).unwrap();
+    let error = result.unwrap_err();
+    assert_eq!(error, IdentityError::KeyFilePermissions { mode: 0o1600 });
+    assert!(error.to_string().contains("1600"));
+}
+
 /// A symlink to a valid 0600 key passes a mode check that follows links, so
 /// the link itself must be refused. The real files are the controls.
 #[cfg(unix)]

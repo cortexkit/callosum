@@ -774,7 +774,7 @@ fn read_key_file(path: &Path) -> Result<Zeroizing<String>, IdentityError> {
         if !opened.is_file() || (opened.dev(), opened.ino()) != (entry.dev(), entry.ino()) {
             return Err(not_regular());
         }
-        let mode = opened.permissions().mode() & 0o777;
+        let mode = opened.permissions().mode() & 0o7777;
         if mode != 0o600 {
             return Err(IdentityError::KeyFilePermissions { mode });
         }
