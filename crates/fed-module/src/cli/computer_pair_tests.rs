@@ -104,7 +104,7 @@ async fn hub_cli_uses_direct_inventory_and_resolves_fingerprints_before_names() 
         serde_json::json!({"clear": true})
     );
     assert_eq!(
-        hub_show(&hub_command(&ops, "show", None).await.unwrap()),
+        hub_show(&hub_command(&ops, "show", None).await.unwrap().value),
         (serde_json::json!({"hub": null}), vec![])
     );
     let ambiguous = FakeOps::new(vec![]).with_devices(serde_json::json!([
@@ -150,6 +150,30 @@ fn hub_conflict_does_not_suggest_setting_an_ineligible_hub() {
         lines[1],
         "To switch this computer, pair with Workshop first."
     );
+}
+
+#[tokio::test]
+async fn hub_edits_report_the_resulting_state_instead_of_an_empty_ack() {
+    let fingerprint = "11".repeat(16);
+    let ops = FakeOps::new(vec![]).with_devices(serde_json::json!([
+        {"name": "build", "fingerprint": fingerprint, "trust": "verified", "device_class": "computer"},
+    ]));
+    for (action, wanted, expected) in [
+        ("set", Some(fingerprint.as_str()), "The hub is now build."),
+        ("set", Some("self"), "The hub is now this computer."),
+        ("clear", None, "No hub is chosen now."),
+    ] {
+        let mut output = Vec::new();
+        run_hub_with_ops(&ops, action, wanted, false, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8(output).unwrap().trim_end(), expected);
+        let mut output = Vec::new();
+        run_hub_with_ops(&ops, action, wanted, true, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(String::from_utf8(output).unwrap().trim_end(), "{}");
+    }
 }
 
 #[tokio::test]

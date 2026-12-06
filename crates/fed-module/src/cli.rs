@@ -105,10 +105,10 @@ fn run(mut args: Vec<OsString>) -> Result<(), CliError> {
             help.command()
         ))));
     }
-    dispatch(&args).map_err(|error| help.hint(error))
+    dispatch(&args, json).map_err(|error| help.hint(error))
 }
 
-fn dispatch(args: &[OsString]) -> Result<(), CliError> {
+fn dispatch(args: &[OsString], json: bool) -> Result<(), CliError> {
     let (command, args) = args
         .split_first()
         .ok_or_else(|| missing_argument("command"))?;
@@ -131,7 +131,7 @@ fn dispatch(args: &[OsString]) -> Result<(), CliError> {
         "remote-pair" => remote_pair_ops::run(args),
         "vault-hold" => remote_pair_ops::run_vault_hold(args),
         "share" => computer_pair::run_share(args),
-        "hub" => computer_pair::run_hub(args),
+        "hub" => computer_pair::run_hub(args, json),
         "join" => join::run(args),
         "roster" => cmd_roster(args),
         "trust" => cmd_trust(args),

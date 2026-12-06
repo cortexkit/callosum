@@ -562,20 +562,33 @@ pub(super) fn resolve_device<'a>(
     Ok(device)
 }
 
-pub(crate) async fn hub_command(
+#[derive(Debug)]
+struct HubReply {
+    value: Value,
+    state: Option<String>,
+}
+
+async fn hub_command(
     ops: &impl PairOps,
     action: &str,
     wanted: Option<&str>,
-) -> Result<Value, CliError> {
-    let params = match (action, wanted) {
+) -> Result<HubReply, CliError> {
+    let (params, state) = match (action, wanted) {
         ("show", None) => {
-            return ops
+            let value = ops
                 .call("callosum.devices_read", serde_json::json!({}))
                 .await
-                .map_err(ops_error);
+                .map_err(ops_error)?;
+            return Ok(HubReply { value, state: None });
         }
-        ("clear", None) => serde_json::json!({"clear": true}),
-        ("set", Some("self")) => serde_json::json!({"self": true}),
+        ("clear", None) => (
+            serde_json::json!({"clear": true}),
+            "No hub is chosen now.".to_owned(),
+        ),
+        ("set", Some("self")) => (
+            serde_json::json!({"self": true}),
+            "The hub is now this computer.".to_owned(),
+        ),
         ("set", Some(wanted)) => {
             let inventory = ops
                 .call("callosum.devices_read", serde_json::json!({}))
@@ -591,7 +604,12 @@ pub(crate) async fn hub_command(
                 return Err(CliError::usage("hub must be a paired computer"));
             }
             let device = resolve_device(&devices, wanted, "paired computer")?;
-            serde_json::json!({"fingerprint": device["fingerprint"]})
+            let name = fed_core::pairing::display_safe(device["name"].as_str().unwrap_or(wanted));
+            let label = if name.is_empty() { wanted } else { &name };
+            (
+                serde_json::json!({"fingerprint": device["fingerprint"]}),
+                format!("The hub is now {label}."),
+            )
         }
         _ => {
             return Err(CliError::usage(
@@ -599,9 +617,14 @@ pub(crate) async fn hub_command(
             ))
         }
     };
-    ops.call("callosum.hub_set", params)
+    let value = ops
+        .call("callosum.hub_set", params)
         .await
-        .map_err(ops_error)
+        .map_err(ops_error)?;
+    Ok(HubReply {
+        value,
+        state: Some(state),
+    })
 }
 
 fn eligible_hub(device: &Value) -> bool {
@@ -688,7 +711,7 @@ fn hub_show(inventory: &Value) -> (Value, Vec<String>) {
     (serde_json::json!({"hub": inventory["hub"]}), lines)
 }
 
-pub(super) fn run_hub(args: &[OsString]) -> Result<(), CliError> {
+pub(super) fn run_hub(args: &[OsString], json: bool) -> Result<(), CliError> {
     let action = string_arg(required_argument(args.first(), "action")?, "hub action")?;
     let wanted = match action.as_str() {
         "show" | "clear" => {
@@ -717,29 +740,42 @@ pub(super) fn run_hub(args: &[OsString]) -> Result<(), CliError> {
                 format!("could not reach the subc daemon: {error}"),
             )
         })?;
-        let reply = hub_command(
+        run_hub_with_ops(
             &DaemonOps {
                 consumer: consumer.into(),
             },
             &action,
             wanted.as_deref(),
+            json,
+            io::stdout().lock(),
         )
-        .await?;
-        let reply = if action == "show" {
-            let (reply, lines) = hub_show(&reply);
-            for line in lines {
-                eprintln!("{line}");
-            }
-            reply
-        } else {
-            reply
-        };
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&reply).expect("hub reply")
-        );
-        Ok(())
+        .await
     })
+}
+
+async fn run_hub_with_ops(
+    ops: &impl PairOps,
+    action: &str,
+    wanted: Option<&str>,
+    json: bool,
+    mut output: impl Write,
+) -> Result<(), CliError> {
+    let reply = hub_command(ops, action, wanted).await?;
+    let shown = if let Some(state) = reply.state {
+        if json {
+            serde_json::to_string_pretty(&reply.value).expect("hub edit reply")
+        } else {
+            state
+        }
+    } else {
+        let (reply, lines) = hub_show(&reply.value);
+        for line in lines {
+            eprintln!("{line}");
+        }
+        serde_json::to_string_pretty(&reply).expect("hub inventory reply")
+    };
+    writeln!(output, "{shown}")
+        .map_err(|error| CliError::new(EXIT_FAILURE, format!("output failed: {error}")))
 }
 
 pub(super) fn run_share(args: &[OsString]) -> Result<(), CliError> {

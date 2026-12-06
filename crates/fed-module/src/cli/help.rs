@@ -37,7 +37,11 @@ impl Help {
         println!("usage: {}{}", self.command(), self.body);
         println!("\n  --help, -h              Show this help.");
         if self.supports_json() {
-            println!("  --json                  Print JSON (already the default).");
+            if matches!(self.path, "hub set" | "hub clear") {
+                println!("  --json                  Print the daemon's reply as JSON.");
+            } else {
+                println!("  --json                  Print JSON (already the default).");
+            }
         }
     }
 
