@@ -271,6 +271,7 @@
         modules: Vec<fed_core::catalog::LocalModule>,
     ) -> LocalCatalog {
         LocalCatalog {
+            outbound_projection_revision: None,
             phone_declarations: Default::default(),
             operation_metadata: Default::default(),
             sharing: Default::default(),
@@ -1432,7 +1433,7 @@
     async fn sender_catalog_changed_key_rebuilds_and_sends() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
-        let modules = vec![sender_local_module(
+        let mut modules = vec![sender_local_module(
             "remote".to_string(),
             vec!["mutate".to_string()],
             Vec::new(),
@@ -1443,6 +1444,7 @@
             .send_snapshot(&sender_local_catalog(1, modules.clone()), &mut last_sent)
             .await;
         let (first_generation, _) = catalog_frame(harness.next_peer_catalog_frame().await);
+        modules[0].module_version = "2".into();
         session
             .send_snapshot(&sender_local_catalog(2, modules), &mut last_sent)
             .await;
@@ -1452,6 +1454,44 @@
         assert!(second_generation > first_generation);
         harness.cleanup();
     }
+    #[cfg(test)]
+    #[tokio::test]
+    async fn round_18_daemon_only_catalog_generation_does_not_send_a_snapshot() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (session, _events, _, _) = harness.peer_session(None, None);
+        let mut modules = vec![sender_local_module(
+            "remote".into(), vec!["mutate".into()], Vec::new(),
+        )];
+        let mut last_sent = None;
+        let catalog = || session.shared.catalog_tx.borrow().as_ref().unwrap().as_ref().unwrap().clone();
+        publish_catalog_if_changed(&session.shared, sender_local_catalog(1, modules.clone()))
+            .await.unwrap();
+        session.send_snapshot(&catalog(), &mut last_sent).await;
+        let (first, _) = catalog_frame(harness.next_peer_catalog_frame().await);
+
+        publish_catalog_if_changed(&session.shared, sender_local_catalog(2, modules.clone()))
+            .await.unwrap();
+        assert_eq!(catalog().generation, 2, "the local readers still see the daemon change");
+        session.send_snapshot(&catalog(), &mut last_sent).await;
+        assert_eq!(session.snapshot_send_attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(session.snapshot_build_attempts.load(Ordering::Relaxed), 1);
+
+        modules.push(sender_local_module("not-exposed".into(), vec!["read".into()], Vec::new()));
+        publish_catalog_if_changed(&session.shared, sender_local_catalog(3, modules.clone()))
+            .await.unwrap();
+        session.send_snapshot(&catalog(), &mut last_sent).await;
+        assert_eq!(session.snapshot_send_attempts.load(Ordering::Relaxed), 1);
+
+        modules[0].module_version = "2".into();
+        publish_catalog_if_changed(&session.shared, sender_local_catalog(4, modules))
+            .await.unwrap();
+        session.send_snapshot(&catalog(), &mut last_sent).await;
+        let (second, body) = catalog_frame(harness.next_peer_catalog_frame().await);
+        assert_eq!(second, first + 1);
+        assert_eq!(body["modules"][0]["module_version"], "2");
+        harness.cleanup();
+    }
+
     #[cfg(test)]
     #[tokio::test]
     async fn sender_catalog_suppression_logs_only_enter_and_leave_edges() {

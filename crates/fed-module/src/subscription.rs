@@ -3139,6 +3139,7 @@ mod tests {
 
     fn catalog(modules: Vec<LocalModule>) -> CatalogWatchValue {
         Some(Ok(Arc::new(LocalCatalog {
+            outbound_projection_revision: None,
             sharing: Default::default(),
             phone_declarations: Default::default(),
             operation_metadata: Default::default(),

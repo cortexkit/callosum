@@ -50,6 +50,7 @@ fn framed_body(head: &[u8], payload: &[u8]) -> Vec<u8> {
 /// bytes and `plain` declares none.
 fn upload_catalog(kind: WireOpKind, limit: u64) -> LocalCatalog {
     LocalCatalog {
+        outbound_projection_revision: None,
         phone_declarations: Default::default(),
         operation_metadata: Default::default(),
             sharing: Default::default(),

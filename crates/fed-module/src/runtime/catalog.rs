@@ -88,8 +88,26 @@ impl Shared {
 
 pub(super) async fn publish_catalog_if_changed(
     shared: &Shared,
-    local: LocalCatalog,
+    mut local: LocalCatalog,
 ) -> Result<(), String> {
+    // The daemon generation also advances for remote re-exports registered
+    // under the fed: prefix. Those entries are not part of the WAN projection.
+    local
+        .modules
+        .sort_unstable_by(|a, b| a.module_id.cmp(&b.module_id));
+    local.outbound_projection_revision = Some(match shared.catalog_tx.borrow().as_ref() {
+        Some(Ok(current)) => {
+            let revision = current
+                .outbound_projection_revision
+                .unwrap_or(current.generation);
+            if current.modules == local.modules {
+                revision
+            } else {
+                revision.wrapping_add(1)
+            }
+        }
+        _ => 0,
+    });
     let catalog_changed = !matches!(
         &*shared.catalog_tx.borrow(),
         Some(Ok(current)) if current.generation == local.generation

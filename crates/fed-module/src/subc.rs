@@ -179,6 +179,8 @@ struct ScriptedCatalog {
 #[derive(Debug, Clone)]
 pub struct LocalCatalog {
     pub generation: u64,
+    /// Assigned by the hub, independently of the daemon registry generation.
+    pub outbound_projection_revision: Option<u64>,
     pub modules: Vec<LocalModule>,
     pub sharing: crate::sharing::Declarations,
     /// Effective declarations paired with the registration they authorize.
@@ -717,6 +719,7 @@ impl CatalogClient {
             .collect();
         Ok(LocalCatalog {
             generation,
+            outbound_projection_revision: None,
             modules,
             sharing,
             phone_declarations,

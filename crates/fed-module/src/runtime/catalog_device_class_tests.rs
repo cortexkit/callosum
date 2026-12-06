@@ -408,11 +408,12 @@ async fn phone_declaration_catalog_is_release_phone_only_and_narrows_live() {
         .unwrap()
         .clone();
     assert_eq!(published.phone_declarations, local.phone_declarations);
+    let sends = session.snapshot_send_attempts.load(Ordering::Relaxed);
     session.send_snapshot(&published, &mut last_sent).await;
-    let after_body = harness.next_peer_catalog_frame().await.body;
     assert_eq!(
-        before_body, after_body,
-        "an unproven phone still sees just its expose profile"
+        session.snapshot_send_attempts.load(Ordering::Relaxed),
+        sends,
+        "the unproven phone's profile-only catalog must not be sent again"
     );
     assert_eq!(
         before_exposure,

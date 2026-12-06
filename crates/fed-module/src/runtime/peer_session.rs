@@ -704,6 +704,13 @@ pub(crate) fn device_class_identity(
 /// `PeerSession::sent_catalog_key`.
 pub(super) type SentCatalogKey = ((u64, u64, u64), bool, bool, bool, bool);
 
+pub(super) struct SentCatalog {
+    key: SentCatalogKey,
+    authority_generation: u64,
+    projection: [u8; 32],
+    suppressed: bool,
+}
+
 pub(super) fn peer_bind_identity(
     peer: &Peer,
     admission: Arc<PeerAdmission>,
@@ -967,7 +974,7 @@ impl PeerSession {
 
         // A newly established peer reads the retained value explicitly because
         // watch::Receiver::changed does not report values published before subscribe.
-        let mut last_sent_catalog: Option<SentCatalogKey> = None;
+        let mut last_sent_catalog: Option<SentCatalog> = None;
         let initial_catalog = catalog_rx.borrow_and_update().clone();
         if let Some(reason) = self
             .handle_catalog_value(initial_catalog, &mut last_sent_catalog)
@@ -1780,7 +1787,7 @@ impl PeerSession {
     async fn handle_catalog_value(
         &self,
         catalog: CatalogWatchValue,
-        last_sent_catalog: &mut Option<SentCatalogKey>,
+        last_sent_catalog: &mut Option<SentCatalog>,
     ) -> Option<CloseReason> {
         match catalog {
             Some(Ok(local)) => {
@@ -1819,9 +1826,9 @@ impl PeerSession {
 
     /// Build and send a peer-filtered catalog snapshot. The wire generation is
     /// the per-peer counter carried in the snapshot frame, minted independently
-    /// by `next_catalog_generation()`. The daemon generation (`local.generation`)
-    /// is the local catalog version from which the snapshot body is built.
-    /// A failed send does not advance the remembered daemon generation in
+    /// by `next_catalog_generation()`. The hub's projection revision changes
+    /// only when the projected local modules change, not for every daemon event.
+    /// A failed send does not advance the remembered revision in
     /// `last_sent_catalog`, so the periodic tick retries it. A snapshot over a
     /// Class-A cap, including the catalog body-byte cap, is never sent: the
     /// empty snapshot goes in its place, and the sent key then stops rebuilds
@@ -1829,7 +1836,7 @@ impl PeerSession {
     pub(super) async fn send_snapshot(
         &self,
         local: &LocalCatalog,
-        last_sent_catalog: &mut Option<SentCatalogKey>,
+        last_sent_catalog: &mut Option<SentCatalog>,
     ) {
         while self.send_snapshot_once(local, last_sent_catalog).await {}
         // The store work inside a pass runs on the blocking pool, so a test
@@ -1843,18 +1850,17 @@ impl PeerSession {
     async fn send_snapshot_once(
         &self,
         local: &LocalCatalog,
-        last_sent_catalog: &mut Option<SentCatalogKey>,
+        last_sent_catalog: &mut Option<SentCatalog>,
     ) -> bool {
         let authority = self.link.admission.authority_snapshot();
-        let catalog_key = self.sent_catalog_key(&authority, local.generation).await;
-        if last_sent_catalog.is_some_and(|sent_key| sent_key == catalog_key) {
-            // This is the sole snapshot deduplication point. The catalog daemon
-            // mints a fresh generation for every catalog change; `suppressed` is
-            // determined only by the peer-filtered snapshot, whose remaining
-            // inputs are immutable session data or authority fields that advance
-            // the trust or capability epoch. An unchanged key therefore has the same
-            // suppression verdict, so skipping its computation is safe. If the
-            // daemon generation contract weakens, this check has no fallback.
+        let revision = local
+            .outbound_projection_revision
+            .unwrap_or(local.generation);
+        let catalog_key = self.sent_catalog_key(&authority, revision).await;
+        if last_sent_catalog
+            .as_ref()
+            .is_some_and(|sent| sent.key == catalog_key)
+        {
             return false;
         }
         #[cfg(test)]
@@ -2023,6 +2029,32 @@ impl PeerSession {
         } else {
             full_body
         };
+        use sha2::{Digest, Sha256};
+        let projection = Sha256::digest(&body).into();
+        let sent = SentCatalog {
+            key: catalog_key,
+            authority_generation: authority.authority_generation,
+            projection,
+            suppressed,
+        };
+        // A projected module can change without altering this peer's exposed
+        // subset. Remember the new input key without minting a wire generation.
+        // An independent roster or trust change still publishes its snapshot.
+        if last_sent_catalog.as_ref().is_some_and(|last| {
+            last.authority_generation == sent.authority_generation
+                && last.projection == projection
+                && last.suppressed == suppressed
+        }) {
+            if self
+                .sent_catalog_key(&self.link.admission.authority_snapshot(), revision)
+                .await
+                != catalog_key
+            {
+                return true;
+            }
+            *last_sent_catalog = Some(sent);
+            return false;
+        }
         let store = Arc::clone(&self.shared.store);
         #[cfg(test)]
         let before_mint = self.before_snapshot_mint.lock().unwrap().take();
@@ -2047,7 +2079,7 @@ impl PeerSession {
         // exposure changes. Rebuild before publishing a body captured under the
         // older authority; its notification may arrive while this task is busy.
         if self
-            .sent_catalog_key(&self.link.admission.authority_snapshot(), local.generation)
+            .sent_catalog_key(&self.link.admission.authority_snapshot(), revision)
             .await
             != catalog_key
         {
@@ -2060,9 +2092,9 @@ impl PeerSession {
             })
             .await
         {
-            *last_sent_catalog = Some(catalog_key);
+            *last_sent_catalog = Some(sent);
         }
-        self.sent_catalog_key(&self.link.admission.authority_snapshot(), local.generation)
+        self.sent_catalog_key(&self.link.admission.authority_snapshot(), revision)
             .await
             != catalog_key
     }

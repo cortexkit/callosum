@@ -1200,6 +1200,7 @@ fn test_constructor_catalog() -> crate::subc::LocalCatalog {
         }),
     };
     crate::subc::LocalCatalog {
+        outbound_projection_revision: None,
         sharing: Default::default(),
         phone_declarations: Default::default(),
         operation_metadata: Default::default(),
@@ -5706,6 +5707,7 @@ mod tests {
 
     fn tool_catalog(generation: u64, execution_mode: WireExecutionMode) -> LocalCatalog {
         LocalCatalog {
+            outbound_projection_revision: None,
             sharing: Default::default(),
             phone_declarations: Default::default(),
             operation_metadata: Default::default(),
@@ -5731,6 +5733,7 @@ mod tests {
 
     fn management_catalog(generation: u64, kind: WireOpKind) -> LocalCatalog {
         LocalCatalog {
+            outbound_projection_revision: None,
             sharing: Default::default(),
             phone_declarations: Default::default(),
             operation_metadata: Default::default(),

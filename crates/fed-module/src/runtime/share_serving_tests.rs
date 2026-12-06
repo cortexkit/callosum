@@ -64,6 +64,7 @@ fn context_for_module(
         before_hello: Arc::new(StdMutex::new(None)),
     };
     context.shared.catalog_tx.send_replace(Some(Ok(Arc::new(LocalCatalog {
+        outbound_projection_revision: None,
         sharing: Default::default(), phone_declarations: Default::default(), operation_metadata: Default::default(), generation: 1, modules: Vec::new(),
     }))));
     (context, session, events, dispatch)
@@ -1268,6 +1269,7 @@ async fn audit_app_dormant_partition_must_not_close_share_session() {
     } = dormant_relay_test_manager("audit-share-dormant");
     let context = manager.preparation_context();
     context.shared.catalog_tx.send_replace(Some(Ok(Arc::new(LocalCatalog {
+        outbound_projection_revision: None,
         sharing: Default::default(), phone_declarations: Default::default(), operation_metadata: Default::default(), generation: 1, modules: Vec::new(),
     }))));
     let mut phone = Phone::open(&context, &peer_key, false, Some("share")).await;
@@ -1513,6 +1515,7 @@ async fn share_close_path_settles_admitted_call(path: ShareClosePath, expected: 
     let gate = shared.dispatch.gate_dispatches();
     let context = manager.preparation_context();
     context.shared.catalog_tx.send_replace(Some(Ok(Arc::new(LocalCatalog {
+        outbound_projection_revision: None,
         sharing: Default::default(), phone_declarations: Default::default(), operation_metadata: Default::default(), generation: 1, modules: Vec::new(),
     }))));
     let mut phone = Phone::open(&context, &peer_key, false, Some("share")).await;
@@ -1907,6 +1910,7 @@ async fn share_static_peer_snapshot_loss_is_not_peer_removal() {
     } = dormant_relay_test_manager("share-static-snapshot");
     let context = manager.preparation_context();
     context.shared.catalog_tx.send_replace(Some(Ok(Arc::new(LocalCatalog {
+        outbound_projection_revision: None,
         sharing: Default::default(), phone_declarations: Default::default(), operation_metadata: Default::default(), generation: 1, modules: Vec::new(),
     }))));
     let mut phone = Phone::open(&context, &peer_key, false, Some("share")).await;
@@ -1936,6 +1940,7 @@ fn share_v2_catalog(context: &SessionPreparation, limit: Option<u64>) {
 
 fn share_v2_catalog_for_module(context: &SessionPreparation, module: &str, limit: Option<u64>) {
     context.shared.catalog_tx.send_replace(Some(Ok(Arc::new(LocalCatalog {
+        outbound_projection_revision: None,
         sharing: Default::default(), phone_declarations: Default::default(), operation_metadata: Default::default(), generation: 2,
         modules: vec![fed_core::catalog::LocalModule {
             module_id: module.into(), module_version: "1.0.0".into(),

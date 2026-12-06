@@ -493,6 +493,7 @@ fn an_orphan_fence_survives_restart_before_admission_opens() {
 #[cfg(test)]
 fn local_catalog(generation: u64) -> LocalCatalog {
     LocalCatalog {
+        outbound_projection_revision: None,
         phone_declarations: Default::default(),
         operation_metadata: Default::default(),
         sharing: Default::default(),

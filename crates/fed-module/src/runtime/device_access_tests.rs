@@ -51,6 +51,7 @@ impl Fixture {
     fn install(&self, new_requirement: bool) {
         use fed_core::catalog::{LocalModule, LocalTool, WireConcurrency};
         let mut local = LocalCatalog {
+            outbound_projection_revision: None,
             generation: 1,
             sharing: Default::default(),
             phone_declarations: Default::default(),

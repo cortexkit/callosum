@@ -1045,6 +1045,7 @@
     #[cfg(test)]
     fn install_mutating_test_catalog(session: &PeerSession) {
         let catalog = LocalCatalog {
+            outbound_projection_revision: None,
             phone_declarations: Default::default(),
             operation_metadata: Default::default(),
             sharing: Default::default(),

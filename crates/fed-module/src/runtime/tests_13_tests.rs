@@ -372,6 +372,7 @@
         harness.admission = Arc::clone(&admission);
         let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
         let local = LocalCatalog {
+            outbound_projection_revision: None,
             phone_declarations: Default::default(),
             operation_metadata: Default::default(),
             sharing: Default::default(),

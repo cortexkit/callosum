@@ -342,6 +342,7 @@ mod relay_manager_progress {
         shared
             .catalog_tx
             .send_replace(Some(Ok(Arc::new(LocalCatalog {
+                outbound_projection_revision: None,
                 phone_declarations: Default::default(),
                 operation_metadata: Default::default(),
             sharing: Default::default(),

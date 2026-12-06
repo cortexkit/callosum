@@ -139,7 +139,7 @@ pub struct RemoteTool {
 
 /// What the serving side knows about one local module when building a
 /// snapshot. The caller (fed-module) assembles these from its subc catalog.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LocalModule {
     pub module_id: String,
     pub module_version: String,
@@ -201,7 +201,7 @@ impl LocalModule {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LocalTool {
     pub name: String,
     pub description: Option<String>,

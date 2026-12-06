@@ -352,6 +352,7 @@ pub(crate) mod fixture {
             let profile = Profile::parse(&profile_raw, keypair.public()).unwrap();
             let catalog_tx = new_catalog_watch();
             catalog_tx.send_replace(Some(Ok(Arc::new(crate::subc::LocalCatalog {
+                outbound_projection_revision: None,
                 sharing: Default::default(),
                 phone_declarations: Default::default(),
                 operation_metadata: Default::default(),
