@@ -2150,13 +2150,12 @@ The seven §3.10 C↔T control types are protocol violations outside a feature-n
 
 ## 13. Profile (the configuration this protocol reads)
 
-Profiles are plain JSON files, parsed under the §5.0 strict-JSON rules. `ck callosum` is a convenience and validation layer, not a second config format; hand-authored files remain valid if they satisfy this section. The parser, `crates/fed-core/src/profile.rs`, is the authoritative schema. Unknown top-level and per-peer fields are ignored, so a newer profile still loads; unknown keys inside `remote_pairing` are a load error.
+Profiles are plain JSON files, parsed under the §5.0 strict-JSON rules. `ck callosum` is a convenience and validation layer, not a second config format; hand-authored files remain valid if they satisfy this section. The parser, `crates/fed-core/src/profile.rs`, is the authoritative schema. Unknown top-level and per-peer fields are ignored, so a newer profile still loads; unknown keys inside `remote_pairing` are a load error. Some settings that earlier profiles carried now live elsewhere: the per-peer link limits come from Connected Devices' settings (below), and `device_key_path` and the rendezvous `account` and `device_token_path` fields are no longer profile fields. Only the one-time import of an old settings file reads those three; the parser ignores them like any unknown field.
 
 Top-level fields:
 
 | field | type | default | constraint / meaning |
 |---|---|---|---|
-| `device_key_path` | string | required | JSON key file `{private_key_hex, public_key_hex, ed25519_private_hex?}` (the optional Ed25519 seed is rdv-wire §2.1's companion signing key); MUST be mode `0600`; the private keys stay on this device and are never sent to a peer |
 | `listen_addr` | string | absent | omit on a dial-only node |
 | `mdns_advertise` | bool | `true` | whether this device advertises itself over mDNS on the local network |
 | `wan_port_mapping` | bool | `true` | whether this device requests a WAN port mapping |
@@ -2167,7 +2166,7 @@ Top-level fields:
 | `remote_pairing` | object | absent | `{"profiles": {"phone"?: <name>, "app"?: <name>}}`: the exposure profile a phone or desktop app paired by remote pairing (§3.10) starts with. Each name MUST exist in `expose_profiles`; an `app` profile is also subject to the consumed-service rule below. Unknown keys and an explicit `null` are load errors |
 | `peers` | array<peer> | `[]` | zero or more pinned peers |
 
-The `rendezvous` object (rdv-wire) has these fields: `account` (bool, MUST be `true` when the object is present); `control_url` (non-empty; scheme `wss`, or `ws` only for localhost or a literal loopback address; no userinfo, query or fragment; no path, or exactly `/v1/ws`); `relay_base_url` (non-empty; scheme `wss`, or `ws` only with `allow_insecure_relay`; no userinfo, query or fragment); `allow_insecure_relay` and `allow_insecure_enrollment` (bool, default `false`); and `device_token_path` (non-empty string).
+The `rendezvous` object (rdv-wire) has these fields: `control_url` (non-empty; scheme `wss`, or `ws` only for localhost or a literal loopback address; no userinfo, query or fragment; no path, or exactly `/v1/ws`); `relay_base_url` (non-empty; scheme `wss`, or `ws` only with `allow_insecure_relay`; no userinfo, query or fragment); and `allow_insecure_relay` and `allow_insecure_enrollment` (bool, default `false`).
 
 An exposure profile is an object with:
 - `expose` (required array): each entry is `{module, tool}` or `{module, operation}`, with exactly one axis per entry. Duplicate `(module, axis, name)` entries are invalid, and both fields are validated against the §7.1 identifier rules. An empty list exposes nothing.
@@ -2184,30 +2183,35 @@ Per-peer fields:
 | `address` | string | absent | omit if that peer dials us |
 | `expose_profile` | string | absent | names an entry of `expose_profiles`, which supplies this peer's exposure and share operations; absent means deny-all. An unknown name, `null` or a non-string is a load error |
 | `bind_identity` | object | required | `session` is a required non-empty string; legacy `project_root` is accepted but ignored, and new pairing entries omit it; `harness` is forbidden in the profile and callosum-stamped from the live roster class (§8.4) |
-| `max_body_bytes` | integer | `16777216` | range `[4096, 4294967295]` |
-| `max_in_flight` | integer | `64` | range `[1, 4096]` |
-| `max_subscriptions` | integer | `16` | range `[1, 64]`, a value outside it fails the profile load; this side's cap on the peer's live §8.9 subscriptions across its sessions, pending ones included. Sent in every hello that lists `subscribe-v1` (§6), and it also sets the open-rate burst, max(30, value), and bounds each watch route's cap. A non-default value is reported among the profile's non-default settings. |
-| `keepalive_interval_ms` | integer | `15000` | range `[1000, 60000]` |
-| `default_deadline_ms` | integer | `300000` | range `[1, 3600000]`; minted onto every outbound call (§8.1); also the origin's monotonic parking budget (§3.5) |
-| `reconnect_grace_ms` | integer | `90000` | range `[1000, 300000]`; successor grace measured from entering dormancy, not renewed by failed reconnect attempts (§3.5) |
-| `ledger_retention_grace_ms` | integer | `86400000` | optional retention grace after a peer-confirmed watermark (§8.8) |
-| `max_ledger_rows_per_peer` | integer | `4096` | minimum `1` |
-| `max_ledger_bytes_per_peer` | integer | `268435456` | minimum `4096` |
-| `ledger_dispatch_max_ms` | integer | `min(default_deadline_ms × 2, 7200000)` | range `[default_deadline_ms, 7200000]` |
+
+**Per-peer link limits.** The limits a peer's sessions run under are not profile fields. Connected Devices takes them from its own settings, one value for every peer, and a profile field of the same name is ignored like any unknown field:
+
+| limit | settings key (`devices` group) | meaning |
+|---|---|---|
+| `max_in_flight` | `calls_at_once` | serving execution permits announced in hello (§6, §8.7) |
+| `max_subscriptions` | `live_watches` | this side's cap on the peer's live §8.9 subscriptions across its sessions, pending ones included. Sent in every hello that lists `subscribe-v1` (§6); it also sets the open-rate burst, max(30, value), and bounds each watch route's cap |
+| `max_body_bytes` | `max_message_mb` (in MiB) | the largest fed-frame body this side accepts, announced in hello (§6) |
+| `default_deadline_ms` | `call_time_limit_minutes` (in minutes) | minted onto every outbound call (§8.1); also the origin's monotonic parking budget (§3.5) |
+| `reconnect_grace_ms` | `reconnect_grace_seconds` (in seconds) | successor grace measured from entering dormancy, not renewed by failed reconnect attempts (§3.5) |
+| `ledger_retention_grace_ms` | `change_records_keep_hours` (in hours) | retention grace after a peer-confirmed watermark (§8.8) |
+| `max_ledger_rows_per_peer` | `change_records_max` | ledger row budget per peer (§8.8) |
+| `max_ledger_bytes_per_peer` | `change_records_max_mb` (in MiB) | ledger byte budget per peer (§8.8) |
+
+`keepalive_interval_ms` is fixed at `15000`, and `ledger_dispatch_max_ms` is `min(default_deadline_ms × 2, 7200000)`. The settings layer validates each value; the values a hello announces still have to fall within §6's valid ranges.
 
 A peer carrying an inline `expose` list or a `verified` field fails to load, whatever the value, `null` included. Exposure comes only from `expose_profile`, and trust lives in the roster, where the pairing ceremony sets it.
 
 Validation and semantics:
 
 - **Explicit `null` is a load error for every optional numeric field** (the
-  two audit settings and every per-peer integer above). Omit a field to get its
-  default; `null` is refused rather than read as "default", so a templated
-  or half-deleted value cannot quietly run as a setting nobody chose.
+  two audit settings, `audit_retention_ms` and `audit_max_rows`). Omit a field to get its default; `null` is refused
+  rather than read as "default", so a templated or half-deleted value cannot
+  quietly run as a setting nobody chose.
 - **Profile load validation (fail-loud at startup):** a peer `public_key_hex` MUST decode to 32 bytes; the profile is rejected if any peer key equals this device's own public key (self-peering), duplicates another peer's key, or collides with another peer's **fingerprint**; X25519 low-order/small-subgroup points are rejected. `snow` performs no all-zero or small-order check of its own (it completes a handshake whose Diffie-Hellman results are all zero), so rejecting them is the implementation's own job and is required, not optional: at profile load, and again for a remote static as it is received (callosum checks in the IK pin check and in both pairing trials).
 - **Consumed services by device class:** an exposure profile that lists a consumed-service module (in `expose` or `share_operations`) may be assigned to a rostered `computer`. Assigning one to a rostered `app` is a load error. For any other class, the only consumed-service entries allowed are the phone-only vault operations of §8.3; any other consumed-service entry is a load error.
 - Deny-all default: a peer with no `expose_profile` can connect, exchange catalogs (receiving an **empty** snapshot from us), and call nothing. `expose` entries are structured objects, not delimited strings, so there is no split-character ambiguity.
 - **Trust gate (both directions):** a peer the roster does not hold as verified can still establish a Noise session and send keepalives. Its exposure set behaves as empty in both directions: (1) the serving side advertises no tools or management operations to that peer and refuses every forwarded call at the exposure boundary, and (2) the receiving side builds no `fed:<fp>:*` loopback providers from that peer's advertised snapshot.
-- The device private key never leaves `device_key_path` (I4); keygen is explicit (`ck callosum keygen`), never implicit.
+- The device private key never leaves its key file (I4); keygen is explicit (`ck callosum keygen`), never implicit.
 - Profile reload semantics (hot vs restart) are implementation-specific, not wire; on any exposure or verification change the serving side MUST enforce the new profile on the next catalog snapshot and the next call taken under that profile (§8.3's per-call check makes stale-catalog exploitation structurally impossible).
   Callosum applies exposure-only edits without reconnecting: existing sessions and unrelated subscriptions remain open, the next catalog and call use current effective exposure, and withdrawn watches end `not_exposed`. A call captured before an effective exposure edit but not yet through the final authorization check that marks it running is refused, even if the capability is subsequently re-exposed; work already past that check may finish. Trust and membership changes can still invalidate an established transport, even after membership is restored.
 - **Peer removal / key change is immediate revocation:** when a reload removes a peer or changes its pinned key, callosum MUST immediately close all sessions for the old key (no `bye` owed — the peer is no longer trusted), tear down every `fed:<fp>:*` loopback provider connection (consumers get GOODBYE), cancel serving-side in-flight effects from that peer, and forget its catalog/generation state. The old key never completes another handshake.
