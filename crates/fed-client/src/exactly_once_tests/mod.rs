@@ -3044,6 +3044,30 @@ async fn gated_leaf_session(client: &Arc<Client>) -> (OriginSession, LeafPeer, G
     (session, peer, reads, writes)
 }
 
+#[tokio::test]
+async fn leaf_watch_notice_before_open_gets_protocol_bye() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let (session, mut peer, _, _) = gated_leaf_session(&client).await;
+    let mut watch = session
+        .open_watch("remote", "get.watch", b"{}".to_vec())
+        .await
+        .unwrap();
+    let FedHeader::Subscribe { id, .. } = peer.next_frame().await.header else {
+        panic!("expected a subscribe");
+    };
+    peer.send(serde_json::json!({"type":"notice", "id":id}), b"unopened")
+        .await;
+    let reason = peer_close_reason(&mut peer).await;
+    assert!(
+        matches!(&reason, Some(CloseReason::PeerBye { code }) if code == "fed_protocol_violation"),
+        "{reason:?}"
+    );
+    assert!(matches!(
+        watch.next().await,
+        Some(Err(WatchError::SessionClosed))
+    ));
+}
+
 /// A shutdown that finds a bye already queued on the leaf session (as the
 /// driver's owner queues `fed_shutdown` on shutdown) still waits for the
 /// driver to write it. The leaf's router must not take the refusal of a

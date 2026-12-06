@@ -229,7 +229,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
             tokio::select! {
                 biased;
                 result = &mut install => break result,
-                event = events.recv() => router.route(event).await?,
+                event = events.recv() => router.route(event, &mut events).await?,
             }
         };
         if matches!(result, Err(CoordinatorError::FeatureDowngrade)) {
@@ -307,7 +307,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
                                 }
                                 // A frame this router refuses during shutdown
                                 // ends nothing early; the wait is for Closed.
-                                let _ = router.route(Some(event)).await;
+                                let _ = router.route(Some(event), &mut events).await;
                             }
                         })
                         .await;
@@ -335,7 +335,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
                             Some(SessionEvent::Closed(CloseReason::PeerBye { code }))
                                 if code == "fed_rekey_needed" || code == "fed_rekey" => return LeafExit::Rotation,
                             event => {
-                                if let Err(error) = router.route(event).await {
+                                if let Err(error) = router.route(event, &mut events).await {
                                     tracing::debug!(target: "fed_client", "leaf session retired: {error}");
                                     return LeafExit::Closed;
                                 }
@@ -384,7 +384,11 @@ struct LeafRouter {
 }
 
 impl LeafRouter {
-    async fn route(&mut self, event: Option<SessionEvent>) -> Result<(), LeafSessionError> {
+    async fn route(
+        &mut self,
+        event: Option<SessionEvent>,
+        events: &mut tokio::sync::mpsc::Receiver<SessionEvent>,
+    ) -> Result<(), LeafSessionError> {
         let frame = match event {
             Some(SessionEvent::Frame(frame) | SessionEvent::CatalogFrame { frame, .. }) => frame,
             Some(SessionEvent::Closed(_) | SessionEvent::RekeyDue { .. }) | None => {
@@ -422,21 +426,51 @@ impl LeafRouter {
                     session.route_call_reply(frame);
                 }
             }
-            FedHeader::Open { .. }
-            | FedHeader::SubscriptionRefused { .. }
-            | FedHeader::Notice { .. }
-            | FedHeader::End { .. } => {
-                return self
+            FedHeader::Open { id }
+            | FedHeader::SubscriptionRefused { id, .. }
+            | FedHeader::Notice { id }
+            | FedHeader::End { id, .. } => {
+                let kind = match &frame.header {
+                    FedHeader::Open { .. } => "open",
+                    FedHeader::SubscriptionRefused { .. } => "subscription_refused",
+                    FedHeader::Notice { .. } => "notice",
+                    _ => "end",
+                };
+                if !self
                     .installed
                     .as_ref()
                     .is_some_and(|session| session.route_watch_reply(frame))
-                    .then_some(())
-                    .ok_or(LeafSessionError::Protocol);
+                {
+                    self.reject_protocol(
+                        format!("unexpected subscription {kind} for id {id}"),
+                        events,
+                    )
+                    .await;
+                    return Err(LeafSessionError::Protocol);
+                }
             }
             // This device advertises no exported operations and dispatches nothing.
             _ => {}
         }
         Ok(())
+    }
+
+    async fn reject_protocol(
+        &self,
+        what: String,
+        events: &mut tokio::sync::mpsc::Receiver<SessionEvent>,
+    ) {
+        tracing::warn!(target: "fed_client", %what, "leaf peer violated the session protocol");
+        let _ = timeout(QUEUE_TIMEOUT, async {
+            if self.handle.protocol_violation(what).await.is_ok() {
+                while let Some(event) = events.recv().await {
+                    if matches!(event, SessionEvent::Closed(_)) {
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
     }
 }
 
