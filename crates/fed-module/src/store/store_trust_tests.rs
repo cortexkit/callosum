@@ -927,6 +927,150 @@ fn a_torn_final_journal_line_is_dropped_and_cut_off_by_the_next_append() {
     }
 }
 
+/// A crash can leave bytes that are not UTF-8 after the last newline. They
+/// are still only a torn append: the import applies the complete lines,
+/// pairing repair reads the journal, and the next append cuts them off.
+#[test]
+fn a_torn_tail_that_is_not_utf8_blocks_no_reader() {
+    let source = temp_dir("torn-journal-binary-source");
+    let store = FedStore::open(&descriptor(&source)).unwrap();
+    let [retired, next] = std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+    store
+        .roster_commit(retired, RosterEntry::local(LocalTrust::Verified, 0))
+        .unwrap();
+    drop(store);
+    let backup = export_trust_document(&source.join("store.db")).unwrap();
+
+    let complete = format!(
+        "{{\"peer_pubkey_hex\":\"{}\",\"roster_version_retired\":1,\"retired_at_ms\":5}}\n",
+        retired.to_hex()
+    );
+    let target = temp_dir("torn-journal-binary-target");
+    let journal = target.join("roster-retirements.jsonl");
+    let mut bytes = complete.clone().into_bytes();
+    bytes.extend_from_slice(&[b'{', 0xff, 0xfe, 0x80]);
+    std::fs::write(&journal, &bytes).unwrap();
+
+    assert_eq!(read_roster_retirement_journal(&target).unwrap().len(), 1);
+    let receipt = import_trust_document(&backup.bytes, &target, None).unwrap();
+    assert_eq!(receipt.retirements_reapplied, 1);
+    append_roster_retirement_journal(
+        &target,
+        &RosterJournalEntry::Retire {
+            peer_pubkey_hex: next.to_hex(),
+            roster_version_retired: 1,
+            retired_at_ms: 6,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&journal).unwrap(),
+        format!(
+            "{complete}{{\"peer_pubkey_hex\":\"{}\",\"roster_version_retired\":1,\"retired_at_ms\":6}}\n",
+            next.to_hex()
+        )
+    );
+    for path in [source, target] {
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+/// When a crash lost only the newline, the final line is a whole entry. It
+/// counts as written, and the next append writes the missing newline first
+/// instead of cutting the entry off.
+#[test]
+fn a_whole_final_entry_without_its_newline_is_kept() {
+    let source = temp_dir("journal-missing-newline-source");
+    let store = FedStore::open(&descriptor(&source)).unwrap();
+    let [retired, unterminated, next] =
+        std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+    for peer in [retired, unterminated] {
+        store
+            .roster_commit(peer, RosterEntry::local(LocalTrust::Verified, 0))
+            .unwrap();
+    }
+    drop(store);
+    let backup = export_trust_document(&source.join("store.db")).unwrap();
+
+    let line = |peer: PublicKey, at: u64| {
+        format!(
+            "{{\"peer_pubkey_hex\":\"{}\",\"roster_version_retired\":1,\"retired_at_ms\":{at}}}",
+            peer.to_hex()
+        )
+    };
+    let target = temp_dir("journal-missing-newline-target");
+    let journal = target.join("roster-retirements.jsonl");
+    std::fs::write(
+        &journal,
+        format!("{}\n{}", line(retired, 5), line(unterminated, 6)),
+    )
+    .unwrap();
+
+    let receipt = import_trust_document(&backup.bytes, &target, None).unwrap();
+    assert_eq!(receipt.retirements_reapplied, 2);
+    let restored = FedStore::open(&descriptor(&target)).unwrap();
+    assert!(restored.roster_entry(unterminated).unwrap().is_none());
+    drop(restored);
+
+    append_roster_retirement_journal(
+        &target,
+        &RosterJournalEntry::Retire {
+            peer_pubkey_hex: next.to_hex(),
+            roster_version_retired: 1,
+            retired_at_ms: 7,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&journal).unwrap(),
+        format!(
+            "{}\n{}\n{}\n",
+            line(retired, 5),
+            line(unterminated, 6),
+            line(next, 7)
+        )
+    );
+    for path in [source, target] {
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+/// The append path finds the last newline by reading back from the end, so
+/// a torn tail longer than one read chunk is still cut at the right place.
+#[test]
+fn a_torn_tail_longer_than_a_read_chunk_is_cut_at_the_last_newline() {
+    let dir = temp_dir("journal-long-torn-tail");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("store.db"), b"").unwrap();
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let complete = format!(
+        "{{\"peer_pubkey_hex\":\"{}\",\"roster_version_retired\":1,\"retired_at_ms\":5}}\n",
+        peer.to_hex()
+    );
+    let journal = dir.join("roster-retirements.jsonl");
+    let mut bytes = complete.clone().into_bytes();
+    // Several 4 KiB read chunks of debris after the last newline.
+    bytes.extend(std::iter::repeat_n(b'x', 3 * 4096 + 17));
+    std::fs::write(&journal, &bytes).unwrap();
+
+    append_roster_retirement_journal(
+        &dir,
+        &RosterJournalEntry::Repair {
+            peer_pubkey_hex: peer.to_hex(),
+            at_ms: 9,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&journal).unwrap(),
+        format!(
+            "{complete}{{\"peer_pubkey_hex\":\"{}\",\"repaired\":true,\"at_ms\":9}}\n",
+            peer.to_hex()
+        )
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Give a source store an account enrollment, the state that makes an
 /// import hold its restored devices.
 fn enroll_for_restore_hold(store: &FedStore) {

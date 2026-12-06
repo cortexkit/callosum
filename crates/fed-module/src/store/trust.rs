@@ -1066,7 +1066,7 @@ pub(super) fn read_roster_retirement_journal(
     store_dir: &Path,
 ) -> Result<Vec<RosterJournalEntry>, StoreError> {
     let journal_path = store_dir.join(ROSTER_RETIREMENTS_JOURNAL);
-    let raw = match fs::read_to_string(&journal_path) {
+    let raw = match fs::read(&journal_path) {
         Ok(content) => content,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => {
@@ -1079,11 +1079,13 @@ pub(super) fn read_roster_retirement_journal(
     parse_roster_retirement_journal(&raw)
 }
 
-/// Parse the journal's complete lines.
+/// Parse the journal's lines from its raw bytes.
 ///
-/// A final line with no newline is an append that a crash interrupted, and it
-/// is treated as never written. Both kinds of line can be torn, and dropping
-/// either one only ever narrows trust:
+/// A final line with no newline is an append a crash interrupted. It is kept
+/// when it parses as a whole entry (only the newline was lost) and otherwise
+/// treated as never written; its bytes are never decoded as text first, so
+/// non-UTF-8 crash bytes cannot block a reader. Dropping either kind of line
+/// only ever narrows trust:
 ///
 /// - A Retire line is written and fsynced before the retirement's commit, so a
 ///   torn one belongs to a retirement that never committed; dropping it is
@@ -1093,16 +1095,38 @@ pub(super) fn read_roster_retirement_journal(
 ///   Retire line as its last word, so a later restore retires the re-paired
 ///   device again. Nothing removed comes back; the person pairs it again.
 ///
-/// The next append removes the torn bytes (`drop_torn_journal_tail`).
+/// The next append repairs the tail (`repair_journal_tail`).
 pub(super) fn parse_roster_retirement_journal(
-    raw: &str,
+    raw: impl AsRef<[u8]>,
 ) -> Result<Vec<RosterJournalEntry>, StoreError> {
-    let complete = raw.rfind('\n').map_or("", |end| &raw[..=end]);
+    let raw = raw.as_ref();
+    let (complete, tail) = raw
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or((&raw[..0], raw), |end| raw.split_at(end + 1));
+    let complete = std::str::from_utf8(complete).map_err(|error| {
+        trust_error(format!(
+            "roster retirement journal has a complete line that is not UTF-8: {error}"
+        ))
+    })?;
     let mut entries = Vec::new();
     for (index, line) in complete.lines().enumerate() {
         entries.push(parse_journal_line(index + 1, line)?);
     }
+    if let Some(entry) = parse_unterminated_journal_line(tail, entries.len() + 1) {
+        entries.push(entry);
+    }
     Ok(entries)
+}
+
+/// The entry a final line without a newline holds, when it holds a whole one.
+fn parse_unterminated_journal_line(tail: &[u8], line_num: usize) -> Option<RosterJournalEntry> {
+    if tail.is_empty() {
+        return None;
+    }
+    std::str::from_utf8(tail)
+        .ok()
+        .and_then(|line| parse_journal_line(line_num, line).ok())
 }
 
 pub(super) fn read_locked_roster_retirement_journal(
@@ -1111,9 +1135,9 @@ pub(super) fn read_locked_roster_retirement_journal(
 ) -> Result<Vec<RosterJournalEntry>, StoreError> {
     use std::io::{Read, Seek};
 
-    let mut raw = String::new();
+    let mut raw = Vec::new();
     file.rewind()
-        .and_then(|_| file.read_to_string(&mut raw))
+        .and_then(|_| file.read_to_end(&mut raw))
         .map_err(|error| {
             trust_error(format!(
                 "read locked roster retirement journal '{}': {error}",
@@ -1225,7 +1249,7 @@ pub(super) fn roster_retirement_journal_open_options(read_access: bool) -> OpenO
     let mut options = OpenOptions::new();
     options.create(true).read(read_access);
     // Windows grants an append-only handle no FILE_WRITE_DATA, and without it
-    // the handle cannot cut a torn final line off (`drop_torn_journal_tail`).
+    // the handle cannot repair a torn final line (`repair_journal_tail`).
     // Every writer holds the journal's exclusive lock, so there the handle is
     // opened for plain writing and each append seeks to the end first.
     #[cfg(windows)]
@@ -1316,7 +1340,7 @@ pub(super) fn append_locked_roster_retirement_journal(
     line.push('\n');
     // A crash during an earlier append can have left a final line with no
     // newline; appending after it would merge the two into one unparsable line.
-    drop_torn_journal_tail(file)?;
+    repair_journal_tail(file)?;
     // Every journal write goes through here and lands at the end. Without an
     // append-mode handle (Windows, see `roster_retirement_journal_open_options`)
     // a write goes to the current position, which a read or the truncation
@@ -1339,36 +1363,76 @@ pub(super) fn append_locked_roster_retirement_journal(
     Ok(())
 }
 
-/// Cut an unterminated final line off the journal before an append. That
-/// line is an append a crash interrupted, which the parser already treats as
-/// never written (see `parse_roster_retirement_journal` for why dropping it is
-/// safe for both kinds of line). Logged once, when the bytes are removed.
-fn drop_torn_journal_tail(file: &mut File) -> Result<(), StoreError> {
-    use std::io::{Read, Seek};
+/// How many bytes `repair_journal_tail` reads at a time, walking back from the
+/// end of the journal to its last newline.
+const JOURNAL_TAIL_CHUNK: u64 = 4096;
 
-    let torn = |error: std::io::Error| {
+/// The longest final line `repair_journal_tail` will try to parse. A real
+/// entry is a few hundred bytes, so anything longer is crash debris.
+const JOURNAL_MAX_LINE: u64 = 4096;
+
+/// Make the journal end in a newline before an append, without reading the
+/// complete lines before its tail.
+///
+/// A final line with no newline is an append a crash interrupted. When it
+/// parses as a whole entry only its newline was lost, so the newline is
+/// written now and the entry stays, as every reader already counts it (see
+/// `parse_roster_retirement_journal`). Otherwise its bytes are cut off.
+/// Either repair is logged once.
+fn repair_journal_tail(file: &mut File) -> Result<(), StoreError> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let failed = |error: std::io::Error| {
         StoreError::Backend(format!(
-            "remove a torn final line from the roster retirement journal: {error}"
+            "repair the final line of the roster retirement journal: {error}"
         ))
     };
-    let mut raw = Vec::new();
-    file.rewind()
-        .and_then(|_| file.read_to_end(&mut raw))
-        .map_err(torn)?;
-    if raw.last().is_none_or(|byte| *byte == b'\n') {
+    let len = file.seek(SeekFrom::End(0)).map_err(failed)?;
+    // Walk back in bounded chunks to the last newline; complete lines before
+    // it are never read.
+    let mut tail_start = 0;
+    let mut end = len;
+    let mut chunk = Vec::new();
+    while end > 0 {
+        let start = end.saturating_sub(JOURNAL_TAIL_CHUNK);
+        chunk.resize((end - start) as usize, 0);
+        file.seek(SeekFrom::Start(start))
+            .and_then(|_| file.read_exact(&mut chunk))
+            .map_err(failed)?;
+        if let Some(newline) = chunk.iter().rposition(|byte| *byte == b'\n') {
+            tail_start = start + newline as u64 + 1;
+            break;
+        }
+        end = start;
+    }
+    let tail_len = len - tail_start;
+    if tail_len == 0 {
         return Ok(());
     }
-    let keep = raw
-        .iter()
-        .rposition(|byte| *byte == b'\n')
-        .map_or(0, |end| end + 1);
-    file.set_len(keep as u64)
+    let mut tail = Vec::new();
+    if tail_len <= JOURNAL_MAX_LINE {
+        tail.resize(tail_len as usize, 0);
+        file.seek(SeekFrom::Start(tail_start))
+            .and_then(|_| file.read_exact(&mut tail))
+            .map_err(failed)?;
+    }
+    if parse_unterminated_journal_line(&tail, 0).is_some() {
+        file.seek(SeekFrom::End(0))
+            .and_then(|_| file.write_all(b"\n"))
+            .and_then(|()| file.sync_all())
+            .map_err(failed)?;
+        tracing::warn!(target: "store",
+            "{ROSTER_RETIREMENTS_JOURNAL} ended in a whole entry without its newline; \
+             kept the entry and wrote the newline"
+        );
+        return Ok(());
+    }
+    file.set_len(tail_start)
         .and_then(|()| file.sync_all())
-        .map_err(torn)?;
+        .map_err(failed)?;
     tracing::warn!(target: "store",
-        "removed {} bytes of an unterminated final line from {ROSTER_RETIREMENTS_JOURNAL}: \
-         an append a crash interrupted, treated as never written",
-        raw.len() - keep
+        "removed {tail_len} bytes of an unterminated final line from {ROSTER_RETIREMENTS_JOURNAL}: \
+         an append a crash interrupted, treated as never written"
     );
     Ok(())
 }
