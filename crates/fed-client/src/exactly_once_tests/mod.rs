@@ -1199,7 +1199,7 @@ fn framed_chunk() -> OriginRequest {
 }
 
 #[tokio::test]
-async fn origin_call_classification_refuses_mutating_pure_paths_and_passes_through_unlisted() {
+async fn origin_call_classification_refuses_mutating_pure_paths_and_sends_unlisted_as_changes() {
     let store = MemoryStore::new();
     let client = Arc::new(Client::new(Arc::clone(&store)));
     let mut wire = Wire::connect_origin(&client, true, true).await;
@@ -1233,33 +1233,37 @@ async fn origin_call_classification_refuses_mutating_pure_paths_and_passes_throu
             .await,
         Err(OriginCallError::MutationRequired)
     ));
+    // A name the snapshot doesn't list may be a change the snapshot has not
+    // caught up with, so the pure entry point refuses it before anything is
+    // logged or written.
     let unlisted = br#"{"method":"unlisted","params":{}}"#;
     assert!(matches!(
         client
-            .call_mutating(
+            .call_unary(
                 &session,
                 "remote",
-                OriginRequest::Unary {
-                    surface: CallSurface::Management,
-                    body: unlisted.to_vec(),
-                },
-                ORIGIN_DEADLINE_MS
+                CallSurface::Management,
+                unlisted.to_vec(),
+                ORIGIN_DEADLINE_MS,
             )
             .await,
-        Err(OriginCallError::NotMutating)
+        Err(OriginCallError::MutationRequired)
     ));
     assert!(store.state.lock().unwrap().rows.is_empty());
     wire.no_write().await;
 
+    // The mutating entry point sends it as a logged change request.
     let pending = tokio::spawn({
         let client = Arc::clone(&client);
         async move {
             client
-                .call_unary(
+                .call_mutating(
                     &session,
                     "remote",
-                    CallSurface::Management,
-                    unlisted.to_vec(),
+                    OriginRequest::Unary {
+                        surface: CallSurface::Management,
+                        body: unlisted.to_vec(),
+                    },
                     ORIGIN_DEADLINE_MS,
                 )
                 .await
@@ -1269,16 +1273,20 @@ async fn origin_call_classification_refuses_mutating_pure_paths_and_passes_throu
         header:
             FedHeader::Call {
                 effect,
-                mutating: Some(false),
+                mutating: Some(true),
                 framed: false,
                 ..
             },
         body,
     }) = wire.next_event().await
     else {
-        panic!("expected an unlisted pure call")
+        panic!("expected an unlisted name to go out as a change request")
     };
     assert_eq!(body, unlisted);
+    assert!(matches!(
+        store.state.lock().unwrap().rows[&effect.seq].1.state,
+        SendLogState::Unsettled
+    ));
     let refused = Terminal {
         kind: CallFrameKind::Error,
         binary: false,
@@ -1289,7 +1297,10 @@ async fn origin_call_classification_refuses_mutating_pure_paths_and_passes_throu
         timeout(GUARD, pending).await.unwrap().unwrap().unwrap(),
         refused
     );
-    assert!(store.state.lock().unwrap().rows.is_empty());
+    assert!(matches!(
+        store.state.lock().unwrap().rows[&effect.seq].1.state,
+        SendLogState::NotSent
+    ));
 }
 
 #[tokio::test]
@@ -1683,7 +1694,7 @@ async fn origin_deadline_during_pure_sequence_allocation() {
                     &session,
                     "remote",
                     CallSurface::Management,
-                    br#"{"method":"chunk","params":{}}"#.to_vec(),
+                    br#"{"method":"plain","params":{}}"#.to_vec(),
                     SHORT_CALL_MS,
                 )
                 .await
@@ -2774,7 +2785,12 @@ async fn leaf_rekey_drains_an_admitted_pure_call_before_rotation_bye() {
     .await;
     peer.empty_catalog().await;
     let session = timeout(GUARD, opened).await.unwrap().unwrap().unwrap();
-    session.apply_catalog(1, br#"{"modules":[]}"#).unwrap();
+    session
+        .apply_catalog(
+            1,
+            br#"{"modules":[{"module_id":"remote","management":{"operations":[{"name":"upload.chunk","kind":"query"}]}}]}"#,
+        )
+        .unwrap();
     let pending = tokio::spawn({
         let client = Arc::clone(&client);
         async move { unary_chunk(&client, &session).await }

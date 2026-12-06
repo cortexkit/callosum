@@ -934,12 +934,17 @@ impl ReexportHandler {
             CallSurfaceKind::Tool => CallSurface::Tool,
             CallSurfaceKind::Management => CallSurface::Management,
         };
+        // Only a name the peer's catalog lists as pure goes out as a pure
+        // call. A name it doesn't list may be a change the catalog has not
+        // caught up with, and a pure call has no send-log row and no serving
+        // ledger row, so a lost reply would leave the caller free to run it
+        // again. Sending it as a change request costs one durable row.
         let mutating = cortexkit_fed_client::classify_call(
             &surface,
             call_name.as_deref(),
             &self.tool_modes,
             &self.ops_modes,
-        ) == cortexkit_fed_client::CallMutability::Mutating;
+        ) != cortexkit_fed_client::CallMutability::Pure;
         (call_name, mutating)
     }
 

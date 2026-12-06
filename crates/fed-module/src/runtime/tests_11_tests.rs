@@ -422,6 +422,8 @@
         let harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let tool_handler = harness.handler(true, 300_000);
         let management_handler = harness.management_handler(true, 300_000);
+        // A body whose name can't be read has no listed pure name, so it is
+        // sent as a change request; only a name listed as pure goes out pure.
         let cases = [
             (
                 CallSurfaceKind::Tool,
@@ -439,13 +441,13 @@
                 CallSurfaceKind::Tool,
                 br#"{"arguments":{"name":"mutate"}}"#.as_slice(),
                 None,
-                false,
+                true,
             ),
             (
                 CallSurfaceKind::Tool,
                 br#"{"name":42,"arguments":[]}"#.as_slice(),
                 None,
-                false,
+                true,
             ),
             (
                 CallSurfaceKind::Tool,
@@ -457,7 +459,7 @@
                 CallSurfaceKind::Tool,
                 br#"{"name":"mutate","name":{"nested":"not a string"}}"#.as_slice(),
                 None,
-                false,
+                true,
             ),
             (
                 CallSurfaceKind::Tool,
@@ -469,19 +471,19 @@
                 CallSurfaceKind::Tool,
                 br#"{"name":"mutate","arguments":[}"#.as_slice(),
                 None,
-                false,
+                true,
             ),
             (
                 CallSurfaceKind::Tool,
                 br#"{"name":"mutate"} trailing"#.as_slice(),
                 None,
-                false,
+                true,
             ),
             (
                 CallSurfaceKind::Tool,
                 br#"["mutate"]"#.as_slice(),
                 None,
-                false,
+                true,
             ),
             (
                 CallSurfaceKind::Management,
@@ -499,7 +501,7 @@
                 CallSurfaceKind::Management,
                 br#"{"name":"usage.reset"}"#.as_slice(),
                 None,
-                false,
+                true,
             ),
         ];
 

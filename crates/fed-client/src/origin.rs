@@ -103,8 +103,11 @@ pub enum CallMutability {
 }
 
 /// Classify a name against the selected module's applied catalog entries.
-/// Pass empty maps for an unlisted module. Unlisted names never grant dispatch
-/// authority; a pure call can ask the peer, whose serving policy is authoritative.
+/// Pass empty maps for an unlisted module. Only a `Pure` name may be sent as a
+/// pure call. An unlisted name may be a change the snapshot has not caught up
+/// with, and the peer cannot tell: its own catalog can be just as old. So an
+/// unlisted name is sent as a change request, with a send-log row first and a
+/// serving ledger row, which makes a lost reply recoverable and a retry safe.
 pub fn classify_call(
     surface: &CallSurface,
     name: Option<&str>,
@@ -840,10 +843,11 @@ impl Request {
             )
         });
         match (mutating, classification) {
-            (false, CallMutability::Mutating) => return Err(OriginCallError::MutationRequired),
-            (true, CallMutability::Pure | CallMutability::Unlisted) => {
-                return Err(OriginCallError::NotMutating)
+            // An unlisted name is treated as a change (see `classify_call`).
+            (false, CallMutability::Mutating | CallMutability::Unlisted) => {
+                return Err(OriginCallError::MutationRequired)
             }
+            (true, CallMutability::Pure) => return Err(OriginCallError::NotMutating),
             _ => {}
         }
         if let Some(len) = self.payload_len {
@@ -894,7 +898,9 @@ impl Request {
 
 impl<S: ClientStore> ClientCoordinator<S> {
     /// Send an unframed pure call on this exact session and return its terminal.
-    /// Unlisted names go to the authenticated peer as pure calls.
+    /// The name must be listed as pure in the peer's catalog; an unlisted name
+    /// is refused with [`OriginCallError::MutationRequired`] and must be sent
+    /// through the mutating entry point.
     pub async fn call_unary(
         &self,
         session: &OriginSession,

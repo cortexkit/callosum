@@ -1828,3 +1828,43 @@
         );
         guard.commit_failed();
     }
+    #[cfg(test)]
+    #[tokio::test]
+    async fn unlisted_name_is_sent_as_a_logged_change_request() {
+        // The catalog lists only "pure", "mutate" and "unfenceable". A name it
+        // doesn't list may be a change the catalog has not caught up with, so
+        // it must carry a send-log row and `mutating:true`, never go out pure.
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let _pump = harness.spawn_origin_pump();
+        let handler = harness.handler(true, 300_000);
+        let call = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_request(CancellationToken::new(), call_body("unlisted"))
+                    .await
+            }
+        });
+
+        let frame = harness.next_peer_call_frame(Duration::from_secs(30)).await;
+        let (effect, mutating, _) = take_call(frame);
+        assert_eq!(mutating, Some(true), "an unlisted name must go out as a change");
+        assert_eq!(
+            harness.store.send_log_get(&effect).unwrap().map(|row| row.state),
+            Some("intent".to_string()),
+            "the intent row must exist before the call leaves"
+        );
+
+        harness
+            .send_terminal(&effect, "response", b"done".to_vec())
+            .await;
+        assert_eq!(
+            call.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Response(b"done".to_vec())
+        );
+        assert_eq!(
+            harness.store.send_log_get(&effect).unwrap().unwrap().state,
+            "recorded"
+        );
+        harness.cleanup();
+    }
