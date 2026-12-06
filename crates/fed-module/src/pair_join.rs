@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use cortexkit_fed_client::enrollment::{
     EnrollmentError, EnrollmentOutcome, EnrollmentStore, PairJoinState, PendingEnrollment,
-    PushSealProvider, TerminalReason,
+    PushSealProvider,
 };
 use fed_core::rdv::{
     approval_wire::EnrollmentView,
@@ -686,14 +686,7 @@ async fn cancel(context: &Arc<Context>) -> Result<Value, JoinError> {
                 "an ordinary enrollment is waiting on this computer, not a computer join",
             ));
         }
-        match client.withdraw_pair().await {
-            Ok(())
-            | Err(EnrollmentError::Terminal {
-                reason: TerminalReason::AlreadyCancelled,
-                ..
-            }) => {}
-            Err(error) => return Err(unavailable(error)),
-        }
+        client.withdraw_pair().await.map_err(unavailable)?;
         stopped = true;
     }
     let context_for_store = Arc::clone(context);

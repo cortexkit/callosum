@@ -3220,4 +3220,35 @@ mod join_flow {
             json!({"state": "none"})
         );
     }
+
+    #[tokio::test]
+    async fn join_cancel_releases_custody_on_terminal_cloud_refusals() {
+        use cortexkit_fed_client::enrollment::{EnrollmentStore, PushSealProvider};
+
+        for (status_code, refusal, reason) in [
+            (403, "account_not_active", "account not active"),
+            (404, "enrollment_not_found", "not found"),
+        ] {
+            let machine = ed25519_hex(6);
+            let server = Server::new(vec![
+                Step::get(&path(""), json!({})).refusal(status_code, refusal)
+            ]);
+            let h = harness(&server.url, Some(machine.clone()));
+            let pending = seed_pending(&h, &machine);
+            assert_eq!(
+                call(&h, CANCEL, json!({})).await.unwrap(),
+                json!({"cancelled": true})
+            );
+            assert!(h.context.secrets.read_pending().unwrap().is_none());
+            assert!(push(&h)
+                .find_staged(pending.push_seal_pubkey_hex.as_deref().unwrap())
+                .unwrap()
+                .is_none());
+            let (code, result) = call(&h, STATUS, json!({})).await.unwrap_err();
+            assert_eq!(code, REFUSED);
+            assert_eq!(result["detail"]["enrollment_id"], ID);
+            assert_eq!(result["message"], format!("the join ended: {reason}"));
+            assert_eq!(server.finish(), 1);
+        }
+    }
 }

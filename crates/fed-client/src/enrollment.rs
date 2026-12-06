@@ -637,13 +637,7 @@ impl EnrollmentClient {
 
     /// Withdraw this computer's half of a join and record the pair's terminal result.
     pub async fn withdraw_pair(&self) -> Result<(), EnrollmentError> {
-        match self.withdraw_inner(true).await {
-            Err(EnrollmentError::Terminal {
-                reason: TerminalReason::AlreadyCancelled,
-                ..
-            }) => Ok(()),
-            result => result,
-        }
+        self.withdraw_inner(true).await
     }
 
     async fn withdraw_inner(&self, record_pair: bool) -> Result<(), EnrollmentError> {
@@ -654,27 +648,56 @@ impl EnrollmentClient {
             .ok_or_else(|| invalid("no pending enrollment to withdraw"))?;
         self.owner_matches(&pending)?;
         let http = Http::new(&pending.control_url, self.allow_insecure_http)?;
+        let result = self
+            .request_withdrawal(&http, &mut pending, record_pair)
+            .await;
+        let reason = match &result {
+            Ok(()) => Some(TerminalReason::Cancelled),
+            Err(EnrollmentError::Terminal { reason, .. }) => Some(*reason),
+            Err(error) if record_pair => terminal_poll_refusal_reason(error),
+            Err(_) => None,
+        };
+        if let Some(reason) = reason {
+            self.discard_pending(&pending, record_pair.then_some(reason))
+                .await?;
+            if record_pair {
+                return Ok(());
+            }
+        }
+        result
+    }
+
+    async fn request_withdrawal(
+        &self,
+        http: &Http,
+        pending: &mut PendingEnrollment,
+        record_pair: bool,
+    ) -> Result<(), EnrollmentError> {
         self.read_status(
-            &http,
-            &mut pending,
+            http,
+            pending,
             "withdrawal status changed enrollment identity",
         )
         .await?;
         if pending.enrollment.state == "cancelled" {
-            self.discard_pending(
-                &pending,
-                record_pair.then_some(TerminalReason::AlreadyCancelled),
-            )
-            .await?;
             return Err(EnrollmentError::Terminal {
                 reason: TerminalReason::AlreadyCancelled,
                 message: "enrollment is already cancelled; this computer was not enrolled".into(),
             });
         }
-        self.save_pending(&pending).await?;
-        let result: EnrollmentResult = self
-            .possession(&http, &pending, "withdraw", "cancel")
-            .await?;
+        if let Some(detail) = pending
+            .enrollment
+            .projection_failure
+            .as_ref()
+            .filter(|_| record_pair)
+        {
+            return Err(EnrollmentError::Terminal {
+                reason: TerminalReason::Refused,
+                message: format!("enrollment refused: {detail}"),
+            });
+        }
+        self.save_pending(pending).await?;
+        let result: EnrollmentResult = self.possession(http, pending, "withdraw", "cancel").await?;
         result.enrollment.validate().map_err(invalid)?;
         if result.enrollment.enrollment_id != pending.enrollment.enrollment_id
             || result.enrollment.fingerprint != pending.enrollment.fingerprint
@@ -684,8 +707,7 @@ impl EnrollmentClient {
                 "withdrawal did not return this enrollment as cancelled",
             ));
         }
-        self.discard_pending(&pending, record_pair.then_some(TerminalReason::Cancelled))
-            .await
+        Ok(())
     }
 
     /// The enrollment this computer has saved and is waiting on, if any. Makes no
