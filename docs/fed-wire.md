@@ -941,6 +941,10 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
   from the new peer. This holds only the hub information; the session, calls,
   watches and sharing still work. Unpairing or completing a new pairing
   ceremony with the same key forgets that peer's agreement and pending choice.
+  Holding a new pair's hub information this way needs no new hello field;
+  older implementations that accept `hub` but predate the hold apply the
+  generation and setter rules without waiting for agreement. A peer that
+  predates `hub` ignores it under the unknown-hello-field rule.
 
   Once agreed, highest generation wins; on a tie, the lower `set_by`
   fingerprint wins. Equal generation and setter do not replace a choice.
@@ -954,11 +958,7 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
   the same hub; a forwarded omission retains it. A change to the `hub` a
   computer announces (its choice, or its own pin when it is the hub) rotates its
   computer sessions, as a changed key record does. A pin learned for another
-  computer's hub is never announced, so its change rotates nothing. The hold needs no new hello field;
-  older implementations that accept `hub` but predate the hold apply the
-  generation and setter rules without waiting for agreement. A peer that
-  predates `hub` ignores it under the
-  unknown-hello-field rule.
+  computer's hub is never announced, so its change rotates nothing.
 - A receiver accepts only the `key_record` and `key_record_seen` shapes defined above.
 - The device class is set by pairing and read from the live roster, never from `hello`. An `app` is a calling-only peer. It does not receive or announce `hub`, `key_record` or `key_record_seen`, and cannot use the phone-only session assertion (§3.6.1) to mark its routes as a production build.
 - Until both hellos are processed, only `hello` may be sent. Calls/catalog before negotiation completes are a protocol violation.
