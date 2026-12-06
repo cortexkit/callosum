@@ -1209,8 +1209,23 @@ enum PrecommitPhase {
     Acquired(AdmissionSlot),
     Committed(AdmissionSlot),
     Transferred,
-    Released,
+    /// The call stopped waiting. A release while the transaction held its
+    /// slot gives the execution permit back at once but keeps the drain
+    /// unit here: the transaction may still commit an admitted row, which a
+    /// drain must count until it is rolled back or recorded as never
+    /// dispatched.
+    Released(Option<LedgeredInFlight>),
     Failed,
+}
+
+/// What `PrecommitState::commit` found.
+enum PrecommitCommit {
+    /// The call is still waiting and will promote the row.
+    Owned,
+    /// The call stopped waiting first; nothing will promote the row. The
+    /// drain unit kept at release, if any, is handed to the admission thread
+    /// to hold until the row is settled.
+    Released(Option<LedgeredInFlight>),
 }
 
 /// What a ledgered admission holds from the moment its transaction takes an
@@ -1247,8 +1262,8 @@ impl PrecommitState {
         }
     }
 
-    /// Returns `Ok(false)` if the call stopped waiting and released the slot before commit.
-    fn commit(&self) -> Result<bool, &'static str> {
+    /// Reports whether the call released the slot before commit.
+    fn commit(&self) -> Result<PrecommitCommit, &'static str> {
         let mut phase = self
             .phase
             .lock()
@@ -1256,11 +1271,11 @@ impl PrecommitState {
         match std::mem::replace(&mut *phase, PrecommitPhase::Failed) {
             PrecommitPhase::Acquired(slot) => {
                 *phase = PrecommitPhase::Committed(slot);
-                Ok(true)
+                Ok(PrecommitCommit::Owned)
             }
-            PrecommitPhase::Released => {
-                *phase = PrecommitPhase::Released;
-                Ok(false)
+            PrecommitPhase::Released(ledgered) => {
+                *phase = PrecommitPhase::Released(None);
+                Ok(PrecommitCommit::Released(ledgered))
             }
             other => {
                 // Do not panic while holding the phase or make an unexpected
@@ -1282,16 +1297,25 @@ impl PrecommitState {
                 drop(slot);
             }
             PrecommitPhase::Transferred => *phase = PrecommitPhase::Transferred,
-            PrecommitPhase::Released => *phase = PrecommitPhase::Released,
+            // The transaction failed or rolled back after its call was
+            // released, so no admitted row needs the kept drain unit.
+            PrecommitPhase::Released(ledgered) => {
+                *phase = PrecommitPhase::Released(None);
+                drop(phase);
+                drop(ledgered);
+            }
             PrecommitPhase::Classifying | PrecommitPhase::Failed => {}
         }
     }
 
     /// Release the slot. A committed row that lost its only possible
     /// dispatcher hands its slot back, so the caller can keep the slot's
-    /// drain-gauge unit until it has settled the row; any other slot is
-    /// dropped here. Once released, `transfer` can never succeed, so no
-    /// dispatch can start for this admission afterwards.
+    /// drain-gauge unit until it has settled the row. A slot whose
+    /// transaction has not committed yet gives its execution permit back at
+    /// once, and its drain unit stays with the transaction until it rolls
+    /// back or records the row as never dispatched. Once released, `transfer`
+    /// can never succeed, so no dispatch can start for this admission
+    /// afterwards.
     fn release_committed(&self) -> Option<AdmissionSlot> {
         let Ok(mut phase) = self.phase.lock() else {
             // An unreadable phase cannot prove that the committed admission
@@ -1299,18 +1323,22 @@ impl PrecommitState {
             // dropped with the precommit state.
             return None;
         };
-        match std::mem::replace(&mut *phase, PrecommitPhase::Released) {
+        match std::mem::replace(&mut *phase, PrecommitPhase::Released(None)) {
             PrecommitPhase::Committed(slot) => Some(slot),
-            PrecommitPhase::Acquired(slot) => {
+            PrecommitPhase::Acquired(AdmissionSlot { permit, ledgered }) => {
+                *phase = PrecommitPhase::Released(Some(ledgered));
                 drop(phase);
-                drop(slot);
+                drop(permit);
                 None
             }
             PrecommitPhase::Transferred => {
                 *phase = PrecommitPhase::Transferred;
                 None
             }
-            PrecommitPhase::Released => None,
+            PrecommitPhase::Released(ledgered) => {
+                *phase = PrecommitPhase::Released(ledgered);
+                None
+            }
             PrecommitPhase::Classifying | PrecommitPhase::Failed => None,
         }
     }
@@ -2986,8 +3014,9 @@ impl<D: LocalDispatch> Forwarder<D> {
             );
             match &result {
                 Ok(result) if result.committed => {
-                    let owner_alive = match blocking_precommit.commit() {
-                        Ok(alive) => alive,
+                    let released = match blocking_precommit.commit() {
+                        Ok(PrecommitCommit::Owned) => None,
+                        Ok(PrecommitCommit::Released(ledgered)) => Some(ledgered),
                         Err(reason) => {
                             tracing::error!(target: "forwarder", "committed admission cannot promote {}:{}: {reason}", late_effect.incarnation, late_effect.seq);
                             return Ok(TypedAdmissionResult {
@@ -3009,10 +3038,12 @@ impl<D: LocalDispatch> Forwarder<D> {
                             "admission transaction committed a non-Admit decision".to_string()
                         );
                     }
-                    if !owner_alive {
+                    if let Some(_ledgered) = released {
                         // The call was released (deadline, cancel, session
                         // close or a dropped owner) before this commit, so
                         // nothing will ever promote the row to a dispatch.
+                        // The drain unit kept at release is held until the
+                        // proof is written.
                         blocking_released
                             .record_not_dispatched(admission.as_ref(), &peer_fingerprint);
                     }
@@ -6705,7 +6736,7 @@ mod tests {
             permit: budget.try_acquire().unwrap(),
             ledgered: drain.hold_ledgered(),
         }));
-        assert!(phase.commit().unwrap());
+        assert!(matches!(phase.commit(), Ok(PrecommitCommit::Owned)));
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = phase.phase.lock().unwrap();
             panic!("poison precommit phase");
@@ -8537,6 +8568,9 @@ mod tests {
         forwarder: Arc<Forwarder<FakeDispatch>>,
         /// `committed` of the ledger admission that ran after the deadline.
         committed: bool,
+        /// The drain gauge right after the deadline released the call, while
+        /// the admission was still parked.
+        gauge_while_parked: u64,
         abandoned: std::sync::mpsc::Receiver<()>,
     }
 
@@ -8591,6 +8625,7 @@ mod tests {
         // The deadline releases the execution slot at once, even though the
         // admission transaction is still parked.
         assert_eq!(forwarder.execution_budget.available_permits(), 1);
+        let gauge_while_parked = forwarder.drain.ledgered_in_flight();
 
         release
             .send(())
@@ -8606,6 +8641,7 @@ mod tests {
             dispatch,
             forwarder,
             committed,
+            gauge_while_parked,
             abandoned,
         }
     }
@@ -8623,6 +8659,12 @@ mod tests {
         )
         .await;
         assert!(run.committed, "the parked transaction must commit its row");
+        // The released call gave its execution slot back at once, but its
+        // committed row is not settled yet, so a drain must still count it.
+        assert_eq!(
+            run.gauge_while_parked, 1,
+            "the committed row lost its drain unit before its proof was written"
+        );
         let abandoned = run.abandoned;
         // Hang guard only: the admission thread settles the row as soon as it
         // learns the owner is gone, but on its own thread, so the test waits
@@ -8648,6 +8690,25 @@ mod tests {
         );
         assert_eq!(run.dispatch.calls.load(Ordering::SeqCst), 0);
         assert_eq!(run.forwarder.execution_budget.available_permits(), 1);
+        // The proof is written on a blocking thread, and the paused clock
+        // does not move while it runs, so poll from a blocking thread too.
+        let drain = Arc::clone(&run.forwarder.drain);
+        let settled = tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + TERMINAL_HANG_GUARD;
+            while drain.ledgered_in_flight() != 0 {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            true
+        })
+        .await
+        .unwrap();
+        assert!(
+            settled,
+            "the drain unit is given back once the proof is written"
+        );
         std::fs::remove_dir_all(&run.dir).ok();
     }
 
@@ -8666,6 +8727,7 @@ mod tests {
             !run.committed,
             "a released owner must refuse the execution slot"
         );
+        assert_eq!(run.gauge_while_parked, 0);
         assert_eq!(
             run.store.ledger_lookup("fp", &effect(1)).unwrap(),
             LedgerAnswer::NotFound {
