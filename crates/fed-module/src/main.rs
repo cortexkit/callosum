@@ -1018,8 +1018,7 @@ async fn run_module(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = push_device_reader;
     let startup_tombstones = match profile.rendezvous.as_ref() {
-        Some(_) if waiting_for_approval => Vec::new(),
-        Some(_) => store.enrollment_tombstones().map_err(|e| e.to_string())?,
+        Some(_) => secrets.boot_tombstones()?,
         None => Vec::new(),
     };
     let shutdown = CancellationToken::new();

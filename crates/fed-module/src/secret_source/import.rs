@@ -218,8 +218,11 @@ impl SecretSource {
                 PENDING,
                 &path.with_extension("pending-enrollment.json"),
             )?;
-            source.boot_waiting_for_approval =
-                crate::rdv_pending::check_waiting(pending, path, &source.keypair);
+            source.boot_waiting_for_approval = Mutex::new(crate::rdv_pending::check_waiting(
+                pending,
+                path,
+                &source.keypair,
+            ));
             source.boot_transition_present = import_bytes(
                 &backend,
                 TRANSITION,
@@ -244,11 +247,11 @@ impl SecretSource {
                 state.token = Err(error);
             }
             drop(state);
-            source.boot_waiting_for_approval = crate::rdv_pending::check_waiting(
+            source.boot_waiting_for_approval = Mutex::new(crate::rdv_pending::check_waiting(
                 backend.read(PENDING)?,
                 Path::new(""),
                 &source.keypair,
-            );
+            ));
             source.boot_transition_present = backend.read(TRANSITION)?.is_some();
         }
         import_bytes(
@@ -482,7 +485,33 @@ pub async fn wait_for_identity(
             Err(StartupError::Invalid(error)) => return Err(error),
         };
         let source = Arc::new(source);
-        recover_boot_install(&source, &key, &health).await?;
+        if source.boot_transition_present {
+            recover_boot_install(&source, &key, &health).await?;
+            // Recovery may have collected this exact pending enrollment.
+            // Without a journal the first read is already authoritative.
+            loop {
+                let pending_source = Arc::clone(&source);
+                let pending =
+                    crate::blocking::run_blocking("recovered pending enrollment", move || {
+                        crate::rdv_pending::waiting_for_approval(
+                            &pending_source,
+                            &pending_source.keypair,
+                        )
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if pending
+                    .as_ref()
+                    .is_err_and(|error| *error == VaultError::Unavailable.to_string())
+                {
+                    health.set_identity_unavailable();
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    continue;
+                }
+                *crate::lock_poison::lock(&source.boot_waiting_for_approval) = pending;
+                break;
+            }
+        }
         health.clear_identity_error();
         return Ok(source);
     }
@@ -495,9 +524,6 @@ async fn recover_boot_install(
 ) -> Result<(), String> {
     use cortexkit_fed_client::enrollment::EnrollmentError;
 
-    if !source.boot_transition_present {
-        return Ok(());
-    }
     let client = crate::cli::enrollment::client(source.clone(), key);
     let mut retrying = false;
     loop {
