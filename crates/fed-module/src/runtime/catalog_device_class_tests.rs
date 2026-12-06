@@ -513,7 +513,9 @@ fn management_operation_names(catalog: &serde_json::Value) -> Vec<&str> {
 
 fn assert_management_schema(body: &serde_json::Value, class: Option<DeviceClass>) {
     let modules = body["modules"].as_array().unwrap();
-    assert_eq!(modules.len(), 1, "schema omission must not hide the module");
+    let offers_own_read = matches!(class, Some(DeviceClass::Phone | DeviceClass::Sim));
+    assert_eq!(modules.len(), 1 + usize::from(offers_own_read));
+    assert_eq!(modules[0]["module_id"], "quota", "schema omission must not hide the module");
     let management = &modules[0]["management"];
     assert_eq!(
         management["operations"],
@@ -529,6 +531,15 @@ fn assert_management_schema(body: &serde_json::Value, class: Option<DeviceClass>
             management.get("config_schema").is_none(),
             "non-computer catalog must omit config_schema: {class:?}"
         );
+    }
+    if offers_own_read {
+        assert_eq!(modules[1]["module_id"], "callosum");
+        assert_eq!(
+            modules[1]["management"]["operations"],
+            serde_json::json!([{"name": "callosum.own_declared_operations_read", "kind": "query"}]),
+            "without subscriptions the catalog offers only the own-declared read"
+        );
+        assert!(modules[1]["management"].get("config_schema").is_none());
     }
 }
 

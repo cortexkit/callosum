@@ -231,8 +231,12 @@ fn callosum_operations(frame: &FedFrame) -> Option<serde_json::Value> {
 
 /// The snapshot a session sends for one local module, given the peer's
 /// class and whether the session's App Attest assertion verified.
-async fn snapshot_for(class: Option<DeviceClass>, release_build: bool) -> FedFrame {
-    let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+async fn snapshot_for(class: Option<DeviceClass>, release_build: bool, watches: bool) -> FedFrame {
+    let mut features = vec![FEATURE_MGMT_V1];
+    if watches {
+        features.push(fed_core::session::FEATURE_SUBSCRIBE_V1);
+    }
+    let mut harness = Harness::new(&features).await;
     let exposure = [ExposeEntry::Operation {
         module: "quota".into(),
         operation: "usage.get".into(),
@@ -264,7 +268,7 @@ async fn snapshot_for(class: Option<DeviceClass>, release_build: bool) -> FedFra
 
 #[tokio::test]
 async fn only_an_attested_phone_session_sees_the_consent_key_operations_in_its_catalog() {
-    let frame = snapshot_for(Some(DeviceClass::Phone), true).await;
+    let frame = snapshot_for(Some(DeviceClass::Phone), true, false).await;
     assert_eq!(
         callosum_operations(&frame),
         Some(serde_json::json!([
@@ -280,10 +284,15 @@ async fn only_an_attested_phone_session_sees_the_consent_key_operations_in_its_c
         (Some(DeviceClass::Computer), true),
         (None, true),
     ] {
-        let frame = snapshot_for(class, release_build).await;
+        let own_declared = matches!(class, Some(DeviceClass::Phone | DeviceClass::Sim));
+        let frame = snapshot_for(class, release_build, own_declared).await;
+        let expected = own_declared.then(|| serde_json::json!([
+            {"name": "callosum.own_declared_operations_read", "kind": "query"},
+            {"name": "callosum.own_declared_operations_watch", "kind": "query", "delivery": "watch"},
+        ]));
         assert_eq!(
             callosum_operations(&frame),
-            None,
+            expected,
             "{class:?} release_build={release_build}"
         );
         let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
