@@ -1785,7 +1785,7 @@ fn read_linux_ipv6_flags(
     use netlink_packet_core::{
         NetlinkMessage, NetlinkPayload, NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_REQUEST,
     };
-    use netlink_packet_route::{address::nlas::Nla, AddressMessage, RtnlMessage, AF_INET6};
+    use netlink_packet_route::{AddressMessage, RtnlMessage, AF_INET6};
     use netlink_sys::{protocols::NETLINK_ROUTE, Socket, SocketAddr as NetlinkAddr};
 
     let mut socket = Socket::new(NETLINK_ROUTE).map_err(|e| e.to_string())?;
@@ -1857,55 +1857,88 @@ fn read_linux_ipv6_flags(
                     let Some(name) = names.get(&address.header.index) else {
                         continue;
                     };
-                    let mut flags = u32::from(address.header.flags);
-                    let mut preferred = None;
-                    let mut ip = None;
-                    for nla in address.nlas {
-                        match nla {
-                            Nla::Address(bytes) => {
-                                let octets: [u8; 16] =
-                                    bytes.try_into().map_err(|_| "invalid IPv6 address")?;
-                                ip = Some(IpAddr::V6(octets.into()));
-                            }
-                            Nla::Flags(value) => flags = value,
-                            Nla::CacheInfo(bytes) => {
-                                let bytes: [u8; 16] =
-                                    bytes.try_into().map_err(|_| "invalid IPv6 cache info")?;
-                                preferred =
-                                    Some(u32::from_ne_bytes(bytes[..4].try_into().unwrap()));
-                            }
-                            _ => {}
-                        }
-                    }
-                    let ip = ip.ok_or("missing IPv6 address")?;
-                    let (temporary, deprecated) = classify_linux_ipv6_flags(flags, preferred);
-                    result
-                        .observed
-                        .as_mut()
-                        .unwrap()
-                        .entry((*name).into())
-                        .or_default()
-                        .insert(ip);
-                    if temporary {
-                        result
-                            .temporary
-                            .entry((*name).into())
-                            .or_default()
-                            .insert(ip);
-                    }
-                    if deprecated {
-                        result
-                            .deprecated
-                            .entry((*name).into())
-                            .or_default()
-                            .insert(ip);
-                    }
+                    record_linux_ipv6_row(&mut result, name, address)?;
                 }
                 _ => return Err("unexpected netlink dump message".into()),
             }
         }
     }
     Err("incomplete netlink address dump".into())
+}
+
+#[cfg(target_os = "linux")]
+fn record_linux_ipv6_row(
+    result: &mut Ipv6AddressFlagsByInterface,
+    name: &str,
+    address: netlink_packet_route::AddressMessage,
+) -> Result<(), &'static str> {
+    use netlink_packet_route::address::nlas::Nla;
+
+    let mut flags = u32::from(address.header.flags);
+    let mut preferred = None;
+    let mut ip = None;
+    for nla in address.nlas {
+        match nla {
+            Nla::Address(bytes) => {
+                let octets: [u8; 16] = bytes.try_into().map_err(|_| "invalid IPv6 address")?;
+                ip = Some(IpAddr::V6(octets.into()));
+            }
+            Nla::Flags(value) => flags = value,
+            Nla::CacheInfo(bytes) => {
+                let bytes: [u8; 16] = bytes.try_into().map_err(|_| "invalid IPv6 cache info")?;
+                preferred = Some(u32::from_ne_bytes(bytes[..4].try_into().unwrap()));
+            }
+            _ => {}
+        }
+    }
+    let ip = ip.ok_or("missing IPv6 address")?;
+    // An address that has not passed duplicate address detection cannot
+    // advertise a listener even when it is present in the interface list.
+    const IFA_F_DADFAILED: u32 = 0x08;
+    const IFA_F_TENTATIVE: u32 = 0x40;
+    if flags & (IFA_F_DADFAILED | IFA_F_TENTATIVE) != 0 {
+        return Ok(());
+    }
+    let (temporary, deprecated) = classify_linux_ipv6_flags(flags, preferred);
+    result
+        .observed
+        .get_or_insert_with(HashMap::new)
+        .entry(name.into())
+        .or_default()
+        .insert(ip);
+    if temporary {
+        result.temporary.entry(name.into()).or_default().insert(ip);
+    }
+    if deprecated {
+        result.deprecated.entry(name.into()).or_default().insert(ip);
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn linux_ipv6_netlink_excludes_tentative_and_dad_failed_rows() {
+    use netlink_packet_route::{address::nlas::Nla, AddressMessage};
+    use std::net::Ipv6Addr;
+
+    for (flags, eligible) in [(0x80, true), (0xc0, false), (0x88, false)] {
+        let ip: Ipv6Addr = "fd12:3456:789a::19".parse().unwrap();
+        let mut row = AddressMessage::default();
+        row.nlas = vec![Nla::Address(ip.octets().to_vec()), Nla::Flags(flags)];
+        let mut result = Ipv6AddressFlagsByInterface {
+            observed: Some(HashMap::new()),
+            ..Default::default()
+        };
+        record_linux_ipv6_row(&mut result, "test0", row).unwrap();
+        let observed = result.observed.unwrap();
+        assert_eq!(
+            observed
+                .get("test0")
+                .is_some_and(|ips| ips.contains(&IpAddr::V6(ip))),
+            eligible,
+            "address flags {flags:#x}"
+        );
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
