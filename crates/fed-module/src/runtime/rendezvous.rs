@@ -1006,6 +1006,33 @@ fn pairing_names(profile: &Profile) -> HashMap<PublicKey, String> {
         .collect()
 }
 
+/// The parts of a registry row that federated scope reconciliation depends
+/// on, directly or through what applying the row stores: everything except
+/// the liveness and routing hints (candidates, last seen, online,
+/// capabilities), which change often and change no scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RegistryScopeFacts {
+    name: String,
+    ed25519_pubkey_hex: String,
+    platform: String,
+    enrollment_id: String,
+    supersession_generation: Option<DecimalString>,
+    reenrolled_after_tombstone: bool,
+}
+
+impl RegistryScopeFacts {
+    fn of(row: &RegistryRow) -> Self {
+        Self {
+            name: row.name.clone(),
+            ed25519_pubkey_hex: row.ed25519_pubkey_hex.clone(),
+            platform: row.platform.clone(),
+            enrollment_id: row.enrollment_id.clone(),
+            supersession_generation: row.supersession_generation.clone(),
+            reenrolled_after_tombstone: row.reenrolled_after_tombstone,
+        }
+    }
+}
+
 impl RendezvousRuntime {
     pub fn remote_pairing(&self) -> Arc<crate::remote_pair_runtime::RemotePairHub> {
         self.router.remote_pairing()
@@ -1344,7 +1371,7 @@ impl RendezvousRuntime {
             RendezvousPeerEntry {
                 hub_live_candidates: Vec::new(),
                 last_notified_candidates: None,
-                last_scope_registry_name: None,
+                last_scope_registry_facts: None,
                 admission: Arc::clone(&admission),
                 control: PeerControlHandle { tx: control_tx },
                 origin,
@@ -1899,7 +1926,14 @@ impl RendezvousRuntime {
     /// Publish the in-memory half of a supersession decision computed in the
     /// authoritative registry transaction. The durable Pending trust reset has
     /// already completed before that transaction can return a clearable result.
-    fn apply_supersession_reconciliation(&self, reconciliation: RdvSupersessionReconciliation) {
+    ///
+    /// Returns whether it changed the peer's standing (tombstoned it, kept
+    /// its refusal, or cleared a tombstone), which its federated scopes must
+    /// follow.
+    fn apply_supersession_reconciliation(
+        &self,
+        reconciliation: RdvSupersessionReconciliation,
+    ) -> bool {
         let pubkey = reconciliation.pubkey;
         match reconciliation.disposition {
             RdvSupersessionDisposition::Clearable {
@@ -1912,15 +1946,19 @@ impl RendezvousRuntime {
                     .get(&pubkey)
                     .map(|peer| (Arc::clone(&peer.admission), peer.control.clone()));
                 let Some((admission, control)) = target else {
-                    return;
+                    return false;
                 };
-                if self.router.reconcile_tombstone_and_admission(
+                let was_tombstoned = admission.is_tombstoned();
+                let cleared = self.router.reconcile_tombstone_and_admission(
                     pubkey,
                     Some(superseded_through_generation),
                     &admission,
-                ) {
+                );
+                if cleared {
                     control.try_send(PeerControl::TombstoneCleared);
                 }
+                // `cleared` also holds when there was no tombstone to clear.
+                cleared && was_tombstoned
             }
             RdvSupersessionDisposition::Tombstoned {
                 supersession_generation,
@@ -1944,6 +1982,7 @@ impl RendezvousRuntime {
                     self.router
                         .publish_tombstone(pubkey, supersession_generation, &enrollment_id);
                 }
+                true
             }
             RdvSupersessionDisposition::ValidationFailed { reason } => {
                 tracing::error!(target: "runtime",
@@ -1963,6 +2002,7 @@ impl RendezvousRuntime {
                 } else {
                     self.router.publish_tombstone(pubkey, None, "");
                 }
+                true
             }
         }
     }
@@ -2239,31 +2279,32 @@ impl RendezvousRuntime {
         }
         let runtime = self.clone();
         let persisted_row = row.clone();
-        self.run_registry_publication(Some(pubkey), "registry row publication", move |store| {
-            let row = &persisted_row;
-            let reconciliation = store.rdv_apply_authoritative_registry_row_bound(
-                (
-                    pubkey,
-                    &row.candidates,
-                    supersession_generation,
-                    supersession_generation.map(|_| row.enrollment_id.as_str()),
-                    row.reenrolled_after_tombstone,
-                ),
-                authoritative_server_seq,
-                Some(&row.platform),
-                Some(&row.name),
-                binding.as_deref(),
-                Some(&row.ed25519_pubkey_hex),
-                Some(row),
-            )?;
-            if let Some(reconciliation) = reconciliation {
-                runtime.apply_supersession_reconciliation(reconciliation);
-            }
-            Ok::<_, StoreError>(())
-        })
-        .await
-        .map_err(|error| StoreError::Backend(error.to_string()))??;
-        self.notify_registry_row_with_pubkey(row, pubkey).await;
+        let standing_changed = self
+            .run_registry_publication(Some(pubkey), "registry row publication", move |store| {
+                let row = &persisted_row;
+                let reconciliation = store.rdv_apply_authoritative_registry_row_bound(
+                    (
+                        pubkey,
+                        &row.candidates,
+                        supersession_generation,
+                        supersession_generation.map(|_| row.enrollment_id.as_str()),
+                        row.reenrolled_after_tombstone,
+                    ),
+                    authoritative_server_seq,
+                    Some(&row.platform),
+                    Some(&row.name),
+                    binding.as_deref(),
+                    Some(&row.ed25519_pubkey_hex),
+                    Some(row),
+                )?;
+                Ok::<_, StoreError>(reconciliation.is_some_and(|reconciliation| {
+                    runtime.apply_supersession_reconciliation(reconciliation)
+                }))
+            })
+            .await
+            .map_err(|error| StoreError::Backend(error.to_string()))??;
+        self.notify_registry_row_with_pubkey(row, pubkey, standing_changed)
+            .await;
         Ok(())
     }
 
@@ -2278,13 +2319,18 @@ impl RendezvousRuntime {
         if pubkey == self.shared.keypair.public() {
             return;
         }
-        self.notify_registry_row_with_pubkey(row, pubkey).await;
+        self.notify_registry_row_with_pubkey(row, pubkey, false)
+            .await;
     }
 
+    /// `standing_changed` says applying the row just changed the peer's
+    /// standing (see `apply_supersession_reconciliation`); scopes are then
+    /// reconciled whatever else the row changed.
     pub(super) async fn notify_registry_row_with_pubkey(
         &self,
         row: &RegistryRow,
         pubkey: PublicKey,
+        standing_changed: bool,
     ) {
         let _lifecycle = loop {
             let lifecycle = Arc::clone(&self.peer_lifecycle).lock_owned().await;
@@ -2327,23 +2373,24 @@ impl RendezvousRuntime {
             .unwrap_or_else(|p| p.into_inner())
             .get_mut(&pubkey)
             .map(|entry| {
-                let scope_name_changed = entry.last_scope_registry_name.as_ref() != Some(&row.name);
-                if scope_name_changed {
-                    entry.last_scope_registry_name = Some(row.name.clone());
+                let facts = RegistryScopeFacts::of(row);
+                let scope_facts_changed = entry.last_scope_registry_facts.as_ref() != Some(&facts);
+                if scope_facts_changed {
+                    entry.last_scope_registry_facts = Some(facts);
                 }
                 (
                     entry.control.clone(),
                     entry
                         .last_notified_candidates
                         .replace(row.candidates.clone()),
-                    scope_name_changed,
+                    scope_facts_changed || standing_changed,
                 )
             });
         self.registry_rows
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(pubkey, row.clone());
-        if let Some((control, previous, scope_name_changed)) = existing_control {
+        if let Some((control, previous, rescan)) = existing_control {
             // Never wait for queue room: one busy peer must not hold up the
             // rendezvous handler or any topology change behind it.
             drop(_lifecycle);
@@ -2354,7 +2401,8 @@ impl RendezvousRuntime {
                 self.run_before_candidate_refresh_hook();
                 control.try_send(command);
             }
-            if scope_name_changed {
+            // Liveness and routing hints alone change no scope.
+            if rescan {
                 let _ = self.refresh_federated_scopes(None).await;
             }
             return;
@@ -2425,7 +2473,7 @@ impl RendezvousRuntime {
             .get_mut(&pubkey)
         {
             entry.last_notified_candidates = Some(row.candidates.clone());
-            entry.last_scope_registry_name = Some(row.name.clone());
+            entry.last_scope_registry_facts = Some(RegistryScopeFacts::of(row));
         }
         self.spawn_peer_runtime(runtime);
     }
@@ -2740,6 +2788,7 @@ impl RendezvousRuntime {
         let runtime = self.clone();
         let publication = self.run_registry_publication(None, "registry snapshot publication", move |store| {
         let _lifecycle = lifecycle;
+        let mut standing_changed = false;
         let persisted = match authoritative_rows {
             Some(authoritative_rows) => {
                 let authoritative_rows = authoritative_rows.iter().map(|(key, candidates, generation, enrollment, sticky)| {
@@ -2762,7 +2811,8 @@ impl RendezvousRuntime {
                     Ok(reconciliations) => {
                         for reconciliation in reconciliations {
                             if reconciliation.pubkey != runtime.shared.keypair.public() {
-                                runtime.apply_supersession_reconciliation(reconciliation);
+                                standing_changed |=
+                                    runtime.apply_supersession_reconciliation(reconciliation);
                             }
                         }
                         true
@@ -2778,7 +2828,7 @@ impl RendezvousRuntime {
 
         let withdrawals = {
             if !persisted {
-                return (false, Vec::new(), _lifecycle);
+                return (false, Vec::new(), _lifecycle, standing_changed);
             }
             {
                 let mut previous = runtime.registry_rows.lock().unwrap_or_else(|p| p.into_inner());
@@ -2796,7 +2846,7 @@ impl RendezvousRuntime {
                 .map(|(pubkey, entry)| {
                     entry.hub_live_candidates.clear();
                     entry.last_notified_candidates = None;
-                    entry.last_scope_registry_name = None;
+                    entry.last_scope_registry_facts = None;
                     if entry.origin == PeerOrigin::RendezvousDiscovered {
                         entry.withdrawing = true;
                     }
@@ -2804,9 +2854,9 @@ impl RendezvousRuntime {
                 })
                 .collect::<Vec<_>>()
         };
-        (persisted, withdrawals, _lifecycle)
+        (persisted, withdrawals, _lifecycle, standing_changed)
         }).await;
-        let Ok((persisted, withdrawals, lifecycle)) = publication else {
+        let Ok((persisted, withdrawals, lifecycle, standing_changed)) = publication else {
             return false;
         };
         // Withdrawn peers lost their live hub offers above.
@@ -2825,6 +2875,11 @@ impl RendezvousRuntime {
                 pubkey.fingerprint()
             );
             control.send_terminal(PeerControl::SnapshotWithdrawn);
+        }
+        // A row that tombstoned or cleared a known peer may keep its name,
+        // so its own notification would not reconcile scopes.
+        if standing_changed {
+            let _ = self.refresh_federated_scopes(None).await;
         }
         persisted
     }

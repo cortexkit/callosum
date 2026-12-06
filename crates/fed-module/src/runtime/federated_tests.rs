@@ -821,6 +821,82 @@ async fn candidate_only_updates_do_not_read_scope_roster_but_renames_and_revocat
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+/// A registry row that changes a known peer's standing (a tombstone, a
+/// cleared tombstone, a new enrollment lineage) rescans the scope roster
+/// even when its name is unchanged. Only liveness and routing hints are
+/// skipped.
+#[tokio::test]
+async fn registry_rows_that_change_a_peers_standing_rescan_scopes_with_an_unchanged_name() {
+    let (mut scopes, mut harness, directory) = scope_test_manager("scope-registry-standing").await;
+    let control = Arc::new(ScriptedScopeControl::default());
+    Arc::get_mut(&mut scopes).unwrap().handle = control;
+    let key = seed_scope_test_peer(&scopes, &directory);
+    let keypair = Arc::new(DeviceKeypair::generate().unwrap());
+    let mut profile = Profile::parse(
+        &serde_json::json!({"peers": [{"name":"peer","public_key_hex":key.to_hex(),"bind_identity":{"session":"fed"}}]}).to_string(),
+        keypair.public(),
+    ).unwrap();
+    let peer = profile.peers.pop().unwrap();
+    let shared = Arc::new(Shared::for_test(
+        keypair,
+        profile,
+        Arc::clone(&scopes.store),
+        &directory,
+    ));
+    shared
+        .dispatch
+        .federated_scopes
+        .set(Arc::clone(&scopes))
+        .ok()
+        .unwrap();
+    let runtime = RendezvousRuntime::new(
+        Arc::clone(&shared),
+        AcceptRouter::new(Arc::clone(&scopes.store)),
+    );
+    let peer_runtime = runtime.add_peer_runtime(peer, PeerOrigin::RendezvousDiscovered);
+    let mut row = RegistryRow {
+        x25519_pubkey_hex: key.to_hex(),
+        ed25519_pubkey_hex: "22".repeat(32),
+        name: "peer".into(),
+        platform: "test".into(),
+        capabilities: vec![],
+        candidates: vec![],
+        last_seen_ms: 1.into(),
+        online: true,
+        reenrolled_after_tombstone: false,
+        enrollment_id: "old".into(),
+        supersession_generation: Some(5.into()),
+    };
+    let reads = || scopes.roster_reads.load(Ordering::SeqCst);
+    runtime.apply_registry_row(&row, 1).await.unwrap();
+    let mut expected = reads();
+    assert!(expected > 0);
+    row.last_seen_ms = 2.into();
+    row.online = false;
+    runtime.apply_registry_row(&row, 2).await.unwrap();
+    assert_eq!(reads(), expected, "liveness hints alone do not rescan");
+    runtime
+        .apply_tombstone(&LocalTombstoneRecord {
+            x25519_pubkey_hex: key.to_hex(),
+            enrollment_id: "old".into(),
+            generation: 3.into(),
+            supersession_generation: Some(5.into()),
+            issued_at_ms: 3.into(),
+        })
+        .await;
+    expected = reads();
+    // The rendezvous re-sends the same row; applying it tombstones the peer.
+    runtime.apply_registry_row(&row, 3).await.unwrap();
+    assert_eq!(
+        reads(),
+        expected + 1,
+        "a row that tombstones the peer must rescan with an unchanged name"
+    );
+    drop((peer_runtime, runtime, shared, scopes));
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 #[tokio::test]
 async fn provider_opt_in_change_after_placement_does_not_dispatch() {
     use crate::forwarder::{DispatchOutcome, LocalDispatch};

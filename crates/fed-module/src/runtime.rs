@@ -834,9 +834,9 @@ struct RendezvousPeerEntry {
     /// The last row used for this runtime's dial notification. A bulk snapshot
     /// replaces the authoritative rows before notifying any peer.
     last_notified_candidates: Option<Vec<Candidate>>,
-    /// The last registry name sent to scope reconciliation. Snapshots can
-    /// replace the cached row before its notification compares this name.
-    last_scope_registry_name: Option<String>,
+    /// The registry facts last sent to scope reconciliation. Snapshots can
+    /// replace the cached row before its notification compares them.
+    last_scope_registry_facts: Option<rendezvous::RegistryScopeFacts>,
 }
 
 /// Route an accepted connection to its peer runtime by authenticated key.
