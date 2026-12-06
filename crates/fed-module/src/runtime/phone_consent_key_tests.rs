@@ -192,7 +192,8 @@ async fn consent_key_calls_cannot_cross_the_sessions_pairing_boundary() {
     let mut peer = ConsentPeer::new(Some(DeviceClass::Phone), true).await;
     let before = body(&peer.call(1, status()).await);
     assert_eq!(before["state"], "none");
-    // The durable grant changes before the old session is fenced in memory.
+    // A new pairing changes the stored `ceremony_counter` before the old
+    // session is fenced in memory.
     {
         let conn = rusqlite::Connection::open(peer.harness.root.join("store.db")).unwrap();
         assert_eq!(conn.execute(

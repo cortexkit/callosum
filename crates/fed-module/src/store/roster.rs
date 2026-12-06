@@ -401,7 +401,8 @@ impl FedStore {
     }
 
     /// Read all candidate facts and optional platform hints in one store
-    /// snapshot. The runtime still applies its live admission gate afterward.
+    /// snapshot. The runtime then applies its in-memory admission check to each
+    /// peer.
     pub(crate) fn learned_facts_many(
         &self,
         peers: impl IntoIterator<Item = PublicKey>,

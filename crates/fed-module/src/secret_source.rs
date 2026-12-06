@@ -185,8 +185,9 @@ impl SecretSource {
             .clone()
     }
 
-    /// Archive the old profile with this local repair path, if login still
-    /// needs to replace its bearer. The path is never part of a trust export.
+    /// The legacy token file that login must still replace, if any. Startup
+    /// records this path with the archived legacy settings profile, so a
+    /// restart still requires login. The path is never part of a trust export.
     pub fn pending_legacy_token_import_path(&self) -> Option<PathBuf> {
         let state = crate::lock_poison::lock(&self.token);
         (!state.legacy_unimportable.is_empty())

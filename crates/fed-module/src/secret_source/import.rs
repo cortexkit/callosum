@@ -487,8 +487,9 @@ pub async fn wait_for_identity(
         let source = Arc::new(source);
         if source.boot_transition_present {
             recover_boot_install(&source, &key, &health).await?;
-            // Recovery may have collected this exact pending enrollment.
-            // Without a journal the first read is already authoritative.
+            // Replaying the saved credential-transition journal may have
+            // removed this pending enrollment, so read it again. A boot with
+            // no journal skips this: its first read already saw the final state.
             loop {
                 let pending_source = Arc::clone(&source);
                 let pending =
