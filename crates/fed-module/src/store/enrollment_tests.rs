@@ -146,6 +146,35 @@ fn secret_source_first_start_replays_extra_tombstone_beside_existing_history() {
 }
 
 #[test]
+fn enrollment_intents_track_challenge_across_restart_and_keep_legacy_uncertainty() {
+    let dir = temp_dir("enrollment-intent-challenge");
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    assert!(!store
+        .mark_challenged_enrollment_submission("first", "challenge-a")
+        .unwrap());
+    drop(store);
+
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    assert!(store
+        .mark_challenged_enrollment_submission("retry", "challenge-a")
+        .unwrap());
+    assert!(!store
+        .mark_challenged_enrollment_submission("other", "challenge-b")
+        .unwrap());
+    store.clear_enrollment_submission("first").unwrap();
+    store.clear_enrollment_submission("retry").unwrap();
+    assert!(!store
+        .mark_challenged_enrollment_submission("fresh", "challenge-a")
+        .unwrap());
+    store.mark_enrollment_submission("legacy").unwrap();
+    assert!(store
+        .mark_challenged_enrollment_submission("potential-retry", "challenge-c")
+        .unwrap());
+    drop(store);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn enrollment_sealing_key_ids_are_not_exported_as_trust() {
     let source = temp_dir("enrollment-key-intents-trust");
     let store = FedStore::open(&descriptor(&source)).unwrap();

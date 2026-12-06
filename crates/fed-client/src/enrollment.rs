@@ -42,6 +42,17 @@ pub trait EnrollmentStore: Send + Sync + 'static {
     fn delete_transition(&self) -> Result<(), StoreError>;
     /// Record the staged key before its enrollment submission can reach the service.
     fn mark_enrollment_submission(&self, public_hex: &str) -> Result<(), StoreError>;
+    /// Record the challenge with the intent, returning whether another unresolved
+    /// intent could have used the challenge. Stores without challenge tracking
+    /// cannot safely rule out an earlier POST.
+    fn mark_challenged_enrollment_submission(
+        &self,
+        public_hex: &str,
+        _challenge_id: &str,
+    ) -> Result<bool, StoreError> {
+        self.mark_enrollment_submission(public_hex)?;
+        Ok(true)
+    }
     /// Remove an intent after a durable pending or transition record takes custody.
     fn clear_enrollment_submission(&self, public_hex: &str) -> Result<(), StoreError>;
     /// Read all staged keys whose submissions might have reached the service.
@@ -393,7 +404,8 @@ impl EnrollmentClient {
                     parse_challenge_body,
                     "challenge",
                 )
-                .await?;
+                .await
+                .map_err(|failure| failure.error)?;
             let context = EnrollPopContext::new(
                 self.identity.as_ref(),
                 self.signer.as_ref(),
@@ -440,26 +452,60 @@ impl EnrollmentClient {
                 return Err(error);
             }
         };
-        if let Some(public) = push_key.clone() {
+        let earlier_submission = if let Some(public) = push_key.clone() {
             let store = self.store.clone();
             let writer = Arc::clone(&writer);
+            let challenge_id = submit.challenge_id.clone();
             // A lost POST reply does not show whether the service saved the
             // key. Preserve its intent until a durable record takes custody.
             self.storage(move || {
                 let _writer = writer;
                 store
-                    .mark_enrollment_submission(&public)
+                    .mark_challenged_enrollment_submission(&public, &challenge_id)
                     .map_err(EnrollmentError::Store)
             })
-            .await?;
-        }
-        let (response, retry) = http
+            .await?
+        } else {
+            false
+        };
+        let response = http
             .enroll(
                 &params.account_token,
                 params.dev_operator_secret.as_deref(),
                 &submit,
             )
-            .await?;
+            .await;
+        let (response, retry) = match response {
+            Ok(response) => response,
+            Err(failure) => {
+                if let (true, Some(push), Some(public)) = (
+                    failure.can_discard_key(earlier_submission),
+                    self.push.clone(),
+                    push_key.clone(),
+                ) {
+                    let store = self.store.clone();
+                    let writer = Arc::clone(&writer);
+                    if self
+                        .storage(move || {
+                            let _writer = writer;
+                            // If cleanup stops after clearing the intent, the next
+                            // abandoned-key sweep can still find the staged key.
+                            store
+                                .clear_enrollment_submission(&public)
+                                .map_err(EnrollmentError::Store)?;
+                            push.discard_staged(&public).map_err(EnrollmentError::Store)
+                        })
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!(
+                            "could not clean up the staged sealing key after a refused enrollment"
+                        );
+                    }
+                }
+                return Err(failure.error);
+            }
+        };
         match response {
             EnrollmentSuccess::Active(active) => {
                 self.install_active(&writer, active, &params.account_id, push_key, None)
@@ -761,7 +807,10 @@ pub mod test_probes {
         bearer: &str,
         body: &EnrollRequest,
     ) -> Result<(EnrollmentSuccess, u64), EnrollmentError> {
-        Http::new(base, true)?.enroll(bearer, None, body).await
+        Http::new(base, true)?
+            .enroll(bearer, None, body)
+            .await
+            .map_err(|failure| failure.error)
     }
 }
 

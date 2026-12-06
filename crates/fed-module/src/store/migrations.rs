@@ -1746,6 +1746,14 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             CREATE INDEX IF NOT EXISTS qr_pairing_windows_terminal_age
                 ON qr_pairing_windows (MAX(expires_at_ms, COALESCE(claimed_at_ms, opened_at_ms) + 120000), id)
                 WHERE state IN ('granted','declined','expired');
+         ",
+    },
+    Migration {
+        version: 85,
+        statements: "
+            ALTER TABLE fed_enrollment_seal_intent ADD COLUMN challenge_id TEXT;
+            CREATE INDEX fed_enrollment_seal_intent_challenge
+                ON fed_enrollment_seal_intent (challenge_id);
         ",
     },
 ];

@@ -39,6 +39,38 @@ pub(super) struct Http {
     base: Url,
 }
 
+#[derive(Debug)]
+pub(super) struct StartFailure {
+    pub(super) error: EnrollmentError,
+    cleanup: RefusedKeyCleanup,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RefusedKeyCleanup {
+    Never,
+    FirstAttempt,
+    Always,
+}
+
+impl StartFailure {
+    pub(super) fn can_discard_key(&self, earlier_submission: bool) -> bool {
+        match self.cleanup {
+            RefusedKeyCleanup::Never => false,
+            RefusedKeyCleanup::FirstAttempt => !earlier_submission,
+            RefusedKeyCleanup::Always => true,
+        }
+    }
+}
+
+impl From<EnrollmentError> for StartFailure {
+    fn from(error: EnrollmentError) -> Self {
+        Self {
+            error,
+            cleanup: RefusedKeyCleanup::Never,
+        }
+    }
+}
+
 impl Http {
     pub(super) fn new(
         control_url: &str,
@@ -65,7 +97,7 @@ impl Http {
         bearer: &str,
         dev_secret: Option<&str>,
         request: &EnrollRequest,
-    ) -> Result<(EnrollmentSuccess, u64), EnrollmentError> {
+    ) -> Result<(EnrollmentSuccess, u64), StartFailure> {
         self.start_request(
             "v1/device/enroll",
             bearer,
@@ -85,7 +117,7 @@ impl Http {
         body: &T,
         parse: fn(&[u8]) -> Result<R, MessageError>,
         stage: &'static str,
-    ) -> Result<(R, u64), EnrollmentError> {
+    ) -> Result<(R, u64), StartFailure> {
         let url = self.base.join(path).map_err(invalid)?;
         let mut request = self.client.post(url).bearer_auth(bearer).json(body);
         if let Some(secret) = dev_secret {
@@ -105,27 +137,53 @@ impl Http {
         } else {
             MAX_REPLY_BODY
         };
+        // The hosted parser, proof and metadata checks return 400 before
+        // saving any request. A later refusal can follow a save: the hosted
+        // account-do-approval.ts repair path can install even after a 429
+        // backlog_capacity. An auth_failed 401 proves nothing about an
+        // earlier POST on the same challenge.
+        let is_enroll = stage == "enrollment";
+        let early_cleanup = if is_enroll && status.as_u16() == 400 {
+            RefusedKeyCleanup::Always
+        } else {
+            RefusedKeyCleanup::Never
+        };
         let bytes = read_body(response, limit, || {
             invalid(format!("could not read enroll {stage} response"))
         })
-        .await?;
+        .await
+        .map_err(|error| StartFailure {
+            error,
+            cleanup: early_cleanup,
+        })?;
         if !status.is_success() {
-            #[derive(Deserialize)]
-            struct Refusal {
-                error: String,
-                message: String,
-            }
-            let detail = match serde_json::from_slice::<Refusal>(&bytes) {
-                Ok(body) => format!(
-                    "{{\"error\":\"{}\",\"message\":\"{}\"}}",
-                    body.error, body.message
-                ),
-                Err(_) => String::from_utf8_lossy(&bytes).into_owned(),
+            let body = fed_core::strict_json::parse(&bytes).ok();
+            let fields = body.as_ref().and_then(Value::as_object);
+            let code = fields.and_then(|map| map.get("error")?.as_str());
+            let message = fields.and_then(|map| map.get("message"));
+            let status = status.as_u16();
+            let cleanup = if is_enroll
+                && status == 401
+                && code == Some("auth_failed")
+                && message.is_none_or(Value::is_string)
+            {
+                RefusedKeyCleanup::FirstAttempt
+            } else {
+                early_cleanup
             };
-            return Err(EnrollmentError::StartRefusal {
-                stage,
-                status: status.as_u16(),
-                detail: short_detail(&detail).to_owned(),
+            let detail = match (code, message.and_then(Value::as_str)) {
+                (Some(code), Some(message)) => {
+                    format!("{{\"error\":\"{code}\",\"message\":\"{message}\"}}")
+                }
+                _ => String::from_utf8_lossy(&bytes).into_owned(),
+            };
+            return Err(StartFailure {
+                error: EnrollmentError::StartRefusal {
+                    stage,
+                    status,
+                    detail: short_detail(&detail).to_owned(),
+                },
+                cleanup,
             });
         }
         let value = parse(&bytes).map_err(|error| {
@@ -295,7 +353,8 @@ mod tests {
                     rotation_sig_hex: None,
                 },
             )
-            .await;
+            .await
+            .map_err(|failure| failure.error);
         assert!(
             matches!(result, Err(EnrollmentError::Invalid(ref message)) if *message == size_error(MAX_ACTIVE_REPLY_BODY)),
             "{result:?}"
@@ -338,7 +397,8 @@ mod tests {
                         rotation_sig_hex: None,
                     },
                 )
-                .await;
+                .await
+                .map_err(|failure| failure.error);
             let Err(EnrollmentError::StartRefusal { detail, .. }) = result else {
                 panic!("expected start refusal, got {result:?}");
             };
