@@ -1942,6 +1942,7 @@ struct PeerSession {
     local_membership_generation: u64,
     session_fence: CancellationToken,
     remote_pairing: Option<crate::remote_pair_runtime::Control>,
+    pairing_counter: Option<u64>,
     tombstone_token: CancellationToken,
     membership_token: CancellationToken,
     effect_status_limiter: Arc<Mutex<EffectStatusLimiter>>,

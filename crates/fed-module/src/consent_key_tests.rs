@@ -82,6 +82,10 @@ impl Fixture {
             .keys
             .serve(
                 self.phone,
+                self.store
+                    .roster_ceremony_counter(self.phone)
+                    .unwrap()
+                    .and_then(|counter| counter.try_into().ok()),
                 "Test iPhone",
                 &serde_json::to_vec(&body).unwrap(),
                 notices,

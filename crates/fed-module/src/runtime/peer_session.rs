@@ -895,6 +895,7 @@ impl PeerSession {
                 ),
             )
             .with_federated_peer(peer.public_key)
+            .with_pairing_counter(self.pairing_counter)
             .with_batch_offers(batch_offers())
             .with_own_declared_operations(declared_operations::OwnDeclaredOperations::new(
                 &self.shared,

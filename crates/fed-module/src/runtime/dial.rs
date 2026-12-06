@@ -2561,6 +2561,7 @@ impl ConnectionManager {
             local_membership_generation,
             session_fence,
             remote_pairing,
+            pairing_counter: prepared.remote_pairing_generation,
             tombstone_token: self.link.admission.tombstone_token(),
             membership_token: self.link.admission.membership_token(),
             effect_status_limiter: Arc::new(Mutex::new(EffectStatusLimiter::new())),

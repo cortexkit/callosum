@@ -1435,6 +1435,7 @@ pub struct PeerDispatch {
     identity: Arc<dyn Fn() -> BindIdentity + Send + Sync>,
     pending_cancels: Arc<PendingCancels>,
     federated_peer: Option<fed_core::identity::PublicKey>,
+    pairing_counter: Option<u64>,
     /// The peer's display name, for the notice a consent-key replacement
     /// posts.
     peer_name: String,
@@ -2487,6 +2488,7 @@ impl PeerDispatch {
             identity,
             pending_cancels: Arc::default(),
             federated_peer: None,
+            pairing_counter: None,
             peer_name: String::new(),
             own_declared_operations: None,
             batch_offers: None,
@@ -2500,6 +2502,11 @@ impl PeerDispatch {
 
     pub(crate) fn with_peer_name(mut self, name: &str) -> Self {
         self.peer_name = name.to_string();
+        self
+    }
+
+    pub(crate) fn with_pairing_counter(mut self, counter: Option<u64>) -> Self {
+        self.pairing_counter = counter;
         self
     }
 
@@ -2535,7 +2542,8 @@ impl PeerDispatch {
             Arc::clone(&self.inner) as Arc<dyn LocalManagementCall>,
             "prefrontal",
         );
-        keys.serve(peer, &self.peer_name, body, &notices).await
+        keys.serve(peer, self.pairing_counter, &self.peer_name, body, &notices)
+            .await
     }
 
     async fn prepare_federated_scope_selector(

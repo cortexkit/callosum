@@ -130,6 +130,7 @@ impl ConsentKeys {
     pub async fn serve(
         &self,
         peer: PublicKey,
+        pairing_counter: Option<u64>,
         peer_name: &str,
         body: &[u8],
         notices: &dyn ModuleService,
@@ -137,10 +138,16 @@ impl ConsentKeys {
         let Ok(request) = serde_json::from_slice::<Value>(body) else {
             return invalid("the call body is not JSON");
         };
+        let Some(pairing_counter) = pairing_counter else {
+            return unavailable("this phone session has no current pairing");
+        };
         let params = &request["params"];
         match request["method"].as_str() {
-            Some(REGISTER_OPERATION) => self.register(peer, peer_name, params, notices).await,
-            Some(STATUS_OPERATION) => self.status(peer, params).await,
+            Some(REGISTER_OPERATION) => {
+                self.register(peer, pairing_counter, peer_name, params, notices)
+                    .await
+            }
+            Some(STATUS_OPERATION) => self.status(peer, pairing_counter, params).await,
             _ => invalid("unknown consent key operation"),
         }
     }
@@ -148,6 +155,7 @@ impl ConsentKeys {
     async fn register(
         &self,
         peer: PublicKey,
+        pairing_counter: u64,
         peer_name: &str,
         params: &Value,
         notices: &dyn ModuleService,
@@ -168,7 +176,7 @@ impl ConsentKeys {
         let store = Arc::clone(&self.store);
         let now_ms = fed_core::time::now_ms();
         let registered = crate::blocking::run_blocking("consent key register", move || {
-            store.consent_key_register(peer, &key, now_ms)
+            store.consent_key_register(peer, pairing_counter, &key, now_ms)
         })
         .await;
         let (outcome, pairing) = match registered {
@@ -200,22 +208,23 @@ impl ConsentKeys {
         }))
     }
 
-    async fn status(&self, peer: PublicKey, params: &Value) -> DispatchOutcome {
+    async fn status(
+        &self,
+        peer: PublicKey,
+        pairing_counter: u64,
+        params: &Value,
+    ) -> DispatchOutcome {
         if !params.as_object().is_some_and(|params| params.is_empty()) {
             return invalid("params must be {}");
         }
         let store = Arc::clone(&self.store);
+        let pairing = crate::store::pairing_id(store.incarnation(), pairing_counter);
         let read = crate::blocking::run_blocking("consent key status", move || {
-            let Some(state) = store.paired_device_snapshot(peer)? else {
-                return Ok(None);
-            };
-            let pairing = crate::store::pairing_id(store.incarnation(), state.ceremony_counter);
-            let key = store.consent_key(peer, &pairing)?;
-            Ok::<_, cortexkit_store::StoreError>(Some((pairing, key)))
+            store.consent_key_status(peer, pairing_counter)
         })
         .await;
         match read {
-            Ok(Ok(Some((pairing, key)))) => {
+            Ok(Ok(Some(key))) => {
                 let mut reply = json!({
                     "state": if key.is_some() { "registered" } else { "none" },
                     "computer": self.computer.to_hex(),
