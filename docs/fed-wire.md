@@ -1174,8 +1174,8 @@ its first snapshot receives a new snapshot listing them.
 They hold the phone's config-approval key: a P-256 key held in the phone's hardware
 key store (the Secure Enclave on iOS, Android Keystore/StrongBox on Android) that
 needs a fresh biometric or device-passcode check for every signature, which the phone uses
-to sign its answer to a settings-change card (`ck-config-consent/v2`; vectors in
-`test-vectors/config-consent-v2/`). Callosum keeps one key per pairing of the
+to sign its answer to a settings-change card (`ck-config-consent/v3`; vectors in
+`test-vectors/config-consent-v3/`). Callosum keeps one key per pairing of the
 phone; unpairing, re-pairing and roster retirement delete it, and it is never part
 of a trust export.
 
@@ -1203,14 +1203,18 @@ The phone copies the three identity values verbatim into its signed statement.
 After re-pairing, status returns the new `pairing_id` with `state: "none"`, so
 the phone registers its key again before approving a card.
 
-The signed statement is RFC 8785 (JCS) canonical JSON with exactly nine string
-members: `v: "ck-config-consent/v2"`, `computer`, `device_fingerprint`,
-`pairing_id`, `elicitation_id`, `plan_digest`, `base_revision`, `decision` and
-`issued_at_ms`. The phone copies `elicitation_id` and the plan fields from the
-card it rendered; the id must equal the card id `consent.request` returned to
-callosum, and the plan fields must equal that card's binding. Callosum retains
-its private `correlation` in the binding; it is not a signed member. A v1
-statement is refused at the `parse` check with reason code `signature`.
+The signed statement is RFC 8785 (JCS) canonical JSON with exactly ten string
+members: `v: "ck-config-consent/v3"`, `computer`, `device_fingerprint`,
+`pairing_id`, `elicitation_id`, `plan_digest`, `base_revision`, `decision`,
+`issued_at_ms` and `round`. The phone copies `elicitation_id` and the plan fields
+from the card it rendered; the id must equal the card id `consent.request`
+returned to callosum, and the plan fields must equal that card's binding. The
+signed `round` is the canonical decimal reopen count: an absent `round` on the
+initial card is signed as `"0"`; after a reopen it is the decimal form of the
+card's integer `round`, equal to `consent.answer.expectedRound`. Callosum checks
+it against the answered card's round and retains its private `correlation` in
+the binding, not in the statement. V1 and v2 statements are refused at the
+`parse` check with reason code `signature`.
 
 A malformed key or params answers the module error `consent_key_invalid`; a store
 failure, or a phone with no roster row, answers `consent_key_unavailable`. Both
