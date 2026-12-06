@@ -4182,17 +4182,18 @@ impl RendezvousRuntime {
                     return;
                 }
                 let unresolved = runtime.retry_indeterminate_exposures().await;
-                let delay = if unresolved == 0 {
+                let retry = if unresolved == 0 {
                     backoff = EXPOSURE_RECOVERY_RETRY_INITIAL;
-                    EXPOSURE_RECOVERY_IDLE_POLL
+                    None
                 } else {
                     let delay = crate::backoff::EXPOSURE_RECOVERY.delay(backoff);
                     backoff = (backoff * 2).min(EXPOSURE_RECOVERY_RETRY_CAP);
-                    delay
+                    Some(delay)
                 };
                 tokio::select! {
                     () = runtime.shared.shutdown.cancelled() => return,
-                    () = sleep(delay) => {}
+                    () = runtime.shared.store.management_signals.exposure_recovery_requested() => {},
+                    () = sleep(retry.unwrap_or_default()), if retry.is_some() => {}
                 }
             }
         })

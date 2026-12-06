@@ -33,6 +33,7 @@ pub struct Signals {
     hub: watch::Sender<u64>,
     device_removed: watch::Sender<u64>,
     remote_pairing: watch::Sender<u64>,
+    exposure_recovery: tokio::sync::Notify,
     assertion_grace: tokio::sync::Notify,
     durable_roster: watch::Sender<u64>,
     external_revision: Mutex<std::sync::Weak<ExternalRevision>>,
@@ -178,6 +179,15 @@ impl Signals {
     pub(crate) fn subscribe_remote_pairing(&self) -> watch::Receiver<u64> {
         self.remote_pairing.subscribe()
     }
+
+    pub(crate) fn request_exposure_recovery(&self) {
+        self.exposure_recovery.notify_one();
+    }
+
+    pub(crate) async fn exposure_recovery_requested(&self) {
+        self.exposure_recovery.notified().await;
+    }
+
     pub(crate) fn reschedule_assertion_grace(&self) {
         self.assertion_grace.notify_one();
     }

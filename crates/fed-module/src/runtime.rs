@@ -164,7 +164,6 @@ const TOMBSTONE_RETRY_INITIAL: Duration = Duration::from_secs(1);
 const TOMBSTONE_RETRY_CAP: Duration = Duration::from_secs(60);
 const EXPOSURE_RECOVERY_RETRY_INITIAL: Duration = crate::backoff::EXPOSURE_RECOVERY.initial;
 const EXPOSURE_RECOVERY_RETRY_CAP: Duration = crate::backoff::EXPOSURE_RECOVERY.cap;
-const EXPOSURE_RECOVERY_IDLE_POLL: Duration = Duration::from_secs(30);
 const INCOMPATIBLE_DAEMON_BYE: &str = "incompatible_daemon";
 const FED_SUSPENDED_BYE: &str = fed_core::rdv::FED_SUSPENDED_TERMINAL;
 

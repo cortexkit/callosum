@@ -216,6 +216,12 @@ impl PeerRuntime {
     /// Run this peer's connection lifecycle until shutdown.
     pub async fn run(self) {
         self.admission.ensure_exposure_retry_worker();
+        if self.admission.exposure_indeterminate() {
+            self.shared
+                .store
+                .management_signals
+                .request_exposure_recovery();
+        }
         let peer_fp = self.peer.public_key.fingerprint();
         let admission = Arc::clone(&self.admission);
         let store = Arc::clone(&self.shared.store);

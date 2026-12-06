@@ -273,8 +273,13 @@ struct MdnsSdPublisher {
 
 impl MdnsSdPublisher {
     fn new() -> Result<Self, mdns_sd::Error> {
+        let daemon = ServiceDaemon::new()?;
+        if let Err(error) = daemon.set_ip_check_interval(30) {
+            let _ = daemon.shutdown();
+            return Err(error);
+        }
         Ok(Self {
-            daemon: ServiceDaemon::new()?,
+            daemon,
             fullname: None,
         })
     }
@@ -495,6 +500,7 @@ pub async fn spawn_local_candidate_advertiser(
     let task = tokio::spawn(async move {
         let mut mdns = LocalMdnsPublisher::new(mdns_advertise);
         let mut candidate_publication = CandidatePublicationState::default();
+        let interfaces = Arc::new(std::sync::Mutex::new(InterfaceCache::default()));
         let mut consecutive_failures = 0;
         let mut candidate_refresh = tokio::time::interval(CANDIDATE_REFRESH_INTERVAL);
         let mut settings = shared.settings.clone();
@@ -511,6 +517,7 @@ pub async fn spawn_local_candidate_advertiser(
             &shared.shutdown,
             refresh_local_candidates_with_mapping(
                 &shared,
+                &interfaces,
                 &mut candidate_publication,
                 mdns_advertise,
                 transport_pubkey,
@@ -556,6 +563,7 @@ pub async fn spawn_local_candidate_advertiser(
                 &shared.shutdown,
                 refresh_local_candidates_with_mapping(
                     &shared,
+                    &interfaces,
                     &mut candidate_publication,
                     mdns_advertise,
                     transport_pubkey,
@@ -681,6 +689,7 @@ fn wants_port_mapping(shared: &Shared) -> bool {
 #[allow(clippy::too_many_arguments)]
 async fn refresh_local_candidates_with_mapping<M>(
     shared: &Shared,
+    interfaces: &Arc<std::sync::Mutex<InterfaceCache>>,
     candidate_publication: &mut CandidatePublicationState,
     mdns_advertise: bool,
     transport_pubkey: PublicKey,
@@ -700,8 +709,10 @@ async fn refresh_local_candidates_with_mapping<M>(
     M: MdnsPublisher,
 {
     let listen_addr = shared.profile.listen_addr.clone();
+    let interfaces = Arc::clone(interfaces);
     let base = enumerate_local_candidates_with(move || {
-        local_candidate_advertisement(listen_addr.as_deref(), listener_families)
+        let mut cache = crate::lock_poison::lock(&interfaces);
+        local_candidate_advertisement(listen_addr.as_deref(), listener_families, &mut cache)
     })
     .await
     .map(|(candidates, interfaces)| {
@@ -1068,23 +1079,123 @@ fn sorted_candidate_addrs(candidates: &[LanCandidate]) -> Vec<&str> {
 /// Enumerates this machine's interfaces once, publishes their private subnets to
 /// the dialer, and builds the candidate set. Synchronous: callers run it on the
 /// blocking pool through `enumerate_local_candidates_with`.
+const INTERFACE_RESCUE_INTERVAL: Duration = Duration::from_secs(600);
+
+#[derive(Default)]
+struct InterfaceCache {
+    last: Option<(
+        Vec<InterfaceRecord>,
+        InterfaceTable,
+        Option<String>,
+        Instant,
+    )>,
+}
+
+impl InterfaceCache {
+    fn refresh(
+        &mut self,
+        now: Instant,
+        cheap: Vec<InterfaceRecord>,
+        inspect: impl FnOnce() -> (InterfaceTable, Option<String>, bool),
+    ) -> (InterfaceTable, Option<String>) {
+        if let Some((previous, table, route, deadline)) = &self.last {
+            if previous == &cheap && now < *deadline {
+                return (table.clone(), route.clone());
+            }
+        }
+        let (table, route, flags_readable) = inspect();
+        // Retry unreadable address flags on the next sample; do not cache an
+        // outage for ten minutes. Unclassified IPv6 is still withheld.
+        let deadline = if flags_readable {
+            now + INTERFACE_RESCUE_INTERVAL
+        } else {
+            now
+        };
+        self.last = Some((cheap, table.clone(), route.clone(), deadline));
+        (table, route)
+    }
+}
+
+#[test]
+fn interface_cache_inspects_only_on_change_or_rescue_deadline() {
+    let mut cache = InterfaceCache::default();
+    let now = Instant::now();
+    let build = |name: &str| {
+        (
+            InterfaceTable {
+                default_interface: name.into(),
+                interfaces: Vec::new(),
+            },
+            None,
+            true,
+        )
+    };
+    let (first, _) = cache.refresh(now, Vec::new(), || build("first"));
+    let (unchanged, _) = cache.refresh(now + CANDIDATE_REFRESH_INTERVAL, Vec::new(), || {
+        panic!("unchanged interfaces must not repeat the expensive inspection")
+    });
+    assert_eq!(first, unchanged);
+    let (rescued, _) = cache.refresh(now + INTERFACE_RESCUE_INTERVAL, Vec::new(), || {
+        build("rescued")
+    });
+    assert_eq!(rescued.default_interface, "rescued");
+    let changed = vec![InterfaceRecord {
+        name: "changed".into(),
+        index: 42,
+        addresses: Vec::new(),
+        ipv4_subnets: Vec::new(),
+        ipv6_subnets: Vec::new(),
+        deprecated_addresses: HashSet::new(),
+        temporary_addresses: HashSet::new(),
+    }];
+    let (updated, _) = cache.refresh(now + INTERFACE_RESCUE_INTERVAL, changed, || {
+        build("changed")
+    });
+    assert_eq!(updated.default_interface, "changed");
+}
+
 fn local_candidate_advertisement(
     listen_addr: Option<&str>,
     listener_families: ListenerFamilies,
+    cache: &mut InterfaceCache,
 ) -> Result<(CandidateSet, InterfaceTable), CandidateEnumerationError> {
     // Outbound LAN policy needs every interface even when the listener is
     // concrete or disabled. Publishing prefixes never advertises extra endpoints.
-    let table = match enumerate_interface_table() {
-        Ok(table) => table,
-        Err(error) => {
-            replace_private_subnets(own_private_subnets(), Vec::new());
-            return Err(error);
-        }
+    let interfaces = default_net::get_interfaces();
+    // macOS obtains per-address IPv6 flags from ifconfig. On the other
+    // platforms the native read is cheap and keeps flag-only changes visible.
+    #[cfg(target_os = "macos")]
+    let cheap = interface_records(
+        interfaces.clone(),
+        Ok(Ipv6AddressFlagsByInterface::default()),
+    );
+    #[cfg(not(target_os = "macos"))]
+    let (cheap, flags_readable) = {
+        let flags = ipv6_address_flags_by_interface(&interfaces);
+        let readable = flags.is_ok();
+        (interface_records(interfaces.clone(), flags), readable)
     };
+    let (table, default_interface) = cache.refresh(Instant::now(), cheap.clone(), || {
+        #[cfg(target_os = "macos")]
+        let (records, flags_readable) = {
+            let flags = ipv6_address_flags_by_interface(&interfaces);
+            let readable = flags.is_ok();
+            (interface_records(interfaces, flags), readable)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let records = cheap;
+        let default_interface = default_route::interface_name(&records);
+        let table = InterfaceTable {
+            default_interface: default_net::get_default_interface()
+                .map(|i| i.name)
+                .unwrap_or_default(),
+            interfaces: records,
+        };
+        (table, default_interface, flags_readable)
+    });
     publish_private_subnets(own_private_subnets(), &table);
     // Keep the route-table preference separate from the existing advertisement
     // ranking hint so this display change cannot reorder cloud or mDNS data.
-    let default_interface = default_route::interface_name(&table.interfaces);
     let candidates = local_candidate_advertisement_from_table(
         listen_addr,
         listener_families,

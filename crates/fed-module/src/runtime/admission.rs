@@ -536,6 +536,9 @@ impl PeerAdmission {
         drop(state);
         if changed {
             self.publish_authority_change();
+            if let Some((_, store)) = self.exposure_context.as_ref() {
+                store.management_signals.request_exposure_recovery();
+            }
         }
         advanced
     }
@@ -1051,6 +1054,9 @@ impl PeerAdmission {
         };
         if changed {
             self.publish_authority_change();
+            if let Some((_, store)) = self.exposure_context.as_ref() {
+                store.management_signals.request_exposure_recovery();
+            }
         }
         changed
     }
