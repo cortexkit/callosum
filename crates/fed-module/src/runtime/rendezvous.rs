@@ -1050,6 +1050,11 @@ impl RendezvousRuntime {
         &self.shared.store.management_signals
     }
 
+    /// The inventory reader every open `callosum.devices_watch` shares.
+    pub(crate) fn devices_feed(&self) -> &crate::devices_watch::InventoryFeed {
+        &self.devices_feed
+    }
+
     pub(super) fn new(shared: Arc<Shared>, router: AcceptRouter) -> Self {
         Self {
             paired_names: Arc::new(StdRwLock::new(pairing_names(&shared.profile))),
@@ -1060,6 +1065,7 @@ impl RendezvousRuntime {
             peer_tasks: Arc::new(StdMutex::new(Some(tokio::task::JoinSet::new()))),
             executor: tokio::runtime::Handle::try_current().ok(),
             registry_rows: Arc::new(StdMutex::new(HashMap::new())),
+            devices_feed: Arc::default(),
             #[cfg(test)]
             before_peer_insert: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
@@ -1636,6 +1642,8 @@ impl RendezvousRuntime {
     /// Build from the live roster so pending and unverified peers remain visible;
     /// connection and subscription state come from the existing health entries.
     pub fn devices_read(&self) -> Result<serde_json::Value, StoreError> {
+        #[cfg(test)]
+        self.count_inventory_read();
         let hub = self.shared.store.hub_inventory()?;
         let health = self.shared.health.snapshot();
         let paired_names = self

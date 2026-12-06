@@ -2039,13 +2039,17 @@ impl ModuleHandler for FedModuleHandler {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .clone();
-                let candidate_updates = self.state.candidate_updates.get();
+                let candidate_updates = self.state.candidate_updates.get().cloned();
                 devices_watch::handle_value(
                     runtime.as_ref(),
                     caller.as_ref(),
                     &request.value,
                     self.state.listen_addr.get().copied(),
-                    || candidate_updates.map(devices_read::lan_addrs_from_candidates),
+                    move || {
+                        candidate_updates
+                            .as_ref()
+                            .map(devices_read::lan_addrs_from_candidates)
+                    },
                     &ctx,
                 )
                 .await

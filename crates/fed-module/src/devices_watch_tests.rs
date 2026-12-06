@@ -440,3 +440,83 @@ async fn the_watch_ends_with_stream_end_on_cancel_drain_and_shutdown() {
         module.shutdown().await;
     }
 }
+
+/// Every open watch follows one shared inventory reader. Each watch used to
+/// run its own, so three open watches cost three full inventory reads per
+/// interval; now they cost one, and the reader stops when the last watch
+/// closes.
+#[tokio::test]
+async fn open_watches_share_one_inventory_reader() {
+    let (fixture, peer) = fixture_with_phone("devices-watch-shared-reader");
+    fixture.shared.health.set_for_peer(peer, "phone", "dialing");
+    let interval = Duration::from_millis(200);
+    let mut watches = Vec::new();
+    for _ in 0..3 {
+        let runtime = Arc::clone(&fixture.runtime);
+        let (notices, received) = mpsc::unbounded_channel();
+        let ended = CancellationToken::new();
+        let stop = ended.clone();
+        let task = tokio::spawn(async move {
+            serve(
+                Some(&runtime),
+                Some(&Principal::Direct),
+                &request(),
+                Some(LISTEN.parse().unwrap()),
+                || Some(vec![LAN.to_string()]),
+                move |notice| {
+                    let sent = notices.send(notice).is_ok();
+                    async move { sent }
+                },
+                stop.cancelled_owned(),
+                interval,
+            )
+            .await
+        });
+        watches.push((received, ended, task));
+    }
+    for (received, _, _) in &mut watches {
+        assert_eq!(
+            next_notice(received).await["devices"][0]["tunnel"],
+            "dialing"
+        );
+    }
+
+    let before = fixture.runtime.inventory_read_count();
+    tokio::time::sleep(interval * 5).await;
+    let reads = fixture.runtime.inventory_read_count() - before;
+    assert!(
+        reads <= 8,
+        "three open watches made {reads} inventory reads in five intervals; \
+         one shared reader makes about five"
+    );
+    assert!(
+        reads >= 2,
+        "the shared reader stopped re-reading while watches were open: {reads} reads"
+    );
+
+    // A change still reaches every open watch.
+    fixture
+        .shared
+        .health
+        .set_for_peer(peer, "phone", "established");
+    for (received, _, _) in &mut watches {
+        assert_eq!(
+            next_notice(received).await["devices"][0]["tunnel"],
+            "established"
+        );
+    }
+
+    for (_, ended, task) in watches {
+        ended.cancel();
+        assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
+    }
+    // Let a read already under way finish, then nothing more is read.
+    tokio::time::sleep(interval * 2).await;
+    let after_close = fixture.runtime.inventory_read_count();
+    tokio::time::sleep(interval * 3).await;
+    assert_eq!(
+        fixture.runtime.inventory_read_count(),
+        after_close,
+        "the shared reader kept reading after every watch closed"
+    );
+}

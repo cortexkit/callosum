@@ -783,6 +783,8 @@ pub struct RendezvousRuntime {
     executor: Option<tokio::runtime::Handle>,
     registry_rows: Arc<StdMutex<HashMap<PublicKey, RegistryRow>>>,
     paired_names: Arc<StdRwLock<HashMap<PublicKey, String>>>,
+    /// The one inventory reader shared by every open `callosum.devices_watch`.
+    devices_feed: Arc<crate::devices_watch::InventoryFeed>,
     #[cfg(test)]
     before_peer_insert: Arc<StdMutex<Option<OneShotTestHook>>>,
     #[cfg(test)]

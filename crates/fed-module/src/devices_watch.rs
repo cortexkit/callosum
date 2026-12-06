@@ -15,14 +15,26 @@
 //! address watch, the expose-profile gauge and the local catalog. The re-read
 //! is the same lookup `devices_read` runs, on the blocking pool, so no store
 //! read happens on an async worker.
+//!
+//! All open watches share one reader ([`InventoryFeed`]): it re-reads once per
+//! interval while at least one watch is open and stops when the last closes,
+//! so the cost does not grow with the number of open apps and windows. A watch
+//! that opens while the reader runs gets the latest snapshot at once, which is
+//! at most one interval old.
 
 use crate::{devices_read, runtime::RendezvousRuntime, DEVICES_WATCH_OPERATION};
 use futures_util::future::BoxFuture;
 use serde_json::Value;
-use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    net::SocketAddr,
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
 use subc_client_rs::{HandlerOutcome, RequestCtx};
 use subc_protocol::Principal;
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 /// Shortest time between two notices, and how often the inventory is re-read
 /// while nothing changes.
@@ -55,7 +67,7 @@ pub async fn handle_value(
     caller: Option<&Principal>,
     value: &Value,
     listen_addr: Option<SocketAddr>,
-    lan_addrs: impl FnMut() -> Option<Vec<String>>,
+    lan_addrs: impl FnMut() -> Option<Vec<String>> + Send + 'static,
     ctx: &RequestCtx,
 ) -> HandlerOutcome {
     serve(
@@ -98,7 +110,7 @@ pub(crate) async fn serve<E, EF>(
     caller: Option<&Principal>,
     value: &Value,
     listen_addr: Option<SocketAddr>,
-    mut lan_addrs: impl FnMut() -> Option<Vec<String>>,
+    mut lan_addrs: impl FnMut() -> Option<Vec<String>> + Send + 'static,
     emit: E,
     ended: impl Future<Output = ()>,
     interval: Duration,
@@ -110,15 +122,174 @@ where
     if let Err(refusal) = check_request(caller, value) {
         return refusal;
     }
-    let runtime = runtime.cloned();
+    let reader_runtime = runtime.cloned();
     let read = move || {
-        let runtime = runtime.clone();
+        let runtime = reader_runtime.clone();
         // Read the addresses before the lookup starts, as devices_read does,
         // so the candidate watch is never borrowed across an await.
         let lan_addrs = lan_addrs();
         async move { devices_read::read_reply(runtime.as_ref(), listen_addr, lan_addrs).await }
     };
-    run(read, emit, ended, interval).await
+    match runtime {
+        Some(runtime) => {
+            let feed = runtime.devices_feed().join(read, interval);
+            follow(feed, emit, ended, change_key).await
+        }
+        // Without a runtime the read refuses at once, as devices_read does.
+        None => run(read, emit, ended, interval).await,
+    }
+}
+
+/// A refusal the shared reader got, kept so every watch can end with it.
+#[derive(Clone, Debug)]
+struct Refusal {
+    code: String,
+    message: String,
+}
+
+impl Refusal {
+    fn from_outcome(outcome: HandlerOutcome) -> Self {
+        match outcome {
+            HandlerOutcome::Error { code, message } => Self { code, message },
+            // `devices_read::read_reply` refuses only with a typed error.
+            _ => Self {
+                code: "fed_target_unavailable".into(),
+                message: "could not read device inventory".into(),
+            },
+        }
+    }
+}
+
+type FeedSnapshot = Option<Result<Value, Refusal>>;
+
+/// The one inventory reader every open `callosum.devices_watch` follows.
+///
+/// A watch joins the running reader, or starts one when none runs. The reader
+/// re-reads once per interval and publishes each result; it stops when the
+/// last watch holding it goes away. Without this, every open watch ran its
+/// own reader and N open watches cost N full inventory reads per interval.
+#[derive(Default)]
+pub(crate) struct InventoryFeed {
+    live: Mutex<Weak<FeedHandle>>,
+}
+
+/// One watch's hold on the running reader. Dropping the last one stops it.
+struct FeedHandle {
+    snapshots: watch::Receiver<FeedSnapshot>,
+    stop: CancellationToken,
+}
+
+impl Drop for FeedHandle {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+impl InventoryFeed {
+    /// Join the running reader, or start one with `read` and `interval`.
+    /// `read` is dropped unused when a reader already runs.
+    fn join<R, RF>(&self, read: R, interval: Duration) -> Arc<FeedHandle>
+    where
+        R: FnMut() -> RF + Send + 'static,
+        RF: Future<Output = Result<Value, HandlerOutcome>> + Send + 'static,
+    {
+        let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(handle) = live.upgrade() {
+            return handle;
+        }
+        let (publish, snapshots) = watch::channel(None);
+        let stop = CancellationToken::new();
+        tokio::spawn(refresh_feed(read, publish, stop.clone(), interval));
+        let handle = Arc::new(FeedHandle { snapshots, stop });
+        *live = Arc::downgrade(&handle);
+        handle
+    }
+}
+
+/// Read, publish, wait one interval, until the last watch lets go.
+async fn refresh_feed<R, RF>(
+    mut read: R,
+    publish: watch::Sender<FeedSnapshot>,
+    stop: CancellationToken,
+    interval: Duration,
+) where
+    R: FnMut() -> RF,
+    RF: Future<Output = Result<Value, HandlerOutcome>>,
+{
+    loop {
+        let snapshot = tokio::select! {
+            biased;
+            () = stop.cancelled() => return,
+            snapshot = read() => snapshot,
+        };
+        publish.send_replace(Some(snapshot.map_err(Refusal::from_outcome)));
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(interval) => {}
+        }
+    }
+}
+
+/// Send the shared reader's snapshots to one watch.
+///
+/// The first snapshot is sent as soon as there is one. After that a snapshot
+/// is sent only when its `change_key` differs from the last one sent; the
+/// reader publishes at most once per interval, so notices stay that far
+/// apart. A refused read ends the watch with the refusal, as `devices_read`
+/// would answer it; the client can subscribe again.
+async fn follow<E, EF>(
+    feed: Arc<FeedHandle>,
+    mut emit: E,
+    ended: impl Future<Output = ()>,
+    change_key: impl Fn(&Value) -> Value,
+) -> HandlerOutcome
+where
+    E: FnMut(Vec<u8>) -> EF,
+    EF: Future<Output = bool>,
+{
+    tokio::pin!(ended);
+    let mut snapshots = feed.snapshots.clone();
+    let mut last_sent: Option<Value> = None;
+    loop {
+        let current = snapshots.borrow_and_update().clone();
+        match current {
+            None => {}
+            Some(Err(refusal)) => {
+                return HandlerOutcome::Error {
+                    code: refusal.code,
+                    message: refusal.message,
+                }
+            }
+            Some(Ok(snapshot)) => {
+                let key = change_key(&snapshot);
+                if last_sent.as_ref() != Some(&key) {
+                    let body =
+                        serde_json::to_vec(&snapshot).expect("inventory snapshot serializes");
+                    let delivered = tokio::select! {
+                        biased;
+                        () = &mut ended => return HandlerOutcome::Streamed,
+                        delivered = emit(body) => delivered,
+                    };
+                    if !delivered {
+                        return HandlerOutcome::Streamed;
+                    }
+                    last_sent = Some(key);
+                }
+            }
+        }
+        tokio::select! {
+            biased;
+            () = &mut ended => return HandlerOutcome::Streamed,
+            changed = snapshots.changed() => {
+                // The reader only stops once every handle is gone, and this
+                // watch still holds one, so this means it panicked.
+                if changed.is_err() {
+                    return HandlerOutcome::Streamed;
+                }
+            }
+        }
+    }
 }
 
 /// Same params and caller rules as `callosum.devices_read`: empty object
