@@ -2627,12 +2627,18 @@ mod join_flow {
     #[tokio::test]
     async fn a_computer_pair_joins_through_material_proofs_adopt_and_status() {
         let machine = ed25519_hex(6);
-        let h = harness("http://127.0.0.1:9", Some(machine.clone()));
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let pending = status(&pair_view(&device, &machine, "pending"));
+        let server = Server::new(vec![
+            Step::get(&path(""), pending.clone()),
+            Step::get(&path(""), pending),
+        ]);
+        let h = harness_with_device(&server.url, Some(machine.clone()), device);
 
         let material = call(&h, MATERIAL, material_params()).await.unwrap();
         assert_eq!(material["x25519_pubkey_hex"], h.device.public().to_hex());
         assert_eq!(material["capabilities"], json!(["fed-serve"]));
-        assert_eq!(material["rendezvous_url"], "http://127.0.0.1:9");
+        assert_eq!(material["rendezvous_url"], server.url.trim_end_matches('/'));
         // A retry before the registration offers the same material.
         assert_eq!(
             call(&h, MATERIAL, material_params()).await.unwrap(),
@@ -2714,6 +2720,7 @@ mod join_flow {
         let (code, refusal) = call(&h, MATERIAL, material_params()).await.unwrap_err();
         assert_eq!(code, REFUSED);
         assert_eq!(refusal["detail"]["enrollment_id"], ID);
+        assert_eq!(server.finish(), 2);
     }
 
     #[tokio::test]
@@ -2742,6 +2749,7 @@ mod join_flow {
             ),
         );
         let server = Server::new(vec![
+            Step::get(&path(""), status(&pair_view(&device, &machine, "pending"))),
             Step::get(&path(""), status(&pair_view(&device, &machine, "pending"))),
             Step::get(&path(""), status(&ready)),
             Step::post(&path("/proof/challenge"), &challenge),
@@ -2802,7 +2810,7 @@ mod join_flow {
             call(&h, STATUS, json!({})).await.unwrap(),
             json!({"state":"active","enrollment_id":ID,"account":ACCOUNT})
         );
-        assert_eq!(server.finish(), 4);
+        assert_eq!(server.finish(), 5);
     }
 
     #[tokio::test]
@@ -3064,7 +3072,12 @@ mod join_flow {
     #[tokio::test]
     async fn an_earlier_signed_registration_stays_adoptable() {
         let machine = ed25519_hex(6);
-        let h = harness("http://127.0.0.1:9", Some(machine.clone()));
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let server = Server::new(vec![Step::get(
+            &path(""),
+            status(&pair_view(&device, &machine, "pending")),
+        )]);
+        let h = harness_with_device(&server.url, Some(machine.clone()), device);
         let material = call(&h, MATERIAL, material_params()).await.unwrap();
         call(
             &h,
@@ -3082,6 +3095,7 @@ mod join_flow {
                 .unwrap(),
             json!({"enrollment_id": ID, "already_saved": false})
         );
+        assert_eq!(server.finish(), 1);
     }
 
     #[tokio::test]
@@ -3128,6 +3142,48 @@ mod join_flow {
         assert_eq!(call(&h, ADOPT, renamed).await.unwrap_err().0, REFUSED);
     }
 
+    #[tokio::test]
+    async fn join_adoption_checks_bearer_scope_before_taking_custody() {
+        use cortexkit_fed_client::enrollment::EnrollmentStore;
+
+        let machine = ed25519_hex(6);
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let refused = || {
+            Step::get(&path(""), json!({}))
+                .bearer(Some("other-enrollment"))
+                .refusal(404, "enrollment_not_found")
+        };
+        let server = Server::new(vec![
+            refused(),
+            Step::get(&path(""), status(&pair_view(&device, &machine, "pending"))),
+            refused(),
+        ]);
+        let h = harness_with_device(&server.url, Some(machine.clone()), device);
+        let material = call(&h, MATERIAL, material_params()).await.unwrap();
+        call(
+            &h,
+            PROOFS,
+            proofs_request(&material, &machine, "Studio computer"),
+        )
+        .await
+        .unwrap();
+        let mut wrong = adopt_params(&h, &machine, CHALLENGE);
+        wrong["device_enrollment_token"] = json!("other-enrollment");
+        assert_eq!(call(&h, ADOPT, wrong.clone()).await.unwrap_err().0, REFUSED);
+        assert!(h.context.secrets.read_pending().unwrap().is_none());
+        assert_eq!(
+            call(&h, MATERIAL, material_params()).await.unwrap(),
+            material
+        );
+        call(&h, ADOPT, adopt_params(&h, &machine, CHALLENGE))
+            .await
+            .unwrap();
+        let saved = h.context.secrets.read_pending().unwrap().unwrap();
+        assert_eq!(call(&h, ADOPT, wrong).await.unwrap_err().0, REFUSED);
+        assert_eq!(h.context.secrets.read_pending().unwrap().unwrap(), saved);
+        assert_eq!(server.finish(), 3);
+    }
+
     /// A machine key id that isn't the one material was staged for is refused.
     #[tokio::test]
     async fn proofs_refuse_another_machine_key_id() {
@@ -3146,17 +3202,7 @@ mod join_flow {
     async fn status_reports_an_unanswered_cloud_as_unavailable() {
         let machine = ed25519_hex(6);
         let h = harness("http://127.0.0.1:9", Some(machine.clone()));
-        let material = call(&h, MATERIAL, material_params()).await.unwrap();
-        call(
-            &h,
-            PROOFS,
-            proofs_request(&material, &machine, "Studio computer"),
-        )
-        .await
-        .unwrap();
-        call(&h, ADOPT, adopt_params(&h, &machine, CHALLENGE))
-            .await
-            .unwrap();
+        seed_pending(&h, &machine);
         assert_eq!(
             call(&h, STATUS, json!({})).await.unwrap_err().0,
             "fed_target_unavailable"
@@ -3201,10 +3247,13 @@ mod join_flow {
 
         let machine = ed25519_hex(6);
         let device = Arc::new(DeviceKeypair::generate().unwrap());
-        let server = Server::new(vec![Step::get(
-            &path(""),
-            status(&pair_view(&device, &machine, "cancelled")),
-        )]);
+        let server = Server::new(vec![
+            Step::get(&path(""), status(&pair_view(&device, &machine, "pending"))),
+            Step::get(
+                &path(""),
+                status(&pair_view(&device, &machine, "cancelled")),
+            ),
+        ]);
         let dir = Dir::new();
         let source = dir.source_with(device.clone());
         let context = Arc::new(
@@ -3245,7 +3294,7 @@ mod join_flow {
             assert_eq!(refusal["detail"]["enrollment_id"], ID);
         }
         assert!(push(&h).find_staged(&key).unwrap().is_none());
-        assert_eq!(server.finish(), 1);
+        assert_eq!(server.finish(), 2);
         // A new join starts clean.
         call(&h, MATERIAL, material_params()).await.unwrap();
         assert_eq!(

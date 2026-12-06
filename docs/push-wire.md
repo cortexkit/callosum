@@ -1192,7 +1192,8 @@ another sign-in over the join.
   only a `pair` view of this computer's own keys and platform whose account,
   machine key and name match what
   its proofs for that challenge signed for, and only while this computer has no
-  credential. It saves the view durably as this computer's pending enrollment and
+  credential. It checks the handed-over device bearer against the status route
+  before saving the view durably as this computer's pending enrollment and
   replies `{"enrollment_id","already_saved"}`. Adopting the same enrollment again
   replies `already_saved: true`; a different enrollment under that id is refused.
 - `callosum.join_status` takes `{}` and runs one status round of the saved join,

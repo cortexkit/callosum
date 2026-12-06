@@ -755,6 +755,7 @@ impl EnrollmentClient {
                     "a different enrollment is saved under this enrollment id",
                 ));
             }
+            self.check_pair_handoff(&pending).await?;
             // Finish what a crash after the save may have left: the staged key's
             // submission mark is cleared once a pending record owns the key.
             if let Some(public) = saved.push_seal_pubkey_hex {
@@ -784,8 +785,48 @@ impl EnrollmentClient {
             }
             (None, _) => {}
         }
+        self.check_pair_handoff(&pending).await?;
         self.save_pending(&pending).await?;
         Ok(false)
+    }
+
+    async fn check_pair_handoff(&self, pending: &PendingEnrollment) -> Result<(), EnrollmentError> {
+        let expected = &pending.enrollment;
+        if !expected.is_computer_pair() {
+            return Ok(());
+        }
+        let http = Http::new(&pending.control_url, self.allow_insecure_http)?;
+        let path = format!("v1/device/enrollments/{}", expected.enrollment_id);
+        // Check the handed-over bearer without refreshing it or updating any
+        // existing pending record. A corrected handoff must remain possible.
+        let response: http::Reply<EnrollmentStatus> =
+            match http.request(&path, &pending.enrollment_token, None).await {
+                Err(EnrollmentError::Refusal {
+                    status: 401 | 403 | 404,
+                    ..
+                }) => {
+                    return Err(invalid(
+                        "the cloud refused the handed-over enrollment bearer",
+                    ));
+                }
+                other => other?,
+            };
+        let actual = response.value.enrollment;
+        actual.validate().map_err(invalid)?;
+        if actual.enrollment_id != expected.enrollment_id
+            || actual.account != expected.account
+            || actual.roster != expected.roster
+            || actual.fingerprint != expected.fingerprint
+            || actual.machine != expected.machine
+            || actual.device_name != expected.device_name
+            || actual.platform != expected.platform
+            || !matches!(actual.state.as_str(), "pending" | "active")
+        {
+            return Err(invalid(
+                "status did not confirm the handed-over computer pair",
+            ));
+        }
+        Ok(())
     }
 
     /// Fence new store work and drain blocking calls already started.
