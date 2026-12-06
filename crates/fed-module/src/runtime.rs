@@ -397,7 +397,7 @@ pub struct HealthState {
     before_policy_snapshot: StdMutex<Option<OneShotTestHook>>,
     rendezvous: std::sync::Mutex<RendezvousHealth>,
     rendezvous_credential_error: AtomicBool,
-    identity_error: std::sync::Mutex<Option<&'static str>>,
+    identity_error: std::sync::Mutex<Option<IdentityBoot>>,
     candidate_publication: std::sync::Mutex<CandidatePublicationHealth>,
     bus_publish: std::sync::Mutex<BusPublishHealth>,
     /// The mapping state and the last reachability verdict, written together

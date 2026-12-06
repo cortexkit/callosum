@@ -445,7 +445,7 @@ pub async fn wait_for_identity(
     vault: Arc<dyn Vault>,
     health: Arc<crate::runtime::HealthState>,
 ) -> Result<Arc<SecretSource>, String> {
-    health.set_identity_unavailable();
+    health.set_identity_waiting();
     loop {
         let (attempt_key, attempt_token, attempt_store, attempt_vault) =
             (key.clone(), token.clone(), store.clone(), vault.clone());
@@ -462,6 +462,7 @@ pub async fn wait_for_identity(
         let source = match result {
             Ok(source) => source,
             Err(StartupError::Unavailable) => {
+                health.set_identity_unavailable();
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 continue;
             }
@@ -475,13 +476,17 @@ pub async fn wait_for_identity(
             Err(StartupError::Invalid(error)) => return Err(error),
         };
         let source = Arc::new(source);
-        recover_boot_install(&source, &key).await?;
+        recover_boot_install(&source, &key, &health).await?;
         health.clear_identity_error();
         return Ok(source);
     }
 }
 
-async fn recover_boot_install(source: &Arc<SecretSource>, key: &Path) -> Result<(), String> {
+async fn recover_boot_install(
+    source: &Arc<SecretSource>,
+    key: &Path,
+    health: &crate::runtime::HealthState,
+) -> Result<(), String> {
     use cortexkit_fed_client::enrollment::EnrollmentError;
 
     if !source.boot_transition_present {
@@ -516,6 +521,7 @@ async fn recover_boot_install(source: &Arc<SecretSource>, key: &Path) -> Result<
             Err(EnrollmentError::Store(error))
                 if error.to_string() == VaultError::Unavailable.to_string() =>
             {
+                health.set_identity_unavailable();
                 retrying = true;
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }

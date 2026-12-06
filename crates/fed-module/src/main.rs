@@ -780,7 +780,7 @@ async fn run_module(
 
     // Register: the storage descriptor arrives on HELLO_ACK.
     let health = Arc::new(HealthState::default());
-    health.set_identity_unavailable();
+    health.set_identity_waiting();
     let (storage_tx, storage_rx) = tokio::sync::oneshot::channel();
     let handler_state = Arc::new(FedModuleHandlerState {
         settings: Some(Arc::clone(&managed_settings)),
@@ -2470,9 +2470,11 @@ impl ModuleHandler for FedModuleHandler {
         if let Some((stage, message)) = stage {
             metrics["startup_stage"] = serde_json::json!(stage);
             // The daemon delays opening new routes until the module is ready.
-            // Normal startup is not a health failure. A failure to read the
-            // credential vault or to apply settings still reports Failing.
-            if status != subc_protocol::session::HealthStatus::Failing {
+            // Waiting for the first vault attempt is normal. Once an attempt
+            // failed, keep its non-OK status until the vault answers.
+            if status != subc_protocol::session::HealthStatus::Failing
+                && !self.state.health.identity_attempt_failed()
+            {
                 status = subc_protocol::session::HealthStatus::Ok;
                 summary = Some(message.into());
             }

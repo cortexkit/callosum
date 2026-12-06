@@ -60,6 +60,36 @@ async fn health_summary_explains_wait_for_vault_identity() {
 }
 
 #[tokio::test]
+async fn failed_identity_attempt_keeps_startup_health_degraded() {
+    let handler = tests::test_handler();
+    handler.state.set_startup_stage(Some((
+        "identity",
+        "Waiting for the vault to load this computer's identity",
+    )));
+    handler.state.health.set_identity_waiting();
+    assert_eq!(checked_health(&handler).await.status, HealthStatus::Ok);
+    handler.state.health.set_identity_unavailable();
+
+    let report = checked_health(&handler).await;
+    assert_eq!(report.status, HealthStatus::Degraded);
+    assert_eq!(
+        report.metrics.unwrap()["identity_error"],
+        "identity_unavailable"
+    );
+    let summary = report.summary.unwrap();
+    assert!(summary.chars().count() < 200);
+    assert!(!summary.contains(['\n', '\r', '{', '[']));
+
+    handler.state.health.set_vault_upgrade_required();
+    let report = checked_health(&handler).await;
+    assert_eq!(report.status, HealthStatus::Failing);
+    assert_eq!(
+        report.metrics.unwrap()["identity_error"],
+        "vault_upgrade_required"
+    );
+}
+
+#[tokio::test]
 async fn health_summary_is_absent_when_ok() {
     let handler = tests::test_handler();
     handler.state.health.set_for_peer(
