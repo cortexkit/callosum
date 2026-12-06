@@ -20,6 +20,8 @@ pub(crate) struct ShareStoreState {
     before_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     sweeps_completed: AtomicU64,
+    #[cfg(test)]
+    cap_count_queries: AtomicU64,
 }
 
 impl Default for ShareStoreState {
@@ -35,6 +37,8 @@ impl Default for ShareStoreState {
             before_commit: Mutex::new(None),
             #[cfg(test)]
             sweeps_completed: AtomicU64::new(0),
+            #[cfg(test)]
+            cap_count_queries: AtomicU64::new(0),
         }
     }
 }
@@ -253,8 +257,9 @@ impl FedStore {
                     Ok(resources) => resources,
                     Err(code) => return Ok(ShareAdmit::Reply(ShareReply::error(code, true))),
                 };
-                let count: usize = tx.query_row("SELECT COUNT(*) FROM share_calls WHERE peer_fp=?1", [request.peer], |r| sql_unsigned(r, 0))?;
-                if !existing && count >= SHARE_ROWS_MAX {
+                // A not_run retry already owns a row, so it cannot make the
+                // store exceed the cap and need not count its peer's rows.
+                if !existing && self.count_share_rows_for_cap(&tx, request.peer)? >= SHARE_ROWS_MAX {
                     self.share.prune_wake.notify_one();
                     return Ok(ShareAdmit::Reply(ShareReply::error("fed_busy", true)));
                 }
@@ -288,6 +293,20 @@ impl FedStore {
             let reset = conn.busy_timeout(Duration::from_secs(5));
             result.and_then(|value| reset.map(|()| value))
         })
+    }
+
+    fn count_share_rows_for_cap(
+        &self,
+        conn: &rusqlite::Connection,
+        peer: &str,
+    ) -> rusqlite::Result<usize> {
+        #[cfg(test)]
+        self.share.cap_count_queries.fetch_add(1, Ordering::Relaxed);
+        conn.query_row(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM share_calls WHERE peer_fp=?1 LIMIT ?2)",
+            params![peer, SHARE_ROWS_MAX as i64],
+            |row| sql_unsigned(row, 0),
+        )
     }
 }
 
