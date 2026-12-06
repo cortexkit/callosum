@@ -1812,4 +1812,9 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                 WHERE state IN ('granted','failed','declined','expired');
         ",
     },
+    Migration {
+        version: 90,
+        // Existing queued removals have no recorded enqueue timestamp.
+        statements: "ALTER TABLE device_removed_outbox ADD COLUMN enqueued_at_ms INTEGER;",
+    },
 ];

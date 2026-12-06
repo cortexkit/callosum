@@ -1,5 +1,53 @@
 use super::*;
 
+#[test]
+fn outbox_health_counts_pending_records_and_does_not_invent_legacy_age() {
+    let root = temp_dir("outbox-health");
+    let store = FedStore::open(&descriptor(&root)).unwrap();
+    let peer = fed_core::identity::PublicKey::from_hex(&"11".repeat(32)).unwrap();
+    store
+        .rdv_insert_join_notice("join", peer, "Phone", "ios", "10")
+        .unwrap();
+    let mut changes = store.management_signals.join_ack_outbox_changes();
+    assert_eq!(
+        store
+            .rdv_request_join_acks_for_fingerprint(&peer.fingerprint(), 50)
+            .unwrap(),
+        1
+    );
+    assert!(changes.has_changed().unwrap());
+    changes.borrow_and_update();
+    assert_eq!(
+        store
+            .rdv_request_join_acks_for_fingerprint(&peer.fingerprint(), 99)
+            .unwrap(),
+        0
+    );
+    assert!(!changes.has_changed().unwrap());
+    store.store.with_conn(|conn| {
+        conn.execute("INSERT INTO device_removed_outbox (fingerprint, removal_id, enqueued_at_ms) VALUES ('fp', 'new', 80)", [])?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(
+        store.outbox_backlog_health(100).unwrap(),
+        serde_json::json!({
+            "join_ack":{"pending":1,"oldest_pending_age_ms":50},
+            "device_removed":{"pending":1,"oldest_pending_age_ms":20},
+        })
+    );
+    store.store.with_conn(|conn| {
+        conn.execute("INSERT INTO device_removed_outbox (fingerprint, removal_id) VALUES ('fp', 'legacy')", [])?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(
+        store.outbox_backlog_health(100).unwrap()["device_removed"],
+        serde_json::json!({
+            "pending":2,"oldest_pending_age_ms":null,
+        })
+    );
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
 
 #[test]
 fn idle_batch_avoids_target_selection_and_write_transaction() {

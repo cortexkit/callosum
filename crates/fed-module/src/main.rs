@@ -2517,6 +2517,16 @@ impl ModuleHandler for FedModuleHandler {
         if let Some(store) = store {
             metrics["audit"]["read_summaries"] = serde_json::to_value(store.read_summary_health())
                 .expect("read summary health serializes");
+            if let Ok(Ok(outboxes)) = run_blocking("outbox backlog health", move || {
+                store.outbox_backlog_health(fed_core::time::now_ms())
+            })
+            .await
+            {
+                metrics["delivery_outboxes"] = outboxes;
+            }
+        }
+        if let Some(runtime) = self.state.peer_keys.lock().ok().and_then(|r| r.clone()) {
+            metrics["accept_drop_log_overflow"] = runtime.accept_drop_log_overflow().into();
         }
         subc_protocol::session::HealthReport {
             status,

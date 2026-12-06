@@ -1990,7 +1990,7 @@
     fn accept_drop_log_decision_logs_once_per_interval_per_peer() {
         let peer = DeviceKeypair::generate().unwrap().public();
         let other = DeviceKeypair::generate().unwrap().public();
-        let mut states = HashMap::new();
+        let mut states = InboundAcceptDropLogs::default();
         let start = tokio::time::Instant::now();
         assert_eq!(accept_drop_log_decision(&mut states, peer, start), Some(0));
         assert_eq!(
@@ -2017,6 +2017,24 @@
             None,
             "the interval restarts from the last logged drop"
         );
+    }
+    #[cfg(test)]
+    #[test]
+    fn accept_drop_log_cache_evicts_the_least_recently_used_key() {
+        let mut states = InboundAcceptDropLogs::default();
+        let now = tokio::time::Instant::now();
+        let keys: Vec<_> = (0..=ACCEPT_DROP_LOG_LIMIT)
+            .map(|_| DeviceKeypair::generate().unwrap().public())
+            .collect();
+        for &peer in &keys[..ACCEPT_DROP_LOG_LIMIT] {
+            assert_eq!(accept_drop_log_decision(&mut states, peer, now), Some(0));
+        }
+        assert_eq!(accept_drop_log_decision(&mut states, keys[0], now), None);
+        accept_drop_log_decision(&mut states, keys[ACCEPT_DROP_LOG_LIMIT], now);
+        assert_eq!(states.entries.len(), ACCEPT_DROP_LOG_LIMIT);
+        assert_eq!(states.overflow, 1);
+        assert!(states.entries.contains_key(&keys[0]));
+        assert!(!states.entries.contains_key(&keys[1]));
     }
     // Real time on purpose: these connections do real socket I/O, and a paused
     // tokio clock auto-advances while the runtime waits on it, which can make

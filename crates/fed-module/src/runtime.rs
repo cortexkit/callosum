@@ -895,11 +895,20 @@ struct GraceRetryState {
 struct InboundAcceptDropLogState {
     last_logged_at: tokio::time::Instant,
     suppressed: usize,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct InboundAcceptDropLogs {
+    entries: HashMap<PublicKey, InboundAcceptDropLogState>,
+    sequence: u64,
+    overflow: u64,
 }
 
 /// At most one log line per peer in this interval for dropped authenticated
 /// connections; the drops in between are counted and reported on the next line.
 const ACCEPT_DROP_LOG_INTERVAL: Duration = Duration::from_secs(10);
+const ACCEPT_DROP_LOG_LIMIT: usize = 256;
 
 /// Authenticated sockets whose routing (durable tombstone and roster checks,
 /// then the handoff to the peer runtime) may be in flight at once. The
@@ -916,7 +925,7 @@ struct AcceptRouterInner {
     remote_pairing: Arc<crate::remote_pair_runtime::RemotePairHub>,
     grant_publisher: Arc<GrantPublisher>,
     senders: StdMutex<HashMap<PublicKey, mpsc::Sender<AcceptedConnection>>>,
-    inbound_accept_drop_logs: StdMutex<HashMap<PublicKey, InboundAcceptDropLogState>>,
+    inbound_accept_drop_logs: StdMutex<InboundAcceptDropLogs>,
     transient_tombstones: StdMutex<HashMap<PublicKey, TransientTombstoneState>>,
     tombstone_gates: StdMutex<HashMap<PublicKey, Arc<StdMutex<()>>>>,
     transient_roster_refusals: StdMutex<HashSet<PublicKey>>,

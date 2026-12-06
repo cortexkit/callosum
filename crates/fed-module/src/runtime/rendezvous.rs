@@ -210,25 +210,40 @@ pub(super) fn is_unpaired_discovered_peer(
 /// logged, or `None` when it falls inside the interval and is only counted.
 /// The caller passes the time, so tests can use exact instants.
 pub(super) fn accept_drop_log_decision(
-    states: &mut HashMap<PublicKey, InboundAcceptDropLogState>,
+    states: &mut InboundAcceptDropLogs,
     peer: PublicKey,
     now: tokio::time::Instant,
 ) -> Option<usize> {
-    match states.get_mut(&peer) {
+    states.sequence = states.sequence.wrapping_add(1);
+    let last_used = states.sequence;
+    match states.entries.get_mut(&peer) {
         Some(state) if now.duration_since(state.last_logged_at) < ACCEPT_DROP_LOG_INTERVAL => {
-            state.suppressed += 1;
+            state.last_used = last_used;
+            state.suppressed = state.suppressed.saturating_add(1);
             None
         }
         Some(state) => {
             state.last_logged_at = now;
+            state.last_used = last_used;
             Some(std::mem::take(&mut state.suppressed))
         }
         None => {
-            states.insert(
+            if states.entries.len() == ACCEPT_DROP_LOG_LIMIT {
+                let oldest = states
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(key, _)| *key)
+                    .expect("full log cache");
+                states.entries.remove(&oldest);
+                states.overflow = states.overflow.saturating_add(1);
+            }
+            states.entries.insert(
                 peer,
                 InboundAcceptDropLogState {
                     last_logged_at: now,
                     suppressed: 0,
+                    last_used,
                 },
             );
             Some(0)
@@ -237,6 +252,9 @@ pub(super) fn accept_drop_log_decision(
 }
 
 impl AcceptRouter {
+    fn accept_drop_log_overflow(&self) -> u64 {
+        crate::lock_poison::lock(&self.inner.inbound_accept_drop_logs).overflow
+    }
     #[cfg(test)]
     fn mark_retry_pass(&self) {
         self.inner.retry_passes.fetch_add(1, Ordering::SeqCst);
@@ -265,7 +283,7 @@ impl AcceptRouter {
                 ),
                 grant_publisher,
                 senders: StdMutex::new(HashMap::new()),
-                inbound_accept_drop_logs: StdMutex::new(HashMap::new()),
+                inbound_accept_drop_logs: StdMutex::default(),
                 transient_tombstones: StdMutex::new(HashMap::new()),
                 tombstone_gates: StdMutex::new(HashMap::new()),
                 transient_roster_refusals: StdMutex::new(HashSet::new()),
@@ -2639,6 +2657,10 @@ impl RendezvousRuntime {
         entry.retired.cancel();
         drop(peers);
         self.shared.store.management_signals.pairing_changed();
+    }
+
+    pub fn accept_drop_log_overflow(&self) -> u64 {
+        self.router.accept_drop_log_overflow()
     }
 
     pub(super) fn retire_failed_peer(&self, pubkey: PublicKey, owner: &Arc<PeerAdmission>) {
