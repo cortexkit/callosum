@@ -1507,20 +1507,44 @@ impl RouteCloseTask {
         self: &Arc<Self>,
         close: impl std::future::Future<Output = bool> + Send + 'static,
     ) {
-        let task = Arc::clone(self);
+        let finish = FinishRouteClose {
+            task: Arc::clone(self),
+            closed: false,
+        };
         tokio::spawn(async move {
-            let closed = close.await;
-            *task.finished.lock().unwrap_or_else(|p| p.into_inner()) = Some(RouteCloseResult {
-                at: tokio::time::Instant::now(),
-                closed,
-            });
-            task.changed.notify_waiters();
-            if let Some(wake) = &task.route_wake {
-                wake.notify_waiters();
-            }
+            let mut finish = finish;
+            finish.closed = close.await;
         });
     }
+}
 
+/// Publishes a route close as finished when it is dropped: after the close
+/// returns, and also when the close unwinds or its task is dropped, so
+/// nothing waiting for the close waits forever. A close that did not return
+/// is reported as failed.
+struct FinishRouteClose {
+    task: Arc<RouteCloseTask>,
+    closed: bool,
+}
+
+impl Drop for FinishRouteClose {
+    fn drop(&mut self) {
+        self.task
+            .finished
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_or_insert(RouteCloseResult {
+                at: tokio::time::Instant::now(),
+                closed: self.closed,
+            });
+        self.task.changed.notify_waiters();
+        if let Some(wake) = &self.task.route_wake {
+            wake.notify_waiters();
+        }
+    }
+}
+
+impl RouteCloseTask {
     pub(crate) fn finished_at(&self) -> Option<tokio::time::Instant> {
         self.finished
             .lock()

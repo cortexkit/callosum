@@ -3095,3 +3095,66 @@ async fn booked_placement_cleans_up_and_replans_on_every_wake() {
     harness.shutdown().await;
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+/// A route close that unwinds still reports that it finished, so nothing
+/// waiting for it hangs.
+#[tokio::test]
+async fn route_close_task_reports_finished_when_its_close_unwinds() {
+    let task = crate::subc::RouteCloseTask::new(None);
+    task.start(async { panic!("route close unwound") });
+    let result = tokio::time::timeout(Duration::from_secs(30), task.wait())
+        .await
+        .expect("an unwound close must still finish");
+    assert!(!result.closed);
+    assert!(task.is_finished());
+}
+
+/// An eviction whose route close never returns gives up at its bound. The
+/// claim is quarantined, budgeted and unusable until cleanup ends it, and
+/// the peer is free to evict again.
+#[tokio::test(start_paused = true)]
+async fn hung_route_close_bounds_the_eviction_and_quarantines_the_claim() {
+    let (scopes, control, dispatch, mut harness, directory, provider) =
+        eviction_test_manager("hung-eviction-close").await;
+    let peer = seed_scope_test_peer(&scopes, &directory);
+    seed_scope_test_base(&scopes, &control, peer, Some(provider.clone())).await;
+    let old = seed_scope_test_claim(&scopes, &control, peer, "old", Some(provider.clone())).await;
+    open_claim_route(&scopes, peer, &old);
+    let (entered, _hold_close_forever) = dispatch.pause_next_close();
+    let call = tokio::spawn({
+        let scopes = Arc::clone(&scopes);
+        async move { place_agent_call(&scopes, peer, "new", 1).await.map(drop) }
+    });
+    tokio::time::timeout(Duration::from_secs(1), entered)
+        .await
+        .expect("the eviction starts closing the route")
+        .unwrap();
+    let refused = tokio::time::timeout(Duration::from_secs(120), call)
+        .await
+        .expect("the eviction must give up at its bound")
+        .unwrap();
+    assert_eq!(refused, Err("fed_busy"));
+    {
+        let state = scopes.state.lock().unwrap();
+        assert!(!state.claims.contains_key(&old));
+        assert!(
+            state.uncertain_claims.contains_key(&old),
+            "the claim stays budgeted until its end is acknowledged"
+        );
+        assert!(!state.eviction_running(peer));
+    }
+    let placed = tokio::time::timeout(
+        Duration::from_secs(5),
+        place_agent_call(&scopes, peer, "new", 1),
+    )
+    .await;
+    assert!(
+        matches!(placed, Ok(Ok(_))),
+        "cleanup ends the quarantined claim"
+    );
+    drop(placed);
+    assert!(scopes.state.lock().unwrap().uncertain_claims.is_empty());
+    drop(scopes);
+    harness.shutdown().await;
+    std::fs::remove_dir_all(directory).unwrap();
+}

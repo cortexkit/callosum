@@ -12,6 +12,12 @@ use subc_protocol::{
 // bounds delivery of the provider's GOODBYE to its writer queue.
 const PROVIDER_ROUTE_CLOSE_GRACE: Duration = Duration::from_secs(30);
 
+// How long an eviction waits for its claim's route closes to return, on top
+// of the provider grace after them. A close that never returns would
+// otherwise hold the claim ending, and keep its peer from evicting again,
+// until shutdown.
+const EVICTION_CLOSE_BOUND: Duration = Duration::from_secs(30);
+
 // Bounds a scope change, including retry delays and waiting for room in the
 // SDK's writer queue. Some calls hold shared scope state and would otherwise
 // stall every peer's dispatch.
@@ -1398,12 +1404,15 @@ impl FederatedScopes {
     /// sent, giving up makes the claim usable again; from then on a
     /// `ClaimEnd` settles it.
     async fn finish_eviction(&self, mut eviction: ClaimEviction) -> Result<(), String> {
+        let (key, activity) = (eviction.key.clone(), Arc::clone(&eviction.activity));
         let owned = |state: &ScopeState| {
             state
                 .claims
-                .get(&eviction.key)
-                .is_some_and(|scope| Arc::ptr_eq(&scope.activity, &eviction.activity))
+                .get(&key)
+                .is_some_and(|scope| Arc::ptr_eq(&scope.activity, &activity))
         };
+        let drain_bound =
+            tokio::time::Instant::now() + EVICTION_CLOSE_BOUND + PROVIDER_ROUTE_CLOSE_GRACE;
         loop {
             let changed = self.route_changed.notified();
             tokio::pin!(changed);
@@ -1417,12 +1426,29 @@ impl FederatedScopes {
                 self.close_matching_routes(&mut state, |route| {
                     route.scope_ref() == Some(eviction.reference.as_str())
                 })?;
-                state.scope_drain(&eviction.reference)
+                let wait = state.scope_drain(&eviction.reference);
+                if !wait.is_empty() && tokio::time::Instant::now() >= drain_bound {
+                    // A route close never returned. Nothing proves the scope
+                    // can end cleanly, so quarantine the claim: it stays
+                    // budgeted and unusable until uncertain-claim cleanup
+                    // ends it, and this peer's eviction slot is freed.
+                    if let Some(scope) = state.claims.remove(&key) {
+                        state.uncertain_claims.insert(key.clone(), scope.record);
+                        state.revision += 1;
+                        self.forget_ended_route_classes(&state);
+                    }
+                    eviction.clear_on_drop = false;
+                    return Err("claim eviction routes did not close within their bound".into());
+                }
+                wait
             };
             if wait.is_empty() {
                 break;
             }
-            wait.wait(changed).await;
+            tokio::select! {
+                () = wait.wait(changed) => {}
+                () = tokio::time::sleep_until(drain_bound) => {}
+            }
         }
         // The claim is marked ending, so no call binds to it meanwhile. Once
         // the end is sent its outcome may be unknown, so the claim is handed
