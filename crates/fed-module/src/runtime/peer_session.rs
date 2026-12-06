@@ -2988,10 +2988,13 @@ impl PeerSession {
         );
     }
 
-    /// One INFO line per session, the first time this session sends any status
-    /// query (a single `effect_status` or an effects-v2 list), so a phone
-    /// reconciling unsettled calls is visible without debug logging. Later
-    /// queries on the same session leave only the per-effect DEBUG lines.
+    /// One INFO line per session, the first time the peer sends any status
+    /// query (a single `effect_status` or an effects-v2 list), so a peer
+    /// checking call outcomes is visible without debug logging. On most
+    /// reconnects this is the peer's routine check of its newest recorded
+    /// call, which confirms this side's ledger still holds it, not a call left
+    /// unsettled. The count is the first query's alone. Later queries on the
+    /// same session leave only the per-effect DEBUG lines.
     fn log_status_reconcile_once(&self, count: usize) {
         if self
             .status_reconcile_logged
@@ -3000,7 +3003,7 @@ impl PeerSession {
         {
             let peer = self.peer();
             tracing::info!(target: "runtime",
-                "session with {} ({}): reconciling {count} effect(s)",
+                "session with {} ({}): peer is checking {count} call outcome(s)",
                 peer.name,
                 &peer.public_key.fingerprint()[..8]
             );

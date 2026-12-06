@@ -1902,11 +1902,11 @@
 
     /// Every status answer the serving side sends leaves one DEBUG line with
     /// the peer's short fingerprint, the effect id and the answer word, and
-    /// the first status query on a session leaves exactly one INFO reconciling
-    /// line. The recorded body travels in the answer frame but must never
-    /// reach a log line.
+    /// the first status query on a session leaves exactly one INFO line
+    /// saying the peer is checking call outcomes. The recorded body travels
+    /// in the answer frame but must never reach a log line.
     #[tokio::test]
-    async fn effect_status_answers_log_fp8_effect_and_answer_with_one_reconciling_line() {
+    async fn effect_status_answers_log_fp8_effect_and_answer_with_one_outcome_check_line() {
         let mark = crate::rdv_control::install_test_logger();
         let mut harness =
             Harness::new(&[FEATURE_EFFECTS_V1, fed_core::session::FEATURE_EFFECTS_V2]).await;
@@ -2002,26 +2002,29 @@
                 "the single and the list query each answer {id} as {answer}"
             );
         }
-        // Exactly one INFO reconciling line for the session, naming the first
-        // query's effect count: the session's two singles came first.
-        let reconciling: Vec<_> = records
+        // Exactly one INFO line for the session saying the peer is checking
+        // call outcomes, naming the first query's effect count: the
+        // session's two singles came first.
+        let checking: Vec<_> = records
             .iter()
             .filter(|record| {
                 record.target == "runtime"
                     && record.level == tracing::Level::INFO
                     && record.message.contains(&format!("session with peer ({fp8})"))
-                    && record.message.contains("reconciling")
+                    && record.message.contains("call outcome")
             })
             .collect();
         assert_eq!(
-            reconciling.len(),
+            checking.len(),
             1,
-            "one session leaves one reconciling line: {reconciling:?}"
+            "one session leaves one outcome-check line: {checking:?}"
         );
         assert!(
-            reconciling[0].message.contains("reconciling 1 effect(s)"),
+            checking[0]
+                .message
+                .contains("peer is checking 1 call outcome(s)"),
             "the line names the first query's effect count: {}",
-            reconciling[0].message
+            checking[0].message
         );
         assert!(
             records
@@ -2034,7 +2037,7 @@
     /// A session whose first status query is a list reconciles with that
     /// list's effect count, and later queries add no second INFO line.
     #[tokio::test]
-    async fn effect_status_list_first_query_reconciles_with_the_list_count() {
+    async fn effect_status_list_first_query_logs_the_outcome_check_with_the_list_count() {
         let mark = crate::rdv_control::install_test_logger();
         let mut harness =
             Harness::new(&[FEATURE_EFFECTS_V1, fed_core::session::FEATURE_EFFECTS_V2]).await;
@@ -2080,24 +2083,26 @@
         harness.cleanup();
 
         let records = crate::rdv_control::test_records_since(mark);
-        let reconciling: Vec<_> = records
+        let checking: Vec<_> = records
             .iter()
             .filter(|record| {
                 record.target == "runtime"
                     && record.level == tracing::Level::INFO
                     && record.message.contains(&format!("session with peer ({fp8})"))
-                    && record.message.contains("reconciling")
+                    && record.message.contains("call outcome")
             })
             .collect();
         assert_eq!(
-            reconciling.len(),
+            checking.len(),
             1,
-            "later queries add no second reconciling line: {reconciling:?}"
+            "later queries add no second outcome-check line: {checking:?}"
         );
         assert!(
-            reconciling[0].message.contains("reconciling 2 effect(s)"),
+            checking[0]
+                .message
+                .contains("peer is checking 2 call outcome(s)"),
             "the line names the first list query's effect count: {}",
-            reconciling[0].message
+            checking[0].message
         );
         for effect in [&first, &second] {
             let id = format!("{}/{}", effect.incarnation, effect.seq);
