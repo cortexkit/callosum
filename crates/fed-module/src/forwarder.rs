@@ -5500,6 +5500,17 @@ mod tests {
             self.inner.pure_dedup()
         }
 
+        /// Production's never-dispatched record, so a released call that
+        /// committed late is settled as it is in production.
+        fn not_dispatched_audited(
+            &self,
+            peer_fp: &str,
+            call: &CallMeta,
+            audit: &[AuditEvent],
+        ) -> Result<(), String> {
+            self.inner.not_dispatched_audited(peer_fp, call, audit)
+        }
+
         fn admit(&self, peer_fp: &str, call: &CallMeta) -> AdmissionDecision {
             self.inner.admit(peer_fp, call)
         }
@@ -6407,14 +6418,19 @@ mod tests {
         .expect("admission must commit a live reservation");
     }
 
-    async fn wait_for_orphan_queue(store: &FedStore) {
+    /// Wait until a committed row whose call was released before promotion
+    /// is recorded as never dispatched, and check that it took no orphan
+    /// release and kept no reservation.
+    async fn wait_for_not_dispatched(store: &FedStore, effect: &EffectRef) {
         tokio::time::timeout(Duration::from_secs(30), async {
-            while store.queued_orphan_releases("fp") == 0 {
+            while store.ledger_lookup("fp", effect).unwrap() != LedgerAnswer::NotDispatched {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
         })
         .await
-        .expect("committed owner loss must queue reservation release");
+        .expect("a committed row released before promotion must be recorded never dispatched");
+        assert_eq!(store.queued_orphan_releases("fp"), 0);
+        assert_eq!(store.ledger_usage("fp").unwrap().reserved_bytes, 0);
     }
 
     fn ledger_forwarder_with_cap<D: LocalDispatch>(
@@ -8786,13 +8802,9 @@ mod tests {
         forwarder.on_cancel(&effect);
         assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_cancelled");
         owner.await.unwrap();
-        wait_for_orphan_queue(&store).await;
+        wait_for_not_dispatched(&store, &effect).await;
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         assert_eq!(forwarder.execution_budget.available_permits(), 1);
-        store
-            .ledger_note_confirmed_watermark("fp", &effect)
-            .unwrap();
-        assert_eq!(store.ledger_usage("fp").unwrap().reserved_bytes, 0);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -8831,14 +8843,14 @@ mod tests {
         forwarder.shutdown();
         assert_eq!(error_code(&rx.recv().await.unwrap()), "fed_session_closed");
         owner.await.unwrap();
-        wait_for_orphan_queue(&store).await;
+        wait_for_not_dispatched(&store, &effect).await;
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         assert_eq!(forwarder.execution_budget.available_permits(), 1);
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]
-    async fn owner_abort_after_commit_queues_release_without_restarting() {
+    async fn owner_abort_after_commit_records_the_row_not_dispatched_without_restarting() {
         let profile = Arc::new(test_peer());
         let dispatch = Arc::new(FakeDispatch::quick(DispatchOutcome::Response {
             body: Vec::new(),
@@ -8871,19 +8883,9 @@ mod tests {
         wait_for_live_reservation(&store, &effect).await;
         owner.abort();
         let _ = owner.await;
-        wait_for_orphan_queue(&store).await;
+        wait_for_not_dispatched(&store, &effect).await;
         assert_eq!(dispatch.calls.load(Ordering::SeqCst), 0);
         assert_eq!(forwarder.execution_budget.available_permits(), 1);
-        store
-            .ledger_note_confirmed_watermark("fp", &effect)
-            .unwrap();
-        assert_eq!(store.ledger_usage("fp").unwrap().reserved_bytes, 0);
-        assert!(matches!(
-            store.ledger_lookup("fp", &effect).unwrap(),
-            LedgerAnswer::NotFound {
-                ledger_complete: false
-            }
-        ));
         std::fs::remove_dir_all(&dir).ok();
     }
 
