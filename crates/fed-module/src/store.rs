@@ -1451,6 +1451,9 @@ pub enum LedgerAdmitDecision {
     },
     Expired,
     Fenced,
+    /// The store shows the device as removed (unpaired, retired or
+    /// tombstoned); nothing was admitted.
+    PeerRemoved,
     LedgerFull {
         reservation_driven: bool,
     },

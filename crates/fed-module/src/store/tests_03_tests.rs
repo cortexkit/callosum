@@ -1074,6 +1074,160 @@
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
     }
+    /// Admit one ledgered effect for a real, paired `peer` and leave it
+    /// running (state `admitted`).
+    #[cfg(test)]
+    fn admit_running(
+        store: &FedStore,
+        peer: PublicKey,
+        effect: &EffectRef,
+    ) -> crate::store::LedgerAdmitDecision {
+        store
+            .ledger_admit_claim(
+                peer,
+                &peer.fingerprint(),
+                effect,
+                4096,
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                fed_core::profile::DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                None,
+                &mut || true,
+                None,
+            )
+            .unwrap()
+            .decision
+    }
+    #[cfg(test)]
+    fn ledger_rows(store: &FedStore, peer_fp: &str) -> Vec<(u64, String)> {
+        store
+            .store
+            .with_conn(|conn| {
+                let mut rows = conn.prepare(
+                    "SELECT seq, state FROM dedup_ledger WHERE peer_fp = ?1 ORDER BY seq",
+                )?;
+                let rows = rows
+                    .query_map([peer_fp], |row| Ok((row.get::<_, i64>(0)? as u64, row.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>();
+                rows
+            })
+            .unwrap()
+    }
+    /// Retirement leaves running dispatches alone. When one settles, its
+    /// outcome and audit rows commit as usual and the row goes in the same
+    /// commit; a new effect from the removed device is refused before it runs.
+    #[cfg(test)]
+    #[test]
+    fn retirement_settles_running_effects_and_refuses_new_ones() {
+        let dir = temp_dir("ledger-retire-running");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let fp = peer.fingerprint();
+        let entry = store
+            .roster_commit(peer, RosterEntry::local(LocalTrust::Verified, 0))
+            .unwrap();
+        let effect = |seq| EffectRef {
+            incarnation: "88888888-8888-4888-8888-888888888888".to_string(),
+            seq,
+        };
+        assert_eq!(
+            admit_running(&store, peer, &effect(1)),
+            crate::store::LedgerAdmitDecision::Admit
+        );
+
+        assert_eq!(
+            rdv_cli_retire_roster_entry(
+                &dir.join("store.db"),
+                &peer.to_hex(),
+                entry.roster_version,
+                false
+            )
+            .unwrap(),
+            RosterRetirementOutcome::Retired
+        );
+        assert_eq!(
+            ledger_rows(&store, &fp),
+            vec![(1, "admitted".to_string())],
+            "a running dispatch keeps its row until it settles"
+        );
+        assert_eq!(store.ledger_usage(&fp).unwrap().row_count, 1);
+
+        assert_eq!(
+            admit_running(&store, peer, &effect(2)),
+            crate::store::LedgerAdmitDecision::PeerRemoved,
+            "a removed device's new effect is refused before it runs"
+        );
+
+        let audit_before = store.audit_len().unwrap();
+        let settled = AuditEvent {
+            ts_unix_ms: 1,
+            peer_fingerprint: fp.clone(),
+            incarnation: effect(1).incarnation,
+            seq: 1,
+            module: "m".into(),
+            tool: "t".into(),
+            decision: "allowed".into(),
+            outcome: Some("ok".into()),
+            duration_ms: None,
+            detail: None,
+        };
+        store
+            .ledger_record_audited(peer, &fp, &effect(1), "response", b"done", false, 0, &[settled])
+            .unwrap();
+        assert_eq!(store.audit_len().unwrap(), audit_before + 1, "the audit row commits");
+        assert!(ledger_rows(&store, &fp).is_empty(), "the settled row goes");
+        assert_eq!(store.ledger_usage(&fp).unwrap(), LedgerUsage::default());
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    /// A device with only its configuration row (paired, never verified on
+    /// the roster) is still paired, so ledger admission accepts it; a
+    /// tombstoned key is refused.
+    #[cfg(test)]
+    #[test]
+    fn ledger_admission_reads_the_removal_facts() {
+        let dir = temp_dir("ledger-admission-removal-facts");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let configured = DeviceKeypair::generate().unwrap().public();
+        device_configuration_cli_write(&dir.join("store.db"), |state| {
+            state.devices.push(PairedDevice {
+                public_key: configured,
+                name: "Configured".into(),
+                address: None,
+                bind_session: "fed-peer-configured".into(),
+                permission_group: None,
+            });
+            Ok(())
+        })
+        .unwrap();
+        let effect = EffectRef {
+            incarnation: "99999999-9999-4999-8999-999999999999".to_string(),
+            seq: 1,
+        };
+        assert_eq!(
+            admit_running(&store, configured, &effect),
+            crate::store::LedgerAdmitDecision::Admit
+        );
+
+        let tombstoned = DeviceKeypair::generate().unwrap().public();
+        store
+            .roster_commit(tombstoned, RosterEntry::local(LocalTrust::Verified, 0))
+            .unwrap();
+        store
+            .rdv_append_tombstone_classified(&supersession_tombstone(tombstoned, 1, None, "e"))
+            .unwrap();
+        assert_eq!(
+            admit_running(&store, tombstoned, &effect),
+            crate::store::LedgerAdmitDecision::PeerRemoved
+        );
+        let unknown = DeviceKeypair::generate().unwrap().public();
+        assert_eq!(
+            admit_running(&store, unknown, &effect),
+            crate::store::LedgerAdmitDecision::PeerRemoved
+        );
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
     #[cfg(test)]
     #[test]
     fn v21_migration_backfills_validated_tombstone_summaries_with_parity() {
@@ -2147,7 +2301,7 @@
             }
         );
         store
-            .ledger_record_not_dispatched_audited("peer", &effect, 7, &[])
+            .ledger_record_not_dispatched_audited(store.ledger_test_peer_key("peer").unwrap(), "peer", &effect, 7, &[])
             .unwrap();
         assert_eq!(store.ledger_quota_usage("peer").unwrap(), (1, 0));
         assert_eq!(
@@ -2160,7 +2314,7 @@
         );
         assert_eq!(
             store
-                .ledger_record_not_dispatched_audited("peer", &effect, 0, &[])
+                .ledger_record_not_dispatched_audited(store.ledger_test_peer_key("peer").unwrap(), "peer", &effect, 0, &[])
                 .unwrap(),
             LedgerApplyResult::Noop
         );
@@ -2182,7 +2336,7 @@
         assert!(!acquired);
         store.abandon_admitted("peer", &effect).unwrap();
         store
-            .ledger_record_not_dispatched_audited("peer", &effect, 0, &[])
+            .ledger_record_not_dispatched_audited(store.ledger_test_peer_key("peer").unwrap(), "peer", &effect, 0, &[])
             .unwrap();
         assert!(!store.has_queued_orphan_releases("peer").unwrap());
         assert_eq!(store.ledger_quota_usage("peer").unwrap(), (1, 0));
@@ -2219,7 +2373,7 @@
             .ledger_admit_typed("peer", &effect, 64, 10, 1000, 0, None, &mut || true)
             .unwrap();
         store
-            .ledger_record_not_dispatched_audited("peer", &effect, 0, &[])
+            .ledger_record_not_dispatched_audited(store.ledger_test_peer_key("peer").unwrap(), "peer", &effect, 0, &[])
             .unwrap();
         store
             .ledger_apply_confirmed_ranges(
@@ -2269,7 +2423,7 @@
             .ledger_admit_typed("peer", &next, 64, 10, 1000, 0, None, &mut || true)
             .unwrap();
         store
-            .ledger_record_not_dispatched_audited("peer", &next, 0, &[])
+            .ledger_record_not_dispatched_audited(store.ledger_test_peer_key("peer").unwrap(), "peer", &next, 0, &[])
             .unwrap();
         store
             .ledger_note_confirmed_watermark("peer", &next)
@@ -2307,7 +2461,7 @@
             .ledger_record("peer", &effect, "response", b"ran", false, 0)
             .unwrap();
         assert!(matches!(
-            store.ledger_record_not_dispatched_audited("peer", &effect, 0, &[]),
+            store.ledger_record_not_dispatched_audited(store.ledger_test_peer_key("peer").unwrap(), "peer", &effect, 0, &[]),
             Err(LedgerRecordError::Conflict)
         ));
         let next = EffectRef {
@@ -2319,7 +2473,7 @@
             .unwrap();
         store.abandon_admitted("peer", &next).unwrap();
         assert!(matches!(
-            store.ledger_record_not_dispatched_audited("peer", &next, 0, &[]),
+            store.ledger_record_not_dispatched_audited(store.ledger_test_peer_key("peer").unwrap(), "peer", &next, 0, &[]),
             Err(LedgerRecordError::UnreservedOrphan)
         ));
         assert_eq!(
@@ -2387,12 +2541,12 @@
         let effect = EffectRef { incarnation: "11111111-1111-4111-8111-111111111111".into(), seq: 1 };
         store.ledger_admit_typed("peer", &effect, 64, 10, 1000, 0, None, &mut || true).unwrap();
         store.fault_hooks().arm(FaultPoint::AfterLedgerRecordRowBeforeCounter);
-        assert!(store.ledger_record_not_dispatched_audited("peer", &effect, 7, &[]).is_err());
+        assert!(store.ledger_record_not_dispatched_audited(store.ledger_test_peer_key("peer").unwrap(), "peer", &effect, 7, &[]).is_err());
         store.fault_hooks().clear();
         assert_eq!(store.ledger_lookup("peer", &effect).unwrap(), LedgerAnswer::NotFound { ledger_complete: false });
         assert_eq!(store.ledger_quota_usage("peer").unwrap(), (1, 64));
         assert_eq!(store.ledger_meta_get("peer", &effect.incarnation).unwrap().unwrap().reachable_time_ms, 0);
-        store.ledger_record_not_dispatched_audited("peer", &effect, 7, &[]).unwrap();
+        store.ledger_record_not_dispatched_audited(store.ledger_test_peer_key("peer").unwrap(), "peer", &effect, 7, &[]).unwrap();
         assert_eq!(store.ledger_lookup("peer", &effect).unwrap(), LedgerAnswer::NotDispatched);
         drop(store);
         std::fs::remove_dir_all(dir).ok();

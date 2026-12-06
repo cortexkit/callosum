@@ -6,6 +6,8 @@ use std::{
 
 #[cfg(test)]
 use crate::runtime::DispatchAuthoritySnapshot;
+use fed_core::identity::PublicKey;
+
 use crate::{
     forwarder::{
         AdmissionDecision, CallMeta, EffectAdmission, EffectRegistry, TypedAdmissionResult,
@@ -387,6 +389,9 @@ pub trait LedgerQuotaObserver: Send + Sync + 'static {
 /// id cannot be replayed later as `mutating:false`.
 pub struct LedgerAdmission {
     store: Arc<FedStore>,
+    /// The device this admission serves. Admission and settlement check it
+    /// against the store's removal facts on every ledgered call.
+    peer: PublicKey,
     effect_registry: Arc<EffectRegistry>,
     max_rows_per_peer: u64,
     max_bytes_per_peer: u64,
@@ -407,8 +412,12 @@ impl LedgerAdmission {
     ) -> Self {
         let reachability = Arc::new(LedgerReachability::new(Arc::clone(&store), String::new()));
         reachability.lock_state().unwrap().active = false;
+        let peer = store
+            .ledger_test_peer_key("ledger-admission")
+            .expect("seed the test peer's roster row");
         Self {
             store,
+            peer,
             effect_registry,
             max_rows_per_peer,
             max_bytes_per_peer,
@@ -420,6 +429,7 @@ impl LedgerAdmission {
 
     pub fn with_reachability(
         store: Arc<FedStore>,
+        peer: PublicKey,
         max_rows_per_peer: u64,
         max_bytes_per_peer: u64,
         reachability: Arc<LedgerReachability>,
@@ -427,6 +437,7 @@ impl LedgerAdmission {
     ) -> Self {
         Self {
             store,
+            peer,
             effect_registry,
             max_rows_per_peer,
             max_bytes_per_peer,
@@ -472,6 +483,7 @@ impl LedgerAdmission {
             limits.unwrap_or((self.max_rows_per_peer, self.max_bytes_per_peer));
         let admit = |delta| {
             self.store.ledger_admit_claim(
+                self.peer,
                 peer_fp,
                 &call.effect,
                 reservation_bytes,
@@ -562,8 +574,13 @@ impl EffectAdmission for LedgerAdmission {
         audit: &[AuditEvent],
     ) -> Result<(), String> {
         let record = |delta| {
-            self.store
-                .ledger_record_not_dispatched_audited(peer_fp, &call.effect, delta, audit)
+            self.store.ledger_record_not_dispatched_audited(
+                self.peer,
+                peer_fp,
+                &call.effect,
+                delta,
+                audit,
+            )
         };
         self.reachability
             .accrue_within_committed(record, |result| result.committed())
@@ -630,6 +647,7 @@ impl EffectAdmission for LedgerAdmission {
         if matches!(call.mutating, Some(true)) {
             let record = |delta| {
                 self.store.ledger_record_audited(
+                    self.peer,
                     peer_fp,
                     &call.effect,
                     outcome_kind,
@@ -677,6 +695,11 @@ fn admission_decision(decision: LedgerAdmitDecision) -> AdmissionDecision {
         LedgerAdmitDecision::Fenced => AdmissionDecision::Refuse {
             code: "fed_seq_fenced",
             message: "effect sequence is fenced by the serving ledger".into(),
+        },
+        // Never ran: the serving side refused before admitting anything.
+        LedgerAdmitDecision::PeerRemoved => AdmissionDecision::Refuse {
+            code: "fed_tombstoned",
+            message: "this device was removed".into(),
         },
         LedgerAdmitDecision::LedgerFull { .. } | LedgerAdmitDecision::Busy => {
             AdmissionDecision::Refuse {
@@ -963,6 +986,7 @@ mod tests {
         let clock = frozen_reachability(Arc::clone(&store), peer, 100);
         let admission = LedgerAdmission::with_reachability(
             Arc::clone(&store),
+            store.ledger_test_peer_key("ledger-admission").unwrap(),
             4,
             1024 * 1024 + 7,
             Arc::clone(&clock),
@@ -1411,6 +1435,7 @@ mod tests {
         let reachability = frozen_reachability(Arc::clone(&store), peer_fp, 7);
         let admission = LedgerAdmission::with_reachability(
             Arc::clone(&store),
+            store.ledger_test_peer_key("ledger-admission").unwrap(),
             64,
             u64::MAX,
             Arc::clone(&reachability),
@@ -1887,6 +1912,7 @@ mod claims_tests {
             let effect = effect(incarnation, seq);
             let admitted = store
                 .ledger_admit_claim(
+                    store.ledger_test_peer_key(peer).unwrap(),
                     peer,
                     &effect,
                     1024,
@@ -1906,7 +1932,13 @@ mod claims_tests {
             }
             if seq == 3 {
                 store
-                    .ledger_record_not_dispatched_audited(peer, &effect, 0, &[])
+                    .ledger_record_not_dispatched_audited(
+                        store.ledger_test_peer_key(peer).unwrap(),
+                        peer,
+                        &effect,
+                        0,
+                        &[],
+                    )
                     .unwrap();
             }
             for incoming in [Some(&changed), None] {
@@ -1918,6 +1950,7 @@ mod claims_tests {
                 );
                 let replay = store
                     .ledger_admit_claim(
+                        store.ledger_test_peer_key(peer).unwrap(),
                         peer,
                         &effect,
                         1024,
@@ -2060,7 +2093,7 @@ mod canonical_claim_metadata_tests {
             json!({"kind":"worker","owner_module_id":"prefrontal","worker_ref":"a".repeat(64),"on_behalf_of":"sage","agent_name":"Sage"}),
             json!({"kind":"flow","flow_id":"digest","flow_version":1,"flow_install_id":"install","flow_code_hash":"a".repeat(64),"flow_name":"Digest"})].into_iter().enumerate() {
             let effect=effect(incarnation,index as u64+1);
-            assert!(store.ledger_admit_claim("peer",&effect,1024,100,100_000,0,None,&mut ||true,Some(&claim)).unwrap().committed);
+            assert!(store.ledger_admit_claim(store.ledger_test_peer_key("peer").unwrap(), "peer",&effect,1024,100,100_000,0,None,&mut ||true,Some(&claim)).unwrap().committed);
             store.ledger_record("peer",&effect,"response",b"executed",false,0).unwrap();
             let field=if claim["kind"]=="flow" {"flow_name"} else {"agent_name"};
             claim[field]=json!("Renamed");

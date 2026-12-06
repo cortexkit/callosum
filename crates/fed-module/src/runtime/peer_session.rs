@@ -807,6 +807,7 @@ impl PeerSession {
             Arc::new(
                 LedgerAdmission::with_reachability(
                     Arc::clone(&self.shared.store),
+                    peer.public_key,
                     peer.max_ledger_rows_per_peer,
                     peer.max_ledger_bytes_per_peer,
                     reachability,

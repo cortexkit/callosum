@@ -10064,6 +10064,7 @@ mod tests {
             assert!(
                 store
                     .ledger_admit_claim(
+                        store.ledger_test_peer_key("fp").unwrap(),
                         "fp",
                         &effect,
                         1024,

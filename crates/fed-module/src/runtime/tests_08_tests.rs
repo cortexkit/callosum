@@ -2162,7 +2162,7 @@
             .ledger_admit_typed(peer, &effect, 64, 10, 1000, 0, None, &mut || true)
             .unwrap();
         store
-            .ledger_record_not_dispatched_audited(peer, &effect, 0, &[])
+            .ledger_record_not_dispatched_audited(store.ledger_test_peer_key(peer).unwrap(), peer, &effect, 0, &[])
             .unwrap();
         drop(store);
         let store = FedStore::open(&descriptor(&dir)).unwrap();

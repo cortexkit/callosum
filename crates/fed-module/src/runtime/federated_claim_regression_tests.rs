@@ -547,7 +547,7 @@ async fn federated_claim_regression_rotation_classifies_replays_before_busy() {
         harness
             .store
             .ledger_admit_claim(
-                &harness.peer_fp,
+                harness.store.ledger_test_peer_key(&harness.peer_fp).unwrap(), &harness.peer_fp,
                 &effect,
                 1024,
                 100,
@@ -689,7 +689,7 @@ async fn federated_claim_regression_rotation_withholds_matching_outcome_without_
         harness
             .store
             .ledger_admit_claim(
-                &harness.peer_fp,
+                harness.store.ledger_test_peer_key(&harness.peer_fp).unwrap(), &harness.peer_fp,
                 &effect,
                 1024,
                 100,

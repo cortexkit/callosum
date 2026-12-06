@@ -351,6 +351,7 @@
         let admission: Arc<dyn EffectAdmission> = Arc::new(
             LedgerAdmission::with_reachability(
                 Arc::clone(&session.shared.store),
+                session.shared.store.ledger_test_peer_key("ledger-admission").unwrap(),
                 peer.max_ledger_rows_per_peer,
                 peer.max_ledger_bytes_per_peer,
                 reachability,

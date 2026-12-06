@@ -256,7 +256,7 @@ fn audited_records_and_ordinary_appends_share_one_intact_chain() {
         admit(&store, &effect(seq));
         store
             .ledger_record_audited(
-                PEER,
+                store.ledger_test_peer_key(PEER).unwrap(), PEER,
                 &effect(seq),
                 "response",
                 b"ok",
@@ -284,7 +284,7 @@ fn audited_records_and_ordinary_appends_share_one_intact_chain() {
     store.fault_hooks().arm(FaultPoint::BeforeLedgerCommit);
     assert!(store
         .ledger_record_audited(
-            PEER,
+            store.ledger_test_peer_key(PEER).unwrap(), PEER,
             &effect(4),
             "response",
             b"ok",
@@ -314,7 +314,7 @@ fn audited_records_and_ordinary_appends_share_one_intact_chain() {
         admit(&store, &effect(seq));
         store
             .ledger_record_audited(
-                PEER,
+                store.ledger_test_peer_key(PEER).unwrap(), PEER,
                 &effect(seq),
                 "response",
                 b"ok",
@@ -332,7 +332,7 @@ fn audited_records_and_ordinary_appends_share_one_intact_chain() {
     admit(&store, &effect(349));
     store
         .ledger_record_audited(
-            PEER,
+            store.ledger_test_peer_key(PEER).unwrap(), PEER,
             &effect(349),
             "response",
             b"ok",
@@ -355,10 +355,11 @@ fn audited_record_commits_once() {
     let dir = temp_dir("audited-record-commits");
     let store = FedStore::open(&descriptor(&dir)).unwrap();
     admit(&store, &effect(1));
+    let peer_key = store.ledger_test_peer_key(PEER).unwrap();
     let commits = store.count_writer_commits();
     store
         .ledger_record_audited(
-            PEER,
+            peer_key, PEER,
             &effect(1),
             "response",
             b"ok",

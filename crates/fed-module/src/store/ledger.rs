@@ -186,6 +186,10 @@ impl FedStore {
     /// Classify, reserve an execution slot, and durably admit in one immediate
     /// transaction. Every non-Admit decision rolls back, including any orphan
     /// releases tentatively drained at the start of the transaction.
+    ///
+    /// Test convenience for a made-up fingerprint: the peer's key comes from
+    /// [`Self::ledger_test_peer_key`], which gives it a roster row.
+    #[cfg(any(test, feature = "fault-hooks"))]
     #[allow(clippy::too_many_arguments)]
     pub fn ledger_admit_typed(
         &self,
@@ -198,7 +202,9 @@ impl FedStore {
         confirmed_watermark: Option<&EffectRef>,
         try_acquire: &mut dyn FnMut() -> bool,
     ) -> Result<LedgerAdmitResult, StoreError> {
+        let peer_key = self.ledger_test_peer_key(peer_fp)?;
         self.ledger_admit_claim(
+            peer_key,
             peer_fp,
             effect,
             reservation_bytes,
@@ -211,9 +217,45 @@ impl FedStore {
         )
     }
 
+    /// Test support: a stable stand-in key for a made-up serving-ledger
+    /// fingerprint, paired through [`Self::pair_device_for_test`] so that
+    /// ledger admission and settlement treat it as a paired device.
+    #[cfg(any(test, feature = "fault-hooks"))]
+    pub fn ledger_test_peer_key(&self, peer_fp: &str) -> Result<PublicKey, StoreError> {
+        let key = PublicKey::from_hex(&blake3::hash(peer_fp.as_bytes()).to_hex())
+            .map_err(|error| StoreError::Backend(format!("test peer key: {error}")))?;
+        self.pair_device_for_test(key)?;
+        Ok(key)
+    }
+
+    /// Test support: give `key` a paired-device row, the smallest fact that
+    /// makes the store treat it as paired. A roster row would also do, but
+    /// many tests create and inspect roster rows themselves. The insert is
+    /// raw on purpose: it fires no change signal and is not counted as a
+    /// commit of the code under test.
+    #[cfg(any(test, feature = "fault-hooks"))]
+    pub fn pair_device_for_test(&self, key: PublicKey) -> Result<(), StoreError> {
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO paired_devices
+                     (public_key_hex, name, address, bind_session, permission_group)
+                 VALUES (?1, 'test peer', NULL, 'fed-peer-test', NULL)",
+                [key.to_hex()],
+            )
+            .map(|_| ())
+        })
+    }
+
+    /// Classify, reserve an execution slot, and durably admit in one immediate
+    /// transaction, for the device `peer_key` whose rows are filed under
+    /// `peer_fp`. Every non-Admit decision rolls back, including any orphan
+    /// releases tentatively drained at the start of the transaction. A device
+    /// the store shows as removed is refused before anything else
+    /// (`serving_peer_removed_conn`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ledger_admit_claim(
         &self,
+        peer_key: PublicKey,
         peer_fp: &str,
         effect: &EffectRef,
         reservation_bytes: u64,
@@ -231,6 +273,12 @@ impl FedStore {
                 conn,
                 rusqlite::TransactionBehavior::Immediate,
             )?;
+            if serving_peer_removed_conn(&transaction, peer_key)? {
+                return Ok(LedgerAdmitResult {
+                    decision: LedgerAdmitDecision::PeerRemoved,
+                    committed: false,
+                });
+            }
             drain_orphan_releases(self, &transaction, peer_fp, &release_keys)?;
 
             if !ledger_claim_matches(&transaction, peer_fp, effect, claim)? {
@@ -465,6 +513,9 @@ impl FedStore {
     }
 
     /// Durable terminal outcome before the serving side can externalize it.
+    /// Test convenience for a made-up fingerprint; see
+    /// [`Self::ledger_test_peer_key`].
+    #[cfg(any(test, feature = "fault-hooks"))]
     pub fn ledger_record(
         &self,
         peer_fp: &str,
@@ -474,11 +525,24 @@ impl FedStore {
         binary: bool,
         reachable_delta_ms: u64,
     ) -> Result<LedgerApplyResult, LedgerRecordError> {
-        self.ledger_record_audited(peer_fp, effect, kind, body, binary, reachable_delta_ms, &[])
+        let peer_key = self
+            .ledger_test_peer_key(peer_fp)
+            .map_err(LedgerRecordError::Store)?;
+        self.ledger_record_audited(
+            peer_key,
+            peer_fp,
+            effect,
+            kind,
+            body,
+            binary,
+            reachable_delta_ms,
+            &[],
+        )
     }
 
-    /// [`Self::ledger_record`] that also appends `audit` to the audit chain in
-    /// the same write transaction, in order.
+    /// Record the durable terminal outcome of `peer_key`'s effect, filed
+    /// under `peer_fp`, and append `audit` to the audit chain in the same
+    /// write transaction, in order.
     ///
     /// A serving ledgered call otherwise pays one commit (one WAL fsync) for
     /// its outcome and one more for each audit row. Writing them together
@@ -489,6 +553,7 @@ impl FedStore {
     #[allow(clippy::too_many_arguments)]
     pub fn ledger_record_audited(
         &self,
+        peer_key: PublicKey,
         peer_fp: &str,
         effect: &EffectRef,
         kind: &str,
@@ -498,6 +563,7 @@ impl FedStore {
         audit: &[AuditEvent],
     ) -> Result<LedgerApplyResult, LedgerRecordError> {
         self.ledger_finish_audited(
+            peer_key,
             peer_fp,
             effect,
             kind,
@@ -513,12 +579,14 @@ impl FedStore {
     /// same transaction as its audit. Never replaces a different terminal.
     pub fn ledger_record_not_dispatched_audited(
         &self,
+        peer_key: PublicKey,
         peer_fp: &str,
         effect: &EffectRef,
         reachable_delta_ms: u64,
         audit: &[AuditEvent],
     ) -> Result<LedgerApplyResult, LedgerRecordError> {
         self.ledger_finish_audited(
+            peer_key,
             peer_fp,
             effect,
             "",
@@ -533,6 +601,7 @@ impl FedStore {
     #[allow(clippy::too_many_arguments)]
     fn ledger_finish_audited(
         &self,
+        peer_key: PublicKey,
         peer_fp: &str,
         effect: &EffectRef,
         kind: &str,
@@ -713,6 +782,34 @@ impl FedStore {
                 update_usage_row(conn, peer_fp, next_usage)?;
             }
             append_audit_rows_tx(conn, audit)?;
+            // A device removed while this dispatch ran keeps no ledger: its
+            // outcome and audit rows commit above, and the row goes in the
+            // same commit (see `retire_serving_ledger_conn`).
+            if serving_peer_removed_conn(conn, peer_key)? {
+                conn.execute(
+                    "DELETE FROM dedup_ledger WHERE peer_fp = ?1 AND incarnation = ?2 AND seq = ?3",
+                    rusqlite::params![
+                        peer_fp,
+                        effect.incarnation,
+                        sql_seq(effect.seq, "effect seq")?
+                    ],
+                )?;
+                if let Some(settled) = next_usage {
+                    update_usage_row(
+                        conn,
+                        peer_fp,
+                        LedgerUsageRow {
+                            row_count: checked_counter_sub(settled.row_count, 1, "row_count")?,
+                            settled_bytes: checked_counter_sub(
+                                settled.settled_bytes,
+                                actual,
+                                "settled_bytes",
+                            )?,
+                            ..settled
+                        },
+                    )?;
+                }
+            }
             #[cfg(feature = "fault-hooks")]
             if self.fault_hooks.fail(FaultPoint::BeforeLedgerCommit) {
                 return Err(fault_error(FaultPoint::BeforeLedgerCommit));
@@ -2153,11 +2250,15 @@ fn update_usage_row(
 /// A peer whose roster row was deleted (unpair, retire) or whose key got a
 /// durable tombstone never holds a session again unless it is paired again,
 /// and serving-ledger retention only runs during that peer's own sessions, so
-/// its rows and outcome bodies would stay forever. They go now and its usage
-/// drops to zero. Its metadata stays, with the expired floor raised to the
-/// high-water mark: if the same key is paired again and replays an old effect
-/// id, admission answers `fed_outcome_expired`, never a fresh execution and
-/// never "not sent".
+/// its rows and outcome bodies would stay forever. They go now. Its metadata
+/// stays, with the expired floor raised to the high-water mark: if the same
+/// key is paired again and replays an old effect id, admission answers
+/// `fed_outcome_expired`, never a fresh execution and never "not sent".
+///
+/// Rows still `admitted` stay: their dispatches may still be running, and
+/// each one's outcome and audit rows must commit when it settles. The settle
+/// commit deletes the row then (`ledger_finish_audited`). Usage keeps exactly
+/// what those rows still hold.
 pub(super) fn retire_serving_ledger_conn(
     conn: &rusqlite::Connection,
     peer_fp: &str,
@@ -2168,18 +2269,69 @@ pub(super) fn retire_serving_ledger_conn(
          WHERE peer_fp = ?1",
         [peer_fp],
     )?;
-    conn.execute("DELETE FROM dedup_ledger WHERE peer_fp = ?1", [peer_fp])?;
+    conn.execute(
+        "DELETE FROM dedup_ledger WHERE peer_fp = ?1 AND state != 'admitted'",
+        [peer_fp],
+    )?;
     // Every confirmed range now lies at or below the expired floor.
     conn.execute(
         "DELETE FROM ledger_confirmed_ranges WHERE peer_fp = ?1",
         [peer_fp],
     )?;
+    let Some(usage) = query_usage_row(conn, peer_fp)? else {
+        return Ok(());
+    };
+    let admitted = {
+        let mut rows = conn.prepare(
+            "SELECT incarnation, reservation_bytes FROM dedup_ledger
+              WHERE peer_fp = ?1 AND state = 'admitted'",
+        )?;
+        let admitted = rows
+            .query_map([peer_fp], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        admitted
+    };
+    let (mut row_count, mut reserved_bytes) = (0_i64, 0_i64);
+    for (incarnation, reservation) in admitted {
+        // Rows of a superseded incarnation never counted against the quota.
+        if !incarnation_is_quota_exempt(
+            conn,
+            peer_fp,
+            &incarnation,
+            usage.superseded_through_generation,
+        )? {
+            row_count += 1;
+            reserved_bytes += reservation;
+        }
+    }
     conn.execute(
-        "UPDATE ledger_peer_usage SET row_count = 0, reserved_bytes = 0, settled_bytes = 0
+        "UPDATE ledger_peer_usage SET row_count = ?2, reserved_bytes = ?3, settled_bytes = 0
          WHERE peer_fp = ?1",
-        [peer_fp],
+        rusqlite::params![peer_fp, row_count, reserved_bytes],
     )?;
     Ok(())
+}
+
+/// Whether serving-ledger work for `peer` must stop because the device was
+/// removed. It reads the facts the removal commits write: unpair and retire
+/// delete the device's roster row and its paired-device row, and a durable
+/// tombstone that applies to the key's current enrollment makes the store's
+/// tombstone predicate hold. A device with only a paired-device row is still
+/// paired.
+fn serving_peer_removed_conn(
+    conn: &rusqlite::Connection,
+    peer: PublicKey,
+) -> rusqlite::Result<bool> {
+    let hex = peer.to_hex();
+    let paired: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM roster WHERE peer_pubkey_hex = ?1)
+             OR EXISTS(SELECT 1 FROM paired_devices WHERE public_key_hex = ?1)",
+        [&hex],
+        |row| row.get(0),
+    )?;
+    Ok(!paired || super::rendezvous::rdv_is_tombstoned_conn(conn, &hex)?)
 }
 
 fn drain_orphan_releases(

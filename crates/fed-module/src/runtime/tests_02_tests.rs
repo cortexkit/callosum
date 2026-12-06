@@ -1929,6 +1929,9 @@ impl Harness {
         let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
         let alice = DeviceKeypair::generate().unwrap();
         let bob = DeviceKeypair::generate().unwrap();
+        // The serving ledger refuses a device the store shows as removed, so
+        // the remote peer is paired in the store as well as in memory.
+        store.pair_device_for_test(bob.public()).unwrap();
         let peer_fp = bob.public().fingerprint();
         let (mut origin_stream, mut peer_stream) = tokio::io::duplex(1 << 20);
         let bob_pub = bob.public();

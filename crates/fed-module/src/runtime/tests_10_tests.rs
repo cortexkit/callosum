@@ -280,6 +280,7 @@
         let ledger_admission: Arc<dyn EffectAdmission> =
             Arc::new(LedgerAdmission::with_reachability(
                 Arc::clone(&session.shared.store),
+                session.shared.store.ledger_test_peer_key("ledger-admission").unwrap(),
                 peer.max_ledger_rows_per_peer,
                 peer.max_ledger_bytes_per_peer,
                 reachability,
@@ -360,6 +361,7 @@
         let ledger_admission: Arc<dyn EffectAdmission> =
             Arc::new(LedgerAdmission::with_reachability(
                 Arc::clone(&session.shared.store),
+                session.shared.store.ledger_test_peer_key("ledger-admission").unwrap(),
                 peer.max_ledger_rows_per_peer,
                 peer.max_ledger_bytes_per_peer,
                 reachability,
@@ -460,7 +462,8 @@
             let peer = Arc::clone(&session.peer);
             let reachability = Arc::new(LedgerReachability::new(Arc::clone(&harness.store), harness.peer_fp.clone()));
             let ledger_admission: Arc<dyn EffectAdmission> = Arc::new(LedgerAdmission::with_reachability(
-                Arc::clone(&harness.store), peer.max_ledger_rows_per_peer, peer.max_ledger_bytes_per_peer,
+                Arc::clone(&harness.store), harness.store.ledger_test_peer_key("ledger-admission").unwrap(),
+                peer.max_ledger_rows_per_peer, peer.max_ledger_bytes_per_peer,
                 reachability, Arc::clone(&link.effect_registry)));
             let dispatch = Arc::new(CountingPureDispatch { calls: AtomicUsize::new(0) });
             let (out, mut terminals) = mpsc::channel(1);
