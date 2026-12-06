@@ -312,31 +312,39 @@ fn publish_new(path: &Path, body: &[u8]) -> io::Result<bool> {
     result
 }
 
-fn archive(source: &Path, destination: &Path, digest: &str) -> io::Result<()> {
-    let different = || {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "old device configuration changed during import; keeping both files",
-        )
-    };
+enum ArchiveOutcome {
+    Complete,
+    Conflict,
+    SourceOpen,
+}
+
+fn archive(source: &Path, destination: &Path, digest: &str) -> io::Result<ArchiveOutcome> {
     match fs::read(source) {
         Ok(bytes) => {
             if hash(&bytes) != digest {
-                return Err(different());
+                return Ok(ArchiveOutcome::Conflict);
             }
             if !publish_new(destination, &bytes)? && hash(&fs::read(destination)?) != digest {
-                return Err(different());
+                return Ok(ArchiveOutcome::Conflict);
             }
             // The archive must survive loss of power before unlinking the old name.
             sync_dir(parent(destination)?)?;
-            fs::remove_file(source)?;
-            sync_dir(parent(source)?)
+            match fs::remove_file(source) {
+                Ok(()) => {}
+                // ERROR_SHARING_VIOLATION: a reader can allow the copy but deny deletion.
+                Err(error) if cfg!(windows) && error.raw_os_error() == Some(32) => {
+                    return Ok(ArchiveOutcome::SourceOpen);
+                }
+                Err(error) => return Err(error),
+            }
+            sync_dir(parent(source)?)?;
+            Ok(ArchiveOutcome::Complete)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             if hash(&fs::read(destination)?) == digest {
-                Ok(())
+                Ok(ArchiveOutcome::Complete)
             } else {
-                Err(different())
+                Ok(ArchiveOutcome::Conflict)
             }
         }
         Err(error) => Err(error),
@@ -408,20 +416,27 @@ pub fn finish(
     let summary =
         (has_overrides && !published).then(|| format!("{IMPORT_SUMMARY_PREFIX}{overrides}"));
     let destination = store.data_dir().join("fed-profile.imported.json");
-    if let Err(error) = archive(&path, &destination, &digest) {
-        if error.kind() != io::ErrorKind::InvalidData {
-            return Err(format!(
-                "archive old device configuration {}: {error}",
-                path.display()
-            ));
-        }
-        // The imported paired devices and access lists are already committed to
-        // the store. Leave only the archive step pending, so a restart can finish
-        // it after the operator resolves the conflict, without importing again.
-        notices.insert(0, format!(
+    let outcome = archive(&path, &destination, &digest).map_err(|error| {
+        format!(
+            "archive old device configuration {}: {error}",
+            path.display()
+        )
+    })?;
+    let pending = match outcome {
+        ArchiveOutcome::Complete => None,
+        ArchiveOutcome::Conflict => Some(format!(
             "Legacy profile archive conflict: source {}; archive {}. Keep backups, move any conflicting archive aside or restore the original source, then restart Connected Devices",
             shown(&path), shown(&destination),
-        ));
+        )),
+        ArchiveOutcome::SourceOpen => Some(format!(
+            "Legacy profile {} is still open; the verified archive is at {}. Close the program using the profile and restart Connected Devices to finish cleanup",
+            shown(&path), shown(&destination),
+        )),
+    };
+    if let Some(notice) = pending {
+        // The imported policy is already committed. Leave the file step pending
+        // so that the next boot resumes cleanup without importing again.
+        notices.insert(0, notice);
         return Ok(FinishedImport {
             settings_written: published,
             summary,
@@ -669,6 +684,43 @@ mod tests {
         assert!(rig.finish(true).notices.is_empty());
         assert!(!rig.old_file.exists());
         assert_eq!(fs::read(&archive).unwrap(), legacy);
+        assert_eq!(rig.store.device_configuration_revision().unwrap(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn profile_import_archive_sharing_violation_defers_only_cleanup() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let rig = Rig::new(&json!({"wan_port_mapping":false}));
+        let legacy = fs::read(&rig.old_file).unwrap();
+        rig.commit(true);
+        // FILE_SHARE_READ | FILE_SHARE_WRITE, not FILE_SHARE_DELETE.
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x3)
+            .open(&rig.old_file)
+            .unwrap();
+
+        let result = finish(&rig.store, &rig.user_file, true)
+            .expect("a no-delete reader must not block startup on the committed policy");
+        assert!(result.settings_written);
+        assert!(result.notices[0].contains("still open"));
+        assert_eq!(fs::read(&rig.old_file).unwrap(), legacy);
+        assert_eq!(fs::read(rig.archive_path()).unwrap(), legacy);
+        assert_eq!(
+            rig.store.legacy_device_import().unwrap().unwrap()["state"],
+            "pending"
+        );
+
+        drop(reader);
+        assert!(rig.finish(true).notices.is_empty());
+        assert!(!rig.old_file.exists());
+        assert_eq!(fs::read(rig.archive_path()).unwrap(), legacy);
+        assert_eq!(
+            rig.store.legacy_device_import().unwrap().unwrap()["state"],
+            "complete"
+        );
         assert_eq!(rig.store.device_configuration_revision().unwrap(), 1);
     }
 
