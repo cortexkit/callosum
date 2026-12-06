@@ -980,118 +980,134 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
     let protocol = |what: String| HelloError::Protocol { what, deadline };
     let limits = |what: String| HelloError::LimitsUnsupported { what, deadline };
 
-    // Send our hello as one fed-frame.
+    // Both sides send first. The reader must run while the writer is blocked,
+    // because neither direction of the stream is guaranteed to buffer a whole hello.
+    // Pre-encrypt the bounded frame to let the receive half use `noise` alone.
     let hello_frame = encode_frame(&our_hello, &[]).map_err(HelloError::Encode)?;
-    match tokio::time::timeout_at(deadline, send_plaintext(stream, noise, &hello_frame)).await {
-        Ok(sent) => sent?,
-        Err(_) => return Err(HelloError::Timeout),
+    let mut records = Vec::new();
+    for chunk in hello_frame.chunks(crate::transport::MAX_PLAINTEXT) {
+        let mut record = Vec::new();
+        noise.encrypt_outer_record_into(chunk, &mut record)?;
+        records.push(record);
     }
-
-    // Reject non-hello headers before buffering any body, while retaining the
-    // normal assembler's type-dependent limits after negotiation.
-    let mut assembler = FrameAssembler::hello_only();
-    loop {
-        let mut plaintext = Vec::new();
-        let n = tokio::select! {
-            r = noise_recv(stream, noise, &mut plaintext) => r?,
-            () = sleep_until(deadline) => return Err(HelloError::Timeout),
+    let exchange = async {
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let send = async {
+            for record in &records {
+                write_preframed_outer_record(&mut writer, record).await?;
+            }
+            Ok::<_, TransportError>(())
         };
-        if n == 0 {
-            continue;
-        }
-        let (consumed, frame) = assembler
-            .feed_hello(&plaintext)
-            .map_err(|e| protocol(e.to_string()))?;
-        let Some(frame) = frame else {
-            continue;
+        let receive = async {
+            // Reject non-hello headers before buffering any body.
+            let mut assembler = FrameAssembler::hello_only();
+            loop {
+                let ciphertext = read_outer_record(&mut reader).await?;
+                let mut plaintext = noise.decrypt_message(&ciphertext)?;
+                match assembler.feed_hello(&plaintext) {
+                    Ok((consumed, Some(frame))) => {
+                        plaintext.drain(..consumed);
+                        return Ok(Ok((frame, plaintext)));
+                    }
+                    Ok((_, None)) => {}
+                    // Finish any partial outbound record before sending a
+                    // typed refusal. A transport failure instead ends both halves.
+                    Err(error) => return Ok(Err(error)),
+                }
+            }
         };
-        let FedHeader::Hello(theirs) = frame.header else {
-            unreachable!("the hello-only assembler refuses every other first frame");
-        };
-        // An empty `versions` list is outside the hello's valid ranges
-        // (fed-wire §6), a limits refusal. Checked before negotiating, which
-        // would otherwise report it as a version mismatch.
-        if theirs.versions.is_empty() {
-            return Err(limits(HelloRangeError::BadVersions.to_string()));
-        }
-        let Some(version) = theirs.negotiate_version(SUPPORTED_VERSIONS) else {
-            return Err(HelloError::VersionUnsupported { deadline });
-        };
-        let peer_session_kind = theirs.session_kind().map_err(|e| limits(e.to_string()))?;
-        let peer_bridge_id = theirs.bridge_id().map_err(|e| limits(e.to_string()))?;
-        let subscriptions = subscriptions_negotiated(&ours.features, &theirs.features);
-        if require_peer_subscription_cap {
-            theirs
-                .validate_subscription_limit(subscriptions)
-                .map_err(|e| limits(e.to_string()))?;
-        }
-        if peer_session_kind.initiator_only() && noise.is_initiator() {
-            // Only the side that dials opens a share session (the phone) or a
-            // leaf bridge (fed-wire §3.7, §3.9).
-            return Err(protocol(format!(
-                "{} hello from the Noise responder",
-                peer_session_kind.wire_value().unwrap_or("ordinary")
-            )));
-        }
+        let (_, received) = tokio::try_join!(send, receive)?;
+        Ok::<_, TransportError>(received)
+    };
+    let received = tokio::time::timeout_at(deadline, exchange)
+        .await
+        .map_err(|_| HelloError::Timeout)??;
+    let (frame, unread_plaintext) = received.map_err(|e| protocol(e.to_string()))?;
+    let FedHeader::Hello(theirs) = frame.header else {
+        unreachable!("the hello-only assembler refuses every other first frame");
+    };
+    // An empty `versions` list is outside the hello's valid ranges
+    // (fed-wire §6), a limits refusal. Checked before negotiating, which
+    // would otherwise report it as a version mismatch.
+    if theirs.versions.is_empty() {
+        return Err(limits(HelloRangeError::BadVersions.to_string()));
+    }
+    let Some(version) = theirs.negotiate_version(SUPPORTED_VERSIONS) else {
+        return Err(HelloError::VersionUnsupported { deadline });
+    };
+    let peer_session_kind = theirs.session_kind().map_err(|e| limits(e.to_string()))?;
+    let peer_bridge_id = theirs.bridge_id().map_err(|e| limits(e.to_string()))?;
+    let subscriptions = subscriptions_negotiated(&ours.features, &theirs.features);
+    if require_peer_subscription_cap {
         theirs
-            .validate_common_limits()
+            .validate_subscription_limit(subscriptions)
             .map_err(|e| limits(e.to_string()))?;
-        // A share or bridge hello's identity fields are never read, so they
-        // can never be stored (fed-wire §3.7, §3.9).
-        let peer_announcement = if peer_session_kind != SessionKind::Ordinary {
-            HelloAnnouncement::default()
-        } else {
-            theirs.announcement().map_err(|e| limits(e.to_string()))?
-        };
-        // A peer may send frames in the same Noise message as its hello, once
-        // it has our hello (fed-wire §5, §6). Keep those bytes for the session
-        // driver, which assembles them under the negotiated limits.
-        plaintext.drain(..consumed);
-        noise.unread_plaintext = plaintext;
-        return Ok(NegotiatedSession {
-            version,
-            peer_max_body_bytes: theirs.max_body_bytes,
-            peer_max_in_flight: theirs.max_in_flight,
-            peer_max_subscriptions: theirs
-                .max_subscriptions
-                .as_ref()
-                .and_then(serde_json::Value::as_u64),
-            peer_keepalive_interval_ms: theirs.keepalive_interval_ms,
-            peer_incarnation: theirs.incarnation,
-            peer_ledger_epoch: theirs.ledger_epoch,
-            peer_features: theirs
-                .features
-                .iter()
-                .filter(|feature| {
-                    (*feature != FEATURE_SUBSCRIBE_V1 || subscriptions)
-                        && (*feature != FEATURE_FRAMED_CALLS_V1
-                            || framed_calls_negotiated(&ours.features, &theirs.features))
-                        && (*feature != FEATURE_ON_BEHALF_V1
-                            || on_behalf_negotiated(&ours.features, &theirs.features))
-                        && (*feature != FEATURE_CALL_ORIGIN_V1
-                            || call_origin_negotiated(&ours.features, &theirs.features))
-                        && *feature != "deferred-v1"
-                        && (*feature != FEATURE_EFFECTS_V2
-                            || (theirs.features.iter().any(|f| f == FEATURE_EFFECTS_V1)
-                                && ours.features.iter().any(|f| f == FEATURE_EFFECTS_V1)
-                                && ours.features.iter().any(|f| f == FEATURE_EFFECTS_V2)))
-                        && (*feature != FEATURE_LEAF_BRIDGE_V1
-                            || leaf_bridge_negotiated(&ours.features, &theirs.features))
-                        && (*feature != crate::remote_pair::FEATURE
-                            || ours
-                                .features
-                                .iter()
-                                .any(|offered| offered == crate::remote_pair::FEATURE))
-                })
-                .cloned()
-                .collect(),
-            peer_offered_features: theirs.features,
-            peer_connection_attempt_id: theirs.connection_attempt_id,
-            peer_announcement,
-            peer_session_kind,
-            peer_bridge_id,
-        });
     }
+    if peer_session_kind.initiator_only() && noise.is_initiator() {
+        // Only the side that dials opens a share session (the phone) or a
+        // leaf bridge (fed-wire §3.7, §3.9).
+        return Err(protocol(format!(
+            "{} hello from the Noise responder",
+            peer_session_kind.wire_value().unwrap_or("ordinary")
+        )));
+    }
+    theirs
+        .validate_common_limits()
+        .map_err(|e| limits(e.to_string()))?;
+    // A share or bridge hello's identity fields are never read, so they
+    // can never be stored (fed-wire §3.7, §3.9).
+    let peer_announcement = if peer_session_kind != SessionKind::Ordinary {
+        HelloAnnouncement::default()
+    } else {
+        theirs.announcement().map_err(|e| limits(e.to_string()))?
+    };
+    // A peer may send frames in the same Noise message as its hello, once
+    // it has our hello (fed-wire §5, §6). Keep those bytes for the session
+    // driver, which assembles them under the negotiated limits.
+    noise.unread_plaintext = unread_plaintext;
+    Ok(NegotiatedSession {
+        version,
+        peer_max_body_bytes: theirs.max_body_bytes,
+        peer_max_in_flight: theirs.max_in_flight,
+        peer_max_subscriptions: theirs
+            .max_subscriptions
+            .as_ref()
+            .and_then(serde_json::Value::as_u64),
+        peer_keepalive_interval_ms: theirs.keepalive_interval_ms,
+        peer_incarnation: theirs.incarnation,
+        peer_ledger_epoch: theirs.ledger_epoch,
+        peer_features: theirs
+            .features
+            .iter()
+            .filter(|feature| {
+                (*feature != FEATURE_SUBSCRIBE_V1 || subscriptions)
+                    && (*feature != FEATURE_FRAMED_CALLS_V1
+                        || framed_calls_negotiated(&ours.features, &theirs.features))
+                    && (*feature != FEATURE_ON_BEHALF_V1
+                        || on_behalf_negotiated(&ours.features, &theirs.features))
+                    && (*feature != FEATURE_CALL_ORIGIN_V1
+                        || call_origin_negotiated(&ours.features, &theirs.features))
+                    && *feature != "deferred-v1"
+                    && (*feature != FEATURE_EFFECTS_V2
+                        || (theirs.features.iter().any(|f| f == FEATURE_EFFECTS_V1)
+                            && ours.features.iter().any(|f| f == FEATURE_EFFECTS_V1)
+                            && ours.features.iter().any(|f| f == FEATURE_EFFECTS_V2)))
+                    && (*feature != FEATURE_LEAF_BRIDGE_V1
+                        || leaf_bridge_negotiated(&ours.features, &theirs.features))
+                    && (*feature != crate::remote_pair::FEATURE
+                        || ours
+                            .features
+                            .iter()
+                            .any(|offered| offered == crate::remote_pair::FEATURE))
+            })
+            .cloned()
+            .collect(),
+        peer_offered_features: theirs.features,
+        peer_connection_attempt_id: theirs.connection_attempt_id,
+        peer_announcement,
+        peer_session_kind,
+        peer_bridge_id,
+    })
 }
 
 /// Hello-phase failure. The caller closes the session; `Protocol`,
@@ -2942,6 +2958,7 @@ async fn send_plaintext<S: AsyncWrite + Unpin>(
     Ok(())
 }
 
+#[cfg(test)]
 async fn noise_recv<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     noise: &mut NoiseSession,
@@ -3299,7 +3316,13 @@ mod tests {
     /// Raw network writes: calls that put bytes on the wire with no deadline
     /// of their own. Each production call must sit in a function that bounds
     /// it.
-    const RAW_WRITE_CALLS: &[&str] = &[".write(", ".flush(", "send_plaintext(", ".send_all("];
+    const RAW_WRITE_CALLS: &[&str] = &[
+        ".write(",
+        ".flush(",
+        "send_plaintext(",
+        ".send_all(",
+        "write_preframed_outer_record(",
+    ];
 
     /// Byte ranges of the top-level items gated by `#[cfg(test)]` (a test
     /// module, a test-only helper or import). They never run in a production
@@ -3414,7 +3437,8 @@ mod tests {
         let expected = vec![
             "advance_write: .flush(".to_string(),
             "advance_write: .write(".to_string(),
-            "exchange_encoded_hello: send_plaintext(".to_string(),
+            "exchange_encoded_hello: write_preframed_outer_record(".to_string(),
+            "send_plaintext: write_preframed_outer_record(".to_string(),
             "send_standalone_frame_bounded: send_plaintext(".to_string(),
         ];
         assert_eq!(
@@ -3499,6 +3523,21 @@ mod tests {
             started.elapsed()
         );
         drop(b);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_valid_hellos_can_exceed_the_capacity_of_each_stream_direction() {
+        const CAPACITY: usize = 1024;
+        let padded_offer = "x".repeat(CAPACITY * 2);
+        let a = params_with_features("alice", INC_A, &[&padded_offer]);
+        let b = params_with_features("bob", INC_B, &[&padded_offer]);
+        assert!(encode_hello(&a, &HelloAnnouncement::default()).len() > CAPACITY);
+        assert!(encode_hello(&b, &HelloAnnouncement::default()).len() > CAPACITY);
+
+        let ((_, _, alice), (_, _, bob)) =
+            establish_pair_with_capacity(CarrierKind::Tcp, a, b, CAPACITY).await;
+        assert_eq!(alice.peer_incarnation, INC_B);
+        assert_eq!(bob.peer_incarnation, INC_A);
     }
 
     trait TestIo: AsyncRead + AsyncWrite + Unpin + Send {}
