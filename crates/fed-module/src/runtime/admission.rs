@@ -2358,10 +2358,9 @@ impl PeerAdmission {
                 .session
                 .as_ref()
                 .is_some_and(|session| !session.fence.is_cancelled())
-            && state
-                .providers
-                .get(&generation)
-                .is_some_and(|provider| provider.lifecycle == ProviderLifecycle::Registering)
+            && state.providers.get(&generation).is_some_and(|provider| {
+                provider.lifecycle == ProviderLifecycle::Registering && !provider.serve_terminated
+            })
     }
 
     pub(super) fn activate_provider_locked(
@@ -2425,13 +2424,30 @@ impl PeerAdmission {
         }
     }
 
-    pub(super) fn provider_task_terminated(&self, generation: u64) {
+    pub(super) fn provider_task_terminated(&self, generation: u64) -> bool {
         let mut state = self.lock_state();
-        if let Some(provider) = state.providers.get_mut(&generation) {
-            provider.serve_terminated = true;
-        }
+        let unexpected = state
+            .providers
+            .get_mut(&generation)
+            .is_some_and(|provider| {
+                let unexpected =
+                    !provider.serve_terminated && provider.lifecycle != ProviderLifecycle::Draining;
+                provider.serve_terminated = true;
+                unexpected
+            });
         drop(state);
         self.changed.notify_waiters();
+        if unexpected {
+            self.publish_remote_providers_change();
+        }
+        unexpected
+    }
+
+    pub(super) fn provider_serve_terminated(&self, generation: u64) -> bool {
+        self.lock_state()
+            .providers
+            .get(&generation)
+            .is_none_or(|provider| provider.serve_terminated)
     }
 
     #[cfg(test)]

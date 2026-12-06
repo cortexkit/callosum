@@ -696,6 +696,36 @@ async fn round_18_catalog_removal_flushes_reply_and_deregisters_provider() {
 }
 
 #[tokio::test]
+async fn round_18_child_disconnect_reinstalls_the_retained_catalog() {
+    let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+    let (session, _events, _, link) = harness.peer_session(None, None);
+    let daemon = ProviderTestDaemon::new(&session.shared.connection_file).await;
+    let epoch = harness.admission.session_generation().unwrap();
+    let body = provider_catalog_body(vec![provider_catalog_module(
+        "remote".into(),
+        serde_json::json!({"type":"object"}),
+    )]);
+    link.process_catalog(epoch, 1, &body).await.unwrap();
+    let child = daemon.registered().await;
+    link.wait_for_provider_reconcile_quiescence().await;
+    let old = link.provider_snapshot()[0].1;
+    let inventory = harness.health.subscribe_remote_providers();
+    drop(child);
+
+    let replacement = daemon.registered().await;
+    assert!(inventory.has_changed().unwrap());
+    link.wait_for_provider_reconcile_quiescence().await;
+    let providers = link.provider_snapshot();
+    assert_eq!(providers.len(), 1);
+    assert_eq!(providers[0].0, "remote");
+    assert_ne!(providers[0].1, old);
+    assert_eq!(harness.admission.session_generation(), Some(epoch));
+    link.teardown_providers().await;
+    drop(replacement);
+    harness.cleanup();
+}
+
+#[tokio::test]
 async fn origin_watch_cap_counts_pending_across_providers_and_sends_nothing_at_cap() {
     let mut harness = Harness::new(&["mgmt-v1", "subscribe-v1"]).await;
     harness.negotiated.peer_max_subscriptions = Some(1);

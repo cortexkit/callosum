@@ -137,6 +137,24 @@ impl PeerAdmission {
 }
 
 impl PeerLink {
+    pub(super) async fn repair_away_catalog(&self) {
+        let Some((peer, store)) = self.admission.exposure_context.as_ref() else {
+            return;
+        };
+        let peer = *peer;
+        let store = Arc::clone(store);
+        if let Ok(Ok(Some((body, since)))) =
+            run_blocking("reload away provider catalog", move || {
+                store.peer_catalog(peer)
+            })
+            .await
+        {
+            // A repair may race a WAN reconnect. Unlike startup restoration,
+            // its failure must not discard that session's catalog or providers.
+            let _ = self.restore_away_catalog_body(&body, since).await;
+        }
+    }
+
     pub(super) fn machine_notice(&self, change: &'static str) {
         let client = Arc::clone(&self.shared.dispatch) as Arc<dyn crate::subc::LocalManagementCall>;
         self.admission.notice_machine(client, &self.peer_fp, change);
@@ -361,6 +379,9 @@ impl PeerLink {
             .await
             .map_err(|error| RestoreError::Invalid(error.to_string()))?;
         let _processing = self.catalog_processing.lock().await;
+        if self.admission.lock_state().session.is_some() {
+            return Err(RestoreError::Invalid("peer is no longer away".into()));
+        }
         let mut providers = ProviderSetLease::take(&self.providers);
         let stage = providers.providers_mut().stage_reconcile(0, &modules).await;
         let ProviderReconcileStage::Prepared(staged) = stage else {
@@ -384,8 +405,20 @@ impl PeerLink {
                     entry.effective_verified() && entry.device_class == Some(DeviceClass::Computer)
                 })
             {
+                drop(state);
+                staged.abandon_without_fencing_session();
                 return Err(RestoreError::Invalid(
                     "stored catalog authority changed before restoration".into(),
+                ));
+            }
+            if staged.authority_generations().any(|generation| {
+                state
+                    .providers
+                    .get(&generation)
+                    .is_none_or(|provider| provider.serve_terminated)
+            }) {
+                return Err(RestoreError::Local(
+                    "re-export registration ended during away restoration".into(),
                 ));
             }
             for generation in staged.authority_generations() {

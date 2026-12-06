@@ -74,7 +74,7 @@ impl ProviderRegistrationGuard {
         self.committed = true;
     }
 
-    fn abandon_after_session_replacement(mut self) {
+    fn abandon_without_fencing_session(mut self) {
         if let Some(task_abort) = self.task_abort.take() {
             self.admission.freeze_provider(self.generation);
             self.admission.force_cancel_provider(self.generation);
@@ -121,17 +121,27 @@ impl StagedProviderReconcile {
             .map(|(_, spawned)| spawned.entry.authority_generation)
     }
 
-    pub(super) fn abandon_after_session_replacement(self) {
+    pub(super) fn abandon_without_fencing_session(self) {
         for (_, spawned) in self.spawned {
             drop(spawned.entry);
-            spawned.registration.abandon_after_session_replacement();
+            spawned.registration.abandon_without_fencing_session();
         }
     }
 }
 
 impl Drop for ProviderTaskTermination {
     fn drop(&mut self) {
-        self.admission.provider_task_terminated(self.generation);
+        if self.admission.provider_task_terminated(self.generation) {
+            if let Some((owner, module)) = self.repair.take() {
+                // Do not keep a peer alive just because one of its providers
+                // was still connected when the peer runtime shut down.
+                if let (Ok(runtime), Some(owner)) =
+                    (tokio::runtime::Handle::try_current(), owner.upgrade())
+                {
+                    runtime.spawn(owner.repair_terminated_provider(module, self.generation));
+                }
+            }
+        }
     }
 }
 
@@ -239,8 +249,10 @@ impl ProviderSet {
         mutating_lane: Arc<Mutex<()>>,
         live_recovery: LiveRecovery,
         peer: &Peer,
+        owner: std::sync::Weak<PeerLink>,
     ) -> Self {
         Self {
+            owner,
             peer_name: peer.name.clone(),
             shared,
             fingerprint,
@@ -267,6 +279,24 @@ impl ProviderSet {
             #[cfg(test)]
             registration_probe: None,
         }
+    }
+
+    pub(super) fn invalidate_terminated_registration(
+        &mut self,
+        module: &str,
+        generation: u64,
+    ) -> bool {
+        if self
+            .providers
+            .get(module)
+            .is_none_or(|entry| entry.authority_generation != generation)
+        {
+            return false;
+        }
+        self.admission.freeze_provider(generation);
+        self.providers.remove(module);
+        self.last_applied_generation = None;
+        true
     }
 
     #[cfg(test)]
@@ -456,18 +486,26 @@ impl ProviderSet {
             let hash = module_hash(module);
             match self.providers.get(id) {
                 Some(entry)
-                    if provider_snapshot_unchanged(
-                        entry.modules_hash,
-                        &entry.tool_modes,
-                        &entry.ops_modes,
-                        hash,
-                        module,
-                    ) =>
+                    if !self
+                        .admission
+                        .provider_serve_terminated(entry.authority_generation)
+                        && !entry.task.is_finished()
+                        && provider_snapshot_unchanged(
+                            entry.modules_hash,
+                            &entry.tool_modes,
+                            &entry.ops_modes,
+                            hash,
+                            module,
+                        ) =>
                 {
                     continue;
                 }
                 Some(entry)
-                    if module.module_version == entry.module_version
+                    if !self
+                        .admission
+                        .provider_serve_terminated(entry.authority_generation)
+                        && !entry.task.is_finished()
+                        && module.module_version == entry.module_version
                         && module.concurrency == entry.concurrency
                         && module.operation_delivery == entry.operation_delivery
                         && provider_modes_unchanged(
@@ -769,6 +807,7 @@ impl ProviderSet {
             let termination = ProviderTaskTermination {
                 admission: Arc::clone(&self.admission),
                 generation: authority_generation,
+                repair: None,
             };
             let task = tokio::spawn(ProviderServeTask::new(
                 async move {
@@ -829,6 +868,7 @@ impl ProviderSet {
         let termination = ProviderTaskTermination {
             admission: Arc::clone(&self.admission),
             generation: authority_generation,
+            repair: Some((self.owner.clone(), remote_id.to_owned())),
         };
         let task = tokio::spawn(ProviderServeTask::new(
             async move {

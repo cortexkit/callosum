@@ -688,7 +688,7 @@ impl ConnectionManager {
     }
 
     pub(super) fn new(runtime: PeerRuntime) -> Self {
-        let link = Arc::new(PeerLink::new(&runtime));
+        let link = PeerLink::new(&runtime);
         Self {
             runtime,
             link,

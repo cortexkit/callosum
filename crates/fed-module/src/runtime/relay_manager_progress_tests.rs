@@ -1345,7 +1345,7 @@ mod relay_manager_progress {
             admission.state.lock().unwrap().static_expose =
                 manager.peer().expose.clone().into();
             manager.runtime.admission = Arc::clone(&admission);
-            manager.link = Arc::new(PeerLink::new(&manager.runtime));
+            manager.link = PeerLink::new(&manager.runtime);
             fixture.admission = admission;
             let source = Arc::new(VaultOwnKeyRecord::rotating(Arc::clone(
                 fixture.shared.health.own_record_sessions(),

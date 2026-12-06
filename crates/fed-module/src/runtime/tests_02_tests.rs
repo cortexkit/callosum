@@ -2150,7 +2150,7 @@ impl Harness {
             accepted_rx,
             control_rx,
         };
-        let link = Arc::new(PeerLink::new(&runtime));
+        let link = PeerLink::new(&runtime);
         let (generation, fence) = {
             let state = self
                 .admission

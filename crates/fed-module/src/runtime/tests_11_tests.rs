@@ -131,6 +131,7 @@
         let termination = ProviderTaskTermination {
             admission: Arc::clone(&harness.admission),
             generation,
+            repair: None,
         };
         let blocked_task = tokio::spawn(ProviderServeTask::new(
             BlockingDropFuture {

@@ -471,7 +471,11 @@ impl PeerLinkHandle {
 }
 
 impl PeerLink {
-    pub(super) fn new(runtime: &PeerRuntime) -> Self {
+    pub(super) fn new(runtime: &PeerRuntime) -> Arc<Self> {
+        Arc::new_cyclic(|link| Self::with_termination_observer(runtime, link.clone()))
+    }
+
+    fn with_termination_observer(runtime: &PeerRuntime, owner: std::sync::Weak<Self>) -> Self {
         let peer_fp = runtime.peer.public_key.fingerprint();
         let session = PeerLinkHandle::new();
         let admission = Arc::clone(&runtime.admission);
@@ -488,6 +492,7 @@ impl PeerLink {
             Arc::clone(&runtime.mutating_lane),
             live_recovery.clone(),
             runtime.peer.as_ref(),
+            owner,
         );
         Self {
             shared: Arc::clone(&runtime.shared),
@@ -1250,7 +1255,7 @@ impl PeerLink {
             #[cfg(test)]
             self.provider_reconcile_commit_refusals
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            staged.abandon_after_session_replacement();
+            staged.abandon_without_fencing_session();
             return ProviderReconcileResult::SessionReplaced;
         }
         #[cfg(test)]
@@ -1261,9 +1266,21 @@ impl PeerLink {
             PeerAdmission::provider_activation_valid_locked(&state, local.allows_new, *generation)
         });
         if !activation_allowed {
+            let ended = generations.iter().any(|generation| {
+                state
+                    .providers
+                    .get(generation)
+                    .is_some_and(|provider| provider.serve_terminated)
+            });
             providers.release();
             drop(state);
-            drop(staged);
+            if ended {
+                // A failed daemon registration is retryable on this same
+                // session; it does not invalidate the remote peer's catalog.
+                staged.abandon_without_fencing_session();
+            } else {
+                drop(staged);
+            }
             return ProviderReconcileResult::RegistrationFailed;
         }
 
@@ -1363,6 +1380,43 @@ impl PeerLink {
             Err(error) => {
                 tracing::error!(target: "runtime", "could not replay accepted provider catalog: {error}")
             }
+        }
+    }
+
+    pub(super) async fn repair_terminated_provider(
+        self: Arc<Self>,
+        remote_id: String,
+        generation: u64,
+    ) {
+        let invalidated = {
+            let _peer_reconcile = self.catalog_processing.lock().await;
+            let mut providers = ProviderSetLease::take(&self.providers);
+            let invalidated = providers
+                .providers_mut()
+                .invalidate_terminated_registration(&remote_id, generation);
+            providers.release();
+            invalidated
+        };
+        if !invalidated {
+            return;
+        }
+        tokio::select! {
+            () = self.shared.shutdown.cancelled() => return,
+            () = self.admission.wait_provider_fully_quiescent(generation) => {}
+        }
+        self.admission.retire_provider(generation);
+        let latest = self.catalog_observation.lock().await;
+        if let Some(accepted) = latest.as_ref().filter(|accepted| {
+            self.admission
+                .catalog_session_current(accepted.session_generation)
+        }) {
+            self.replay_accepted_catalog(accepted).await;
+            return;
+        }
+        drop(latest);
+        let has_session = self.admission.lock_state().session.is_some();
+        if !has_session && self.admission.computer_away_since_ms(None).is_some() {
+            self.repair_away_catalog().await;
         }
     }
 

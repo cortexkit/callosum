@@ -2099,6 +2099,7 @@ const PROVIDER_REGISTRATION_CONCURRENCY: usize = 4;
 /// The re-export provider set: one loopback provider connection per
 /// (peer, remote module), reconciled against catalog snapshots (§7.3).
 struct ProviderSet {
+    owner: std::sync::Weak<PeerLink>,
     shared: Arc<Shared>,
     peer_name: String,
     fingerprint: String,
@@ -2175,6 +2176,7 @@ struct StagedProviderReconcile {
 struct ProviderTaskTermination {
     admission: Arc<PeerAdmission>,
     generation: u64,
+    repair: Option<(std::sync::Weak<PeerLink>, String)>,
 }
 
 struct ProviderServeTask<F> {
