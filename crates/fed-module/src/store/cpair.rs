@@ -729,11 +729,7 @@ impl FedStore {
             )?;
             sharing::enable_paired_automatic_shares_tx(tx, &hex)?;
             if let Some((own, name)) = device {
-                let name = if name.trim().is_empty() {
-                    format!("computer-{}", &peer.fingerprint()[..8])
-                } else {
-                    name.to_owned()
-                };
+                let name = super::paired_devices::computer_display_name(peer, name);
                 super::paired_devices::record_paired_device(
                     tx,
                     own,

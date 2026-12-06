@@ -213,6 +213,120 @@ async fn committed_device_configuration_wakes_peer_admission() {
 }
 
 #[tokio::test]
+async fn paired_registry_name_collision_keeps_both_peers_admitted_after_reload() {
+    let (root, shared) = catalog_test_shared("paired-rename-collision-reload", Vec::new());
+    let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
+    let peers = [
+        (
+            DeviceKeypair::generate().unwrap().public(),
+            "Desk",
+            "desk-session",
+        ),
+        (
+            DeviceKeypair::generate().unwrap().public(),
+            "Shelf",
+            "shelf-session",
+        ),
+    ];
+    for (peer, _, _) in peers {
+        let entry = shared
+            .store
+            .roster_commit(peer, RosterEntry::local(LocalTrust::Verified, 0))
+            .unwrap();
+        crate::store::roster_cli_set_class(
+            &root.join("store.db"),
+            peer,
+            entry.roster_version,
+            None,
+            "computer",
+        )
+        .unwrap();
+        runtime
+            .publish_roster_entry_startup(peer, shared.store.roster_entry(peer).unwrap().unwrap());
+    }
+    let initial_revision = shared.store.device_configuration_revision().unwrap();
+    shared
+        .store
+        .edit_device_configuration(|state| {
+            state
+                .devices
+                .extend(peers.map(|(public_key, name, bind_session)| PairedDevice {
+                    public_key,
+                    name: name.into(),
+                    address: None,
+                    bind_session: bind_session.into(),
+                    permission_group: None,
+                }));
+            Ok(())
+        })
+        .unwrap();
+
+    let reload = |revision| {
+        let runtime = Arc::clone(&runtime);
+        tokio::task::spawn_blocking(move || {
+            runtime
+                .reload_device_configuration(revision)
+                .unwrap()
+                .unwrap()
+                .0
+        })
+    };
+    let revision = reload(initial_revision).await.unwrap();
+    let admissions = peers.map(|(peer, _, _)| {
+        assert_eq!(runtime.new_session_allowed_for_test(peer), Some(true));
+        Arc::clone(&runtime.peers.lock().unwrap()[&peer].admission)
+    });
+    let rows = peers.map(|(peer, _, _)| {
+        let mut row = snapshot_registry_row(peer);
+        row.name = "Studio".into();
+        row
+    });
+    assert!(runtime.apply_registry_snapshot(&rows, 1).await);
+    let renamed_revision = reload(revision).await.unwrap();
+
+    let configuration = shared.store.device_configuration().unwrap();
+    let inventory = runtime.devices_read().unwrap();
+    for (((peer, _, bind_session), admission), expected) in peers
+        .into_iter()
+        .zip(admissions)
+        .zip(["Studio", "Studio-2"])
+    {
+        let saved = configuration
+            .devices
+            .iter()
+            .find(|saved| saved.public_key == peer)
+            .unwrap();
+        assert_eq!(
+            (saved.name.as_str(), saved.bind_session.as_str()),
+            (expected, bind_session)
+        );
+        let listed = inventory["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|listed| listed["fingerprint"] == peer.fingerprint())
+            .unwrap();
+        assert_eq!(listed["name"], expected);
+        assert_eq!(runtime.new_session_allowed_for_test(peer), Some(true));
+        assert!(Arc::ptr_eq(
+            &runtime.peers.lock().unwrap()[&peer].admission,
+            &admission
+        ));
+    }
+    assert!(runtime.apply_registry_snapshot(&rows, 2).await);
+    assert_eq!(
+        shared.store.device_configuration_revision().unwrap(),
+        renamed_revision
+    );
+
+    shared.shutdown.cancel();
+    runtime.await_peer_shutdown(Duration::from_secs(30)).await;
+    drop(runtime);
+    drop(shared);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn deferred_device_policy_reports_health_until_the_store_update_applies() {
     let (root, shared) = catalog_test_shared("deferred-device-policy", Vec::new());
     let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));

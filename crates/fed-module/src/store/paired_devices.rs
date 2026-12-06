@@ -256,12 +256,9 @@ pub(super) fn record_paired_device(
     {
         old.permission_group = peer.permission_group;
     } else {
-        let base = peer.name.clone();
-        let mut suffix = 2;
-        while policy.devices.iter().any(|other| other.name == peer.name) {
-            peer.name = format!("{base}-{suffix}");
-            suffix += 1;
-        }
+        peer.name = available_name(&peer.name, |name| {
+            Ok(policy.devices.iter().any(|other| other.name == name))
+        })?;
         peer.bind_session = format!("fed-peer-{}", peer.name);
         policy.devices.push(peer);
     }
@@ -273,6 +270,94 @@ pub(super) fn record_paired_device(
         .policy(own, |key| classes.get(&key).copied().unwrap_or_default())
         .map_err(|error| decode_error(0, error))?;
     write(tx, &policy)
+}
+
+fn available_name(
+    base: &str,
+    mut taken: impl FnMut(&str) -> rusqlite::Result<bool>,
+) -> rusqlite::Result<String> {
+    let mut name = base.to_owned();
+    let mut suffix = 2;
+    while taken(&name)? {
+        name = format!("{base}-{suffix}");
+        suffix += 1;
+    }
+    Ok(name)
+}
+
+pub(super) fn computer_display_name(peer: PublicKey, name: &str) -> String {
+    let name = fed_core::pairing::display_safe(name);
+    if name.trim().is_empty() {
+        format!("computer-{}", &peer.fingerprint()[..8])
+    } else {
+        name
+    }
+}
+
+/// A registry name is display data only. Do not change the local bind session
+/// or the peer's grants when the name changes.
+pub(super) fn follow_computer_name(
+    tx: &rusqlite::Transaction<'_>,
+    peer: PublicKey,
+    name: &str,
+) -> rusqlite::Result<Option<String>> {
+    let hex = peer.to_hex();
+    let previous: Option<String> = tx
+        .query_row(
+            "SELECT d.name FROM paired_devices d JOIN roster r ON r.peer_pubkey_hex = d.public_key_hex
+             WHERE d.public_key_hex = ?1 AND r.device_class = 'computer'",
+            [&hex],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(previous) = previous else {
+        return Ok(None);
+    };
+    let name = {
+        let mut taken = tx.prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM paired_devices WHERE name = ?1 AND public_key_hex <> ?2)",
+        )?;
+        available_name(&computer_display_name(peer, name), |candidate| {
+            taken.query_row(rusqlite::params![candidate, hex], |row| row.get(0))
+        })?
+    };
+    if name == previous {
+        return Ok(None);
+    }
+    tx.execute(
+        "UPDATE paired_devices SET name = ?2 WHERE public_key_hex = ?1",
+        rusqlite::params![hex, name],
+    )?;
+    bump_revision(tx)?;
+    append_audit_rows_tx(
+        tx,
+        &[AuditEvent {
+            ts_unix_ms: fed_core::time::now_ms(),
+            peer_fingerprint: peer.fingerprint(),
+            incarnation: String::new(),
+            seq: 0,
+            module: "callosum".into(),
+            tool: "rename".into(),
+            decision: "followed_registry_name".into(),
+            outcome: Some("renamed".into()),
+            duration_ms: None,
+            detail: Some(serde_json::json!({"previous_name": previous, "name": name}).to_string()),
+        }],
+    )?;
+    Ok(Some(name))
+}
+
+impl FedStore {
+    pub(crate) fn paired_device_name(&self, peer: PublicKey) -> Result<Option<String>, StoreError> {
+        self.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT name FROM paired_devices WHERE public_key_hex = ?1",
+                [peer.to_hex()],
+                |row| row.get(0),
+            )
+            .optional()
+        })
+    }
 }
 
 pub(super) fn bump_revision(conn: &rusqlite::Connection) -> rusqlite::Result<()> {

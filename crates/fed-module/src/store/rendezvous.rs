@@ -1,6 +1,11 @@
 use super::*;
 use fed_core::rdv::FED_SERVE_CAPABILITY;
 
+pub(crate) struct RegistrySnapshotApplied {
+    pub reconciliations: Vec<RdvSupersessionReconciliation>,
+    pub renamed: Vec<(PublicKey, String)>,
+}
+
 pub(super) fn registry_row_serves(
     row: &rusqlite::Row<'_>,
     column: usize,
@@ -426,6 +431,7 @@ impl FedStore {
             None,
             None,
         )
+        .map(|applied| applied.reconciliations)
     }
 
     /// Commit the local label with the signed snapshot, without adding a
@@ -441,7 +447,7 @@ impl FedStore {
         ed25519_keys: &[(PublicKey, &str)],
         own: Option<PublicKey>,
         verified_rows: Option<&std::collections::HashMap<PublicKey, fed_core::rdv::RegistryRow>>,
-    ) -> Result<Vec<RdvSupersessionReconciliation>, StoreError> {
+    ) -> Result<RegistrySnapshotApplied, StoreError> {
         #[cfg(feature = "fault-hooks")]
         if self
             .fault_hooks
@@ -499,6 +505,7 @@ impl FedStore {
                 }
             }
             let mut reconciliations = Vec::new();
+            let mut renamed = Vec::new();
             for (pubkey, candidate_row, generation, enrollment_id, reenrolled_after_tombstone) in
                 &prepared
             {
@@ -529,9 +536,19 @@ impl FedStore {
                         .find(|(key, _)| key == pubkey)
                         .map(|(_, ed)| *ed);
                     pairing::approval_key(tx, *pubkey, ed25519, binding)?;
+                    if let Some(row) = verified_rows.and_then(|rows| rows.get(pubkey)) {
+                        if let Some(name) =
+                            paired_devices::follow_computer_name(tx, *pubkey, &row.name)?
+                        {
+                            renamed.push((*pubkey, name));
+                        }
+                    }
                 }
             }
-            Ok(reconciliations)
+            Ok(RegistrySnapshotApplied {
+                reconciliations,
+                renamed,
+            })
         })
     }
 
@@ -603,6 +620,31 @@ impl FedStore {
         ed25519_pubkey_hex: Option<&str>,
         verified_row: Option<&fed_core::rdv::RegistryRow>,
     ) -> Result<Option<RdvSupersessionReconciliation>, StoreError> {
+        self.rdv_apply_authoritative_registry_row_with_rename(
+            row,
+            authoritative_server_seq,
+            platform,
+            name,
+            binding,
+            ed25519_pubkey_hex,
+            verified_row,
+            false,
+        )
+        .map(|(reconciliation, _)| reconciliation)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rdv_apply_authoritative_registry_row_with_rename(
+        &self,
+        row: RdvAuthoritativeRegistryRow<'_>,
+        authoritative_server_seq: u64,
+        platform: Option<&str>,
+        name: Option<&str>,
+        binding: Option<&str>,
+        ed25519_pubkey_hex: Option<&str>,
+        verified_row: Option<&fed_core::rdv::RegistryRow>,
+        follow_name: bool,
+    ) -> Result<(Option<RdvSupersessionReconciliation>, Option<String>), StoreError> {
         let (peer, candidates, supersession_generation, enrollment_id, reenrolled_after_tombstone) =
             row;
         #[cfg(feature = "fault-hooks")]
@@ -636,33 +678,36 @@ impl FedStore {
                 )?;
             }
             pairing::approval_key(tx, peer, None, binding)?;
-            let Some(generation) = supersession_generation else {
-                if !rdv_is_tombstoned_conn(tx, &peer.to_hex())? {
-                    pairing::approval_key(tx, peer, ed25519_pubkey_hex, binding)?;
-                }
-                return Ok(None);
+            let reconciliation = if let Some(generation) = supersession_generation {
+                let Some(enrollment_id) = enrollment_id else {
+                    return Err(domain_error(
+                        StoreDomain::Rendezvous,
+                        "authoritative supersession row has no enrollment_id",
+                    ));
+                };
+                let disposition = reconcile_authoritative_supersession_tx(
+                    tx,
+                    &candidate_row.peer_hex,
+                    generation,
+                    enrollment_id,
+                    authoritative_server_seq,
+                    reenrolled_after_tombstone,
+                )?;
+                Some(RdvSupersessionReconciliation {
+                    pubkey: peer,
+                    disposition,
+                })
+            } else {
+                None
             };
-            let Some(enrollment_id) = enrollment_id else {
-                return Err(domain_error(
-                    StoreDomain::Rendezvous,
-                    "authoritative supersession row has no enrollment_id",
-                ));
-            };
-            let disposition = reconcile_authoritative_supersession_tx(
-                tx,
-                &candidate_row.peer_hex,
-                generation,
-                enrollment_id,
-                authoritative_server_seq,
-                reenrolled_after_tombstone,
-            )?;
+            let mut renamed = None;
             if !rdv_is_tombstoned_conn(tx, &peer.to_hex())? {
                 pairing::approval_key(tx, peer, ed25519_pubkey_hex, binding)?;
+                if let Some(row) = verified_row.filter(|_| follow_name) {
+                    renamed = paired_devices::follow_computer_name(tx, peer, &row.name)?;
+                }
             }
-            Ok(Some(RdvSupersessionReconciliation {
-                pubkey: peer,
-                disposition,
-            }))
+            Ok((reconciliation, renamed))
         })
     }
 

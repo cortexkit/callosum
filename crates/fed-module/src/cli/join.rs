@@ -39,6 +39,33 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
     finish(reply, &mut std::io::stdout().lock())
 }
 
+pub(super) fn run_rename(args: &[OsString]) -> Result<(), CliError> {
+    rename_with(args, request_management, &mut std::io::stdout().lock())
+}
+
+fn rename_with(
+    args: &[OsString],
+    request: impl FnOnce(&str, Value) -> Result<Value, subc_protocol::ErrorBody>,
+    output: &mut impl Write,
+) -> Result<(), CliError> {
+    let args = if args.first().is_some_and(|arg| arg == "--") {
+        &args[1..]
+    } else {
+        args
+    };
+    let (name, rest) = args.split_first().ok_or_else(|| missing_argument("name"))?;
+    no_extra_arguments(rest.first())?;
+    let reply = match name.to_str() {
+        Some(name) => crate::device_name::validate_name(name)
+            .and_then(|()| request(crate::RENAME_OPERATION, json!({"name": name}))),
+        None => Err(subc_protocol::ErrorBody::new(
+            "fed_bad_request",
+            "device name must be valid UTF-8",
+        )),
+    };
+    finish(reply, output)
+}
+
 /// Reads the input and calls the daemon. Every failure from here on is an error object,
 /// so the caller always gets one JSON reply to decide on.
 fn request(method: &str, reads_input: bool) -> Result<Value, subc_protocol::ErrorBody> {
@@ -48,6 +75,10 @@ fn request(method: &str, reads_input: bool) -> Result<Value, subc_protocol::Erro
     } else {
         json!({})
     };
+    request_management(method, params)
+}
+
+fn request_management(method: &str, params: Value) -> Result<Value, subc_protocol::ErrorBody> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -115,7 +146,11 @@ fn finish(
 /// a plain failure so the caller does not retry it forever.
 fn exit_for(code: &str) -> u8 {
     match code {
-        REFUSED | "fed_bad_request" | "fed_not_authorized" => EXIT_REFUSED,
+        REFUSED
+        | crate::device_name::REFUSED
+        | crate::device_name::NOT_SIGNED_IN
+        | "fed_bad_request"
+        | "fed_not_authorized" => EXIT_REFUSED,
         "fed_target_unavailable" | "fed_not_ready" | "fed_busy" => EXIT_UNAVAILABLE,
         _ => EXIT_FAILURE,
     }
@@ -148,6 +183,79 @@ mod tests {
         let mut output = Vec::new();
         finish(Ok(json!({"state": "none"})), &mut output).unwrap();
         assert_eq!(output, b"{\"state\":\"none\"}\n");
+    }
+
+    #[test]
+    fn rename_prints_json_and_returns_the_join_step_exit_codes() {
+        let args = [OsString::from("--"), OsString::from("--help")];
+        let requested = |method: &str, params| {
+            assert_eq!(method, "callosum.rename");
+            assert_eq!(params, json!({"name": "--help"}));
+        };
+        let mut output = Vec::new();
+        rename_with(
+            &args,
+            |method, params| {
+                requested(method, params);
+                Ok(json!({"name":"--help"}))
+            },
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(output, b"{\"name\":\"--help\"}\n");
+
+        for (code, exit) in [
+            ("fed_rename_refused", 3),
+            ("fed_rename_not_signed_in", 3),
+            ("fed_target_unavailable", 4),
+            ("fed_rename_failed", 1),
+        ] {
+            output.clear();
+            let error = rename_with(
+                &args,
+                |method, params| {
+                    requested(method, params);
+                    let mut body = subc_protocol::ErrorBody::new(code, "why");
+                    body.detail = Some(json!({"cloud_error":"refused"}));
+                    Err(body)
+                },
+                &mut output,
+            )
+            .unwrap_err();
+            assert_eq!(error.exit_code, exit);
+            let printed: Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(
+                printed,
+                json!({"error":{"code":code,"message":"why","detail":{"cloud_error":"refused"}}})
+            );
+        }
+    }
+
+    #[test]
+    fn rename_passes_a_dash_prefixed_name_after_the_option_terminator() {
+        for name in ["-dash-name", "--help", "--json"] {
+            let mut dispatched = false;
+            crate::cli::run_with_dispatch(
+                ["rename", "--", name].map(OsString::from).to_vec(),
+                |args, json| {
+                    dispatched = true;
+                    assert!(!json);
+                    assert_eq!(args[0], "rename");
+                    let mut output = Vec::new();
+                    rename_with(
+                        &args[1..],
+                        |method, params| {
+                            assert_eq!(method, "callosum.rename");
+                            assert_eq!(params, json!({"name":name}));
+                            Ok(params)
+                        },
+                        &mut output,
+                    )
+                },
+            )
+            .unwrap();
+            assert!(dispatched, "{name} was interpreted as an option");
+        }
     }
 
     #[test]

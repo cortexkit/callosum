@@ -79,6 +79,17 @@ fn audit_acknowledge_break_help_describes_the_mutation() {
 }
 
 #[test]
+fn rename_rejects_bad_names_before_connecting() {
+    let output = cli_command()
+        .args(["rename", "--json", "bad|name"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["error"]["code"], "fed_rename_refused");
+}
+
+#[test]
 fn help_at_every_command_level_without_a_store() {
     let dir = TempDir::new("all-cli-help");
     let store = dir.path.join("store.db");
@@ -101,6 +112,7 @@ fn help_at_every_command_level_without_a_store() {
                 "login",
                 "pair",
                 "peer",
+                "rename",
                 "remote-pair",
                 "roster",
                 "share",
@@ -161,6 +173,10 @@ fn help_at_every_command_level_without_a_store() {
         ("hub show", &["--json"]),
         ("hub set", &["self", "--json"]),
         ("hub clear", &["--json"]),
+        (
+            "rename",
+            &["<name>", "--json", "without changing its account label"],
+        ),
         (
             "login",
             &[

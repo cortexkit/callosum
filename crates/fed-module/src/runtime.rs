@@ -633,6 +633,8 @@ pub struct PeerHealthEntry {
     pub away_since_ms: Option<u64>,
     /// The peer's display name; identity is carried by the public-key map key.
     pub name: String,
+    #[serde(skip)]
+    registry_renamed: bool,
     /// `dialing` | `awaiting_dial` | `established` | `dormant` | `closed:<reason>`
     pub tunnel: TunnelState,
     /// `direct` for TCP sessions, `relay` for relay WebSocket sessions. Omitted while no session is active.

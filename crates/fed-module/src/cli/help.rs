@@ -30,6 +30,7 @@ impl Help {
                 | "join adopt"
                 | "join status"
                 | "join cancel"
+                | "rename"
         )
     }
 
@@ -193,6 +194,9 @@ Choose a hub by computer name or fingerprint, or use self for this computer."),
   show    Show the selected hub computer.
   set     Choose a hub computer.
   clear   Clear the hub selection."),
+        ("rename", _) => ("rename", " [--] <name>
+
+Change this computer's name in Connected Devices without changing its account label."),
         ("roster", "list") => ("roster list", " [--store <store-path>]
 
 Show devices on the trust roster and whether they are configured here.
@@ -317,6 +321,7 @@ Commands:
   login         Sign in this computer with an existing device token.
   pair          Pair a device or verify the release build on a paired phone.
   peer          Manage a paired device's access profile.
+  rename        Change this computer's name in Connected Devices.
   remote-pair   Manage pairing through another computer.
   roster        View or update the device trust roster.
   share         Turn a named share on or off for a paired device.

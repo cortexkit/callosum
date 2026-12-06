@@ -3,6 +3,25 @@ use crate::management_watch::LOCAL_BACKSTOP;
 
 type GroupSummary = (String, usize, usize);
 
+impl RendezvousRuntime {
+    pub(super) fn publish_paired_names(
+        &self,
+        renamed: impl IntoIterator<Item = (PublicKey, String)>,
+    ) {
+        let mut renamed = renamed.into_iter().peekable();
+        if renamed.peek().is_none() {
+            return;
+        }
+        let mut names = self.paired_names.write().unwrap_or_else(|p| p.into_inner());
+        for (peer, name) in renamed {
+            self.shared.health.rename_peer(peer, &name);
+            names.insert(peer, name);
+        }
+        drop(names);
+        self.shared.store.management_signals.pairing_changed();
+    }
+}
+
 #[derive(Default)]
 pub(super) struct StoredPolicyHealth {
     pub(super) expose_profiles: Option<Vec<GroupSummary>>,
