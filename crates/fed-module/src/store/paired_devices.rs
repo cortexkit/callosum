@@ -499,6 +499,18 @@ impl FedStore {
         })
     }
 
+    pub(crate) fn clear_pending_legacy_token_import(&self) -> Result<(), StoreError> {
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "UPDATE device_configuration_state
+                 SET legacy_import = json_remove(legacy_import, '$.pending_token_path')
+                 WHERE id = 0 AND json_type(legacy_import, '$.pending_token_path') IS NOT NULL",
+                [],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn device_configuration(&self) -> Result<DeviceConfiguration, StoreError> {
         self.store.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;

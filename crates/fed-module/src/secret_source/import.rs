@@ -122,7 +122,8 @@ impl SecretSource {
             .map_err(|e| e.to_string())?;
         let mut source = Self::from_keypair(Arc::new(keypair), store);
         source.backend = Some(backend.clone());
-        if let Some(path) = token_path {
+        let pending_token_path = crate::profile_import::pending_token_path(&source.store)?;
+        if let Some(path) = pending_token_path.as_deref().or(token_path) {
             let copies = import_copies(path)?;
             let current = backend.read(DEVICE_TOKEN)?;
             let decoded = current.as_deref().map(VaultToken::decode).transpose();
@@ -161,11 +162,16 @@ impl SecretSource {
             }
             let mut state = source.token.lock().unwrap_or_else(|p| p.into_inner());
             state.path = Some(path.to_owned());
-            if uncomparable {
+            if uncomparable || pending_token_path.is_some() {
                 state.token = Err(
                     "legacy device token cannot be imported; repair with ck callosum login".into(),
                 );
                 state.legacy_unimportable = copies;
+                // A restart after deleting the files but before removing the
+                // marker still needs a confirmed login to finish the repair.
+                if state.legacy_unimportable.is_empty() {
+                    state.legacy_unimportable.push(path.to_owned());
+                }
                 tracing::warn!(target: "secret-source", path = %path.display(), "legacy device token cannot be imported; keeping the file and disabling cloud credentials; repair with ck callosum login");
             } else if let Some(token) = token {
                 let vault_record = decoded?;

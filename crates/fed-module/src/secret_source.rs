@@ -174,6 +174,15 @@ impl SecretSource {
             .clone()
     }
 
+    /// Archive the old profile with this local repair path, if login still
+    /// needs to replace its bearer. The path is never part of a trust export.
+    pub fn pending_legacy_token_import_path(&self) -> Option<PathBuf> {
+        let state = crate::lock_poison::lock(&self.token);
+        (!state.legacy_unimportable.is_empty())
+            .then(|| state.path.clone())
+            .flatten()
+    }
+
     pub(crate) fn has_credential_storage(&self) -> bool {
         self.backend.is_some() || self.credential_path().is_some()
     }
@@ -518,6 +527,9 @@ impl SecretSource {
                     Err(_) => return Err("delete superseded legacy token file".into()),
                 }
             }
+            self.store
+                .clear_pending_legacy_token_import()
+                .map_err(|error| error.to_string())?;
             state.legacy_unimportable.clear();
             tracing::info!(target: "secret-source", "login confirmed the vault device token and removed the superseded invalid legacy token file");
         }

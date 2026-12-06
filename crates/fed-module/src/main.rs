@@ -886,9 +886,10 @@ async fn run_module(
         let store = Arc::clone(&store);
         let user_file = managed_settings.user_file.clone();
         let own = keypair.public();
+        let pending_token_path = secrets.pending_legacy_token_import_path();
         let (policy, imported) = run_blocking("import old device configuration", move || {
             if let Some(legacy) = legacy {
-                legacy.commit(&store, own, unstamped, developer_flags)?;
+                legacy.commit(&store, own, unstamped, developer_flags, pending_token_path)?;
             }
             let imported = fed_module::profile_import::finish(&store, &user_file, unstamped)?;
             let policy = store

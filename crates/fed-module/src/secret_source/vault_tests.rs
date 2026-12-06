@@ -816,6 +816,68 @@ fn vault_import_different_token_or_journal_keeps_that_file() {
 }
 
 #[test]
+fn legacy_token_repair_survives_profile_archive_and_restart() {
+    use crate::{profile_import::LegacyProfile, settings::DeveloperFlags};
+
+    let h = Harness::new();
+    h.identity_file();
+    h.secret_file(&h.token, b"old-plain-token");
+    let profile = h.root.join("fed-profile.json");
+    let user_file = h.root.join("callosum.jsonc");
+    fs::write(
+        &profile,
+        json!({
+            "device_key_path": h.key,
+            "rendezvous": {
+                "account": true,
+                "control_url": "wss://rdv.cortexkit.io/v1/ws",
+                "relay_base_url": "wss://rdv.cortexkit.io",
+                "device_token_path": h.token,
+            },
+            "peers": [],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let legacy = LegacyProfile::load(&h.store, &profile).unwrap().unwrap();
+    let first = SecretSource::load_vault(
+        &h.key,
+        legacy.token_path().as_deref(),
+        h.store.clone(),
+        h.vault.clone(),
+    )
+    .unwrap();
+    assert!(first.token().unwrap_err().contains("cannot be imported"));
+    legacy
+        .commit(
+            &h.store,
+            first.keypair().public(),
+            false,
+            DeveloperFlags::default(),
+            first.pending_legacy_token_import_path(),
+        )
+        .unwrap();
+    crate::profile_import::finish(&h.store, &user_file, false).unwrap();
+    assert!(LegacyProfile::load(&h.store, &profile).unwrap().is_none());
+    drop(first);
+
+    let restart =
+        || SecretSource::load_vault(&h.key, None, h.store.clone(), h.vault.clone()).unwrap();
+    let source = restart();
+    assert!(source.token().unwrap_err().contains("cannot be imported"));
+    let token = crate::rdv_renew::tests::token(&source.keypair(), 1_900_000_000_000);
+    let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("repaired", [7; 32]).pin();
+    h.vault.state.lock().unwrap().crash_after_put = true;
+    assert!(source.publish_sign_in(token.clone(), pin.clone()).is_err());
+    assert_eq!(fs::read(&h.token).unwrap(), b"old-plain-token");
+    source.publish_sign_in(token.clone(), pin).unwrap();
+    assert!(!h.token.exists());
+    let source = restart();
+    assert_eq!(source.token().as_deref(), Ok(token.as_str()));
+    assert!(source.credential_path().is_none());
+}
+
+#[test]
 fn vault_login_supersedes_unimportable_token_only_after_read_back() {
     for raw in [
         b"old-plain-token".as_slice(),
