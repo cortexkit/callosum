@@ -489,9 +489,10 @@ not reset this bootstrap. Pending means **no data-plane access**: no device
 token, registry row, join event, signed device record, offers, relay,
 worker token, permit or lease, and no authority to approve. A pending
 enrollment exists only over HTTP; it is never a hello or registry variant. No
-close code 4011 is introduced. An active decision can be collected only when
-`access_ready` is true, and a cancellation can still win before installation is
-acknowledged. An overdue pending enrollment remains pending.
+close code 4011 is introduced. Except for computer pairs, an active decision can
+be collected only when `access_ready` is true. A cancellation can still win
+before installation is acknowledged. An overdue pending enrollment remains
+pending.
 
 **Waiting client.** An enrollment token is a separate status and collection
 credential valid for seven days. It is never a device bearer and is never
@@ -637,6 +638,28 @@ ordinary enrollment and from device-token renewal.
 | POST `/v1/device/removals/:id/authorize` | RD + D authorize | `{"challenge_id":"<ULID>","signature":"<128-hex>"}` | `{"removal":<RemovalView>}` (`retiring`, `removed` or `rotated`) |
 | POST `/v1/device/removals/:id/cancel` | RD + D cancel | `{"challenge_id":"<ULID>","signature":"<128-hex>"}` | `{"removal":<RemovalView>}` (`cancelled`) |
 | POST `/v1/device/revoke` or `/v1/device/rotate-token` (existing routes, new responses) | H | `{"x25519_pubkey_hex":"<64-hex>"}` | `{"status":"pending","removal":<RemovalView>}` or `{"status":"retiring","removal":<RemovalView>}` or completed local `{"ok":true}` |
+
+**Computer pairs.** One approval adds the vault's account machine key and the
+Connected Devices keys. Submit the machine-enrollment authorization and
+attestation with the three public keys and device metadata to
+`/v1/device/pair/challenge`, then send the authorization, challenge id and
+distinct possession proofs for the three keys to `/v1/device/pair`. The
+registration reply carries one enrollment view, a bearer for each half and a
+retry delay. The exact pair request and response shapes, proof bytes and replay
+behavior are specified by
+[`device-approval-pair/pair-flow.json`](../test-vectors/device-approval-pair/pair-flow.json)
+and the transcript vectors in that directory.
+
+A pair view has `roster: "pair"`, the Connected Devices X25519 public key as
+`device_id`, both Connected Devices public keys, and
+`machine: {key_id, ed25519_pubkey_hex}` for the account machine key. Pair
+possession and action challenges likewise carry that `machine` member with
+`target_roster: "pair"`; it is absent on other rosters. A pair adds a computer,
+so its predecessor is null. The approval fingerprint and code bind all three
+keys. Each half uses its own enrollment bearer and possession proof on its own
+service. When the enrollment is active, one half can collect before `access_ready`
+is true; that flag becomes true only when both halves are in. The pair still
+waits on a retryable `activation_pending` refusal without provisional access.
 
 **Removal.** Removal lists combine both rosters, are ordered by
 `(created_at_ms,removal_id)`, return 50 per page, and use an opaque cursor bound

@@ -1186,9 +1186,11 @@ another sign-in over the join.
   four, so a registration whose reply was lost stays adoptable after a retry with
   a new challenge.
 - `callosum.join_adopt` takes exactly `{"status","enrollment",
-  "device_enrollment_token","challenge_id"}`: the registration reply without the
-  machine token, plus the challenge id. It accepts only a `pair` view of this
-  computer's own keys and platform whose account, machine key and name match what
+  "device_enrollment_token","challenge_id"}`. Select exactly those four members:
+  take the first three from the registration reply and the challenge id from the
+  registration request. Do not send the machine bearer or retry delay. It accepts
+  only a `pair` view of this computer's own keys and platform whose account,
+  machine key and name match what
   its proofs for that challenge signed for, and only while this computer has no
   credential. It saves the view durably as this computer's pending enrollment and
   replies `{"enrollment_id","already_saved"}`. Adopting the same enrollment again
@@ -1238,8 +1240,10 @@ a code for a join.
 A lost device has no screen to compare against, so a removal retype only
 confirms the deliberate choice of that device. Cloud times remain decimal
 strings; callosum does not judge expiry with its wall clock. Enrollment cards
-also carry `predecessor` (null or the cloud's replaced-device identity). Names
-and platforms pass through `display_safe`. Approval of this computer's own token
+also carry `predecessor` (null or the cloud's replaced-device identity). A
+whole-computer join additionally carries `computer_pair: true`; other cards
+omit that member. Names and platforms pass through `display_safe`. Approval of
+this computer's own token
 rotation is refused before prompting or signing; another active device or the
 protected wait is required. Cancellation is still available.
 
