@@ -26,19 +26,21 @@ async fn run_registration_close(goodbye: bool) -> std::process::Output {
         },
     )
     .unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_ck-callosum"))
-        .arg("--subc")
-        .arg(connection_path)
-        .env("HOME", &root.path)
-        .env("XDG_CONFIG_HOME", &root.path)
-        .env_remove("SUBC_MODULE_ID")
-        .env_remove("SUBC_LAUNCH_NONCE")
-        .env_remove("SUBC_LAUNCH_NONCE_FD")
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let child = Command::new(crate::common::ckdev_binary(std::path::Path::new(env!(
+        "CARGO_BIN_EXE_ck-callosum"
+    ))))
+    .arg("--subc")
+    .arg(connection_path)
+    .env("HOME", &root.path)
+    .env("XDG_CONFIG_HOME", &root.path)
+    .env_remove("SUBC_MODULE_ID")
+    .env_remove("SUBC_LAUNCH_NONCE")
+    .env_remove("SUBC_LAUNCH_NONCE_FD")
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true)
+    .spawn()
+    .unwrap();
     timeout(Duration::from_secs(30), async {
         let (mut stream, _) = listener.accept().await.unwrap();
         subc_transport::authenticate_server(
