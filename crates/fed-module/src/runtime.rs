@@ -120,9 +120,10 @@ use crate::{
 #[cfg(test)]
 use cortexkit_fed_client::StatusQueryAnswer;
 use cortexkit_fed_client::{
-    pending_status_queries, reconcile_peer, LedgeredTerminalDisposition, PendingStatusQueries,
-    ReconcileResult, RecoveryAccounting, RecoveryPermit, RecoverySettlement, RecoveryWaiters,
-    EFFECT_STATUS_CONCURRENT_LIMIT, EFFECT_STATUS_RATE_PER_SECOND,
+    pending_status_queries, reconcile_live_effect, reconcile_peer, LedgeredTerminalDisposition,
+    LiveReconcile, PendingStatusQueries, ReconcileResult, RecoveryAccounting, RecoveryPermit,
+    RecoverySettlement, RecoveryWaiters, EFFECT_STATUS_CONCURRENT_LIMIT,
+    EFFECT_STATUS_RATE_PER_SECOND,
 };
 
 type RecoveryContext = cortexkit_fed_client::RecoveryContext<PeerAdmission, RecoveryOwner>;
@@ -2052,6 +2053,7 @@ struct ProviderSet {
     default_deadline_ms: u64,
     roster: (u64, bool),
     mutating_lane: Arc<Mutex<()>>,
+    live_recovery: LiveRecovery,
     last_applied_generation: Option<u64>,
     providers: HashMap<String, ProviderEntry>,
     /// Manifest sizes from the last catalog preflight, reused for modules a
@@ -2259,10 +2261,35 @@ struct ReexportHandler {
     ops_modes: HashMap<String, WireOpKind>,
     watch_ops: HashSet<String>,
     mutating_lane: Arc<Mutex<()>>,
+    /// The peer link's status-reply routing and recovery lock, for settling
+    /// an uncertain mutation on the live session.
+    live_recovery: LiveRecovery,
     deadline_ms: u64,
     provider_generation: u64,
     #[cfg(test)]
     metadata_parse_count: AtomicU64,
+}
+
+/// What a re-export handler needs from its peer link to settle a mutation
+/// whose terminal left the outcome uncertain on the live session: the map the
+/// session's reader routes `effect_status` results to, and the recovery lock
+/// and poison latch reconnect recovery takes, so the two never settle the
+/// same row at once.
+#[derive(Clone)]
+struct LiveRecovery {
+    pending_status: PendingStatusQueries,
+    recovery_lock: Arc<Mutex<()>>,
+    recovery_poison: Arc<cortexkit_fed_client::RecoveryPoisonLatch>,
+}
+
+impl LiveRecovery {
+    fn new() -> Self {
+        Self {
+            pending_status: pending_status_queries(),
+            recovery_lock: Arc::new(Mutex::new(())),
+            recovery_poison: Arc::default(),
+        }
+    }
 }
 
 #[cfg(test)]

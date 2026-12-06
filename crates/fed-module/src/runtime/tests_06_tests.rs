@@ -1184,6 +1184,7 @@
             ops_modes: HashMap::new(),
                 watch_ops: HashSet::new(),
             mutating_lane: Arc::clone(&manager.runtime.mutating_lane),
+            live_recovery: manager.link.live_recovery(),
             deadline_ms: 5_000,
             provider_generation: 0,
             metadata_parse_count: AtomicU64::new(0),

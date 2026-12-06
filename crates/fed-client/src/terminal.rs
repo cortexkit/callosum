@@ -74,6 +74,25 @@ pub fn nonsettling_terminal(
     .then(|| (error.code, error.message))
 }
 
+/// Whether a non-settling terminal can be settled on the session that carried
+/// the mutation, without ending that session. `fed_deadline`, `fed_cancelled`
+/// and `fed_dispatch_ambiguous` leave the session up, so the origin asks the
+/// peer for the effect's outcome there (`recovery::reconcile_live_effect`).
+/// Terminals that end the session anyway (`fed_session_closed`, `fed_shutdown`,
+/// `fed_suspended`) keep the reconnect path, and so does a replay whose body
+/// was omitted: the peer's status answer would omit the same body.
+pub fn settles_on_live_session(kind: CallFrameKind, body: &[u8], body_omitted: bool) -> bool {
+    if body_omitted || kind != CallFrameKind::Error {
+        return false;
+    }
+    serde_json::from_slice::<WireError>(body).is_ok_and(|error| {
+        matches!(
+            error.code.as_str(),
+            "fed_deadline" | "fed_cancelled" | "fed_dispatch_ambiguous"
+        )
+    })
+}
+
 /// Classify an authenticated live terminal for which `nonsettling_terminal`
 /// returned `None`. A non-settling interruption is never a zero-dispatch proof.
 pub fn ledgered_terminal_disposition(

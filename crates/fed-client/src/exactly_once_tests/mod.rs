@@ -1696,10 +1696,15 @@ async fn assert_uncertain_mutation_retires_transport(reply: bool) {
             },
         )
         .await;
+        // The uncertain outcome is first asked about on the live session.
+        // Unanswered, once the recovery bound passes the origin closes the
+        // session and leaves the row to reconnect recovery. The paused clock
+        // lets that bound pass without real waiting.
+        wire.expect_status(&effect).await;
+        tokio::time::pause();
     }
     assert!(matches!(wire.next_event().await, SessionEvent::Closed(_)));
     if reply {
-        tokio::time::pause();
         assert!(
             timeout(ABSENCE, &mut call).await.is_err(),
             "advisory returned before the caller's deadline without a recovery answer"
@@ -1737,9 +1742,14 @@ async fn assert_uncertain_mutation_retires_transport(reply: bool) {
     client.shutdown().await;
 }
 
+/// Start a mutation that the peer answers with an uncertain `fed_deadline`
+/// terminal. The origin keeps the session and asks for the effect's outcome
+/// on it; the status query has been seen when this returns, unanswered.
 async fn start_mutation_with_advisory(
     client: &Arc<Client>,
 ) -> (
+    Wire,
+    OriginSession,
     EffectRef,
     JoinHandle<Result<(Terminal, MutationVerdict), OriginCallError>>,
 ) {
@@ -1748,6 +1758,7 @@ async fn start_mutation_with_advisory(
     assert!(first.catalog(1, "mutate").await);
     let pending = tokio::spawn({
         let client = Arc::clone(client);
+        let session = session.clone();
         async move {
             client
                 .call_mutating_with_verdict(&session, "remote", framed_chunk(), ORIGIN_DEADLINE_MS)
@@ -1765,18 +1776,15 @@ async fn start_mutation_with_advisory(
             },
         )
         .await;
-    assert!(matches!(first.next_event().await, SessionEvent::Closed(_)));
-    (effect, pending)
+    first.expect_status(&effect).await;
+    (first, session, effect, pending)
 }
 
 #[tokio::test]
 async fn origin_mutation_advisory_returns_recorded_result() {
     let client = Arc::new(Client::new(MemoryStore::new()));
-    let (effect, pending) = start_mutation_with_advisory(&client).await;
-    let mut successor = Wire::connect_origin(&client, true, true).await;
-    let installed = successor.spawn_install(Arc::clone(&client));
-    successor.expect_status(&effect).await;
-    successor
+    let (first, session, effect, pending) = start_mutation_with_advisory(&client).await;
+    first
         .status(&effect, EffectStatusKind::Recorded, false)
         .await;
     let result = timeout(GUARD, pending).await.unwrap().unwrap().unwrap();
@@ -1791,7 +1799,10 @@ async fn origin_mutation_advisory_returns_recorded_result() {
             MutationVerdict::Ran,
         )
     );
-    assert!(timeout(GUARD, installed).await.unwrap().unwrap().is_ok());
+    assert!(
+        !session.handle.is_closed(),
+        "an uncertain mutation must not end the session"
+    );
     assert!(matches!(
         row_state(&client, effect).await,
         SendLogState::Recorded { .. }
@@ -1801,11 +1812,8 @@ async fn origin_mutation_advisory_returns_recorded_result() {
 #[tokio::test]
 async fn origin_mutation_advisory_returns_proven_not_sent() {
     let client = Arc::new(Client::new(MemoryStore::new()));
-    let (effect, pending) = start_mutation_with_advisory(&client).await;
-    let mut successor = Wire::connect_origin(&client, true, true).await;
-    let installed = successor.spawn_install(Arc::clone(&client));
-    successor.expect_status(&effect).await;
-    successor
+    let (first, session, effect, pending) = start_mutation_with_advisory(&client).await;
+    first
         .status(&effect, EffectStatusKind::NotFound, true)
         .await;
     let result = timeout(GUARD, pending).await.unwrap().unwrap();
@@ -1813,39 +1821,38 @@ async fn origin_mutation_advisory_returns_proven_not_sent() {
         matches!(result, Err(OriginCallError::NotSent)),
         "{result:?}"
     );
-    assert!(timeout(GUARD, installed).await.unwrap().unwrap().is_ok());
+    assert!(!session.handle.is_closed());
     assert!(matches!(
         row_state(&client, effect).await,
         SendLogState::NotSent
     ));
 }
 
+/// The peer's lane stays closed while the uncertain mutation is asked about:
+/// the next mutation's call goes out on the same session only after the
+/// status query is answered, and the first call is never resent.
 #[tokio::test]
 async fn origin_mutation_advisory_releases_lane_for_next_write() {
     let client = Arc::new(Client::new(MemoryStore::new()));
-    let (effect, mut pending) = start_mutation_with_advisory(&client).await;
-    let mut successor = Wire::connect_origin(&client, true, true).await;
-    let installed = successor.spawn_install(Arc::clone(&client));
-    successor.expect_status(&effect).await;
-    assert!(
-        timeout(ABSENCE, &mut pending).await.is_err(),
-        "advisory returned while successor recovery was still pending"
-    );
-    successor
-        .status(&effect, EffectStatusKind::Recorded, false)
-        .await;
-    let session = timeout(GUARD, installed).await.unwrap().unwrap().unwrap();
-    *successor.origin_route.lock().unwrap() = Some(session.clone());
-    assert!(successor.catalog(2, "mutate").await);
+    let (mut first, session, effect, mut pending) = start_mutation_with_advisory(&client).await;
     let later = tokio::spawn({
         let client = Arc::clone(&client);
+        let session = session.clone();
         async move {
             client
                 .call_mutating(&session, "remote", framed_chunk(), ORIGIN_DEADLINE_MS)
                 .await
         }
     });
-    let next = successor.chunk(true).await;
+    first.no_write().await;
+    assert!(
+        timeout(ABSENCE, &mut pending).await.is_err(),
+        "advisory returned while its status query was still open"
+    );
+    first
+        .status(&effect, EffectStatusKind::Recorded, false)
+        .await;
+    let next = first.chunk(true).await;
     assert_eq!(
         next.seq,
         effect.seq + 1,
@@ -1856,12 +1863,13 @@ async fn origin_mutation_advisory_releases_lane_for_next_write() {
         binary: true,
         body: vec![0x01],
     };
-    successor.write_terminal(&next, &terminal).await;
+    first.write_terminal(&next, &terminal).await;
     assert_eq!(
         timeout(GUARD, later).await.unwrap().unwrap().unwrap(),
         terminal
     );
     assert!(timeout(GUARD, pending).await.unwrap().unwrap().is_ok());
+    assert!(!session.handle.is_closed());
 }
 
 #[tokio::test]

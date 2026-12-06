@@ -35,10 +35,10 @@ pub use origin::{
     OperationDelivery, OriginCallError, OriginRequest,
 };
 pub use recovery::{
-    pending_status_queries, reconcile_peer, route_status_reply, PendingStatusQueries,
-    ReconcileResult, RecoveryAccounting, RecoveryContext, RecoveryPermit, RecoveryPoisonLatch,
-    RecoverySettlement, RecoveryWaiters, StatusQueryAnswer, EFFECT_STATUS_CONCURRENT_LIMIT,
-    EFFECT_STATUS_RATE_PER_SECOND,
+    pending_status_queries, reconcile_live_effect, reconcile_peer, route_status_reply,
+    LiveReconcile, PendingStatusQueries, ReconcileResult, RecoveryAccounting, RecoveryContext,
+    RecoveryPermit, RecoveryPoisonLatch, RecoverySettlement, RecoveryWaiters, StatusQueryAnswer,
+    EFFECT_STATUS_CONCURRENT_LIMIT, EFFECT_STATUS_RATE_PER_SECOND,
 };
 #[cfg(feature = "daemon-host")]
 pub use relay_pipe::{initiate_relay_noise, open_relay_pipe};
@@ -49,8 +49,8 @@ pub use store::{
     UnrecordedSettlement,
 };
 pub use terminal::{
-    ledgered_terminal_disposition, nonsettling_terminal, LedgeredTerminalDisposition,
-    MutationVerdict, Terminal,
+    ledgered_terminal_disposition, nonsettling_terminal, settles_on_live_session,
+    LedgeredTerminalDisposition, MutationVerdict, Terminal,
 };
 pub use watch::{Watch, WatchError, WatchSession};
 

@@ -3787,6 +3787,12 @@ impl Drop for InboundDispatchGuard {
 }
 
 impl ExactSession {
+    /// The session's handle, for a request whose reply is routed by effect
+    /// rather than awaited on the send, such as an `effect_status` query.
+    pub(super) fn handle(&self) -> &SessionHandle {
+        &self.handle
+    }
+
     pub(super) async fn send(&self, frame: OutboundFrame) -> Result<(), SessionSendError> {
         tracing::trace!(target: "runtime",
             "sending follow-up through peer session generation {}",

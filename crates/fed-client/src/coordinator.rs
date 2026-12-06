@@ -31,6 +31,7 @@ use crate::{
     origin::{OriginWire, RecoveryReplies, SessionWaiters},
     recovery::{
         reconcile_peer, PendingStatusQueries, ReconcileResult, RecoveryContext, RecoveryPermit,
+        RecoverySettlement,
     },
     work::Work,
     ClientStore, LedgeredTerminalDisposition, MutationVerdict, PeerEpoch, SettlementTransition,
@@ -333,7 +334,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
                     peer.fingerprint.clone(),
                     peer.ledger_epoch.clone(),
                     handle.clone(),
-                    pending,
+                    Arc::clone(&pending),
                     context,
                     &permit,
                 ) => result,
@@ -352,7 +353,12 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 .entry((peer.fingerprint.clone(), peer.incarnation.clone()))
                 .or_default(),
         );
-        let origin = OriginWire::new(negotiated.clone(), highwater, Arc::clone(&lane.replies));
+        let origin = OriginWire::new(
+            negotiated.clone(),
+            highwater,
+            Arc::clone(&lane.replies),
+            pending,
+        );
         let watches = WatchSession::with_work(handle.clone(), negotiated, Arc::clone(&self.work));
         // The recovery permit still holds the lane. A failed attempt must not
         // publish a generation or fence the incumbent's mutation admission.
@@ -650,6 +656,45 @@ impl<S: ClientStore> OriginMutation<S> {
             Ok((transition?, (terminal, verdict)))
         })
         .await
+    }
+
+    /// Settle this mutation on its live session after a terminal that left the
+    /// outcome uncertain (see [`crate::settles_on_live_session`]), with the
+    /// `effect_status` request and settlement rules reconnect recovery uses
+    /// ([`crate::reconcile_live_effect`]). It runs under this
+    /// mutation's slot in the peer's lane, which is also the peer's recovery
+    /// lock, so no later mutation goes out before this one settles. The
+    /// mutation is handed back when the live session cannot settle it; the
+    /// caller then closes the session so reconnect recovery settles the row.
+    pub(crate) async fn reconcile_live(
+        self,
+        pending: &PendingStatusQueries,
+    ) -> Result<RecoverySettlement, Box<Self>> {
+        if self.phase != MutationPhase::Queued {
+            return Err(Box::new(self));
+        }
+        let permit =
+            RecoveryPermit::with_shared_guard(Arc::clone(&self.guard), Arc::clone(&self.work));
+        match crate::recovery::reconcile_live_effect(
+            Arc::clone(&self.store),
+            self.peer.fingerprint.clone(),
+            self.peer.ledger_epoch.clone(),
+            &self.handle,
+            pending,
+            Arc::new(()),
+            self.effect.clone(),
+            &permit,
+        )
+        .await
+        {
+            crate::recovery::LiveReconcile::Settled(settlement) => Ok(settlement),
+            crate::recovery::LiveReconcile::Fallback(result) => {
+                tracing::warn!(target: "fed_client", incarnation = %self.effect.incarnation,
+                    seq = self.effect.seq, ?result,
+                    "could not settle the mutation on the live session; closing it for reconnect recovery");
+                Err(Box::new(self))
+            }
+        }
     }
 
     async fn settle<T, F>(self, settle: F) -> Result<T, CoordinatorError>

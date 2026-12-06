@@ -194,6 +194,9 @@ pub(super) fn manifest_preflight_outcome(
 }
 
 impl ProviderSet {
+    // Each argument is a piece of the peer link this set's handlers share;
+    // the link builds them once and passes each along unchanged.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         shared: Arc<Shared>,
         fingerprint: String,
@@ -201,6 +204,7 @@ impl ProviderSet {
         admission: Arc<PeerAdmission>,
         outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,
         mutating_lane: Arc<Mutex<()>>,
+        live_recovery: LiveRecovery,
         peer: &Peer,
     ) -> Self {
         Self {
@@ -213,6 +217,7 @@ impl ProviderSet {
             default_deadline_ms: peer.default_deadline_ms,
             roster: (admission.roster_version(), admission.is_computer()),
             mutating_lane,
+            live_recovery,
             last_applied_generation: None,
             providers: HashMap::new(),
             manifest_cache: Default::default(),
@@ -674,6 +679,7 @@ impl ProviderSet {
                 .map(|(name, _)| name.clone())
                 .collect(),
             mutating_lane: Arc::clone(&self.mutating_lane),
+            live_recovery: self.live_recovery.clone(),
             deadline_ms: self.default_deadline_ms,
             provider_generation: authority_generation,
             #[cfg(test)]

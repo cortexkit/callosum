@@ -332,8 +332,14 @@ impl RecoveryPermit {
     }
 
     pub(crate) fn with_guard(guard: OwnedMutexGuard<()>, work: Arc<Work>) -> Self {
+        Self::with_shared_guard(Arc::new(guard), work)
+    }
+
+    /// A permit over a peer lock the caller already holds and shares, such as
+    /// a mutation's slot in the peer's lane.
+    pub(crate) fn with_shared_guard(guard: Arc<OwnedMutexGuard<()>>, work: Arc<Work>) -> Self {
         Self {
-            guard: Arc::new(guard),
+            guard,
             work,
             #[cfg(feature = "test-probes")]
             probe: None,
@@ -884,6 +890,116 @@ fn apply_recovery_answer<S: ClientStore, A: RecoveryAccounting>(
         Ok(settlement)
     } else {
         Err(ReconcileResult::Incomplete)
+    }
+}
+
+/// What came of settling one uncertain mutation on its live session.
+#[derive(Debug)]
+pub enum LiveReconcile {
+    /// The effect's row is settled, by this pass or already before it. The
+    /// settlement is what reconnect recovery would deliver for it.
+    Settled(RecoverySettlement),
+    /// The live session could not settle the row, which is still unsettled:
+    /// the host falls back to ending the session, and reconnect recovery
+    /// settles the row.
+    Fallback(ReconcileResult),
+}
+
+/// Settle one mutation whose terminal left its outcome uncertain (see
+/// [`crate::settles_on_live_session`]) on the session that carried it,
+/// without ending that session. It sends the `effect_status` request that
+/// reconnect recovery sends, with the same response bound and busy retries,
+/// and settles the row from the answer with the same rules
+/// (`apply_recovery_answer`), so the row ends as it would after a reconnect:
+/// recorded, not sent or ambiguous. The settled watermark is then published on
+/// the session.
+///
+/// The host holds the peer's mutating lane throughout, so no later mutation
+/// is sent before this one settles, and passes the peer's recovery permit, so
+/// this pass and a reconnect recovery never settle the same row at once. The
+/// session's reader must route status results to `pending`. The recovery pass
+/// that opened this session already checked that the peer's ledger still holds
+/// the newest recorded call, so that check is not repeated here.
+///
+/// A row found settled after any failure (a concurrent settlement, or an
+/// answer applied before a later step failed) is reported settled and never
+/// settled again; only a row that is still unsettled falls back.
+#[allow(clippy::too_many_arguments)]
+pub async fn reconcile_live_effect<S: ClientStore, A: RecoveryAccounting>(
+    store: Arc<S>,
+    peer_fp: String,
+    peer_ledger_epoch: String,
+    handle: &SessionHandle,
+    pending: &PendingStatusQueries,
+    admission: Arc<A>,
+    effect: EffectRef,
+    permit: &RecoveryPermit,
+) -> LiveReconcile {
+    let pacer = EffectStatusQueryPacer::new();
+    let failure = match query_with_retries(
+        handle,
+        pending,
+        &pacer,
+        permit,
+        &effect,
+        &peer_ledger_epoch,
+    )
+    .await
+    {
+        Ok(answer) => {
+            let (row_peer, row_epoch, row_effect) =
+                (peer_fp.clone(), peer_ledger_epoch.clone(), effect.clone());
+            let applied = store_unit(&store, permit, move |store| {
+                let Some(row) = store.effect(&row_effect)? else {
+                    return Ok(None);
+                };
+                if !matches!(row.state, SendLogState::Unsettled) {
+                    return Ok(None);
+                }
+                let (mut settlements, _) = settle_in_row_order(
+                    store,
+                    &admission,
+                    &row_peer,
+                    &row_epoch,
+                    vec![(row, row_effect, Ok(answer))],
+                );
+                Ok::<_, crate::StoreError>(settlements.pop().map(|(_, settlement)| settlement))
+            })
+            .await;
+            match applied {
+                Some(Ok(Some(settlement))) => {
+                    advance_watermark(&store, &peer_fp, &peer_ledger_epoch, handle, permit).await;
+                    return LiveReconcile::Settled(settlement);
+                }
+                Some(Ok(None)) | None => ReconcileResult::Incomplete,
+                Some(Err(error)) => {
+                    tracing::error!(target: "recovery",
+                        "live settlement of {}:{} could not read its send-log row: {error}",
+                        effect.incarnation,
+                        effect.seq
+                    );
+                    ReconcileResult::Incomplete
+                }
+            }
+        }
+        Err(result) => result,
+    };
+    let read = effect.clone();
+    match store_unit(&store, permit, move |store| store.effect(&read)).await {
+        Some(Ok(row @ Some(_))) => match owned_row_action(&effect, row) {
+            OwnedRowAction::Deliver(settlement) => {
+                advance_watermark(&store, &peer_fp, &peer_ledger_epoch, handle, permit).await;
+                LiveReconcile::Settled(settlement)
+            }
+            // Settled, but its stored outcome cannot be handed back. The row
+            // is left as it is; the caller learns only that the outcome is
+            // not available here.
+            OwnedRowAction::Stop => LiveReconcile::Settled(RecoverySettlement::Ambiguous),
+            OwnedRowAction::Vacuous | OwnedRowAction::LeaveForWire => {
+                LiveReconcile::Fallback(failure)
+            }
+        },
+        Some(Ok(None)) | Some(Err(_)) | None => LiveReconcile::Fallback(failure),
     }
 }
 

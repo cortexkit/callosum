@@ -1453,14 +1453,19 @@
         // `fed_shutdown` is a peer runtime going away (and is still what an
         // older peer emits for the session case). Settling either as a real
         // outcome would record a call that may never have run.
-        for code in [
-            "fed_deadline",
-            "fed_cancelled",
-            "fed_session_closed",
-            "fed_shutdown",
-            "fed_dispatch_ambiguous",
+        //
+        // None of them settles the row from the terminal itself. The two that
+        // end the session hand the row to reconnect recovery by fencing it;
+        // the three that leave the session up keep it and ask the peer for
+        // the effect's outcome on it.
+        for (code, ends_session) in [
+            ("fed_deadline", false),
+            ("fed_cancelled", false),
+            ("fed_session_closed", true),
+            ("fed_shutdown", true),
+            ("fed_dispatch_ambiguous", false),
         ] {
-            let (harness, effect, outcome, _) = run_ledgered_error_terminal(code).await;
+            let (mut harness, effect, outcome, _) = run_ledgered_error_terminal(code).await;
             assert!(matches!(
                 outcome,
                 subc_client_rs::HandlerOutcome::Error { code: ref outcome_code, .. }
@@ -1471,7 +1476,7 @@
                 "intent",
                 "advisory {code} must remain unsettled"
             );
-            assert!(matches!(
+            let gate_closed = matches!(
                 harness
                     .admission
                     .state
@@ -1479,9 +1484,262 @@
                     .expect("peer admission lock poisoned")
                     .gate,
                 MutationGateState::Closed(_)
-            ));
+            );
+            if ends_session {
+                assert!(gate_closed, "{code} must fence the session for recovery");
+                assert!(harness.handle.is_closed(), "{code} must fence the session");
+            } else {
+                assert!(!gate_closed, "{code} must not close the mutation gate");
+                assert!(!harness.handle.is_closed(), "{code} must keep the session");
+                let query = harness.next_peer_non_keepalive().await;
+                assert!(
+                    matches!(
+                        query.header,
+                        FedHeader::EffectStatus { effect: ref queried } if queried == &effect
+                    ),
+                    "{code} must ask for the effect's outcome on the live session, got {:?}",
+                    query.header
+                );
+            }
             harness.cleanup();
         }
+    }
+    /// A mutation whose terminal leaves its outcome uncertain is settled on
+    /// the session that carried it. The session stays up, so a read already
+    /// in flight still gets its response, and the peer's mutating lane stays
+    /// closed until the live status answer settles the row: the next
+    /// mutation's call goes out only after the status query, and only once
+    /// the cancelled row is settled.
+    #[cfg(test)]
+    #[tokio::test]
+    async fn a_cancelled_mutation_settles_on_the_live_session_and_a_concurrent_read_completes() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let _pump = harness.spawn_origin_pump();
+        let handler = harness.handler(true, 300_000);
+        let read = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_request(CancellationToken::new(), call_body("pure"))
+                    .await
+            }
+        });
+        let (read_effect, read_mutating, _) =
+            take_call(harness.next_peer_call_frame(Duration::from_secs(30)).await);
+        assert_eq!(read_mutating, Some(false));
+        let cancellation = CancellationToken::new();
+        let write = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            let cancellation = cancellation.clone();
+            async move { handler.handle_request(cancellation, call_body("mutate")).await }
+        });
+        let (write_effect, write_mutating, _) =
+            take_call(harness.next_peer_call_frame(Duration::from_secs(30)).await);
+        assert_eq!(write_mutating, Some(true));
+        cancellation.cancel();
+        let cancel = harness.next_peer_non_keepalive().await;
+        assert!(matches!(
+            cancel.header,
+            FedHeader::CallCancel { effect: ref received } if received == &write_effect
+        ));
+        harness
+            .send_terminal(
+                &write_effect,
+                "error",
+                serde_json::to_vec(&subc_protocol::ErrorBody::new(
+                    "fed_cancelled".to_string(),
+                    "serving side acknowledged cancellation".to_string(),
+                ))
+                .unwrap(),
+            )
+            .await;
+        let written = timeout(Duration::from_secs(30), write)
+            .await
+            .expect("the cancelled mutation must answer its caller at once")
+            .unwrap();
+        assert!(matches!(
+            written,
+            subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_cancelled"
+        ));
+
+        // The next mutation waits behind the uncertain one on the peer's lane.
+        let next = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_request(CancellationToken::new(), call_body("mutate"))
+                    .await
+            }
+        });
+        let query = harness.next_peer_non_keepalive().await;
+        assert!(
+            matches!(
+                query.header,
+                FedHeader::EffectStatus { effect: ref queried } if queried == &write_effect
+            ),
+            "the status query must come before the next mutation's call, got {:?}",
+            query.header
+        );
+        assert!(
+            !harness.handle.is_closed(),
+            "an uncertain mutation must not end the session"
+        );
+        harness
+            .send_terminal(&read_effect, "response", b"read-ok".to_vec())
+            .await;
+        let read_outcome = timeout(Duration::from_secs(30), read)
+            .await
+            .expect("the concurrent read must complete")
+            .unwrap();
+        assert_eq!(
+            read_outcome,
+            subc_client_rs::HandlerOutcome::Response(b"read-ok".to_vec())
+        );
+
+        let epoch = harness.negotiated.peer_ledger_epoch.clone();
+        send_not_found_status_at_epoch(&mut harness, &write_effect, &epoch, true).await;
+        let (next_effect, next_mutating, _) =
+            take_call(harness.next_peer_call_frame(Duration::from_secs(30)).await);
+        assert_eq!(next_mutating, Some(true));
+        assert_ne!(next_effect, write_effect);
+        assert_eq!(
+            harness
+                .store
+                .send_log_get(&write_effect)
+                .unwrap()
+                .unwrap()
+                .state,
+            "not_sent",
+            "the live status answer settles the cancelled row before the next mutation goes out"
+        );
+        assert!(!harness.handle.is_closed());
+        harness
+            .send_terminal(&next_effect, "response", b"next-ok".to_vec())
+            .await;
+        let next_outcome = timeout(Duration::from_secs(30), next)
+            .await
+            .expect("the queued mutation must complete")
+            .unwrap();
+        assert_eq!(
+            next_outcome,
+            subc_client_rs::HandlerOutcome::Response(b"next-ok".to_vec())
+        );
+        assert!(harness.admission.obligations_clear());
+        harness.cleanup();
+    }
+    /// When the live status query gets no answer within the recovery bound,
+    /// the origin falls back to fencing the session and leaves the row,
+    /// unsettled, to reconnect recovery, which then settles it.
+    #[cfg(test)]
+    #[tokio::test]
+    async fn an_unanswered_live_status_query_falls_back_to_reconnect_recovery() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let _pump = harness.spawn_origin_pump();
+        let handler = harness.handler(true, 300_000);
+        let write = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_request(CancellationToken::new(), call_body("mutate"))
+                    .await
+            }
+        });
+        let (effect, mutating, _) =
+            take_call(harness.next_peer_call_frame(Duration::from_secs(30)).await);
+        assert_eq!(mutating, Some(true));
+        harness
+            .send_terminal(
+                &effect,
+                "error",
+                serde_json::to_vec(&subc_protocol::ErrorBody::new(
+                    "fed_deadline".to_string(),
+                    "deadline exceeded".to_string(),
+                ))
+                .unwrap(),
+            )
+            .await;
+        let written = timeout(Duration::from_secs(30), write)
+            .await
+            .expect("the uncertain mutation must answer its caller at once")
+            .unwrap();
+        assert!(matches!(
+            written,
+            subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_deadline"
+        ));
+        let query = harness.next_peer_non_keepalive().await;
+        assert!(matches!(
+            query.header,
+            FedHeader::EffectStatus { effect: ref queried } if queried == &effect
+        ));
+
+        // No answer: past the recovery bound the session is fenced and the
+        // row is left, unsettled, to reconnect recovery. The clock is paused
+        // only for this wait, so the bound passes without real waiting.
+        tokio::time::pause();
+        timeout(Duration::from_secs(30), async {
+            while !harness.handle.is_closed() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the unanswered live query must fall back to fencing the session");
+        tokio::time::resume();
+        assert_eq!(
+            harness.store.send_log_get(&effect).unwrap().unwrap().state,
+            "intent"
+        );
+        assert!(harness.admission.owns_recovery(&effect));
+
+        let (handle, pending) = harness.reopen_session().await;
+        let epoch = harness.negotiated.peer_ledger_epoch.clone();
+        let recovery = tokio::spawn({
+            let store = Arc::clone(&harness.store);
+            let peer_fp = harness.peer_fp.clone();
+            let epoch = epoch.clone();
+            let lock = Arc::clone(&harness.live_recovery.recovery_lock);
+            let owner = RecoveryOwner {
+                peer_fp: harness.peer_fp.clone(),
+                admission: Arc::clone(&harness.admission),
+                outbound: Arc::clone(&harness.outbound),
+            };
+            let admission = Arc::clone(&harness.admission);
+            async move {
+                let permit = RecoveryPermit::acquire(lock).await;
+                reconcile_peer(
+                    store,
+                    peer_fp,
+                    epoch,
+                    handle,
+                    pending,
+                    RecoveryContext {
+                        owner: Some(owner),
+                        admission,
+                    },
+                    &permit,
+                )
+                .await
+            }
+        });
+        let query = harness.next_peer_non_keepalive().await;
+        assert!(matches!(
+            query.header,
+            FedHeader::EffectStatus { effect: ref queried } if queried == &effect
+        ));
+        send_not_found_status_at_epoch(&mut harness, &effect, &epoch, true).await;
+        assert_eq!(
+            timeout(Duration::from_secs(30), recovery)
+                .await
+                .expect("reconnect recovery must finish")
+                .unwrap(),
+            ReconcileResult::Complete
+        );
+        assert_eq!(
+            harness.store.send_log_get(&effect).unwrap().unwrap().state,
+            "not_sent"
+        );
+        assert!(!harness.admission.owns_recovery(&effect));
+        assert!(harness.admission.obligations_clear());
+        harness.cleanup();
     }
     #[cfg(test)]
     #[tokio::test]
@@ -1733,9 +1991,13 @@
                 .await
         });
         let (effect, _, _) = take_call(harness.next_peer_call_frame(Duration::from_secs(30)).await);
+        // A control terminal that ends the session. The ones that leave it up
+        // (`fed_deadline`, `fed_cancelled`, `fed_dispatch_ambiguous`) are
+        // settled on the live session instead; see
+        // `control_advisories_remain_unsettled_for_reconciliation`.
         let body = serde_json::to_vec(&subc_protocol::ErrorBody::new(
-            "fed_deadline".to_string(),
-            "serving deadline cannot prove non-execution".to_string(),
+            "fed_session_closed".to_string(),
+            "serving session ended before the outcome was known".to_string(),
         ))
         .unwrap();
         harness.send_terminal(&effect, "error", body).await;
@@ -1746,7 +2008,7 @@
             .unwrap();
         assert!(matches!(
             outcome,
-            subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_deadline"
+            subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_session_closed"
         ));
         // Control terminals are ambiguity signals: they fence and preserve recovery state.
         assert_eq!(
