@@ -747,6 +747,45 @@
     }
     #[cfg(test)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn repeated_keepalive_watermark_stays_off_the_blocking_pool() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        harness
+            .store
+            .ledger_meta_set(&harness.peer_fp, INC_B, &crate::store::LedgerMeta::default())
+            .unwrap();
+        let (session, forwarder, retention, mut incoming) = serving_path(&mut harness);
+        let mut state = PeerSessionState::Active;
+        let watermark = EffectRef {
+            incarnation: INC_B.to_string(),
+            seq: 3,
+        };
+        retention.note_watermark_async(watermark.clone()).await;
+        let visits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let recorded = Arc::clone(&visits);
+        *session.before_confirmation_store.lock().unwrap() = Some(Box::new(move || {
+            recorded.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+
+        assert!(session
+            .handle_session_event(
+                Some(SessionEvent::Keepalive {
+                    confirmed_watermark: Some(watermark),
+                    confirmed_effects: None,
+                }),
+                &forwarder,
+                &retention,
+                &mut incoming,
+                &mut state,
+                None,
+            )
+            .await
+            .is_none());
+        assert_eq!(visits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        forwarder.shutdown();
+        harness.cleanup();
+    }
+    #[cfg(test)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn confirmation_store_wait_does_not_block_async_heartbeat() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2]).await;
         let effect = EffectRef {

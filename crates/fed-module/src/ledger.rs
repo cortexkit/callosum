@@ -304,6 +304,19 @@ impl LedgerRetention {
         }
     }
 
+    /// Only a watermark previously confirmed by SQLite can skip the store
+    /// job. Pending orphan releases still need the ledger write path.
+    pub(crate) fn watermark_already_applied(&self, watermark: &fed_core::frame::EffectRef) -> bool {
+        self.confirmed_watermarks.try_lock().is_ok_and(|cache| {
+            cache
+                .get(&watermark.incarnation)
+                .is_some_and(|seq| watermark.seq <= *seq)
+        }) && matches!(
+            self.store.has_queued_orphan_releases(&self.peer_fp),
+            Ok(false)
+        )
+    }
+
     /// Persist a call-carried watermark only when admission did not already fold
     /// it into the admitted-row transaction. Refusals and replayed calls use the
     /// standalone write as a fallback.

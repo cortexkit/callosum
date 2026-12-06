@@ -1748,6 +1748,13 @@ impl PeerSession {
                     *state = PeerSessionState::Closing;
                     return None;
                 };
+                if confirmed_effects.as_ref().is_none_or(Vec::is_empty)
+                    && confirmed_watermark
+                        .as_ref()
+                        .is_none_or(|watermark| retention.watermark_already_applied(watermark))
+                {
+                    return None;
+                }
                 let store = Arc::clone(&self.shared.store);
                 let peer_fp = self.peer().public_key.fingerprint();
                 let retention = Arc::clone(retention);
