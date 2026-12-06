@@ -63,14 +63,29 @@ pub(super) async fn maintenance(shared: Arc<Shared>) {
         tokio::select! {
             biased;
             () = shared.shutdown.cancelled() => return,
-            _ = interval.tick() => {
-                let store = Arc::clone(&shared.store);
-                // Dropping the wait cannot stop a blocking SQLite transaction.
-                // Keep it attached to the task that serve mode joins on shutdown.
-                let _ = run_blocking("share maintenance", move || {
-                    if !store.share_ready() { store.share_boot_sweep()?; }
-                    store.share_prune(unix_now_ms())
-                }).await;
+            _ = interval.tick() => {}
+            () = shared.store.share_prune_requested() => {}
+        }
+        loop {
+            let store = Arc::clone(&shared.store);
+            // Dropping the wait cannot stop a blocking SQLite transaction.
+            // Keep it attached to the task that serve mode joins on shutdown.
+            let batch = run_blocking("share maintenance", move || {
+                if !store.share_ready() {
+                    store.share_boot_sweep()?;
+                }
+                store.share_prune_batch(unix_now_ms())
+            })
+            .await;
+            if !matches!(batch, Ok(Ok(batch)) if batch.needs_another_batch()) {
+                break;
+            }
+            // Release the write connection between batches so retention does
+            // not monopolize it while a backlog is being drained.
+            tokio::select! {
+                biased;
+                () = shared.shutdown.cancelled() => return,
+                () = tokio::time::sleep(Duration::from_millis(1)) => {}
             }
         }
     }

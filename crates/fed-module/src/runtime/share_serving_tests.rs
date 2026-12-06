@@ -1810,6 +1810,61 @@ async fn share_maintenance_sweeps_stranded_rows_while_serving_is_ready() {
 }
 
 #[tokio::test]
+async fn share_maintenance_drains_full_batches_and_wakes_at_peer_cap() {
+    let mut h = Harness::new(&[]).await;
+    let (context, session, _events, _) = context(&mut h);
+    let db = || rusqlite::Connection::open(h.root.join("store.db")).unwrap();
+    let stamp = |age: Duration| i64::try_from(unix_now_ms().saturating_sub(age.as_millis() as u64 + 1000)).unwrap();
+    let aged = stamp(SHARE_ROW_RETENTION);
+    let body_aged = stamp(SHARE_BODY_RETENTION);
+    let seed = |prefix: &str, count: usize, created: i64, settled: i64| {
+        db().execute(
+            "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i < ?1)
+             INSERT INTO share_calls(peer_fp,share_id,uuid_ms,digest,epoch,state,attempt,owner,
+                                     outcome_kind,outcome_body,created_ms,settled_ms)
+             SELECT ?2, ?3 || i, ?4, zeroblob(32), ?5, 'recorded', 1, 'settled', 'response', x'01', ?4, ?6
+             FROM seq",
+            rusqlite::params![i64::try_from(count).unwrap(), h.peer_fp, prefix, created, h.store.ledger_epoch(), settled],
+        ).unwrap();
+    };
+    seed("old", 260, aged, aged);
+    seed("body", 260, body_aged, body_aged);
+    let sweep = tokio::spawn(share_serving::maintenance(Arc::clone(&context.shared)));
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let remaining: (i64, i64) = db().query_row(
+                "SELECT COUNT(*), COUNT(outcome_body) FROM share_calls",
+                [], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            if remaining == (260, 0) { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("full row and body batches should continue without another periodic tick");
+
+    seed("cap", SHARE_ROWS_MAX - 260, aged, aged);
+    let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
+    phone.ready().await;
+    error(&phone.call(&share_id(108), "messages.send").await, "fed_busy", true);
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let rows: i64 = db().query_row("SELECT COUNT(*) FROM share_calls", [], |row| row.get(0)).unwrap();
+            if rows == 260 { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("the cap refusal should wake retention without waiting for the next tick");
+    assert_eq!(phone.call(&share_id(109), "messages.send").await.body, b"answer");
+    let boundary: i64 = db().query_row(
+        "SELECT through_uuid_ms FROM share_prune_boundary WHERE peer_fp=?1",
+        [&h.peer_fp], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(boundary, aged);
+    context.shared.shutdown.cancel();
+    sweep.await.unwrap();
+    drop(session);
+    h.cleanup();
+}
+
+#[tokio::test]
 async fn share_replay_precedes_fresh_pre_authorization_refusal() {
     let mut h = Harness::new(&[]).await;
     let (context, session, _events, dispatch) = context(&mut h);

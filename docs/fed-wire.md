@@ -1799,7 +1799,7 @@ A refusal at steps 4 or 5 carries `never_ran: true` exactly when the lookup foun
 
 **Retention.**
 - A row that is not `running` is kept at least `SHARE_ROW_RETENTION` after it was created. A `running` row is never pruned.
-- Pruning runs in bounded batches. Each batch, in one transaction, deletes rows past retention and raises the peer's prune boundary to the largest UUIDv7 time among them, so a pruned id is still refused even if the serving clock later steps back.
+- Pruning runs in bounded batches. Each batch, in one transaction, deletes rows past retention and raises the peer's prune boundary to the largest UUIDv7 time among them, so a pruned id is still refused even if the serving clock later steps back. A full batch of either rows or bodies schedules the next batch without waiting for the periodic tick. A new-id refusal at the peer's row cap also wakes pruning; it doesn't admit the refused request.
 - A recorded body is dropped `SHARE_BODY_RETENTION` after settlement, past the phone's `SHARE_RESEND_HORIZON`. The row keeps its state, and a later replay of a `recorded` row without its body answers `error fed_share_outcome_withheld`.
 - Removing a peer and re-pairing it under the same key keeps its rows and boundary.
 
