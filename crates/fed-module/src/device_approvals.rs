@@ -49,6 +49,12 @@ impl Pending {
             Self::Removal(v) => &v.removal_id,
         }
     }
+    fn revision(&self) -> &str {
+        match self {
+            Self::Join(v) => &v.state_version,
+            Self::Removal(v) => &v.state_version,
+        }
+    }
     fn expected_code(&self) -> Result<String, HandlerOutcome> {
         // The answer comparison uses this separately computed code, never a
         // card field: join cards omit the code so no UI can display it.
@@ -93,7 +99,7 @@ impl Pending {
                 &v.automatic_hold,
             ),
         };
-        let mut card = json!({"kind":self.kind(), "id":self.id(), "device_name":display_safe(name), "platform":display_safe(platform), "created_at_ms":created, "automatic_hold":hold});
+        let mut card = json!({"kind":self.kind(), "id":self.id(), "revision":self.revision(), "device_name":display_safe(name), "platform":display_safe(platform), "created_at_ms":created, "automatic_hold":hold});
         if matches!(self, Self::Removal(_)) {
             card["fingerprint"] = json!(fingerprint);
             card["code"] = json!(expected);
@@ -188,6 +194,8 @@ struct AnswerParams {
     decision: Decision,
     #[serde(default)]
     code: Option<String>,
+    #[serde(default)]
+    revision: Option<String>,
 }
 #[derive(Deserialize, Clone, Copy)]
 #[serde(rename_all = "lowercase")]
@@ -295,6 +303,13 @@ where
             "invalid approval kind, id or 12-digit code",
         );
     }
+    if p.revision.as_ref().is_some_and(|revision| {
+        revision
+            .parse::<fed_core::rdv::device_approval::PositiveDecimal>()
+            .is_err()
+    }) {
+        return error("fed_bad_request", "invalid approval card revision");
+    }
     match &code {
         Some(c) if c.len() == 12 && c.bytes().all(|b| b.is_ascii_digit()) => {}
         None if is_join_cancel => {}
@@ -327,6 +342,15 @@ where
             "pending approval not found; refresh device approvals",
         );
     };
+    if p.revision
+        .as_deref()
+        .is_some_and(|revision| revision != row.revision())
+    {
+        return error(
+            "fed_bad_request",
+            "approval card changed; refresh device approvals",
+        );
+    }
     let expected = match row.expected_code() {
         Ok(code) => code,
         Err(e) => return e,

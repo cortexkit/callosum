@@ -156,15 +156,50 @@ impl FedStore {
         &self,
         fields: &[(&str, serde_json::Value)],
     ) -> Result<(), StoreError> {
+        with_write_transaction(self, |tx| write_fields(tx, fields))
+    }
+
+    pub(crate) fn set_sign_in_fields(
+        &self,
+        fields: &[(&str, serde_json::Value)],
+    ) -> Result<(), StoreError> {
         with_write_transaction(self, |tx| {
-            for (name, value) in fields {
+            let join = crate::pair_join::RESULT_FIELD;
+            // Renewal does not replace the enrollment and never calls this writer.
+            if read_field(tx, join)?.is_some_and(|result| result["state"] == "active") {
+                tx.execute("DELETE FROM fed_enrollment_state WHERE name = ?1", [join])?;
+            }
+            write_fields(tx, fields)
+        })
+    }
+
+    pub(crate) fn publish_join_material(
+        &self,
+        attempt: serde_json::Value,
+        reserve: Option<&str>,
+        release: Option<&str>,
+    ) -> Result<(), StoreError> {
+        with_write_transaction(self, |tx| {
+            if let Some(public) = release {
                 tx.execute(
-                    "INSERT INTO fed_enrollment_state (name, value_json) VALUES (?1, ?2)
-                 ON CONFLICT(name) DO UPDATE SET value_json = excluded.value_json",
-                    rusqlite::params![name, value.to_string()],
+                    "DELETE FROM fed_enrollment_seal_intent WHERE public_key_hex = ?1",
+                    [public],
                 )?;
             }
-            Ok(())
+            if let Some(public) = reserve {
+                tx.execute(
+                    "INSERT INTO fed_enrollment_seal_intent (public_key_hex) VALUES (?1)
+                     ON CONFLICT (public_key_hex) DO NOTHING",
+                    [public],
+                )?;
+            }
+            write_fields(
+                tx,
+                &[
+                    (crate::pair_join::ATTEMPT_FIELD, attempt),
+                    (crate::pair_join::RESULT_FIELD, serde_json::Value::Null),
+                ],
+            )
         })
     }
 
@@ -192,6 +227,20 @@ impl FedStore {
             Ok(conflicts)
         })
     }
+}
+
+fn write_fields(
+    conn: &rusqlite::Connection,
+    fields: &[(&str, serde_json::Value)],
+) -> rusqlite::Result<()> {
+    for (name, value) in fields {
+        conn.execute(
+            "INSERT INTO fed_enrollment_state (name, value_json) VALUES (?1, ?2)
+             ON CONFLICT(name) DO UPDATE SET value_json = excluded.value_json",
+            rusqlite::params![name, value.to_string()],
+        )?;
+    }
+    Ok(())
 }
 
 fn read_field(

@@ -75,6 +75,7 @@ pub struct Context {
     /// The vault, for the public half of this computer's account machine key when it
     /// joins an account (`pair_join`). Absent until the daemon's vault route is set.
     pub(crate) vault: Option<Arc<dyn crate::subc::LocalManagementCall>>,
+    pub(crate) join_poll_floor: std::sync::Mutex<Option<crate::pair_join::PollFloor>>,
     renewal: Arc<Renewal>,
     // Enrollment, login and withdrawal share staged state. Serialize local
     // operations so one invocation cannot publish or delete another's journal.
@@ -111,6 +112,7 @@ impl Context {
             allow_insecure_enrollment,
             store_path,
             vault: None,
+            join_poll_floor: Default::default(),
             renewal,
             writer: Default::default(),
         })

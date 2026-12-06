@@ -25,11 +25,11 @@
 //! started, an ordinary enroll or login is refused until it ends, so the join cannot install
 //! over another sign-in.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use cortexkit_fed_client::enrollment::{
-    EnrollmentError, EnrollmentOutcome, EnrollmentStore, PendingEnrollment, PushSealProvider,
-    TerminalReason,
+    EnrollmentError, EnrollmentOutcome, EnrollmentStore, PairJoinState, PendingEnrollment,
+    PushSealProvider,
 };
 use fed_core::rdv::{
     approval_wire::EnrollmentView,
@@ -61,16 +61,22 @@ const MACHINE_KEY_PREFIX: &str = "signing:ck-account-machine:";
 
 /// Kept in the enrollment state table: the staged push-seal key, and once proofs were made,
 /// what they were made for.
-const ATTEMPT_FIELD: &str = "pair_join_attempt";
+pub(crate) const ATTEMPT_FIELD: &str = "pair_join_attempt";
 
 /// Kept in the enrollment state table: how the last join ended, so `status` answers for
 /// that join after its pending record is gone, and only for it.
-const RESULT_FIELD: &str = "pair_join_result";
+pub(crate) const RESULT_FIELD: &str = "pair_join_result";
 
 /// How many signed registrations an attempt remembers. `ck account` asks for a fresh
 /// challenge when a registration reply is lost, so an earlier registration may be the one
 /// the service accepted; each stays adoptable until it falls off this list.
 const SIGNED_KEPT: usize = 4;
+
+pub(crate) struct PollFloor {
+    enrollment_id: String,
+    since: tokio::time::Instant,
+    delay: Duration,
+}
 
 /// Refused: the step cannot succeed with this input or in this state.
 pub const REFUSED: &str = "fed_join_refused";
@@ -95,17 +101,6 @@ struct Signed {
     account: String,
     machine_ed25519_pubkey_hex: String,
     name: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct JoinResult {
-    enrollment_id: String,
-    account: String,
-    /// `active`, or `ended` with the reason it ended.
-    state: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    reason: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -375,7 +370,7 @@ async fn material(context: &Arc<Context>, params: MaterialParams) -> Result<Valu
         // Reuse the key a previous call staged, so every retry before the registration
         // offers the same material. Registrations already signed stay adoptable while the
         // machine key is the same one.
-        let attempt = match previous {
+        let (attempt, newly_staged, missing_stage) = match previous {
             Some(mut attempt)
                 if push
                     .find_staged(&attempt.push_seal_pubkey_hex)
@@ -386,25 +381,39 @@ async fn material(context: &Arc<Context>, params: MaterialParams) -> Result<Valu
                     attempt.machine_key_id = params.machine_key_id;
                     attempt.signed.clear();
                 }
-                attempt
+                (attempt, false, None)
             }
-            _ => {
-                let public = push.stage().map_err(unavailable)?.to_hex();
-                // Keep the staged key through any pruning until an enrollment record owns
-                // it, as a plain enrollment does before its registration request. `cancel`
-                // releases it if the join stops before that.
-                EnrollmentStore::mark_enrollment_submission(context.secrets.as_ref(), &public)
+            previous => {
+                // Only a key without an intent or an active/previous owner is
+                // abandoned. A vault write interrupted before publication has no intent.
+                let keep = context
+                    .secrets
+                    .uncertain_enrollment_keys()
                     .map_err(unavailable)?;
-                Attempt {
-                    machine_key_id: params.machine_key_id,
-                    push_seal_pubkey_hex: public,
-                    signed: Vec::new(),
-                }
+                push.prune_abandoned(&keep).map_err(unavailable)?;
+                let public = push.stage().map_err(unavailable)?.to_hex();
+                (
+                    Attempt {
+                        machine_key_id: params.machine_key_id,
+                        push_seal_pubkey_hex: public,
+                        signed: Vec::new(),
+                    },
+                    true,
+                    previous.map(|attempt| attempt.push_seal_pubkey_hex),
+                )
             }
         };
-        write_attempt(&context, Some(&attempt))?;
-        // A new join: what an earlier one ended with no longer answers `status`.
-        write_field::<JoinResult>(&context, RESULT_FIELD, None)?;
+        // The attempt and its reservation must become durable together, before
+        // the material can be returned. Clear any earlier result in that commit.
+        context
+            .secrets
+            .store()
+            .publish_join_material(
+                json!(attempt),
+                newly_staged.then_some(attempt.push_seal_pubkey_hex.as_str()),
+                missing_stage.as_deref(),
+            )
+            .map_err(unavailable)?;
         Ok(attempt.push_seal_pubkey_hex)
     })
     .await?;
@@ -594,14 +603,31 @@ async fn adopt(context: &Arc<Context>, params: AdoptParams) -> Result<Value, Joi
 async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
     let client = client(context);
     let Some(saved) = client.saved_pending().await.map_err(unavailable)? else {
+        *crate::lock_poison::lock(&context.join_poll_floor) = None;
         // No join is waiting: answer for the last join that ended, and only for it.
         let context_for_store = Arc::clone(context);
         let ended = blocking("read join result", move || {
-            read_field::<JoinResult>(&context_for_store, RESULT_FIELD)
+            let secrets = &context_for_store.secrets;
+            let result = secrets.read_pair_join_result().map_err(unavailable)?;
+            if let Some(result) = &result {
+                if result.state == PairJoinState::Active {
+                    let credential = secrets
+                        .optional_authentication_credential()
+                        .map_err(unavailable)?;
+                    let current_account = credential.as_ref().and_then(|current| {
+                        cortexkit_fed_client::enrollment::enrollment_account(&current.device_token)
+                            .ok()
+                    });
+                    if current_account.as_deref() != Some(result.account.as_str()) {
+                        return Ok(None);
+                    }
+                }
+            }
+            Ok(result)
         })
         .await?;
         return match ended {
-            Some(result) if result.state == "active" => Ok(json!({
+            Some(result) if result.state == PairJoinState::Active => Ok(json!({
                 "state": "active",
                 "enrollment_id": result.enrollment_id,
                 "account": result.account,
@@ -622,18 +648,19 @@ async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
         ));
     }
     let enrollment_id = saved.enrollment.enrollment_id.clone();
-    let account = saved.enrollment.account.clone();
-    let record = |state: &str, reason: Option<String>| JoinResult {
-        enrollment_id: enrollment_id.clone(),
-        account: account.clone(),
-        state: state.to_owned(),
-        reason,
-    };
-    match client.poll(None, 0).await {
-        Ok(Some(EnrollmentOutcome::Active { .. })) => {
-            save_result(context, record("active", None)).await?;
-            Ok(json!({"state": "active", "enrollment_id": enrollment_id, "account": account}))
+    {
+        let mut floor = crate::lock_poison::lock(&context.join_poll_floor);
+        if floor.as_ref().is_some_and(|floor| {
+            floor.enrollment_id == enrollment_id && floor.since.elapsed() < floor.delay
+        }) {
+            return Ok(json!({"state": "pending", "enrollment_id": enrollment_id}));
         }
+        *floor = None;
+    }
+    match client.poll(None, 0).await {
+        Ok(Some(EnrollmentOutcome::Active { .. })) => Ok(
+            json!({"state": "active", "enrollment_id": enrollment_id, "account": saved.enrollment.account}),
+        ),
         Ok(Some(EnrollmentOutcome::Pending {
             poll_errors,
             retry_after_s,
@@ -641,23 +668,23 @@ async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
         })) if poll_errors > 0 => Err(unavailable(format!(
             "the cloud did not answer; check again in {retry_after_s} s"
         ))),
-        Ok(Some(EnrollmentOutcome::Pending { .. })) => {
+        Ok(Some(EnrollmentOutcome::Pending { retry_after_s, .. })) => {
+            // Use an elapsed time so a clock correction or very large delay
+            // cannot shorten the cloud's retry floor.
+            *crate::lock_poison::lock(&context.join_poll_floor) = Some(PollFloor {
+                enrollment_id: enrollment_id.clone(),
+                since: tokio::time::Instant::now(),
+                delay: Duration::from_secs(retry_after_s),
+            });
             Ok(json!({"state": "pending", "enrollment_id": enrollment_id}))
         }
         // The writer lock is held since the record above was read, so it can't have
         // gone; report it as unavailable rather than guess what happened.
         Ok(None) => Err(unavailable("the join's record changed; check again")),
-        Err(EnrollmentError::Terminal { reason, message }) => {
-            save_result(
-                context,
-                record("ended", Some(terminal_reason(reason).into())),
-            )
-            .await?;
-            Err(JoinError::Refused(
-                message,
-                Some(json!({"enrollment_id": enrollment_id})),
-            ))
-        }
+        Err(EnrollmentError::Terminal { message, .. }) => Err(JoinError::Refused(
+            message,
+            Some(json!({"enrollment_id": enrollment_id})),
+        )),
         Err(
             error @ (EnrollmentError::ActiveCredentialMismatch
             | EnrollmentError::AccountKeyMismatch { .. }),
@@ -667,27 +694,6 @@ async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
         )),
         // Anything else leaves the join saved, so the next round may pass.
         Err(error) => Err(unavailable(error)),
-    }
-}
-
-/// Records how the join ended. Its attempt goes too: `adopt` clears it once the enrollment
-/// is saved, but a crash between those two writes can leave it, and an ended join must not
-/// keep later enrollments refused or keep a key `cancel` would discard.
-async fn save_result(context: &Arc<Context>, result: JoinResult) -> Result<(), JoinError> {
-    let context_for_store = Arc::clone(context);
-    blocking("record join result", move || {
-        write_field(&context_for_store, RESULT_FIELD, Some(&result))?;
-        write_attempt(&context_for_store, None)
-    })
-    .await
-}
-
-fn terminal_reason(reason: TerminalReason) -> &'static str {
-    match reason {
-        TerminalReason::Cancelled | TerminalReason::AlreadyCancelled => "cancelled",
-        TerminalReason::AccountNotActive => "account not active",
-        TerminalReason::NotFound => "not found",
-        _ => "refused",
     }
 }
 
@@ -703,24 +709,7 @@ async fn cancel(context: &Arc<Context>) -> Result<Value, JoinError> {
                 "an ordinary enrollment is waiting on this computer, not a computer join",
             ));
         }
-        match client.withdraw().await {
-            Ok(())
-            | Err(EnrollmentError::Terminal {
-                reason: TerminalReason::AlreadyCancelled,
-                ..
-            }) => {}
-            Err(error) => return Err(unavailable(error)),
-        }
-        save_result(
-            context,
-            JoinResult {
-                enrollment_id: saved.enrollment.enrollment_id,
-                account: saved.enrollment.account,
-                state: "ended".into(),
-                reason: Some("cancelled".into()),
-            },
-        )
-        .await?;
+        client.withdraw_pair().await.map_err(unavailable)?;
         stopped = true;
     }
     let context_for_store = Arc::clone(context);

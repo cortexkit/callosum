@@ -1186,11 +1186,14 @@ another sign-in over the join.
   four, so a registration whose reply was lost stays adoptable after a retry with
   a new challenge.
 - `callosum.join_adopt` takes exactly `{"status","enrollment",
-  "device_enrollment_token","challenge_id"}`: the registration reply without the
-  machine token, plus the challenge id. It accepts only a `pair` view of this
-  computer's own keys and platform whose account, machine key and name match what
+  "device_enrollment_token","challenge_id"}`. Select exactly those four members:
+  take the first three from the registration reply and the challenge id from the
+  registration request. Do not send the machine bearer or retry delay. It accepts
+  only a `pair` view of this computer's own keys and platform whose account,
+  machine key and name match what
   its proofs for that challenge signed for, and only while this computer has no
-  credential. It saves the view durably as this computer's pending enrollment and
+  credential. It checks the handed-over device bearer against the status route
+  before saving the view durably as this computer's pending enrollment and
   replies `{"enrollment_id","already_saved"}`. Adopting the same enrollment again
   replies `already_saved: true`; a different enrollment under that id is refused.
 - `callosum.join_status` takes `{}` and runs one status round of the saved join,
@@ -1203,7 +1206,8 @@ another sign-in over the join.
   `{"state":"none"}` when no join has run since the last `join_material`. A cloud
   that does not answer is `fed_target_unavailable`, with the join kept. Nothing
   else polls a saved join, so `ck account` calls this each time it checks its own
-  half.
+  half. While the daemon is running, a call before the saved join's poll delay
+  elapses answers `pending` without another cloud request.
 - `callosum.join_cancel` takes `{}` and stops the join. Before adopt it forgets
   the attempt and discards the staged push-seal key; after adopt it withdraws the
   saved join from the cloud, which discards the key with it. It replies
@@ -1223,7 +1227,7 @@ keys. It replies `{"approvals":[...]}`. A computer that has never enrolled repli
 Missing credentials for a previously enrolled computer still report a failure.
 Each card has `kind` (`join` for an
 enrollment, including replacement, or `removal`), `id`, `device_name`, `platform`,
-`created_at_ms`, `automatic_hold`, and
+`revision` (the non-secret canonical decimal view version), `created_at_ms`, `automatic_hold`, and
 either `activate_after_ms` or `execute_after_ms`. Removal cards also carry
 `fingerprint` and `code` (12 ASCII digits). Join cards carry neither: the person
 approving a join must prove they compared against the code shown on the
@@ -1238,8 +1242,10 @@ a code for a join.
 A lost device has no screen to compare against, so a removal retype only
 confirms the deliberate choice of that device. Cloud times remain decimal
 strings; callosum does not judge expiry with its wall clock. Enrollment cards
-also carry `predecessor` (null or the cloud's replaced-device identity). Names
-and platforms pass through `display_safe`. Approval of this computer's own token
+also carry `predecessor` (null or the cloud's replaced-device identity). A
+whole-computer join additionally carries `computer_pair: true`; other cards
+omit that member. Names and platforms pass through `display_safe`. Approval of
+this computer's own token
 rotation is refused before prompting or signing; another active device or the
 protected wait is required. Cancellation is still available.
 
@@ -1274,10 +1280,16 @@ backoff from five seconds up to one minute, and a new subscriber requests a
 read unless one is already in flight. It does not invent an empty list.
 Cancellation, route teardown, module draining or process shutdown
 ends the watch with `StreamEnd`. Production-generated notice sequences for both
-local inventory watches are in `test-vectors/local-management-watches-v1/`.
+local inventory watches are in `test-vectors/local-management-watches-v3/`.
 
 `callosum.device_approval_answer` is a mutation taking
-`{"kind":"join"|"removal","id":"<ULID>","decision":"approve"|"cancel","code":"<12 digits>"}`.
+`{"kind":"join"|"removal","id":"<ULID>","decision":"approve"|"cancel","code":"<12 digits>","revision":"<decimal>"}`.
+Use the card's [canonical uppercase ULID](rdv-wire.md#36-approval-before-a-new-computer-gets-access)
+as `id`.
+The optional `revision` is the value from the card the person answered. When
+present it must match the freshly fetched card, or the daemon returns
+`fed_bad_request` and asks the caller to refresh before any prompt or action
+proof. The CLI always sends it; older desktop clients can omit it.
 `code` is required for a join approve and for both removal decisions, and
 optional for a join cancel: the joins worth cancelling are the ones the person
 did not start, whose screen they cannot see, and cancel only refuses entry, so
@@ -2154,7 +2166,7 @@ every 10 seconds on the blocking pool, rereading only when that revision moves.
 This local backstop makes no cloud request and stops when the watch closes.
 Store errors use the read's typed refusal. Cancellation, route teardown, module
 draining and process shutdown end the watch with `StreamEnd`. Notice sequences
-are pinned in `test-vectors/local-management-watches-v2/`.
+are pinned in `test-vectors/local-management-watches-v3/`.
 
 `callosum.unpair` (mutate) takes `{"fingerprint": <32 lowercase hex>}` and
 replies `{}`. It removes that peer's entry from the live profile, written

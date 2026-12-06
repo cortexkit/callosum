@@ -17,7 +17,7 @@ use crate::{
 
 use super::{
     invalid, validate_key, EnrollmentClient, EnrollmentError, EnrollmentOutcome, EnrollmentStore,
-    PendingEnrollment, PushSealProvider, WriterReservation,
+    PairJoinResult, PairJoinState, PendingEnrollment, PushSealProvider, WriterReservation,
 };
 
 #[derive(Deserialize)]
@@ -113,7 +113,7 @@ impl EnrollmentClient {
         active: ActiveEnrollment,
         requested_account: &str,
         public: Option<String>,
-        pending_enrollment_id: Option<String>,
+        pending: Option<&PendingEnrollment>,
     ) -> Result<EnrollmentOutcome, EnrollmentError> {
         let claims = decode_token_claims::<ActiveClaims>(&active.device_token)
             .map_err(|error| invalid(format!("active enrollment token: {error}")))?;
@@ -125,7 +125,7 @@ impl EnrollmentClient {
         }
         let response = active.into_credential_response();
         let key_id = response.account_signing_key.key_id.clone();
-        self.install_unlocked(writer, response, public, pending_enrollment_id)
+        self.install_unlocked(writer, response, public, pending)
             .await?;
         Ok(EnrollmentOutcome::Active { key_id })
     }
@@ -135,7 +135,7 @@ impl EnrollmentClient {
         writer: &WriterReservation,
         response: EnrollmentResponse,
         public: Option<String>,
-        pending_enrollment_id: Option<String>,
+        pending: Option<&PendingEnrollment>,
     ) -> Result<(), EnrollmentError> {
         let store = self.store.clone();
         let credentials = self.credentials.clone();
@@ -145,19 +145,24 @@ impl EnrollmentClient {
         // the saved record of this in-progress install that lets a crash
         // resume it; deleting that record is the install's last step.
         let writer = Arc::clone(writer);
+        let pending_install = pending.map(|pending| PendingInstall {
+            id: pending.enrollment.enrollment_id.clone(),
+            pair_result: pending
+                .enrollment
+                .is_computer_pair()
+                .then(|| PairJoinResult::for_pending(pending, None)),
+        });
         self.storage(move || {
             let _writer = writer;
-            install(
-                store,
-                credentials,
-                push,
-                response,
-                public,
-                pending_enrollment_id,
-            )
+            install(store, credentials, push, response, public, pending_install)
         })
         .await
     }
+}
+
+struct PendingInstall {
+    id: String,
+    pair_result: Option<PairJoinResult>,
 }
 
 fn install(
@@ -166,7 +171,7 @@ fn install(
     push: Option<Arc<dyn PushSealProvider>>,
     enrollment: EnrollmentResponse,
     public: Option<String>,
-    pending_enrollment_id: Option<String>,
+    pending_install: Option<PendingInstall>,
 ) -> Result<(), EnrollmentError> {
     let credential = Credential {
         device_token: enrollment.device_token,
@@ -188,8 +193,11 @@ fn install(
         "account_signing_key": credential.account_signing_key,
         "device_joined": [], "acked_device_fingerprints": [], "tombstones": [],
     }});
-    if let Some(id) = pending_enrollment_id {
-        transition["pending_enrollment_id"] = json!(id);
+    if let Some(pending) = pending_install {
+        transition["pending_enrollment_id"] = json!(pending.id);
+        if let Some(result) = pending.pair_result {
+            transition["pair_join_result"] = json!(result);
+        }
     }
     if let (Some(push), Some(public)) = (&push, public) {
         let previous = push
@@ -252,6 +260,41 @@ fn recover(
         })
         .transpose()?;
     let collected_pending = pending_install.is_some();
+    let pending = if let Some((id, claims)) = &pending_install {
+        if let Some(raw) = store.read_pending().map_err(EnrollmentError::Store)? {
+            let pending = PendingEnrollment::decode(&raw, push.is_some())?;
+            (pending.enrollment.enrollment_id == *id
+                && pending.enrollment.account == claims.account_id
+                && pending.enrollment.device_id == claims.x25519_pubkey_hex
+                && pending.push_seal_pubkey_hex.as_deref() == public)
+                .then_some(pending)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let pair_result: Option<PairJoinResult> = transition
+        .get("pair_join_result")
+        .map(|value| serde_json::from_value(value.clone()).map_err(invalid))
+        .transpose()?;
+    if let Some(result) = &pair_result {
+        if result.state != PairJoinState::Active
+            || !pending_install.as_ref().is_some_and(|(id, claims)| {
+                result.enrollment_id == *id && result.account == claims.account_id
+            })
+        {
+            return Err(invalid(
+                "enrollment transition names a different pair result",
+            ));
+        }
+    }
+    let pair_result = pair_result.or_else(|| {
+        pending
+            .as_ref()
+            .filter(|pending| pending.enrollment.is_computer_pair())
+            .map(|pending| PairJoinResult::for_pending(pending, None))
+    });
     let key_id = credential.account_signing_key.key_id.clone();
     check_pin(credentials, &credential)?;
     if let Some((push, public)) = sealing {
@@ -277,19 +320,14 @@ fn recover(
         )
         .map_err(EnrollmentError::Store)?;
     }
-    // Older journals do not identify the pending enrollment they collected.
     // Keep an ambiguous pending record even if it uses the same device keys.
-    if let Some((id, claims)) = pending_install {
-        if let Some(raw) = store.read_pending().map_err(EnrollmentError::Store)? {
-            let pending = PendingEnrollment::decode(&raw, push.is_some())?;
-            if pending.enrollment.enrollment_id == id
-                && pending.enrollment.account == claims.account_id
-                && pending.enrollment.device_id == claims.x25519_pubkey_hex
-                && pending.push_seal_pubkey_hex.as_deref() == public
-            {
-                store.delete_pending().map_err(EnrollmentError::Store)?;
-            }
-        }
+    if let Some(result) = pair_result {
+        store
+            .write_pair_join_result(&result)
+            .map_err(EnrollmentError::Store)?;
+    }
+    if pending.is_some() {
+        store.delete_pending().map_err(EnrollmentError::Store)?;
     }
     store.delete_transition().map_err(EnrollmentError::Store)?;
     Ok(Some(RecoveredInstall {

@@ -494,7 +494,7 @@ impl SecretSource {
             Self::write_token_record(&state, state.path.as_deref(), &token, Some(&digest))
                 .and_then(|()| {
                     self.store
-                        .set_enrollment_fields(&[
+                        .set_sign_in_fields(&[
                             ("account_signing_key", json!(pin)),
                             ("account_id", json!(account)),
                         ])
@@ -745,6 +745,38 @@ impl cortexkit_fed_client::enrollment::EnrollmentStore for SecretSource {
         self.store
             .uncertain_enrollment_keys()
             .map_err(|error| client_store_error(error.to_string()))
+    }
+
+    fn write_pair_join_result(
+        &self,
+        result: &cortexkit_fed_client::enrollment::PairJoinResult,
+    ) -> Result<(), cortexkit_fed_client::StoreError> {
+        // Pair-join adoption can crash before clearing the attempt. A finished join must
+        // release it in the same commit, so it cannot block later enrollments.
+        self.store
+            .set_enrollment_fields(&[
+                (crate::pair_join::RESULT_FIELD, json!(result)),
+                (crate::pair_join::ATTEMPT_FIELD, serde_json::Value::Null),
+            ])
+            .map_err(|error| client_store_error(error.to_string()))
+    }
+
+    fn read_pair_join_result(
+        &self,
+    ) -> Result<
+        Option<cortexkit_fed_client::enrollment::PairJoinResult>,
+        cortexkit_fed_client::StoreError,
+    > {
+        match self
+            .store
+            .enrollment_field(crate::pair_join::RESULT_FIELD)
+            .map_err(|error| client_store_error(error.to_string()))?
+        {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(value) => serde_json::from_value(value)
+                .map(Some)
+                .map_err(|error| client_store_error(error.to_string())),
+        }
     }
 }
 

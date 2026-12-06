@@ -57,6 +57,54 @@ pub trait EnrollmentStore: Send + Sync + 'static {
     fn clear_enrollment_submission(&self, public_hex: &str) -> Result<(), StoreError>;
     /// Read all staged keys whose submissions might have reached the service.
     fn uncertain_enrollment_keys(&self) -> Result<Vec<String>, StoreError>;
+    /// Record the pair outcome before removing the journal that establishes it.
+    fn write_pair_join_result(&self, _result: &PairJoinResult) -> Result<(), StoreError> {
+        Ok(())
+    }
+    /// Return the last pair outcome, including an ending whose cleanup may need replay.
+    fn read_pair_join_result(&self) -> Result<Option<PairJoinResult>, StoreError> {
+        Ok(None)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairJoinResult {
+    pub enrollment_id: String,
+    pub account: String,
+    pub state: PairJoinState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PairJoinState {
+    Active,
+    Ended,
+}
+
+impl PairJoinResult {
+    fn for_pending(pending: &PendingEnrollment, reason: Option<TerminalReason>) -> Self {
+        Self {
+            enrollment_id: pending.enrollment.enrollment_id.clone(),
+            account: pending.enrollment.account.clone(),
+            state: if reason.is_some() {
+                PairJoinState::Ended
+            } else {
+                PairJoinState::Active
+            },
+            reason: reason.map(|reason| {
+                match reason {
+                    TerminalReason::Cancelled | TerminalReason::AlreadyCancelled => "cancelled",
+                    TerminalReason::AccountNotActive => "account not active",
+                    TerminalReason::NotFound => "not found",
+                    TerminalReason::Refused => "refused",
+                }
+                .into()
+            }),
+        }
+    }
 }
 
 /// Caller-owned push-seal key custody. These methods may block; they never
@@ -573,8 +621,8 @@ impl EnrollmentClient {
                         &writer,
                         *active,
                         &pending.enrollment.account,
-                        pending.push_seal_pubkey_hex,
-                        Some(pending.enrollment.enrollment_id),
+                        pending.push_seal_pubkey_hex.clone(),
+                        Some(&pending),
                     )
                     .await?;
                 Ok(Some(outcome))
@@ -584,6 +632,15 @@ impl EnrollmentClient {
 
     /// Withdraw the currently saved enrollment with a possession proof.
     pub async fn withdraw(&self) -> Result<(), EnrollmentError> {
+        self.withdraw_inner(false).await
+    }
+
+    /// Withdraw this computer's half of a join and record the pair's terminal result.
+    pub async fn withdraw_pair(&self) -> Result<(), EnrollmentError> {
+        self.withdraw_inner(true).await
+    }
+
+    async fn withdraw_inner(&self, record_pair: bool) -> Result<(), EnrollmentError> {
         let _writer = self.writer.lock().await;
         let mut pending = self
             .pending()
@@ -591,23 +648,56 @@ impl EnrollmentClient {
             .ok_or_else(|| invalid("no pending enrollment to withdraw"))?;
         self.owner_matches(&pending)?;
         let http = Http::new(&pending.control_url, self.allow_insecure_http)?;
+        let result = self
+            .request_withdrawal(&http, &mut pending, record_pair)
+            .await;
+        let reason = match &result {
+            Ok(()) => Some(TerminalReason::Cancelled),
+            Err(EnrollmentError::Terminal { reason, .. }) => Some(*reason),
+            Err(error) if record_pair => terminal_poll_refusal_reason(error),
+            Err(_) => None,
+        };
+        if let Some(reason) = reason {
+            self.discard_pending(&pending, record_pair.then_some(reason))
+                .await?;
+            if record_pair {
+                return Ok(());
+            }
+        }
+        result
+    }
+
+    async fn request_withdrawal(
+        &self,
+        http: &Http,
+        pending: &mut PendingEnrollment,
+        record_pair: bool,
+    ) -> Result<(), EnrollmentError> {
         self.read_status(
-            &http,
-            &mut pending,
+            http,
+            pending,
             "withdrawal status changed enrollment identity",
         )
         .await?;
         if pending.enrollment.state == "cancelled" {
-            self.discard_pending(&pending).await?;
             return Err(EnrollmentError::Terminal {
                 reason: TerminalReason::AlreadyCancelled,
                 message: "enrollment is already cancelled; this computer was not enrolled".into(),
             });
         }
-        self.save_pending(&pending).await?;
-        let result: EnrollmentResult = self
-            .possession(&http, &pending, "withdraw", "cancel")
-            .await?;
+        if let Some(detail) = pending
+            .enrollment
+            .projection_failure
+            .as_ref()
+            .filter(|_| record_pair)
+        {
+            return Err(EnrollmentError::Terminal {
+                reason: TerminalReason::Refused,
+                message: format!("enrollment refused: {detail}"),
+            });
+        }
+        self.save_pending(pending).await?;
+        let result: EnrollmentResult = self.possession(http, pending, "withdraw", "cancel").await?;
         result.enrollment.validate().map_err(invalid)?;
         if result.enrollment.enrollment_id != pending.enrollment.enrollment_id
             || result.enrollment.fingerprint != pending.enrollment.fingerprint
@@ -617,7 +707,7 @@ impl EnrollmentClient {
                 "withdrawal did not return this enrollment as cancelled",
             ));
         }
-        self.discard_pending(&pending).await
+        Ok(())
     }
 
     /// The enrollment this computer has saved and is waiting on, if any. Makes no
@@ -665,6 +755,7 @@ impl EnrollmentClient {
                     "a different enrollment is saved under this enrollment id",
                 ));
             }
+            self.check_pair_handoff(&pending).await?;
             // Finish what a crash after the save may have left: the staged key's
             // submission mark is cleared once a pending record owns the key.
             if let Some(public) = saved.push_seal_pubkey_hex {
@@ -694,8 +785,48 @@ impl EnrollmentClient {
             }
             (None, _) => {}
         }
+        self.check_pair_handoff(&pending).await?;
         self.save_pending(&pending).await?;
         Ok(false)
+    }
+
+    async fn check_pair_handoff(&self, pending: &PendingEnrollment) -> Result<(), EnrollmentError> {
+        let expected = &pending.enrollment;
+        if !expected.is_computer_pair() {
+            return Ok(());
+        }
+        let http = Http::new(&pending.control_url, self.allow_insecure_http)?;
+        let path = format!("v1/device/enrollments/{}", expected.enrollment_id);
+        // Check the handed-over bearer without refreshing it or updating any
+        // existing pending record. A corrected handoff must remain possible.
+        let response: http::Reply<EnrollmentStatus> =
+            match http.request(&path, &pending.enrollment_token, None).await {
+                Err(EnrollmentError::Refusal {
+                    status: 401 | 403 | 404,
+                    ..
+                }) => {
+                    return Err(invalid(
+                        "the cloud refused the handed-over enrollment bearer",
+                    ));
+                }
+                other => other?,
+            };
+        let actual = response.value.enrollment;
+        actual.validate().map_err(invalid)?;
+        if actual.enrollment_id != expected.enrollment_id
+            || actual.account != expected.account
+            || actual.roster != expected.roster
+            || actual.fingerprint != expected.fingerprint
+            || actual.machine != expected.machine
+            || actual.device_name != expected.device_name
+            || actual.platform != expected.platform
+            || !matches!(actual.state.as_str(), "pending" | "active")
+        {
+            return Err(invalid(
+                "status did not confirm the handed-over computer pair",
+            ));
+        }
+        Ok(())
     }
 
     /// Fence new store work and drain blocking calls already started.
@@ -715,13 +846,27 @@ impl EnrollmentClient {
 
     async fn pending(&self) -> Result<Option<PendingEnrollment>, EnrollmentError> {
         let store = self.store.clone();
-        let requires_push = self.push.is_some();
+        let push = self.push.clone();
         self.storage(move || {
-            store
-                .read_pending()
-                .map_err(EnrollmentError::Store)?
-                .map(|bytes| PendingEnrollment::decode(&bytes, requires_push))
-                .transpose()
+            let Some(bytes) = store.read_pending().map_err(EnrollmentError::Store)? else {
+                return Ok(None);
+            };
+            let pending = PendingEnrollment::decode(&bytes, push.is_some())?;
+            if pending.enrollment.is_computer_pair()
+                && store
+                    .read_pair_join_result()
+                    .map_err(EnrollmentError::Store)?
+                    .is_some_and(|result| {
+                        result.state == PairJoinState::Ended
+                            && result.enrollment_id == pending.enrollment.enrollment_id
+                            && result.account == pending.enrollment.account
+                    })
+            {
+                // A crash after recording the ending may have left its token or key behind.
+                remove_pending(store.as_ref(), push.as_deref(), &pending)?;
+                return Ok(None);
+            }
+            Ok(Some(pending))
         })
         .await
     }
@@ -744,35 +889,46 @@ impl EnrollmentClient {
         .await
     }
 
-    async fn discard_pending(&self, pending: &PendingEnrollment) -> Result<(), EnrollmentError> {
-        if let (Some(push), Some(public)) =
-            (self.push.clone(), pending.push_seal_pubkey_hex.clone())
-        {
-            let store = self.store.clone();
-            self.storage(move || {
-                // A partially applied installation still owns its staged key.
-                if store
-                    .read_transition()
-                    .map_err(EnrollmentError::Store)?
-                    .is_none()
-                {
-                    push.discard_staged(&public)
-                        .map_err(EnrollmentError::Store)?;
-                }
-                store
-                    .clear_enrollment_submission(&public)
-                    .map_err(EnrollmentError::Store)
-            })
-            .await?;
-        }
-        self.delete_pending().await
-    }
-
-    async fn delete_pending(&self) -> Result<(), EnrollmentError> {
+    async fn discard_pending(
+        &self,
+        pending: &PendingEnrollment,
+        reason: Option<TerminalReason>,
+    ) -> Result<(), EnrollmentError> {
         let store = self.store.clone();
-        self.storage(move || store.delete_pending().map_err(EnrollmentError::Store))
-            .await
+        let push = self.push.clone();
+        let pending = pending.clone();
+        self.storage(move || {
+            if reason.is_some() && pending.enrollment.is_computer_pair() {
+                store
+                    .write_pair_join_result(&PairJoinResult::for_pending(&pending, reason))
+                    .map_err(EnrollmentError::Store)?;
+            }
+            remove_pending(store.as_ref(), push.as_deref(), &pending)
+        })
+        .await
     }
+}
+
+fn remove_pending(
+    store: &dyn EnrollmentStore,
+    push: Option<&dyn PushSealProvider>,
+    pending: &PendingEnrollment,
+) -> Result<(), EnrollmentError> {
+    if let (Some(push), Some(public)) = (push, pending.push_seal_pubkey_hex.as_deref()) {
+        // A partially applied installation still owns its staged key.
+        if store
+            .read_transition()
+            .map_err(EnrollmentError::Store)?
+            .is_none()
+        {
+            push.discard_staged(public)
+                .map_err(EnrollmentError::Store)?;
+        }
+        store
+            .clear_enrollment_submission(public)
+            .map_err(EnrollmentError::Store)?;
+    }
+    store.delete_pending().map_err(EnrollmentError::Store)
 }
 
 #[cfg(feature = "test-probes")]
@@ -929,6 +1085,11 @@ impl EnrollmentClient {
                 }
                 other => other?,
             };
+        let retry = if pending.enrollment.is_computer_pair() {
+            reply.retry.max(reply.value.retry_after_s)
+        } else {
+            reply.retry
+        };
         let view = reply.value.enrollment;
         if view.account != pending.enrollment.account
             || view.enrollment_id != pending.enrollment.enrollment_id
@@ -939,7 +1100,7 @@ impl EnrollmentClient {
         }
         pending.enrollment = view;
         self.owner_matches(pending)?;
-        Ok(reply.retry)
+        Ok(retry)
     }
 
     async fn poll_once(
@@ -955,7 +1116,7 @@ impl EnrollmentClient {
                 Some(next) => pending_card(pending, next.as_secs(), errors).map(Poll::Waiting),
                 None => {
                     if let Some(reason) = terminal_poll_refusal_reason(&error) {
-                        self.discard_pending(pending).await?;
+                        self.discard_pending(pending, Some(reason)).await?;
                         return Err(EnrollmentError::Terminal {
                             reason,
                             message: error.to_string(),
@@ -978,14 +1139,16 @@ impl EnrollmentClient {
         // An ended enrollment discards its staged sealing key with the record;
         // nothing can install it any more.
         if pending.enrollment.state == "cancelled" {
-            self.discard_pending(pending).await?;
+            self.discard_pending(pending, Some(TerminalReason::Cancelled))
+                .await?;
             return Err(EnrollmentError::Terminal {
                 reason: TerminalReason::Cancelled,
                 message: "enrollment cancelled; this computer was not enrolled".into(),
             });
         }
         if let Some(detail) = &pending.enrollment.projection_failure {
-            self.discard_pending(pending).await?;
+            self.discard_pending(pending, Some(TerminalReason::Refused))
+                .await?;
             return Err(EnrollmentError::Terminal {
                 reason: TerminalReason::Refused,
                 message: format!("enrollment refused: {detail}"),
