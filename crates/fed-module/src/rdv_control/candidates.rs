@@ -1959,7 +1959,10 @@ fn record_linux_ipv6_row(
             _ => {}
         }
     }
-    // On a point-to-point link IFA_ADDRESS names the peer if IFA_LOCAL exists.
+    // On a point-to-point link the kernel sends two address attributes:
+    // `Local` (IFA_LOCAL) is this computer's address and `Address`
+    // (IFA_ADDRESS) is the far end's. Prefer `Local` when it is present;
+    // an ordinary interface sends only `Address`, which is then ours.
     let octets: [u8; 16] = local_bytes
         .or(address_bytes)
         .ok_or("missing IPv6 address")?
