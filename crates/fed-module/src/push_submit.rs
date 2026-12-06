@@ -1,6 +1,6 @@
 use super::{
-    load_push_credential, validate_target_x25519_pubkey_hex, HandlerOutcome, PushDeviceReader,
-    StatusCode, Value, PUSH_SUBMIT_OPERATION,
+    validate_target_x25519_pubkey_hex, HandlerOutcome, PushDeviceReader, StatusCode, Value,
+    PUSH_SUBMIT_OPERATION,
 };
 use base64::{
     alphabet,
@@ -282,16 +282,14 @@ async fn submit(reader: Option<&PushDeviceReader>, request: &Value) -> HandlerOu
     let Some(reader) = reader else {
         return unavailable();
     };
-    match load_push_credential(reader.secrets.clone()).await {
+    match reader.credential().await {
         Err(_) => unavailable(),
         Ok(credential) => {
             let url = reader.base_url.join("/v1/push/submit").unwrap();
             let bytes = match reader
-                .client
-                .post(url)
-                .bearer_auth(credential.device_token)
-                .json(request)
-                .send()
+                .send_with_renewal_check(&credential.device_token, || {
+                    reader.client.post(url.clone()).json(request)
+                })
                 .await
             {
                 Err(error) => transport(&error),

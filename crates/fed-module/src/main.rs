@@ -2523,6 +2523,8 @@ struct PushDeviceReader {
     client: Client,
     base_url: Url,
     secrets: Arc<fed_module::secret_source::SecretSource>,
+    #[cfg(test)]
+    credential_loads: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// A panicked load comes back as an ordinary load error, which the push device
@@ -2584,21 +2586,46 @@ impl PushDeviceReader {
             client,
             base_url,
             secrets,
+            #[cfg(test)]
+            credential_loads: Default::default(),
         })
+    }
+
+    async fn credential(&self) -> Result<fed_module::rdv_control::RendezvousCredential, String> {
+        #[cfg(test)]
+        self.credential_loads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        load_push_credential(self.secrets.clone()).await
+    }
+
+    async fn send_with_renewal_check(
+        &self,
+        bearer: &str,
+        request: impl Fn() -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let response = request().bearer_auth(bearer).send().await?;
+        // A 401 is a pre-platform refusal. Unlike a timeout or server fault,
+        // it cannot duplicate a push if renewal replaced the rejected bearer.
+        if response.status() == StatusCode::UNAUTHORIZED {
+            if let Ok(current) = self.credential().await {
+                if current.device_token != bearer {
+                    drop(response);
+                    return request().bearer_auth(current.device_token).send().await;
+                }
+            }
+        }
+        Ok(response)
     }
 
     async fn read(&self, target_x25519_pubkey_hex: &str) -> Result<Vec<u8>, String> {
         validate_target_x25519_pubkey_hex(target_x25519_pubkey_hex)?;
-        let credential = load_push_credential(self.secrets.clone()).await?;
+        let credential = self.credential().await?;
         let url = self
             .base_url
             .join(target_x25519_pubkey_hex)
             .map_err(|error| format!("could not build push device URL: {error}"))?;
         let response = self
-            .client
-            .get(url)
-            .bearer_auth(credential.device_token)
-            .send()
+            .send_with_renewal_check(&credential.device_token, || self.client.get(url.clone()))
             .await
             .map_err(|error| format!("push device request failed: {error}"))?;
         if response.status() != StatusCode::OK {
@@ -3111,6 +3138,99 @@ mod tests {
         let second = load_push_credential(reader.secrets.clone()).await.unwrap();
         assert_eq!(second.device_token, "rotated-test-bearer");
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[tokio::test]
+    async fn push_requests_retry_once_for_401_on_a_replaced_bearer() {
+        use tokio::io::AsyncWriteExt;
+        let target = "ab".repeat(32);
+        let submission = json!({"method":PUSH_SUBMIT_OPERATION,"params":{
+            "target_x25519_pubkey_hex":target,"environment":"sandbox",
+            "sealed_payload_base64":"AgICAgICAgICAg==","kind":"delivery",
+            "collapse_id":"retry-test","interruption_level":"active"
+        }});
+        let caller = subc_protocol::Principal::Reserved {
+            module_id: "prefrontal".into(),
+        };
+        for submit in [true, false] {
+            for (status, rotate, retry, second) in [
+                ("401 Unauthorized", true, true, "200 OK"),
+                ("401 Unauthorized", true, true, "401 Unauthorized"),
+                ("401 Unauthorized", false, false, ""),
+                ("503 Unavailable", true, false, ""),
+            ] {
+                let root = temp_dir("push-racing-credential");
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("ws://{}/v1/ws", listener.local_addr().unwrap());
+                let reader = test_push_device_reader(&url, &root);
+                let secrets = reader.secrets.clone();
+                let response = if submit {
+                    r#"{"ok":true}"#
+                } else {
+                    r#"{"state":"no_route"}"#
+                };
+                let cloud = tokio::spawn(async move {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let (headers, body) = read_push_fixture_request(&mut stream).await;
+                    assert!(headers
+                        .to_ascii_lowercase()
+                        .contains("authorization: bearer test-device-bearer\r\n"));
+                    if rotate {
+                        assert!(secrets
+                            .renew_token("test-device-bearer", "new-bearer".into())
+                            .unwrap());
+                    }
+                    stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                    drop(stream);
+                    if retry {
+                        let (mut stream, _) = listener.accept().await.unwrap();
+                        let (retry_headers, retry_body) =
+                            read_push_fixture_request(&mut stream).await;
+                        assert!(retry_headers
+                            .to_ascii_lowercase()
+                            .contains("authorization: bearer new-bearer\r\n"));
+                        assert_eq!(headers.lines().next(), retry_headers.lines().next());
+                        assert_eq!(body, retry_body);
+                        stream.write_all(format!("HTTP/1.1 {second}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).as_bytes()).await.unwrap();
+                    }
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                            .await
+                            .is_err(),
+                        "unexpected extra push attempt"
+                    );
+                });
+                if submit {
+                    let reply = response_value(
+                        push_submit::handle_value(Some(&reader), Some(&caller), &submission).await,
+                    );
+                    assert_eq!(
+                        reply["ok"],
+                        retry && second == "200 OK",
+                        "submit status {status}, replaced bearer {rotate}"
+                    );
+                } else {
+                    let reply = reader.read(&target).await;
+                    assert_eq!(
+                        reply.is_ok(),
+                        retry && second == "200 OK",
+                        "read status {status}, replaced bearer {rotate}"
+                    );
+                }
+                tokio::time::timeout(Duration::from_secs(30), cloud)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    reader
+                        .credential_loads
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                    1 + usize::from(status.starts_with("401"))
+                );
+                drop(reader);
+                std::fs::remove_dir_all(root).unwrap();
+            }
+        }
     }
 
     #[tokio::test]
@@ -4914,46 +5034,53 @@ mod tests {
         status: &str,
         body: Vec<u8>,
     ) -> (String, tokio::task::JoinHandle<Vec<u8>>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let status = status.to_string();
         let task = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let mut chunk = [0_u8; 1024];
-            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                let read = stream.read(&mut chunk).await.unwrap();
-                if read == 0 {
-                    break;
-                }
-                request.extend_from_slice(&chunk[..read]);
-            }
-            let header_end = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
-            let headers = String::from_utf8_lossy(&request[..header_end]);
-            let content_length = headers
-                .lines()
-                .find_map(|line| {
-                    line.to_ascii_lowercase()
-                        .strip_prefix("content-length: ")
-                        .and_then(|v| v.trim().parse::<usize>().ok())
-                })
-                .unwrap_or(0);
-            while request.len() < header_end + content_length {
-                let read = stream.read(&mut chunk).await.unwrap();
-                assert!(read > 0);
-                request.extend_from_slice(&chunk[..read]);
-            }
+            let (headers, request_body) = read_push_fixture_request(&mut stream).await;
             let head = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
             stream.write_all(head.as_bytes()).await.unwrap();
             stream.write_all(&body).await.unwrap();
-            request
+            [headers.into_bytes(), request_body].concat()
         });
         (format!("ws://{address}/v1/ws"), task)
+    }
+
+    async fn read_push_fixture_request(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+        let mut request = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        let header_end = loop {
+            if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                break end + 4;
+            }
+            let read = stream.read(&mut chunk).await.unwrap();
+            assert_ne!(read, 0, "push request headers were incomplete");
+            request.extend_from_slice(&chunk[..read]);
+        };
+        let mut body = request.split_off(header_end);
+        let headers = String::from_utf8(request).unwrap();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length: ")
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+        while body.len() < content_length {
+            let read = stream.read(&mut chunk).await.unwrap();
+            assert!(read > 0);
+            body.extend_from_slice(&chunk[..read]);
+        }
+        (headers, body)
     }
 
     fn assert_push_device_read_error(outcome: HandlerOutcome) {

@@ -2421,7 +2421,9 @@ and refused above it. Without a configured rendezvous reader the reply is
 `fed_target_unavailable` with the message
 `rendezvous push device read is unavailable`. A failed request or an invalid
 reply returns `fed_target_unavailable` with the message
-`could not read push device state`. The operation is never federated.
+`could not read push device state`. If the service returns HTTP 401 and the
+current device bearer has changed since the request, callosum retries the read
+once with the replacement. The operation is never federated.
 
 ### Local management caller policy
 
@@ -2938,6 +2940,11 @@ Non-200 response bodies are ignored. A missing rendezvous configuration or
 credential returns `fed_target_unavailable`, as for push-device reads. Each
 validated submission logs its kind, the outcome code and the first eight hex
 characters of the target fingerprint, never the payload or a token.
+
+On HTTP 401, callosum checks the current device credential. It retries the
+submission once only if the bearer changed; the 401 proves nothing reached the
+platform. The outcome table applies to the final attempt. No other outcome
+triggers a second submit.
 
 Local-operation vectors live in `test-vectors/push-submit/`.
 `worker-replies.json` vendors the exact route replies produced by the hosted
