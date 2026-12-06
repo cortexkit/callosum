@@ -167,6 +167,8 @@ pub(crate) enum ScriptedCatalogResult {
 struct ScriptedCatalog {
     results: std::sync::Mutex<std::collections::VecDeque<ScriptedCatalogResult>>,
     poll_count: std::sync::atomic::AtomicUsize,
+    /// The number of reads served so far, for a test waiting on the next one.
+    polls: tokio::sync::watch::Sender<usize>,
     watch_generation: std::sync::atomic::AtomicU64,
     watch_updates: std::sync::atomic::AtomicUsize,
 }
@@ -431,6 +433,7 @@ impl CatalogClient {
             scripted: Some(ScriptedCatalog {
                 results: std::sync::Mutex::new(results.into()),
                 poll_count: std::sync::atomic::AtomicUsize::new(0),
+                polls: tokio::sync::watch::channel(0).0,
                 watch_generation: std::sync::atomic::AtomicU64::new(0),
                 watch_updates: std::sync::atomic::AtomicUsize::new(0),
             }),
@@ -447,6 +450,21 @@ impl CatalogClient {
                     .load(std::sync::atomic::Ordering::Relaxed)
             })
             .unwrap_or(0)
+    }
+
+    /// Wait until the scripted client has served `count` reads. A test can
+    /// wait for the catalog hub's next read itself, however long the hub's
+    /// previous publication takes on the blocking pool, instead of for a
+    /// fixed number of scheduler turns.
+    #[cfg(test)]
+    pub(crate) async fn wait_for_polls(&self, count: usize) {
+        let mut polls = self
+            .scripted
+            .as_ref()
+            .expect("only a scripted catalog client counts reads")
+            .polls
+            .subscribe();
+        let _ = polls.wait_for(|polled| *polled >= count).await;
     }
 
     #[cfg(test)]
@@ -495,9 +513,11 @@ impl CatalogClient {
     ) -> Result<LocalCatalog, CatalogClientError> {
         #[cfg(test)]
         if let Some(scripted) = self.scripted.as_ref() {
-            scripted
+            let polled = scripted
                 .poll_count
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            scripted.polls.send_replace(polled);
             let result = scripted
                 .results
                 .lock()

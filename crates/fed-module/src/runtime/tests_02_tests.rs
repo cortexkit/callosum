@@ -1113,7 +1113,11 @@ async fn unchanged_success_refreshes_health_and_transient_poll_retains_catalog()
     tokio::task::yield_now().await;
 
     tokio::time::advance(Duration::from_secs(1)).await;
-    tokio::task::yield_now().await;
+    // The hub records the health poll on its own task, in the same turn as
+    // the read, before its publication goes to the blocking pool.
+    timeout(Duration::from_secs(30), shared.catalog.wait_for_polls(2))
+        .await
+        .expect("the hub reads the catalog once the first poll is due");
     assert_eq!(shared.catalog.poll_count(), 2);
     assert!(
         shared.health.snapshot()["last_successful_poll_ms"]
@@ -1131,7 +1135,13 @@ async fn unchanged_success_refreshes_health_and_transient_poll_retains_catalog()
         .as_u64()
         .unwrap();
     tokio::time::advance(Duration::from_secs(1)).await;
-    tokio::task::yield_now().await;
+    // Publishing even an unchanged catalog finishes on the blocking pool,
+    // which runs on real threads while this test's clock is paused. The hub
+    // starts its next read only after that publication returns, so wait for
+    // the read itself rather than for a number of scheduler turns.
+    timeout(Duration::from_secs(30), shared.catalog.wait_for_polls(3))
+        .await
+        .expect("the hub reads again once the unchanged publication returns");
     assert_eq!(shared.catalog.poll_count(), 3);
     assert_eq!(
         shared.health.snapshot()["last_successful_poll_ms"],
