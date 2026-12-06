@@ -1839,6 +1839,59 @@ fn trust_export_records_the_store_machine_id_not_the_local_file() {
 }
 
 #[test]
+fn trust_export_refuses_store_and_non_export_destinations() {
+    let temp = TempDir::new("trust-export-destination");
+    let store = temp.path.join("store.db");
+    drop(FedStore::open(&trust_store_descriptor(&store)).unwrap());
+    let original = std::fs::read(&store).unwrap();
+    let export = |path: &Path| {
+        cli_command()
+            .env("FED_STORE_PATH", &store)
+            .args(["trust", "export"])
+            .arg(path)
+            .output()
+            .unwrap()
+    };
+    for path in [
+        &store,
+        &temp.path.join("store.db-wal"),
+        &temp.path.join("store.db-shm"),
+    ] {
+        let before = std::fs::read(path).ok();
+        assert_eq!(export(path).status.code(), Some(1), "{path:?}");
+        assert_eq!(std::fs::read(path).ok(), before, "{path:?}");
+        assert_eq!(std::fs::read(&store).unwrap(), original);
+    }
+    #[cfg(unix)]
+    {
+        let alias = temp.path.join("source.json");
+        std::os::unix::fs::symlink(&store, &alias).unwrap();
+        assert_eq!(export(&alias).status.code(), Some(1));
+        assert_eq!(std::fs::read(&store).unwrap(), original);
+        let wal_alias = temp.path.join("wal.json");
+        std::os::unix::fs::symlink("store.db-wal", &wal_alias).unwrap();
+        let before = std::fs::read(&wal_alias).ok();
+        assert_eq!(export(&wal_alias).status.code(), Some(1));
+        assert_eq!(std::fs::read(&wal_alias).ok(), before);
+    }
+    #[cfg(windows)]
+    assert_eq!(
+        export(&temp.path.join("STORE.DB-WAL")).status.code(),
+        Some(1)
+    );
+    let output = temp.path.join("export.json");
+    std::fs::write(&output, &original).unwrap();
+    assert_eq!(export(&output).status.code(), Some(1));
+    assert_eq!(std::fs::read(&output).unwrap(), original);
+    std::fs::write(&output, b"{\"unrelated\":true}").unwrap();
+    assert_eq!(export(&output).status.code(), Some(1));
+    assert_eq!(std::fs::read(&output).unwrap(), b"{\"unrelated\":true}");
+    std::fs::remove_file(&output).unwrap();
+    assert!(export(&output).status.success());
+    assert!(export(&output).status.success());
+}
+
+#[test]
 fn machine_id_data_home_precedence_uses_explicit_environment() {
     let windows_id = |id| {
         if cfg!(windows) {

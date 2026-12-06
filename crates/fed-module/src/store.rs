@@ -2268,6 +2268,7 @@ pub(crate) use trust::arm_trust_import_fault;
 pub use trust::ensure_engram_catalog;
 pub use trust::export_trust_document;
 pub use trust::import_trust_document;
+pub(crate) use trust::is_trust_export;
 pub use trust::AccountPresence;
 use trust::*;
 

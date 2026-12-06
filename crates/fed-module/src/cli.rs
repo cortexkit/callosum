@@ -730,9 +730,12 @@ fn cmd_trust_export(args: &[OsString]) -> Result<(), CliError> {
             format!("trust export requires {FED_STORE_PATH_ENV}"),
         )
     })?;
+    // Opening SQLite read-only can still create WAL bookkeeping, so reject
+    // unsafe destinations before opening the source database.
+    let destination = trust_export_destination(&store_path, &output_path)?;
     let artifact = export_trust_document(&store_path)
         .map_err(|error| CliError::new(EXIT_FAILURE, format!("trust export failed: {error}")))?;
-    write_trust_export(&output_path, &artifact.bytes)?;
+    write_trust_export(&destination, &artifact.bytes)?;
     println!(
         "trust export source_incarnation={} digest={} output={}",
         artifact.source_incarnation,
@@ -740,6 +743,71 @@ fn cmd_trust_export(args: &[OsString]) -> Result<(), CliError> {
         output_path.display()
     );
     Ok(())
+}
+
+fn trust_export_path(path: &Path) -> Result<PathBuf, CliError> {
+    let path = resolve_symlink_target(path)?;
+    match fs::canonicalize(&path) {
+        Ok(path) => Ok(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Resolve the existing ancestors, so export still refuses a path
+            // that would create a currently absent SQLite sidecar.
+            let name = path.file_name().ok_or_else(|| device_store_error(&error))?;
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            Ok(trust_export_path(parent)?.join(name))
+        }
+        Err(error) => Err(device_store_error(error)),
+    }
+}
+
+fn trust_export_destination(source: &Path, output: &Path) -> Result<PathBuf, CliError> {
+    let destination = trust_export_path(output)?;
+    let canonical_source = trust_export_path(source)?;
+    let equal = |path: &Path| {
+        destination == path
+            || (cfg!(windows)
+                && destination
+                    .as_os_str()
+                    .eq_ignore_ascii_case(path.as_os_str()))
+    };
+    let refuses_destination = |reason: &str| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!(
+                "refusing trust export output '{}': {reason}",
+                output.display()
+            ),
+        )
+    };
+    for base in [source, &canonical_source] {
+        for suffix in ["", "-wal", "-shm"] {
+            let mut path = base.as_os_str().to_os_string();
+            path.push(suffix);
+            if equal(&trust_export_path(Path::new(&path))?) {
+                return Err(refuses_destination(
+                    "it names the source store or one of its SQLite sidecars",
+                ));
+            }
+        }
+    }
+    match fs::metadata(&destination) {
+        Ok(metadata) if metadata.is_file() => {
+            let reader =
+                std::io::BufReader::new(fs::File::open(&destination).map_err(device_store_error)?);
+            if !crate::store::is_trust_export(reader) {
+                return Err(refuses_destination(
+                    "the existing file is not a trust export",
+                ));
+            }
+        }
+        Ok(_) => return Err(refuses_destination("the destination is not a regular file")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(device_store_error(error)),
+    }
+    Ok(destination)
 }
 
 /// Write the export by temp file and rename, so an interrupted write never

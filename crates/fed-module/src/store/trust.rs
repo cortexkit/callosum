@@ -92,6 +92,11 @@ pub(super) fn trust_digest(document: &TrustDocument) -> Result<String, StoreErro
     Ok(blake3::hash(&canonical).to_hex().to_string())
 }
 
+pub(crate) fn is_trust_export(reader: impl std::io::Read) -> bool {
+    serde_json::from_reader::<_, TrustDocument>(reader)
+        .is_ok_and(|document| trust_digest(&document).is_ok_and(|digest| digest == document.digest))
+}
+
 pub(super) fn current_schema_version(conn: &rusqlite::Connection) -> rusqlite::Result<u32> {
     let version_table_exists = table_exists(conn, "cortexkit_schema_version")?;
     if !version_table_exists {
