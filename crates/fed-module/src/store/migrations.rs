@@ -1789,7 +1789,8 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     // snapshot has listed since, and that have not been paired again. Each is
     // refused new sessions until one of those happens, because a device the
     // account removed after the backup would otherwise come back trusted.
-    // Written only by an import into an account-enrolled store.
+    // Written by every trust import; released at startup when the computer
+    // is not signed in to an account.
     Migration {
         version: 88,
         statements: "
