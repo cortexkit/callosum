@@ -516,10 +516,16 @@ pub(crate) async fn daemon_withdraw(
 ) -> Result<Value, CliError> {
     let client = super::enrollment::client(context.secrets.clone(), &context.device_key_path)
         .with_insecure_http(context.allow_insecure_enrollment);
-    client
-        .withdraw()
+    let pending = client
+        .saved_pending()
         .await
         .map_err(super::enrollment::cli_error)?;
+    if pending.is_some_and(|pending| pending.enrollment.is_computer_pair()) {
+        client.withdraw_pair().await
+    } else {
+        client.withdraw().await
+    }
+    .map_err(super::enrollment::cli_error)?;
     crate::blocking::run_blocking("enrollment withdrawal confirmation", || {
         println!("Enrollment withdrawn; this computer was not enrolled.");
     })

@@ -637,7 +637,13 @@ impl EnrollmentClient {
 
     /// Withdraw this computer's half of a join and record the pair's terminal result.
     pub async fn withdraw_pair(&self) -> Result<(), EnrollmentError> {
-        self.withdraw_inner(true).await
+        match self.withdraw_inner(true).await {
+            Err(EnrollmentError::Terminal {
+                reason: TerminalReason::AlreadyCancelled,
+                ..
+            }) => Ok(()),
+            result => result,
+        }
     }
 
     async fn withdraw_inner(&self, record_pair: bool) -> Result<(), EnrollmentError> {

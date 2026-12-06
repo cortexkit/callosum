@@ -2998,6 +2998,33 @@ mod join_flow {
             .contains("computer join"));
     }
 
+    #[tokio::test]
+    async fn ordinary_withdraw_records_the_pair_as_ended() {
+        let machine = ed25519_hex(6);
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let view = pair_view(&device, &machine, "pending");
+        let server = Server::new(vec![
+            Step::get(&path(""), status(&view)),
+            Step::post(&path("/proof/challenge"), p_challenge(&view, "withdraw")),
+            Step::post(
+                &path("/cancel"),
+                json!({"enrollment": pair_view(&device, &machine, "cancelled")}),
+            ),
+        ]);
+        let h = harness_with_device(&server.url, Some(machine.clone()), device);
+        seed_pending(&h, &machine);
+        assert_eq!(
+            call(&h, crate::secret_ops::WITHDRAW, json!({}))
+                .await
+                .unwrap(),
+            json!({"state":"withdrawn"})
+        );
+        let (code, refusal) = call(&h, STATUS, json!({})).await.unwrap_err();
+        assert_eq!(code, REFUSED);
+        assert_eq!(refusal["detail"]["enrollment_id"], ID);
+        assert_eq!(server.finish(), 3);
+    }
+
     /// A join stopped before adopt leaves no staged key, no submission mark and no attempt.
     #[tokio::test]
     async fn cancel_before_adopt_discards_the_staged_key() {
