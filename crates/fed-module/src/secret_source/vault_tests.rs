@@ -237,24 +237,64 @@ async fn boot_health_reuses_the_successful_pending_read() {
 }
 
 #[tokio::test]
-async fn boot_replays_active_enrollment_and_resume_reports_success() {
-    use cortexkit_fed_client::enrollment::EnrollmentStore;
+async fn boot_replays_active_enrollment_and_clears_the_wait_before_serving() {
+    use cortexkit_fed_client::enrollment::{enrollment_account, EnrollmentStore};
+    use fed_core::rdv::approval_wire::{fingerprint_code, EnrollmentSuccess};
     use subc_client_rs::HandlerOutcome;
 
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let h = Harness::new();
     let staged = fed_core::identity::PushSealKeypair::generate();
     let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("recovered", [8; 32]).pin();
+    let tombstone;
     let token = {
         let source = h.start().unwrap();
         let token = crate::rdv_renew::tests::token(&source.keypair(), 1_900_000_000_000);
+        let vectors: Value = serde_json::from_str(include_str!(
+            "../../../../test-vectors/device-approval/responses.json"
+        ))
+        .unwrap();
+        let EnrollmentSuccess::Pending { mut enrollment, .. } =
+            serde_json::from_value(vectors["pending"].clone()).unwrap()
+        else {
+            panic!("expected a pending enrollment sample");
+        };
+        let x = source.keypair().public().to_hex();
+        tombstone = fed_core::rdv::LocalTombstoneRecord {
+            x25519_pubkey_hex: x.clone(),
+            enrollment_id: "revoked-before-restart".into(),
+            generation: fed_core::rdv::DecimalString::new("1").unwrap(),
+            supersession_generation: None,
+            issued_at_ms: fed_core::rdv::DecimalString::new("1").unwrap(),
+        };
+        h.store.rdv_append_tombstone(&tombstone).unwrap();
+        let ed = source.keypair().cloud_signing_public_hex().unwrap();
+        let seal = staged.public().to_hex();
+        enrollment.account = enrollment_account(&token).unwrap();
+        enrollment.device_id = x.clone();
+        enrollment.ed25519_pubkey_hex = ed.clone();
+        enrollment.x25519_pubkey_hex = Some(x.clone());
+        enrollment.fingerprint = fingerprint_code("rendezvous", &x, &ed, Some(&x)).unwrap().0;
+        let pending_id = enrollment.enrollment_id.clone();
+        let pending = crate::rdv_pending::PendingEnrollment {
+            enrollment: *enrollment,
+            enrollment_token: "pending-secret".into(),
+            enrollment_token_issued_at_ms: None,
+            control_url: "https://rdv.example/".into(),
+            push_seal_pubkey_hex: Some(seal.clone()),
+        };
+        source
+            .write_pending(&serde_json::to_vec(&pending).unwrap())
+            .unwrap();
+        assert!(crate::rdv_pending::waiting_for_approval(&source, &source.keypair()).unwrap());
         source.save_push_key(&h.key, &staged, false).unwrap();
         source
             .write_transition(
                 &serde_json::to_vec(&json!({
                     "credential":{"device_token":token,"account_signing_key":pin,
                         "device_joined":[],"acked_device_fingerprints":[],"tombstones":[]},
-                    "push_seal_pubkey_hex":staged.public().to_hex(),
+                    "push_seal_pubkey_hex":seal,
+                    "pending_enrollment_id":pending_id,
                     "previous_push_seal_pubkey_hex":null,
                 }))
                 .unwrap(),
@@ -279,6 +319,8 @@ async fn boot_replays_active_enrollment_and_resume_reports_success() {
     );
     assert_eq!(source.read_transition().unwrap(), None);
     assert_eq!(source.read_pending().unwrap(), None);
+    assert!(!source.boot_waiting_for_approval().unwrap());
+    assert_eq!(source.boot_tombstones().unwrap(), vec![tombstone]);
 
     let renewal = Arc::new(crate::rdv_renew::production(
         source.clone(),
@@ -813,6 +855,68 @@ fn vault_import_different_token_or_journal_keeps_that_file() {
         assert_eq!(fs::read(&path).unwrap(), before);
         assert_eq!(h.vault.get(name).unwrap().bytes, b"different-vault-secret");
     }
+}
+
+#[test]
+fn legacy_token_repair_survives_profile_archive_and_restart() {
+    use crate::{profile_import::LegacyProfile, settings::DeveloperFlags};
+
+    let h = Harness::new();
+    h.identity_file();
+    h.secret_file(&h.token, b"old-plain-token");
+    let profile = h.root.join("fed-profile.json");
+    let user_file = h.root.join("callosum.jsonc");
+    fs::write(
+        &profile,
+        json!({
+            "device_key_path": h.key,
+            "rendezvous": {
+                "account": true,
+                "control_url": "wss://rdv.cortexkit.io/v1/ws",
+                "relay_base_url": "wss://rdv.cortexkit.io",
+                "device_token_path": h.token,
+            },
+            "peers": [],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let legacy = LegacyProfile::load(&h.store, &profile).unwrap().unwrap();
+    let first = SecretSource::load_vault(
+        &h.key,
+        legacy.token_path().as_deref(),
+        h.store.clone(),
+        h.vault.clone(),
+    )
+    .unwrap();
+    assert!(first.token().unwrap_err().contains("cannot be imported"));
+    legacy
+        .commit(
+            &h.store,
+            first.keypair().public(),
+            false,
+            DeveloperFlags::default(),
+            first.pending_legacy_token_import_path(),
+        )
+        .unwrap();
+    crate::profile_import::finish(&h.store, &user_file, false).unwrap();
+    assert!(LegacyProfile::load(&h.store, &profile).unwrap().is_none());
+    drop(first);
+
+    let restart =
+        || SecretSource::load_vault(&h.key, None, h.store.clone(), h.vault.clone()).unwrap();
+    let source = restart();
+    assert!(source.token().unwrap_err().contains("cannot be imported"));
+    let token = crate::rdv_renew::tests::token(&source.keypair(), 1_900_000_000_000);
+    let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("repaired", [7; 32]).pin();
+    h.vault.state.lock().unwrap().crash_after_put = true;
+    assert!(source.publish_sign_in(token.clone(), pin.clone()).is_err());
+    assert_eq!(fs::read(&h.token).unwrap(), b"old-plain-token");
+    source.publish_sign_in(token.clone(), pin).unwrap();
+    assert!(!h.token.exists());
+    let source = restart();
+    assert_eq!(source.token().as_deref(), Ok(token.as_str()));
+    assert!(source.credential_path().is_none());
 }
 
 #[test]

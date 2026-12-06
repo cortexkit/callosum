@@ -5,11 +5,98 @@ use crate::{
     runtime::{self, PeerKeys, RendezvousRuntime},
 };
 use serde_json::Value;
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
 use subc_client_rs::{HandlerOutcome, RequestCtx};
 use subc_protocol::Principal;
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 pub const PEER_KEYS_LOOKUP: &str = "peer keys lookup";
+
+struct Snapshot {
+    pairing_revision: u64,
+    peers: Result<Arc<[PeerKeys]>, ()>,
+}
+
+/// One caller-neutral reader for all open key watches. It stops on the last
+/// watch's departure; the individual feeds never contain another caller's view.
+#[derive(Default)]
+pub(crate) struct PeerKeyFeed {
+    live: Mutex<Weak<FeedHandle>>,
+}
+
+struct FeedHandle {
+    snapshots: watch::Receiver<Option<Arc<Snapshot>>>,
+    stop: CancellationToken,
+}
+
+impl Drop for FeedHandle {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+impl PeerKeyFeed {
+    fn join(&self, runtime: &Arc<RendezvousRuntime>, backstop: Duration) -> Arc<FeedHandle> {
+        let mut live = crate::lock_poison::lock(&self.live);
+        if let Some(handle) = live.upgrade() {
+            return handle;
+        }
+        let (publish, snapshots) = watch::channel(None);
+        let stop = CancellationToken::new();
+        tokio::spawn(refresh_feed(
+            Arc::clone(runtime),
+            publish,
+            stop.clone(),
+            backstop,
+        ));
+        let handle = Arc::new(FeedHandle { snapshots, stop });
+        *live = Arc::downgrade(&handle);
+        handle
+    }
+}
+
+async fn refresh_feed(
+    runtime: Arc<RendezvousRuntime>,
+    publish: watch::Sender<Option<Arc<Snapshot>>>,
+    stop: CancellationToken,
+    backstop: Duration,
+) {
+    let mut changes = runtime.management_signals().subscribe_pairing();
+    let feed = async {
+        loop {
+            let pairing_revision = *changes.borrow_and_update();
+            let reader = Arc::clone(&runtime);
+            let result =
+                crate::blocking::run_blocking(PEER_KEYS_LOOKUP, move || reader.peer_keys_read())
+                    .await;
+            let failed = result.is_err();
+            publish.send_replace(Some(Arc::new(Snapshot {
+                pairing_revision,
+                peers: result.map(Arc::from).map_err(|_| ()),
+            })));
+            if failed {
+                return;
+            }
+            let next_read = tokio::time::Instant::now() + crate::devices_watch::NOTICE_INTERVAL;
+            tokio::select! {
+                changed = changes.changed() => if changed.is_err() { return; },
+                // A separate CLI process cannot signal this feed.
+                () = tokio::time::sleep(backstop) => {},
+            }
+            tokio::time::sleep_until(next_read).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = stop.cancelled() => {},
+        () = feed => {},
+    }
+}
 
 pub async fn local_peer_keys_read(
     runtime: Option<Arc<RendezvousRuntime>>,
@@ -50,51 +137,51 @@ where
     let Some(runtime) = runtime else {
         return handle_local_peer_keys_read(None, caller.as_ref());
     };
-    let mut changes = runtime.management_signals().subscribe_pairing();
+    let opening_revision = *runtime.management_signals().subscribe_pairing().borrow();
+    let feed = runtime.peer_keys_feed.join(runtime, backstop);
+    let mut snapshots = feed.snapshots.clone();
     let mut last = None;
-    let mut last_read: Option<tokio::time::Instant> = None;
     tokio::pin!(ended);
     loop {
-        if let Some(read_at) = last_read {
-            // Fold a burst of signals (every registry or roster write raises
-            // one) into one read per notice interval.
-            tokio::select! {
-                biased;
-                () = &mut ended => return HandlerOutcome::Streamed,
-                () = tokio::time::sleep_until(read_at + crate::devices_watch::NOTICE_INTERVAL) => {}
+        let snapshot = snapshots.borrow_and_update().clone();
+        // A new watch must not replay a cached projection from before a
+        // pairing commit it already knows about. The shared reader will
+        // pick up that commit even if it is still folding a burst of signals.
+        match snapshot.as_deref() {
+            Some(Snapshot { peers: Err(()), .. }) => return lookup_failed(),
+            Some(Snapshot {
+                pairing_revision,
+                peers: Ok(peers),
+            }) if last.is_some()
+                || pairing_revision.wrapping_sub(opening_revision) <= u64::MAX / 2 =>
+            {
+                let body = response_body(peers, caller.as_ref());
+                if last.as_ref() != Some(&body) {
+                    let delivered = tokio::select! {
+                        biased;
+                        () = &mut ended => return HandlerOutcome::Streamed,
+                        delivered = emit(body.clone()) => delivered,
+                    };
+                    if !delivered {
+                        return HandlerOutcome::Streamed;
+                    }
+                    last = Some(body);
+                }
             }
+            _ => {}
         }
-        // A commit during the read must remain unseen so it wakes another read.
-        changes.borrow_and_update();
-        let reply = tokio::select! {
-            biased;
-            () = &mut ended => return HandlerOutcome::Streamed,
-            reply = local_peer_keys_read(Some(Arc::clone(runtime)), caller.clone()) => reply,
-        };
-        last_read = Some(tokio::time::Instant::now());
-        let HandlerOutcome::Response(body) = reply else {
-            return reply;
-        };
-        if last.as_ref() != Some(&body) {
-            let delivered = tokio::select! {
-                biased;
-                () = &mut ended => return HandlerOutcome::Streamed,
-                delivered = emit(body.clone()) => delivered,
-            };
-            if !delivered {
-                return HandlerOutcome::Streamed;
-            }
-            last = Some(body);
-        }
-        // A store commit can wake us before the runtime admits the peer. The
-        // runtime signals again once that peer can appear in the snapshot.
         tokio::select! {
             biased;
             () = &mut ended => return HandlerOutcome::Streamed,
-            changed = changes.changed() => if changed.is_err() { return HandlerOutcome::Streamed; },
-            // A separate CLI process cannot notify this pairing subscription.
-            () = tokio::time::sleep(backstop) => {},
+            changed = snapshots.changed() => if changed.is_err() { return lookup_failed(); },
         }
+    }
+}
+
+fn lookup_failed() -> HandlerOutcome {
+    HandlerOutcome::Error {
+        code: "fed_internal".into(),
+        message: format!("{PEER_KEYS_LOOKUP} failed"),
     }
 }
 
@@ -108,10 +195,12 @@ pub fn handle_local_peer_keys_read(
             message: "peer runtimes are not ready yet".to_string(),
         };
     };
-    HandlerOutcome::Response(
-        serde_json::to_vec(&peer_keys_response(&runtime.peer_keys_read(), caller))
-            .expect("peer keys response serialization cannot fail"),
-    )
+    HandlerOutcome::Response(response_body(&runtime.peer_keys_read(), caller))
+}
+
+fn response_body(peers: &[PeerKeys], caller: Option<&Principal>) -> Vec<u8> {
+    serde_json::to_vec(&peer_keys_response(peers, caller))
+        .expect("peer keys response serialization cannot fail")
 }
 
 /// `{"peers":[{fingerprint, machine_id?, key_record?, registry_platform?, class?, pairing_id?}]}`, where `key_record`

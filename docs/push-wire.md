@@ -2579,17 +2579,21 @@ SEC1 approval-key bytes, 64 lowercase hex). Status replies have
 `fingerprint`; the three identity fields are present in both states. Re-pairing
 drops the key, so status returns `none` with a new `pairing_id` and the phone
 registers again. Production-handler samples live in
-`test-vectors/config-consent-v2/key-operations.json`.
+`test-vectors/config-consent-v3/key-operations.json`.
 
 For a config-plan approval the phone signs JCS canonical JSON with exactly
-these string members: `v: "ck-config-consent/v2"`, `computer`,
+these ten string members: `v: "ck-config-consent/v3"`, `computer`,
 `device_fingerprint`, `pairing_id`, `elicitation_id`, `plan_digest`,
-`base_revision`, `decision` and `issued_at_ms`. The three identity values come
+`base_revision`, `decision`, `issued_at_ms` and `round`. The three identity values come
 from either key operation's reply; the card id and plan fields come from the
-card the phone rendered. Callosum checks the id against the card it filed and
-the plan fields against its binding; its private `correlation` stays in that
-binding, not in the statement. V1 statements are refused at `parse` with reason
-code `signature`. Statement and refusal vectors live alongside the key replies.
+card the phone rendered. The signed `round` is the canonical decimal reopen
+count: an absent `round` on the initial card is signed as `"0"`; after a reopen,
+sign the decimal form of the integer `round` used as `consent.answer.expectedRound`.
+Callosum checks the id against the card it filed, the plan fields against its
+binding, and the signed round against the answered card. Its private `correlation`
+stays in that binding, not in the statement. V1 and v2 statements are refused at
+`parse` with reason code `signature`. Statement and refusal vectors live
+alongside the key replies.
 
 Each successful hosted push-device reply is streamed with a 64 KiB maximum body,
 the same reply cap as `callosum.push_submit`. Oversized replies are refused before

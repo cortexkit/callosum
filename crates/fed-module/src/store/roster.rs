@@ -394,49 +394,48 @@ impl FedStore {
         self.store.with_conn(|conn| {
             let transaction =
                 rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
-            let Some((entry, bound_machine_id, ceremony_counter)) = transaction
-                .query_row(
-                    counted_sql(
-                        "SELECT provenance, roster_version, device_epoch, org, account,
-                        membership_epoch, grant_ref, session_assertion_anchor_ms,
-                        reenrollment_enrollment_id, resync_required, device_class, peer_machine_id,
-                        ceremony_counter
-                 FROM roster WHERE peer_pubkey_hex = ?1",
-                    ),
-                    [&peer_hex],
-                    |row| {
-                        Ok((
-                            row_to_roster_entry(row)?,
-                            row.get::<_, Option<String>>(11)?,
-                            row.get::<_, i64>(12)?,
-                        ))
-                    },
-                )
-                .optional()?
-            else {
-                return Ok(None);
-            };
-            let name_withheld = transaction
-                .query_row(
-                    "SELECT name_withheld FROM peer_facts WHERE peer_pubkey_hex = ?1",
-                    rusqlite::params![peer_hex],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()?
-                .is_some_and(|withheld| withheld != 0);
-            let keys = read_stored_keys(&transaction, &peer_hex)?;
-            let row_tombstoned = rdv_is_tombstoned_conn(&transaction, &peer_hex)?;
+            let facts = learned_facts_conn(&transaction, &peer_hex, self.incarnation())?;
             transaction.commit()?;
-            let key_record = stored_key_record(keys)?;
-            Ok(Some(LearnedFacts {
-                bound_machine_id,
-                name_withheld,
-                key_record,
-                device_class: entry.device_class,
-                pairing_id: format!("{}:{ceremony_counter}", self.incarnation()),
-                row_verified: entry.effective_verified(),
-                row_tombstoned,
-            }))
+            Ok(facts)
+        })
+    }
+
+    /// Read all candidate facts and optional platform hints in one store
+    /// snapshot. The runtime still applies its live admission gate afterward.
+    pub(crate) fn learned_facts_many(
+        &self,
+        peers: impl IntoIterator<Item = PublicKey>,
+    ) -> Result<LearnedFactsInventory, StoreError> {
+        self.store.with_conn(|conn| {
+            let snapshot = conn.unchecked_transaction()?;
+            let mut rows = LearnedFactsInventory::new();
+            {
+                let mut platform = snapshot.prepare_cached(
+                    "SELECT platform FROM rdv_registry_platform
+                     WHERE peer_pubkey_hex = ?1 AND platform <> ''",
+                )?;
+                for peer in peers {
+                    let hex = peer.to_hex();
+                    let facts = match learned_facts_conn(&snapshot, &hex, self.incarnation()) {
+                        Ok(Some(facts)) if facts.row_verified && !facts.row_tombstoned => facts,
+                        Ok(_) => continue,
+                        Err(error) => {
+                            tracing::warn!(target: "runtime", "reading the learned facts of {} failed; serving none: {error}", peer.fingerprint());
+                            continue;
+                        }
+                    };
+                    let platform = match platform.query_row([&hex], |row| row.get(0)).optional() {
+                        Ok(platform) => platform,
+                        Err(error) => {
+                            tracing::warn!(target: "runtime", "reading cloud-reported registry platform failed; omitting hint: {error}");
+                            None
+                        }
+                    };
+                    rows.insert(peer, (facts, platform));
+                }
+            }
+            snapshot.commit()?;
+            Ok(rows)
         })
     }
 
@@ -1735,13 +1734,55 @@ fn apply_announced_key(
     }
 }
 
+type LearnedFactsInventory = std::collections::HashMap<PublicKey, (LearnedFacts, Option<String>)>;
+
+fn learned_facts_conn(
+    conn: &rusqlite::Connection,
+    peer_hex: &str,
+    incarnation: &str,
+) -> rusqlite::Result<Option<LearnedFacts>> {
+    let Some((entry, bound_machine_id, ceremony_counter)) = conn
+        .prepare_cached(counted_sql(
+            "SELECT provenance, roster_version, device_epoch, org, account,
+         membership_epoch, grant_ref, session_assertion_anchor_ms,
+         reenrollment_enrollment_id, resync_required, device_class, peer_machine_id,
+         ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1",
+        ))?
+        .query_row([peer_hex], |row| {
+            Ok((
+                row_to_roster_entry(row)?,
+                row.get::<_, Option<String>>(11)?,
+                row.get::<_, i64>(12)?,
+            ))
+        })
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let name_withheld = conn
+        .prepare_cached("SELECT name_withheld FROM peer_facts WHERE peer_pubkey_hex = ?1")?
+        .query_row([peer_hex], |row| row.get::<_, i64>(0))
+        .optional()?
+        .is_some_and(|withheld| withheld != 0);
+    let key_record = stored_key_record(read_stored_keys(conn, peer_hex)?)?;
+    Ok(Some(LearnedFacts {
+        bound_machine_id,
+        name_withheld,
+        key_record,
+        device_class: entry.device_class,
+        pairing_id: format!("{incarnation}:{ceremony_counter}"),
+        row_verified: entry.effective_verified(),
+        row_tombstoned: rdv_is_tombstoned_conn(conn, peer_hex)?,
+    }))
+}
+
 /// A peer's stored keys, one row per kind, read on the caller's connection.
 fn read_stored_keys(
     conn: &rusqlite::Connection,
     peer_hex: &str,
 ) -> rusqlite::Result<BTreeMap<String, VersionedKey>> {
     let mut statement =
-        conn.prepare("SELECT kind, pub, version FROM peer_keys WHERE peer_pubkey_hex = ?1")?;
+        conn.prepare_cached("SELECT kind, pub, version FROM peer_keys WHERE peer_pubkey_hex = ?1")?;
     let rows = statement.query_map(rusqlite::params![peer_hex], |row| {
         let version = nonnegative_i64(row.get(2)?, "peer_keys.version")?;
         Ok((

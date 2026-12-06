@@ -122,7 +122,8 @@ impl SecretSource {
             .map_err(|e| e.to_string())?;
         let mut source = Self::from_keypair(Arc::new(keypair), store);
         source.backend = Some(backend.clone());
-        if let Some(path) = token_path {
+        let pending_token_path = crate::profile_import::pending_token_path(&source.store)?;
+        if let Some(path) = pending_token_path.as_deref().or(token_path) {
             let copies = import_copies(path)?;
             let current = backend.read(DEVICE_TOKEN)?;
             let decoded = current.as_deref().map(VaultToken::decode).transpose();
@@ -161,11 +162,16 @@ impl SecretSource {
             }
             let mut state = source.token.lock().unwrap_or_else(|p| p.into_inner());
             state.path = Some(path.to_owned());
-            if uncomparable {
+            if uncomparable || pending_token_path.is_some() {
                 state.token = Err(
                     "legacy device token cannot be imported; repair with ck callosum login".into(),
                 );
                 state.legacy_unimportable = copies;
+                // A restart after deleting the files but before removing the
+                // marker still needs a confirmed login to finish the repair.
+                if state.legacy_unimportable.is_empty() {
+                    state.legacy_unimportable.push(path.to_owned());
+                }
                 tracing::warn!(target: "secret-source", path = %path.display(), "legacy device token cannot be imported; keeping the file and disabling cloud credentials; repair with ck callosum login");
             } else if let Some(token) = token {
                 let vault_record = decoded?;
@@ -212,8 +218,11 @@ impl SecretSource {
                 PENDING,
                 &path.with_extension("pending-enrollment.json"),
             )?;
-            source.boot_waiting_for_approval =
-                crate::rdv_pending::check_waiting(pending, path, &source.keypair);
+            source.boot_waiting_for_approval = Mutex::new(crate::rdv_pending::check_waiting(
+                pending,
+                path,
+                &source.keypair,
+            ));
             source.boot_transition_present = import_bytes(
                 &backend,
                 TRANSITION,
@@ -238,11 +247,11 @@ impl SecretSource {
                 state.token = Err(error);
             }
             drop(state);
-            source.boot_waiting_for_approval = crate::rdv_pending::check_waiting(
+            source.boot_waiting_for_approval = Mutex::new(crate::rdv_pending::check_waiting(
                 backend.read(PENDING)?,
                 Path::new(""),
                 &source.keypair,
-            );
+            ));
             source.boot_transition_present = backend.read(TRANSITION)?.is_some();
         }
         import_bytes(
@@ -445,7 +454,7 @@ pub async fn wait_for_identity(
     vault: Arc<dyn Vault>,
     health: Arc<crate::runtime::HealthState>,
 ) -> Result<Arc<SecretSource>, String> {
-    health.set_identity_unavailable();
+    health.set_identity_waiting();
     loop {
         let (attempt_key, attempt_token, attempt_store, attempt_vault) =
             (key.clone(), token.clone(), store.clone(), vault.clone());
@@ -462,6 +471,7 @@ pub async fn wait_for_identity(
         let source = match result {
             Ok(source) => source,
             Err(StartupError::Unavailable) => {
+                health.set_identity_unavailable();
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 continue;
             }
@@ -475,18 +485,45 @@ pub async fn wait_for_identity(
             Err(StartupError::Invalid(error)) => return Err(error),
         };
         let source = Arc::new(source);
-        recover_boot_install(&source, &key).await?;
+        if source.boot_transition_present {
+            recover_boot_install(&source, &key, &health).await?;
+            // Recovery may have collected this exact pending enrollment.
+            // Without a journal the first read is already authoritative.
+            loop {
+                let pending_source = Arc::clone(&source);
+                let pending =
+                    crate::blocking::run_blocking("recovered pending enrollment", move || {
+                        crate::rdv_pending::waiting_for_approval(
+                            &pending_source,
+                            &pending_source.keypair,
+                        )
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?;
+                if pending
+                    .as_ref()
+                    .is_err_and(|error| *error == VaultError::Unavailable.to_string())
+                {
+                    health.set_identity_unavailable();
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    continue;
+                }
+                *crate::lock_poison::lock(&source.boot_waiting_for_approval) = pending;
+                break;
+            }
+        }
         health.clear_identity_error();
         return Ok(source);
     }
 }
 
-async fn recover_boot_install(source: &Arc<SecretSource>, key: &Path) -> Result<(), String> {
+async fn recover_boot_install(
+    source: &Arc<SecretSource>,
+    key: &Path,
+    health: &crate::runtime::HealthState,
+) -> Result<(), String> {
     use cortexkit_fed_client::enrollment::EnrollmentError;
 
-    if !source.boot_transition_present {
-        return Ok(());
-    }
     let client = crate::cli::enrollment::client(source.clone(), key);
     let mut retrying = false;
     loop {
@@ -516,6 +553,7 @@ async fn recover_boot_install(source: &Arc<SecretSource>, key: &Path) -> Result<
             Err(EnrollmentError::Store(error))
                 if error.to_string() == VaultError::Unavailable.to_string() =>
             {
+                health.set_identity_unavailable();
                 retrying = true;
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }

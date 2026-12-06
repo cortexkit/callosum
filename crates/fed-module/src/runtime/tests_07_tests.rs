@@ -662,7 +662,7 @@
             },
             source: CandidateSource::StaticProfile,
             carrier: CarrierKind::Tcp,
-            own_record_generation: 0,
+            own_record_hello: OwnRecordHello::default(),
         };
 
         let (entered_tx, entered_rx) = oneshot::channel();
@@ -837,7 +837,7 @@
             },
             source: CandidateSource::StaticProfile,
             carrier: CarrierKind::Tcp,
-            own_record_generation: 0,
+            own_record_hello: OwnRecordHello::default(),
         };
         let (entered_tx, entered_rx) = oneshot::channel();
         let (_release_tx, release_rx) = oneshot::channel();

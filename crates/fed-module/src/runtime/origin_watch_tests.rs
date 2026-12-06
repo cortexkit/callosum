@@ -407,7 +407,7 @@ async fn origin_watch_provider_session_loss(duplicate: bool) {
             },
             source: CandidateSource::StaticProfile,
             carrier: CarrierKind::Tcp,
-            own_record_generation: 0,
+            own_record_hello: OwnRecordHello::default(),
             remote_pairing_generation: None,
             settled_hello_log: None,
         };

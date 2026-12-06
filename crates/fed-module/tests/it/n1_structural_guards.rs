@@ -22,7 +22,7 @@ const ALLOWED: &[(&str, &str)] = &[
     // name and record through. The runtime's `serve_peer_keys` applies the
     // serving gate to what this returns, and itself names neither
     // `peer_facts` nor `peer_machine_id`.
-    ("roster.rs", "learned_facts_read"),
+    ("roster.rs", "learned_facts_conn"),
     // Federated scope stamps read the pairing-bound id, not a session announcement.
     ("roster.rs", "pairing_roster_identity"),
     // The remote-providers inventory reads the same pairing-bound id for every

@@ -19,6 +19,14 @@ fn current_pairing(store: &FedStore, phone: PublicKey) -> String {
     pairing_id(store.incarnation(), state.ceremony_counter)
 }
 
+fn current_counter(store: &FedStore, phone: PublicKey) -> u64 {
+    store
+        .paired_device_snapshot(phone)
+        .unwrap()
+        .unwrap()
+        .ceremony_counter
+}
+
 #[test]
 fn registration_is_per_pairing_and_reports_what_changed() {
     let dir = temp_dir("consent-key-register");
@@ -30,7 +38,12 @@ fn registration_is_per_pairing_and_reports_what_changed() {
     let store = FedStore::open(&descriptor(&dir)).unwrap();
     let pairing = current_pairing(&store, phone);
 
-    let register = |byte| store.consent_key_register(phone, &key(byte), 1).unwrap();
+    let counter = current_counter(&store, phone);
+    let register = |byte| {
+        store
+            .consent_key_register(phone, counter, &key(byte), 1)
+            .unwrap()
+    };
     assert_eq!(
         register(1),
         Some((ConsentKeyRegistration::Registered, pairing.clone()))
@@ -50,7 +63,9 @@ fn registration_is_per_pairing_and_reports_what_changed() {
         vec![(phone, pairing.clone())]
     );
     assert_eq!(
-        store.consent_key_register(stranger, &key(3), 1).unwrap(),
+        store
+            .consent_key_register(stranger, counter, &key(3), 1)
+            .unwrap(),
         None,
         "a peer with no roster row has no pairing to register under"
     );
@@ -67,7 +82,9 @@ fn re_pairing_unpairing_and_roster_deletion_drop_the_key() {
     pair_phone(&path, phone);
     let store = FedStore::open(&descriptor(&dir)).unwrap();
     let first = current_pairing(&store, phone);
-    store.consent_key_register(phone, &key(1), 1).unwrap();
+    store
+        .consent_key_register(phone, current_counter(&store, phone), &key(1), 1)
+        .unwrap();
     drop(store);
 
     // Re-pairing starts a new pairing with no key.
@@ -79,7 +96,9 @@ fn re_pairing_unpairing_and_roster_deletion_drop_the_key() {
     assert!(store.consent_key_owners().unwrap().is_empty());
 
     // Unpair retires the roster row through this path.
-    store.consent_key_register(phone, &key(2), 1).unwrap();
+    store
+        .consent_key_register(phone, current_counter(&store, phone), &key(2), 1)
+        .unwrap();
     let version = store.roster_entry(phone).unwrap().unwrap().roster_version;
     drop(store);
     assert_eq!(
@@ -93,7 +112,9 @@ fn re_pairing_unpairing_and_roster_deletion_drop_the_key() {
     // The runtime's roster deletion drops it too.
     pair_phone(&path, phone);
     let store = FedStore::open(&descriptor(&dir)).unwrap();
-    store.consent_key_register(phone, &key(3), 1).unwrap();
+    store
+        .consent_key_register(phone, current_counter(&store, phone), &key(3), 1)
+        .unwrap();
     store.roster_delete(phone).unwrap();
     assert!(store.consent_key_owners().unwrap().is_empty());
     drop(store);
@@ -107,7 +128,9 @@ fn trust_export_never_carries_keys_and_import_clears_them() {
     let phone = DeviceKeypair::generate().unwrap().public();
     pair_phone(&source.join("store.db"), phone);
     let store = FedStore::open(&descriptor(&source)).unwrap();
-    store.consent_key_register(phone, &key(1), 1).unwrap();
+    store
+        .consent_key_register(phone, current_counter(&store, phone), &key(1), 1)
+        .unwrap();
     drop(store);
     let artifact = export_trust_document(&source.join("store.db")).unwrap();
     let document: serde_json::Value = serde_json::from_slice(&artifact.bytes).unwrap();

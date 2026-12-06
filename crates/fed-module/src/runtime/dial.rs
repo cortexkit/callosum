@@ -2546,7 +2546,8 @@ impl ConnectionManager {
             peer.public_key,
             &self.link.admission,
             rotate,
-            prepared.own_record_generation,
+            prepared.own_record_hello,
+            &self.runtime.shared.health,
         );
         let session = PeerSession {
             shared: Arc::clone(&self.runtime.shared),
@@ -2560,6 +2561,7 @@ impl ConnectionManager {
             local_membership_generation,
             session_fence,
             remote_pairing,
+            pairing_counter: prepared.remote_pairing_generation,
             tombstone_token: self.link.admission.tombstone_token(),
             membership_token: self.link.admission.membership_token(),
             effect_status_limiter: Arc::new(Mutex::new(EffectStatusLimiter::new())),

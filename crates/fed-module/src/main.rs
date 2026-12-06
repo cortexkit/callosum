@@ -780,7 +780,7 @@ async fn run_module(
 
     // Register: the storage descriptor arrives on HELLO_ACK.
     let health = Arc::new(HealthState::default());
-    health.set_identity_unavailable();
+    health.set_identity_waiting();
     let (storage_tx, storage_rx) = tokio::sync::oneshot::channel();
     let handler_state = Arc::new(FedModuleHandlerState {
         settings: Some(Arc::clone(&managed_settings)),
@@ -886,9 +886,10 @@ async fn run_module(
         let store = Arc::clone(&store);
         let user_file = managed_settings.user_file.clone();
         let own = keypair.public();
+        let pending_token_path = secrets.pending_legacy_token_import_path();
         let (policy, imported) = run_blocking("import old device configuration", move || {
             if let Some(legacy) = legacy {
-                legacy.commit(&store, own, unstamped, developer_flags)?;
+                legacy.commit(&store, own, unstamped, developer_flags, pending_token_path)?;
             }
             let imported = fed_module::profile_import::finish(&store, &user_file, unstamped)?;
             let policy = store
@@ -1017,8 +1018,7 @@ async fn run_module(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = push_device_reader;
     let startup_tombstones = match profile.rendezvous.as_ref() {
-        Some(_) if waiting_for_approval => Vec::new(),
-        Some(_) => store.enrollment_tombstones().map_err(|e| e.to_string())?,
+        Some(_) => secrets.boot_tombstones()?,
         None => Vec::new(),
     };
     let shutdown = CancellationToken::new();
@@ -2470,9 +2470,11 @@ impl ModuleHandler for FedModuleHandler {
         if let Some((stage, message)) = stage {
             metrics["startup_stage"] = serde_json::json!(stage);
             // The daemon delays opening new routes until the module is ready.
-            // Normal startup is not a health failure. A failure to read the
-            // credential vault or to apply settings still reports Failing.
-            if status != subc_protocol::session::HealthStatus::Failing {
+            // Waiting for the first vault attempt is normal. Once an attempt
+            // failed, keep its non-OK status until the vault answers.
+            if status != subc_protocol::session::HealthStatus::Failing
+                && !self.state.health.identity_attempt_failed()
+            {
                 status = subc_protocol::session::HealthStatus::Ok;
                 summary = Some(message.into());
             }

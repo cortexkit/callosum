@@ -31,9 +31,8 @@ impl VaultOwnKeyRecord {
     /// When the result differs from the held record in any way (a kind added
     /// or removed, or a kind's version or public key changed), the new set is
     /// logged. Live sessions with computer peers are rotated only when the
-    /// result carries a kind whose key differs from the one last rotated for,
-    /// or one never announced before: see [`Self::takes_new_keys`]. A re-read
-    /// that returns the same record does neither.
+    /// result carries a kind whose key changed, or whose returning key was
+    /// missed by that session. A re-read of the same record does neither.
     ///
     /// Returns whether every key was read: a key the vault reports absent
     /// counts as read, a failed read does not.
@@ -127,34 +126,26 @@ impl VaultOwnKeyRecord {
                 "announcing key records: {}",
                 announced_kinds(now.as_ref())
             );
-        }
-        if self.takes_new_keys(now.as_ref()) {
-            self.sessions.record_changed();
+            self.record_refreshed(previous.as_ref(), now.as_ref());
         }
         complete
     }
 
-    /// Whether `record` carries a kind whose key a peer may not hold yet:
-    /// one never announced, or one whose version or public key differs from
-    /// the one last rotated for. Remembers `record`'s keys as rotated for.
-    ///
-    /// A kind merely missing from `record` does not count. A peer keeps the
-    /// key it stored when a later hello omits that kind, so a kind dropped
-    /// for a while (the msgsig read failing while the vault restarts) leaves
-    /// nothing to correct, and rotating for it would only drop every
-    /// computer session. For the same reason the dropped kind's last key is
-    /// kept here, so its return with the same key and version doesn't count
-    /// either.
-    fn takes_new_keys(&self, record: Option<&KeyRecord>) -> bool {
+    /// Omitting a kind does not remove it from peers that already hold it.
+    /// When it returns unchanged, only sessions that missed it need a hello.
+    fn record_refreshed(&self, previous: Option<&KeyRecord>, record: Option<&KeyRecord>) {
         let mut rotated_for = self.rotated_for.lock().unwrap_or_else(|p| p.into_inner());
         let mut new = false;
+        let mut recovered = Vec::new();
         for (kind, key) in record.into_iter().flat_map(|record| record.keys()) {
             if rotated_for.get(kind) != Some(key) {
                 rotated_for.insert(kind.clone(), key.clone());
                 new = true;
+            } else if previous.and_then(|record| record.get(kind)).is_none() {
+                recovered.push((kind.clone(), key.version));
             }
         }
-        new
+        self.sessions.keys_refreshed(record, recovered, new);
     }
 
     /// A vault key as a record entry: `Ok(None)` when the vault has not
@@ -231,21 +222,30 @@ impl OwnRecordSessions {
 
     /// The current generation of the announced record; see
     /// [`OwnRecordSessions::track`].
+    #[cfg(test)]
     pub(crate) fn generation(&self) -> u64 {
         self.lock().generation
     }
 
+    pub(super) fn hello_stamp(&self) -> OwnRecordHello {
+        let state = self.lock();
+        OwnRecordHello {
+            generation: state.generation,
+            recovery_generation: state.recovery_generation,
+            ..OwnRecordHello::default()
+        }
+    }
+
     /// Make `rotate` the peer's current session, replacing an earlier one.
-    /// `announced_generation` is [`generation`](Self::generation) as read
-    /// before that session's hello was built: when the record has changed
-    /// since, the hello may have carried the old record, so the session is
-    /// rotated at once.
-    pub(crate) fn track(
+    /// A hello prepared before a key change or recovery may need a rekey
+    /// even if the session was not tracked when the vault read completed.
+    pub(super) fn track(
         &self,
         peer: PublicKey,
         admission: &Arc<PeerAdmission>,
         rotate: fed_core::session::RekeyTrigger,
-        announced_generation: u64,
+        hello: OwnRecordHello,
+        health: &Arc<HealthState>,
     ) {
         let mut state = self.lock();
         // Drop sessions that have ended, so peers that come and go do not
@@ -254,8 +254,14 @@ impl OwnRecordSessions {
         let session = OwnRecordSession {
             rotate,
             admission: Arc::downgrade(admission),
+            health: Arc::downgrade(health),
+            hello,
         };
-        if announced_generation != state.generation {
+        if session.hello.generation != state.generation
+            || state.recovered.iter().any(|(kind, &(stamp, version))| {
+                stamp > session.hello.recovery_generation && session.missed(peer, kind, version)
+            })
+        {
             session.rotate_if_computer();
         }
         state.sessions.insert(peer, session);
@@ -266,6 +272,10 @@ impl OwnRecordSessions {
     /// asked to rotate.
     pub(crate) fn record_changed(&self) -> usize {
         let mut state = self.lock();
+        Self::rotate_all(&mut state)
+    }
+
+    fn rotate_all(state: &mut OwnRecordSessionsState) -> usize {
         state.generation = state.generation.wrapping_add(1);
         state.sessions.retain(|_, session| session.rotate.is_live());
         state
@@ -274,9 +284,61 @@ impl OwnRecordSessions {
             .filter(|session| session.rotate_if_computer())
             .count()
     }
+
+    fn keys_refreshed(
+        &self,
+        record: Option<&KeyRecord>,
+        recovered: Vec<(String, u64)>,
+        changed: bool,
+    ) {
+        let mut state = self.lock();
+        state.recovered.retain(|kind, (_, version)| {
+            record
+                .and_then(|record| record.get(kind))
+                .is_some_and(|key| key.version == *version)
+        });
+        if !recovered.is_empty() {
+            state.recovery_generation = state.recovery_generation.wrapping_add(1);
+            let stamp = state.recovery_generation;
+            for (kind, version) in &recovered {
+                state.recovered.insert(kind.clone(), (stamp, *version));
+            }
+        }
+        if changed {
+            Self::rotate_all(&mut state);
+        } else if !recovered.is_empty() {
+            state.sessions.retain(|_, session| session.rotate.is_live());
+            for (peer, session) in &state.sessions {
+                if recovered
+                    .iter()
+                    .any(|(kind, version)| session.missed(*peer, kind, *version))
+                {
+                    session.rotate_if_computer();
+                }
+            }
+        }
+    }
 }
 
 impl OwnRecordSession {
+    fn missed(&self, peer: PublicKey, kind: &str, version: u64) -> bool {
+        self.hello
+            .announced
+            .as_ref()
+            .and_then(|record| record.get(kind))
+            .is_none()
+            && self
+                .hello
+                .seen
+                .as_ref()
+                .and_then(|seen| seen.versions().get(kind))
+                .is_none_or(|held| *held < version)
+            && !self
+                .health
+                .upgrade()
+                .is_some_and(|health| health.withholds_key_from(&peer.fingerprint(), kind, version))
+    }
+
     fn rotate_if_computer(&self) -> bool {
         let computer = self
             .admission

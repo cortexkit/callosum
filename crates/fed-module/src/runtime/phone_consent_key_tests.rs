@@ -28,6 +28,27 @@ impl ConsentPeer {
             .store
             .roster_commit(harness.peer_public, entry)
             .unwrap();
+        if let Some(class) = class {
+            let version = harness
+                .store
+                .roster_entry(harness.peer_public)
+                .unwrap()
+                .unwrap()
+                .roster_version;
+            crate::store::roster_cli_set_class(
+                &harness.root.join("store.db"),
+                harness.peer_public,
+                version,
+                None,
+                class.as_str(),
+            )
+            .unwrap();
+        }
+        let pairing_counter = harness
+            .store
+            .roster_ceremony_counter(harness.peer_public)
+            .unwrap()
+            .and_then(|counter| counter.try_into().ok());
         dispatch.install_consent_keys(Arc::new(ConsentKeys::new(
             Arc::clone(&harness.store),
             PublicKey::from_hex(&"01".repeat(32)).unwrap(),
@@ -46,6 +67,7 @@ impl ConsentPeer {
                 ),
             )
             .with_federated_peer(harness.peer_public)
+            .with_pairing_counter(pairing_counter)
             .with_peer_name("Test iPhone"),
         );
         let (out, output) = mpsc::channel(8);
@@ -162,6 +184,31 @@ async fn an_attested_phone_registers_and_reads_its_key_without_any_exposure() {
         0,
         "served by callosum itself, never forwarded to the daemon"
     );
+    peer.cleanup();
+}
+
+#[tokio::test]
+async fn consent_key_calls_cannot_cross_the_sessions_pairing_boundary() {
+    let mut peer = ConsentPeer::new(Some(DeviceClass::Phone), true).await;
+    let before = body(&peer.call(1, status()).await);
+    assert_eq!(before["state"], "none");
+    // The durable grant changes before the old session is fenced in memory.
+    {
+        let conn = rusqlite::Connection::open(peer.harness.root.join("store.db")).unwrap();
+        assert_eq!(conn.execute(
+            "UPDATE roster SET ceremony_counter = ceremony_counter + 1 WHERE peer_pubkey_hex = ?1",
+            [peer.harness.peer_public.to_hex()],
+        ).unwrap(), 1);
+    }
+    assert_eq!(
+        body(&peer.call(2, register()).await)["code"],
+        "consent_key_unavailable"
+    );
+    assert_eq!(
+        body(&peer.call(3, status()).await)["code"],
+        "consent_key_unavailable"
+    );
+    assert!(peer.harness.store.consent_key_owners().unwrap().is_empty());
     peer.cleanup();
 }
 

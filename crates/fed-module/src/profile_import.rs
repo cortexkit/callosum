@@ -55,11 +55,15 @@ enum Import {
         digest: String,
         overrides: Value,
         write_settings: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pending_token_path: Option<PathBuf>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         notices: Vec<String>,
     },
     Complete {
         summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pending_token_path: Option<PathBuf>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         notices: Vec<String>,
     },
@@ -67,6 +71,24 @@ enum Import {
 
 fn record(value: &Import) -> Result<Value, String> {
     serde_json::to_value(value).map_err(|error| error.to_string())
+}
+
+pub(crate) fn pending_token_path(store: &FedStore) -> Result<Option<PathBuf>, String> {
+    let Some(value) = store
+        .legacy_device_import()
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    let state: Import = serde_json::from_value(value).map_err(|error| error.to_string())?;
+    Ok(match state {
+        Import::Pending {
+            pending_token_path, ..
+        }
+        | Import::Complete {
+            pending_token_path, ..
+        } => pending_token_path,
+    })
 }
 
 fn hash(bytes: &[u8]) -> String {
@@ -141,6 +163,7 @@ impl LegacyProfile {
         own: PublicKey,
         unstamped: bool,
         flags: DeveloperFlags,
+        pending_token_path: Option<PathBuf>,
     ) -> Result<(), String> {
         let mut document = self.document;
         let mut legacy_verified = Vec::new();
@@ -189,6 +212,7 @@ impl LegacyProfile {
             digest: hash(&self.bytes),
             overrides,
             write_settings: unstamped,
+            pending_token_path,
             notices,
         };
         store
@@ -351,10 +375,14 @@ pub fn finish(
         digest,
         overrides,
         write_settings,
+        pending_token_path,
         mut notices,
     } = state
     else {
-        let Import::Complete { summary, notices } = state else {
+        let Import::Complete {
+            summary, notices, ..
+        } = state
+        else {
             unreachable!()
         };
         return Ok(FinishedImport {
@@ -403,6 +431,7 @@ pub fn finish(
     store
         .complete_legacy_device_import(&record(&Import::Complete {
             summary: summary.clone(),
+            pending_token_path,
             notices: notices.clone(),
         })?)
         .map_err(|error| error.to_string())?;
@@ -474,7 +503,13 @@ mod tests {
             LegacyProfile::load(&self.store, &self.old_file)
                 .unwrap()
                 .unwrap()
-                .commit(&self.store, self.own, unstamped, DeveloperFlags::default())
+                .commit(
+                    &self.store,
+                    self.own,
+                    unstamped,
+                    DeveloperFlags::default(),
+                    None,
+                )
                 .unwrap();
         }
 

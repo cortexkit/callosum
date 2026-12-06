@@ -5,6 +5,22 @@ use super::{
 use std::borrow::Cow;
 use subc_protocol::session::HealthStatus;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum IdentityBoot {
+    Waiting,
+    Unavailable,
+    UpgradeRequired,
+}
+
+impl IdentityBoot {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Waiting | Self::Unavailable => "identity_unavailable",
+            Self::UpgradeRequired => "vault_upgrade_required",
+        }
+    }
+}
+
 impl Default for HealthState {
     fn default() -> Self {
         Self {
@@ -769,10 +785,16 @@ impl HealthState {
     }
 
     pub fn set_identity_unavailable(&self) {
-        *crate::lock_poison::lock(&self.identity_error) = Some("identity_unavailable");
+        *crate::lock_poison::lock(&self.identity_error) = Some(IdentityBoot::Unavailable);
+    }
+    pub fn set_identity_waiting(&self) {
+        *crate::lock_poison::lock(&self.identity_error) = Some(IdentityBoot::Waiting);
+    }
+    pub fn identity_attempt_failed(&self) -> bool {
+        *crate::lock_poison::lock(&self.identity_error) == Some(IdentityBoot::Unavailable)
     }
     pub fn set_vault_upgrade_required(&self) {
-        *crate::lock_poison::lock(&self.identity_error) = Some("vault_upgrade_required");
+        *crate::lock_poison::lock(&self.identity_error) = Some(IdentityBoot::UpgradeRequired);
     }
     pub fn clear_identity_error(&self) {
         *crate::lock_poison::lock(&self.identity_error) = None;
@@ -1147,7 +1169,7 @@ impl HealthState {
             "rendezvous_credential_error": rendezvous_credential_error,
             "bus": matches!(bus, BusPublishHealth::NotSetUp).then_some("not_set_up"),
             "bus_unreachable": bus_unreachable,
-            "identity_error": *crate::lock_poison::lock(&self.identity_error),
+            "identity_error": crate::lock_poison::lock(&self.identity_error).map(IdentityBoot::code),
             "candidate_publication": candidate_publication,
             "wan_port_mapping": wan_port_mapping,
             "wan_reachability": wan_reachability,

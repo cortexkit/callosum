@@ -397,7 +397,7 @@ pub struct HealthState {
     before_policy_snapshot: StdMutex<Option<OneShotTestHook>>,
     rendezvous: std::sync::Mutex<RendezvousHealth>,
     rendezvous_credential_error: AtomicBool,
-    identity_error: std::sync::Mutex<Option<&'static str>>,
+    identity_error: std::sync::Mutex<Option<IdentityBoot>>,
     candidate_publication: std::sync::Mutex<CandidatePublicationHealth>,
     bus_publish: std::sync::Mutex<BusPublishHealth>,
     /// The mapping state and the last reachability verdict, written together
@@ -521,13 +521,26 @@ struct OwnRecordSessionsState {
     /// Bumped on every change that rotates sessions. A session prepared
     /// under an older value announced a record that may already be stale.
     generation: u64,
+    recovery_generation: u64,
+    /// Currently available recovered kinds, with their recovery stamp and version.
+    recovered: BTreeMap<String, (u64, u64)>,
     sessions: HashMap<PublicKey, OwnRecordSession>,
+}
+
+#[derive(Default)]
+struct OwnRecordHello {
+    generation: u64,
+    recovery_generation: u64,
+    announced: Option<KeyRecord>,
+    seen: Option<KeyRecordSeen>,
 }
 
 struct OwnRecordSession {
     rotate: fed_core::session::RekeyTrigger,
     /// Read at rotation time, so the peer's current device class decides.
     admission: std::sync::Weak<PeerAdmission>,
+    health: std::sync::Weak<HealthState>,
+    hello: OwnRecordHello,
 }
 
 struct OwnKeyWatchFallback {
@@ -791,6 +804,7 @@ pub struct RendezvousRuntime {
     paired_names: Arc<StdRwLock<HashMap<PublicKey, String>>>,
     /// The one inventory reader shared by every open `callosum.devices_watch`.
     devices_feed: Arc<crate::devices_watch::InventoryFeed>,
+    pub(crate) peer_keys_feed: Arc<crate::peer_keys::PeerKeyFeed>,
     #[cfg(test)]
     before_peer_insert: Arc<StdMutex<Option<OneShotTestHook>>>,
     #[cfg(test)]
@@ -1074,8 +1088,8 @@ struct PreparedSession {
     candidate: SessionCandidate,
     source: CandidateSource,
     carrier: CarrierKind,
-    /// [`OwnRecordSessions::generation`] read before our hello was built.
-    own_record_generation: u64,
+    /// The own-record stamp sampled before building the hello, and its key maps.
+    own_record_hello: OwnRecordHello,
     remote_pairing_generation: Option<u64>,
     /// Keeps this hello counted until its driver is bound or the attempt is
     /// dropped. Used only to classify hello failure logs.
@@ -1929,6 +1943,7 @@ struct PeerSession {
     local_membership_generation: u64,
     session_fence: CancellationToken,
     remote_pairing: Option<crate::remote_pair_runtime::Control>,
+    pairing_counter: Option<u64>,
     tombstone_token: CancellationToken,
     membership_token: CancellationToken,
     effect_status_limiter: Arc<Mutex<EffectStatusLimiter>>,

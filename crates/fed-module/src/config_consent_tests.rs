@@ -345,6 +345,55 @@ async fn an_approval_for_another_card_is_reported_as_unverified() {
 }
 
 #[tokio::test]
+async fn ambiguous_unverified_report_only_retries_the_current_answer() {
+    for report_committed in [true, false] {
+        let mut awaits = 0;
+        let mut reports = 0;
+        let cingulate = FakeCingulate::new(move |method, params, filing| match method {
+            "consent.request" => filed(),
+            "consent.await" => {
+                awaits += 1;
+                if awaits == 1 || (awaits == 2 && !report_committed) {
+                    Reply::Now(Ok(answered(1, "approve", None)))
+                } else {
+                    let mut record = answered(
+                        2,
+                        "approve",
+                        Some(statement(filing, |s| {
+                            s.round = "1".into();
+                        })),
+                    );
+                    record["round"] = json!(1);
+                    Reply::Now(Ok(record))
+                }
+            }
+            "consent.report_unverified" => {
+                reports += 1;
+                assert_eq!(params["answer_seq"], json!(1));
+                if reports == 1 {
+                    Reply::Now(Err(ServiceError {
+                        code: None,
+                        message: "lost reply".into(),
+                    }))
+                } else {
+                    Reply::Now(Ok(json!({"state": "pending", "round": 1})))
+                }
+            }
+            other => panic!("unexpected {other}"),
+        });
+        let request = request();
+        let reply = handler(Arc::clone(&cingulate), true)
+            .handle(request.clone(), BUDGET, CancellationToken::new())
+            .await;
+        assert_eq!(reply, approved(&request));
+        assert_eq!(
+            cingulate.params("consent.report_unverified").len(),
+            if report_committed { 1 } else { 2 }
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_approval_that_cannot_be_reopened_declines() {
     let cingulate = FakeCingulate::new(|method, _, filing| match method {
         "consent.request" => filed(),
