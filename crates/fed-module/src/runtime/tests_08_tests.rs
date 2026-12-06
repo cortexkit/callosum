@@ -287,6 +287,33 @@
         let body = serde_json::from_slice(&frame.body).expect("catalog body is JSON");
         (generation, body)
     }
+    /// A catalog body's modules without callosum's entry when that entry holds
+    /// only the own-declared read and watch. Every verified phone- or
+    /// simulator-class session is offered those two, whatever else it may use.
+    #[cfg(test)]
+    fn modules_without_own_declared(body: &serde_json::Value) -> serde_json::Value {
+        let only_own_declared = |module: &serde_json::Value| {
+            module["module_id"] == "callosum"
+                && module["management"]["operations"]
+                    .as_array()
+                    .is_some_and(|operations| {
+                        operations.iter().all(|operation| {
+                            operation["name"]
+                                .as_str()
+                                .is_some_and(|name| name.starts_with("callosum.own_declared_operations_"))
+                        })
+                    })
+        };
+        serde_json::Value::Array(
+            body["modules"]
+                .as_array()
+                .expect("catalog modules")
+                .iter()
+                .filter(|module| !only_own_declared(module))
+                .cloned()
+                .collect(),
+        )
+    }
     #[cfg(test)]
     #[tokio::test]
     async fn sender_catalog_watch_visibility_follows_negotiated_subscribe() {

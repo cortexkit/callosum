@@ -240,7 +240,7 @@ async fn hub_move_status_phone_gets_neither_automatic_share() {
     );
     session.send_snapshot(&local, &mut None).await;
     assert_eq!(
-        catalog_frame(harness.next_peer_catalog_frame().await).1["modules"],
+        modules_without_own_declared(&catalog_frame(harness.next_peer_catalog_frame().await).1),
         serde_json::json!([])
     );
     harness.cleanup();
@@ -466,7 +466,7 @@ async fn hub_default_reclassified_phone_loses_computer_approval_on_same_session(
     );
     session.send_snapshot(&local, &mut None).await;
     assert_eq!(
-        catalog_frame(harness.next_peer_catalog_frame().await).1["modules"],
+        modules_without_own_declared(&catalog_frame(harness.next_peer_catalog_frame().await).1),
         serde_json::json!([])
     );
     harness.cleanup();
@@ -591,7 +591,7 @@ async fn named_sharing_live_catalog_dispatch_review_removal_and_off_preserve_the
     let mut last_sent = None;
     session.send_snapshot(&local, &mut last_sent).await;
     assert_eq!(
-        catalog_frame(harness.next_peer_catalog_frame().await).1["modules"],
+        modules_without_own_declared(&catalog_frame(harness.next_peer_catalog_frame().await).1),
         serde_json::json!([])
     );
     toggle(&f, peer, true).await;
@@ -759,7 +759,7 @@ async fn named_sharing_live_catalog_dispatch_review_removal_and_off_preserve_the
     );
     session.send_snapshot(&local, &mut last_sent).await;
     assert_eq!(
-        catalog_frame(harness.next_peer_catalog_frame().await).1["modules"],
+        modules_without_own_declared(&catalog_frame(harness.next_peer_catalog_frame().await).1),
         serde_json::json!([])
     );
     harness.cleanup();

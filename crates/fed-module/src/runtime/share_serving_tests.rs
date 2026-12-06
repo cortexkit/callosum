@@ -398,7 +398,8 @@ async fn consumed_operations_recheck_current_class_at_final_start_and_share_disp
         let mut last_sent = None;
         session.send_snapshot(&local, &mut last_sent).await;
         let (_, body) = catalog_frame(harness.next_peer_catalog_frame().await);
-        let modules = body["modules"].as_array().unwrap();
+        let modules = modules_without_own_declared(&body);
+        let modules = modules.as_array().unwrap();
         if matches!(class, Some(DeviceClass::Computer | DeviceClass::Phone)) {
             assert_eq!(modules[0]["module_id"], "claustrum");
             let operations = modules[0]["management"]["operations"].as_array().unwrap();
