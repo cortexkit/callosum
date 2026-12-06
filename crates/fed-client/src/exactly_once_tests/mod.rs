@@ -1704,7 +1704,9 @@ async fn observe_call_deadline<T>(pending: &mut JoinHandle<T>) -> Option<T> {
     tokio::time::pause();
     tokio::time::advance(Duration::from_millis(2 * SHORT_CALL_MS)).await;
     tokio::time::resume();
-    // Let the caller's timer run without reaching the independent status timeout.
+    // Paused time has passed the 1 s call deadline but not live
+    // reconciliation's own 10 s wait for an effect_status reply, so only the
+    // caller's deadline can end the call here.
     timeout(ABSENCE, pending).await.ok().map(Result::unwrap)
 }
 
