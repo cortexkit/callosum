@@ -165,6 +165,7 @@ mod tests {
         SessionFactsOutcome::Applied {
             name_conflict: None,
             hub_changed: false,
+            hub_announcement_changed: false,
             keys: outcomes
                 .iter()
                 .map(|(kind, outcome)| (kind.to_string(), *outcome))
@@ -450,6 +451,7 @@ mod tests {
                     announced: "11111111111111111111111111111111".to_string(),
                 }),
                 hub_changed: false,
+                hub_announcement_changed: false,
                 keys: [(SEAL.to_string(), KeyOutcome::Stored)]
                     .into_iter()
                     .collect(),

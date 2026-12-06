@@ -944,12 +944,17 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
 
   Once agreed, highest generation wins; on a tie, the lower `set_by`
   fingerprint wins. Equal generation and setter do not replace a choice.
-  A changed choice clears the previous pin. A pin is accepted only from the
+  A choice of a different hub clears the previous pin. A winning choice that
+  names the same hub (a higher generation, or a tie won by a lower `set_by`)
+  keeps the stored pin, because the pin belongs to that hub's server, which the
+  choice does not move. A pin is accepted only from the
   session of the computer named by the winning choice; forwarded pins, including
   a pin for a different hub, are ignored. An omitted pin withdraws a stored pin
   only when received from that hub computer's own session, with a choice naming
-  the same hub; a forwarded omission retains it. A changed choice or pin rotates computer
-  sessions, as a changed key record does. The hold needs no new hello field;
+  the same hub; a forwarded omission retains it. A change to the `hub` a
+  computer announces (its choice, or its own pin when it is the hub) rotates its
+  computer sessions, as a changed key record does. A pin learned for another
+  computer's hub is never announced, so its change rotates nothing. The hold needs no new hello field;
   older implementations that accept `hub` but predate the hold apply the
   generation and setter rules without waiting for agreement. A peer that
   predates `hub` ignores it under the
@@ -2344,6 +2349,7 @@ Numbered revisions are listed in order. Later amendments were named by the hello
 | r6.13 | Added leaf bridges under `leaf-bridge-v1` (§3.9): the `leaf_bridge` session kind and `bridge_id` hello field (§6), three frame types (§5.1), the bye code `fed_bridge_unavailable`, bridge limits (§10) and violations (§12). |
 | r6.14 | Added remote pairing (§3.10): the `remote-pair-v1` control frames, the ceremony and status Noise purposes, closed headers (§5.1), refusal codes (§8.5), limits (§10) and violations (§12), leaving the §3.8 wire unchanged. |
 | r6.15 | Scaled the fed-frame assembly budget with the frame's declared length, to `max(60 s, L / 32 KiB/s)` (§9, §10). A fixed 60 s ended any 16 MiB frame on a link slower than about 2.2 Mbit/s as a protocol violation while it was still arriving. Frames up to 1.875 MiB keep the 60 s budget. |
+| r6.16 | Stated that a winning `hub` choice naming the same hub keeps the stored pin; only a choice of a different hub clears it (§6). No new wire vocabulary. |
 | `effects-v2` | Added list status queries and confirmed ranges to the effect ledger (§5.1, §8.8). |
 | `share-v2` | Added share framing and the v2 share-session budgets (§3.7, §8.10, §10, §14e), leaving the share-v1 wire and vectors unchanged. |
 | `on-behalf-v1` | Added agent claims on calls (§8.11). |

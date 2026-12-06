@@ -119,8 +119,43 @@ struct BridgeState {
     /// `leaf-bridge-v1`, used to send `bridge_request`.
     ordinary: HashMap<PublicKey, SessionHandle>,
     /// Cancelled when a peer is unpaired, removed or withdrawn, ending every
-    /// bridge to it.
-    stops: HashMap<PublicKey, CancellationToken>,
+    /// bridge to it. An entry lives only while a bridge to the peer holds it.
+    stops: HashMap<PublicKey, StopEntry>,
+    /// Tells a replaced stop entry from the one a [`StopHold`] took, so a
+    /// bridge ending after `close_peer` never releases a newer entry.
+    next_stop_id: u64,
+}
+
+/// One peer's stop token and how many bridges hold it.
+struct StopEntry {
+    token: CancellationToken,
+    id: u64,
+    holders: usize,
+}
+
+/// A bridge's hold on its peer's stop token. Dropping the last hold removes
+/// the entry, so peers that are gone leave nothing behind.
+struct StopHold {
+    bridges: Arc<LeafBridges>,
+    peer: PublicKey,
+    id: u64,
+}
+
+impl Drop for StopHold {
+    fn drop(&mut self) {
+        let mut state = self.bridges.lock();
+        let Some(entry) = state
+            .stops
+            .get_mut(&self.peer)
+            .filter(|entry| entry.id == self.id)
+        else {
+            return;
+        };
+        entry.holders -= 1;
+        if entry.holders == 0 {
+            state.stops.remove(&self.peer);
+        }
+    }
 }
 
 /// Process-wide leaf bridge bookkeeping, shared by every peer.
@@ -298,20 +333,41 @@ impl LeafBridges {
         self.lock().pending.len()
     }
 
-    fn stop_token(&self, peer: PublicKey) -> CancellationToken {
-        self.lock().stops.entry(peer).or_default().clone()
+    /// The peer's stop token, and a hold that keeps its entry for as long as
+    /// the bridge that took it runs.
+    fn stop_token(self: &Arc<Self>, peer: PublicKey) -> (CancellationToken, StopHold) {
+        let mut state = self.lock();
+        state.next_stop_id += 1;
+        let fresh = state.next_stop_id;
+        let entry = state.stops.entry(peer).or_insert_with(|| StopEntry {
+            token: CancellationToken::new(),
+            id: fresh,
+            holders: 0,
+        });
+        entry.holders += 1;
+        let hold = StopHold {
+            bridges: Arc::clone(self),
+            peer,
+            id: entry.id,
+        };
+        (entry.token.clone(), hold)
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_stop_entry(&self, peer: PublicKey) -> bool {
+        self.lock().stops.contains_key(&peer)
     }
 
     /// End every bridge to `peer`: it was unpaired, removed or withdrawn.
     pub(super) fn close_peer(&self, peer: PublicKey) {
-        let token = {
+        let entry = {
             let mut state = self.lock();
             state.ordinary.remove(&peer);
             state.pending.retain(|_, pending| pending.peer != peer);
             state.stops.remove(&peer)
         };
-        if let Some(token) = token {
-            token.cancel();
+        if let Some(entry) = entry {
+            entry.token.cancel();
         }
     }
 
@@ -331,8 +387,10 @@ fn bridge_stop(
     let shutdown = shared.shutdown.clone();
     let tombstone = admission.tombstone_token();
     let membership = admission.membership_token();
-    let unpaired = shared.leaf_bridges.stop_token(peer);
+    let (unpaired, hold) = shared.leaf_bridges.stop_token(peer);
     async move {
+        // Owned by the future, so the peer's entry goes when the bridge ends.
+        let _hold = hold;
         tokio::select! {
             () = shutdown.cancelled() => {}
             () = tombstone.cancelled() => {}
@@ -879,6 +937,18 @@ impl RendezvousRuntime {
             .ok_or(LeafBridgeRefusal::Unsupported)?;
 
         let (stream, noise, reader) = self.dial_bridge(&peer, &admission, &session).await?;
+        let stop = bridge_stop(&shared, &admission, peer.public_key);
+        // Unpairing, revoking or withdrawing the hub while the dial ran found
+        // no stop token to cancel, because none was registered yet. Each of
+        // those publishes the change to the admission or the peer table before
+        // it closes the peer's bridges, so a check made after registration
+        // sees any change the registered token would miss.
+        if !paired_bridge_peer(&admission) || !self.bridge_peer_listed(peer.public_key, &admission)
+        {
+            // Dropping the transport ends the hub computer's side too, and
+            // dropping `stop` releases its hold on the peer's stop entry.
+            return Err(LeafBridgeRefusal::Unavailable);
+        }
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .map_err(|_| LeafBridgeRefusal::Unavailable)?;
@@ -886,7 +956,6 @@ impl RendezvousRuntime {
             .local_addr()
             .map_err(|_| LeafBridgeRefusal::Unavailable)?
             .port();
-        let stop = bridge_stop(&shared, &admission, peer.public_key);
         let bridge_id = mint_bridge_id();
         tokio::spawn(async move {
             tokio::pin!(stop);
@@ -917,6 +986,16 @@ impl RendezvousRuntime {
             .await;
         });
         Ok(port)
+    }
+
+    /// Whether `peer` is still in the peer table under `admission` and not
+    /// being withdrawn.
+    fn bridge_peer_listed(&self, peer: PublicKey, admission: &Arc<PeerAdmission>) -> bool {
+        self.peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&peer)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.admission, admission) && !entry.withdrawing)
     }
 
     /// The paired computer `fingerprint` names when it is this computer's

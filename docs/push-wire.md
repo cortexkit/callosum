@@ -2680,7 +2680,10 @@ later choices propagate normally.
 
 While this computer is hub, callosum queries the local ckbus module's management
 operation `ckbus.hub_identity_read {}` at start, on ckbus catalog changes and
-every 60 seconds while its pin is missing. If Callosum cannot read its stored
+while its pin is missing. After a ckbus registration change, or after this
+computer becomes the hub, a read that leaves the pin missing is retried after 1,
+2, 4, 8, 16 and 32 seconds, because ckbus may not have set up its hub yet;
+otherwise, and after those retries, a missing pin is read every 60 seconds. If Callosum cannot read its stored
 hub state, it retries that read after 60 seconds or sooner on a catalog change
 or hub update. The ckbus operation returns `{spki_sha256, leaf_port}`, the SHA-256 of the
 hub's TLS public key (its SubjectPublicKeyInfo) and the local port ckbus

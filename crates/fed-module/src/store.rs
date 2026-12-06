@@ -1729,7 +1729,12 @@ pub enum SessionFactsOutcome {
         /// What happened to each kind the hello announced. A kind the hello
         /// did not name is absent here and was left as stored.
         keys: BTreeMap<String, KeyOutcome>,
+        /// The stored hub row changed, which wakes the hub watch.
         hub_changed: bool,
+        /// The `hub` this computer announces in its own hellos changed, which
+        /// rotates its computer sessions. A pin change on a computer that is
+        /// not the hub changes the stored row but not the announcement.
+        hub_announcement_changed: bool,
     },
 }
 
