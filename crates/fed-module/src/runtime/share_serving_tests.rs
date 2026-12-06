@@ -1846,6 +1846,10 @@ async fn share_maintenance_drains_full_batches_and_wakes_at_peer_cap() {
     let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
     phone.ready().await;
     error(&phone.call(&share_id(108), "messages.send").await, "fed_busy", true);
+    // Draining a full peer's rows can outlast the test phone's keepalive
+    // window. Check that the peer can call again on a fresh session after the
+    // sweep, rather than expecting an idle connection to stay alive.
+    drop(phone);
     timeout(Duration::from_secs(30), async {
         loop {
             let rows: i64 = db().query_row("SELECT COUNT(*) FROM share_calls", [], |row| row.get(0)).unwrap();
@@ -1853,6 +1857,8 @@ async fn share_maintenance_drains_full_batches_and_wakes_at_peer_cap() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }).await.expect("the cap refusal should wake retention without waiting for the next tick");
+    let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
+    phone.ready().await;
     assert_eq!(phone.call(&share_id(109), "messages.send").await.body, b"answer");
     let boundary: i64 = db().query_row(
         "SELECT through_uuid_ms FROM share_prune_boundary WHERE peer_fp=?1",
