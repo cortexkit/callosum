@@ -407,6 +407,64 @@ impl Drop for ApplyingMarks<'_> {
     }
 }
 
+/// An idle claim the budget fit picked to end. It is marked ending when
+/// picked, under the same state lock hold, so no call is placed on it while
+/// its end is in flight. Dropping it settles the claim: an acknowledged end
+/// removes it. Any other outcome (the end failed, its reply was lost, or the
+/// reconcile was cancelled) may still have ended the scope, so the claim
+/// moves to `uncertain_claims`, where it stays budgeted and unusable until
+/// the uncertain-claim cleanup ends it.
+struct BudgetEnd<'a> {
+    scopes: &'a FederatedScopes,
+    key: (PublicKey, String),
+    reference: String,
+    epoch: u64,
+    record: ScopeRecord,
+    activity: Arc<ClaimActivity>,
+    acknowledged: bool,
+}
+
+impl<'a> BudgetEnd<'a> {
+    fn start(scopes: &'a FederatedScopes, key: (PublicKey, String), scope: &ClaimScope) -> Self {
+        scope.activity.ending.store(true, Ordering::SeqCst);
+        Self {
+            scopes,
+            key,
+            reference: scope.record.scope_ref.clone(),
+            epoch: scope.record.scope_epoch,
+            record: scope.record.clone(),
+            activity: Arc::clone(&scope.activity),
+            acknowledged: false,
+        }
+    }
+}
+
+impl Drop for BudgetEnd<'_> {
+    fn drop(&mut self) {
+        // A poisoned state refuses every later access, so the claim can no
+        // longer be used either way.
+        if let Ok(mut state) = crate::lock_poison::lock_or_refuse(&self.scopes.state) {
+            let owned = state
+                .claims
+                .get(&self.key)
+                .is_some_and(|scope| Arc::ptr_eq(&scope.activity, &self.activity));
+            // A claim no longer owned was retired, and its scope ended, by a
+            // roster change meanwhile.
+            if owned {
+                state.claims.remove(&self.key);
+                if !self.acknowledged {
+                    state
+                        .uncertain_claims
+                        .insert(self.key.clone(), self.record.clone());
+                }
+                state.revision += 1;
+                self.scopes.forget_ended_route_classes(&state);
+            }
+        }
+        self.scopes.route_changed.notify_waiters();
+    }
+}
+
 /// Route closes and a grace deadline that a caller waits for after it has
 /// released the scope state. The caller rechecks everything under the lock
 /// once the wait ends.
@@ -1080,10 +1138,10 @@ impl FederatedScopes {
         order: &tokio::sync::MutexGuard<'_, ()>,
         bases: &mut HashMap<PublicKey, BaseScope>,
     ) -> Result<(), String> {
-        enum Step {
+        enum Step<'a> {
             Done,
             Continue,
-            End((PublicKey, String), String, u64),
+            End(BudgetEnd<'a>),
         }
         let mut attempted = HashSet::new();
         loop {
@@ -1136,13 +1194,11 @@ impl FederatedScopes {
                             })
                             .is_ok()
                             && state.scope_drain(&reference).is_empty();
-                        match state
-                            .claims
-                            .get(&key)
-                            .filter(|_| drained)
-                            .map(|scope| scope.record.scope_epoch)
-                        {
-                            Some(epoch) => Step::End(key, reference, epoch),
+                        match state.claims.get(&key).filter(|_| drained) {
+                            // Mark the victim ending in the same lock hold that
+                            // found it idle, so no call is placed on it while its
+                            // end is in flight.
+                            Some(scope) => Step::End(BudgetEnd::start(self, key, scope)),
                             None => Step::Continue,
                         }
                     } else {
@@ -1161,19 +1217,16 @@ impl FederatedScopes {
             match step {
                 Step::Done => return Ok(()),
                 Step::Continue => {}
-                Step::End(key, reference, epoch) => {
-                    let planned = self.lock_state()?.revision;
+                Step::End(mut end) => {
                     let ended = self
-                        .apply_scopes_held(order, vec![], vec![ScopeEnd::new(&reference, epoch)])
+                        .apply_scopes_held(
+                            order,
+                            vec![],
+                            vec![ScopeEnd::new(&end.reference, end.epoch)],
+                        )
                         .await;
-                    if ended.is_ok_and(|reply| reply.end_results.len() == 1) {
-                        let mut state = self.lock_state()?;
-                        if state.revision == planned {
-                            state.claims.remove(&key);
-                            state.revision += 1;
-                            self.forget_ended_route_classes(&state);
-                        }
-                    }
+                    end.acknowledged = ended.is_ok_and(|reply| reply.end_results.len() == 1);
+                    drop(end);
                 }
             }
         }
