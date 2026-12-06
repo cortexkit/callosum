@@ -603,10 +603,34 @@ impl EnrollmentClient {
             ));
         }
         if let Some(saved) = self.pending().await? {
-            if saved.enrollment.enrollment_id == pending.enrollment.enrollment_id {
-                return Ok(true);
+            if saved.enrollment.enrollment_id != pending.enrollment.enrollment_id {
+                return Err(invalid("a different pending enrollment already exists"));
             }
-            return Err(invalid("a different pending enrollment already exists"));
+            // A retry of the same handover. Its bearer may since have been
+            // refreshed, so the saved copy is kept, but only if the retry
+            // describes the same enrollment and staged key.
+            if saved.enrollment.roster != pending.enrollment.roster
+                || saved.enrollment.account != pending.enrollment.account
+                || saved.enrollment.fingerprint != pending.enrollment.fingerprint
+                || saved.enrollment.machine != pending.enrollment.machine
+                || saved.push_seal_pubkey_hex != pending.push_seal_pubkey_hex
+            {
+                return Err(invalid(
+                    "a different enrollment is saved under this enrollment id",
+                ));
+            }
+            // Finish what a crash after the save may have left: the staged key's
+            // submission mark is cleared once a pending record owns the key.
+            if let Some(public) = saved.push_seal_pubkey_hex {
+                let store = self.store.clone();
+                self.storage(move || {
+                    store
+                        .clear_enrollment_submission(&public)
+                        .map_err(EnrollmentError::Store)
+                })
+                .await?;
+            }
+            return Ok(true);
         }
         match (self.push.clone(), pending.push_seal_pubkey_hex.clone()) {
             (Some(push), Some(public)) => {
@@ -882,7 +906,7 @@ impl EnrollmentClient {
                 Some(next) => pending_card(pending, next.as_secs(), errors).map(Poll::Waiting),
                 None => {
                     if let Some(reason) = terminal_poll_refusal_reason(&error) {
-                        self.delete_pending().await?;
+                        self.discard_pending(pending).await?;
                         return Err(EnrollmentError::Terminal {
                             reason,
                             message: error.to_string(),
@@ -902,21 +926,28 @@ impl EnrollmentClient {
         let retry = self
             .read_status(http, pending, "status changed enrollment identity")
             .await?;
+        // An ended enrollment discards its staged sealing key with the record;
+        // nothing can install it any more.
         if pending.enrollment.state == "cancelled" {
-            self.delete_pending().await?;
+            self.discard_pending(pending).await?;
             return Err(EnrollmentError::Terminal {
                 reason: TerminalReason::Cancelled,
                 message: "enrollment cancelled; this computer was not enrolled".into(),
             });
         }
         if let Some(detail) = &pending.enrollment.projection_failure {
-            self.delete_pending().await?;
+            self.discard_pending(pending).await?;
             return Err(EnrollmentError::Terminal {
                 reason: TerminalReason::Refused,
                 message: format!("enrollment refused: {detail}"),
             });
         }
-        if pending.enrollment.state == "active" && pending.enrollment.access_ready {
+        // A computer pair's view reports access ready only once both halves are
+        // in, the account machine half included, which another program collects.
+        // So this half collects as soon as it is active; the service answers 503
+        // `activation_pending` until it is installed, which retries as waiting.
+        let ready = pending.enrollment.access_ready || pending.enrollment.roster == "pair";
+        if pending.enrollment.state == "active" && ready {
             let active = self.possession(http, pending, "collect", "collect").await?;
             let EnrollmentSuccess::Active(active) = active else {
                 return Err(invalid(
