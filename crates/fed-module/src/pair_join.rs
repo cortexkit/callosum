@@ -28,8 +28,8 @@
 use std::sync::Arc;
 
 use cortexkit_fed_client::enrollment::{
-    EnrollmentError, EnrollmentOutcome, EnrollmentStore, PairJoinResult, PairJoinState,
-    PendingEnrollment, PushSealProvider, TerminalReason,
+    EnrollmentError, EnrollmentOutcome, EnrollmentStore, PairJoinState, PendingEnrollment,
+    PushSealProvider, TerminalReason,
 };
 use fed_core::rdv::{
     approval_wire::EnrollmentView,
@@ -364,7 +364,7 @@ async fn material(context: &Arc<Context>, params: MaterialParams) -> Result<Valu
         // Reuse the key a previous call staged, so every retry before the registration
         // offers the same material. Registrations already signed stay adoptable while the
         // machine key is the same one.
-        let attempt = match previous {
+        let (attempt, newly_staged, missing_stage) = match previous {
             Some(mut attempt)
                 if push
                     .find_staged(&attempt.push_seal_pubkey_hex)
@@ -375,25 +375,39 @@ async fn material(context: &Arc<Context>, params: MaterialParams) -> Result<Valu
                     attempt.machine_key_id = params.machine_key_id;
                     attempt.signed.clear();
                 }
-                attempt
+                (attempt, false, None)
             }
-            _ => {
-                let public = push.stage().map_err(unavailable)?.to_hex();
-                // Keep the staged key through any pruning until an enrollment record owns
-                // it, as a plain enrollment does before its registration request. `cancel`
-                // releases it if the join stops before that.
-                EnrollmentStore::mark_enrollment_submission(context.secrets.as_ref(), &public)
+            previous => {
+                // Only a key without an intent or an active/previous owner is
+                // abandoned. A vault write interrupted before publication has no intent.
+                let keep = context
+                    .secrets
+                    .uncertain_enrollment_keys()
                     .map_err(unavailable)?;
-                Attempt {
-                    machine_key_id: params.machine_key_id,
-                    push_seal_pubkey_hex: public,
-                    signed: Vec::new(),
-                }
+                push.prune_abandoned(&keep).map_err(unavailable)?;
+                let public = push.stage().map_err(unavailable)?.to_hex();
+                (
+                    Attempt {
+                        machine_key_id: params.machine_key_id,
+                        push_seal_pubkey_hex: public,
+                        signed: Vec::new(),
+                    },
+                    true,
+                    previous.map(|attempt| attempt.push_seal_pubkey_hex),
+                )
             }
         };
-        write_attempt(&context, Some(&attempt))?;
-        // A new join: what an earlier one ended with no longer answers `status`.
-        write_field::<PairJoinResult>(&context, RESULT_FIELD, None)?;
+        // The attempt and its reservation must become durable together, before
+        // the material can be returned. Clear any earlier result in that commit.
+        context
+            .secrets
+            .store()
+            .publish_join_material(
+                json!(attempt),
+                newly_staged.then_some(attempt.push_seal_pubkey_hex.as_str()),
+                missing_stage.as_deref(),
+            )
+            .map_err(unavailable)?;
         Ok(attempt.push_seal_pubkey_hex)
     })
     .await?;

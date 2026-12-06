@@ -173,6 +173,36 @@ impl FedStore {
         })
     }
 
+    pub(crate) fn publish_join_material(
+        &self,
+        attempt: serde_json::Value,
+        reserve: Option<&str>,
+        release: Option<&str>,
+    ) -> Result<(), StoreError> {
+        with_write_transaction(self, |tx| {
+            if let Some(public) = release {
+                tx.execute(
+                    "DELETE FROM fed_enrollment_seal_intent WHERE public_key_hex = ?1",
+                    [public],
+                )?;
+            }
+            if let Some(public) = reserve {
+                tx.execute(
+                    "INSERT INTO fed_enrollment_seal_intent (public_key_hex) VALUES (?1)
+                     ON CONFLICT (public_key_hex) DO NOTHING",
+                    [public],
+                )?;
+            }
+            write_fields(
+                tx,
+                &[
+                    (crate::pair_join::ATTEMPT_FIELD, attempt),
+                    (crate::pair_join::RESULT_FIELD, serde_json::Value::Null),
+                ],
+            )
+        })
+    }
+
     /// Import each old field independently. An existing store value is the
     /// authority, even when the credential file was copied from another backup.
     /// Return conflicting field names so startup can warn without logging values.

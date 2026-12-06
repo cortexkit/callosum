@@ -3054,6 +3054,32 @@ mod join_flow {
         );
     }
 
+    #[tokio::test]
+    async fn join_material_reclaims_unowned_seals_and_missing_reservations() {
+        use cortexkit_fed_client::enrollment::{EnrollmentStore, PushSealProvider};
+
+        let h = harness("http://127.0.0.1:9", Some(ed25519_hex(6)));
+        let source = &h.context.secrets;
+        let push = push(&h);
+        let stale = call(&h, MATERIAL, material_params()).await.unwrap();
+        let stale = stale["push_seal_pubkey_hex"].as_str().unwrap();
+        push.discard_staged(stale).unwrap();
+        let orphan = push.stage().unwrap().to_hex();
+        let unrelated = push.stage().unwrap().to_hex();
+        source
+            .mark_challenged_enrollment_submission(&unrelated, CHALLENGE)
+            .unwrap();
+
+        let current = call(&h, MATERIAL, material_params()).await.unwrap();
+        assert!(push.find_staged(&orphan).unwrap().is_none());
+        assert!(push.find_staged(&unrelated).unwrap().is_some());
+        let reserved = source.uncertain_enrollment_keys().unwrap();
+        assert!(!reserved.iter().any(|key| key == stale));
+        assert!(reserved
+            .iter()
+            .any(|key| key == current["push_seal_pubkey_hex"].as_str().unwrap()));
+    }
+
     /// Adopt takes only the name the proofs signed for.
     #[tokio::test]
     async fn adopt_refuses_a_registration_under_another_name() {
