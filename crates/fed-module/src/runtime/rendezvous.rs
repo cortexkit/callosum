@@ -4431,9 +4431,10 @@ impl RendezvousRuntime {
     /// only refuses longer.
     pub(crate) async fn reload_restore_holds(&self) {
         let store = Arc::clone(&self.shared.store);
-        let Ok(Ok(held)) =
-            run_blocking("restored device hold", move || store.trust_restore_unconfirmed_keys())
-                .await
+        let Ok(Ok(held)) = run_blocking("restored device hold", move || {
+            store.trust_restore_unconfirmed_keys()
+        })
+        .await
         else {
             return;
         };
