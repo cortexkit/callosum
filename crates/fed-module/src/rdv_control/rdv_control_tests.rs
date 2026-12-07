@@ -372,13 +372,14 @@ async fn mock_capabilities_server(
 
 async fn mock_device_update_server(
     status: u16,
-    response_body: &'static str,
+    response_body: &str,
 ) -> (String, tokio::task::JoinHandle<(String, serde_json::Value)>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
+    let response_body = response_body.to_owned();
     let task = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut bytes = Vec::new();
@@ -460,6 +461,166 @@ async fn call_rename(
         serde_json::json!({"params":{"name":name}}),
     )
     .await
+}
+
+async fn rename_ops_sample(
+    id: &str,
+    name: &str,
+    context: Arc<crate::secret_ops::Context>,
+    caller: &Principal,
+) -> Value {
+    use serde_json::json;
+    use subc_client_rs::HandlerOutcome;
+
+    let request = json!({"method": crate::RENAME_OPERATION, "params": {"name": name}});
+    let result = crate::secret_ops::handle(
+        Some(context),
+        request["method"].as_str().unwrap(),
+        Some(caller),
+        request.clone(),
+    )
+    .await;
+    let outcome = match result {
+        HandlerOutcome::Response(body) => {
+            json!({"reply": serde_json::from_slice::<Value>(&body).unwrap()})
+        }
+        HandlerOutcome::Error { code, message } => {
+            json!({"error": {"code": code, "message": message}})
+        }
+        HandlerOutcome::ErrorWithDetail {
+            code,
+            message,
+            detail,
+        } => {
+            json!({"error": {"code": code, "message": message, "detail": detail}})
+        }
+        other => panic!("{id}: unexpected rename outcome: {other:?}"),
+    };
+    let caller = if matches!(caller, Principal::Direct) {
+        "direct"
+    } else {
+        "reserved"
+    };
+    json!({"id": id, "caller": caller, "request": request, "outcome": outcome})
+}
+
+async fn rename_ops_vector_bytes() -> String {
+    let fixture = crate::runtime::qr_pairing_tests::Fixture::new();
+    let cloud: Value = serde_json::from_str(include_str!(
+        "../../../../test-vectors/device-name-put-v1/name-put-replies.json"
+    ))
+    .unwrap();
+    let recorded_reply = |case: &str| {
+        cloud
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|exchange| exchange["name"] == case)
+            .unwrap()["response"]["body"]
+            .as_str()
+            .unwrap()
+    };
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let mut cases = Vec::new();
+    for (id, name, status, reply) in [
+        (
+            "success-plain",
+            " Studio desk ",
+            200,
+            recorded_reply("success"),
+        ),
+        (
+            "success-non-ascii",
+            "Renamed 🌿 computer",
+            200,
+            recorded_reply("success"),
+        ),
+        (
+            "cloud-bad-request",
+            "Studio desk",
+            400,
+            recorded_reply("target_device_member"),
+        ),
+        (
+            "cloud-sign-in-refused",
+            "Studio desk",
+            401,
+            recorded_reply("removed_device"),
+        ),
+        ("cloud-route-not-found", "Studio desk", 404, ""),
+        ("cloud-rate-limited", "Studio desk", 429, ""),
+        ("cloud-unavailable", "Studio desk", 503, ""),
+    ] {
+        let (url, request) = mock_device_update_server(status, reply).await;
+        let context = rename_context(&fixture, fixture.secrets.clone(), &url);
+        cases.push(rename_ops_sample(id, name, context, &Principal::Direct).await);
+        timeout(Duration::from_secs(30), request)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    // No listener is assigned TCP port 0. The connection failure keeps the
+    // URL in the production diagnostic constant across runs.
+    let url = "http://127.0.0.1:0";
+    let context = rename_context(&fixture, fixture.secrets.clone(), url);
+    let too_long = format!("{}a", "é".repeat(32));
+    for (id, name) in [
+        ("name-empty", ""),
+        ("name-too-long", too_long.as_str()),
+        ("name-control", "Studio\u{0085}desk"),
+        ("name-pipe", "Studio|desk"),
+        ("transport-unavailable", "Studio desk"),
+    ] {
+        cases.push(rename_ops_sample(id, name, context.clone(), &Principal::Direct).await);
+    }
+    let unsigned = crate::secret_source::SecretSource::for_test(
+        &fixture.dir.join("unsigned-vector.json"),
+        fixture.local.clone(),
+    )
+    .unwrap();
+    cases.push(
+        rename_ops_sample(
+            "no-account-sign-in",
+            "Studio desk",
+            rename_context(&fixture, unsigned, url),
+            &Principal::Direct,
+        )
+        .await,
+    );
+    let reserved = Principal::Reserved {
+        module_id: "prefrontal".into(),
+    };
+    cases.push(rename_ops_sample("caller-not-direct", "Studio desk", context, &reserved).await);
+
+    serde_json::to_string_pretty(&serde_json::json!({"cases": cases})).unwrap() + "\n"
+}
+
+#[tokio::test]
+#[ignore = "writes a new vector file at RENAME_OP_VECTOR_OUTPUT"]
+async fn generate_rename_ops_vectors() {
+    use std::io::Write;
+
+    let output = PathBuf::from(
+        std::env::var_os("RENAME_OP_VECTOR_OUTPUT").expect("set RENAME_OP_VECTOR_OUTPUT"),
+    );
+    let bytes = rename_ops_vector_bytes().await;
+    fs::create_dir_all(output.parent().unwrap()).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output)
+        .unwrap()
+        .write_all(bytes.as_bytes())
+        .unwrap();
+}
+
+#[tokio::test]
+async fn rename_ops_vectors_match_production() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/rename-ops-v1/ops.json");
+    let published = fs::read_to_string(path).unwrap();
+    assert_eq!(rename_ops_vector_bytes().await, published);
 }
 
 #[tokio::test]

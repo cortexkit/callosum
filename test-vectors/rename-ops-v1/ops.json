@@ -1,0 +1,232 @@
+{
+  "cases": [
+    {
+      "caller": "direct",
+      "id": "success-plain",
+      "outcome": {
+        "reply": {
+          "name": " Studio desk "
+        }
+      },
+      "request": {
+        "method": "callosum.rename",
+        "params": {
+          "name": " Studio desk "
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "id": "success-non-ascii",
+      "outcome": {
+        "reply": {
+          "name": "Renamed 🌿 computer"
+        }
+      },
+      "request": {
+        "method": "callosum.rename",
+        "params": {
+          "name": "Renamed 🌿 computer"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "id": "cloud-bad-request",
+      "outcome": {
+        "error": {
+          "code": "fed_rename_refused",
+          "detail": {
+            "cloud_error": "bad_request"
+          },
+          "message": "name request contains unknown or missing top-level fields"
+        }
+      },
+      "request": {
+        "method": "callosum.rename",
+        "params": {
+          "name": "Studio desk"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "id": "cloud-sign-in-refused",
+      "outcome": {
+        "error": {
+          "code": "fed_rename_not_signed_in",
+          "detail": {
+            "cloud_error": "revoked"
+          },
+          "message": "device token revoked"
+        }
+      },
+      "request": {
+        "method": "callosum.rename",
+        "params": {
+          "name": "Studio desk"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "id": "cloud-route-not-found",
+      "outcome": {
+        "error": {
+          "code": "fed_rename_refused",
+          "message": "the cloud doesn't support renaming yet"
+        }
+      },
+      "request": {
+        "method": "callosum.rename",
+        "params": {
+          "name": "Studio desk"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "id": "cloud-rate-limited",
+      "outcome": {
+        "error": {
+          "code": "fed_target_unavailable",
+          "message": "the cloud could not process the device rename (HTTP 429 Too Many Requests)"
+        }
+      },
+      "request": {
+        "method": "callosum.rename",
+        "params": {
+          "name": "Studio desk"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "id": "cloud-unavailable",
+      "outcome": {
+        "error": {
+          "code": "fed_target_unavailable",
+          "message": "the cloud could not process the device rename (HTTP 503 Service Unavailable)"
+        }
+      },
+      "request": {
+        "method": "callosum.rename",
+        "params": {
+          "name": "Studio desk"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "id": "name-empty",
+      "outcome": {
+        "error": {
+          "code": "fed_rename_refused",
+          "message": "device name must be 1 to 64 UTF-8 bytes with no control characters or |"
+        }
+      },
+      "request": {
+        "method": "callosum.rename",
+        "params": {
+          "name": ""
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "id": "name-too-long",
+      "outcome": {
+        "error": {
+          "code": "fed_rename_refused",
+          "message": "device name must be 1 to 64 UTF-8 bytes with no control characters or |"
+        }
+      },
+      "request": {
+        "method": "callosum.rename",
+        "params": {
+          "name": "ééééééééééééééééééééééééééééééééa"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "id": "name-control",
+      "outcome": {
+        "error": {
+          "code": "fed_rename_refused",
+          "message": "device name must be 1 to 64 UTF-8 bytes with no control characters or |"
+        }
+      },
+      "request": {
+        "method": "callosum.rename",
+        "params": {
+          "name": "Studiodesk"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "id": "name-pipe",
+      "outcome": {
+        "error": {
+          "code": "fed_rename_refused",
+          "message": "device name must be 1 to 64 UTF-8 bytes with no control characters or |"
+        }
+      },
+      "request": {
+        "method": "callosum.rename",
+        "params": {
+          "name": "Studio|desk"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "id": "transport-unavailable",
+      "outcome": {
+        "error": {
+          "code": "fed_target_unavailable",
+          "message": "device rename request failed: error sending request for url (http://127.0.0.1:0/v1/device/name)"
+        }
+      },
+      "request": {
+        "method": "callosum.rename",
+        "params": {
+          "name": "Studio desk"
+        }
+      }
+    },
+    {
+      "caller": "direct",
+      "id": "no-account-sign-in",
+      "outcome": {
+        "error": {
+          "code": "fed_rename_not_signed_in",
+          "message": "this computer is not signed in to an account"
+        }
+      },
+      "request": {
+        "method": "callosum.rename",
+        "params": {
+          "name": "Studio desk"
+        }
+      }
+    },
+    {
+      "caller": "reserved",
+      "id": "caller-not-direct",
+      "outcome": {
+        "error": {
+          "code": "fed_not_authorized",
+          "message": "device approvals require a direct caller"
+        }
+      },
+      "request": {
+        "method": "callosum.rename",
+        "params": {
+          "name": "Studio desk"
+        }
+      }
+    }
+  ]
+}

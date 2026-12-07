@@ -1415,6 +1415,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (device-name-put-v1 vectors)",
         "source_path": "test-vectors/device-name-put-v1/SHA256SUMS",
     },
+    "test-vectors/rename-ops-v1/README.md": {
+        "sha256": "0b267a36148a723a71bfdcf3f4a3de90ca185835bb9e927af179941dccbd2fe5",
+        "source_repo": "callosum (rename-ops-v1 vectors)",
+        "source_path": "test-vectors/rename-ops-v1/README.md",
+    },
+    "test-vectors/rename-ops-v1/SHA256SUMS": {
+        "sha256": "315f6fe71a1626767a0b1309e2ba157644503ca80e2a7751b74b814b5e738213",
+        "source_repo": "callosum (rename-ops-v1 vectors)",
+        "source_path": "test-vectors/rename-ops-v1/SHA256SUMS",
+    },
+    "test-vectors/rename-ops-v1/ops.json": {
+        "sha256": "8d81282efe738b18412cc565790478379f42ef7a91e3e3fe13e5eeadb46f53f6",
+        "source_repo": "callosum (production-generated rename-ops-v1 vectors)",
+        "source_path": "crates/fed-module/src/rdv_control/rdv_control_tests.rs",
+    },
     "test-vectors/paired-devices/cases.json": {
         "sha256": "9bf5afa89ce776252e8a0e7bbadefe83799bda111da97748dce6349414f30901",
         "source_repo": "callosum (production-generated paired-devices vectors)",
