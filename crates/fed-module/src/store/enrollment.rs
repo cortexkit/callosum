@@ -206,14 +206,42 @@ impl FedStore {
         })
     }
 
-    /// Import each old field independently. An existing store value is the
-    /// authority, even when the credential file was copied from another backup.
-    /// Return conflicting field names so startup can warn without logging values.
-    pub fn import_enrollment_fields(
+    /// Import the public parts of a legacy credential in one transaction.
+    /// Existing store values remain authoritative over a copied credential file.
+    pub(crate) fn import_legacy_credential(
         &self,
         fields: &[(String, serde_json::Value)],
+        tombstones: &[LocalTombstoneRecord],
     ) -> Result<Vec<String>, StoreError> {
-        with_write_transaction(self, |tx| {
+        if fields.is_empty() && tombstones.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut prepared: Vec<(&LocalTombstoneRecord, String, Option<u64>)> = Vec::new();
+        let mut seen: BTreeMap<_, usize> = BTreeMap::new();
+        for record in tombstones {
+            let supersession = super::rendezvous::validate_tombstone(record)
+                .map_err(|error| StoreError::Backend(error.to_string()))?;
+            let json = serde_json::to_string(record).map_err(|error| {
+                StoreError::Backend(format!("tombstone serialization: {error}"))
+            })?;
+            let key = (
+                record.x25519_pubkey_hex.as_str(),
+                record.generation.as_str(),
+            );
+            if let Some(previous) = seen.get(&key) {
+                if prepared[*previous].1 != json {
+                    return Err(StoreError::Backend(
+                        "legacy credential copies disagree on a tombstone generation".into(),
+                    ));
+                }
+            } else {
+                seen.insert(key, prepared.len());
+                prepared.push((record, json, supersession));
+            }
+        }
+
+        let created_ms = now_unix_ms();
+        let (conflicts, refusals, outbox, appended) = with_write_transaction(self, |tx| {
             let mut conflicts = Vec::new();
             for (name, value) in fields {
                 match read_field(tx, name)? {
@@ -227,8 +255,30 @@ impl FedStore {
                     }
                 }
             }
-            Ok(conflicts)
-        })
+            let mut outbox = false;
+            let mut appended = false;
+            let mut refusals = Vec::new();
+            for (record, json, supersession) in &prepared {
+                let ((outcome, added_outbox), inserted) =
+                    self.insert_tombstone_tx(tx, record, json, *supersession, created_ms)?;
+                outbox |= added_outbox;
+                appended |= inserted;
+                if let TombstoneAppend::Refused(refusal) = outcome {
+                    refusals.push(refusal);
+                }
+            }
+            Ok((conflicts, refusals, outbox, appended))
+        })?;
+        for refusal in refusals {
+            tracing::warn!(target: "store", ?refusal, "legacy tombstone replay refused; keeping the store's history");
+        }
+        if outbox {
+            self.management_signals.device_removed_changed();
+        }
+        if appended {
+            self.management_signals.pairing_changed();
+        }
+        Ok(conflicts)
     }
 }
 

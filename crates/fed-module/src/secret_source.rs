@@ -202,10 +202,6 @@ impl SecretSource {
     /// Copy public fields before stripping the old file. A crash between the
     /// store commit and the rewrite simply repeats this idempotent import.
     pub fn initialize_credential(&self, path: &Path) -> Result<(), String> {
-        self.initialize_credential_file(path, true)
-    }
-
-    fn initialize_credential_file(&self, path: &Path, strip: bool) -> Result<(), String> {
         let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
         state.path = Some(path.to_owned());
         state.pin_digest = None;
@@ -266,41 +262,14 @@ impl SecretSource {
                 fields.push(("account_id".into(), json!(account)));
             }
         }
-        let conflicts = self
-            .store
-            .import_enrollment_fields(&fields)
-            .map_err(|e| e.to_string())?;
-        for name in conflicts {
-            tracing::warn!(target: "secret-source", field = name, "credential file differs from public store state; keeping the store value");
-        }
-        if let Some(value) = document.get("tombstones") {
-            let tombstones: Vec<fed_core::rdv::LocalTombstoneRecord> =
-                serde_json::from_value(value.clone())
-                    .map_err(|error| format!("legacy tombstones: {error}"))?;
-            let before = self
-                .store
-                .enrollment_tombstones()
-                .map_err(|error| error.to_string())?
-                .len();
-            for (index, record) in tombstones.iter().enumerate() {
-                match self
-                    .store
-                    .rdv_append_tombstone_classified(record)
-                    .map_err(|error| error.to_string())?
-                {
-                    crate::store::TombstoneAppend::Stored => {}
-                    crate::store::TombstoneAppend::Refused(refusal) => {
-                        tracing::warn!(target: "secret-source", index, ?refusal, "legacy tombstone replay refused; keeping the store's history")
-                    }
-                }
-            }
-            let after = self
-                .store
-                .enrollment_tombstones()
-                .map_err(|error| error.to_string())?
-                .len();
-            tracing::info!(target: "secret-source", new_tombstones = after.saturating_sub(before), "replayed legacy credential tombstones into the store");
-        }
+        let tombstones: Vec<fed_core::rdv::LocalTombstoneRecord> = document
+            .get("tombstones")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|error| format!("legacy tombstones: {error}"))?
+            .unwrap_or_default();
+        self.import_legacy_public_state(&fields, &tombstones)?;
         let Some(token) = token else {
             state.token = Err(format!("device credential '{}' has no string device_token; repair it with ck callosum login", path.display()));
             return Ok(());
@@ -308,8 +277,23 @@ impl SecretSource {
         state.token = Ok(Some(token.to_owned()));
         // Join notices and acknowledgements already have authoritative store
         // tables. The unused legacy lists are deliberately discarded here.
-        if strip && document.as_object().is_some_and(|object| object.len() != 1) {
+        if document.as_object().is_some_and(|object| object.len() != 1) {
             files::write_token_record(path, token, None)?;
+        }
+        Ok(())
+    }
+
+    fn import_legacy_public_state(
+        &self,
+        fields: &[(String, Value)],
+        tombstones: &[fed_core::rdv::LocalTombstoneRecord],
+    ) -> Result<(), String> {
+        for name in self
+            .store
+            .import_legacy_credential(fields, tombstones)
+            .map_err(|error| error.to_string())?
+        {
+            tracing::warn!(target: "secret-source", field = name, "credential file differs from public store state; keeping the store value");
         }
         Ok(())
     }

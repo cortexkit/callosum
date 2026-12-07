@@ -1056,6 +1056,66 @@ fn vault_lost_renewal_reply_and_read_outage_reconciles_before_retry() {
 }
 
 #[test]
+fn vault_token_import_checks_all_copies_before_writing_public_state() {
+    let h = Harness::new();
+    h.identity_file();
+    let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("legacy", [7; 32]).pin();
+    let peer = DeviceKeypair::generate().unwrap().public().to_hex();
+    h.secret_file(&h.token, &serde_json::to_vec(&json!({
+        "device_token": "same-token", "account_signing_key": pin,
+        "tombstones": [{"x25519_pubkey_hex": peer, "enrollment_id": "old", "generation": "1", "issued_at_ms": "1"}]
+    })).unwrap());
+    let staged = h.root.join(".token.json.tmp-123-0123456789abcdef");
+    h.secret_file(
+        &staged,
+        br#"{"device_token":"same-token","tombstones":"not a list"}"#,
+    );
+
+    let Err(StartupError::Invalid(error)) = h.start() else {
+        panic!("a malformed staging document must refuse import")
+    };
+    assert!(error.contains("legacy tombstones"), "{error}");
+    assert_eq!(
+        h.store.enrollment_field("account_signing_key").unwrap(),
+        None
+    );
+    assert!(h.store.enrollment_tombstones().unwrap().is_empty());
+    assert!(matches!(h.vault.get(DEVICE_TOKEN), Err(VaultError::Absent)));
+    assert!(h.token.exists() && staged.exists());
+}
+
+#[test]
+fn vault_token_import_rolls_back_fields_and_earlier_tombstones_on_store_failure() {
+    let h = Harness::new();
+    h.identity_file();
+    let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("legacy", [7; 32]).pin();
+    let peer = DeviceKeypair::generate().unwrap().public().to_hex();
+    let conn = rusqlite::Connection::open(h.root.join("store.db")).unwrap();
+    conn.execute_batch("CREATE TRIGGER reject_second_tombstone BEFORE INSERT ON rdv_tombstones
+                        WHEN NEW.generation = '2' BEGIN SELECT RAISE(ABORT, 'second tombstone blocked'); END;")
+        .unwrap();
+    h.secret_file(&h.token, &serde_json::to_vec(&json!({
+        "device_token": "legacy-token", "account_signing_key": pin,
+        "tombstones": [
+            {"x25519_pubkey_hex": peer, "enrollment_id": "old", "generation": "1", "issued_at_ms": "1"},
+            {"x25519_pubkey_hex": peer, "enrollment_id": "old", "generation": "2", "issued_at_ms": "2"}
+        ]
+    })).unwrap());
+
+    let Err(StartupError::Invalid(error)) = h.start() else {
+        panic!("a storage failure must refuse import")
+    };
+    assert!(error.contains("second tombstone blocked"), "{error}");
+    assert_eq!(
+        h.store.enrollment_field("account_signing_key").unwrap(),
+        None
+    );
+    assert!(h.store.enrollment_tombstones().unwrap().is_empty());
+    assert!(matches!(h.vault.get(DEVICE_TOKEN), Err(VaultError::Absent)));
+    assert!(h.token.exists());
+}
+
+#[test]
 fn vault_token_staging_public_state_is_imported_before_verified_cleanup() {
     let h = Harness::new();
     h.identity_file();

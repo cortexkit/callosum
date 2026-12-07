@@ -1476,29 +1476,10 @@ impl FedStore {
                 "fault hook rejected rendezvous tombstone append".to_string(),
             ));
         }
-        if let Err(error) = record.generation.parse_u64() {
-            return Ok(TombstoneAppend::Refused(TombstoneRefusal::Invalid(
-                format!("tombstone generation is invalid: {error}"),
-            )));
-        }
-        let supersession_generation = match record
-            .supersession_generation
-            .as_ref()
-            .map(DecimalString::parse_u64)
-            .transpose()
-        {
+        let supersession_generation = match validate_tombstone(record) {
             Ok(generation) => generation,
-            Err(error) => {
-                return Ok(TombstoneAppend::Refused(TombstoneRefusal::Invalid(
-                    format!("tombstone supersession generation is invalid: {error}"),
-                )));
-            }
+            Err(error) => return Ok(TombstoneAppend::Refused(error)),
         };
-        if supersession_generation.is_some() && record.enrollment_id.is_empty() {
-            return Ok(TombstoneAppend::Refused(TombstoneRefusal::Invalid(
-                "supersession tombstone enrollment_id is empty".into(),
-            )));
-        }
         let record_json = serde_json::to_string(record)
             .map_err(|e| StoreError::Backend(format!("tombstone serialization: {e}")))?;
         // Fast path without a write transaction: an identical replay or a
@@ -2176,6 +2157,30 @@ fn bounded_relay_attempt_text(value: &str) -> String {
         end -= 1;
     }
     value[..end].to_string()
+}
+
+pub(super) fn validate_tombstone(
+    record: &LocalTombstoneRecord,
+) -> Result<Option<u64>, TombstoneRefusal> {
+    record.generation.parse_u64().map_err(|error| {
+        TombstoneRefusal::Invalid(format!("tombstone generation is invalid: {error}"))
+    })?;
+    let supersession = record
+        .supersession_generation
+        .as_ref()
+        .map(DecimalString::parse_u64)
+        .transpose()
+        .map_err(|error| {
+            TombstoneRefusal::Invalid(format!(
+                "tombstone supersession generation is invalid: {error}"
+            ))
+        })?;
+    if supersession.is_some() && record.enrollment_id.is_empty() {
+        return Err(TombstoneRefusal::Invalid(
+            "supersession tombstone enrollment_id is empty".into(),
+        ));
+    }
+    Ok(supersession)
 }
 
 fn record_generation_text(record: &LocalTombstoneRecord) -> Option<&str> {
