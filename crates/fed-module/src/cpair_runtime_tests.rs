@@ -1718,6 +1718,133 @@ async fn a_wrong_first_frame_releases_the_hold() {
     assert_eq!(row.owner, None);
 }
 
+/// Waits until `count` acceptor attempts have released their hold and
+/// finished publishing.
+async fn hold_lapses_settled(computer: &Computer, count: usize) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while computer
+            .hub
+            .test_hooks
+            .hold_lapses_settled
+            .load(Ordering::SeqCst)
+            < count
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// An attempt that lost its connection before `pair_commit` finishes its
+/// cleanup only after a second attempt already shows its code. The code
+/// stays on screen and the operator can still answer it.
+#[tokio::test]
+async fn a_late_hold_release_keeps_the_next_attempts_code() {
+    let (a, b) = pair().await;
+    let id = b.open(a.key()).id;
+    let first = ScriptedDialer::connect(&a.keypair, b.addr, b.key())
+        .await
+        .unwrap();
+    let (parked, saw_release) = tokio::sync::oneshot::channel();
+    let (continue_cleanup, resume) = std::sync::mpsc::channel::<()>();
+    *b.hub.test_hooks.window_end_read_park.lock().unwrap() = Some(Box::new(move || {
+        parked.send(()).unwrap();
+        resume.recv_timeout(Duration::from_secs(30)).unwrap();
+    }));
+    drop(first);
+    tokio::time::timeout(Duration::from_secs(30), saw_release)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(b.window(id).state, CpairState::Open);
+    let mut second = ScriptedDialer::connect(&a.keypair, b.addr, b.key())
+        .await
+        .unwrap();
+    let (nonce, machine_id) = ([0x05; 32], [0xaa; 16]);
+    second
+        .send(CpairFrame::Commit {
+            commit: commitment(&second.noise.handshake_hash(), &nonce, &machine_id),
+        })
+        .await;
+    assert!(matches!(
+        second.recv().await,
+        Some(CpairFrame::Nonce { .. })
+    ));
+    second.send(CpairFrame::Reveal { nonce, machine_id }).await;
+    let mut receiver = b.hub.watch(id).unwrap().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        receiver.wait_for(|state| matches!(state, WatchState::Code { .. })),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    continue_cleanup.send(()).unwrap();
+    hold_lapses_settled(&b, 1).await;
+    assert!(
+        matches!(b.status(id), WatchState::Code { .. }),
+        "{:?}",
+        b.status(id)
+    );
+    assert_eq!(b.window(id).state, CpairState::Consumed);
+    let slot = b
+        .hub
+        .take_answer_slot(id)
+        .expect("the code can be answered");
+    assert!(slot.answer(OperatorAnswer::NoMatch));
+    assert_eq!(
+        recv_terminal(&mut second).await,
+        CpairFrame::Confirm { matched: false }
+    );
+    assert_eq!(
+        recv_terminal(&mut second).await,
+        CpairFrame::Bye(ByeCode::Declined)
+    );
+}
+
+/// An attempt that lost its connection before `pair_commit` puts the watch
+/// back to waiting even when another handshake holds the window by then:
+/// that handshake has sent no message 2 and may never send one, so the
+/// watch must not stay at connecting for an attempt that no longer exists.
+#[tokio::test]
+async fn a_hold_release_waits_again_while_another_handshake_holds_the_window() {
+    let (a, b) = pair().await;
+    let id = b.open(a.key()).id;
+    let first = ScriptedDialer::connect(&a.keypair, b.addr, b.key())
+        .await
+        .unwrap();
+    let mut receiver = b.hub.watch(id).unwrap().unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        receiver.wait_for(|state| *state == WatchState::Connecting),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (parked, saw_release) = tokio::sync::oneshot::channel();
+    let (continue_cleanup, resume) = std::sync::mpsc::channel::<()>();
+    *b.hub.test_hooks.window_end_read_park.lock().unwrap() = Some(Box::new(move || {
+        parked.send(()).unwrap();
+        resume.recv_timeout(Duration::from_secs(30)).unwrap();
+    }));
+    drop(first);
+    tokio::time::timeout(Duration::from_secs(30), saw_release)
+        .await
+        .unwrap()
+        .unwrap();
+    // A second handshake takes the hold and then fails before message 2:
+    // its hold is never released here and only lapses by its deadline.
+    let held = b
+        .store
+        .cpair_hold(b.key(), a.key(), "failed-handshake", now_ms(), 60_000)
+        .unwrap();
+    assert_eq!(held.map(|row| row.state), Some(CpairState::Held));
+    continue_cleanup.send(()).unwrap();
+    hold_lapses_settled(&b, 1).await;
+    assert_eq!(b.status(id), WatchState::WaitingForDevice);
+}
+
 mod audit {
     include!("cpair_runtime_audit_tests.rs");
 }

@@ -172,6 +172,12 @@ struct LiveWindow {
     status: watch::Sender<WatchState>,
     cancel: CancellationToken,
     answer: StdMutex<Option<oneshot::Sender<OperatorAnswer>>>,
+    /// How many acceptor attempts have sent message 2 for this window. An
+    /// attempt that ends without owning the window may put the watchers
+    /// back to waiting only while it is still the latest one; a later
+    /// attempt's state must not be overwritten. The lock is held across
+    /// each update and the status publish that goes with it.
+    attempts: StdMutex<u64>,
 }
 
 /// Why `callosum.pairing_computer_open` refused.
@@ -273,6 +279,9 @@ pub(crate) struct TestHooks {
     /// Runs once, in place of nothing, just before the store read that
     /// publishes how a window ended, so a test can hold that read.
     pub(crate) window_end_read_park: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Acceptor attempts that released their hold without `pair_commit`
+    /// and have finished publishing.
+    pub(crate) hold_lapses_settled: std::sync::atomic::AtomicUsize,
 }
 
 impl CpairHub {
@@ -468,6 +477,7 @@ impl CpairHub {
             status,
             cancel,
             answer: StdMutex::new(None),
+            attempts: StdMutex::new(0),
         });
         self.live().insert(row.id, Arc::clone(&live));
         tracing::info!(target: "runtime",
@@ -573,6 +583,43 @@ impl CpairHub {
     async fn publish_end(self: &Arc<Self>, id: i64) {
         let ended = self.read_window_end(id).await;
         self.settle_end(id, ended);
+    }
+
+    /// An acceptor attempt sent message 2: count it and show it as
+    /// connecting. Returns the attempt's number, which it hands back to
+    /// [`Self::settle_hold_lapse`] if it ends without owning the window.
+    fn begin_attempt(&self, id: i64) -> u64 {
+        let Some(live) = self.live_window(id) else {
+            return 0;
+        };
+        let mut attempts = live.attempts.lock().unwrap_or_else(|p| p.into_inner());
+        *attempts += 1;
+        live.status.send_replace(WatchState::Connecting);
+        *attempts
+    }
+
+    /// An acceptor attempt numbered `attempt` released its hold without a
+    /// `pair_commit`. If the window ended, publish how; otherwise go back to
+    /// waiting, but only while no attempt owns the window and no later
+    /// attempt has sent message 2. A later attempt may already be showing
+    /// its code, and the operator's answer depends on that code staying on
+    /// screen.
+    fn settle_hold_lapse(&self, id: i64, attempt: u64, ended: Option<WindowRead>) {
+        let unowned = match &ended {
+            Some(Ok(Some(row))) if row.state.is_active() => {
+                matches!(row.state, CpairState::Open | CpairState::Held)
+            }
+            _ => return self.settle_end(id, ended),
+        };
+        if !unowned {
+            return;
+        }
+        if let Some(live) = self.live_window(id) {
+            let attempts = live.attempts.lock().unwrap_or_else(|p| p.into_inner());
+            if *attempts == attempt {
+                live.status.send_replace(WatchState::WaitingForDevice);
+            }
+        }
     }
 
     /// [`Self::publish_end`] from a window already read by
@@ -762,6 +809,8 @@ pub(crate) struct CpairAccepted {
     window: CpairWindow,
     hold_token: String,
     hold_deadline: Instant,
+    /// This attempt's number from [`CpairHub::begin_attempt`].
+    attempt: u64,
 }
 
 /// The §3.8 responder order for a message 1 that both §3.6 trials refused.
@@ -827,13 +876,14 @@ pub(crate) async fn try_accept<S: AsyncRead + AsyncWrite + Unpin>(
     match completed.send_message2(stream).await {
         Ok(noise) => {
             release.token = None;
-            hub.publish(window.id, WatchState::Connecting);
+            let attempt = hub.begin_attempt(window.id);
             Some((
                 noise,
                 CpairAccepted {
                     window,
                     hold_token: token,
                     hold_deadline: accepted_at + hub.hold_deadline(),
+                    attempt,
                 },
             ))
         }
@@ -881,6 +931,7 @@ pub(crate) async fn run_accepted<S: AsyncRead + AsyncWrite + Unpin + Send>(
         window: accepted.window,
         attempt: uuid::Uuid::new_v4().to_string(),
         hold: Some((accepted.hold_token, accepted.hold_deadline)),
+        acceptor_attempt: accepted.attempt,
     };
     run_session(hub, stream, noise, spec).await;
 }
@@ -893,6 +944,9 @@ pub(crate) struct SessionSpec {
     /// The acceptor's hold token and its 10 s deadline from accept; `None`
     /// for the dialer.
     pub hold: Option<(String, Instant)>,
+    /// The acceptor attempt's number from [`CpairHub::begin_attempt`]; 0
+    /// for the dialer.
+    pub acceptor_attempt: u64,
 }
 
 /// Whether an attempt took the window. Once one has, the dialer stops.
@@ -1041,6 +1095,7 @@ pub(crate) async fn run_session<S: AsyncRead + AsyncWrite + Unpin + Send>(
         id: spec.window.id,
         window: spec.window,
         attempt: spec.attempt,
+        acceptor_attempt: spec.acceptor_attempt,
         owned: false,
     };
     session.run(spec.hold).await;
@@ -1059,6 +1114,7 @@ struct Session<S> {
     id: i64,
     window: CpairWindow,
     attempt: String,
+    acceptor_attempt: u64,
     owned: bool,
 }
 
@@ -1328,7 +1384,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                 }
                 tracing::debug!(target: "runtime",
                     "computer pairing window {}: a hold lapsed without pair_commit; the window stays open", self.id);
-                self.hub.settle_end(self.id, ended);
+                self.hub
+                    .settle_hold_lapse(self.id, self.acceptor_attempt, ended);
+                #[cfg(test)]
+                self.hub
+                    .test_hooks
+                    .hold_lapses_settled
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 return;
             }
         };
@@ -1828,6 +1890,7 @@ async fn attempt(
         window: window.clone(),
         attempt: uuid::Uuid::new_v4().to_string(),
         hold: None,
+        acceptor_attempt: 0,
     };
     run_session(Arc::clone(hub), stream, noise, spec).await
 }
