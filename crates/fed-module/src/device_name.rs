@@ -1,6 +1,6 @@
 //! This computer's device-token-authenticated registry rename.
 
-use reqwest::{Response, StatusCode};
+use reqwest::{RequestBuilder, Response, StatusCode};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use subc_client_rs::HandlerOutcome;
@@ -14,6 +14,12 @@ pub(crate) const NOT_SIGNED_IN: &str = "fed_rename_not_signed_in";
 const UNAVAILABLE: &str = "fed_target_unavailable";
 const FAILED: &str = "fed_rename_failed";
 const MAX_ERROR_BYTES: usize = 8 * 1024;
+
+fn refused(reason: &str, message: impl Into<String>) -> ErrorBody {
+    let mut error = ErrorBody::new(REFUSED, message);
+    error.detail = Some(json!({"reason": reason}));
+    error
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,8 +44,8 @@ pub(crate) fn validate_name(name: &str) -> Result<(), ErrorBody> {
         || name.contains('|')
         || name.chars().any(char::is_control)
     {
-        return Err(ErrorBody::new(
-            REFUSED,
+        return Err(refused(
+            "invalid_name",
             "device name must be 1 to 64 UTF-8 bytes with no control characters or |",
         ));
     }
@@ -64,7 +70,7 @@ pub(crate) async fn handle(context: &Context, params: Value) -> HandlerOutcome {
 }
 
 async fn rename(context: &Context, params: Value) -> Result<String, ErrorBody> {
-    let Rename { name } = Rename::parse(params)?;
+    let rename = Rename::parse(params)?;
     let secrets = context.secrets.clone();
     let credential = crate::blocking::run_blocking("load device rename credential", move || {
         secrets.optional_authentication_credential()
@@ -78,18 +84,26 @@ async fn rename(context: &Context, params: Value) -> Result<String, ErrorBody> {
             "this computer is not signed in to an account",
         )
     })?;
-    put_name(&context.control_url, &credential.device_token, &name).await?;
-    Ok(name)
+    put_name(&context.control_url, &credential.device_token, &rename).await?;
+    Ok(rename.name)
 }
 
-async fn put_name(control_url: &str, device_token: &str, name: &str) -> Result<(), ErrorBody> {
+fn name_request(
+    control_url: &str,
+    device_token: &str,
+    rename: &Rename,
+) -> Result<RequestBuilder, ErrorBody> {
     let url = device_update_url(control_url, "/v1/device/name")
         .map_err(|error| ErrorBody::new(FAILED, error))?;
-    let response = device_update_client()
+    Ok(device_update_client()
         .map_err(|error| ErrorBody::new(UNAVAILABLE, error.to_string()))?
         .put(url)
         .bearer_auth(device_token)
-        .json(&json!({"name": name}))
+        .json(&json!({"name": rename.name})))
+}
+
+async fn put_name(control_url: &str, device_token: &str, rename: &Rename) -> Result<(), ErrorBody> {
+    let response = name_request(control_url, device_token, rename)?
         .send()
         .await
         .map_err(|error| {
@@ -98,12 +112,18 @@ async fn put_name(control_url: &str, device_token: &str, name: &str) -> Result<(
                 format!("device rename request failed: {error}"),
             )
         })?;
-    let status = response.status();
+    name_reply(response.status(), read_refusal_body(response)).await
+}
+
+async fn name_reply(
+    status: StatusCode,
+    body: impl std::future::Future<Output = Option<Vec<u8>>>,
+) -> Result<(), ErrorBody> {
     let (code, fallback) = match status {
         status if status.is_success() => return Ok(()),
         StatusCode::NOT_FOUND => {
-            return Err(ErrorBody::new(
-                REFUSED,
+            return Err(refused(
+                "cloud_unsupported",
                 "the cloud doesn't support renaming yet",
             ))
         }
@@ -118,14 +138,22 @@ async fn put_name(control_url: &str, device_token: &str, name: &str) -> Result<(
         }
         _ => (FAILED, "unexpected response to the device rename"),
     };
-    Err(cloud_refusal(response).await.map_or_else(
-        || ErrorBody::new(code, format!("{fallback} (HTTP {status})")),
-        |refusal| {
-            let mut error = ErrorBody::new(code, refusal.message);
-            error.detail = Some(json!({"cloud_error": refusal.error}));
-            error
-        },
-    ))
+    let refusal = body
+        .await
+        .and_then(|body| serde_json::from_slice::<CloudRefusal>(&body).ok());
+    let (message, cloud_error) = refusal.map_or_else(
+        || (format!("{fallback} (HTTP {status})"), None),
+        |refusal| (refusal.message, Some(refusal.error)),
+    );
+    let mut error = if code == REFUSED {
+        refused("cloud_refused", message)
+    } else {
+        ErrorBody::new(code, message)
+    };
+    if let Some(cloud_error) = cloud_error {
+        error.detail.get_or_insert_with(|| json!({}))["cloud_error"] = json!(cloud_error);
+    }
+    Err(error)
 }
 
 #[derive(Deserialize)]
@@ -134,7 +162,7 @@ struct CloudRefusal {
     message: String,
 }
 
-async fn cloud_refusal(mut response: Response) -> Option<CloudRefusal> {
+async fn read_refusal_body(mut response: Response) -> Option<Vec<u8>> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.ok()? {
         if body.len() + chunk.len() > MAX_ERROR_BYTES {
@@ -142,12 +170,158 @@ async fn cloud_refusal(mut response: Response) -> Option<CloudRefusal> {
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body).ok()
+    Some(body)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    #[derive(Deserialize)]
+    struct RecordedExchange {
+        name: String,
+        request: RecordedRequest,
+        response: RecordedResponse,
+    }
+
+    #[derive(Deserialize)]
+    struct RecordedRequest {
+        method: String,
+        path: String,
+        headers: RecordedRequestHeaders,
+        body_base64: String,
+    }
+
+    #[derive(Deserialize)]
+    struct RecordedRequestHeaders {
+        #[serde(rename = "content-type")]
+        content_type: String,
+        authorization: String,
+    }
+
+    #[derive(Deserialize)]
+    struct RecordedResponse {
+        status: u16,
+        body: String,
+    }
+
+    #[tokio::test]
+    async fn rename_matches_pinned_cloud_name_put_requests_and_replies() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let exchanges: Vec<RecordedExchange> = serde_json::from_str(include_str!(
+            "../../../test-vectors/device-name-put-v1/name-put-replies.json"
+        ))
+        .unwrap();
+
+        for RecordedExchange {
+            name,
+            request,
+            response,
+        } in exchanges
+        {
+            let body = STANDARD.decode(&request.body_base64).unwrap();
+            let params = serde_json::from_slice::<Value>(&body);
+            let (status, error_code) = match name.as_str() {
+                "success"
+                | "same_name"
+                | "human_account_token"
+                | "expired_device_token"
+                | "removed_device" => {
+                    let rename = Rename::parse(params.unwrap())
+                        .unwrap_or_else(|error| panic!("{name} rejected a valid name: {error:?}"));
+                    let token = request
+                        .headers
+                        .authorization
+                        .strip_prefix("Bearer ")
+                        .unwrap();
+                    let built = name_request("wss://registry.example/v1/ws", token, &rename)
+                        .unwrap()
+                        .build()
+                        .unwrap();
+                    assert_eq!(built.method().as_str(), request.method, "{name}");
+                    assert_eq!(built.url().path(), request.path, "{name}");
+                    assert_eq!(
+                        built.headers()["content-type"].to_str().unwrap(),
+                        request.headers.content_type,
+                        "{name}"
+                    );
+                    assert!(
+                        built.headers()["authorization"].to_str().unwrap()
+                            == request.headers.authorization,
+                        "{name}: bearer differs"
+                    );
+                    assert_eq!(
+                        built.body().and_then(reqwest::Body::as_bytes),
+                        Some(body.as_slice()),
+                        "{name}"
+                    );
+                    if matches!(name.as_str(), "success" | "same_name") {
+                        (200, None)
+                    } else {
+                        (401, Some("fed_rename_not_signed_in"))
+                    }
+                }
+                "empty" | "too_long" | "control" | "pipe" => {
+                    let Err(error) = Rename::parse(params.unwrap()) else {
+                        panic!("{name} passed local validation before the request builder");
+                    };
+                    assert_eq!(error.code, "fed_rename_refused", "{name}");
+                    assert_eq!(
+                        error.detail,
+                        Some(json!({"reason":"invalid_name"})),
+                        "{name}"
+                    );
+                    (400, Some("fed_rename_refused"))
+                }
+                "surrogate" | "malformed_json" => {
+                    assert!(params.is_err(), "{name} decoded as JSON");
+                    (400, Some("fed_rename_refused"))
+                }
+                "duplicate_member" => {
+                    // The client generates one `name` member. Decode directly
+                    // into that shape so a Value cannot hide the duplicate.
+                    assert!(serde_json::from_slice::<Rename>(&body).is_err());
+                    (400, Some("fed_rename_refused"))
+                }
+                "target_device_member" => {
+                    assert!(
+                        matches!(Rename::parse(params.unwrap()), Err(error) if error.code == "fed_bad_request")
+                    );
+                    (400, Some("fed_rename_refused"))
+                }
+                _ => panic!("unclassified cloud exchange: {name}"),
+            };
+
+            assert_eq!(response.status, status, "{name}");
+            let status = StatusCode::from_u16(response.status).unwrap();
+            let reply = name_reply(
+                status,
+                std::future::ready(Some(response.body.as_bytes().to_vec())),
+            )
+            .await;
+            match error_code {
+                None => reply.unwrap_or_else(|error| panic!("{name}: {error:?}")),
+                Some(code) => {
+                    let error = reply.expect_err(&name);
+                    assert_eq!(error.code, code, "{name}");
+                    assert_eq!(crate::cli::join_step_exit_for(&error.code), 3, "{name}");
+                    let recorded: Value = serde_json::from_str(&response.body).unwrap();
+                    if let Some(message) = recorded["message"].as_str() {
+                        assert_eq!(error.message, message, "{name}");
+                        let detail = if status == StatusCode::BAD_REQUEST {
+                            json!({"reason":"cloud_refused", "cloud_error": recorded["error"]})
+                        } else {
+                            json!({"cloud_error": recorded["error"]})
+                        };
+                        assert_eq!(error.detail, Some(detail), "{name}");
+                    } else {
+                        assert!(error.message.contains(&status.to_string()), "{name}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn rename_checks_join_name_grammar_in_utf8_bytes() {
@@ -166,6 +340,7 @@ mod tests {
                 panic!("accepted name {bad:?}");
             };
             assert_eq!(error.code, REFUSED);
+            assert_eq!(error.detail, Some(json!({"reason":"invalid_name"})));
         }
     }
 

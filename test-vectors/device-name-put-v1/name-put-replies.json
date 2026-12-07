@@ -1,0 +1,249 @@
+[
+  {
+    "name": "success",
+    "request": {
+      "method": "PUT",
+      "path": "/v1/device/name",
+      "headers": {
+        "content-type": "application/json",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDUxIiwiZXhwaXJlc19hdF9tcyI6IjE4MDAwODY0MDAwMDAiLCJ0b2tlbl9pZCI6Im5hbWUtcHV0LXZlY3Rvci10b2tlbiIsInRva2VuX3ZlcnNpb24iOiIxIiwieDI1NTE5X3B1YmtleV9oZXgiOiI3YjBkNDdkOTM0MjdmODMxMTE2MDc4MWM3YzczM2ZkODlmODg5NzBhZWY0OTBkOGFhMGVlMTlhNGNiOGExYjE0In0.UT5PGS80MFoaYCXJtSbNlBxdu8mMwTAqDbLkeREs7ks"
+      },
+      "body_base64": "eyJuYW1lIjoiUmVuYW1lZCDwn4y/IGNvbXB1dGVyIn0="
+    },
+    "response": {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":true}"
+    }
+  },
+  {
+    "name": "same_name",
+    "request": {
+      "method": "PUT",
+      "path": "/v1/device/name",
+      "headers": {
+        "content-type": "application/json",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDUxIiwiZXhwaXJlc19hdF9tcyI6IjE4MDAwODY0MDAwMDAiLCJ0b2tlbl9pZCI6Im5hbWUtcHV0LXZlY3Rvci10b2tlbiIsInRva2VuX3ZlcnNpb24iOiIxIiwieDI1NTE5X3B1YmtleV9oZXgiOiI3YjBkNDdkOTM0MjdmODMxMTE2MDc4MWM3YzczM2ZkODlmODg5NzBhZWY0OTBkOGFhMGVlMTlhNGNiOGExYjE0In0.UT5PGS80MFoaYCXJtSbNlBxdu8mMwTAqDbLkeREs7ks"
+      },
+      "body_base64": "eyJuYW1lIjoiUmVuYW1lZCDwn4y/IGNvbXB1dGVyIn0="
+    },
+    "response": {
+      "status": 200,
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": "{\"ok\":true}"
+    }
+  },
+  {
+    "name": "empty",
+    "request": {
+      "method": "PUT",
+      "path": "/v1/device/name",
+      "headers": {
+        "content-type": "application/json",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDUxIiwiZXhwaXJlc19hdF9tcyI6IjE4MDAwODY0MDAwMDAiLCJ0b2tlbl9pZCI6Im5hbWUtcHV0LXZlY3Rvci10b2tlbiIsInRva2VuX3ZlcnNpb24iOiIxIiwieDI1NTE5X3B1YmtleV9oZXgiOiI3YjBkNDdkOTM0MjdmODMxMTE2MDc4MWM3YzczM2ZkODlmODg5NzBhZWY0OTBkOGFhMGVlMTlhNGNiOGExYjE0In0.UT5PGS80MFoaYCXJtSbNlBxdu8mMwTAqDbLkeREs7ks"
+      },
+      "body_base64": "eyJuYW1lIjoiIn0="
+    },
+    "response": {
+      "status": 400,
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"bad_request\",\"message\":\"name must be 1 to 64 UTF-8 bytes with no controls, surrogates, or pipe characters\"}"
+    }
+  },
+  {
+    "name": "too_long",
+    "request": {
+      "method": "PUT",
+      "path": "/v1/device/name",
+      "headers": {
+        "content-type": "application/json",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDUxIiwiZXhwaXJlc19hdF9tcyI6IjE4MDAwODY0MDAwMDAiLCJ0b2tlbl9pZCI6Im5hbWUtcHV0LXZlY3Rvci10b2tlbiIsInRva2VuX3ZlcnNpb24iOiIxIiwieDI1NTE5X3B1YmtleV9oZXgiOiI3YjBkNDdkOTM0MjdmODMxMTE2MDc4MWM3YzczM2ZkODlmODg5NzBhZWY0OTBkOGFhMGVlMTlhNGNiOGExYjE0In0.UT5PGS80MFoaYCXJtSbNlBxdu8mMwTAqDbLkeREs7ks"
+      },
+      "body_base64": "eyJuYW1lIjoiw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpw6nDqcOpIn0="
+    },
+    "response": {
+      "status": 400,
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"bad_request\",\"message\":\"name must be 1 to 64 UTF-8 bytes with no controls, surrogates, or pipe characters\"}"
+    }
+  },
+  {
+    "name": "control",
+    "request": {
+      "method": "PUT",
+      "path": "/v1/device/name",
+      "headers": {
+        "content-type": "application/json",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDUxIiwiZXhwaXJlc19hdF9tcyI6IjE4MDAwODY0MDAwMDAiLCJ0b2tlbl9pZCI6Im5hbWUtcHV0LXZlY3Rvci10b2tlbiIsInRva2VuX3ZlcnNpb24iOiIxIiwieDI1NTE5X3B1YmtleV9oZXgiOiI3YjBkNDdkOTM0MjdmODMxMTE2MDc4MWM3YzczM2ZkODlmODg5NzBhZWY0OTBkOGFhMGVlMTlhNGNiOGExYjE0In0.UT5PGS80MFoaYCXJtSbNlBxdu8mMwTAqDbLkeREs7ks"
+      },
+      "body_base64": "eyJuYW1lIjoiY29tcHV0ZXLChSJ9"
+    },
+    "response": {
+      "status": 400,
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"bad_request\",\"message\":\"name must be 1 to 64 UTF-8 bytes with no controls, surrogates, or pipe characters\"}"
+    }
+  },
+  {
+    "name": "surrogate",
+    "request": {
+      "method": "PUT",
+      "path": "/v1/device/name",
+      "headers": {
+        "content-type": "application/json",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDUxIiwiZXhwaXJlc19hdF9tcyI6IjE4MDAwODY0MDAwMDAiLCJ0b2tlbl9pZCI6Im5hbWUtcHV0LXZlY3Rvci10b2tlbiIsInRva2VuX3ZlcnNpb24iOiIxIiwieDI1NTE5X3B1YmtleV9oZXgiOiI3YjBkNDdkOTM0MjdmODMxMTE2MDc4MWM3YzczM2ZkODlmODg5NzBhZWY0OTBkOGFhMGVlMTlhNGNiOGExYjE0In0.UT5PGS80MFoaYCXJtSbNlBxdu8mMwTAqDbLkeREs7ks"
+      },
+      "body_base64": "eyJuYW1lIjoiY29tcHV0ZXJcdWQ4MDAifQ=="
+    },
+    "response": {
+      "status": 400,
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"bad_request\",\"message\":\"only lowercase \\\\u00XX control escapes are allowed\"}"
+    }
+  },
+  {
+    "name": "pipe",
+    "request": {
+      "method": "PUT",
+      "path": "/v1/device/name",
+      "headers": {
+        "content-type": "application/json",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDUxIiwiZXhwaXJlc19hdF9tcyI6IjE4MDAwODY0MDAwMDAiLCJ0b2tlbl9pZCI6Im5hbWUtcHV0LXZlY3Rvci10b2tlbiIsInRva2VuX3ZlcnNpb24iOiIxIiwieDI1NTE5X3B1YmtleV9oZXgiOiI3YjBkNDdkOTM0MjdmODMxMTE2MDc4MWM3YzczM2ZkODlmODg5NzBhZWY0OTBkOGFhMGVlMTlhNGNiOGExYjE0In0.UT5PGS80MFoaYCXJtSbNlBxdu8mMwTAqDbLkeREs7ks"
+      },
+      "body_base64": "eyJuYW1lIjoib25lfHR3byJ9"
+    },
+    "response": {
+      "status": 400,
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"bad_request\",\"message\":\"name must be 1 to 64 UTF-8 bytes with no controls, surrogates, or pipe characters\"}"
+    }
+  },
+  {
+    "name": "malformed_json",
+    "request": {
+      "method": "PUT",
+      "path": "/v1/device/name",
+      "headers": {
+        "content-type": "application/json",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDUxIiwiZXhwaXJlc19hdF9tcyI6IjE4MDAwODY0MDAwMDAiLCJ0b2tlbl9pZCI6Im5hbWUtcHV0LXZlY3Rvci10b2tlbiIsInRva2VuX3ZlcnNpb24iOiIxIiwieDI1NTE5X3B1YmtleV9oZXgiOiI3YjBkNDdkOTM0MjdmODMxMTE2MDc4MWM3YzczM2ZkODlmODg5NzBhZWY0OTBkOGFhMGVlMTlhNGNiOGExYjE0In0.UT5PGS80MFoaYCXJtSbNlBxdu8mMwTAqDbLkeREs7ks"
+      },
+      "body_base64": "eyJuYW1lIjo="
+    },
+    "response": {
+      "status": 400,
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"bad_request\",\"message\":\"unexpected token\"}"
+    }
+  },
+  {
+    "name": "duplicate_member",
+    "request": {
+      "method": "PUT",
+      "path": "/v1/device/name",
+      "headers": {
+        "content-type": "application/json",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDUxIiwiZXhwaXJlc19hdF9tcyI6IjE4MDAwODY0MDAwMDAiLCJ0b2tlbl9pZCI6Im5hbWUtcHV0LXZlY3Rvci10b2tlbiIsInRva2VuX3ZlcnNpb24iOiIxIiwieDI1NTE5X3B1YmtleV9oZXgiOiI3YjBkNDdkOTM0MjdmODMxMTE2MDc4MWM3YzczM2ZkODlmODg5NzBhZWY0OTBkOGFhMGVlMTlhNGNiOGExYjE0In0.UT5PGS80MFoaYCXJtSbNlBxdu8mMwTAqDbLkeREs7ks"
+      },
+      "body_base64": "eyJuYW1lIjoiT25lIiwiblx1MDA2MW1lIjoiVHdvIn0="
+    },
+    "response": {
+      "status": 400,
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"bad_request\",\"message\":\"only lowercase \\\\u00XX control escapes are allowed\"}"
+    }
+  },
+  {
+    "name": "target_device_member",
+    "request": {
+      "method": "PUT",
+      "path": "/v1/device/name",
+      "headers": {
+        "content-type": "application/json",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDUxIiwiZXhwaXJlc19hdF9tcyI6IjE4MDAwODY0MDAwMDAiLCJ0b2tlbl9pZCI6Im5hbWUtcHV0LXZlY3Rvci10b2tlbiIsInRva2VuX3ZlcnNpb24iOiIxIiwieDI1NTE5X3B1YmtleV9oZXgiOiI3YjBkNDdkOTM0MjdmODMxMTE2MDc4MWM3YzczM2ZkODlmODg5NzBhZWY0OTBkOGFhMGVlMTlhNGNiOGExYjE0In0.UT5PGS80MFoaYCXJtSbNlBxdu8mMwTAqDbLkeREs7ks"
+      },
+      "body_base64": "eyJuYW1lIjoiT3RoZXIgbmFtZSIsIngyNTUxOV9wdWJrZXlfaGV4IjoiMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSJ9"
+    },
+    "response": {
+      "status": 400,
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"bad_request\",\"message\":\"name request contains unknown or missing top-level fields\"}"
+    }
+  },
+  {
+    "name": "human_account_token",
+    "request": {
+      "method": "PUT",
+      "path": "/v1/device/name",
+      "headers": {
+        "content-type": "application/json",
+        "authorization": "Bearer eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCIsImtpZCI6Im5hbWUtdmVjdG9yIn0.eyJhY2NvdW50X2lkIjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDUxIiwiaXNzIjoiaHR0cHM6Ly9hY2NvdW50LmNvcnRleGtpdC5pbyIsImF1ZCI6ImNvcnRleGtpdC1mZWQiLCJzdWIiOiIwMVYwMDAwMDAwMDAwMDAwMDAwMDAwMDAwNTEiLCJpYXQiOjE4MDAwMDAwMDAsImV4cCI6MTgwMDAwMDkwMCwianRpIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDUxIn0.GTZUvxvRRFCRCx41_J7qMaV_pGmSyUTzBhbnauQlxgor4eYbvbpCNWMKaJw1fv7vvnLGciY8rrBHE1IYhv70Aw"
+      },
+      "body_base64": "eyJuYW1lIjoiT3RoZXIgbmFtZSJ9"
+    },
+    "response": {
+      "status": 401,
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"auth_failed\",\"message\":\"invalid device token shape\"}"
+    }
+  },
+  {
+    "name": "expired_device_token",
+    "request": {
+      "method": "PUT",
+      "path": "/v1/device/name",
+      "headers": {
+        "content-type": "application/json",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDUxIiwiZXhwaXJlc19hdF9tcyI6IjE4MDAwODY0MDAwMDAiLCJ0b2tlbl9pZCI6Im5hbWUtcHV0LXZlY3Rvci10b2tlbiIsInRva2VuX3ZlcnNpb24iOiIxIiwieDI1NTE5X3B1YmtleV9oZXgiOiI3YjBkNDdkOTM0MjdmODMxMTE2MDc4MWM3YzczM2ZkODlmODg5NzBhZWY0OTBkOGFhMGVlMTlhNGNiOGExYjE0In0.UT5PGS80MFoaYCXJtSbNlBxdu8mMwTAqDbLkeREs7ks"
+      },
+      "body_base64": "eyJuYW1lIjoiT3RoZXIgbmFtZSJ9"
+    },
+    "response": {
+      "status": 401,
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"device_token_expired\"}"
+    }
+  },
+  {
+    "name": "removed_device",
+    "request": {
+      "method": "PUT",
+      "path": "/v1/device/name",
+      "headers": {
+        "content-type": "application/json",
+        "authorization": "Bearer eyJhY2NvdW50X2lkIjoiMDFWMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDUxIiwiZXhwaXJlc19hdF9tcyI6IjE4MDAwODY0MDAwMDAiLCJ0b2tlbl9pZCI6Im5hbWUtcHV0LXZlY3Rvci10b2tlbiIsInRva2VuX3ZlcnNpb24iOiIxIiwieDI1NTE5X3B1YmtleV9oZXgiOiI3YjBkNDdkOTM0MjdmODMxMTE2MDc4MWM3YzczM2ZkODlmODg5NzBhZWY0OTBkOGFhMGVlMTlhNGNiOGExYjE0In0.UT5PGS80MFoaYCXJtSbNlBxdu8mMwTAqDbLkeREs7ks"
+      },
+      "body_base64": "eyJuYW1lIjoiT3RoZXIgbmFtZSJ9"
+    },
+    "response": {
+      "status": 401,
+      "headers": {
+        "content-type": "application/json"
+      },
+      "body": "{\"error\":\"revoked\",\"message\":\"device token revoked\"}"
+    }
+  }
+]
