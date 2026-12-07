@@ -24,7 +24,10 @@ use fed_core::catalog::{
 use subc_client_rs::{
     CallError, CallOptions, CloseRouteOptions, ConsumerOptions, RouteHandle, SubcConsumer,
 };
-use subc_control::{CatalogEntry, ClientControlRequest, ClientControlResponse, NotReadyReason};
+use subc_control::{
+    CatalogEntry, ClientControlRequest, ClientControlResponse, NotReadyReason, RouteTargetPin,
+    ROUTE_OPEN_EXPECT_TARGET_CAPABILITY,
+};
 use subc_protocol::{
     manifest::{Concurrency, ExecutionMode, ManagementOperationKind, OperationGroup, ProviderRole},
     BindIdentity, Flags, Frame, FrameType, Priority, RouteTarget,
@@ -34,7 +37,7 @@ use tokio::{net::TcpStream, sync::Mutex, time::timeout};
 
 use crate::forwarder::{
     CallSurfaceKind, DispatchOutcome, HostRefusalCode, HostRefusalHint, HostRefusalReason,
-    LocalDispatch,
+    LocalDispatch, RelayTarget,
 };
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -187,6 +190,37 @@ pub struct LocalCatalog {
     pub phone_declarations: Arc<BTreeMap<String, ModulePhoneDeclaration>>,
     /// Catalog metadata used by local device access, not by the peer wire catalog.
     pub(crate) operation_metadata: BTreeMap<String, CatalogOperationMetadata>,
+}
+
+impl LocalCatalog {
+    /// Registration from the daemon entry that supplied the module's operation
+    /// kinds, even when that entry published no phone declarations.
+    pub(crate) fn target_pin(&self, module: &str) -> Option<RouteTargetPin> {
+        let registration = self.phone_declarations.get(module)?;
+        Some(RouteTargetPin {
+            incarnation: registration.incarnation.clone()?,
+            spawn: registration.spawn?,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_registrations(mut self) -> Self {
+        let declarations = Arc::make_mut(&mut self.phone_declarations);
+        for module in &self.modules {
+            declarations
+                .entry(module.module_id.clone())
+                .or_insert_with(|| ModulePhoneDeclaration {
+                    operations: Default::default(),
+                    module_name: module.module_id.clone(),
+                    management_descriptions: Default::default(),
+                    incarnation: Some("scripted-daemon".into()),
+                    spawn: Some(self.generation),
+                    effective_digest: None,
+                    unread: false,
+                });
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1448,6 +1482,7 @@ pub struct PeerDispatch {
 
 /// The shared consumer connection behind every [`PeerDispatch`].
 pub struct ConsumerDispatchShared {
+    target_pins: std::sync::atomic::AtomicBool,
     pub(crate) catalog_refresh_requested: tokio::sync::Notify,
     pub(crate) remote_provider_registrations: crate::runtime::remote_providers::Registrations,
     pub(crate) federated_scopes:
@@ -1818,7 +1853,7 @@ fn is_route_ending_notice(op: &str) -> bool {
 
 /// One SDK managed route, as callosum keys the class it was opened with:
 /// the fields of the route's bind identity that vary per peer route
-/// (harness, session) plus its target and scope. This mirrors the SDK's own
+/// (harness, session) plus its target, scope and target pin. This mirrors the SDK's own
 /// managed-route key over the same route, which carries the same fields
 /// (plus the process-constant project root) but not the class.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1827,12 +1862,14 @@ pub(crate) struct RouteBuildClassKey {
     session: String,
     target: RouteTarget,
     scope: Option<subc_protocol::scope::ScopeSelector>,
+    target_pin: Option<RouteTargetPin>,
 }
 
 impl Hash for RouteBuildClassKey {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.harness.hash(state);
         self.session.hash(state);
+        self.target_pin.hash(state);
         std::mem::discriminant(&self.target).hash(state);
         match &self.target {
             RouteTarget::ToolProvider { module_id }
@@ -1864,12 +1901,14 @@ impl RouteBuildClassKey {
         target: &RouteTarget,
         identity: &BindIdentity,
         scope: Option<&subc_protocol::scope::ScopeSelector>,
+        target_pin: Option<&RouteTargetPin>,
     ) -> Self {
         Self {
             harness: identity.harness.clone(),
             session: identity.session.clone(),
             target: target.clone(),
             scope: scope.cloned(),
+            target_pin: target_pin.cloned(),
         }
     }
 
@@ -1878,6 +1917,7 @@ impl RouteBuildClassKey {
         surface: CallSurfaceKind,
         identity: &BindIdentity,
         scope: Option<&subc_protocol::scope::ScopeSelector>,
+        target_pin: Option<&RouteTargetPin>,
     ) -> Self {
         let target = match surface {
             CallSurfaceKind::Tool => RouteTarget::ToolProvider {
@@ -1887,7 +1927,7 @@ impl RouteBuildClassKey {
                 module_id: module.into(),
             },
         };
-        Self::new(&target, identity, scope)
+        Self::new(&target, identity, scope, target_pin)
     }
 
     pub(crate) fn matches_provider(
@@ -1926,6 +1966,7 @@ impl ConsumerDispatchShared {
         surface: CallSurfaceKind,
         identity: &BindIdentity,
         scope: Option<&subc_protocol::scope::ScopeSelector>,
+        target_pin: Option<&RouteTargetPin>,
     ) {
         let target = match surface {
             CallSurfaceKind::Tool => RouteTarget::ToolProvider {
@@ -1940,6 +1981,7 @@ impl ConsumerDispatchShared {
             target,
             identity.clone(),
             scope.cloned(),
+            target_pin.cloned(),
             None,
             CloseRegistration::Tracked,
         );
@@ -1960,6 +2002,7 @@ impl ConsumerDispatchShared {
         target: RouteTarget,
         identity: BindIdentity,
         scope: Option<subc_protocol::scope::ScopeSelector>,
+        target_pin: Option<RouteTargetPin>,
         previous: Option<Arc<RouteCloseTask>>,
         registration: CloseRegistration,
     ) {
@@ -1968,6 +2011,7 @@ impl ConsumerDispatchShared {
             target,
             identity,
             scope,
+            target_pin,
             previous,
             registration,
         );
@@ -1981,6 +2025,7 @@ impl ConsumerDispatchShared {
         target: RouteTarget,
         identity: BindIdentity,
         scope: Option<subc_protocol::scope::ScopeSelector>,
+        target_pin: Option<RouteTargetPin>,
         previous: Option<Arc<RouteCloseTask>>,
         registration: CloseRegistration,
     ) -> impl std::future::Future<Output = bool> + Send + 'static {
@@ -2014,6 +2059,7 @@ impl ConsumerDispatchShared {
                                 surface,
                                 &identity,
                                 scope.as_ref(),
+                                target_pin.as_ref(),
                                 Arc::clone(&tracked),
                             )
                             .await
@@ -2025,6 +2071,7 @@ impl ConsumerDispatchShared {
                                 surface,
                                 &identity,
                                 scope.as_ref(),
+                                target_pin.as_ref(),
                                 Arc::clone(&tracked),
                             )
                             .await
@@ -2041,16 +2088,17 @@ impl ConsumerDispatchShared {
                 let _ = pause.release.await;
             }
             if let Some(consumer) = consumer {
-                consumer
-                    .close_route(
-                        target,
-                        identity,
-                        CloseRouteOptions {
-                            scope,
-                            ..Default::default()
-                        },
-                    )
-                    .await;
+                let opts = CloseRouteOptions {
+                    scope,
+                    ..Default::default()
+                };
+                if let Some(pin) = target_pin {
+                    consumer
+                        .close_route_with_target_pin(target, identity, pin, opts)
+                        .await;
+                } else {
+                    consumer.close_route(target, identity, opts).await;
+                }
             }
             true
         }
@@ -2089,8 +2137,9 @@ impl ConsumerDispatchShared {
         target: &RouteTarget,
         identity: &BindIdentity,
         scope: Option<&subc_protocol::scope::ScopeSelector>,
+        target_pin: Option<&RouteTargetPin>,
     ) {
-        let key = RouteBuildClassKey::new(target, identity, scope);
+        let key = RouteBuildClassKey::new(target, identity, scope, target_pin);
         loop {
             let (closing, previous, start) = {
                 let mut classes = self
@@ -2129,6 +2178,7 @@ impl ConsumerDispatchShared {
                     target.clone(),
                     identity.clone(),
                     scope.cloned(),
+                    target_pin.cloned(),
                     previous,
                     CloseRegistration::Rebind,
                 );
@@ -2180,8 +2230,9 @@ impl ConsumerDispatchShared {
         target: &RouteTarget,
         identity: &BindIdentity,
         scope: Option<&subc_protocol::scope::ScopeSelector>,
+        target_pin: Option<&RouteTargetPin>,
     ) -> RouteBuildClassUse {
-        let key = RouteBuildClassKey::new(target, identity, scope);
+        let key = RouteBuildClassKey::new(target, identity, scope, target_pin);
         *self
             .route_build_class_users
             .lock()
@@ -2345,6 +2396,7 @@ impl ConsumerDispatchShared {
         let consumer =
             SubcConsumer::connect(connection_file_path, ConsumerOptions::default()).await?;
         Ok(Arc::new(Self {
+            target_pins: Default::default(),
             catalog_refresh_requested: tokio::sync::Notify::new(),
             consumer: Some(Arc::new(consumer)),
             remote_provider_registrations: Default::default(),
@@ -2356,6 +2408,34 @@ impl ConsumerDispatchShared {
             federated_scopes: Default::default(),
             consent_keys: Default::default(),
         }))
+    }
+
+    /// Probe before accepting calls. A daemon with no advertised pin support
+    /// must never receive a pinned open, even if its catalog carries a spawn.
+    pub async fn initialize_target_pins(&self, catalog: &CatalogClient) {
+        const CAPABILITY: &str = ROUTE_OPEN_EXPECT_TARGET_CAPABILITY;
+        let supported = match catalog
+            .server_capabilities_with_connector(CONTROL_TIMEOUT, catalog.connect())
+            .await
+        {
+            Ok(capabilities) if capabilities.iter().any(|cap| cap == CAPABILITY) => true,
+            Ok(_) => {
+                tracing::warn!(target: "subc", capability = CAPABILITY,
+                    "daemon does not advertise target pins; forwarding unary calls with a ledger and watch opens unpinned");
+                false
+            }
+            Err(error) => {
+                tracing::warn!(target: "subc", %error, capability = CAPABILITY,
+                    "could not confirm daemon target pin support; forwarding unary calls with a ledger and watch opens unpinned");
+                false
+            }
+        };
+        self.target_pins
+            .store(supported, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn supports_target_pins(&self) -> bool {
+        self.target_pins.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Install the service that answers phones' consent-key operations.
@@ -2441,8 +2521,14 @@ impl DispatchTestHooks {
 
 #[cfg(test)]
 impl ConsumerDispatchShared {
+    pub(crate) fn enable_scripted_target_pins(&self) {
+        self.target_pins
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     pub(crate) fn disconnected() -> Arc<Self> {
         Arc::new(Self {
+            target_pins: Default::default(),
             catalog_refresh_requested: tokio::sync::Notify::new(),
             consumer: None,
             remote_provider_registrations: Default::default(),
@@ -2761,34 +2847,63 @@ fn module_watch_end(closed: Result<(), CallError>) -> crate::subscription::Modul
 }
 
 impl ConsumerDispatchShared {
-    async fn open_declared_route(
+    #[allow(clippy::too_many_arguments)]
+    async fn open_forward_route(
         &self,
         consumer: &SubcConsumer,
         target: RouteTarget,
         identity: BindIdentity,
-        mut opts: CallOptions,
-        fence: &crate::runtime::DeclarationFence,
-    ) -> Result<RouteHandle, String> {
-        if !fence.permits_identity(&identity) {
-            return Err("the current peer identity does not match the declaration grant".into());
+        opts: CallOptions,
+        target_pin: Option<RouteTargetPin>,
+        fence: Option<&crate::runtime::DeclarationFence>,
+    ) -> Result<RouteHandle, (String, Option<HostRefusalHint>)> {
+        if fence.is_some_and(|fence| !fence.permits_identity(&identity)) {
+            return Err((
+                "the current peer identity does not match the declaration grant".into(),
+                None,
+            ));
         }
-        let opened = match opts.scope.take() {
-            Some(scope) => {
-                consumer
-                    .open_route_scoped(target, identity, scope, opts)
-                    .await
+        let opened = if let Some(pin) = target_pin {
+            consumer
+                .open_route_with_target_pin(target, identity, pin, opts)
+                .await
+        } else {
+            match opts.scope.clone() {
+                Some(scope) => {
+                    consumer
+                        .open_route_scoped(target, identity, scope, opts)
+                        .await
+                }
+                None => consumer.open_route(target, identity, opts).await,
             }
-            None => consumer.open_route(target, identity, opts).await,
         }
-        .map_err(|error| error.to_string())?;
-        if !consumer
-            .route_target(&opened)
-            .is_some_and(|target| fence.matches(&target))
-        {
+        .map_err(|error| {
+            self.observe_target_pin_refusal(&error);
+            let hint = error.route_open_refusal().and_then(host_refusal_hint);
+            (error.to_string(), hint)
+        })?;
+        if fence.is_some_and(|fence| {
+            !consumer
+                .route_target(&opened)
+                .is_some_and(|target| fence.matches(&target))
+        }) {
             self.catalog_refresh_requested.notify_one();
-            return Err("declared operation target changed; refreshing the catalog".into());
+            return Err((
+                "declared operation target changed; refreshing the catalog".into(),
+                None,
+            ));
         }
         Ok(opened)
+    }
+
+    fn observe_target_pin_refusal(&self, error: &CallError) {
+        use subc_client_rs::NotSentCause;
+        if matches!(error, CallError::NotSent(_))
+            && (error.code() == Some(subc_protocol::error_codes::TARGET_CHANGED)
+                || error.not_sent_cause() == Some(NotSentCause::RouteTargetPinUnsupported))
+        {
+            self.catalog_refresh_requested.notify_one();
+        }
     }
 
     /// Open a held subscription on a module's management surface for a
@@ -2800,6 +2915,7 @@ impl ConsumerDispatchShared {
         identity: BindIdentity,
         request: Vec<u8>,
         scope: Option<subc_protocol::scope::ScopeSelector>,
+        target_pin: Option<RouteTargetPin>,
         fence: Option<&crate::runtime::DeclarationFence>,
         cancelled: &tokio_util::sync::CancellationToken,
         timings: &mut PeerDispatchTimings,
@@ -2812,7 +2928,12 @@ impl ConsumerDispatchShared {
         let rebound = cancelled
             .run_until_cancelled(timings.measure(
                 PeerDispatchStage::Rebind,
-                self.rebind_route_for_build_class(&target, &identity, scope.as_ref()),
+                self.rebind_route_for_build_class(
+                    &target,
+                    &identity,
+                    scope.as_ref(),
+                    target_pin.as_ref(),
+                ),
             ))
             .await;
         if rebound.is_none() || cancelled.is_cancelled() {
@@ -2830,9 +2951,9 @@ impl ConsumerDispatchShared {
                     event_buffer: crate::subscription::MODULE_EVENT_BUFFER,
                     ..subc_client_rs::SubscribeOptions::default()
                 };
-                if let Some(fence) = fence {
+                if fence.is_some() || target_pin.is_some() {
                     let route = self
-                        .open_declared_route(
+                        .open_forward_route(
                             consumer,
                             target,
                             identity,
@@ -2841,9 +2962,11 @@ impl ConsumerDispatchShared {
                                 timeout: opts.route_open_timeout,
                                 ..CallOptions::default()
                             },
+                            target_pin,
                             fence,
                         )
-                        .await?;
+                        .await
+                        .map_err(|(reason, _)| reason)?;
                     consumer
                         .subscribe_route(&route, request, opts)
                         .await
@@ -2865,6 +2988,7 @@ impl ConsumerDispatchShared {
         module_id: &str,
         identity: BindIdentity,
         scope: Option<subc_protocol::scope::ScopeSelector>,
+        target_pin: Option<RouteTargetPin>,
     ) -> bool {
         let closing = self.new_close_task();
         self.spawn_route_close(
@@ -2874,6 +2998,7 @@ impl ConsumerDispatchShared {
             },
             identity,
             scope,
+            target_pin,
             None,
             CloseRegistration::Watch,
         );
@@ -3267,6 +3392,7 @@ fn allows_non_dispatch_proof(
             Some(
                 NotSentCause::RouteOpenRefused { .. }
                     | NotSentCause::RouteOpenAbandoned
+                    | NotSentCause::RouteTargetPinUnsupported
                     | NotSentCause::BeforeQueue
                     | NotSentCause::WriterCapacity
                     | NotSentCause::WriterRejected
@@ -3385,6 +3511,11 @@ impl Drop for PendingCancelGuard {
 
 #[async_trait::async_trait]
 impl LocalDispatch for PeerDispatch {
+    fn supports_target_pins(&self) -> bool {
+        self.inner.supports_target_pins()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_claim(
         &self,
         module: &str,
@@ -3393,6 +3524,7 @@ impl LocalDispatch for PeerDispatch {
         origin: Option<&serde_json::Value>,
         max_claims: usize,
         module_window: usize,
+        target_pin: Option<&RouteTargetPin>,
     ) -> Result<crate::forwarder::PreparedDispatch, &'static str> {
         if claim.is_none() && origin.is_none() {
             return Ok(crate::forwarder::PreparedDispatch::default());
@@ -3409,6 +3541,7 @@ impl LocalDispatch for PeerDispatch {
                         origin,
                         max_claims,
                         module_window,
+                        target_pin,
                     )
                     .await
             }
@@ -3539,6 +3672,8 @@ impl LocalDispatch for PeerDispatch {
             finish!(operations.serve(&name, &body).await);
         }
         let declaration_fence = prepared.declaration_fence.take();
+        let relay_target = prepared.relay_target.take();
+        let target_pin = relay_target.as_ref().and_then(RelayTarget::pin);
         let placed = prepared.provider_registration.is_some();
         let mut provider_registration = prepared.provider_registration.take();
         macro_rules! check_prepared_provider {
@@ -3588,9 +3723,12 @@ impl LocalDispatch for PeerDispatch {
             }
         };
         let _placement = prepared;
-        let _class_use =
-            self.inner
-                .use_route_build_class(&target, &identity, scope_selector.as_ref());
+        let _class_use = self.inner.use_route_build_class(
+            &target,
+            &identity,
+            scope_selector.as_ref(),
+            target_pin,
+        );
         // A verified session must not travel on a route bound without its
         // class, nor an unverified one on a verified route: close the cached
         // route when the class changed so the SDK reopens with this bind.
@@ -3602,6 +3740,7 @@ impl LocalDispatch for PeerDispatch {
                     &target,
                     &identity,
                     scope_selector.as_ref(),
+                    target_pin,
                 ),
             )
             .await;
@@ -3629,6 +3768,7 @@ impl LocalDispatch for PeerDispatch {
                         surface,
                         identity.clone(),
                         scope_selector.clone(),
+                        target_pin,
                         false,
                     ),
                 )
@@ -3646,6 +3786,7 @@ impl LocalDispatch for PeerDispatch {
                     &target,
                     &identity,
                     scope_selector.as_ref(),
+                    target_pin,
                 ),
             )
             .await;
@@ -3697,6 +3838,7 @@ impl LocalDispatch for PeerDispatch {
                             &target,
                             &identity,
                             opts.scope.as_ref(),
+                            target_pin,
                         ),
                     )
                     .await;
@@ -3720,6 +3862,7 @@ impl LocalDispatch for PeerDispatch {
                             surface,
                             identity.clone(),
                             opts.scope.clone(),
+                            target_pin,
                             false,
                         ),
                     )
@@ -3736,22 +3879,33 @@ impl LocalDispatch for PeerDispatch {
         // The handle stays findable for exactly as long as this call can still
         // be cancelled: the SDK sends nothing for a call whose reply future is
         // gone.
-        if let Some(fence) = declaration_fence {
+        if declaration_fence.is_some() || matches!(relay_target, Some(RelayTarget::Unpinned)) {
             let outcome = timings
                 .measure(PeerDispatchStage::Call, async {
                     let mut request_options = opts.clone();
                     request_options.scope = None;
                     let route = match self
                         .inner
-                        .open_declared_route(consumer, target, identity, opts, &fence)
+                        .open_forward_route(
+                            consumer,
+                            target,
+                            identity,
+                            opts,
+                            target_pin.cloned(),
+                            declaration_fence.as_ref(),
+                        )
                         .await
                     {
                         Ok(route) => route,
-                        Err(reason) => return DispatchOutcome::NotDispatched(reason, None),
+                        // Opening is separate from sending. There is no prior
+                        // request whose delivery this error could be hiding.
+                        Err((reason, hint)) => {
+                            return DispatchOutcome::NotDispatched(reason, hint);
+                        }
                     };
-                    // Send once on the checked route, even on a typed busy
-                    // refusal. `request_cancellable` would resend without
-                    // checking the grant again.
+                    // Send once on the checked route. A managed call could
+                    // resend without rechecking the declaration grant or, on
+                    // an older daemon, after an unproven refusal.
                     let management = surface == CallSurfaceKind::Management;
                     let (cancel, reply) = consumer.request_cancellable_with_reply(
                         &route,
@@ -3785,24 +3939,50 @@ impl LocalDispatch for PeerDispatch {
             // module receives exactly `body`, with FLAG_BINARY on the request.
             timings
                 .measure(PeerDispatchStage::Call, async {
-                    let (cancel, reply) = consumer.call_framed_cancellable_with_reply(
-                        target,
-                        identity,
-                        head,
-                        payload.to_vec(),
-                        opts,
-                    );
-                    let _pending = self.pending_cancels.register(effect, cancel);
-                    reply.await
+                    if let Some(pin) = target_pin {
+                        let (cancel, reply) = consumer
+                            .call_framed_cancellable_with_reply_with_target_pin(
+                                target,
+                                identity,
+                                pin.clone(),
+                                head,
+                                payload.to_vec(),
+                                opts,
+                            );
+                        let _pending = self.pending_cancels.register(effect, cancel);
+                        reply.await
+                    } else {
+                        let (cancel, reply) = consumer.call_framed_cancellable_with_reply(
+                            target,
+                            identity,
+                            head,
+                            payload.to_vec(),
+                            opts,
+                        );
+                        let _pending = self.pending_cancels.register(effect, cancel);
+                        reply.await
+                    }
                 })
                 .await
         } else {
             timings
                 .measure(PeerDispatchStage::Call, async {
-                    let (cancel, reply) =
-                        consumer.call_cancellable_with_reply(target, identity, body, opts);
-                    let _pending = self.pending_cancels.register(effect, cancel);
-                    reply.await
+                    if let Some(pin) = target_pin {
+                        let (cancel, reply) = consumer.call_cancellable_with_reply_with_target_pin(
+                            target,
+                            identity,
+                            pin.clone(),
+                            body,
+                            opts,
+                        );
+                        let _pending = self.pending_cancels.register(effect, cancel);
+                        reply.await
+                    } else {
+                        let (cancel, reply) =
+                            consumer.call_cancellable_with_reply(target, identity, body, opts);
+                        let _pending = self.pending_cancels.register(effect, cancel);
+                        reply.await
+                    }
                 })
                 .await
         };
@@ -3814,7 +3994,10 @@ impl LocalDispatch for PeerDispatch {
                     binary,
                 }
             }
-            Err(error) => classify_call_error(error),
+            Err(error) => {
+                self.inner.observe_target_pin_refusal(&error);
+                classify_call_error(error)
+            }
         };
         finish!(outcome)
     }
@@ -4105,6 +4288,7 @@ mod consumed_route_tests {
                     "quota",
                     identity,
                     b"{}".to_vec(),
+                    None,
                     None,
                     Some(&crate::runtime::DeclarationFence::scripted(audience)),
                     &tokio_util::sync::CancellationToken::new(),
@@ -4698,6 +4882,22 @@ pub(crate) mod scripted_daemon {
         start_with_version(label, false, "0.39.0").await
     }
 
+    pub(crate) async fn start_pin_capable(
+        label: &str,
+        accept_route_opens: bool,
+    ) -> (Arc<ConsumerDispatchShared>, ScriptedDaemon) {
+        start_with_pin_capability(label, accept_route_opens, true).await
+    }
+
+    pub(crate) async fn start_with_pin_capability(
+        label: &str,
+        accept_route_opens: bool,
+        target_pins: bool,
+    ) -> (Arc<ConsumerDispatchShared>, ScriptedDaemon) {
+        let version = if target_pins { "0.58.3" } else { "0.39.0" };
+        start_with_capabilities(label, accept_route_opens, version, Some(target_pins)).await
+    }
+
     async fn start_with_route_opens(
         label: &str,
         accept_route_opens: bool,
@@ -4710,6 +4910,15 @@ pub(crate) mod scripted_daemon {
         label: &str,
         accept_route_opens: bool,
         daemon_version: &str,
+    ) -> (Arc<ConsumerDispatchShared>, ScriptedDaemon) {
+        start_with_capabilities(label, accept_route_opens, daemon_version, None).await
+    }
+
+    async fn start_with_capabilities(
+        label: &str,
+        accept_route_opens: bool,
+        daemon_version: &str,
+        target_pins: Option<bool>,
     ) -> (Arc<ConsumerDispatchShared>, ScriptedDaemon) {
         static NEXT_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -4744,18 +4953,18 @@ pub(crate) mod scripted_daemon {
         let (send, mut outgoing) = mpsc::unbounded_channel::<Frame>();
         let replies = send.clone();
         tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            subc_transport::authenticate_server(
-                &mut stream,
-                &KEY,
-                &DAEMON_ID,
-                "test",
-                // A hang guard only: on a loaded build server the consumer's
-                // half of the handshake can take seconds to be scheduled.
-                Duration::from_secs(30),
-            )
-            .await
-            .unwrap();
+            let stream = authenticated(&listener).await;
+            if let Some(supported) = target_pins {
+                // Startup probes on a separate control connection; the SDK
+                // later queries capabilities for its own route writer.
+                tokio::spawn(async move {
+                    let mut probe = authenticated(&listener).await;
+                    let request = read_frame(&mut probe).await.unwrap().unwrap();
+                    let response =
+                        server_description(&request, supported).expect("startup server.describe");
+                    write_frame(&mut probe, &response).await.unwrap();
+                });
+            }
             let (mut reader, mut writer) = stream.into_split();
             tokio::spawn(async move {
                 while let Some(frame) = outgoing.recv().await {
@@ -4772,7 +4981,8 @@ pub(crate) mod scripted_daemon {
                     let _ = replies.send(pong);
                     continue;
                 }
-                if let Some(description) = server_description(&frame) {
+                if let Some(description) = server_description(&frame, target_pins.unwrap_or(false))
+                {
                     let _ = replies.send(description);
                     continue;
                 }
@@ -4803,6 +5013,11 @@ pub(crate) mod scripted_daemon {
         .await
         .expect("the scripted daemon connection does not hang")
         .expect("the consumer connects to the scripted daemon");
+        if target_pins.is_some() {
+            dispatch
+                .initialize_target_pins(&super::CatalogClient::new(&connection_path))
+                .await;
+        }
         (
             dispatch,
             ScriptedDaemon {
@@ -4813,8 +5028,24 @@ pub(crate) mod scripted_daemon {
         )
     }
 
+    async fn authenticated(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        subc_transport::authenticate_server(
+            &mut stream,
+            &KEY,
+            &DAEMON_ID,
+            "test",
+            // A hang guard only: on a loaded build server the consumer's
+            // half of the handshake can take seconds to be scheduled.
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        stream
+    }
+
     /// Answer the SDK's capability probe without exposing it as a module call.
-    fn server_description(request: &Frame) -> Option<Frame> {
+    fn server_description(request: &Frame, target_pins: bool) -> Option<Frame> {
         if request.header.channel != 0
             || request.header.ty != FrameType::Request
             || !matches!(
@@ -4824,12 +5055,15 @@ pub(crate) mod scripted_daemon {
         {
             return None;
         }
-        // The SDK probes before route.open. These stand-ins model a 0.39
-        // daemon, which describes itself but does not advertise close reasons.
+        // Model both pin-capable and legacy daemons without routing the SDK's
+        // capability probe through the test's module-request queue.
         let body = serde_json::to_vec(&ClientControlResponse::ServerDescribe {
             protocol_ver: subc_protocol::PROTOCOL_VERSION,
             subc_ops: vec!["server.describe".into(), "route.open".into()],
-            capabilities: Vec::new(),
+            capabilities: target_pins
+                .then(|| super::ROUTE_OPEN_EXPECT_TARGET_CAPABILITY.to_owned())
+                .into_iter()
+                .collect(),
             connected_clients: 1,
             counters: None,
             build_git_sha: None,
@@ -5307,6 +5541,7 @@ pub(crate) mod tests {
                 "subc-ended-watch-test",
                 own_key_bind_identity(),
                 b"{}".to_vec(),
+                None,
                 None,
                 None,
                 &tokio_util::sync::CancellationToken::new(),
@@ -6921,6 +7156,7 @@ mod scoped_route_tests {
                         b"{}".to_vec(),
                         scope,
                         None,
+                        None,
                         &tokio_util::sync::CancellationToken::new(),
                         &mut PeerDispatchTimings::new(),
                     )
@@ -6933,7 +7169,7 @@ mod scoped_route_tests {
         assert_ne!(channels[1], channels[2]);
         assert_ne!(channels[0], channels[2]);
         dispatch
-            .close_management_route("scoped-watch", identity.clone(), Some(first))
+            .close_management_route("scoped-watch", identity.clone(), Some(first), None)
             .await;
         assert_eq!(
             daemon.next_of(FrameType::Goodbye).await.header.channel,
@@ -6948,6 +7184,7 @@ mod scoped_route_tests {
                 },
                 &verified,
                 Some(&second),
+                None,
             )
             .await;
         assert_eq!(
@@ -6955,7 +7192,7 @@ mod scoped_route_tests {
             channels[1]
         );
         dispatch
-            .close_management_route("scoped-watch", identity, None)
+            .close_management_route("scoped-watch", identity, None, None)
             .await;
         assert_eq!(
             daemon.next_of(FrameType::Goodbye).await.header.channel,
@@ -6978,7 +7215,7 @@ mod missing_claim_scope_regression_tests {
         let dispatch = PeerDispatch::new(shared, BindIdentity::new("fed-computer:peer", "fed"))
             .with_federated_peer(peer);
         assert!(dispatch
-            .prepare_claim("stub", CallSurfaceKind::Tool, None, None, 64, 32)
+            .prepare_claim("stub", CallSurfaceKind::Tool, None, None, 64, 32, None)
             .await
             .is_ok());
         for claim in [
@@ -6988,7 +7225,15 @@ mod missing_claim_scope_regression_tests {
             serde_json::json!({"kind":"flow","flow_id":"digest","flow_version":1,"flow_install_id":"install","flow_code_hash":"a".repeat(64)}),
         ] {
             let result = dispatch
-                .prepare_claim("stub", CallSurfaceKind::Tool, Some(&claim), None, 64, 32)
+                .prepare_claim(
+                    "stub",
+                    CallSurfaceKind::Tool,
+                    Some(&claim),
+                    None,
+                    64,
+                    32,
+                    None,
+                )
                 .await;
             let code = match result {
                 Err(code) => code,

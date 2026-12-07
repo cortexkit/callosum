@@ -1122,6 +1122,10 @@ async fn run_module(
     health.attach_audit_store(&store);
 
     handler_state.set_startup_stage(Some(("catalog", "Waiting for the local module catalog")));
+    shared
+        .dispatch
+        .initialize_target_pins(&shared.catalog)
+        .await;
     seed_catalog_hub(&shared).await?;
     handler_state.set_startup_stage(Some(("listener", "Starting device connections")));
     // Phones' consent-key operations are answered by callosum itself, from

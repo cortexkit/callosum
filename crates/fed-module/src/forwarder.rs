@@ -33,6 +33,7 @@ use fed_core::{
 };
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
+use subc_control::RouteTargetPin;
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
@@ -465,6 +466,13 @@ impl serde::Serialize for HostRefusalReason {
 /// them on a separate watch route, and callosum originates none (§8.1).
 #[async_trait::async_trait]
 pub trait LocalDispatch: Send + Sync + 'static {
+    /// A daemon-backed implementation returning true must use the prepared
+    /// pin in every local open, including a reopen before a resend.
+    fn supports_target_pins(&self) -> bool {
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_claim(
         &self,
         _module: &str,
@@ -473,6 +481,7 @@ pub trait LocalDispatch: Send + Sync + 'static {
         _origin: Option<&Value>,
         _max_claims: usize,
         _module_window: usize,
+        _pin: Option<&RouteTargetPin>,
     ) -> Result<PreparedDispatch, &'static str> {
         Ok(PreparedDispatch::default())
     }
@@ -538,12 +547,35 @@ pub trait LocalDispatch: Send + Sync + 'static {
 pub struct PreparedDispatch {
     pub(crate) timings: Option<crate::subc::PeerDispatchTimings>,
     pub(crate) declaration_fence: Option<crate::runtime::DeclarationFence>,
+    /// Absent for in-process operations and callers outside the unary relay.
+    pub(crate) relay_target: Option<RelayTarget>,
     /// Outer absence means no claim or origin was placed. Inner absence means
     /// a claim or origin was placed while the target was absent from the catalog.
     pub(crate) provider_registration: Option<Option<crate::subc::FederatedProviderRegistration>>,
     pub(crate) selector: Option<subc_protocol::scope::ScopeSelector>,
     pub(crate) _lease: Option<Arc<dyn Send + Sync>>,
     pub(crate) _scope_guard: Option<Arc<InboundDispatchGuard>>,
+}
+
+#[derive(Clone)]
+pub(crate) enum RelayTarget {
+    Pinned(RouteTargetPin),
+    Unpinned,
+}
+
+impl RelayTarget {
+    pub(crate) fn pin(&self) -> Option<&RouteTargetPin> {
+        match self {
+            Self::Pinned(pin) => Some(pin),
+            Self::Unpinned => None,
+        }
+    }
+}
+
+struct CheckedCall {
+    surface: CallSurfaceKind,
+    canonical: CanonicalCall,
+    relay_target: Option<RelayTarget>,
 }
 
 /// Ledger admission decision for one inbound call (fed-wire §8.8).
@@ -1228,6 +1260,7 @@ fn test_constructor_catalog() -> crate::subc::LocalCatalog {
             ),
         ],
     }
+    .with_test_registrations()
 }
 
 /// A catalog stream holding [`test_constructor_catalog`], for tests that build
@@ -1893,7 +1926,6 @@ impl<D: LocalDispatch> Forwarder<D> {
             };
         }
         let call_meta = CallMeta::from(&call);
-        let ledgered = self.effects_v1 && matches!(call.mutating, Some(true));
         let decision = timings
             .measure(
                 PeerDispatchStage::Lookup,
@@ -1948,7 +1980,11 @@ impl<D: LocalDispatch> Forwarder<D> {
                     .wire(),
             );
         }
-        let (surface_kind, canonical) = match self.check_call(peer, &call) {
+        let CheckedCall {
+            surface: surface_kind,
+            canonical,
+            relay_target,
+        } = match self.check_call(peer, &call) {
             Ok(checked) => checked,
             Err(refusal) => {
                 return Some(
@@ -1965,6 +2001,13 @@ impl<D: LocalDispatch> Forwarder<D> {
                 );
             }
         };
+        // Keep the original declaration for replay identity; an unpinnable
+        // forwarded call still needs a durable serving record for this effect.
+        // It consumes the same quota and advances the same sequence fence as
+        // any other ledgered call, even if the origin declared it pure.
+        let ledgered = self.effects_v1
+            && (matches!(call.mutating, Some(true))
+                || matches!(relay_target, Some(RelayTarget::Unpinned)));
 
         let module_window = self
             .local_catalog_rx
@@ -2030,6 +2073,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                             call.origin.as_ref(),
                             peer.max_in_flight.min(64) as usize,
                             module_window,
+                            relay_target.as_ref().and_then(RelayTarget::pin),
                         ),
                     ),
                 )
@@ -2060,6 +2104,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             }
         };
         prepared._scope_guard = scope_guard;
+        prepared.relay_target = relay_target;
         prepared.declaration_fence = call
             .authority_snapshot
             .declaration_only_fence(peer, &call.module, surface_kind, &canonical.name)
@@ -2109,7 +2154,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         &self,
         peer: &Peer,
         call: &InboundCall,
-    ) -> Result<(CallSurfaceKind, CanonicalCall), PreAdmissionRefusal> {
+    ) -> Result<CheckedCall, PreAdmissionRefusal> {
         if matches!(call.mutating, Some(true)) && !self.effects_v1 {
             // fed-wire §8.8 scopes `mutating:true` to effects-v1 sessions; on
             // an older session this call shape violates the negotiated feature set.
@@ -2450,11 +2495,20 @@ impl<D: LocalDispatch> Forwarder<D> {
 
         let declared_pure =
             matches!(call.mutating, Some(false)) || (!self.effects_v1 && call.mutating.is_none());
-        // The asymmetry is deliberate and protocol-settled. Ledgering follows the
-        // caller's declaration, so a declared-mutating call against a now-pure
-        // surface remains safely over-ledgered; refusing that direction would only
-        // reduce availability. A declared-pure call against a current surface
-        // that requires ledgering has no durable caller intent and must not execute.
+        let relay_target = if consent_key_call || own_declared_operation_call || batch_offer {
+            None
+        } else {
+            Some(
+                catalog
+                    .filter(|_| self.dispatch.supports_target_pins())
+                    .and_then(|catalog| catalog.target_pin(&call.module))
+                    .map_or(RelayTarget::Unpinned, RelayTarget::Pinned),
+            )
+        };
+        // When the target can be pinned, keep the caller's mutation declaration
+        // even against a now-pure surface. A pure declaration against a
+        // ledgered surface lacks durable caller intent and must not execute on
+        // the pure path.
         let requires_ledger = if consent_key_call {
             crate::consent_key::is_mutating(&canonical.name)
         } else {
@@ -2483,7 +2537,17 @@ impl<D: LocalDispatch> Forwarder<D> {
                 ));
             }
         }
-        if declared_pure && requires_ledger {
+        let unpinned = matches!(relay_target, Some(RelayTarget::Unpinned));
+        // A legacy session has no durable mutation path. Refuse rather than
+        // risk retrying an unpinned call against a different kind of operation.
+        if unpinned && !self.effects_v1 {
+            return Err(PreAdmissionRefusal::new(
+                &canonical.name,
+                FED_TARGET_UNAVAILABLE,
+                "target module cannot be pinned on this session",
+            ));
+        }
+        if declared_pure && requires_ledger && !unpinned {
             return Err(PreAdmissionRefusal::new(
                 &canonical.name,
                 FED_MUTABILITY_STALE,
@@ -2491,7 +2555,11 @@ impl<D: LocalDispatch> Forwarder<D> {
             ));
         }
 
-        Ok((surface_kind, canonical))
+        Ok(CheckedCall {
+            surface: surface_kind,
+            canonical,
+            relay_target,
+        })
     }
 
     /// Admit a ledgered call durably, then start its dispatch. Returns the
@@ -4743,6 +4811,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl LocalDispatch for UnsupportedClaimDispatch {
+        #[allow(clippy::too_many_arguments)]
         async fn prepare_claim(
             &self,
             _: &str,
@@ -4751,6 +4820,7 @@ mod tests {
             _: Option<&Value>,
             _: usize,
             _: usize,
+            _: Option<&RouteTargetPin>,
         ) -> Result<PreparedDispatch, &'static str> {
             self.placements.fetch_add(1, Ordering::SeqCst);
             Err("fed_claim_unsupported")
@@ -5819,6 +5889,7 @@ mod tests {
                 management: None,
             }],
         }
+        .with_test_registrations()
     }
 
     fn management_catalog(generation: u64, kind: WireOpKind) -> LocalCatalog {
@@ -5846,6 +5917,7 @@ mod tests {
                 }),
             }],
         }
+        .with_test_registrations()
     }
 
     fn catalog_forwarder<D: LocalDispatch>(
@@ -9667,7 +9739,7 @@ mod tests {
     async fn route_closed_unary_dispatch_is_reported_at_its_callsite() {
         let mark = crate::rdv_control::install_test_logger();
         let (consumer, mut daemon) =
-            crate::subc::scripted_daemon::start("route-close-callsite").await;
+            crate::subc::scripted_daemon::start_pin_capable("route-close-callsite", true).await;
         consumer.spawn_control_push_logger();
         let identity = subc_protocol::BindIdentity::new(
             "fed".to_string(),
@@ -10219,6 +10291,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl LocalDispatch for BusyClaimPlacement {
+        #[allow(clippy::too_many_arguments)]
         async fn prepare_claim(
             &self,
             _module: &str,
@@ -10227,6 +10300,7 @@ mod tests {
             _origin: Option<&serde_json::Value>,
             _max_claims: usize,
             _module_window: usize,
+            _target_pin: Option<&RouteTargetPin>,
         ) -> Result<PreparedDispatch, &'static str> {
             self.preparations.fetch_add(1, Ordering::SeqCst);
             Err("fed_busy")
@@ -10311,6 +10385,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl LocalDispatch for ParkedClaimPlacement {
+        #[allow(clippy::too_many_arguments)]
         async fn prepare_claim(
             &self,
             _module: &str,
@@ -10319,6 +10394,7 @@ mod tests {
             _origin: Option<&serde_json::Value>,
             _max_claims: usize,
             _module_window: usize,
+            _target_pin: Option<&RouteTargetPin>,
         ) -> Result<PreparedDispatch, &'static str> {
             self.preparations.fetch_add(1, Ordering::SeqCst);
             std::future::pending().await
@@ -10348,6 +10424,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl LocalDispatch for RefusedPlacementGate {
+        #[allow(clippy::too_many_arguments)]
         async fn prepare_claim(
             &self,
             _module: &str,
@@ -10356,6 +10433,7 @@ mod tests {
             _origin: Option<&Value>,
             _max_claims: usize,
             _module_window: usize,
+            _target_pin: Option<&RouteTargetPin>,
         ) -> Result<PreparedDispatch, &'static str> {
             self.started.add_permits(1);
             self.release.acquire().await.unwrap().forget();

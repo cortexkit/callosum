@@ -264,6 +264,7 @@ async fn idle_watch_route_retains_each_scope_epoch_for_the_same_identity() {
     };
     let first = OpenedWatchRoute {
         identity: identity.clone(),
+        target_pin: None,
         scope: Some(ScopeSelector::new(
             owner.clone(),
             "fed-base:peer:pair",
@@ -272,6 +273,7 @@ async fn idle_watch_route_retains_each_scope_epoch_for_the_same_identity() {
     };
     let second = OpenedWatchRoute {
         identity,
+        target_pin: None,
         scope: Some(ScopeSelector::new(owner, "fed-base:peer:pair", Some(2))),
     };
     assert!(first != second, "a new epoch must have its own close key");

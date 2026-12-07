@@ -877,6 +877,7 @@
             .unwrap();
         let commits_before = harness.store.durable_transaction_commit_count();
         let (session, forwarder, retention, mut incoming) = serving_path(&mut harness);
+        session.shared.dispatch.enable_scripted_target_pins();
 
         session
             .on_frame(

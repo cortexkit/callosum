@@ -43,6 +43,7 @@ impl VaultPeer {
         let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
         let (session, events, dispatch, _link) =
             harness.peer_session_with_catalog_and_exposure(None, None, &exposure, catalog);
+        dispatch.enable_scripted_target_pins();
         let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
         entry.device_class = class;
         harness.admission.lock_state().roster_entry = Some(entry);

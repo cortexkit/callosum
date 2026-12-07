@@ -495,6 +495,10 @@ pub(crate) trait ModuleWatch: Send + 'static {
 /// The peer's watch routes to local modules.
 #[async_trait::async_trait]
 pub(crate) trait WatchRoutes: Send + Sync + 'static {
+    fn supports_target_pins(&self) -> bool {
+        false
+    }
+
     fn permits_module(&self, module: &str) -> bool {
         !fed_core::profile::CONSUMED_SERVICES.contains(&module)
     }
@@ -521,6 +525,7 @@ pub(crate) trait WatchRoutes: Send + Sync + 'static {
         request: Vec<u8>,
         device_class: Option<&'static str>,
         fence: Option<&crate::runtime::DeclarationFence>,
+        _target_pin: Option<subc_control::RouteTargetPin>,
         cancelled: &CancellationToken,
         _timings: &mut crate::subc::PeerDispatchTimings,
     ) -> Result<(Box<dyn ModuleWatch>, Option<&'static str>), String> {
@@ -573,6 +578,7 @@ impl ModuleWatch for BudgetedWatch {
 struct OpenedWatchRoute {
     identity: BindIdentity,
     scope: Option<subc_protocol::scope::ScopeSelector>,
+    target_pin: Option<subc_control::RouteTargetPin>,
 }
 
 impl PeerWatchRoutes {
@@ -627,6 +633,10 @@ impl PeerWatchRoutes {
 
 #[async_trait::async_trait]
 impl WatchRoutes for PeerWatchRoutes {
+    fn supports_target_pins(&self) -> bool {
+        self.dispatch.supports_target_pins()
+    }
+
     fn permits_module(&self, module: &str) -> bool {
         crate::subc::peer_route_permits_module(module, &(self.identity)())
     }
@@ -644,6 +654,7 @@ impl WatchRoutes for PeerWatchRoutes {
                 op,
                 request,
                 _device_class,
+                None,
                 None,
                 &CancellationToken::new(),
                 &mut timings,
@@ -666,6 +677,7 @@ impl WatchRoutes for PeerWatchRoutes {
         request: Vec<u8>,
         _device_class: Option<&'static str>,
         fence: Option<&crate::runtime::DeclarationFence>,
+        target_pin: Option<subc_control::RouteTargetPin>,
         cancelled: &CancellationToken,
         timings: &mut crate::subc::PeerDispatchTimings,
     ) -> Result<(Box<dyn ModuleWatch>, Option<&'static str>), String> {
@@ -682,7 +694,13 @@ impl WatchRoutes for PeerWatchRoutes {
         };
         let prepared = match (self.federated_peer, self.dispatch.federated_scopes.get()) {
             (Some(peer), Some(scopes)) => cancelled
-                .run_until_cancelled(scopes.prepare_watch(peer, module, identity.clone(), timings))
+                .run_until_cancelled(scopes.prepare_watch(
+                    peer,
+                    module,
+                    identity.clone(),
+                    target_pin.as_ref(),
+                    timings,
+                ))
                 .await
                 .ok_or(FED_CANCELLED)?
                 .map_err(str::to_owned)?,
@@ -694,6 +712,7 @@ impl WatchRoutes for PeerWatchRoutes {
             OpenedWatchRoute {
                 identity: identity.clone(),
                 scope: scope.clone(),
+                target_pin: target_pin.clone(),
             },
         );
         if cancelled.is_cancelled() {
@@ -701,7 +720,9 @@ impl WatchRoutes for PeerWatchRoutes {
         }
         let watch = self
             .dispatch
-            .subscribe_management(module, identity, request, scope, fence, cancelled, timings)
+            .subscribe_management(
+                module, identity, request, scope, target_pin, fence, cancelled, timings,
+            )
             .await?;
         Ok((
             Box::new(BudgetedWatch {
@@ -722,7 +743,12 @@ impl WatchRoutes for PeerWatchRoutes {
         for route in routes {
             let closed = self
                 .dispatch
-                .close_management_route(module, route.identity.clone(), route.scope.clone())
+                .close_management_route(
+                    module,
+                    route.identity.clone(),
+                    route.scope.clone(),
+                    route.target_pin.clone(),
+                )
                 .await;
             if !closed {
                 self.remember_route(module, route);
@@ -1142,6 +1168,7 @@ struct Admitted {
     request: Vec<u8>,
     slot: SubscriptionSlot,
     snapshot: DispatchAuthoritySnapshot,
+    target_pin: Option<subc_control::RouteTargetPin>,
 }
 
 struct PendingDispatch {
@@ -1149,6 +1176,7 @@ struct PendingDispatch {
     route_lock: Arc<RwLock<()>>,
     snapshot: DispatchAuthoritySnapshot,
     cancelled: CancellationToken,
+    target_pin: Option<subc_control::RouteTargetPin>,
 }
 
 /// Open subscriptions with notices waiting for a lane slot, in the order the
@@ -1352,6 +1380,7 @@ impl SubscriptionRelay {
             route_lock: Arc::clone(&admitted.slot.route_lock),
             snapshot: admitted.snapshot,
             cancelled: cancelled.clone(),
+            target_pin: admitted.target_pin,
         };
         entries.insert(
             id,
@@ -1491,8 +1520,9 @@ impl SubscriptionRelay {
         {
             return Err(FED_UNKNOWN_MODULE);
         }
-        let (concurrency, is_watch) = if own_watch || batch_watch {
-            (WireConcurrency::ModuleManaged, true)
+        let pin_required = !own_watch && !batch_watch && self.routes.supports_target_pins();
+        let (concurrency, is_watch, target_pin) = if own_watch || batch_watch {
+            (WireConcurrency::ModuleManaged, true, None)
         } else {
             let catalog = self.catalog.borrow();
             let Some(Ok(catalog)) = catalog.as_ref() else {
@@ -1516,7 +1546,11 @@ impl SubscriptionRelay {
             else {
                 return Err(FED_TARGET_UNAVAILABLE);
             };
-            (local.management_concurrency, local.is_watch_operation(op))
+            (
+                local.management_concurrency,
+                local.is_watch_operation(op),
+                pin_required.then(|| catalog.target_pin(module)).flatten(),
+            )
         };
         if snapshot.exposure_indeterminate && !batch_watch {
             return Err(FED_TARGET_UNAVAILABLE);
@@ -1531,6 +1565,11 @@ impl SubscriptionRelay {
         }
         if !is_watch {
             return Err(FED_NOT_EXPOSED);
+        }
+        // A watch has no effect ledger. Keep unpinned watches working on an
+        // older daemon, but never open an unpinnable target on a capable one.
+        if pin_required && target_pin.is_none() {
+            return Err(FED_TARGET_UNAVAILABLE);
         }
         // One held watch would take a serial module's only route credit.
         if concurrency == WireConcurrency::Serial {
@@ -1564,6 +1603,7 @@ impl SubscriptionRelay {
             request,
             slot,
             snapshot,
+            target_pin,
         })
     }
 
@@ -1594,6 +1634,7 @@ impl SubscriptionRelay {
             route_lock,
             snapshot,
             cancelled,
+            target_pin,
         } = pending;
         let own_watch = self.own_declared_watch(&module, &op);
         let batch_watch = Self::is_batch_watch(&module, &op);
@@ -1646,6 +1687,7 @@ impl SubscriptionRelay {
                         request,
                         device_class,
                         declaration_fence,
+                        target_pin,
                         &cancelled,
                         &mut timings,
                     )
@@ -2681,6 +2723,7 @@ pub(crate) mod test_support {
         requests: StdMutex<Vec<(String, Vec<u8>)>>,
         seen: watch::Sender<usize>,
         refuse: AtomicBool,
+        target_pins: AtomicBool,
         hold: StdMutex<Option<Arc<Semaphore>>>,
         watches: StdMutex<Vec<Arc<WatchProbe>>>,
         closed: StdMutex<Vec<String>>,
@@ -2693,11 +2736,16 @@ pub(crate) mod test_support {
                 requests: StdMutex::new(Vec::new()),
                 seen: watch::channel(0).0,
                 refuse: AtomicBool::new(false),
+                target_pins: AtomicBool::new(false),
                 hold: StdMutex::new(None),
                 watches: StdMutex::new(Vec::new()),
                 closed: StdMutex::new(Vec::new()),
                 closes: watch::channel(0).0,
             })
+        }
+
+        pub(crate) fn require_target_pins(&self) {
+            self.target_pins.store(true, Ordering::SeqCst);
         }
 
         /// Refuse every later subscribe.
@@ -2754,6 +2802,10 @@ pub(crate) mod test_support {
 
     #[async_trait::async_trait]
     impl WatchRoutes for ScriptedRoutes {
+        fn supports_target_pins(&self) -> bool {
+            self.target_pins.load(Ordering::SeqCst)
+        }
+
         fn permits_module(&self, _module: &str) -> bool {
             true
         }
@@ -5472,7 +5524,18 @@ mod tests {
         }
 
         async fn open_as(label: &str, class: crate::roster::DeviceClass) -> Self {
-            let (dispatch, mut daemon) = crate::subc::scripted_daemon::start(label).await;
+            Self::open_as_with_pin_capability(label, class, false).await
+        }
+
+        async fn open_as_with_pin_capability(
+            label: &str,
+            class: crate::roster::DeviceClass,
+            target_pins: bool,
+        ) -> Self {
+            use crate::subc::scripted_daemon as script;
+            use subc_protocol::FrameType;
+            let (dispatch, mut daemon) =
+                script::start_with_pin_capability(label, false, target_pins).await;
             let expose = vec![operation(MODULE, WATCH)];
             let peer = peer(&expose, 16);
             let peer_fp = peer.public_key.fingerprint();
@@ -5495,8 +5558,12 @@ mod tests {
                 }),
             ));
             let drain = ServingDrain::new();
-            let (catalog, catalog_rx) =
-                watch::channel(quota_catalog(WireConcurrency::ModuleManaged));
+            let local = quota_catalog(WireConcurrency::ModuleManaged)
+                .unwrap()
+                .unwrap();
+            let local = (*local).clone().with_test_registrations();
+            let expected_pin = target_pins.then(|| local.target_pin(MODULE).unwrap());
+            let (catalog, catalog_rx) = watch::channel(Some(Ok(Arc::new(local))));
             let health = Arc::new(HealthState::default());
             health.set_for_peer(peer.public_key, &peer.name, "established");
             let authority = ScriptedAuthority::verified(expose);
@@ -5521,6 +5588,29 @@ mod tests {
             relay
                 .on_subscribe(1, MODULE.to_string(), WATCH.to_string(), BODY.to_vec())
                 .await;
+            let open = daemon.next_of(FrameType::Request).await;
+            assert_eq!(open.header.channel, 0);
+            let body: serde_json::Value = serde_json::from_slice(&open.body).unwrap();
+            assert_eq!(body["op"], "route.open");
+            assert_eq!(
+                body.get("expect_target"),
+                expected_pin
+                    .map(|pin| serde_json::to_value(pin).unwrap())
+                    .as_ref()
+            );
+            daemon.send(script::reply(
+                FrameType::Response,
+                0,
+                0,
+                open.header.corr,
+                serde_json::to_vec(&subc_control::ClientControlResponse::RouteOpen {
+                    route_channel: script::FIRST_ROUTE_CHANNEL,
+                    route_epoch: script::ROUTE_EPOCH,
+                    request_window: None,
+                    watch_window: None,
+                })
+                .unwrap(),
+            ));
             let request = daemon.next_of(subc_protocol::FrameType::Request).await;
             assert_eq!(
                 request.header.channel,
@@ -5605,6 +5695,31 @@ mod tests {
             drop(self.store);
             let _ = std::fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[tokio::test]
+    async fn pin_capable_daemon_opens_and_closes_the_same_watch_route() {
+        let mut fixture = RealRouteRelay::open_as_with_pin_capability(
+            "pinned-watch",
+            crate::roster::DeviceClass::Phone,
+            true,
+        )
+        .await;
+        fixture.relay.on_unsubscribe(1).await;
+        fixture.expect_end(END_UNSUBSCRIBED).await;
+        fixture.expect_route_released().await;
+        fixture.cleanup();
+    }
+
+    #[tokio::test]
+    async fn pin_capable_daemon_refuses_an_unpinnable_watch_before_dispatch() {
+        let mut fixture = Fixture::new(16);
+        fixture.routes.require_target_pins();
+        fixture.subscribe(1).await;
+        fixture
+            .expect_refused_undispatched(1, FED_TARGET_UNAVAILABLE)
+            .await;
+        fixture.cleanup();
     }
 
     #[tokio::test]

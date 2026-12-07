@@ -348,7 +348,8 @@ mod relay_manager_progress {
             sharing: Default::default(),
                 generation: 1,
                 modules: vec![module],
-            }))));
+            }.with_test_registrations()))));
+        shared.dispatch.enable_scripted_target_pins();
         shared
             .dispatch
             .set_scripted_outcome(crate::forwarder::DispatchOutcome::Response { body: b"{\"served\":true}".to_vec(), binary: false });

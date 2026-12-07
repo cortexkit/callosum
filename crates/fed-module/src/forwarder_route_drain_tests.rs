@@ -5,7 +5,7 @@ use subc_protocol::{Frame, FrameType};
 
 const QUERY_METHODS: [&str; 2] = ["push.sender_keys", "ask.list_pending_for_user"];
 
-async fn next_route_open(daemon: &mut ScriptedDaemon) -> Frame {
+pub(super) async fn next_route_open(daemon: &mut ScriptedDaemon) -> Frame {
     let open = daemon.next_of(FrameType::Request).await;
     assert_eq!(open.header.channel, 0, "the query is not sent before open");
     let control: ClientControlRequest = serde_json::from_slice(&open.body).unwrap();
@@ -13,7 +13,13 @@ async fn next_route_open(daemon: &mut ScriptedDaemon) -> Frame {
     open
 }
 
-fn accept_route(daemon: &ScriptedDaemon, open: &Frame, channel: u16, epoch: u32) {
+pub(super) fn assert_open_pin(open: &Frame, expected: Option<&RouteTargetPin>) {
+    let open: Value = serde_json::from_slice(&open.body).unwrap();
+    let expected = expected.map(|pin| serde_json::to_value(pin).unwrap());
+    assert_eq!(open.get("expect_target"), expected.as_ref());
+}
+
+pub(super) fn accept_route(daemon: &ScriptedDaemon, open: &Frame, channel: u16, epoch: u32) {
     daemon.send(reply(
         FrameType::Response,
         0,
@@ -34,7 +40,7 @@ fn answer_query(daemon: &ScriptedDaemon, request: &Frame) -> Vec<u8> {
     assert_eq!(document["params"], json!({}));
     let method = document["method"].as_str().unwrap();
     assert!(QUERY_METHODS.contains(&method));
-    let body = serde_json::to_vec(&json!({"method": method, "answer": "new-instance"})).unwrap();
+    let body = serde_json::to_vec(&json!({"method": method, "answer": "same-spawn"})).unwrap();
     daemon.send(reply(
         FrameType::Response,
         request.header.channel,
@@ -47,7 +53,7 @@ fn answer_query(daemon: &ScriptedDaemon, request: &Frame) -> Vec<u8> {
 
 async fn management_queries_complete_after_restart(resend: bool) {
     let (consumer, mut daemon) =
-        scripted_daemon::start_with_manual_route_opens("management-restart").await;
+        scripted_daemon::start_pin_capable("management-restart", false).await;
     consumer.spawn_control_push_logger();
     let identity =
         subc_protocol::BindIdentity::new("fed".to_string(), "management-restart-test".to_string());
@@ -69,6 +75,7 @@ async fn management_queries_complete_after_restart(resend: bool) {
             kind: WireOpKind::Query,
         })
         .collect();
+    let expected_pin = catalog.target_pin("quota").unwrap();
     let (fwd, mut rx, _, _catalog) = catalog_forwarder(
         dispatch,
         Arc::new(RingAdmission::new()),
@@ -93,6 +100,7 @@ async fn management_queries_complete_after_restart(resend: bool) {
         fwd.on_call(&profile.peers[0], query(10, QUERY_METHODS[0]))
             .await;
         let open = next_route_open(&mut daemon).await;
+        assert_open_pin(&open, Some(&expected_pin));
         accept_route(&daemon, &open, FIRST_ROUTE_CHANNEL, ROUTE_EPOCH);
         let seed = daemon.next_of(FrameType::Request).await;
         assert_eq!(seed.header.channel, FIRST_ROUTE_CHANNEL);
@@ -175,6 +183,7 @@ async fn management_queries_complete_after_restart(resend: bool) {
             Some(open) => open,
             None => next_route_open(&mut daemon).await,
         };
+        assert_open_pin(&open, Some(&expected_pin));
         eprintln!("route.open corr={} refused {code}", open.header.corr);
         daemon.send(reply(
             FrameType::Error,
@@ -185,6 +194,7 @@ async fn management_queries_complete_after_restart(resend: bool) {
         ));
     }
     let open = next_route_open(&mut daemon).await;
+    assert_open_pin(&open, Some(&expected_pin));
     let channel = FIRST_ROUTE_CHANNEL + 1;
     let epoch = ROUTE_EPOCH + 1;
     accept_route(&daemon, &open, channel, epoch);
@@ -220,7 +230,7 @@ async fn management_queries_complete_after_restart(resend: bool) {
         let method = QUERY_METHODS[terminal.effect.seq as usize - 1];
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&terminal.body).unwrap(),
-            json!({"method": method, "answer": "new-instance"})
+            json!({"method": method, "answer": "same-spawn"})
         );
         eprintln!(
             "query effect={} completed after restart",
@@ -242,7 +252,8 @@ async fn management_query_completes_after_route_open_restart_refusals() {
 }
 
 /// Two calls pending on one route both get `module_reloading` while the module
-/// restarts. Both must be resent on the replacement route and answered.
+/// is draining. Both must reopen with the original spawn pin; the fake daemon
+/// only answers them once it can open a fresh route with that pin.
 /// subc-client-rs 0.30.13 lost the second one: retiring the route on the first
 /// refusal made the reader discard the second, so that call waited out its
 /// deadline. 0.30.14 keeps a retired route readable until its calls settle.
@@ -251,8 +262,161 @@ async fn management_queries_resend_after_old_route_drain_refusal() {
     management_queries_complete_after_restart(true).await;
 }
 
+#[tokio::test]
+async fn target_changed_after_admission_records_never_dispatched_and_refreshes() {
+    let (consumer, mut daemon) = scripted_daemon::start_pin_capable("target-changed", false).await;
+    let dispatch = Arc::new(crate::subc::PeerDispatch::new(
+        Arc::clone(&consumer),
+        subc_protocol::BindIdentity::new("fed", "target-changed"),
+    ));
+    let (store, dir) = temp_store("target-changed");
+    let (admission, handles) =
+        SteppedLedgerAdmission::new(store.clone(), AdmissionPark::AfterCommit);
+    let catalog = tool_catalog(11, WireExecutionMode::Pure);
+    let admitted_pin = catalog.target_pin("stub").unwrap();
+    let (fwd, mut rx, _, catalog_tx) = catalog_forwarder(
+        dispatch,
+        Arc::new(admission),
+        store.clone(),
+        4,
+        true,
+        catalog,
+    );
+    let mut inbound = effects_call(1, "stub", "stub_echo", true);
+    inbound.deadline_ms = 300_000;
+    let owner = tokio::spawn(async move {
+        fwd.on_call(&test_peer().peers[0], inbound).await;
+    });
+    wait_for_test_signal(
+        handles.parked,
+        "ledger admission committed before re-registration",
+    )
+    .await;
+    let replacement = tool_catalog(12, WireExecutionMode::Mutating);
+    assert_ne!(replacement.target_pin("stub").unwrap(), admitted_pin);
+    catalog_tx.send_replace(Some(Ok(Arc::new(replacement))));
+    handles.release.send(()).unwrap();
+
+    let open = next_route_open(&mut daemon).await;
+    assert_open_pin(&open, Some(&admitted_pin));
+    daemon.send(reply(
+        FrameType::Error,
+        0,
+        0,
+        open.header.corr,
+        br#"{"code":"target_changed","message":"spawn changed"}"#.to_vec(),
+    ));
+    let terminal = recv_frame(&mut rx, "the pinned target refusal").await;
+    assert_eq!(error_code(&terminal), "fed_target_unavailable");
+    assert_eq!(
+        store.ledger_lookup("fp", &effect(1)).unwrap(),
+        LedgerAnswer::NotDispatched
+    );
+    tokio::time::timeout(
+        TEST_EVENT_DEADLINE,
+        consumer.catalog_refresh_requested.notified(),
+    )
+    .await
+    .expect("a changed target requests a fresh catalog");
+    owner.await.unwrap();
+    std::fs::remove_dir_all(dir).ok();
+}
+
+async fn declared_read_is_durably_ledgered_unpinned(target_pins: bool, spawn_present: bool) {
+    let (consumer, mut daemon) =
+        scripted_daemon::start_with_pin_capability("unpinned-ledger", false, target_pins).await;
+    let dispatch = Arc::new(crate::subc::PeerDispatch::new(
+        consumer,
+        subc_protocol::BindIdentity::new("fed", "unpinned-ledger"),
+    ));
+    let (store, dir) = temp_store("unpinned-ledger");
+    let mut catalog = tool_catalog(1, WireExecutionMode::Pure);
+    if !spawn_present {
+        Arc::make_mut(&mut catalog.phone_declarations)
+            .get_mut("stub")
+            .unwrap()
+            .spawn = None;
+    }
+    let admission = LedgerAdmission::new(store.clone(), 64, u64::MAX, EffectRegistry::new());
+    let (fwd, mut rx, _, _) = catalog_forwarder(
+        dispatch,
+        Arc::new(admission),
+        store.clone(),
+        4,
+        true,
+        catalog,
+    );
+    let peer = test_peer();
+    let mut inbound = effects_call(1, "stub", "stub_echo", false);
+    inbound.deadline_ms = 300_000;
+    fwd.on_call(&peer.peers[0], inbound.clone()).await;
+
+    let open = next_route_open(&mut daemon).await;
+    assert_open_pin(&open, None);
+    assert_eq!(store.ledger_usage("fp").unwrap().reserved_bytes, 4096);
+    accept_route(&daemon, &open, FIRST_ROUTE_CHANNEL, ROUTE_EPOCH);
+    let request = daemon.next_of(FrameType::Request).await;
+    assert_eq!(request.header.channel, FIRST_ROUTE_CHANNEL);
+    let response = br#"{"safe":"one local execution"}"#.to_vec();
+    daemon.send(reply(
+        FrameType::Response,
+        request.header.channel,
+        request.header.epoch,
+        request.header.corr,
+        response.clone(),
+    ));
+    let terminal = recv_frame(&mut rx, "the unpinned call's answer").await;
+    assert_eq!(terminal.kind, "response");
+    assert_eq!(terminal.body, response);
+    assert!(matches!(
+        store.ledger_lookup("fp", &effect(1)).unwrap(),
+        LedgerAnswer::Recorded { kind, body, .. } if kind == "response" && body == response
+    ));
+
+    fwd.on_call(&peer.peers[0], inbound).await;
+    let replay = recv_frame(&mut rx, "the recorded answer on same-effect replay").await;
+    assert_eq!(replay.kind, "response");
+    assert_eq!(replay.body, response);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn spawn_less_target_is_ledgered_even_when_declared_read() {
+    declared_read_is_durably_ledgered_unpinned(true, false).await;
+}
+
+#[tokio::test]
+async fn daemon_without_target_pin_capability_still_dispatches_a_ledgered_read() {
+    declared_read_is_durably_ledgered_unpinned(false, true).await;
+}
+
+#[tokio::test]
+async fn legacy_peer_cannot_dispatch_an_unpinned_call_without_a_ledger() {
+    let (consumer, _daemon) =
+        scripted_daemon::start_with_manual_route_opens("unpinned-without-effects").await;
+    let dispatch = Arc::new(crate::subc::PeerDispatch::new(
+        consumer,
+        subc_protocol::BindIdentity::new("fed", "unpinned-without-effects"),
+    ));
+    let (store, dir) = temp_store("unpinned-without-effects");
+    let (fwd, _, _, _) = catalog_forwarder(
+        dispatch,
+        Arc::new(RingAdmission::new()),
+        store,
+        4,
+        false,
+        tool_catalog(1, WireExecutionMode::Pure),
+    );
+    let frame = fwd
+        .on_session_call(&test_peer().peers[0], call(1, "stub", "stub_echo"))
+        .await
+        .expect("there is no durable path for an unpinned legacy call");
+    assert_eq!(error_code(&frame), "fed_target_unavailable");
+    std::fs::remove_dir_all(dir).ok();
+}
+
 async fn proof_forwarder(
-    version: &str,
+    unsupported_version: Option<&str>,
 ) -> (
     Forwarder<crate::subc::PeerDispatch>,
     mpsc::Receiver<OutboundCallFrame>,
@@ -260,8 +424,10 @@ async fn proof_forwarder(
     Arc<FedStore>,
     std::path::PathBuf,
 ) {
-    let (consumer, daemon) =
-        scripted_daemon::start_with_version("non-dispatch", false, version).await;
+    let (consumer, daemon) = match unsupported_version {
+        Some(version) => scripted_daemon::start_with_version("non-dispatch", false, version).await,
+        None => scripted_daemon::start_pin_capable("non-dispatch", false).await,
+    };
     let identity = subc_protocol::BindIdentity::new("fed", "proof-test");
     let dispatch = Arc::new(crate::subc::PeerDispatch::new(consumer, identity));
     let (store, dir) = temp_store("non-dispatch");
@@ -299,7 +465,7 @@ fn proof_profile() -> Profile {
 
 #[tokio::test]
 async fn route_open_refusal_extracts_the_sdk_whole_call_proof() {
-    let (fwd, mut rx, mut daemon, store, dir) = proof_forwarder("0.39.0").await;
+    let (fwd, mut rx, mut daemon, store, dir) = proof_forwarder(None).await;
     let profile = proof_profile();
     fwd.on_call(&profile.peers[0], proof_call(1, true)).await;
     let open = next_route_open(&mut daemon).await;
@@ -323,7 +489,7 @@ async fn route_open_refusal_extracts_the_sdk_whole_call_proof() {
 
 #[tokio::test]
 async fn route_busy_exhaustion_records_mutation_as_not_dispatched() {
-    let (fwd, mut rx, mut daemon, store, dir) = proof_forwarder("0.39.0").await;
+    let (fwd, mut rx, mut daemon, store, dir) = proof_forwarder(None).await;
     fwd.dispatch.set_call_timeout(Duration::from_secs(5));
     let profile = proof_profile();
     fwd.on_call(&profile.peers[0], proof_call(1, true)).await;
@@ -392,7 +558,7 @@ async fn route_busy_exhaustion_records_mutation_as_not_dispatched() {
 
 #[tokio::test]
 async fn route_open_abandon_records_non_dispatch_and_fences_both_call_classes() {
-    let (fwd, mut rx, mut daemon, store, dir) = proof_forwarder("0.39.0").await;
+    let (fwd, mut rx, mut daemon, store, dir) = proof_forwarder(None).await;
     let profile = proof_profile();
     fwd.on_call(&profile.peers[0], proof_call(1, true)).await;
     let open = next_route_open(&mut daemon).await;
@@ -502,13 +668,12 @@ async fn route_open_cancelled_shared_opener_records_the_lost_answer_proof() {
 
 async fn data_plane_proof(
     code: &str,
-    version: &str,
     first_marked: bool,
     final_marked: bool,
     reopen_abandoned: bool,
     expected: &str,
 ) {
-    let (fwd, mut rx, mut daemon, store, dir) = proof_forwarder(version).await;
+    let (fwd, mut rx, mut daemon, store, dir) = proof_forwarder(None).await;
     let profile = proof_profile();
     fwd.on_call(&profile.peers[0], proof_call(1, true)).await;
     for (index, marked) in [first_marked, final_marked].into_iter().enumerate() {
@@ -546,7 +711,7 @@ async fn data_plane_proof(
     assert_eq!(
         error_code(&proof_terminal(&mut rx).await),
         expected,
-        "{code} on daemon {version}"
+        "{code} on a pinned route"
     );
     if expected == "fed_target_unavailable" {
         assert_eq!(
@@ -571,33 +736,34 @@ async fn data_plane_proof(
 #[tokio::test]
 async fn data_plane_refusals_after_resend_are_ambiguous_not_module_outcomes() {
     for code in ["module_reloading", "unknown_channel", "stale_route_epoch"] {
-        data_plane_proof(code, "0.39.0", false, false, false, FED_DISPATCH_AMBIGUOUS).await;
+        data_plane_proof(code, false, false, false, FED_DISPATCH_AMBIGUOUS).await;
     }
 }
 
 #[tokio::test]
 async fn marked_refusals_require_every_attempt_unforwarded() {
     for code in ["module_reloading", "unknown_channel", "stale_route_epoch"] {
-        data_plane_proof(code, "0.39.0", true, true, false, "fed_target_unavailable").await;
-        data_plane_proof(code, "0.39.0", false, true, false, FED_DISPATCH_AMBIGUOUS).await;
-        data_plane_proof(code, "0.39.0", false, false, true, FED_DISPATCH_AMBIGUOUS).await;
+        data_plane_proof(code, true, true, false, "fed_target_unavailable").await;
+        data_plane_proof(code, false, true, false, FED_DISPATCH_AMBIGUOUS).await;
+        data_plane_proof(code, false, false, true, FED_DISPATCH_AMBIGUOUS).await;
     }
 }
 
 #[tokio::test]
 async fn unsupported_daemon_versions_are_refused_before_route_open() {
     for version in ["0.37.14", "0.38.0", "test", "0.39.0-rc.1", "0.39.0+build"] {
-        let (fwd, mut rx, mut daemon, store, dir) = proof_forwarder(version).await;
+        let (fwd, mut rx, mut daemon, store, dir) = proof_forwarder(Some(version)).await;
         fwd.on_call(&proof_profile().peers[0], proof_call(1, true))
             .await;
-        // The SDK's compatibility error has no whole-call non-dispatch proof.
+        // The unpinned fallback opens the route before sending anything.
+        // Refusing that standalone open proves the call was never sent.
         assert_eq!(
             error_code(&proof_terminal(&mut rx).await),
-            FED_DISPATCH_AMBIGUOUS
+            "fed_target_unavailable"
         );
         assert_eq!(
-            store.ledger_orphans("fp", INC).unwrap(),
-            [1].into_iter().collect()
+            store.ledger_lookup("fp", &effect(1)).unwrap(),
+            LedgerAnswer::NotDispatched
         );
         daemon.send(reply(FrameType::Ping, 0, 0, 998, Vec::new()));
         assert_eq!(
@@ -624,7 +790,7 @@ async fn declared_mutation_lost_after_send_is_ambiguous_and_never_resent() {
         ModulePhoneDeclaration, PhoneAudience, PhoneOperation, PhoneOperationSurface,
     };
     let (consumer, mut daemon) =
-        scripted_daemon::start_with_manual_route_opens("declared-mutation").await;
+        scripted_daemon::start_pin_capable("declared-mutation", false).await;
     let mut identity = subc_protocol::BindIdentity::new("fed-phone:test", "declared-mutation-test");
     identity.build_class = Some(subc_protocol::BUILD_CLASS_PRODUCTION.into());
     let dispatch = Arc::new(crate::subc::PeerDispatch::new(consumer, identity));
@@ -649,6 +815,7 @@ async fn declared_mutation_lost_after_send_is_ambiguous_and_never_resent() {
         },
     );
     let grants = crate::runtime::declared_operations::grants_without_overrides(&catalog);
+    let expected_pin = catalog.target_pin("quota").unwrap();
     let (fwd, mut rx, _, _catalog) = catalog_forwarder(
         dispatch,
         Arc::new(crate::ledger::LedgerAdmission::new(
@@ -670,6 +837,7 @@ async fn declared_mutation_lost_after_send_is_ambiguous_and_never_resent() {
     fwd.on_call(&proof_profile().peers[0], inbound).await;
 
     let open = next_route_open(&mut daemon).await;
+    assert_open_pin(&open, Some(&expected_pin));
     daemon.send(reply(
         FrameType::Response,
         0,

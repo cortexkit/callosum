@@ -106,6 +106,7 @@ async fn slow_peer_dispatch_includes_claimless_admission_before_fast_dispatch() 
         },
     ));
     let inner = crate::subc::ConsumerDispatchShared::disconnected();
+    inner.enable_scripted_target_pins();
     inner.set_scripted_outcome(DispatchOutcome::Response {
         body: b"ok".to_vec(),
         binary: false,

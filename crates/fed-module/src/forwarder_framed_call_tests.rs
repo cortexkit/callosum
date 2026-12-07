@@ -79,7 +79,7 @@ fn upload_catalog(kind: WireOpKind, limit: u64) -> LocalCatalog {
                 config_schema: json!({}),
             }),
         }],
-    }
+    }.with_test_registrations()
 }
 
 fn upload_profile() -> Profile {
@@ -553,46 +553,56 @@ fn the_declaration_cap_matches_subc_protocol() {
 /// and a JSON call still goes out without the flag.
 #[tokio::test]
 async fn the_module_receives_the_framed_body_with_flag_binary_on_the_request() {
-    use subc_protocol::FrameType;
+    use crate::subc::scripted_daemon::{self, FIRST_ROUTE_CHANNEL, ROUTE_EPOCH};
+    use super::route_drain::{accept_route, assert_open_pin, next_route_open};
+    use subc_protocol::{Flags, Frame, FrameType, Priority};
 
-    let (consumer, mut daemon) = crate::subc::scripted_daemon::start("framed-flag").await;
+    let (consumer, mut daemon) = scripted_daemon::start_pin_capable("framed-flag", false).await;
     let identity = subc_protocol::BindIdentity::new(
         "fed".to_string(),
         "framed-flag-test".to_string(),
     );
     let dispatch = Arc::new(crate::subc::PeerDispatch::new(consumer, identity));
     let body = framed_body(br#"{"method":"chunk","params":{"offset":0}}"#, MARKER);
+    let catalog = upload_catalog(WireOpKind::Query, 128);
+    let pin = catalog.target_pin("upload").unwrap();
+    let profile = upload_profile();
+    let peer = &profile.peers[0];
+    let (store, dir) = temp_store("pinned-framed-flag");
+    let (fwd, mut rx, _, _) = catalog_forwarder(
+        dispatch, Arc::new(RingAdmission::new()), store, 4, true, catalog,
+    );
 
     for (seq, framed, body) in [
         (1, true, body),
         (2, false, br#"{"method":"chunk","params":{}}"#.to_vec()),
     ] {
-        let call = tokio::spawn({
-            let dispatch = Arc::clone(&dispatch);
-            let body = body.clone();
-            async move {
-                dispatch
-                    .call(&effect(seq), "upload", CallSurfaceKind::Management, body, framed)
-                    .await
-            }
-        });
+        let mut inbound = framed_call(peer, seq, Some(false), body.clone());
+        inbound.framed = framed;
+        inbound.deadline_ms = 300_000;
+        fwd.on_call(peer, inbound).await;
+        if seq == 1 {
+            let open = next_route_open(&mut daemon).await;
+            assert_open_pin(&open, Some(&pin));
+            accept_route(&daemon, &open, FIRST_ROUTE_CHANNEL, ROUTE_EPOCH);
+        }
         let request = daemon.next_of(FrameType::Request).await;
+        assert_eq!(request.header.channel, FIRST_ROUTE_CHANNEL, "seq {seq}");
         assert_eq!(request.header.flags.is_binary(), framed, "seq {seq}");
         assert_eq!(request.body, body, "seq {seq}");
-        daemon.send(crate::subc::scripted_daemon::reply(
+        let response = if framed { vec![0x00, 0xff] } else { b"{}".to_vec() };
+        daemon.send(Frame::build(
             FrameType::Response,
+            Flags::new(framed, Priority::Interactive, true),
             request.header.channel,
             request.header.epoch,
             request.header.corr,
-            b"{}".to_vec(),
-        ));
-        let outcome = tokio::time::timeout(TERMINAL_HANG_GUARD, call)
-            .await
-            .expect("the call ends")
-            .unwrap();
-        assert!(
-            matches!(&outcome, DispatchOutcome::Response { body, .. } if body == b"{}"),
-            "seq {seq}: {outcome:?}"
-        );
+            response.clone(),
+        ).unwrap());
+        let terminal = recv_frame(&mut rx, "the pinned call's response").await;
+        assert_eq!(terminal.kind, "response", "seq {seq}");
+        assert_eq!(terminal.binary, framed, "seq {seq}");
+        assert_eq!(terminal.body, response, "seq {seq}");
     }
+    std::fs::remove_dir_all(dir).ok();
 }

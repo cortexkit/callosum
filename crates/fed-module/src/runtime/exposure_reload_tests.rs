@@ -63,6 +63,7 @@ impl ReloadSession {
         let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
         let (mut session, events, dispatch, _) =
             harness.peer_session_with_catalog_and_exposure(None, None, &base_exposure(), catalog);
+        dispatch.enable_scripted_target_pins();
         if org_grant {
             assert!(harness
                 .admission
@@ -96,7 +97,7 @@ impl ReloadSession {
         session
             .shared
             .catalog_tx
-            .send_replace(Some(Ok(Arc::new(sender_local_catalog(7, modules)))));
+            .send_replace(Some(Ok(Arc::new(sender_local_catalog(7, modules).with_test_registrations()))));
         let routes = ScriptedRoutes::new();
         session.subscriptions = session_subscription_relay_with_routes(
             &session.shared,

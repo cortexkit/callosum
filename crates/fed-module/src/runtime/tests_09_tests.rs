@@ -1069,7 +1069,7 @@
         session
             .shared
             .catalog_tx
-            .send_replace(Some(Ok(Arc::new(catalog))));
+            .send_replace(Some(Ok(Arc::new(catalog.with_test_registrations()))));
     }
     #[cfg(test)]
     async fn observed_soft_membership_terminal_and_bye() -> (FedFrame, FedFrame) {
@@ -1154,6 +1154,7 @@
     async fn full_output_refusal_reaches_wire_before_soft_membership_bye() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let (session, events, dispatch, _link) = harness.peer_session(None, None);
+        dispatch.enable_scripted_target_pins();
         install_mutating_test_catalog(&session);
         install_inline_refusal_pressure(&session);
         let execution_budget = Arc::clone(&session.link.execution_budget);
