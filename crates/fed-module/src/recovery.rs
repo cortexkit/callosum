@@ -196,8 +196,20 @@ mod tests {
         ) -> Self {
             let root = temp_dir("recovery");
             let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
-            let alice = DeviceKeypair::generate().unwrap();
             let bob = DeviceKeypair::generate().unwrap();
+            let peer_params = params("peer", PEER_INCARNATION);
+            Self::connect(root, store, bob, peer_params, peer_features, keepalive_ms).await
+        }
+
+        async fn connect(
+            root: std::path::PathBuf,
+            store: Arc<FedStore>,
+            bob: DeviceKeypair,
+            mut peer_params: HelloParams,
+            peer_features: Vec<String>,
+            keepalive_ms: u64,
+        ) -> Self {
+            let alice = DeviceKeypair::generate().unwrap();
             let peer_fp = bob.public().fingerprint();
             let (mut origin_stream, mut peer_stream) = tokio::io::duplex(1 << 20);
             let bob_pub = bob.public();
@@ -211,8 +223,8 @@ mod tests {
                 respond(&mut peer_stream, std::sync::Arc::new(bob.clone()), &pinned),
             );
             let (mut origin_noise, mut peer_noise) = (origin_noise.unwrap(), peer_noise.unwrap());
-            let mut origin_params = params("origin", store.incarnation());
-            let mut peer_params = params("peer", PEER_INCARNATION);
+            let mut origin_params = params("origin", store.effect_incarnation());
+            origin_params.ledger_epoch = store.ledger_epoch().into();
             origin_params.keepalive_interval_ms = keepalive_ms;
             peer_params.keepalive_interval_ms = keepalive_ms;
             peer_params.features = peer_features;
@@ -291,13 +303,14 @@ mod tests {
             let pending = Arc::clone(&self.pending);
             let lock = Arc::clone(&self.recovery_lock);
             let admission = Arc::clone(&self.admission);
+            let peer_ledger_epoch = self.peer_ledger_epoch.clone();
             tokio::spawn(async move {
                 let mut permit = RecoveryPermit::acquire(lock).await;
                 permit.probe = probe;
                 reconcile_peer(
                     store,
                     peer_fp,
-                    "peer-ledger-epoch".to_string(),
+                    peer_ledger_epoch,
                     handle,
                     pending,
                     RecoveryContext {
@@ -455,6 +468,141 @@ mod tests {
             self.driver_task.abort();
             std::fs::remove_dir_all(&self.root).ok();
         }
+    }
+
+    #[tokio::test]
+    async fn restored_store_recovery_fences_misses_but_recovers_surviving_outcomes() {
+        use crate::store::{device_configuration_cli_write, PairedDevice, PermissionGroup};
+
+        let root = temp_dir("restore-recovery-origin");
+        let peer_root = temp_dir("restore-recovery-peer");
+        let local = descriptor(&root);
+        let remote = descriptor(&peer_root);
+        let peer_db = peer_root.join("store.db");
+        let backup = peer_root.join("backup.db");
+        let bob = DeviceKeypair::generate().unwrap();
+        let peer_fp = bob.public().fingerprint();
+        let origin = FedStore::open_for_serving(&local).unwrap();
+        let peer = FedStore::open_for_serving(&remote).unwrap();
+        let saved_incarnation = peer.effect_incarnation().to_owned();
+        let saved_epoch = peer.ledger_epoch().to_owned();
+        device_configuration_cli_write(&root.join("store.db"), |config| {
+            config.groups.insert(
+                "allowed".into(),
+                PermissionGroup {
+                    expose: vec![serde_json::json!({"module":"remote","tool":"mutate"})],
+                    share_operations: Vec::new(),
+                },
+            );
+            config.devices.push(PairedDevice {
+                public_key: bob.public(),
+                name: "Peer".into(),
+                address: None,
+                bind_session: "personal".into(),
+                permission_group: Some("allowed".into()),
+            });
+            Ok(())
+        })
+        .unwrap();
+        let pairing = origin.device_configuration().unwrap();
+        let pairing_incarnation = origin.incarnation().to_owned();
+        let first_start = origin.effect_incarnation().to_owned();
+        let [retained, lost] = std::array::from_fn(|_| {
+            let effect = EffectRef {
+                incarnation: first_start.clone(),
+                seq: origin.next_seq().unwrap(),
+            };
+            origin
+                .send_log_intent(
+                    &peer_fp,
+                    &saved_incarnation,
+                    &saved_epoch,
+                    &effect,
+                    "remote",
+                    "mutate",
+                )
+                .unwrap();
+            effect
+        });
+        let record = |store: &FedStore, effect: &EffectRef, body: &[u8]| {
+            store
+                .ledger_admit_typed("origin", effect, 32, 8, 1024, 0, None, &mut || true)
+                .unwrap();
+            store
+                .ledger_record("origin", effect, "response", body, false, 0)
+                .unwrap();
+        };
+        record(&peer, &retained, b"retained outcome");
+        drop(peer);
+        std::fs::copy(&peer_db, &backup).unwrap();
+        let peer = FedStore::open(&remote).unwrap();
+        record(&peer, &lost, b"rolled-back outcome");
+        drop((origin, peer));
+
+        let second_start = FedStore::open_for_serving(&local)
+            .unwrap()
+            .effect_incarnation()
+            .to_owned();
+        let origin = Arc::new(FedStore::open_for_serving(&local).unwrap());
+        assert_eq!(origin.incarnation(), pairing_incarnation);
+        assert_eq!(origin.device_configuration().unwrap(), pairing);
+        std::fs::copy(&backup, &peer_db).unwrap();
+        let peer = FedStore::open_for_serving(&remote).unwrap();
+        let current = EffectRef {
+            incarnation: origin.effect_incarnation().into(),
+            seq: origin.next_seq().unwrap(),
+        };
+        origin
+            .send_log_intent(
+                &peer_fp,
+                peer.effect_incarnation(),
+                peer.ledger_epoch(),
+                &current,
+                "remote",
+                "mutate",
+            )
+            .unwrap();
+        let mut peer_params = params("peer", peer.effect_incarnation());
+        peer_params.ledger_epoch = peer.ledger_epoch().into();
+        let mut harness = Harness::connect(
+            root,
+            origin,
+            bob,
+            peer_params,
+            vec![FEATURE_EFFECTS_V1.into()],
+            60_000,
+        )
+        .await;
+        let recovery = harness.spawn_recovery();
+        for _ in 0..3 {
+            let queried = harness.next_status_query().await;
+            let (header, body) =
+                crate::runtime::effect_status_answer(&peer, "origin", &queried, 1024);
+            let frame = encode_frame(&header, &body).unwrap();
+            harness
+                .peer_noise
+                .send_all(&mut harness.peer_stream, &frame)
+                .await
+                .unwrap();
+        }
+        assert_eq!(recovery.await.unwrap(), ReconcileResult::Complete);
+        let settled = |effect| harness.store.send_log_get(effect).unwrap().unwrap();
+        assert_eq!(
+            settled(&lost).state,
+            "ambiguous",
+            "the old epoch cannot prove non-dispatch"
+        );
+        assert_eq!(settled(&current).state, "not_sent");
+        assert_eq!(
+            settled(&retained).outcome_body.as_deref(),
+            Some(b"retained outcome".as_slice())
+        );
+        assert_ne!(second_start, first_start);
+        assert_ne!(current.incarnation, second_start);
+        assert_ne!(peer.effect_incarnation(), saved_incarnation);
+        harness.cleanup();
+        drop(peer);
+        std::fs::remove_dir_all(peer_root).unwrap();
     }
 
     fn spawn_status_pump(

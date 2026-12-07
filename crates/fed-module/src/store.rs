@@ -1583,6 +1583,7 @@ pub struct FedStore {
     data_dir: std::path::PathBuf,
     database_path: std::path::PathBuf,
     incarnation: String,
+    effect_incarnation: String,
     ledger_epoch: String,
     seq: Mutex<CounterState>,
     generation: Mutex<CounterState>,

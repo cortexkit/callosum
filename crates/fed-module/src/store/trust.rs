@@ -1937,6 +1937,7 @@ pub(super) fn import_trust_document_with_clock(
              ON CONFLICT(id) DO UPDATE SET
                  incarnation = excluded.incarnation,
                  ledger_epoch = excluded.ledger_epoch,
+                 effect_incarnation = NULL,
                  machine_id = NULL",
             rusqlite::params![incarnation, ledger_epoch],
         )?;

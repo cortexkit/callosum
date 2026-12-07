@@ -1867,4 +1867,8 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                 WHERE provenance = 'org_member';
         ",
     },
+    Migration {
+        version: 92,
+        statements: "ALTER TABLE fed_identity ADD COLUMN effect_incarnation TEXT;",
+    },
 ];

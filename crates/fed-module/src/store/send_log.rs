@@ -5,7 +5,7 @@ use cortexkit_fed_client as client;
 impl client::ClientStore for FedStore {
     fn local_identity(&self) -> Result<client::StoreIdentity, client::StoreError> {
         Ok(client::StoreIdentity {
-            incarnation: self.incarnation().to_owned(),
+            incarnation: self.effect_incarnation().to_owned(),
             ledger_epoch: self.ledger_epoch().to_owned(),
         })
     }

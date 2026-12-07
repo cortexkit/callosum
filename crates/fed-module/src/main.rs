@@ -714,7 +714,7 @@ fn open_boot_store(
     {
         hook();
     }
-    let store = FedStore::open(descriptor).map_err(|e| format!("store open: {e}"))?;
+    let store = FedStore::open_for_serving(descriptor).map_err(|e| format!("store open: {e}"))?;
     // A failed write of the machine id is logged, not fatal: the id is a name,
     // and failing to record it must not take federation down. The cost is
     // weaker protection for this one store: it exports no `machine_id`, so a
@@ -3032,7 +3032,9 @@ fn handle_local_effect_status_value(store: &FedStore, value: &Value) -> HandlerO
     };
 
     let response = match store.send_log_get(&effect) {
-        Ok(row) => local_effect_status_response(row, &effect.incarnation, store.incarnation()),
+        Ok(row) => {
+            local_effect_status_response(row, &effect.incarnation, store.effect_incarnation())
+        }
         Err(e) => {
             tracing::error!(target: "callosum", "fed.effect_status send-log lookup failed: {e}");
             return HandlerOutcome::Error {

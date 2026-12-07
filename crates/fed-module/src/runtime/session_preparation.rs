@@ -264,7 +264,7 @@ impl SessionPreparation {
                 peer.keepalive_interval_ms,
                 crate::settings::LinkLimits::keepalive_interval_ms,
             ),
-            incarnation: self.shared.store.incarnation().to_string(),
+            incarnation: self.shared.store.effect_incarnation().to_string(),
             ledger_epoch: self.shared.store.ledger_epoch().to_string(),
             device_name: hostname(),
             features: SUPPORTED_FEATURES

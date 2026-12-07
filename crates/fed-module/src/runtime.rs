@@ -2582,6 +2582,8 @@ use peer_link::*;
 
 mod peer_session;
 pub(crate) use peer_session::device_class_identity;
+#[cfg(test)]
+pub(crate) use peer_session::effect_status_answer;
 pub(crate) use peer_session::stamped_peer_harness;
 use peer_session::*;
 

@@ -1,6 +1,99 @@
 use super::*;
 
 #[test]
+fn restored_store_outbound_call_gets_its_own_result() {
+    use cortexkit_fed_client::ClientStore;
+
+    let origin_dir = temp_dir("restored-origin");
+    let peer_dir = temp_dir("unrestored-peer");
+    let origin_descriptor = descriptor(&origin_dir);
+    let database = origin_dir.join("store.db");
+    let backup = origin_dir.join("backup.db");
+    let (pairing_incarnation, generation) = {
+        let origin = FedStore::open_for_serving(&origin_descriptor).unwrap();
+        (
+            origin.incarnation().to_owned(),
+            origin.next_catalog_generation().unwrap(),
+        )
+    };
+    // The last SQLite connection checkpointed the database on close.
+    std::fs::copy(&database, &backup).unwrap();
+    let peer = FedStore::open_for_serving(&descriptor(&peer_dir)).unwrap();
+    let call = |origin: &FedStore, body: &[u8]| {
+        let effect = EffectRef {
+            incarnation: origin.local_identity().unwrap().incarnation,
+            seq: origin.next_sequence().unwrap(),
+        };
+        let admitted = peer
+            .ledger_admit_typed("origin", &effect, 32, 4, 1024, 0, None, &mut || true)
+            .unwrap();
+        assert_eq!(admitted.decision, LedgerAdmitDecision::Admit);
+        peer.ledger_record("origin", &effect, "response", body, false, 0)
+            .unwrap();
+        effect
+    };
+    let post_backup = {
+        let origin = FedStore::open_for_serving(&origin_descriptor).unwrap();
+        call(&origin, b"post-backup")
+    };
+    std::fs::copy(&backup, &database).unwrap();
+    let restored = FedStore::open_for_serving(&origin_descriptor).unwrap();
+    let after_restore = call(&restored, b"after restore");
+    assert_eq!(after_restore.seq, post_backup.seq, "exercise seq reuse");
+    assert_ne!(after_restore.incarnation, post_backup.incarnation);
+    assert_eq!(restored.incarnation(), pairing_incarnation);
+    assert!(restored.next_catalog_generation().unwrap() > generation);
+    for (effect, body) in [
+        (post_backup, b"post-backup".as_slice()),
+        (after_restore.clone(), b"after restore".as_slice()),
+    ] {
+        assert_eq!(
+            peer.ledger_lookup("origin", &effect).unwrap(),
+            LedgerAnswer::Recorded {
+                kind: "response".into(),
+                body: body.to_vec(),
+                binary: false,
+            }
+        );
+    }
+    let epoch = restored.ledger_epoch().to_owned();
+    drop(restored);
+    let offline = FedStore::open(&origin_descriptor).unwrap();
+    assert_eq!(offline.effect_incarnation(), after_restore.incarnation);
+    assert_eq!(offline.ledger_epoch(), epoch);
+    drop((offline, peer));
+    for path in [origin_dir, peer_dir] {
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+#[test]
+fn trust_export_omits_start_namespaces() {
+    let source = temp_dir("serving-proof-trust-source");
+    let target = temp_dir("serving-proof-trust-target");
+    let (effect_incarnation, ledger_epoch) = {
+        let serving = FedStore::open_for_serving(&descriptor(&source)).unwrap();
+        assert_ne!(serving.effect_incarnation(), serving.incarnation());
+        (
+            serving.effect_incarnation().to_owned(),
+            serving.ledger_epoch().to_owned(),
+        )
+    };
+    let artifact = export_trust_document(&source.join("store.db")).unwrap();
+    let json = std::str::from_utf8(&artifact.bytes).unwrap();
+    assert!(!json.contains(&effect_incarnation));
+    assert!(!json.contains(&ledger_epoch));
+    import_trust_document(&artifact.bytes, &target, None).unwrap();
+    let restored = FedStore::open_for_serving(&descriptor(&target)).unwrap();
+    assert_ne!(restored.effect_incarnation(), effect_incarnation);
+    assert_ne!(restored.ledger_epoch(), ledger_epoch);
+    drop(restored);
+    for path in [source, target] {
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+#[test]
 fn paired_device_configuration_trust_round_trip_and_cli_commit() {
     let source = temp_dir("paired-device-config-trust");
     let store = FedStore::open(&descriptor(&source)).unwrap();

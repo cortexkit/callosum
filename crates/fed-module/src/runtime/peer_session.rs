@@ -2911,7 +2911,7 @@ impl PeerSession {
 }
 
 #[cfg(test)]
-pub(super) fn effect_status_answer(
+pub(crate) fn effect_status_answer(
     store: &FedStore,
     peer_fp: &str,
     effect: &EffectRef,

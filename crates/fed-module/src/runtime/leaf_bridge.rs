@@ -408,7 +408,7 @@ fn bridge_hello_params(shared: &Shared) -> HelloParams {
         max_in_flight: fed_core::profile::MIN_MAX_IN_FLIGHT,
         max_subscriptions: fed_core::profile::DEFAULT_MAX_SUBSCRIPTIONS,
         keepalive_interval_ms: fed_core::profile::MAX_KEEPALIVE_MS,
-        incarnation: shared.store.incarnation().to_string(),
+        incarnation: shared.store.effect_incarnation().to_string(),
         ledger_epoch: shared.store.ledger_epoch().to_string(),
         device_name: session_preparation::hostname(),
         features: vec![FEATURE_LEAF_BRIDGE_V1.to_string()],

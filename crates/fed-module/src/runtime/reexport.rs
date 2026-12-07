@@ -515,7 +515,7 @@ impl ReexportHandler {
             }
         };
         let effect = EffectRef {
-            incarnation: self.store.incarnation().to_string(),
+            incarnation: self.store.effect_incarnation().to_string(),
             seq,
         };
         if let Some(mut admission) = mutation.take() {

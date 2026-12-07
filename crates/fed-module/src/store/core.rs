@@ -51,8 +51,8 @@ impl FedStore {
         self.management_signals
             .external_revision(self.database_path.clone(), cadence)
     }
-    /// Open from the HELLO_ACK storage descriptor, apply migrations, load or
-    /// mint the incarnation, and load counter high-waters.
+    /// Open and migrate the store without starting a new serving lifetime.
+    /// Offline operations must not replace the serving proof boundaries.
     pub fn open(descriptor: &StorageDescriptor) -> Result<Self, StoreError> {
         let store = open_sqlite(descriptor)?;
         let database_path = match &descriptor.backend {
@@ -92,12 +92,13 @@ impl FedStore {
             })?;
         }
 
-        let (incarnation, ledger_epoch) = store.with_conn(|conn| {
-            let existing: Option<(String, Option<String>)> = conn
+        let (incarnation, effect_incarnation, ledger_epoch) = store.with_conn(|conn| {
+            let existing: Option<(String, String, Option<String>)> = conn
                 .query_row(
-                    "SELECT incarnation, ledger_epoch FROM fed_identity WHERE id = 0",
+                    "SELECT incarnation, COALESCE(effect_incarnation, incarnation), ledger_epoch
+                     FROM fed_identity WHERE id = 0",
                     [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .map(Some)
                 .or_else(|e| match e {
@@ -105,14 +106,16 @@ impl FedStore {
                     other => Err(other),
                 })?;
             match existing {
-                Some((incarnation, Some(ledger_epoch))) => Ok((incarnation, ledger_epoch)),
-                Some((incarnation, None)) => {
+                Some((incarnation, effect_incarnation, Some(ledger_epoch))) => {
+                    Ok((incarnation, effect_incarnation, ledger_epoch))
+                }
+                Some((incarnation, effect_incarnation, None)) => {
                     let ledger_epoch = uuid::Uuid::new_v4().to_string();
                     conn.execute(
                         "UPDATE fed_identity SET ledger_epoch = ?1 WHERE id = 0",
                         rusqlite::params![ledger_epoch],
                     )?;
-                    Ok((incarnation, ledger_epoch))
+                    Ok((incarnation, effect_incarnation, ledger_epoch))
                 }
                 None => {
                     let incarnation = uuid::Uuid::new_v4().to_string();
@@ -121,7 +124,7 @@ impl FedStore {
                         "INSERT INTO fed_identity (id, incarnation, ledger_epoch) VALUES (0, ?1, ?2)",
                         rusqlite::params![incarnation, ledger_epoch],
                     )?;
-                    Ok((incarnation, ledger_epoch))
+                    Ok((incarnation.clone(), incarnation, ledger_epoch))
                 }
             }
         })?;
@@ -178,6 +181,7 @@ impl FedStore {
             data_dir,
             database_path,
             incarnation,
+            effect_incarnation,
             ledger_epoch,
             seq: Mutex::new(CounterState {
                 next: seq_reserved,
@@ -218,6 +222,24 @@ impl FedStore {
         // Share admission stays disabled during store initialization until this sweep succeeds.
         let _ = result.share_boot_sweep();
         Ok(result)
+    }
+
+    /// Persist fresh proof boundaries before any session can open. A backup can
+    /// roll the database back but cannot make these random namespaces repeat.
+    pub fn open_for_serving(descriptor: &StorageDescriptor) -> Result<Self, StoreError> {
+        let mut store = Self::open(descriptor)?;
+        let effect_incarnation = uuid::Uuid::new_v4().to_string();
+        let ledger_epoch = uuid::Uuid::new_v4().to_string();
+        with_write_transaction(&store, |conn| {
+            conn.execute(
+                "UPDATE fed_identity SET effect_incarnation = ?1, ledger_epoch = ?2 WHERE id = 0",
+                rusqlite::params![effect_incarnation, ledger_epoch],
+            )?;
+            Ok(())
+        })?;
+        store.effect_incarnation = effect_incarnation;
+        store.ledger_epoch = ledger_epoch;
+        Ok(store)
     }
 
     /// Absolute directory of the opened store, independent of profile scope.
@@ -262,13 +284,17 @@ impl FedStore {
             .transpose()
     }
 
-    /// The persisted origin incarnation (fed-wire §8.2).
+    /// The stable store identity used in pairing IDs, not in new effect IDs.
     pub fn incarnation(&self) -> &str {
         &self.incarnation
     }
 
-    /// The serving ledger epoch. Recreating the store mints a new value, so a
-    /// caller must treat it as a proof boundary for any miss across restarts.
+    /// The origin namespace for new effects (fed-wire §8.2).
+    pub fn effect_incarnation(&self) -> &str {
+        &self.effect_incarnation
+    }
+
+    /// The serving ledger's proof boundary for a status miss (fed-wire §8.8).
     pub fn ledger_epoch(&self) -> &str {
         &self.ledger_epoch
     }
