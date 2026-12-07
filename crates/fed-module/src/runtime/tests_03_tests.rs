@@ -1694,6 +1694,64 @@
         drop(store);
         std::fs::remove_dir_all(root).ok();
     }
+    /// An idle wake on a young store commits nothing. The cutoff moves 30
+    /// seconds a wake, nothing is old enough to prune, and the stored base is
+    /// written again only once the cutoff has moved an hour past it.
+    #[cfg(test)]
+    #[tokio::test]
+    async fn idle_retention_wakes_on_a_young_store_leave_the_age_base_alone() {
+        const HOUR_MS: u64 = 3_600_000;
+        let root = temp_dir("audit-retention-idle-age-base");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        let now = unix_now_ms();
+        store
+            .append_audit_batch(&[audit_retention_event(0, now)])
+            .unwrap();
+        // A process that has run for a day: the bound no longer holds the cutoff.
+        let mut clock = AuditAgeClock::with_elapsed(Duration::from_secs(86_400));
+        bounded_age_wake(&store, now, &mut clock).await;
+        let first = store.audit_age_cutoff_base_or_init(0).unwrap();
+        let mut bases = Vec::new();
+        for wake in 1..=4_u64 {
+            // The worker's 30 s poll with nothing appended in between.
+            bounded_age_wake(&store, now + wake * 30_000, &mut clock).await;
+            bases.push(store.audit_age_cutoff_base_or_init(0).unwrap());
+        }
+        assert_eq!(bases, vec![first; 4], "an idle wake wrote the age base");
+        bounded_age_wake(&store, now + HOUR_MS, &mut clock).await;
+        assert_eq!(
+            store.audit_age_cutoff_base_or_init(0).unwrap(),
+            first + HOUR_MS as i64,
+            "an hour of cutoff movement is written"
+        );
+        assert_eq!(store.audit_len().unwrap(), 1, "nothing was pruned");
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
+    /// A cutoff that is about to delete rows by age is written first, however
+    /// little it moved.
+    #[cfg(test)]
+    #[tokio::test]
+    async fn an_age_cutoff_that_prunes_rows_is_written_even_when_it_moved_little() {
+        let root = temp_dir("audit-retention-age-base-prune");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        let now = unix_now_ms();
+        let wall_cutoff = (now - fed_core::profile::DEFAULT_AUDIT_RETENTION_MS) as i64;
+        let old = (wall_cutoff - 10_000) as u64;
+        store
+            .append_audit_batch(&[
+                audit_retention_event(0, old),
+                audit_retention_event(1, now),
+            ])
+            .unwrap();
+        store.audit_age_cutoff_advance(old as i64 - 1).unwrap();
+        let mut clock = AuditAgeClock::with_elapsed(Duration::from_secs(86_400));
+        bounded_age_wake(&store, now, &mut clock).await;
+        assert_eq!(store.audit_len().unwrap(), 1, "the old row was pruned");
+        assert_eq!(store.audit_age_cutoff_base_or_init(0).unwrap(), wall_cutoff);
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
+    }
     #[cfg(test)]
     #[tokio::test]
     async fn audit_retention_below_low_water_is_idle_without_self_reschedule() {

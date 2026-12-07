@@ -118,6 +118,7 @@ struct Counts {
 struct Accumulator {
     keys: BTreeMap<Key, Counts>,
     oldest_minute: Option<u64>,
+    newest_minute: Option<u64>,
     #[cfg(test)]
     take_key_visits: usize,
 }
@@ -128,6 +129,10 @@ impl Accumulator {
         self.oldest_minute = Some(
             self.oldest_minute
                 .map_or(minute, |oldest| oldest.min(minute)),
+        );
+        self.newest_minute = Some(
+            self.newest_minute
+                .map_or(minute, |newest| newest.max(minute)),
         );
         let counts = self
             .keys
@@ -147,6 +152,26 @@ impl Accumulator {
         }
     }
 
+    /// Whether any bucket belongs to a minute other than `open_minute`.
+    fn holds_other_than(&self, open_minute: u64) -> bool {
+        self.oldest_minute
+            .is_some_and(|oldest| oldest != open_minute)
+            || self
+                .newest_minute
+                .is_some_and(|newest| newest != open_minute)
+    }
+
+    /// Every bucket except the open minute's. A bucket dated after the open
+    /// minute is closed too: it was recorded before the wall clock stepped
+    /// back, and holding it until the clock returns to its minute would keep
+    /// its counts only in memory for as long as the step.
+    fn take_except(&mut self, open_minute: u64) -> Vec<Unwritten> {
+        if !self.holds_other_than(open_minute) {
+            return Vec::new();
+        }
+        self.take_where(|minute| minute != open_minute)
+    }
+
     fn take(&mut self, before_minute: u64) -> Vec<Unwritten> {
         if self
             .oldest_minute
@@ -154,8 +179,13 @@ impl Accumulator {
         {
             return Vec::new();
         }
+        self.take_where(|minute| minute < before_minute)
+    }
+
+    fn take_where(&mut self, closed: impl Fn(u64) -> bool) -> Vec<Unwritten> {
         let mut rows = Vec::new();
         let mut oldest_remaining: Option<u64> = None;
+        let mut newest_remaining: Option<u64> = None;
         #[cfg(test)]
         let visits = &mut self.take_key_visits;
         self.keys.retain(|(peer, module, tool, minute), counts| {
@@ -163,9 +193,11 @@ impl Accumulator {
             {
                 *visits += 1;
             }
-            if *minute >= before_minute {
+            if !closed(*minute) {
                 oldest_remaining =
                     Some(oldest_remaining.map_or(*minute, |oldest| oldest.min(*minute)));
+                newest_remaining =
+                    Some(newest_remaining.map_or(*minute, |newest| newest.max(*minute)));
                 return true;
             }
             rows.push(Unwritten {
@@ -199,6 +231,7 @@ impl Accumulator {
             false
         });
         self.oldest_minute = oldest_remaining;
+        self.newest_minute = newest_remaining;
         rows
     }
 }
@@ -316,14 +349,24 @@ async fn run(mut writer: Writer, mut receiver: mpsc::Receiver<Command>, clock: i
     let mut accumulator = Accumulator::default();
     loop {
         let now = clock();
-        let next_minute = now / MINUTE_MS * MINUTE_MS + MINUTE_MS;
+        let current_minute = now / MINUTE_MS * MINUTE_MS;
+        // Only the current minute is open. A bucket from any other minute is
+        // closed and written at once: one the clock moved past before this
+        // loop came round (a commit can run across the boundary), or one
+        // dated after a backward clock step. Otherwise the timer fires when
+        // the current minute ends and writes everything but the new minute.
+        let (wait_ms, open_minute) = if accumulator.holds_other_than(current_minute) {
+            (0, current_minute)
+        } else {
+            (current_minute + MINUTE_MS - now, current_minute + MINUTE_MS)
+        };
         // An absolute deadline, so a steady stream of reads cannot keep
         // postponing the retry of unwritten rows.
         let retry_at = writer.retry_at;
         tokio::select! {
             biased;
-            () = tokio::time::sleep(Duration::from_millis(next_minute - now)), if accumulator.oldest_minute.is_some() => {
-                let rows = accumulator.take(next_minute);
+            () = tokio::time::sleep(Duration::from_millis(wait_ms)), if accumulator.oldest_minute.is_some() => {
+                let rows = accumulator.take_except(open_minute);
                 writer.write(rows, 1).await;
             }
             () = tokio::time::sleep_until(retry_at.unwrap_or_else(Instant::now)), if retry_at.is_some() => {
@@ -341,7 +384,7 @@ async fn run(mut writer: Writer, mut receiver: mpsc::Receiver<Command>, clock: i
                     // rows wait in the writer's capped backlog instead and
                     // the read is acknowledged at once.
                     let cutoff = clock() / MINUTE_MS * MINUTE_MS;
-                    let mut rows = accumulator.take(cutoff);
+                    let mut rows = accumulator.take_except(cutoff);
                     let outside_current_minute = event.ts_unix_ms / MINUTE_MS * MINUTE_MS != cutoff;
                     accumulator.record(event);
                     if accumulator.keys.len() >= MAX_KEYS || outside_current_minute {

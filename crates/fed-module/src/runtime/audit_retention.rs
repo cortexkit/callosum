@@ -35,6 +35,10 @@ fn audit_cutoff_unix_ms(now_unix_ms: u64, retention_ms: u64) -> i64 {
 /// rows per day of uptime.
 const AGE_CUTOFF_CATCH_UP: u64 = 4;
 
+/// How far the age cutoff may move past the stored base before the base is
+/// written again when nothing is due for age pruning.
+const AGE_BASE_PERSIST_STEP_MS: i64 = 3_600_000;
+
 /// Keeps audit age pruning from moving faster than real time.
 ///
 /// The age cutoff is `now - retention`, and `now` is the wall clock, which a
@@ -230,10 +234,19 @@ pub(super) async fn run_audit_retention_batches(
         let batch_store = Arc::clone(store);
         let incoming_target = continuation_target;
         let outcome = run_blocking("audit retention prune", move || {
-            // The age pass persists how far it has advanced even when it
-            // deletes nothing; otherwise a base behind the oldest row could
-            // never move again.
-            if age_cutoff > base {
+            // The stored base only matters after a restart, where it is the
+            // point age pruning resumes from; within this process the cutoff
+            // comes from `age_clock`. A stored base that lags is the safe
+            // direction (it prunes less), so it is written only when that
+            // matters: before this cutoff deletes rows by age, or once it has
+            // moved an hour past the stored base. Writing it on every wake
+            // cost an idle daemon a store commit every 30 seconds. The hourly
+            // write still moves a base that sits days behind the oldest row,
+            // so a restart loses at most an hour of catch-up.
+            if age_cutoff > base
+                && (age_cutoff.saturating_sub(base) >= AGE_BASE_PERSIST_STEP_MS
+                    || batch_store.fed_audit_age_prefix_remains(age_cutoff)?)
+            {
                 batch_store.audit_age_cutoff_advance(age_cutoff)?;
             }
             let mut oldest = None;

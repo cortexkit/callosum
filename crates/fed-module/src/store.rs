@@ -1567,6 +1567,7 @@ struct LedgerKey {
 
 #[path = "store/read_summary.rs"]
 mod read_summary;
+pub use audit::AuditWriteHealth;
 pub use read_summary::ReadSummaryHealth;
 
 /// The fed-module's lease-guarded, migrated store.
@@ -1590,6 +1591,7 @@ pub struct FedStore {
     /// retention worker after a committed audit append or relay retention change.
     audit_prune_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     audit_append_wake_rows: std::sync::atomic::AtomicU64,
+    audit_writes: audit::AuditWrites,
     relay_retention: Mutex<RelayRetentionSchedule>,
     relay_attempt_boot_boundary: i64,
     #[cfg(feature = "fault-hooks")]

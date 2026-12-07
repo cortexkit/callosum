@@ -191,6 +191,7 @@ impl FedStore {
             orphan_releases: Mutex::new(orphan_releases),
             audit_prune_wake: Mutex::new(None),
             audit_append_wake_rows: std::sync::atomic::AtomicU64::new(0),
+            audit_writes: Default::default(),
             relay_retention: Mutex::new(RelayRetentionSchedule::default()),
             relay_attempt_boot_boundary,
             #[cfg(feature = "fault-hooks")]

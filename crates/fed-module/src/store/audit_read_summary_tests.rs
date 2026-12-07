@@ -465,8 +465,76 @@ async fn failing_summary_backlog_stays_capped_and_counts_dropped_reads() {
     barrier(&store).await;
     assert_eq!(rows(&store).len(), BACKLOG_CAP);
     assert_eq!(store.read_summary_health().unwritten_rows, 0);
+    assert!(
+        store.audit_rows_unrecorded(),
+        "read counts dropped since the store opened stay reported to health"
+    );
     assert_eq!(
         store.verify_audit_chain().unwrap(),
         super::super::AuditChainState::Intact
+    );
+}
+
+/// A loop that reads the clock after a minute has ended, before that
+/// minute's bucket was taken (a commit can run across the boundary), must
+/// still write the closed bucket at once, not at the following boundary.
+#[tokio::test(start_paused = true)]
+async fn a_bucket_closed_before_the_timer_is_armed_is_written_at_once() {
+    use std::sync::atomic::AtomicUsize;
+    let (store, _, _) = fixture();
+    let cut = MINUTE + MINUTE_MS;
+    let start = Instant::now();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    // The first two clock reads (the loop top and the read's cutoff) fall in
+    // the last millisecond of the minute; every later read is in the next one.
+    let summaries = ReadSummaries::start_with_clock(Arc::downgrade(&store), move || {
+        if counter.fetch_add(1, Ordering::SeqCst) < 2 {
+            cut - 1
+        } else {
+            cut + start.elapsed().as_millis() as u64
+        }
+    });
+    summaries.record(read("a", "m", "read", cut - 1, 1)).await;
+    tokio::time::advance(Duration::from_secs(59)).await;
+    let (tx, rx) = oneshot::channel();
+    summaries.sender.send(Command::Barrier(tx)).await.unwrap();
+    rx.await.unwrap();
+    let written = rows(&store).len();
+    summaries.flush().await;
+    assert_eq!(
+        (written, rows(&store).len()),
+        (1, 1),
+        "the bucket closed at {cut} must be written before the next boundary"
+    );
+}
+
+/// After the wall clock steps back, a bucket recorded before the step is no
+/// longer the open minute and is written at once, not held in memory until
+/// the clock reaches its minute again.
+#[tokio::test(start_paused = true)]
+async fn a_backward_clock_step_writes_the_bucket_from_before_the_step() {
+    let (store, _, clock) = fixture();
+    store
+        .audit_pure(read("a", "m", "read", MINUTE + 1, 1))
+        .await;
+    // The wall clock steps back 30 minutes.
+    clock.store(1, Ordering::SeqCst);
+    barrier(&store).await;
+    for minute in 1..=10_u64 {
+        clock.store(minute * MINUTE_MS + 1, Ordering::SeqCst);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        barrier(&store).await;
+    }
+    store
+        .audit_pure(read("b", "m", "read", 10 * MINUTE_MS + 2, 1))
+        .await;
+    barrier(&store).await;
+    let written = rows(&store).len();
+    store.flush_read_summaries().await;
+    assert_eq!(
+        (written, rows(&store).len()),
+        (1, 2),
+        "the bucket from before the step must not wait for the clock to return"
     );
 }

@@ -166,6 +166,76 @@ async fn health_summary_names_an_audit_history_problem() {
     );
 }
 
+/// While the newest audit commit has failed, health is degraded with one
+/// plain sentence and the counts go in the metrics; the next successful
+/// commit clears the reason and keeps the count.
+#[tokio::test]
+async fn health_degrades_while_audit_rows_go_unrecorded_and_clears_after_a_commit() {
+    let dir = std::env::temp_dir().join(format!("health-audit-writes-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Arc::new(
+        FedStore::open(&cortexkit_store::StorageDescriptor {
+            module_id: "callosum".into(),
+            storage_namespace: "default".into(),
+            isolation: cortexkit_store::Isolation::Module,
+            backend: cortexkit_store::StorageBackend::Sqlite {
+                path: dir.join("store.db").to_string_lossy().into_owned(),
+            },
+        })
+        .unwrap(),
+    );
+    let health = Arc::new(HealthState::default());
+    health.attach_audit_store(&store);
+    let event = crate::store::AuditEvent {
+        ts_unix_ms: 1,
+        peer_fingerprint: "fp".into(),
+        incarnation: "inc".into(),
+        seq: 1,
+        module: "m".into(),
+        tool: "t".into(),
+        decision: "refused".into(),
+        outcome: Some("error".into()),
+        duration_ms: None,
+        detail: None,
+    };
+    assert_eq!(health.report_async().await.0, HealthStatus::Ok);
+
+    store
+        .fault_hooks()
+        .arm(crate::store::FaultPoint::BeforeAuditBatchCommit);
+    assert!(store.append_audit(&event).is_err());
+    let report = health.report_async().await;
+    let writes = report.2["audit"]["writes"].clone();
+    assert_health_summary(
+        report,
+        HealthStatus::Degraded,
+        "Device activity history isn't being recorded; see the Connected Devices log",
+    );
+    assert_eq!(writes["failed_commits"], 1);
+    assert_eq!(writes["failing"], true);
+    assert!(writes["last_failure_unix_ms"].as_u64().is_some());
+
+    store.append_audit(&event).unwrap();
+    let report = health.report_async().await;
+    assert_eq!((report.0, report.1.as_deref()), (HealthStatus::Ok, None));
+    assert_eq!(report.2["audit"]["writes"]["failed_commits"], 1);
+    assert_eq!(report.2["audit"]["writes"]["failing"], false);
+    drop(store);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// The unrecorded-audit reason fits the summary limit beside the longest
+/// failing reason.
+#[tokio::test]
+async fn the_unrecorded_audit_reason_fits_beside_a_failing_reason() {
+    let line = format!(
+        "The account signing key does not match the saved key; {}",
+        AUDIT_ROWS_UNRECORDED
+    );
+    assert!(line.chars().count() <= subc_protocol::session::HEALTH_SUMMARY_MAX_CHARS);
+    assert!(!AUDIT_ROWS_UNRECORDED.contains(['\n', '{', '"']));
+}
+
 #[tokio::test]
 async fn health_summary_names_newer_keys_seen_by_a_peer() {
     let health = Arc::new(HealthState::default());

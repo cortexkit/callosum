@@ -350,6 +350,78 @@ fn audited_records_and_ordinary_appends_share_one_intact_chain() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// A damaged hash on the newest audit row must not refuse the audited ledger
+/// commit that records a call's outcome: the outcome and its rows commit,
+/// chained from the damaged value as stored, and pruning later preserves the
+/// damaged row as a break and leaves an intact chain behind it.
+#[test]
+fn a_damaged_newest_audit_hash_does_not_block_an_audited_record() {
+    let dir = temp_dir("audited-record-damaged-tail");
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    store.append_audit(&audit_event(1, "fed_busy")).unwrap();
+    store
+        .store
+        .with_conn(|conn| {
+            conn.execute("UPDATE fed_audit SET row_hash = x'ff' WHERE row_id = 1", [])?;
+            Ok(())
+        })
+        .unwrap();
+    admit(&store, &effect(1));
+    store
+        .ledger_record_audited(
+            store.ledger_test_peer_key(PEER).unwrap(),
+            PEER,
+            &effect(1),
+            "response",
+            b"ok",
+            false,
+            0,
+            &[audit_event(1, "allowed"), audit_event(1, "settled")],
+        )
+        .unwrap();
+    assert_eq!(decisions(&store, 1), vec!["fed_busy", "allowed", "settled"]);
+    let outcome = store
+        .fed_audit_prune_batch(i64::MAX, 1_000_000, 750_000, 1, None)
+        .unwrap();
+    assert_eq!(outcome.chain_broken_at, Some(1));
+    assert!(outcome.break_preserved);
+    assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+    drop(store);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// A failed audited ledger commit counts as an audit write failure for
+/// health, and the next one that commits clears it.
+#[test]
+fn a_failed_audited_record_is_reported_as_an_audit_write_failure() {
+    let dir = temp_dir("audited-record-write-health");
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    let record = |seq: u64| {
+        store.ledger_record_audited(
+            store.ledger_test_peer_key(PEER).unwrap(),
+            PEER,
+            &effect(seq),
+            "response",
+            b"ok",
+            false,
+            0,
+            &[audit_event(seq, "allowed"), audit_event(seq, "settled")],
+        )
+    };
+    admit(&store, &effect(1));
+    store.fault_hooks().arm(FaultPoint::BeforeLedgerCommit);
+    assert!(record(1).is_err());
+    let health = store.audit_write_health();
+    assert_eq!((health.failed_commits, health.failing), (1, true));
+    assert!(store.audit_rows_unrecorded());
+    record(1).unwrap();
+    let health = store.audit_write_health();
+    assert_eq!((health.failed_commits, health.failing), (1, false));
+    assert!(!store.audit_rows_unrecorded());
+    drop(store);
+    std::fs::remove_dir_all(dir).ok();
+}
+
 #[test]
 fn audited_record_commits_once() {
     let dir = temp_dir("audited-record-commits");

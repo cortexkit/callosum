@@ -755,7 +755,7 @@ fn cap_outcome(kind: ShareResultKind, body: Vec<u8>) -> ShareReply {
     }
 }
 
-async fn append_refusal_audit(
+pub(super) async fn append_refusal_audit(
     store: Arc<FedStore>,
     peer: &Peer,
     mut event: AuditEvent,
@@ -766,11 +766,23 @@ async fn append_refusal_audit(
         event.peer_fingerprint, fed_core::pairing::display_safe(&peer.name), event.module, event.tool,
     );
     event.detail = Some(AuditEvent::refusal_detail(code, None));
-    let _ = tokio::time::timeout(
+    // A refusal is answered whether or not its row was written, but a row the
+    // store refused or did not write in time is a gap in the audit log, so
+    // say so. A panic or cancellation is already logged by `run_blocking`.
+    match tokio::time::timeout(
         SHARE_STORE_BOUND,
         run_blocking("share refusal audit", move || store.append_audit(&event)),
     )
-    .await;
+    .await
+    {
+        Ok(Ok(Ok(()))) | Ok(Err(_)) => {}
+        Ok(Ok(Err(error))) => {
+            tracing::error!(target: "runtime", "share refusal audit append failed: {error}")
+        }
+        Err(_) => tracing::error!(target: "runtime",
+            "share refusal audit append did not finish within {SHARE_STORE_BOUND:?}; \
+             the refusal was answered before its audit row was written"),
+    }
 }
 
 #[allow(clippy::too_many_arguments)] // Mirror the audit identity, operation and outcome fields.
