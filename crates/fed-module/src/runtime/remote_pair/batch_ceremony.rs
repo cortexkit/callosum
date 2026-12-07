@@ -158,6 +158,8 @@ impl RemotePairHub {
                 }
             }
         };
+        // A cancel while the open waits for the target's queue keeps it from
+        // going out: no window is opened and no hourly open spent on it.
         let sent = Self::send_under_owner(
             batch,
             &control,
@@ -166,6 +168,7 @@ impl RemotePairHub {
                 device_key: *batch.device_key.as_bytes(),
                 class: batch.class,
             },
+            Some(&batch.stopping),
         )
         .await;
         let mut state = batch.progress.lock().await;
@@ -194,20 +197,26 @@ impl RemotePairHub {
         batch.settle(&mut state);
     }
 
+    /// Send `frame` to the target while the batch's owner and the target's
+    /// session last. With `stop`, a cancellation of that token while the
+    /// frame waits for the queue also keeps it from being sent.
     async fn send_under_owner(
         batch: &Batch,
         control: &Control,
         deadline: Instant,
         frame: Frame,
+        stop: Option<&CancellationToken>,
     ) -> bool {
         let ended = batch.owner.ended();
+        let stopped = || stop.is_some_and(CancellationToken::is_cancelled);
         tokio::select! {
             biased;
             () = ended.cancelled() => false,
             () = control.ended.cancelled() => false,
+            () = async { match stop { Some(stop) => stop.cancelled().await, None => std::future::pending().await } } => false,
             result = tokio::time::timeout_at(deadline.min(Instant::now() + Duration::from_secs(3)), control.handle.reserve_send()) => {
                 let Ok(Ok(permit)) = result else { return false };
-                !ended.is_cancelled() && !control.ended.is_cancelled() && Instant::now() < deadline
+                !ended.is_cancelled() && !control.ended.is_cancelled() && !stopped() && Instant::now() < deadline
                     && permit.send(OutboundFrame { header_json: frame.header().into_bytes(), body: Vec::new() }).is_ok()
             }
         }
@@ -411,6 +420,10 @@ impl RemotePairHub {
                     attempt: proof,
                     decision: Decision::Confirm,
                 },
+                // A matching child is confirmed under the batch's consent; a
+                // later cancel leaves it to finish (fed-wire: only
+                // unconfirmed children end).
+                None,
             )
             .await;
         let mut cancel = false;
@@ -520,6 +533,7 @@ impl Batch {
         }
         state.exiting = outcome;
         self.prompt_ended.cancel();
+        self.stopping.cancel();
         for child in &mut state.children {
             match child.state {
                 TargetState::Waiting if child.lease.is_some() => {

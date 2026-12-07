@@ -243,6 +243,10 @@ pub(crate) struct Batch {
     owner: Owner,
     progress: AsyncMutex<Progress>,
     pub(crate) prompt_ended: CancellationToken,
+    /// Cancelled once the batch stops opening targets: a cancel, the
+    /// device's loss or the end of the offer. An open still waiting for its
+    /// target's control queue is then not sent.
+    stopping: CancellationToken,
     started: Instant,
     local: watch::Sender<BatchWatchReply>,
     remote: watch::Sender<Option<OfferWatchReply>>,
@@ -548,6 +552,7 @@ impl RemotePairHub {
             reply,
             started: Instant::now(),
             prompt_ended: CancellationToken::new(),
+            stopping: CancellationToken::new(),
             progress: AsyncMutex::new(Progress {
                 children,
                 phase: BatchState::Confirming,

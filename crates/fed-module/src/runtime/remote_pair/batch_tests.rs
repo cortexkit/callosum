@@ -1193,3 +1193,39 @@ async fn remote_pair_batch_cancel_during_parked_open_ends_the_batch() {
     rig.shutdown.cancel();
     assert!(rig.hub.drain(WAIT).await);
 }
+
+/// A cancel while an open waits for the target's queue stops that open, even
+/// if the queue drains right after: the target opens no window and spends
+/// none of the confirmer's hourly opens.
+#[tokio::test]
+async fn remote_pair_batch_cancel_during_queue_wait_sends_no_open() {
+    let rig = Rig::new();
+    let d = d_peer(&rig, &rig.device, true).await;
+    let mut parked = t_peer(&rig, &rig.confirmer, "Parked computer").await;
+    let batch = start(&rig, &d, true).await;
+    let held = hold_queue(&parked.control.handle);
+    assert!(!held.is_empty());
+    accept_and_wait_for_lease(&rig, &d, &batch, &parked).await;
+    rig.hub.cancel_batch(&batch).await;
+    drop(held);
+    assert!(
+        timeout(Duration::from_millis(500), parked.next())
+            .await
+            .is_err(),
+        "an open went out after the cancel"
+    );
+    let mut view = batch.subscribe();
+    timeout(
+        WAIT,
+        view.wait_for(|reply| reply.state == b::BatchState::Ended),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        batch.subscribe().borrow().targets[0].code,
+        Some(b::TargetCode::Expired)
+    );
+    rig.shutdown.cancel();
+    assert!(rig.hub.drain(WAIT).await);
+}
