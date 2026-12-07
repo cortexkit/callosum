@@ -437,8 +437,11 @@ async fn settled_call(
     effect
 }
 
-/// MUTATION: mint a fixed incarnation in store.rs when creating a new store;
-/// the peer sees the old incarnation after the store is recreated.
+/// Every start sends under a fresh effect incarnation, whether the store was
+/// kept or recreated, so a store restored from a backup can't reuse an effect id
+/// (fed-wire §8.8). Sequence numbers keep coming from the store's counter.
+/// MUTATION: skip minting the effect incarnation in `FedStore::open_for_serving`;
+/// the peer sees the old incarnation after a restart with the store kept.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "builds a sibling daemon and restarts its origin store"]
 async fn origin_9_1_effect_id_discipline() {
@@ -454,9 +457,9 @@ async fn origin_9_1_effect_id_discipline() {
         .catalog(vec![ListeningPeer::catalog_entry("n", true, false)])
         .await;
     let second = settled_call(&fixture, &mut consumer, 10).await;
-    assert_eq!(
+    assert_ne!(
         second.incarnation, first.incarnation,
-        "OW: preserved store changed incarnation"
+        "OW: a restart with the store kept reused the effect incarnation"
     );
     assert!(
         second.seq > first.seq,
@@ -477,8 +480,8 @@ async fn origin_9_1_effect_id_discipline() {
     let (root, keys) = fixture.stop().await;
     let store = crate::common::read_origin_store(&root.join("data"));
     assert_eq!(
-        store.incarnation, third.incarnation,
-        "OS: recreated identity"
+        store.effect_incarnation, third.incarnation,
+        "OS: stored effect incarnation"
     );
     assert!(
         store

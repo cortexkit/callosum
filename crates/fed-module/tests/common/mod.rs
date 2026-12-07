@@ -1236,7 +1236,10 @@ pub(crate) async fn start_origin_rig(
 }
 
 pub(crate) struct OriginStore {
+    /// The store's stable identity, which names its pairings.
     pub(crate) incarnation: String,
+    /// The namespace of effects sent since the last start (fresh every start).
+    pub(crate) effect_incarnation: String,
     pub(crate) roster_keys: Vec<String>,
     pub(crate) send_log: Vec<(String, String, String, i64, Option<String>)>,
     pub(crate) peer_epoch_poison: Vec<(String, String, i64, String)>,
@@ -1276,11 +1279,12 @@ pub(crate) fn read_origin_store(root: &Path) -> OriginStore {
         let conn =
             rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .ok()?;
-        let incarnation: String = conn
+        let (incarnation, effect_incarnation): (String, String) = conn
             .query_row(
-                "SELECT incarnation FROM fed_identity WHERE id = 0",
+                "SELECT incarnation, COALESCE(effect_incarnation, incarnation)
+                 FROM fed_identity WHERE id = 0",
                 [],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .ok()?;
         let roster_keys = conn
@@ -1306,6 +1310,7 @@ pub(crate) fn read_origin_store(root: &Path) -> OriginStore {
             .collect();
         Some(OriginStore {
             incarnation,
+            effect_incarnation,
             roster_keys,
             send_log,
             peer_epoch_poison,
