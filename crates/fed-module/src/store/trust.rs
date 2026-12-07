@@ -389,6 +389,17 @@ fn trust_tables_at(schema: u32) -> impl Iterator<Item = TrustTableSpec> {
         .chain((schema < DEVICE_ACCESS_SCHEMA).then_some(LEGACY_OFF_TABLE))
 }
 
+fn omit_local_join_workflow(tables: &mut BTreeMap<String, Vec<TrustRow>>) {
+    if let Some(rows) = tables.get_mut("fed_enrollment_state") {
+        // The account pin travels; an unfinished join and the result of a
+        // previous join refer to local vault material and must not resume here.
+        rows.retain(|row| {
+            !matches!(row.get("name"), Some(TrustSqlValue::Text(name)) if
+                matches!(name.as_str(), crate::pair_join::ATTEMPT_FIELD | crate::pair_join::RESULT_FIELD))
+        });
+    }
+}
+
 /// Export the complete Trust and Peer-memory axes from one read transaction.
 ///
 /// The document records the machine id stored in the exported store's
@@ -420,6 +431,7 @@ pub fn export_trust_document(store_path: &Path) -> Result<TrustExportArtifact, S
             export_table_rows(&transaction, spec, schema_version)?,
         );
     }
+    omit_local_join_workflow(&mut tables);
     transaction
         .commit()
         .map_err(|error| trust_error(format!("commit trust export snapshot: {error}")))?;
@@ -1771,6 +1783,7 @@ pub(super) fn import_trust_document_with_clock(
         .map_err(|error| trust_error(format!("parse trust document: {error}")))?;
     validate_trust_document(&document)?;
     check_trust_document_machine(document.machine_id.as_ref(), local_machine_id)?;
+    omit_local_join_workflow(&mut document.tables);
     upgrade_legacy_trust(&mut document);
     upgrade_legacy_device_access(&mut document)?;
     let prepared = prepared_trust_rows(&document)?;
