@@ -258,7 +258,7 @@ fn all_send_log_statements_keep_their_plans_without_redundant_indexes() {
         .into_iter()
         .filter(|sql| sql.contains("send_log"))
         .collect::<Vec<_>>();
-    assert_eq!(queries.len(), 23, "update the send-log statement inventory");
+    assert_eq!(queries.len(), 22, "update the send-log statement inventory");
     let plans = |conn: &Connection| {
         queries
             .iter()

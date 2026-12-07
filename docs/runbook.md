@@ -1054,16 +1054,20 @@ opposite restore rules:
   per-organization authority and the peer-memory tables. A person confirmed
   this state and it cannot be rebuilt from the cloud, so it is restored.
 - **Everything else:** the exactly-once ledger, the audit chain, the counters
-  and the store identity. These must never be restored. A stale copy would
-  present past mutations as not yet executed, under an incarnation for which
-  peers already hold ledger rows. A restored audit tip would let new rows chain
-  from it with a silent gap.
+  and the store identity. These are not part of a trust restore. A restored
+  audit tip would let new rows chain from it with a silent gap.
 
-Putting a backup copy of `store.db` in place is unsupported and unsafe.
-Callosum does not refuse that replacement today: it can start with old
-ledger and audit history under the same store identity.
+Putting a backup copy of `store.db` in place is still unsupported: it brings
+back old audit and trust history even though Connected Devices starts with a
+fresh effect incarnation and ledger epoch.
 The only supported restore path is `ck callosum trust export` from the backup,
 followed by `ck callosum trust import` into a fresh store.
+
+- Restart Connected Devices after resuming a VM snapshot that includes memory
+  or a hibernation image. The resumed process does not start a fresh namespace
+  until restarted.
+- Check the device list after any restore. Pairings and access choices from
+  the backup can come back, including devices removed since the backup.
 
 Procedure (stop the daemon first; the import refuses if any lease in the
 directory is held):

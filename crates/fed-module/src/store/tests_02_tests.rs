@@ -2078,38 +2078,19 @@
         let plans = store
             .store
             .with_conn(|conn| {
-                let queries = [
-                    "EXPLAIN QUERY PLAN SELECT seq FROM send_log
-                     WHERE peer_fp = ?1 AND mutating = 1 AND state IN ('intent', 'sent')
-                     ORDER BY seq ASC LIMIT 1",
-                    "EXPLAIN QUERY PLAN SELECT incarnation, seq FROM send_log
-                     WHERE peer_fp = ?1 AND mutating = 1 AND seq < ?2
-                     ORDER BY seq DESC LIMIT 1",
-                ];
-                let mut plans = Vec::new();
-                let mut first = conn.prepare(queries[0])?;
-                plans.extend(
-                    first
-                        .query_map(rusqlite::params!["peer-a"], |row| row.get::<_, String>(3))?
-                        .collect::<rusqlite::Result<Vec<_>>>()?,
-                );
-                let mut predecessor = conn.prepare(queries[1])?;
-                plans.extend(
-                    predecessor
-                        .query_map(rusqlite::params!["peer-a", 3_i64], |row| {
-                            row.get::<_, String>(3)
-                        })?
-                        .collect::<rusqlite::Result<Vec<_>>>()?,
-                );
+                let mut query = conn.prepare(&format!("EXPLAIN QUERY PLAN {SEND_LOG_WATERMARK_QUERY}"))?;
+                let plans = query
+                    .query_map(rusqlite::params!["peer-a", store.incarnation()], |row| row.get::<_, String>(3))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(plans)
             })
             .unwrap();
         assert!(plans
             .iter()
-            .any(|plan| plan.contains("send_log_mutating_unsettled_peer_seq")));
+            .any(|plan| plan.contains("send_log_unsettled") && plan.contains("incarnation=?")));
         assert!(plans
             .iter()
-            .any(|plan| plan.contains("send_log_mutating_peer_seq")));
+            .any(|plan| plan.contains("send_log_peer_seq") && plan.contains("incarnation=?")));
         assert!(plans.iter().all(|plan| !plan.contains("USE TEMP B-TREE")));
 
         drop(store);

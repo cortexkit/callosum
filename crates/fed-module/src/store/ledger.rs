@@ -407,7 +407,7 @@ impl FedStore {
                 });
             }
 
-            accrue_ledger_reachable_time(&transaction, peer_fp, reachable_delta_ms)?;
+            accrue_ledger_reachable_time(&transaction, peer_fp, reachable_delta_ms, Some(&effect.incarnation))?;
             meta =
                 query_ledger_meta(&transaction, peer_fp, &effect.incarnation)?.unwrap_or_default();
             meta.high_water_seq = Some(
@@ -661,7 +661,7 @@ impl FedStore {
                     return Err(rusqlite::Error::InvalidQuery);
                 }
                 repeated_proof = true;
-                accrue_ledger_reachable_time(conn, peer_fp, reachable_delta_ms)?;
+                accrue_ledger_reachable_time(conn, peer_fp, reachable_delta_ms, None)?;
                 return Ok(if reachable_delta_ms > 0 {
                     LedgerApplyResult::Committed
                 } else {
@@ -683,7 +683,7 @@ impl FedStore {
                     && stored_body == body
                     && stored_binary == binary
                 {
-                    accrue_ledger_reachable_time(conn, peer_fp, reachable_delta_ms)?;
+                    accrue_ledger_reachable_time(conn, peer_fp, reachable_delta_ms, None)?;
                     append_audit_rows_tx(conn, audit)?;
                     #[cfg(feature = "fault-hooks")]
                     if self.fault_hooks.fail(FaultPoint::BeforeLedgerCommit) {
@@ -742,7 +742,7 @@ impl FedStore {
                 })
             };
 
-            accrue_ledger_reachable_time(conn, peer_fp, reachable_delta_ms)?;
+            accrue_ledger_reachable_time(conn, peer_fp, reachable_delta_ms, None)?;
             let meta = query_ledger_meta(conn, peer_fp, &effect.incarnation)?.unwrap_or_default();
             let changed = conn.execute(
                 "UPDATE dedup_ledger
@@ -1110,10 +1110,12 @@ impl FedStore {
             let prior_usage = query_usage_row(conn, peer_fp)?;
             let mut usage = prior_usage.unwrap_or_default();
             let prior_generation = usage.superseded_through_generation;
-            let mappings = ledger_incarnation_generations(conn, peer_fp)?;
             let mut newly_exempted = BTreeSet::new();
 
             if generation > prior_generation {
+                // A normal start changes the incarnation, not the attested
+                // generation. Only a new supersession can release old quota.
+                let mappings = ledger_incarnation_generations(conn, peer_fp)?;
                 newly_exempted.extend(
                     mappings
                         .iter()
@@ -1280,7 +1282,7 @@ impl FedStore {
         })
     }
 
-    /// Add reachable-session time to every serving-ledger incarnation for a peer.
+    /// Add reachable-session time to every incarnation still retaining rows for a peer.
     ///
     /// Production retention uses the due-aware operations below. This direct
     /// operation remains for callers that explicitly require an immediate flush.
@@ -1293,7 +1295,7 @@ impl FedStore {
             return Ok(LedgerApplyResult::Noop);
         }
         self.with_ledger_transaction(peer_fp, |conn| {
-            let updated = accrue_ledger_reachable_time(conn, peer_fp, reachable_ms)?;
+            let updated = accrue_ledger_reachable_time(conn, peer_fp, reachable_ms, None)?;
             Ok(if updated > 0 {
                 LedgerApplyResult::Committed
             } else {
@@ -1401,7 +1403,7 @@ impl FedStore {
 
             let has_rows = ledger_has_rows(&transaction, peer_fp)?;
             let accrued_incarnations =
-                accrue_ledger_reachable_time(&transaction, peer_fp, pending_ms)?;
+                accrue_ledger_reachable_time(&transaction, peer_fp, pending_ms, None)?;
             // Enumerate once, after accrual, under the write lock. The earlier
             // existence probe only decided whether to start a transaction; a
             // concurrent writer may have removed its eligible rows. If no rows
@@ -1429,6 +1431,7 @@ impl FedStore {
             let usage = query_usage_row(&transaction, peer_fp)?;
             if let RetentionMaintenance::Prune { .. } = maintenance {
                 for candidate in candidates {
+                    let rows_before = totals.row_count;
                     let remaining = SERVING_LEDGER_PRUNE_BATCH_ROWS - totals.row_count;
                     if remaining == 0 {
                         break;
@@ -1485,6 +1488,13 @@ impl FedStore {
                             remaining,
                         )?;
                         totals.merge(range_pruned)?;
+                    }
+                    if totals.row_count > rows_before {
+                        clear_empty_incarnation_clock(
+                            &transaction,
+                            peer_fp,
+                            &candidate.incarnation,
+                        )?;
                     }
                 }
             }
@@ -1862,7 +1872,7 @@ pub(super) fn has_eligible_retention_rows(
     conn.query_row(
         counted_sql(
             "SELECT EXISTS(
-            SELECT 1 FROM ledger_meta AS m WHERE m.peer_fp = ?1
+             SELECT 1 FROM ledger_meta AS m WHERE m.peer_fp = ?1
               AND (m.confirmed_watermark_seq != -1 OR EXISTS (
                   SELECT 1 FROM ledger_confirmed_ranges AS r
                    WHERE r.peer_fp = m.peer_fp AND r.incarnation = m.incarnation))
@@ -2494,28 +2504,60 @@ fn accrue_ledger_reachable_time(
     conn: &rusqlite::Connection,
     peer_fp: &str,
     reachable_delta_ms: u64,
+    incoming_incarnation: Option<&str>,
 ) -> rusqlite::Result<usize> {
     if reachable_delta_ms == 0 {
         return Ok(0);
     }
     let delta = i64::try_from(reachable_delta_ms)
         .map_err(|_| counter_error("reachable-time delta does not fit sqlite INTEGER"))?;
-    let max_reachable = conn.query_row(
-        "SELECT MAX(reachable_time_ms) FROM ledger_meta WHERE peer_fp = ?1",
-        rusqlite::params![peer_fp],
-        |row| row.get::<_, Option<i64>>(0),
-    )?;
+    // Seek once per incarnation with retained rows; do not walk past either
+    // every retained effect or all past incarnations. Include the incoming
+    // incarnation if it needs a timestamp before its first insert.
+    let active = "WITH RECURSIVE retained(incarnation) AS (
+        SELECT MIN(incarnation) FROM dedup_ledger WHERE peer_fp = ?1
+        UNION ALL
+        SELECT (SELECT MIN(incarnation) FROM dedup_ledger
+                WHERE peer_fp = ?1 AND incarnation > retained.incarnation)
+        FROM retained WHERE incarnation IS NOT NULL
+    ), active(incarnation) AS (
+        SELECT incarnation FROM retained WHERE incarnation IS NOT NULL
+        UNION SELECT ?2 WHERE ?2 IS NOT NULL
+    )";
+    let max_reachable = conn
+        .prepare_cached(&format!(
+            "{active} SELECT MAX(m.reachable_time_ms) FROM active
+         CROSS JOIN ledger_meta m ON m.peer_fp = ?1 AND m.incarnation = active.incarnation"
+        ))?
+        .query_row(rusqlite::params![peer_fp, incoming_incarnation], |row| {
+            row.get::<_, Option<i64>>(0)
+        })?;
     if let Some(max_reachable) = max_reachable {
         checked_nonnegative(max_reachable, "ledger_meta.reachable_time_ms")?
             .checked_add(delta)
             .ok_or_else(|| counter_error("reachable_time_ms overflow"))?;
     }
-    conn.execute(
-        "UPDATE ledger_meta
-         SET reachable_time_ms = reachable_time_ms + ?2
-         WHERE peer_fp = ?1",
-        rusqlite::params![peer_fp, delta],
-    )
+    conn.prepare_cached(&format!(
+        "{active} UPDATE ledger_meta SET reachable_time_ms = reachable_time_ms + ?3
+         WHERE peer_fp = ?1 AND incarnation IN (SELECT incarnation FROM active)"
+    ))?
+    .execute(rusqlite::params![peer_fp, incoming_incarnation, delta])
+}
+
+fn clear_empty_incarnation_clock(
+    conn: &rusqlite::Connection,
+    peer_fp: &str,
+    incarnation: &str,
+) -> rusqlite::Result<()> {
+    // With no row timestamps left to age, the clock is disposable. The floor,
+    // high-water mark and confirmations still answer status and replay checks.
+    conn.prepare_cached(
+        "UPDATE ledger_meta SET reachable_time_ms = 0
+         WHERE peer_fp = ?1 AND incarnation = ?2 AND reachable_time_ms != 0
+           AND NOT EXISTS (SELECT 1 FROM dedup_ledger WHERE peer_fp = ?1 AND incarnation = ?2)",
+    )?
+    .execute(rusqlite::params![peer_fp, incarnation])?;
+    Ok(())
 }
 
 fn ledger_claim_matches(

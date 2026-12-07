@@ -578,6 +578,12 @@ const SEND_LOG_COMPACTION_EPOCHS_QUERY: &str = "WITH RECURSIVE epoch_keys(peer_l
               LIMIT 1
          )";
 
+const SEND_LOG_WATERMARK_QUERY: &str = "SELECT MAX(seq) FROM send_log INDEXED BY send_log_peer_seq
+    WHERE peer_fp = ?1 AND incarnation = ?2 AND mutating = 1 AND seq < COALESCE((
+        SELECT MIN(seq) FROM send_log INDEXED BY send_log_unsettled
+        WHERE state IN ('intent', 'sent') AND peer_fp = ?1 AND incarnation = ?2 AND mutating = 1
+    ), 9223372036854775807)";
+
 // Force the ordered partial index: SQLite otherwise favors the recorded-history
 // index for `ORDER BY seq` and filters every already-compacted row.
 const SEND_LOG_COMPACTION_CANDIDATES_QUERY: &str =
@@ -591,9 +597,13 @@ const SEND_LOG_COMPACTION_CANDIDATES_QUERY: &str =
         AND outcome_body IS NOT NULL
         AND settled_ms IS NOT NULL
         AND settled_ms <= ?3
-        AND seq <= ?4
+        AND NOT EXISTS (
+            SELECT 1 FROM send_log AS gap INDEXED BY send_log_unsettled
+            WHERE gap.state IN ('intent','sent') AND gap.mutating = 1
+              AND gap.peer_fp = send_log.peer_fp AND gap.incarnation = send_log.incarnation
+              AND gap.seq <= send_log.seq)
       ORDER BY seq ASC
-      LIMIT ?5";
+      LIMIT ?4";
 
 const SEND_LOG_RECORDED_BODY_BYTES_QUERY: &str = "SELECT COALESCE(SUM(LENGTH(outcome_body)), 0)
        FROM send_log INDEXED BY send_log_recorded_body

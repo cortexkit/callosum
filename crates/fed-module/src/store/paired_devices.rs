@@ -5,9 +5,10 @@ pub(in crate::store) fn undo_paired_device_schema_fixture(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<()> {
     // Both legacy fixtures begin with the current schema, then rewind the
-    // migration log. Remove its later scheduling metadata too.
+    // migration log. Remove its later namespace and scheduling metadata too.
     conn.execute_batch(
-        "DROP TRIGGER fed_roster_revision_roster_insert;
+        "ALTER TABLE fed_identity DROP COLUMN effect_incarnation;
+        DROP TRIGGER fed_roster_revision_roster_insert;
         DROP TRIGGER fed_roster_revision_roster_update;
         DROP TRIGGER fed_roster_revision_roster_delete;
         DROP TRIGGER fed_roster_revision_hold_insert;

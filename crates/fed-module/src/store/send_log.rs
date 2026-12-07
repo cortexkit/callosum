@@ -458,15 +458,62 @@ impl FedStore {
 
     /// Highest destination-scoped settled mutating seq for the peer.
     ///
-    /// The sequence counter is global, so gaps for other peers are irrelevant.
-    /// The two indexed seeks find the first unsettled row and its predecessor;
-    /// later terminal rows cannot advance the watermark past that gap.
+    /// Only the current incarnation rides new calls. Earlier incarnations are
+    /// confirmed separately on keepalives.
     pub fn send_log_settled_watermark(
         &self,
         peer_fp: &str,
     ) -> Result<Option<EffectRef>, StoreError> {
-        self.store
-            .with_conn(|conn| send_log_settled_watermark_conn(conn, peer_fp))
+        self.store.with_read(|conn| {
+            send_log_settled_watermark_conn(conn, peer_fp, self.effect_incarnation())
+        })
+    }
+
+    /// One final watermark per finished earlier incarnation. Read these after
+    /// reconnect recovery has settled outstanding changes to the peer. Seek
+    /// between incarnations instead of reading their individual effects.
+    /// Retry on a new session: a write is not a peer ACK.
+    pub(crate) fn send_log_prior_watermarks(
+        &self,
+        peer_fp: &str,
+        peer_ledger_epoch: &str,
+    ) -> Result<Vec<EffectRef>, StoreError> {
+        let watermarks = self.store.with_read(|conn| {
+            let mut query = conn.prepare_cached(
+                "WITH RECURSIVE incarnations(incarnation) AS (
+                     SELECT MIN(incarnation) FROM send_log WHERE peer_fp = ?1
+                     UNION ALL
+                     SELECT (SELECT MIN(incarnation) FROM send_log
+                              WHERE peer_fp = ?1 AND incarnation > incarnations.incarnation)
+                       FROM incarnations WHERE incarnation IS NOT NULL
+                 )
+                 SELECT i.incarnation, (SELECT MAX(seq) FROM send_log
+                    WHERE peer_fp = ?1 AND incarnation = i.incarnation AND mutating = 1)
+                 FROM incarnations i
+                 WHERE i.incarnation != ?2 AND NOT EXISTS (
+                     SELECT 1 FROM send_log INDEXED BY send_log_unsettled
+                     WHERE state IN ('intent','sent') AND peer_fp = ?1
+                       AND incarnation = i.incarnation AND mutating = 1
+                 )",
+            )?;
+            let rows = query.query_map(
+                rusqlite::params![peer_fp, self.effect_incarnation()],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)),
+            )?;
+            rows.filter_map(|row| match row {
+                Ok((incarnation, Some(seq))) => Some(
+                    nonnegative_i64(seq, "settled effect seq")
+                        .map(|seq| EffectRef { incarnation, seq }),
+                ),
+                Ok((_, None)) => None,
+                Err(error) => Some(Err(error)),
+            })
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        if self.is_peer_epoch_poisoned(peer_fp, peer_ledger_epoch) {
+            return Ok(Vec::new());
+        }
+        Ok(watermarks)
     }
 
     /// Epochs with age-eligible retained bodies for one origin peer.
@@ -494,15 +541,16 @@ impl FedStore {
         peer_fp: &str,
     ) -> Result<Option<u64>, StoreError> {
         self.store.with_conn(|conn| {
-            let Some(watermark) = send_log_settled_watermark_conn(conn, peer_fp)? else {
-                return Ok(None);
-            };
             let oldest: Option<i64> = conn.query_row(
                 "SELECT MIN(settled_ms) FROM send_log INDEXED BY send_log_compaction_candidates
-                 WHERE peer_fp = ?1 AND mutating = 1 AND state = 'recorded'
-                   AND body_compacted = 0 AND outcome_body IS NOT NULL AND settled_ms IS NOT NULL
-                   AND peer_ledger_epoch IS NOT NULL AND seq <= ?2",
-                rusqlite::params![peer_fp, sql_seq(watermark.seq, "compaction watermark")?],
+                  WHERE peer_fp = ?1 AND mutating = 1 AND state = 'recorded'
+                    AND body_compacted = 0 AND outcome_body IS NOT NULL AND settled_ms IS NOT NULL
+                    AND peer_ledger_epoch IS NOT NULL AND NOT EXISTS (
+                        SELECT 1 FROM send_log AS gap INDEXED BY send_log_unsettled
+                        WHERE gap.state IN ('intent','sent') AND gap.mutating = 1
+                          AND gap.peer_fp = send_log.peer_fp AND gap.incarnation = send_log.incarnation
+                          AND gap.seq <= send_log.seq)",
+                [peer_fp],
                 |row| row.get(0),
             )?;
             oldest
@@ -516,10 +564,9 @@ impl FedStore {
 
     /// Compact one bounded batch of old recorded bodies for an epoch.
     ///
-    /// The caller holds the in-memory epoch fence while this transaction runs;
-    /// this method intentionally owns no admission lock. The settled watermark is
-    /// read in the same immediate transaction as candidate selection so a batch
-    /// cannot pass an unsettled gap observed by a concurrent origin write.
+    /// The caller holds the admission lock that prevents compaction from racing
+    /// a regression alarm for the destination ledger. Candidate selection checks for
+    /// unsettled gaps in the same incarnation and transaction.
     pub fn send_log_compact(
         &self,
         peer_fp: &str,
@@ -551,9 +598,6 @@ impl FedStore {
         // cap, so a configured oversized body cannot be stranded forever.
         let byte_budget = byte_budget.max(DEFAULT_MAX_BODY_BYTES);
         with_write_transaction(self, |transaction| {
-            let Some(watermark) = send_log_settled_watermark_conn(transaction, peer_fp)? else {
-                return Ok(SendLogCompaction::default());
-            };
             let available = {
                 let mut stmt = transaction.prepare_cached(SEND_LOG_COMPACTION_CANDIDATES_QUERY)?;
                 let available = stmt
@@ -562,7 +606,6 @@ impl FedStore {
                             peer_fp,
                             peer_ledger_epoch,
                             sql_seq(cutoff_ms, "body-retention cutoff")?,
-                            sql_seq(watermark.seq, "confirmed watermark seq")?,
                             batch_limit,
                         ],
                         |row| {
@@ -816,60 +859,26 @@ impl FedStore {
     }
 }
 
-/// Find the destination-scoped settled watermark using the current transaction.
-///
-/// This shared form keeps compaction's watermark read and candidate update in one
-/// immediate transaction.
+/// Find the settled prefix in one snapshot so a concurrent intent cannot appear
+/// between the gap check and the last-sequence lookup.
 fn send_log_settled_watermark_conn(
     conn: &rusqlite::Connection,
     peer_fp: &str,
+    incarnation: &str,
 ) -> rusqlite::Result<Option<EffectRef>> {
-    let first_unsettled = {
-        let mut stmt = conn.prepare_cached(
-            "SELECT seq FROM send_log
-             WHERE peer_fp = ?1 AND mutating = 1 AND state IN ('intent', 'sent')
-             ORDER BY seq ASC LIMIT 1",
-        )?;
-        stmt.query_row(rusqlite::params![peer_fp], |row| row.get::<_, i64>(0))
-            .map(Some)
-            .or_else(|error| match error {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                other => Err(other),
-            })?
-    };
+    let row = conn
+        .prepare_cached(SEND_LOG_WATERMARK_QUERY)?
+        .query_row(rusqlite::params![peer_fp, incarnation], |row| {
+            row.get::<_, Option<i64>>(0)
+        })?;
 
-    let row = match first_unsettled {
-        Some(seq) => {
-            let mut stmt = conn.prepare_cached(
-                "SELECT incarnation, seq FROM send_log
-                 WHERE peer_fp = ?1 AND mutating = 1 AND seq < ?2
-                 ORDER BY seq DESC LIMIT 1",
-            )?;
-            stmt.query_row(rusqlite::params![peer_fp, seq], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })
-        }
-        None => {
-            let mut stmt = conn.prepare_cached(
-                "SELECT incarnation, seq FROM send_log
-                 WHERE peer_fp = ?1 AND mutating = 1
-                 ORDER BY seq DESC LIMIT 1",
-            )?;
-            stmt.query_row(rusqlite::params![peer_fp], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })
-        }
-    }
-    .map(Some)
-    .or_else(|error| match error {
-        rusqlite::Error::QueryReturnedNoRows => Ok(None),
-        other => Err(other),
-    })?;
-
-    Ok(row.map(|(incarnation, seq)| EffectRef {
-        incarnation,
-        seq: seq as u64,
-    }))
+    row.map(|seq| {
+        nonnegative_i64(seq, "watermark seq").map(|seq| EffectRef {
+            incarnation: incarnation.to_string(),
+            seq,
+        })
+    })
+    .transpose()
 }
 
 pub(super) fn send_log_get_conn(

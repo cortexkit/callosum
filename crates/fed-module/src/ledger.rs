@@ -1753,7 +1753,10 @@ mod tests {
             .ledger_meta_get(peer_fp, &effect.incarnation)
             .unwrap()
             .unwrap();
-        assert_eq!(meta.reachable_time_ms, 100);
+        assert_eq!(
+            meta.reachable_time_ms, 0,
+            "no row still needs time to accrue"
+        );
         assert_eq!(meta.expired_floor_seq, Some(effect.seq));
         assert_eq!(
             reachability
@@ -1798,7 +1801,8 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .reachable_time_ms,
-            100
+            0,
+            "the pruned incarnation no longer has a row that needs ageing"
         );
         assert_eq!(
             store

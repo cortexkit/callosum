@@ -388,7 +388,7 @@
     }
     #[cfg(test)]
     #[test]
-    fn ledger_admit_accrues_reachable_time_for_every_incarnation() {
+    fn ledger_admit_accrues_reachable_time_for_incarnations_with_rows() {
         let dir = temp_dir("ledger-all-incarnations-accrual");
         let store = FedStore::open(&descriptor(&dir)).unwrap();
         let peer_fp = "peer-incarnations";
@@ -414,6 +414,13 @@
                 },
             )
             .unwrap();
+
+        // Incarnation A has an outcome whose retention clock is still needed.
+        let earlier = EffectRef { incarnation: inc_a.into(), seq: 1024 };
+        let result = store
+            .ledger_admit_typed(peer_fp, &earlier, 32, 4, 1024, 0, None, &mut || true)
+            .unwrap();
+        assert_eq!(result.decision, LedgerAdmitDecision::Admit);
 
         store
             .ledger_admit_typed(
@@ -452,6 +459,68 @@
 
         drop(store);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn finished_incarnation_cleanup_keeps_replay_fences_and_unfinished_rows() {
+        let dir = temp_dir("finished-ledger-incarnation");
+        let store = FedStore::open_for_serving(&descriptor(&dir)).unwrap();
+        let peer = "peer";
+        let finished = EffectRef { incarnation: "earlier".into(), seq: 2048 };
+        let unfinished = EffectRef { incarnation: "later".into(), seq: 4096 };
+        for effect in [&finished, &unfinished] {
+            store.ledger_note_incarnation_generation(peer, &effect.incarnation, 1)
+                .unwrap();
+            // A new namespace can start in a later reservation block.
+            let result = store
+                .ledger_admit_typed(peer, effect, 32, 4, 1024, 0, None, &mut || true)
+                .unwrap();
+            assert_eq!(result.decision, LedgerAdmitDecision::Admit);
+        }
+        store.ledger_record(peer, &finished, "response", b"old outcome", false, 0).unwrap();
+        store.ledger_apply_confirmed_ranges(peer, &[fed_core::frame::ConfirmedRange {
+            incarnation: finished.incarnation.clone(), from: finished.seq, to: finished.seq,
+        }]).unwrap();
+        let confirm = |effect: &EffectRef, seq| {
+            store.ledger_note_confirmed_watermark(peer, &EffectRef { seq, ..effect.clone() }).unwrap()
+        };
+        assert_eq!(confirm(&unfinished, 4000), Some(4000));
+        assert_eq!(confirm(&finished, 2048), Some(2048));
+        assert_eq!(confirm(&finished, 1024), Some(2048));
+        assert_eq!(confirm(&unfinished, 3000), Some(4000));
+        store.poison_peer_epoch(peer, "old-serving-epoch", "fixture regression").unwrap();
+
+        store.ledger_prune_due(peer, 10, 5).unwrap();
+        assert_eq!(store.ledger_lookup(peer, &finished).unwrap(), LedgerAnswer::Expired);
+        assert_eq!(
+            store.ledger_lookup(peer, &unfinished).unwrap(),
+            LedgerAnswer::NotFound { ledger_complete: false },
+        );
+        let usage = store.ledger_usage(peer).unwrap();
+        assert_eq!((usage.row_count, usage.reserved_bytes, usage.settled_bytes), (1, 32, 0));
+        let meta = |effect: &EffectRef| store.ledger_meta_get(peer, &effect.incarnation).unwrap().unwrap();
+        let finished_meta = meta(&finished);
+        assert_eq!(finished_meta.high_water_seq, Some(2048));
+        assert_eq!(finished_meta.expired_floor_seq, Some(2048));
+        assert_eq!(finished_meta.reachable_time_ms, 0);
+        let unfinished_meta = meta(&unfinished);
+        assert_eq!(unfinished_meta.confirmed_watermark_seq, Some(4000));
+        assert_eq!(unfinished_meta.reachable_time_ms, 10);
+        assert!(store.is_peer_epoch_poisoned(peer, "old-serving-epoch"));
+        store.store.with_read(|conn| {
+            assert_eq!(ledger_incarnation_generations(conn, peer)?.len(), 2);
+            let ranges = conn.query_row(
+                "SELECT count(*) FROM ledger_confirmed_ranges WHERE peer_fp = ?1",
+                [peer], |row| row.get::<_, i64>(0),
+            )?;
+            assert_eq!(ranges, 0, "the floor supersedes the old confirmation range");
+            Ok(())
+        }).unwrap();
+        store.ledger_accrue_reachable_time(peer, 5).unwrap();
+        assert_eq!(meta(&finished).reachable_time_ms, 0);
+        assert_eq!(meta(&unfinished).reachable_time_ms, 15);
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
     #[cfg(test)]
     #[test]

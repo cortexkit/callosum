@@ -2682,25 +2682,35 @@ impl ConnectionManager {
             driver_abort.abort();
             return None;
         }
-        let store = Arc::clone(&self.runtime.shared.store);
-        let watermark_peer = peer_fp.clone();
-        let watermark_epoch = negotiated.peer_ledger_epoch.clone();
-        // A keepalive can let the destination prune its ledger. Do not seed
-        // the writer before recovery has checked for a same-epoch contradiction.
-        match run_blocking("session watermark read", move || {
-            cortexkit_fed_client::read_epoch_watermark(&*store, &watermark_peer, &watermark_epoch)
-        })
-        .await
-        {
-            Ok(Ok(Some(watermark))) => {
-                let _ = handle.set_watermark(watermark).await;
-            }
-            Ok(Ok(None)) | Err(_) => {}
-            Ok(Err(e)) => {
-                tracing::error!(target: "runtime", "send-log session watermark load failed: {e}")
-            }
-        }
         if negotiated.peer_supports_effects() {
+            let store = Arc::clone(&self.runtime.shared.store);
+            let watermark_peer = peer_fp.clone();
+            let watermark_epoch = negotiated.peer_ledger_epoch.clone();
+            // A keepalive can let the destination prune its ledger. Do not seed
+            // the writer before recovery has checked for a same-epoch contradiction.
+            match run_blocking("session watermark read", move || {
+                let prior = store.send_log_prior_watermarks(&watermark_peer, &watermark_epoch)?;
+                let current = store.send_log_settled_watermark(&watermark_peer)?;
+                if store.is_peer_epoch_poisoned(&watermark_peer, &watermark_epoch) {
+                    return Ok((None, Vec::new()));
+                }
+                Ok::<_, cortexkit_store::StoreError>((current, prior))
+            })
+            .await
+            {
+                Ok(Ok((current, prior))) => {
+                    if let Some(watermark) = current {
+                        let _ = handle.set_watermark(watermark).await;
+                    }
+                    if !prior.is_empty() {
+                        let _ = handle.set_prior_watermarks(prior).await;
+                    }
+                }
+                Err(_) => {}
+                Ok(Err(e)) => {
+                    tracing::error!(target: "runtime", "send-log session watermark load failed: {e}")
+                }
+            }
             let store = Arc::clone(&self.runtime.shared.store);
             let attested_peer = peer.public_key;
             let attested_fp = peer_fp.clone();

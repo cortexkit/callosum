@@ -1482,7 +1482,7 @@
                 let mut statement = conn.prepare(&explain)?;
                 let plans = statement
                     .query_map(
-                        rusqlite::params!["peer-plan", "peer-epoch", 0_i64, i64::MAX, 128_i64],
+                        rusqlite::params!["peer-plan", "peer-epoch", 0_i64, 128_i64],
                         |row| row.get::<_, String>(3),
                     )?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1500,6 +1500,53 @@
             "the candidate index must also provide sequence ordering: {plans:?}"
         );
 
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn finished_origin_incarnations_confirm_and_compact_without_crossing_an_unsettled_gap() {
+        let dir = temp_dir("send-log-start-prefixes");
+        let descriptor = descriptor(&dir);
+        let make = |store: &FedStore, terminal| {
+            let effect = EffectRef {
+                incarnation: store.effect_incarnation().into(),
+                seq: store.next_seq().unwrap(),
+            };
+            store.send_log_intent("peer", "remote", "epoch", &effect, "mod", "mutate").unwrap();
+            if terminal {
+                store.send_log_settle(&effect, "response", b"recorded").unwrap();
+            }
+            effect
+        };
+        let (gap, behind_gap) = {
+            let store = FedStore::open_for_serving(&descriptor).unwrap();
+            (make(&store, false), make(&store, true))
+        };
+        let finished = {
+            let store = FedStore::open_for_serving(&descriptor).unwrap();
+            make(&store, true)
+        };
+        let store = FedStore::open_for_serving(&descriptor).unwrap();
+        let current = make(&store, true);
+        assert_eq!(store.send_log_settled_watermark("peer").unwrap(), Some(current.clone()));
+        assert_eq!(store.send_log_prior_watermarks("peer", "epoch").unwrap(), vec![finished.clone()]);
+
+        store.store.with_conn(|conn| {
+            conn.execute("UPDATE send_log SET settled_ms = 0 WHERE state = 'recorded'", [])?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(store.send_log_compact("peer", "epoch", 32).unwrap().rows, 2);
+        for (effect, compacted) in [(&current, true), (&finished, true), (&behind_gap, false)] {
+            assert_eq!(store.send_log_get(effect).unwrap().unwrap().body_compacted, compacted);
+        }
+        store.send_log_settle_state(&gap, "ambiguous").unwrap();
+        let prior = store.send_log_prior_watermarks("peer", "epoch").unwrap();
+        assert_eq!(prior.len(), 2);
+        assert!(prior.contains(&behind_gap));
+        assert!(prior.contains(&finished));
+        store.poison_peer_epoch("peer", "epoch", "fixture regression").unwrap();
+        assert!(store.send_log_prior_watermarks("peer", "epoch").unwrap().is_empty());
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
@@ -1554,7 +1601,7 @@
                 let mut statement = conn.prepare(SEND_LOG_COMPACTION_CANDIDATES_QUERY)?;
                 let selected = statement
                     .query_map(
-                        rusqlite::params!["peer-plan", "peer-epoch", 0_i64, 10001_i64, 128_i64],
+                        rusqlite::params!["peer-plan", "peer-epoch", 0_i64, 128_i64],
                         |row| row.get::<_, i64>(1),
                     )?
                     .collect::<rusqlite::Result<Vec<_>>>()?;

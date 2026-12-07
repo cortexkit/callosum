@@ -567,6 +567,7 @@ pub enum CloseReason {
 pub enum SessionCommand {
     Send(OutboundFrame),
     SetWatermark(EffectRef),
+    SetPriorWatermarks(Vec<EffectRef>),
     /// Graceful close: send `bye {code}` before shutdown unless the peer's
     /// current staleness deadline expires while the write is blocked.
     Bye {
@@ -731,6 +732,16 @@ impl SessionHandle {
 
     pub async fn set_watermark(&self, watermark: EffectRef) -> Result<(), SessionClosed> {
         self.enqueue(SessionCommand::SetWatermark(watermark)).await
+    }
+
+    /// Queue the final settlement prefixes of earlier origin incarnations.
+    /// The driver sends each once, alternating with the current prefix.
+    pub async fn set_prior_watermarks(
+        &self,
+        watermarks: Vec<EffectRef>,
+    ) -> Result<(), SessionClosed> {
+        self.enqueue(SessionCommand::SetPriorWatermarks(watermarks))
+            .await
     }
 
     /// Request a graceful bye + close.
@@ -1348,6 +1359,8 @@ pub struct SessionDriver<S> {
     negotiated: NegotiatedSession,
     ours: HelloParams,
     confirmed_watermark: Option<EffectRef>,
+    prior_watermarks: std::collections::VecDeque<EffectRef>,
+    prior_watermark_next: bool,
     subscription_high_water: Option<u64>,
     events: mpsc::Sender<SessionEvent>,
     commands: mpsc::Receiver<SessionCommand>,
@@ -1631,6 +1644,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 negotiated,
                 ours,
                 confirmed_watermark: None,
+                prior_watermarks: std::collections::VecDeque::new(),
+                prior_watermark_next: false,
                 subscription_high_water: None,
                 events: evt_tx,
                 bye_commands: cmd_tx.downgrade(),
@@ -2318,7 +2333,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 // Schedule our keepalive from outbound activity only, ahead of
                 // ready inbound traffic. An existing frame cannot be interleaved.
                 () = sleep_until(next_keepalive), if outbound.is_none() && closing.is_none() => {
-                    outbound = Some(PendingOutboundFrame::new(keepalive_header(self.confirmed_watermark.as_ref()), Vec::new()));
+                    // Send the current prefix at least every other keepalive.
+                    // A failed write ends the session; reconnect reconstructs
+                    // the earlier prefixes from the durable send log.
+                    let prior = if self.prior_watermark_next || self.confirmed_watermark.is_none() {
+                        self.prior_watermarks.pop_front()
+                    } else {
+                        None
+                    };
+                    self.prior_watermark_next = prior.is_none();
+                    let watermark = prior.as_ref().or(self.confirmed_watermark.as_ref());
+                    outbound = Some(PendingOutboundFrame::new(keepalive_header(watermark), Vec::new()));
                 },
                 turn = async {
                     // Randomized selection gives each bounded I/O/command turn
@@ -2372,6 +2397,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                             }
                         },
                         Some(SessionCommand::SetWatermark(watermark)) => self.confirmed_watermark = Some(watermark),
+                        Some(SessionCommand::SetPriorWatermarks(watermarks)) => self.prior_watermarks = watermarks.into(),
                         Some(SessionCommand::Bye { code }) => close!(CloseReason::LocalBye { code }),
                         Some(SessionCommand::ProtocolViolation { what }) => close!(CloseReason::Violation { what }),
                         None => close!(CloseReason::LocalBye { code: "fed_shutdown".into() }),
@@ -6459,6 +6485,55 @@ mod tests {
                     confirmed_effects: None,
                 }
             );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prior_watermarks_are_sent_once_without_starving_current() {
+        let ((sa, na, ra), (sb, nb, rb)) = establish_pair(CarrierKind::Tcp).await;
+        let (driver, handle, _events) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
+        let (peer, _peer_handle, mut peer_events) =
+            SessionDriver::new(sb, nb, rb, params("bob", INC_B));
+        tokio::spawn(driver.run());
+        tokio::spawn(peer.run());
+        let current = EffectRef {
+            incarnation: INC_A.into(),
+            seq: 301,
+        };
+        let older = EffectRef {
+            incarnation: INC_B.into(),
+            seq: 100,
+        };
+        let oldest = EffectRef {
+            incarnation: "0b9f3f5e-7c1a-4f4e-9d61-2f0c3a8e5b11".into(),
+            seq: 20,
+        };
+        handle.set_watermark(current.clone()).await.unwrap();
+        handle
+            .set_prior_watermarks(vec![older.clone(), oldest.clone()])
+            .await
+            .unwrap();
+
+        for expected in [
+            current.clone(),
+            older,
+            current.clone(),
+            oldest,
+            current.clone(),
+            current,
+        ] {
+            let event = tokio::time::timeout(Duration::from_secs(2), peer_events.recv())
+                .await
+                .expect("watermark keepalive should arrive");
+            match event {
+                Some(SessionEvent::Keepalive {
+                    confirmed_watermark,
+                    ..
+                }) => {
+                    assert_eq!(confirmed_watermark, Some(expected));
+                }
+                other => panic!("expected a keepalive, got {other:?}"),
+            }
         }
     }
 

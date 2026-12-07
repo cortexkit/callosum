@@ -197,7 +197,8 @@ mod tests {
             let root = temp_dir("recovery");
             let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
             let bob = DeviceKeypair::generate().unwrap();
-            let peer_params = params("peer", PEER_INCARNATION);
+            let mut peer_params = params("peer", PEER_INCARNATION);
+            peer_params.ledger_epoch = "peer-ledger-epoch".into();
             Self::connect(root, store, bob, peer_params, peer_features, keepalive_ms).await
         }
 
