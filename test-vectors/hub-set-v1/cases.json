@@ -1,0 +1,134 @@
+{
+  "cases": {
+    "choose_paired_computer": {
+      "params": {
+        "fingerprint": "425ed4e4a36b30ea21b90e21c712c649"
+      },
+      "prompt": "Make \"Studio\" the hub for all your computers?",
+      "reply": {}
+    },
+    "choose_self": {
+      "params": {
+        "self": true
+      },
+      "prompt": "Make \"Workshop\" the hub for all your computers?",
+      "reply": {}
+    },
+    "clear_hub": {
+      "params": {
+        "clear": true
+      },
+      "prompt": "Stop using a hub for your computers?",
+      "reply": {}
+    },
+    "confirmation_backoff_with_retry_after": {
+      "error": {
+        "code": "fed_operator_confirmation_backoff",
+        "detail": {
+          "retry_after_ms": 5000
+        },
+        "message": "hub choice unchanged"
+      },
+      "params": {
+        "fingerprint": "425ed4e4a36b30ea21b90e21c712c649"
+      },
+      "prompt": "Make \"Studio\" the hub for all your computers?"
+    },
+    "confirmation_backoff_without_retry_after": {
+      "error": {
+        "code": "fed_operator_confirmation_backoff",
+        "message": "hub choice unchanged"
+      },
+      "params": {
+        "fingerprint": "425ed4e4a36b30ea21b90e21c712c649"
+      },
+      "prompt": "Make \"Studio\" the hub for all your computers?"
+    },
+    "confirmation_refused": {
+      "error": {
+        "code": "fed_operator_confirmation_refused",
+        "message": "operator confirmation declined or unavailable; hub unchanged"
+      },
+      "params": {
+        "fingerprint": "425ed4e4a36b30ea21b90e21c712c649"
+      },
+      "prompt": "Make \"Studio\" the hub for all your computers?"
+    },
+    "invalid_fingerprint": {
+      "error": {
+        "code": "fed_bad_request",
+        "message": "invalid hub selector"
+      },
+      "params": {
+        "fingerprint": "not-a-fingerprint"
+      }
+    },
+    "misused_only_if_lone": {
+      "error": {
+        "code": "fed_bad_request",
+        "message": "only_if_lone must be true and used with only self: true"
+      },
+      "params": {
+        "clear": true,
+        "only_if_lone": true
+      }
+    },
+    "not_paired": {
+      "error": {
+        "code": "fed_not_paired",
+        "message": "hub must be a paired computer"
+      },
+      "params": {
+        "fingerprint": "11111111111111111111111111111111"
+      }
+    },
+    "not_ready": {
+      "error": {
+        "code": "fed_not_ready",
+        "message": "hub choice is not ready"
+      },
+      "params": {
+        "clear": true
+      }
+    },
+    "pairing_changed_during_confirmation": {
+      "error": {
+        "code": "fed_not_paired",
+        "message": "pairing changed during confirmation"
+      },
+      "params": {
+        "fingerprint": "425ed4e4a36b30ea21b90e21c712c649"
+      },
+      "prompt": "Make \"Studio\" the hub for all your computers?"
+    },
+    "setup_after_pairing": {
+      "error": {
+        "code": "fed_hub_confirmation_required",
+        "message": "a computer was paired; confirm the hub choice"
+      },
+      "params": {
+        "only_if_lone": true,
+        "self": true
+      }
+    },
+    "setup_self": {
+      "params": {
+        "only_if_lone": true,
+        "self": true
+      },
+      "reply": {}
+    },
+    "two_selectors": {
+      "error": {
+        "code": "fed_bad_request",
+        "message": "choose exactly one hub selector"
+      },
+      "params": {
+        "clear": true,
+        "self": true
+      }
+    }
+  },
+  "operation": "callosum.hub_set",
+  "version": "hub-set-v1"
+}
