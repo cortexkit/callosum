@@ -142,9 +142,8 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # downstream copy. Other outgoing files, such as rdv-wire/device-record-key.json
 # and signing-key.json, are outside these pinned release sets and remain unlisted.
 #
-# The two renewal files are copied from cortexkit-cloud, which serves the
-# device-token renewal routes: they record that service's real requests and
-# replies.
+# The renewal vectors and device name exchanges are copied from cortexkit-cloud,
+# which serves the device-token renewal and device name routes.
 VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/local-caller-outcomes-v1/README.md": {
         "sha256": "143020d423d13e51a33a6b7b022f4e3c13ee1182c5f97351ba0ad46dc4d7e448",
@@ -1400,6 +1399,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "sha256": "79914c123c618bfceca2345b4c4406bf847951834b202e9a663aeb06126e0d84",
         "source_repo": "cortexkit-cloud@35212bd0db6647fd805f26f4ef76e2269931452b (renewal-vectors-v1)",
         "source_path": "test-vectors/rendezvous/README.md",
+    },
+    "test-vectors/device-name-put-v1/name-put-replies.json": {
+        "sha256": "81bc402e818b873aa0b5fe74504b0f26a4708be1d2603d878b95ff8289ce37bc",
+        "source_repo": "cortexkit-cloud@84e8092f",
+        "source_path": "test-vectors/rendezvous/name-put-replies.json",
+    },
+    "test-vectors/device-name-put-v1/README.md": {
+        "sha256": "ff3a812b445f2706da1bfbb342bdb6e6260272d71b3f1d641297789e4735c3ce",
+        "source_repo": "callosum (device-name-put-v1 vectors)",
+        "source_path": "test-vectors/device-name-put-v1/README.md",
+    },
+    "test-vectors/device-name-put-v1/SHA256SUMS": {
+        "sha256": "961ace56d65071ecf88ea96e6dc1d36906f1d6cb2282d9c65db480f7e41f418a",
+        "source_repo": "callosum (device-name-put-v1 vectors)",
+        "source_path": "test-vectors/device-name-put-v1/SHA256SUMS",
     },
     "test-vectors/paired-devices/cases.json": {
         "sha256": "9bf5afa89ce776252e8a0e7bbadefe83799bda111da97748dce6349414f30901",

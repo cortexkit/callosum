@@ -26,6 +26,8 @@ mod device_approval_ops;
 pub(crate) mod enrollment;
 mod help;
 mod join;
+#[cfg(test)]
+pub(crate) use join::exit_for as join_step_exit_for;
 pub(crate) mod remote_pair;
 mod remote_pair_ops;
 mod secret_ops;

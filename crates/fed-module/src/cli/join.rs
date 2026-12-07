@@ -144,7 +144,7 @@ fn finish(
 /// Refusals the daemon raises before saving anything are final; everything that means
 /// the daemon, vault or cloud did not answer may pass. An unexpected code is reported as
 /// a plain failure so the caller does not retry it forever.
-fn exit_for(code: &str) -> u8 {
+pub(crate) fn exit_for(code: &str) -> u8 {
     match code {
         REFUSED
         | crate::device_name::REFUSED
