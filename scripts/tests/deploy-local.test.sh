@@ -8,6 +8,7 @@ mkdir -p "$root/target"
 scratch="$(mktemp -d "$root/target/deploy-local-test.XXXXXX")"
 trap 'rm -rf "$scratch"' EXIT
 real_python="$(command -v python3)"
+export CK_TEST_PYTHON="$real_python"
 mkdir -p "$scratch/bin"
 cat >"$scratch/bin/mock" <<'MOCK'
 #!/usr/bin/env bash
@@ -37,7 +38,30 @@ case "$name" in
   sleep) : ;;
   ck)
     case "$*" in
-      'module restart callosum') echo restart >>"$CK_TEST_DIR/restarts"; touch "$CK_TEST_DIR/restarted" ;;
+      'module restart callosum')
+        [ ! -e "$CK_TEST_DIR/disabled" ] || exit 1
+        echo restart >>"$CK_TEST_DIR/lifecycle"; touch "$CK_TEST_DIR/restarted" ;;
+      '--json module stop callosum')
+        echo stop >>"$CK_TEST_DIR/lifecycle"
+        case "$CK_TEST_CASE" in
+          stop_failed) exit 1 ;;
+          stop_unconfirmed)
+            echo '{"module_id":"callosum","applied":true,"module":{"enabled":false,"state":"draining"}}'
+            exit 0 ;;
+          migration_during_stop)
+            "$CK_TEST_PYTHON" - "$XDG_DATA_HOME/cortexkit/callosum/store.db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("INSERT INTO cortexkit_schema_version VALUES ('fed', 8)")
+PY
+            ;;
+        esac
+        touch "$CK_TEST_DIR/disabled"
+        echo '{"module_id":"callosum","applied":true,"module":{"enabled":false,"state":"disabled"}}' ;;
+      'module start callosum')
+        [ -e "$CK_TEST_DIR/disabled" ] || exit 1
+        [ "$(<"$HOME/.local/share/cortexkit/bin/ck-callosum")" = 'old binary' ] || exit 1
+        echo start >>"$CK_TEST_DIR/lifecycle"; rm "$CK_TEST_DIR/disabled" ;;
       '--json provenance callosum')
         if [ ! -e "$CK_TEST_DIR/restarted" ]; then
           if [ "$CK_TEST_CASE" = no_backup ]; then exit 1; fi
@@ -119,8 +143,20 @@ ENV
       fi ;;
     same_schema)
       test_name=deploy_local_failed_health_restores_previous_binary
-      if [ "$status" = 0 ] || [ "$(<"$CK_TEST_DIR/home/.local/share/cortexkit/bin/ck-callosum")" != 'old binary' ] || [ "$(wc -l <"$CK_TEST_DIR/restarts" | tr -d ' ')" != 2 ]; then
-        echo "FAIL $test_name: failed health did not restore and restart previous binary"; failed=1; return
+      if [ "$status" = 0 ] || [ "$(<"$CK_TEST_DIR/home/.local/share/cortexkit/bin/ck-callosum")" != 'old binary' ] \
+        || [ "$(<"$CK_TEST_DIR/lifecycle")" != "$(printf 'restart\nstop\nstart')" ]; then
+        echo "FAIL $test_name: rollback must stop the candidate, then restore and start the previous binary"; failed=1; return
+      fi ;;
+    migration_during_stop|stop_failed|stop_unconfirmed)
+      test_name="deploy_local_rollback_refused_$1"
+      if [ "$status" = 0 ] || [ "$(<"$CK_TEST_DIR/home/.local/share/cortexkit/bin/ck-callosum")" != 'new binary' ] \
+        || [ "$(<"$CK_TEST_DIR/lifecycle")" != "$(printf 'restart\nstop')" ]; then
+        echo "FAIL $test_name: rollback replaced or started a binary without a safe stopped schema"; failed=1; return
+      fi
+      local reason='could not confirm callosum is stopped'
+      if [ "$1" = migration_during_stop ]; then reason='store schema 8 exceeds backup support 7'; fi
+      if ! grep -q "rollback refused: $reason" "$CK_TEST_DIR/output"; then
+        echo "FAIL $test_name: refusal did not name the failed guard"; failed=1; return
       fi ;;
     advanced_schema|no_backup|unknown_schema)
       test_name="deploy_local_rollback_refused_$1"
@@ -132,6 +168,9 @@ ENV
 }
 run_case temp 7
 run_case same_schema 7
+run_case migration_during_stop 7
+run_case stop_failed 7
+run_case stop_unconfirmed 7
 run_case advanced_schema 8
 run_case no_backup 7
 # If the store can't be read, its schema version is unknown, and rollback must
@@ -148,4 +187,4 @@ run_case task_branch 7
 run_case detached 7
 run_case missing_origin 7
 [ "$failed" = 0 ]
-echo 'deploy-local: 12 mocked tests passed'
+echo 'deploy-local: 15 mocked tests passed'
