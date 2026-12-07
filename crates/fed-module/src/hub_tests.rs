@@ -1875,6 +1875,185 @@ async fn hub_conflict_vectors_production_matches_published_samples() {
     }
 }
 
+#[tokio::test]
+async fn hub_set_vectors_production_matches_published_samples() {
+    async fn sample<Fut>(
+        fixture: Option<&InventoryFixture>,
+        params: Value,
+        confirm: impl FnOnce() -> Fut,
+    ) -> Value
+    where
+        Fut: std::future::Future<Output = Result<(), OperatorConfirmError>>,
+    {
+        let request = json!({"params": params});
+        let mut prompt = None;
+        let outcome = set_with(
+            fixture.map(|f| f.runtime.clone()),
+            Some(&Principal::Direct),
+            &request,
+            |summary| {
+                prompt = Some(summary);
+                confirm()
+            },
+        )
+        .await;
+        let mut sample = request;
+        if let Some(prompt) = prompt {
+            sample["prompt"] = json!(prompt);
+        }
+        match outcome {
+            HandlerOutcome::Response(body) => {
+                sample["reply"] = serde_json::from_slice(&body).unwrap();
+            }
+            HandlerOutcome::Error { code, message } => {
+                sample["error"] =
+                    serde_json::to_value(subc_protocol::ErrorBody::new(code, message)).unwrap();
+            }
+            HandlerOutcome::ErrorWithDetail {
+                code,
+                message,
+                detail,
+            } => {
+                sample["error"] = json!({"code": code, "message": message, "detail": detail});
+            }
+            other => panic!("expected a unary hub_set outcome, got {other:?}"),
+        }
+        sample
+    }
+
+    async fn no_prompt() -> Result<(), OperatorConfirmError> {
+        panic!("hub_set must not request confirmation for this case")
+    }
+
+    let peer = peer();
+    let account = crate::runtime::qr_pairing_tests::Fixture::new();
+    let binding = account.store.qr_account_binding().unwrap().unwrap();
+    account
+        .store
+        .rdv_apply_own_registry_name_bound(account.local.public(), "Workshop", Some(&binding))
+        .unwrap();
+    let f = InventoryFixture::with_named_peer(
+        "hub-set-vectors",
+        peer,
+        "Studio",
+        account.store.clone(),
+        account.local.clone(),
+    );
+    let setup = json!({"self": true, "only_if_lone": true});
+    let self_selector = json!({"self": true});
+    let clear = json!({"clear": true});
+    let choose_peer = json!({"fingerprint": peer.fingerprint()});
+
+    let mut cases = serde_json::Map::new();
+    let lone = InventoryFixture::new("hub-set-vectors-lone", peer);
+    cases.insert(
+        "setup_self".into(),
+        sample(Some(&lone), setup.clone(), no_prompt).await,
+    );
+
+    let row = f
+        .shared
+        .store
+        .roster_upsert(peer, RosterEntry::local(LocalTrust::Verified, 1))
+        .unwrap();
+    crate::store::roster_cli_set_class(
+        &account.path,
+        peer,
+        row.roster_version,
+        None,
+        DeviceClass::Computer.as_str(),
+    )
+    .unwrap();
+    f.runtime
+        .publish_roster_entry_startup(peer, f.shared.store.roster_entry(peer).unwrap().unwrap());
+    cases.insert(
+        "setup_after_pairing".into(),
+        sample(Some(&f), setup, no_prompt).await,
+    );
+
+    for (name, fixture, params) in [
+        ("not_paired", Some(&f), json!({"fingerprint": A})),
+        (
+            "two_selectors",
+            Some(&f),
+            json!({"self": true, "clear": true}),
+        ),
+        (
+            "invalid_fingerprint",
+            Some(&f),
+            json!({"fingerprint": "not-a-fingerprint"}),
+        ),
+        (
+            "misused_only_if_lone",
+            Some(&f),
+            json!({"clear": true, "only_if_lone": true}),
+        ),
+        ("not_ready", None, clear.clone()),
+    ] {
+        cases.insert(name.into(), sample(fixture, params, no_prompt).await);
+    }
+
+    for (name, error) in [
+        (
+            "confirmation_refused",
+            OperatorConfirmError::OperationInvalid,
+        ),
+        (
+            "confirmation_backoff_with_retry_after",
+            OperatorConfirmError::Backoff {
+                retry_after_ms: Some(5_000),
+            },
+        ),
+        (
+            "confirmation_backoff_without_retry_after",
+            OperatorConfirmError::Backoff {
+                retry_after_ms: None,
+            },
+        ),
+    ] {
+        cases.insert(
+            name.into(),
+            sample(Some(&f), choose_peer.clone(), || async { Err(error) }).await,
+        );
+    }
+
+    for (name, params) in [
+        ("choose_paired_computer", choose_peer.clone()),
+        ("choose_self", self_selector),
+        ("clear_hub", clear),
+    ] {
+        cases.insert(
+            name.into(),
+            sample(Some(&f), params, || async { Ok(()) }).await,
+        );
+    }
+
+    let before = f.shared.store.hub_read().unwrap();
+    cases.insert(
+        "pairing_changed_during_confirmation".into(),
+        sample(Some(&f), choose_peer, || async {
+            f.shared.store.roster_delete(peer).unwrap();
+            f.runtime.refresh_roster_from_store().await;
+            Ok(())
+        })
+        .await,
+    );
+    assert_eq!(f.shared.store.hub_read().unwrap(), before);
+
+    let vectors =
+        json!({"version": "hub-set-v1", "operation": crate::HUB_SET_OPERATION, "cases": cases});
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&vectors).unwrap());
+    if let Some(output) = std::env::var_os("HUB_SET_VECTOR_OUTPUT") {
+        let output = std::path::PathBuf::from(output);
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("cases.json"), &bytes).unwrap();
+    } else {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/hub-set-v1/cases.json");
+        assert_eq!(std::fs::read(path).unwrap(), bytes.as_bytes());
+    }
+}
+
 #[test]
 fn hub_conflict_names_paired_computer_hub() {
     // The announcing computer chose itself as the hub. The card shows the
