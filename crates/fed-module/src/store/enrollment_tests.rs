@@ -263,6 +263,8 @@ fn trust_export_and_legacy_import_omit_local_join_workflow() {
     let account = serde_json::json!("account");
     let local_attempt = serde_json::json!({"machine_key_id": "local-vault-id", "push_seal_pubkey_hex": "local-push-seal"});
     let local_result = serde_json::json!({"state": "active"});
+    let repair =
+        serde_json::json!({"path": "local-source", "bearer_digest": "digest", "files": []});
     let store = FedStore::open(&descriptor(&source)).unwrap();
     store
         .set_enrollment_fields(&[
@@ -270,6 +272,7 @@ fn trust_export_and_legacy_import_omit_local_join_workflow() {
             ("account_id", account.clone()),
             (crate::pair_join::ATTEMPT_FIELD, local_attempt.clone()),
             (crate::pair_join::RESULT_FIELD, local_result.clone()),
+            (crate::secret_source::LEGACY_TOKEN_REPAIR_FIELD, repair),
         ])
         .unwrap();
     drop(store);

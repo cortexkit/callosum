@@ -37,8 +37,10 @@ struct TokenState {
     pin_digest: Option<String>,
     dirty: bool,
     backend: Option<Arc<vault::Backend>>,
-    legacy_unimportable: Vec<PathBuf>,
+    legacy_unimportable: Option<Vec<import::LegacyTokenFile>>,
 }
+
+pub(crate) const LEGACY_TOKEN_REPAIR_FIELD: &str = "legacy_token_repair_intent";
 
 const CREDENTIAL_BINDING_ERROR: &str =
     "device credential does not match the stored account signing pin; repair with ck callosum login";
@@ -128,7 +130,7 @@ impl SecretSource {
                 pin_digest: None,
                 dirty: false,
                 backend: None,
-                legacy_unimportable: Vec::new(),
+                legacy_unimportable: None,
             }),
             enrollment_changes: watch::Sender::new(()),
             approval_account: watch::Sender::new(None),
@@ -190,7 +192,9 @@ impl SecretSource {
     /// restart still requires login. The path is never part of a trust export.
     pub fn pending_legacy_token_import_path(&self) -> Option<PathBuf> {
         let state = crate::lock_poison::lock(&self.token);
-        (!state.legacy_unimportable.is_empty())
+        state
+            .legacy_unimportable
+            .is_some()
             .then(|| state.path.clone())
             .flatten()
     }
@@ -472,6 +476,19 @@ impl SecretSource {
         let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
         let account = enrollment_account(&token).ok();
         let digest = credential_pin_digest(account.as_deref().unwrap_or_default(), &pin);
+        // The vault write can succeed before SQLite commits the matching pin.
+        // Record exactly which old files this login supersedes before that gap.
+        let repair = state
+            .legacy_unimportable
+            .as_ref()
+            .map(|files| {
+                let path = state
+                    .path
+                    .as_deref()
+                    .ok_or("legacy repair has no source path")?;
+                import::LegacyTokenRepair::begin(&self.store, path, &token, files)
+            })
+            .transpose()?;
         // Write the bound bearer first. If the pin commit is interrupted, even
         // a sign-in over a legacy unbound record reopens with a digest mismatch.
         let written =
@@ -502,7 +519,7 @@ impl SecretSource {
                 .qr_select_vault_credential(has_account, crate::qr_pairing::now_ms())
                 .map_err(|error| error.to_string())?;
         }
-        if !state.legacy_unimportable.is_empty() {
+        if let Some(repair) = repair {
             let backend = state.backend.as_ref().ok_or("vault backend unavailable")?;
             let raw = backend
                 .read(vault::DEVICE_TOKEN)?
@@ -515,18 +532,8 @@ impl SecretSource {
                     "device token read-back differs after login; keeping legacy file".into(),
                 );
             }
-            for path in &state.legacy_unimportable {
-                match fs::remove_file(path) {
-                    Ok(()) => fed_core::identity::sync_parent_directory(path)
-                        .map_err(|_| "sync superseded token deletion")?,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => return Err("delete superseded legacy token file".into()),
-                }
-            }
-            self.store
-                .clear_pending_legacy_token_import()
-                .map_err(|error| error.to_string())?;
-            state.legacy_unimportable.clear();
+            repair.finish(&self.store)?;
+            state.legacy_unimportable = None;
             tracing::info!(target: "secret-source", "login confirmed the vault device token and removed the superseded invalid legacy token file");
         }
         Ok(())
