@@ -692,8 +692,14 @@ impl ProviderSet {
                 Ok(provider) => spawned.push((id, provider)),
                 Err(e) => {
                     registration_failed = true;
-                    tracing::error!(target: "runtime",
-                        "re-export provider fed:{}:{id} failed to register: {e}",
+                    // Both callers retry a failed registration: a live session
+                    // reconciles again and logs an error only once its retries
+                    // run out, and an away peer's stored catalog is restored
+                    // later. Right after a restart the daemon can still hold
+                    // the previous process's claim (`claim_unavailable`), so a
+                    // single failure is expected and not an error.
+                    tracing::warn!(target: "runtime",
+                        "re-export provider fed:{}:{id} failed to register, will retry: {e}",
                         self.fingerprint
                     );
                 }
