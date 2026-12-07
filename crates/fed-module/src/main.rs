@@ -342,6 +342,10 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         "flow-identity-scopes/v1".into(),
         "agent-run-scopes/v1".into(),
         subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into(),
+        // Means only "Connected Devices is installed". Other modules' settings
+        // name it in `x-ck-requires` (the vault's login sharing does), so apps
+        // can say a setting has no effect without it. Never rename it.
+        "connected-devices/v1".into(),
     ];
     if fed_module::remote_pairing_batch::LOCAL_APP_ENABLED {
         provided_capabilities.push(subc_protocol::peer::OPERATOR_APP_CAPABILITY.into());
@@ -3639,6 +3643,7 @@ mod tests {
             "flow-identity-scopes/v1",
             "agent-run-scopes/v1",
             "scope-workdir/v1",
+            "connected-devices/v1",
         ];
         if fed_module::remote_pairing_batch::LOCAL_APP_ENABLED {
             expected.push(subc_protocol::peer::OPERATOR_APP_CAPABILITY);
