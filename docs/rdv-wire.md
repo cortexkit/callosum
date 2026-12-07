@@ -395,6 +395,9 @@ Local time is only a scheduling hint; the service accepts or refuses the proof.
   `account_not_active` (403), and the challenge-step bearer errors
   `auth_failed` and `revoked` (401) stop automatic renewal for that credential
   and log the code once at ERROR.
+- `account_deleted` (403, either step) means the account no longer exists
+  (§5.8). It stops renewal and enters the account-deleted state below, not an
+  error.
 - Unknown, network and malformed failures back off without modifying the
   credential.
 - A lost success reply is recovered by renewing again with the token still
@@ -418,6 +421,15 @@ falls back to waiting for the credential to be replaced by hand; retryable
 failures keep retrying. Other 4003 reasons and `4001 revoked` keep their
 previous behaviour. This expiry extension is distinct from revocation or
 rotation: the old token remains valid until its original expiry.
+
+**Deleted account.** HTTP 403 `account_deleted` on the control upgrade or on
+renewal, and control or relay close `4011 account_deleted`, mean the account's
+deletion has started (§5.8). The client enters a terminal account-deleted
+state: it stops dialing the service and renewing, reports itself signed out
+rather than failed, and keeps every local record (paired devices, their
+access, its keys). It is never the account-key mismatch lockout, and it is
+never retried. A later join to an account replaces the stored account and its
+signing-key pin.
 
 **Vectors.** The test `rdv_renew::tests::cloud_vendored_renewal_vectors` runs
 the client's production exchange, transcript and signature builder, HTTP
@@ -802,7 +814,7 @@ implement §5.7 advertise the control-notice capability.
 
   | frame kind | participates |
   | --- | --- |
-  | every `signed` payload (`registry_snapshot`, `registry_delta`, `tombstone`, `connect_offer`, `connect_accepted`, `device_joined`, `device_joined_receipt`, `resync_required`, `epoch_push`, `device_approval_pending`, `device_approval_resolved`, `device_removal_pending`, `device_removal_resolved`, `device_merge_pending`, `device_merge_resolved`) | yes |
+  | every `signed` payload (`registry_snapshot`, `registry_delta`, `tombstone`, `connect_offer`, `connect_accepted`, `device_joined`, `device_joined_receipt`, `resync_required`, `epoch_push`, `device_approval_pending`, `device_approval_resolved`, `device_removal_pending`, `device_removal_resolved`, `device_merge_pending`, `device_merge_resolved`, `account_deletion_pending`, `account_deletion_resolved`) | yes |
   | `relay_grant` (plain, unsigned) | yes |
   | `refusal` (plain, unsigned) | yes |
   | `hello_challenge`, `relay_challenge`, `relay_ready` | no (connection-scoped handshake frames) |
@@ -981,6 +993,8 @@ message, count it, and never act on it.
 - `device_approval_pending`, `device_approval_resolved`,
   `device_removal_pending`, `device_removal_resolved`, `device_merge_pending`
   and `device_merge_resolved`, which assert current operation state (§5.7).
+- `account_deletion_pending` and `account_deletion_resolved`, which assert the
+  state of a requested account deletion (§5.8).
 
 The `hub_descriptor` (§6.4.2), read only by ck-bus, uses the same signed
 envelope; callosum never verifies or forwards it.
@@ -1369,6 +1383,61 @@ these payloads; the capability alone does not attest phone action-key setup.
 An old reader **never receives any of these frames**: it stays active and uses
 email and the CLI/list upgrade prompt, not an unknown control frame or pending
 registry row. Receiving a notice never performs an approval or other action.
+
+### 5.8 Account deletion notices
+
+A person can ask for their account to be deleted. After a fresh sign-in the
+account service waits 48 hours before it starts, and every device, computer
+and security email address of the account is told, and any of them can cancel.
+The account service owns the request, the wait and the erasure; its public
+contract is `docs/account-deletion.md` in the CortexKit cloud repository. This
+section covers only what reaches a device over the control WebSocket.
+
+Two signed payloads tell a device about a deletion. They are closed objects
+with the rules of §5.7: every listed member is required, nothing else is
+allowed, `server_seq` sits inside the signed payload and consumes one number
+from the recipient's contiguous cursor (§4), and the session replay of the
+current unacknowledged version after the snapshot barrier is the only retry.
+
+| Payload `type` | Exact members, including `type` |
+|---|---|
+| `account_deletion_pending` | `{type,notice_id,server_seq,deletion:<DeletionView>}` |
+| `account_deletion_resolved` | `{type,notice_id,server_seq,deletion_id,state,state_version}` |
+
+`DeletionView` is the closed object
+
+```text
+{deletion_id,account,state,state_version,created_at_ms,execute_after_ms,
+ automatic_hold,requested_method,cancel_reason}
+```
+
+`deletion_id` and `account` are canonical ULIDs; `state_version`,
+`created_at_ms` and `execute_after_ms` are canonical decimal strings, bounded
+as in §3.6. `state` is `pending|cancelled|erasing|erased`; a device only ever
+sees `pending` and `cancelled`. `automatic_hold` uses §3.6's nullable hold
+enum. `requested_method` and `cancel_reason` are read as open strings. A
+pending notice carries the view as it was at the request, so its hold and
+`execute_after_ms` may not be final; the service's deletion read route gives
+the current view. The resolved payload's `state` is `cancelled`. A deletion
+that starts is not announced by a frame: the device meets `account_deleted`
+instead (§3.3, §9).
+
+The receipt is one more closed device→server message with §5.7's receipt rules
+(ack after durable processing, idempotent per `(notice_id,state_version)`, no
+client ack outbox):
+
+| `type` | Exact members, including `type` |
+|---|---|
+| `account_deletion_ack` | `{type,seq,notice_id,deletion_id,state_version}` |
+
+The service sends these payloads only to devices whose registry
+`capabilities` include `account-deletion-v1`, announced through §3.5 once the
+device's reader and its presentation exist. A frame enters only a capable
+device's queue and never uses a `server_seq` in another device's sequence. A
+device without the capability receives none of these frames; it is told
+through the other channels, and its absence never holds a deletion. A notice
+only informs: it never cancels or approves anything. Cancelling is a separate
+request to the deletion routes.
 
 ## 6. Signaling
 
@@ -1885,6 +1954,7 @@ Everything else from a device is `bad_request` or `4008`.
 | 4008 | protocol violation: seq replay, authority violation, schema |
 | 4009 | frame cap exceeded |
 | 4010 | pressure: relay capacity policy, partition-equivalent (§7.2) |
+| 4011 | the account was deleted (control and relay; §3.3, §5.8) |
 | 426 (HTTP) | no common subprotocol version |
 
 ## 10. Companion changes to fed-wire
@@ -2212,3 +2282,4 @@ escapes.
 | r3 | Made `server_seq` contiguous per recipient behind a durable dispatch queue, a snapshot barrier and generation fencing (§4), added `join_event_id`, `device_joined_ack` and its receipt (§5.3), the backlog saturation ladder and join evidence (§5.5) and the opener's `of_seq` on `relay_grant` (§6.6), and replaced the relay's "slow reader throttles writer" promise, which the hosting platform cannot provide, with a lifetime per-direction byte budget and close `4010` (§7.2). |
 | r3, later amendments | Added, without a revision bump: the pairing-window lifecycle (§6.2); the boundary between the signaling initiator and dial permission (§6.5); the `epoch_push` payload (§6.4.1), which always carried `server_seq` although an earlier text said it did not; the list of frame kinds that consume `server_seq` and the 2^53 − 1 bound on `seq` and `server_seq` (§4); the optional `push_seal_pubkey_hex` and `capabilities` members of the enroll context (§2.3); the retirement of the placeholder `server_seq` in the enrollment reply (§4); the note on `connection_attempt_id` (§10); dial-only devices (§5.6) and the serving contract (§6.5.2); unknown-field tolerance in signed payloads except rows and tombstones (§1.2) and the strict whitespace and `__proto__` rules (§1.2); the end of observed public candidates (§5.6); the routed-private and tailnet extensions (§6.5.1); device-token renewal (§3.3); relay redemption and hello preparation off the serve path (§6.6); registry `capabilities`, `fed-serve` and the capabilities update route (§3.5, §5.2); acks for refused tombstones (§5.4); and device approval with its control notices (§3.6, §5.7). |
 | r4 | Added the account-signed `hub_descriptor` that ck-bus reads (§6.4.2). |
+| r5 | Added account deletion: its two control notices and receipt behind the `account-deletion-v1` capability (§5.8), the `account_deleted` refusal on the control upgrade and renewal with the client's account-deleted state (§3.3), and close `4011` (§9). |
