@@ -65,6 +65,7 @@ async fn remote_pairing_ops_vectors_are_built_by_the_handlers() {
             Some(&hub),
             None,
             &request,
+            true,
             |_| async { panic!("unauthorized prompt") },
             |_| ready(false),
             pending(),
@@ -77,6 +78,7 @@ async fn remote_pairing_ops_vectors_are_built_by_the_handlers() {
             Some(&hub),
             Some(&Principal::Direct),
             &request,
+            true,
             |_| ready(Err(OperatorConfirmError::OperationInvalid)),
             |body| {
                 notices.push(serde_json::from_slice::<Value>(&body).unwrap());
@@ -150,6 +152,7 @@ async fn remote_pair_ops_permission_and_hold_typed_confirmations_require_explici
             Some(&hub),
             Some(&Principal::Direct),
             &json!({"method":VAULT_HOLD_CLEAR_OPERATION,"params":invalid}),
+            true,
             |_| async { panic!("missing explicit answer must not prompt") },
             |_| ready(true),
             pending(),
@@ -159,6 +162,18 @@ async fn remote_pair_ops_permission_and_hold_typed_confirmations_require_explici
     }
     let mut notifications = fixture.store.management_signals.subscribe_remote_pairing();
     for request in requests {
+        let outcome = serve(
+            Some(&hub),
+            Some(&Principal::Direct),
+            &request,
+            false,
+            |_| async { panic!("a route refusal must not prompt") },
+            |_| ready(true),
+            pending(),
+        )
+        .await;
+        assert!(matches!(outcome, HandlerOutcome::Error{code, ..} if code == "fed_app_only"));
+        assert!(!notifications.has_changed().unwrap());
         for error in [
             OperatorConfirmError::Declined,
             OperatorConfirmError::PresenceUnavailable,
@@ -171,6 +186,7 @@ async fn remote_pair_ops_permission_and_hold_typed_confirmations_require_explici
                 Some(&hub),
                 Some(&Principal::Direct),
                 &request,
+                true,
                 |_| ready(Err(error)),
                 |_| ready(true),
                 pending(),
@@ -186,6 +202,7 @@ async fn remote_pair_ops_permission_and_hold_typed_confirmations_require_explici
             Some(&hub),
             Some(&Principal::Direct),
             &request,
+            true,
             |_| ready(Err(OperatorConfirmError::PresenceUnsupportedPlatform)),
             |_| ready(true),
             pending(),
@@ -209,4 +226,19 @@ async fn remote_pair_ops_permission_and_hold_typed_confirmations_require_explici
         .remote_pair_vault_hold(phone)
         .unwrap()
         .is_none());
+    let disabled = serve(
+        Some(&hub), Some(&Principal::Direct),
+        &json!({"method":REMOTE_PAIRING_PERMISSION_SET_OPERATION,"params":{"fingerprint":computer.fingerprint(),"phone":false,"app":false}}),
+        false, |_| async { panic!("withdrawing delegation must not prompt") }, |_| ready(true), pending(),
+    ).await;
+    assert!(matches!(disabled, HandlerOutcome::Response(_)));
+    assert!(
+        !fixture
+            .store
+            .remote_pair_permission(computer)
+            .unwrap()
+            .unwrap()
+            .1
+            .phone
+    );
 }

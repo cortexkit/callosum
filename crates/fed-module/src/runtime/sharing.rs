@@ -216,7 +216,7 @@ impl SharingRegistry {
         peer: PublicKey,
         choices: &crate::store::DeviceAccessChoices,
         request_id: &str,
-        prepare: impl FnOnce(&AccessCatalog, &[Choice]) -> (DeviceAccessEdit, Vec<u8>),
+        prepare: impl FnOnce(&AccessCatalog, &[Choice]) -> Option<(DeviceAccessEdit, Vec<u8>)>,
     ) -> Result<DeviceAccessWrite, StoreError> {
         let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
         let result = store.device_access_edit(

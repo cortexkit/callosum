@@ -285,6 +285,7 @@ pub(crate) mod fixture {
         pub(crate) store_root: Option<std::path::PathBuf>,
         pub(crate) shared: Arc<Shared>,
         pub(crate) runtime: Arc<RendezvousRuntime>,
+        pub(crate) settings: crate::settings::ActiveSettings,
     }
 
     impl InventoryFixture {
@@ -392,8 +393,9 @@ pub(crate) mod fixture {
                     .into(),
                 }],
             }))));
+            let settings = crate::settings::ActiveSettings::new(Default::default());
             let shared = Arc::new(Shared {
-                settings: None,
+                settings: Some(settings.subscribe()),
                 remote_pairing: Default::default(),
                 secrets: Default::default(),
                 keypair,
@@ -425,7 +427,24 @@ pub(crate) mod fixture {
                 store_root: None,
                 shared,
                 runtime,
+                settings,
             }
+        }
+
+        pub(crate) fn apply_settings(&self, effective: serde_json::Value) {
+            use subc_client_rs::config::{ConfigStatus, ConfigView};
+            self.settings
+                .apply(
+                    "callosum",
+                    ConfigView::new(
+                        1,
+                        effective,
+                        Default::default(),
+                        vec![],
+                        ConfigStatus::Active,
+                    ),
+                )
+                .unwrap();
         }
     }
 

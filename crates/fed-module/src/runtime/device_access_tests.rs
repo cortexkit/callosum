@@ -181,6 +181,7 @@ impl Fixture {
             Some(&self.inventory.runtime),
             Some(&Principal::Direct),
             &request,
+            true,
         )
         .await;
         let reply = match output {
@@ -244,6 +245,63 @@ impl Fixture {
 
 fn operation(name: &str, enabled: bool) -> Value {
     json!({"module":"remote","surface":"tool","name":name,"enabled":enabled})
+}
+
+#[tokio::test]
+async fn device_access_app_only_gates_enables_and_reset_without_changing_revision_on_refusal() {
+    let f = Fixture::new();
+    f.proof.store(true, Ordering::Release);
+    f.install(false);
+    f.inventory
+        .apply_settings(json!({"devices":{"access_changes_from":"app_only"}}));
+    let call = |method, params, from_app| {
+        let value = f.request(method, params);
+        let runtime = &f.inventory.runtime;
+        let allowed = f
+            .inventory
+            .settings
+            .access()
+            .access_changes_from
+            .allows_widening(from_app);
+        async move { handle_value(Some(runtime), Some(&Principal::Direct), &value, allowed).await }
+    };
+    let reply = call(SAVE, json!({"revision": f.revision(), "request_id":"off", "changes":[operation("publish", false)]}), false).await;
+    let HandlerOutcome::Response(body) = reply else {
+        panic!("{reply:?}");
+    };
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(row(&value["access"], "publish")["state"], "off");
+    let revision = f.revision();
+    for (method, params) in [
+        (
+            SAVE,
+            json!({"revision":revision,"request_id":"enable","changes":[operation("publish", true)]}),
+        ),
+        (RESET, json!({"revision":revision,"request_id":"reset"})),
+    ] {
+        let reply = call(method, params.clone(), false).await;
+        assert!(
+            matches!(&reply, HandlerOutcome::Error{code, ..} if code == "fed_app_only"),
+            "{method}: {reply:?}"
+        );
+        assert_eq!(f.revision(), revision);
+    }
+    let reply = call(
+        RESET,
+        json!({"revision":revision,"request_id":"reset"}),
+        true,
+    )
+    .await;
+    let HandlerOutcome::Response(body) = reply else {
+        panic!("{reply:?}")
+    };
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(row(&value["access"], "publish")["state"], "on");
+    assert_eq!(f.revision(), revision + 1);
+    let reply = call(SAVE, json!({"revision":f.revision(),"request_id":"off-again","changes":[operation("publish", false)]}), false).await;
+    assert!(matches!(reply, HandlerOutcome::Response(_)), "{reply:?}");
+    let reply = call(SAVE, json!({"revision":f.revision(),"request_id":"enable","changes":[operation("publish", true)]}), true).await;
+    assert!(matches!(reply, HandlerOutcome::Response(_)), "{reply:?}");
 }
 
 fn operation_ref(name: &str) -> Value {

@@ -323,20 +323,27 @@ pub async fn handle(
     runtime: Option<std::sync::Arc<crate::runtime::RendezvousRuntime>>,
     caller: Option<&subc_protocol::Principal>,
     value: &serde_json::Value,
+    allow_widening: bool,
     handle: &subc_client_rs::ModuleHandle,
     ctx: &subc_client_rs::RequestCtx,
 ) -> subc_client_rs::HandlerOutcome {
     let route = ctx.route_handle();
-    set_with(runtime, caller, value, |summary| async move {
-        tokio::select! {
-            biased;
-            _ = ctx.cancelled() => Err(subc_client_rs::OperatorConfirmError::OperationInvalid),
-            // Turning a switch on grants a paired computer authority here, so
-            // it asks with kind enrollment: the prompt a daemon never skips,
-            // the same one pairing uses.
-            answer = handle.confirm_enrollment(&summary, &route) => answer,
-        }
-    })
+    set_with(
+        runtime,
+        caller,
+        value,
+        allow_widening,
+        |summary| async move {
+            tokio::select! {
+                biased;
+                _ = ctx.cancelled() => Err(subc_client_rs::OperatorConfirmError::OperationInvalid),
+                // Turning a switch on grants a paired computer authority here, so
+                // it asks with kind enrollment: the prompt a daemon never skips,
+                // the same one pairing uses.
+                answer = handle.confirm_enrollment(&summary, &route) => answer,
+            }
+        },
+    )
     .await
 }
 
@@ -344,6 +351,7 @@ pub(crate) async fn set_with<F, Fut>(
     runtime: Option<std::sync::Arc<crate::runtime::RendezvousRuntime>>,
     caller: Option<&subc_protocol::Principal>,
     value: &serde_json::Value,
+    allow_widening: bool,
     confirm: F,
 ) -> subc_client_rs::HandlerOutcome
 where
@@ -363,6 +371,9 @@ where
         return error("fed_not_ready", "sharing switches are not ready");
     };
     let enabled = params.enabled;
+    if enabled && !allow_widening {
+        return crate::settings::app_only_refusal();
+    }
     // Capture the durable pairing before prompting, off the async worker.
     let lookup = std::sync::Arc::clone(&runtime);
     let target = match crate::blocking::run_blocking("sharing target lookup", move || {
@@ -374,7 +385,7 @@ where
         Ok(Err(refusal)) => return refusal,
         Err(_) => return error("fed_target_unavailable", "could not read sharing switch"),
     };
-    if enabled {
+    if enabled && runtime.access_settings().confirm_sharing_on {
         let name = fed_core::pairing::display_safe(&target.name);
         let label = fed_core::pairing::display_safe(&target.share.label);
         let fingerprint = target.peer.fingerprint();

@@ -497,6 +497,7 @@ impl RendezvousRuntime {
         revision: u64,
         request_id: &str,
         changes: Option<&[model::Change]>,
+        allow_widening: bool,
     ) -> Result<Vec<u8>, HandlerOutcome> {
         let mut target = self.device_access_target(key)?;
         target.saved.revision = revision;
@@ -512,8 +513,16 @@ impl RendezvousRuntime {
                     let universe = target.universe(catalog);
                     let (edit, access, refused) = if let Some(changes) = changes {
                         let preview = model::preview(&universe, previous, changes);
+                        // A saved enable can affect operations declared later, too.
+                        let enables = preview
+                            .choices
+                            .iter()
+                            .any(|choice| choice.change.enables_operations());
                         let next = model::merge_choices(previous, preview.choices);
                         let changed = next != previous;
+                        if changed && enables && !allow_widening {
+                            return None;
+                        }
                         let access = target.access(&universe, revision + u64::from(changed), &next);
                         let edit = if changed {
                             let keep = previous
@@ -530,19 +539,29 @@ impl RendezvousRuntime {
                         };
                         (edit, access, preview.refused)
                     } else {
+                        // The declared defaults are on. Reset can remove a
+                        // restriction even when its module is currently absent.
+                        if !allow_widening
+                            && previous
+                                .iter()
+                                .any(|choice| !choice.change.enables_operations())
+                        {
+                            return None;
+                        }
                         (
                             DeviceAccessEdit::Reset,
                             target.access(&universe, revision + 1, &[]),
                             Vec::new(),
                         )
                     };
-                    (edit, bytes(&json!({"access": access, "refused": refused})))
+                    Some((edit, bytes(&json!({"access": access, "refused": refused}))))
                 },
             )
             .map_err(|_| unavailable())?;
         match result {
             DeviceAccessWrite::NoPairing => Err(not_paired()),
             DeviceAccessWrite::Conflict => Err(conflict()),
+            DeviceAccessWrite::Refused => Err(crate::settings::app_only_refusal()),
             DeviceAccessWrite::Replay(body) | DeviceAccessWrite::Saved { body, .. } => Ok(body),
         }
     }
@@ -623,8 +642,9 @@ pub async fn handle_value(
     runtime: Option<&Arc<RendezvousRuntime>>,
     caller: Option<&Principal>,
     value: &Value,
+    allow_widening: bool,
 ) -> HandlerOutcome {
-    match unary(runtime, caller, value).await {
+    match unary(runtime, caller, value, allow_widening).await {
         Ok(body) => HandlerOutcome::Response(body),
         Err(error) => error,
     }
@@ -634,6 +654,7 @@ async fn unary(
     runtime: Option<&Arc<RendezvousRuntime>>,
     caller: Option<&Principal>,
     value: &Value,
+    allow_widening: bool,
 ) -> Result<Vec<u8>, HandlerOutcome> {
     validate_caller(caller)?;
     let runtime = runtime.cloned().ok_or_else(not_ready)?;
@@ -682,7 +703,15 @@ async fn unary(
     runtime
         .run_peer_publication(key, "device access edit", {
             let runtime = Arc::clone(&runtime);
-            move || runtime.write_device_access(key, revision, &request_id, changes.as_deref())
+            move || {
+                runtime.write_device_access(
+                    key,
+                    revision,
+                    &request_id,
+                    changes.as_deref(),
+                    allow_widening,
+                )
+            }
         })
         .await
         .map_err(|_| unavailable())?

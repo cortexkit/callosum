@@ -167,7 +167,7 @@ fn turn_off_operation(store: &FedStore, phone: PublicKey) -> DeviceAccessChoices
     .unwrap();
     let DeviceAccessWrite::Saved { choices, .. } = store
         .device_access_edit(phone, &before.pairing_id, before.revision, "off", 1, |_| {
-            (DeviceAccessEdit::Append(vec![choice]), b"{}".to_vec())
+            Some((DeviceAccessEdit::Append(vec![choice]), b"{}".to_vec()))
         })
         .unwrap()
     else {
@@ -342,7 +342,7 @@ fn device_access_replays_expire_and_keep_only_the_last_64() {
                 choices.revision,
                 request_id,
                 now,
-                |_| (DeviceAccessEdit::Unchanged, body.to_vec()),
+                |_| Some((DeviceAccessEdit::Unchanged, body.to_vec())),
             )
             .unwrap()
     };

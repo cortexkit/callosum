@@ -1527,8 +1527,8 @@ also enable a module-owned switch without editing any settings file:
 ```
 
 The `fingerprint` parameter requires the exact 32-hex fingerprint, not a name or
-prefix. This local-only mutate operation replies `{}`. Enabling, including re-approval,
-uses the daemon's `operator.confirm` with kind `enrollment`, the prompt a daemon
+prefix. This local-only mutate operation replies `{}`. By default, enabling,
+including re-approval, uses the daemon's `operator.confirm` with kind `enrollment`, the prompt a daemon
 never skips, with the summary
 `Allow "<peer name>" (<32-hex fingerprint>) on this computer: <label> (<n> operations)?`.
 Modules write labels as a plain action the paired computer may take, such as
@@ -1547,6 +1547,10 @@ be selected and approved again. The switch write checks the durable pairing in
 its transaction, so a CLI re-pair refuses the old confirmation even before the
 daemon refreshes its roster. Non-Direct callers receive `fed_not_authorized`.
 Federation always refuses the operation, even if a profile or switch names it.
+With `/devices/confirm_sharing_on` set to `false`, enabling skips only the
+confirmation; pairing and declaration checks, audit, and the `needs_review`
+hold for added operations are unchanged. Enabling is also subject to the
+[local access change setting](#local-access-change-setting); disabling is not.
 
 `ck callosum share <fingerprint> <module>/<share> on|off` resolves the
 device using `devices_read` and calls this operation through the daemon. Use the
@@ -1746,7 +1750,9 @@ on and every available change is off.
 `{module, surface, name}`. An unresolved requirement has `surface: null`.
 `refused` entries also have a `reason`. Save applies accepted changes and
 returns the refused ones; an entirely refused save does not advance revision.
-Save and reset do not prompt. After a successful write, reusing a request ID
+Save and reset do not prompt. The [local access change setting](#local-access-change-setting)
+applies to saves that enable access and resets that can restore access by
+removing a saved restriction. After a successful write, reusing a request ID
 returns the first response unchanged, even if the request revision is now
 stale. Replay records are kept for 24 hours, at most 64 per device. A stale
 revision on preview or a non-replayed write returns `fed_conflict` with the
@@ -1898,6 +1904,20 @@ Consumers must not use it for authorization; older builds omit it. Missing items
 are not evidence that the vault is old: a successful module-secret list is
 required before any put, and a recorded public identity with neither a vault
 identity nor an import file refuses startup rather than silently replacing it.
+
+## Local access change setting
+
+`/devices/access_changes_from` defaults to `"computer"`: direct `ck` and
+Alfonso app callers follow the confirmation rules for each operation. In
+`"app_only"` mode, pairing on this computer (QR and computer pairing), setting
+a device class, widening access, turning on a sharing switch, extending remote
+pairing permission and lifting a vault hold require the daemon's `operator_app`
+route stamp for `alfonso-desktop`, in addition to the existing caller checks.
+Without the stamp, a local request for one of those changes returns
+`fed_app_only`: `This computer's settings allow this change only from the Alfonso app.`
+Narrowing changes, including unpairing, need no app stamp. Remote pairing and
+one-step confirmation keep their existing prompt rules. Previously granted
+remote pairing permissions still apply until withdrawn.
 
 ## Local roster and permission-group edits
 
@@ -2696,13 +2716,15 @@ unpaired choices. Direct callers find the same `hub` plus the optional
 
 Direct callers choose with `callosum.hub_set {"fingerprint":"<32 hex>"}`,
 `{"self":true}` or `{"clear":true}` (exactly one selector). A target must be this
-computer or a currently paired computer-class peer. Unless a `self` exception below
-applies, the operator must confirm
+computer or a currently paired computer-class peer. By default, unless a `self`
+exception below applies, the operator must confirm
 `Make "<computer name>" the hub for all your computers?`, or
 `Stop using a hub for your computers?` for clear, using the same prompt and typed
 confirmation fallback as sharing: when the daemon reports that this platform
 has no prompt, the trusted Direct app's own confirmation counts as the operator
-act. There is no confirmation token in the request.
+act. There is no confirmation token in the request. With
+`/devices/confirm_hub_change` set to `false`, choosing or clearing skips only
+confirmation. The `only_if_lone` checks are unchanged.
 
 `{"self":true}` skips the first-time prompt if no hub choice has been recorded
 (not even a cleared choice) and there are no computer pairing records. Records
@@ -2711,7 +2733,7 @@ desktop apps do not count: hub choices travel only to paired computers. The
 setup or upgrade confirmation is enough when the choice affects only this
 computer. If this computer is already the hub, including when another request
 selects it first, `{"self":true}` returns `{}` without a prompt or write; the
-`fingerprint` selector still requires confirmation. If a computer pairing
+`fingerprint` selector still requires confirmation by default. If a computer pairing
 record or a different hub choice appears before an unconfirmed write, the call
 returns `fed_hub_confirmation_required` and changes nothing; retry to confirm
 the choice.

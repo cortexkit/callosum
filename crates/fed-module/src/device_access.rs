@@ -189,7 +189,7 @@ impl Change {
         }
     }
 
-    fn enables_operations(&self) -> bool {
+    pub(crate) fn enables_operations(&self) -> bool {
         match self {
             Self::Operation(change) => change.enabled,
             Self::Group(change) => change.enabled,

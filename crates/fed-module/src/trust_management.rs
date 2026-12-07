@@ -288,17 +288,25 @@ pub async fn handle(
     own: PublicKey,
     caller: Option<&Principal>,
     value: &Value,
+    allow_widening: bool,
     handle: &ModuleHandle,
     ctx: &RequestCtx,
 ) -> HandlerOutcome {
     let route = ctx.route_handle();
-    handle_with(store, own, caller, value, |summary| async move {
-        tokio::select! {
-            biased;
-            _ = ctx.cancelled() => Err(OperatorConfirmError::OperationInvalid),
-            answer = handle.confirm_enrollment(&summary, &route) => answer,
-        }
-    })
+    handle_with(
+        store,
+        own,
+        caller,
+        value,
+        allow_widening,
+        |summary| async move {
+            tokio::select! {
+                biased;
+                _ = ctx.cancelled() => Err(OperatorConfirmError::OperationInvalid),
+                answer = handle.confirm_enrollment(&summary, &route) => answer,
+            }
+        },
+    )
     .await
 }
 
@@ -307,6 +315,7 @@ pub(crate) async fn handle_with<F, Fut>(
     own: PublicKey,
     caller: Option<&Principal>,
     value: &Value,
+    allow_widening: bool,
     operator: F,
 ) -> HandlerOutcome
 where
@@ -348,6 +357,9 @@ where
         _ => return error("fed_target_unavailable", "could not inspect trust change"),
     };
     if let Some(summary) = &expected.summary {
+        if !allow_widening {
+            return crate::settings::app_only_refusal();
+        }
         let subject_keys: Vec<_> = expected
             .subjects
             .iter()

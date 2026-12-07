@@ -314,9 +314,9 @@ Connected Devices runs on Windows, Linux and macOS. These parts differ:
 
 ### What it asks your approval for
 
-Connected Devices asks the CortexKit daemon to confirm these actions with this
-computer's own prompt (see [Platform differences](#platform-differences))
-before they take effect:
+By default, Connected Devices asks the CortexKit daemon to confirm these
+actions with this computer's own prompt (see
+[Platform differences](#platform-differences)) before they take effect:
 
 - pairing a phone or desktop app with a QR code, pairing two computers with
   `pair --computer`, and confirming a remote pairing;
@@ -339,8 +339,15 @@ checks that signature before it accepts the answer.
 
 Removing access, preparing a group for an unpaired device, turning a switch
 off, unpairing, and cancelling a join request don't need a prompt.
-On Linux, if the daemon reports there is no system prompt, the CLI asks for
-typed confirmation instead.
+Where this computer cannot show a prompt, commands that need explicit approval
+may ask you to type a confirmation instead.
+
+You can turn off the prompts for sharing switches and message hub changes in
+[Settings](#settings). You can also require the Alfonso app for local changes
+that give a device more access. That requirement does not remove access or stop
+an already authorized computer from confirming a remote pairing. If you choose
+the Locked safety level, review which computers can add devices to this one.
+To withdraw an earlier permission, use `ck callosum remote-pair allow <computer> --off`.
 
 These prompts protect the supported commands. They do not prevent a process
 with the same file access as you from editing the store outside Connected
@@ -432,7 +439,6 @@ entries start being pruned. Applies without restarting.
 
 The same limits apply to every device. Connection limits apply only to new
 connections. Change-record retention and capacity apply without restarting.
-
 ### `/devices/calls_at_once`
 
 Default: `64`. The maximum number of simultaneous calls per device connection.
@@ -468,6 +474,34 @@ Default: `4096`; maximum: `1000000`. Caps change records retained per device.
 
 Default: `256`; maximum: `65536`. Caps change-record storage per device, in
 megabytes (1,048,576 bytes each).
+
+The following three settings can be set only in your own settings, not in
+workspace or project settings. They apply without restarting.
+
+### `/devices/confirm_sharing_on`
+
+Default: `true`. Ask for this computer's approval when turning on or
+reapproving a sharing switch. Set it to `false` to turn on a switch without
+that check. Turning a switch off never asks. If a module adds operations to a
+switch that is already on, those operations still wait for you to reapprove
+the switch.
+
+### `/devices/confirm_hub_change`
+
+Default: `true`. Ask for this computer's approval when choosing or clearing the
+message hub. Set it to `false` to save those changes without asking. The rules
+for setting up a lone computer as its own hub stay the same.
+
+### `/devices/access_changes_from`
+
+Default: `"computer"`. The `ck` commands and the Alfonso app can make local
+access changes, subject to the usual approval checks. Set it to `"app_only"`
+to require the Alfonso app for pairing on this computer, setting a device
+type, giving a device more access, turning on sharing, letting another
+computer add devices here, or lifting a phone's vault hold. You can still
+remove access, turn off sharing and unpair a device from `ck`. Remote pairing
+still asks on the confirming computer, and previously granted permissions to
+add devices still stand until you withdraw them.
 
 ## Commands
 

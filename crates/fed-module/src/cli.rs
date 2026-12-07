@@ -1920,6 +1920,7 @@ mod tests {
                 &serde_json::json!({"method":crate::trust_management::EXPOSE_EDIT,"params":{
                     "add":true,"group":"shared","module":"claustrum","operation":"credential.public_key"
                 }}),
+                true,
                 |_| std::future::ready(Ok(())),
             ).await;
             if class == Some("computer") {

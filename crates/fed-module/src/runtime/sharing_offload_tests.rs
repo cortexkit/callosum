@@ -127,7 +127,7 @@ async fn unchanged_catalog_does_not_block_an_async_worker_on_an_access_transacti
             |_, _| {
                 entered_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
-                (crate::store::DeviceAccessEdit::Unchanged, b"{}".to_vec())
+                Some((crate::store::DeviceAccessEdit::Unchanged, b"{}".to_vec()))
             },
         )
     });
@@ -206,6 +206,7 @@ async fn sharing_target_lookup_keeps_registry_waits_off_the_async_worker() {
             Some(runtime),
             Some(&subc_protocol::Principal::Direct),
             &sharing::tests::request(peer, true),
+            true,
             |_| async { Err(subc_client_rs::OperatorConfirmError::OperationInvalid) },
         )
         .await;

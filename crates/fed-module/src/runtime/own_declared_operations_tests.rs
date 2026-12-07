@@ -284,6 +284,7 @@ impl SwitchPeer {
             Some(&self.runtime),
             Some(&subc_protocol::Principal::Direct),
             &json!({"method":device_access::READ, "params":{"fingerprint":self.harness.peer_public.fingerprint()}}),
+            true,
         )
         .await;
         let HandlerOutcome::Response(bytes) = result else {
@@ -312,6 +313,7 @@ impl SwitchPeer {
             Some(&subc_protocol::Principal::Direct),
             &json!({"method":SAVE, "params":{"fingerprint":self.harness.peer_public.fingerprint(),
                 "revision":revision,"request_id":format!("request-{request_id}"),"changes":[{"module":"remote", "surface":"tool", "name":name, "enabled":enabled}]}}),
+            true,
         )
         .await;
         assert!(matches!(result, HandlerOutcome::Response(_)), "{result:?}");
@@ -404,7 +406,13 @@ pub(crate) async fn assert_group_free_pairing_access<F>(
             assert_eq!(body, json!({"reached":true}));
         } else {
             assert_eq!(kind, fed_core::frame::CallFrameKind::Error, "{body}");
-            assert!(matches!(body["code"].as_str(), Some("fed_not_exposed" | "fed_unknown_module")), "{body}");
+            assert!(
+                matches!(
+                    body["code"].as_str(),
+                    Some("fed_not_exposed" | "fed_unknown_module")
+                ),
+                "{body}"
+            );
         }
     }
     peer.close_with_dispatches(1).await;
@@ -695,7 +703,7 @@ async fn device_access_switch_also_withdraws_profile_share_connection_access() {
     let result = device_access::handle_value(Some(&p.runtime), Some(&subc_protocol::Principal::Direct), &json!({"method":SAVE,
         "params":{"fingerprint":p.harness.peer_public.fingerprint(),"revision":revision,"request_id":"share-off",
             "changes":[{"module":"remote","surface":"management","name":"usage.get","enabled":false}]}
-    })).await;
+    }), true).await;
     assert!(matches!(result, HandlerOutcome::Response(_)), "{result:?}");
     assert_eq!(
         p.harness

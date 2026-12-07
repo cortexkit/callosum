@@ -66,10 +66,10 @@ async fn saving_device_access_does_not_wake_an_unrelated_device_watch() {
     f.shared
         .sharing
         .edit_device_access(&f.shared.store, peer, &choices, "notes-off", |_, _| {
-            (
+            Some((
                 crate::store::DeviceAccessEdit::Append(vec![choice]),
                 b"{}".to_vec(),
-            )
+            ))
         })
         .unwrap();
     assert!(
@@ -132,6 +132,7 @@ async fn hub_default_holds_added_operations_until_confirmed_reapproval() {
         Some(f.runtime.clone()),
         Some(&Principal::Direct),
         &request,
+        true,
         |_| async { Err(subc_client_rs::OperatorConfirmError::OperationInvalid) },
     )
     .await;
@@ -146,6 +147,7 @@ async fn hub_default_holds_added_operations_until_confirmed_reapproval() {
         Some(f.runtime.clone()),
         Some(&Principal::Direct),
         &request,
+        true,
         |_| async {
             prompted.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(())
@@ -481,6 +483,7 @@ async fn toggle(
         Some(f.runtime.clone()),
         Some(&Principal::Direct),
         &request(peer, enabled),
+        true,
         |_| async { Ok(()) },
     )
     .await;
@@ -862,6 +865,7 @@ async fn named_sharing_overlaps_and_existing_exposure_remain_additive() {
             Some(f.runtime.clone()),
             Some(&Principal::Direct),
             &req,
+            true,
             |_| async { Ok(()) }
         )
         .await,
