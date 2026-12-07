@@ -1,3 +1,6 @@
+// The comments in these tests use the fed-wire §3.10 roles: D is the phone or
+// desktop app being paired, C is the computer that confirms it, and T is the
+// computer D is being paired with.
 use super::*;
 use crate::runtime::qr_pairing_tests::Fixture;
 use fed_core::{

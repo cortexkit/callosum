@@ -329,12 +329,12 @@ impl Confirmer {
                 .as_mut()
                 .filter(|outgoing| outgoing.id == id && outgoing.live())
                 .ok_or("fed_pairing_expired")?;
-            // Mark it before the frame can be queued: from then on T may act
-            // on it.
+            // Mark it before the frame can be queued: from then on the target
+            // may act on it.
             outgoing.confirm_sent = decision == Decision::Confirm;
         }
         if !control.send(Frame::Confirm { attempt, decision }).await {
-            // The frame was not queued, so T cannot have acted on it.
+            // The frame was not queued, so the target cannot have acted on it.
             if let Ok(mut current) = self.current.lock() {
                 if let Some(outgoing) = current.as_mut().filter(|outgoing| outgoing.id == id) {
                     outgoing.confirm_sent = false;
