@@ -1312,8 +1312,8 @@ impl FedStore {
         Ok(ended)
     }
 
-    /// The window's grant committed, but the device was unpaired, tombstoned
-    /// or retired before its admission took effect, so the phone was told
+    /// The window's grant committed, but the device was unpaired, removed from
+    /// the account or retired before its admission took effect, so the phone was told
     /// the pairing was declined. Record the same end on the window: a
     /// granted window becomes `declined`, with an audit row whose outcome is
     /// `grant_withdrawn`. The row has no field for the reason; the audit row

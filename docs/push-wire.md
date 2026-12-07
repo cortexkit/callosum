@@ -2257,7 +2257,7 @@ broke or timed out), `peer_failed` (the other computer's
 `interrupted` (the window was owned or consumed when this computer restarted
 or shut down, or a local store write failed after the claim; nothing reopens
 it) and `grant_withdrawn` (the local grant committed, but the other computer
-was unpaired, tombstoned or retired before its admission took effect; the
+was unpaired, removed from the account or retired before its admission took effect; the
 other computer is sent `fed_pairing_failed`).
 
 `callosum.pairing_computer_confirm` (mutate) takes `{"window_id": <integer>,

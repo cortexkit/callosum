@@ -1747,7 +1747,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         }
     }
 
-    /// The grant committed, but the peer was unpaired, tombstoned or retired
+    /// The grant committed, but the peer was unpaired, removed from the account or retired
     /// before its admission was published. The window is already granted, so
     /// [`Self::end`] could not record this end: mark the granted window
     /// instead, show the failure to watchers even if that write fails, and

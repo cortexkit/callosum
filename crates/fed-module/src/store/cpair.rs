@@ -867,7 +867,7 @@ impl FedStore {
     }
 
     /// The grant this attempt committed was withdrawn before this computer
-    /// could use it: the peer was unpaired, tombstoned or retired while its
+    /// could use it: the peer was unpaired, removed from the account or retired while its
     /// admission was being published, and the peer was told the attempt
     /// failed. The window stays `granted`, since the grant did commit, but
     /// records [`GRANT_WITHDRAWN`] as how it ended, so its watchers report a
