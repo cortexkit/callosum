@@ -1421,12 +1421,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "test-vectors/device-name-put-v1/SHA256SUMS",
     },
     "test-vectors/rename-ops-v1/README.md": {
-        "sha256": "764eb4a42409845af42272932eeeb33116a57f364de4e99c4849c1718c5b213b",
+        "sha256": "d185ab4504fc8cf9421bb19b4fa11e0f975e41afb26589314a216d6ea71a6742",
         "source_repo": "callosum (rename-ops-v1 vectors)",
         "source_path": "test-vectors/rename-ops-v1/README.md",
     },
     "test-vectors/rename-ops-v1/SHA256SUMS": {
-        "sha256": "8ee9a0a85e88185de4f6eb720752bfca40c87a92692ccb6a230e790c249931b2",
+        "sha256": "cb9b52767e06ba5f66599bbeb13fbb5f9f35ae974acc9757d9fc649e7544c3f5",
         "source_repo": "callosum (rename-ops-v1 vectors)",
         "source_path": "test-vectors/rename-ops-v1/SHA256SUMS",
     },

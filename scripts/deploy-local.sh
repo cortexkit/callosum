@@ -60,7 +60,9 @@ rollback() {
 import json, sys
 ack = json.load(sys.stdin)
 module = ack["module"]
-sys.exit(not (ack["module_id"] == "callosum" and ack["applied"] is True
+# The daemon answers only after the process has exited, and lists the module as
+# disabled only then. applied is false when it was already stopped, which is fine.
+sys.exit(not (ack["module_id"] == "callosum"
               and module["enabled"] is False and module["state"] == "disabled"))
 '; then
     echo 'deploy-local: rollback refused: could not confirm callosum is stopped and disabled' >&2

@@ -2,7 +2,8 @@
 
 `ops.json` records local `callosum.rename` requests and replies from the
 production handler, with cloud replies supplied by a loopback test server.
-Only direct callers (`ck` and the trusted desktop app) may use the operation.
+Only direct callers (the `ck` command line and the trusted desktop app) may use
+the operation.
 It changes this computer's registry name, not its account label.
 
 Each case has an ID, a caller label, a local management `request`, and an

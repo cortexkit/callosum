@@ -1857,7 +1857,11 @@ async fn daemon_bad_code_cannot_renew_sign_or_post_for_either_kind_or_decision()
             )
             .await;
             assert!(
-                matches!(result, subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_bad_request"),
+                matches!(
+                    result,
+                    subc_client_rs::HandlerOutcome::ErrorWithDetail { ref code, ref detail, .. }
+                        if code == "fed_bad_request" && detail["reason"] == "code_mismatch"
+                ),
                 "{result:?}"
             );
             assert_eq!(

@@ -740,7 +740,8 @@ delayed completion that crosses a minute boundary or a clock adjustment, can
 produce several partial rows for one key and minute. Add their counts and total
 latency, and take the minimum and maximum of the latency bounds. Buckets with
 only errors have zero successful calls. All summaries go through the single
-hash-chain batch writer, with v3 hashing. Once a summary commit fails, its rows
+writer that appends to the audit hash chain, so they are chained like every
+other audit row. Once a summary commit fails, its rows
 wait in memory and are retried every second, and reads are acknowledged at once
 instead of waiting: a store that cannot commit never holds back successful
 replies. The waiting rows are capped at 8,192; past that the oldest are dropped

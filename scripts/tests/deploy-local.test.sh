@@ -48,6 +48,11 @@ case "$name" in
           stop_unconfirmed)
             echo '{"module_id":"callosum","applied":true,"module":{"enabled":false,"state":"draining"}}'
             exit 0 ;;
+          already_stopped)
+            # The daemon answers applied:false when the module was already disabled.
+            touch "$CK_TEST_DIR/disabled"
+            echo '{"module_id":"callosum","applied":false,"module":{"enabled":false,"state":"disabled"}}'
+            exit 0 ;;
           migration_during_stop)
             "$CK_TEST_PYTHON" - "$XDG_DATA_HOME/cortexkit/callosum/store.db" <<'PY'
 import sqlite3, sys
@@ -141,8 +146,9 @@ ENV
       if [ "$status" != 0 ] || [ "$(<"$CK_TEST_DIR/victim")" != 'victim remains intact' ]; then
         echo "FAIL $test_name: debugger output followed attacker path or deploy failed"; failed=1; return
       fi ;;
-    same_schema)
+    same_schema|already_stopped)
       test_name=deploy_local_failed_health_restores_previous_binary
+      if [ "$1" = already_stopped ]; then test_name=deploy_local_rollback_accepts_an_already_stopped_module; fi
       if [ "$status" = 0 ] || [ "$(<"$CK_TEST_DIR/home/.local/share/cortexkit/bin/ck-callosum")" != 'old binary' ] \
         || [ "$(<"$CK_TEST_DIR/lifecycle")" != "$(printf 'restart\nstop\nstart')" ]; then
         echo "FAIL $test_name: rollback must stop the candidate, then restore and start the previous binary"; failed=1; return
@@ -168,6 +174,7 @@ ENV
 }
 run_case temp 7
 run_case same_schema 7
+run_case already_stopped 7
 run_case migration_during_stop 7
 run_case stop_failed 7
 run_case stop_unconfirmed 7
@@ -187,4 +194,4 @@ run_case task_branch 7
 run_case detached 7
 run_case missing_origin 7
 [ "$failed" = 0 ]
-echo 'deploy-local: 15 mocked tests passed'
+echo 'deploy-local: 16 mocked tests passed'
