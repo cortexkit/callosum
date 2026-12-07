@@ -15,6 +15,12 @@ const UNAVAILABLE: &str = "fed_target_unavailable";
 const FAILED: &str = "fed_rename_failed";
 const MAX_ERROR_BYTES: usize = 8 * 1024;
 
+fn refused(reason: &str, message: impl Into<String>) -> ErrorBody {
+    let mut error = ErrorBody::new(REFUSED, message);
+    error.detail = Some(json!({"reason": reason}));
+    error
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Rename {
@@ -38,8 +44,8 @@ pub(crate) fn validate_name(name: &str) -> Result<(), ErrorBody> {
         || name.contains('|')
         || name.chars().any(char::is_control)
     {
-        return Err(ErrorBody::new(
-            REFUSED,
+        return Err(refused(
+            "invalid_name",
             "device name must be 1 to 64 UTF-8 bytes with no control characters or |",
         ));
     }
@@ -116,8 +122,8 @@ async fn name_reply(
     let (code, fallback) = match status {
         status if status.is_success() => return Ok(()),
         StatusCode::NOT_FOUND => {
-            return Err(ErrorBody::new(
-                REFUSED,
+            return Err(refused(
+                "cloud_unsupported",
                 "the cloud doesn't support renaming yet",
             ))
         }
@@ -135,14 +141,19 @@ async fn name_reply(
     let refusal = body
         .await
         .and_then(|body| serde_json::from_slice::<CloudRefusal>(&body).ok());
-    Err(refusal.map_or_else(
-        || ErrorBody::new(code, format!("{fallback} (HTTP {status})")),
-        |refusal| {
-            let mut error = ErrorBody::new(code, refusal.message);
-            error.detail = Some(json!({"cloud_error": refusal.error}));
-            error
-        },
-    ))
+    let (message, cloud_error) = refusal.map_or_else(
+        || (format!("{fallback} (HTTP {status})"), None),
+        |refusal| (refusal.message, Some(refusal.error)),
+    );
+    let mut error = if code == REFUSED {
+        refused("cloud_refused", message)
+    } else {
+        ErrorBody::new(code, message)
+    };
+    if let Some(cloud_error) = cloud_error {
+        error.detail.get_or_insert_with(|| json!({}))["cloud_error"] = json!(cloud_error);
+    }
+    Err(error)
 }
 
 #[derive(Deserialize)]
@@ -256,6 +267,11 @@ mod tests {
                         panic!("{name} passed local validation before the request builder");
                     };
                     assert_eq!(error.code, "fed_rename_refused", "{name}");
+                    assert_eq!(
+                        error.detail,
+                        Some(json!({"reason":"invalid_name"})),
+                        "{name}"
+                    );
                     (400, Some("fed_rename_refused"))
                 }
                 "surrogate" | "malformed_json" => {
@@ -293,11 +309,12 @@ mod tests {
                     let recorded: Value = serde_json::from_str(&response.body).unwrap();
                     if let Some(message) = recorded["message"].as_str() {
                         assert_eq!(error.message, message, "{name}");
-                        assert_eq!(
-                            error.detail,
-                            Some(json!({"cloud_error": recorded["error"]})),
-                            "{name}"
-                        );
+                        let detail = if status == StatusCode::BAD_REQUEST {
+                            json!({"reason":"cloud_refused", "cloud_error": recorded["error"]})
+                        } else {
+                            json!({"cloud_error": recorded["error"]})
+                        };
+                        assert_eq!(error.detail, Some(detail), "{name}");
                     } else {
                         assert!(error.message.contains(&status.to_string()), "{name}");
                     }
@@ -323,6 +340,7 @@ mod tests {
                 panic!("accepted name {bad:?}");
             };
             assert_eq!(error.code, REFUSED);
+            assert_eq!(error.detail, Some(json!({"reason":"invalid_name"})));
         }
     }
 

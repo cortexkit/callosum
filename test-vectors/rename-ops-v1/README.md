@@ -10,6 +10,14 @@ Each case has an ID, a caller label, a local management `request`, and an
 when the handler supplied it. Use `error.code` for app decisions; messages
 are examples, not identifiers.
 
+For `fed_rename_refused`, use `error.detail.reason` to choose what to show:
+
+| Reason | Meaning |
+| --- | --- |
+| `invalid_name` | The name failed local validation. |
+| `cloud_refused` | The cloud rejected the request. When available, `detail.cloud_error` contains the cloud's code. |
+| `cloud_unsupported` | The cloud doesn't support renaming yet. A different name won't help. |
+
 ## Name validation
 
 Measure the name as UTF-8: it must be 1 through 64 bytes, inclusive. Refuse

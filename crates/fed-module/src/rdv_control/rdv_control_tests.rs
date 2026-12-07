@@ -666,6 +666,8 @@ async fn rename_sends_only_the_name_with_the_device_token_and_accepts_repeats() 
 
 #[tokio::test]
 async fn rename_refuses_an_unsigned_in_computer_and_non_direct_callers_without_network() {
+    use subc_client_rs::HandlerOutcome;
+    const CALLER_REFUSAL: &str = "renaming this computer requires a direct caller";
     let fixture = crate::runtime::qr_pairing_tests::Fixture::new();
     let unsigned = crate::secret_source::SecretSource::for_test(
         &fixture.dir.join("unsigned.json"),
@@ -699,11 +701,45 @@ async fn rename_refuses_an_unsigned_in_computer_and_non_direct_callers_without_n
             _ = listener.accept() => panic!("refused rename went to the network"),
             reply = call_rename(context, caller, name) => reply,
         };
-        assert!(
-            matches!(reply, subc_client_rs::HandlerOutcome::Error {ref code, ..} if code == expected),
-            "{reply:?}"
-        );
+        match reply {
+            HandlerOutcome::ErrorWithDetail { code, detail, .. }
+                if expected == "fed_rename_refused" =>
+            {
+                assert_eq!(code, expected);
+                assert_eq!(detail, serde_json::json!({"reason":"invalid_name"}));
+            }
+            HandlerOutcome::Error { code, message } if expected != "fed_rename_refused" => {
+                assert_eq!(code, expected);
+                if code == "fed_not_authorized" {
+                    assert_eq!(message, CALLER_REFUSAL);
+                }
+            }
+            other => panic!("expected {expected}: {other:?}"),
+        }
     }
+
+    let reply = signed()
+        .handle(
+            crate::RENAME_OPERATION,
+            Some(&reserved),
+            serde_json::json!({"name":"Studio"}),
+        )
+        .await;
+    assert!(
+        matches!(reply, HandlerOutcome::Error {ref code, ref message} if code == "fed_not_authorized" && message == CALLER_REFUSAL),
+        "{reply:?}"
+    );
+    let reply = crate::secret_ops::handle(
+        None,
+        crate::secret_ops::LOGIN,
+        Some(&reserved),
+        serde_json::json!({}),
+    )
+    .await;
+    assert!(
+        matches!(reply, HandlerOutcome::Error {ref code, ref message} if code == "fed_not_authorized" && message == "device approvals require a direct caller"),
+        "{reply:?}"
+    );
 }
 
 #[tokio::test]
@@ -738,23 +774,28 @@ async fn rename_classifies_cloud_status_and_preserves_a_well_formed_refusal() {
         let (url, request) = mock_device_update_server(status, response).await;
         let context = rename_context(&fixture, fixture.secrets.clone(), &url);
         let reply = call_rename(context, Some(&Principal::Direct), "Studio").await;
-        match reply {
+        let (code, actual, detail) = match reply {
             HandlerOutcome::ErrorWithDetail {
                 code,
                 message: actual,
                 detail,
-            } if valid => {
-                assert_eq!((code.as_str(), actual.as_str()), (expected, message));
-                assert_eq!(detail, serde_json::json!({"cloud_error":"cloud_refusal"}));
-            }
+            } => (code, actual, Some(detail)),
             HandlerOutcome::Error {
                 code,
                 message: actual,
-            } if !valid => {
-                assert_eq!((code.as_str(), actual.as_str()), (expected, message));
-            }
+            } => (code, actual, None),
             other => panic!("HTTP {status}: {other:?}"),
-        }
+        };
+        assert_eq!((code.as_str(), actual.as_str()), (expected, message));
+        let expected_detail = match status {
+            400 | 422 => {
+                serde_json::json!({"reason":"cloud_refused", "cloud_error":"cloud_refusal"})
+            }
+            404 => serde_json::json!({"reason":"cloud_unsupported"}),
+            409 => serde_json::json!({"reason":"cloud_refused"}),
+            _ => serde_json::json!({"cloud_error":"cloud_refusal"}),
+        };
+        assert_eq!(detail, Some(expected_detail), "HTTP {status}");
         timeout(Duration::from_secs(30), request)
             .await
             .unwrap()

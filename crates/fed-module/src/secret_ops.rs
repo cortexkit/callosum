@@ -129,7 +129,7 @@ impl Context {
         caller: Option<&Principal>,
         params: Value,
     ) -> HandlerOutcome {
-        if let Err(refusal) = crate::device_approvals::authorize(caller) {
+        if let Err(refusal) = authorize_operation(operation, caller) {
             return refusal;
         }
         let _writer = self.writer.lock().await;
@@ -291,6 +291,18 @@ fn error(code: &str, message: &str) -> HandlerOutcome {
     }
 }
 
+fn authorize_operation(operation: &str, caller: Option<&Principal>) -> Result<(), HandlerOutcome> {
+    crate::device_approvals::authorize(caller).map_err(|refusal| match refusal {
+        HandlerOutcome::Error { code, .. } if operation == crate::RENAME_OPERATION => {
+            HandlerOutcome::Error {
+                code,
+                message: "renaming this computer requires a direct caller".into(),
+            }
+        }
+        refusal => refusal,
+    })
+}
+
 /// Authorize the caller before checking whether the daemon context is ready.
 pub async fn handle(
     context: Option<Arc<Context>>,
@@ -298,7 +310,7 @@ pub async fn handle(
     caller: Option<&Principal>,
     params: Value,
 ) -> HandlerOutcome {
-    if let Err(refusal) = crate::device_approvals::authorize(caller) {
+    if let Err(refusal) = authorize_operation(operation, caller) {
         return refusal;
     }
     let Some(context) = context else {

@@ -1416,17 +1416,17 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "test-vectors/device-name-put-v1/SHA256SUMS",
     },
     "test-vectors/rename-ops-v1/README.md": {
-        "sha256": "0b267a36148a723a71bfdcf3f4a3de90ca185835bb9e927af179941dccbd2fe5",
+        "sha256": "764eb4a42409845af42272932eeeb33116a57f364de4e99c4849c1718c5b213b",
         "source_repo": "callosum (rename-ops-v1 vectors)",
         "source_path": "test-vectors/rename-ops-v1/README.md",
     },
     "test-vectors/rename-ops-v1/SHA256SUMS": {
-        "sha256": "315f6fe71a1626767a0b1309e2ba157644503ca80e2a7751b74b814b5e738213",
+        "sha256": "8ee9a0a85e88185de4f6eb720752bfca40c87a92692ccb6a230e790c249931b2",
         "source_repo": "callosum (rename-ops-v1 vectors)",
         "source_path": "test-vectors/rename-ops-v1/SHA256SUMS",
     },
     "test-vectors/rename-ops-v1/ops.json": {
-        "sha256": "8d81282efe738b18412cc565790478379f42ef7a91e3e3fe13e5eeadb46f53f6",
+        "sha256": "0f3f1c1bb9d91f46f27cb9464352a84b5581ad597e3018e184e3014341661d3b",
         "source_repo": "callosum (production-generated rename-ops-v1 vectors)",
         "source_path": "crates/fed-module/src/rdv_control/rdv_control_tests.rs",
     },

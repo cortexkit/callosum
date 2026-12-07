@@ -87,6 +87,7 @@ fn rename_rejects_bad_names_before_connecting() {
     assert_eq!(output.status.code(), Some(3), "{output:?}");
     let json: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["error"]["code"], "fed_rename_refused");
+    assert_eq!(json["error"]["detail"]["reason"], "invalid_name");
 }
 
 #[test]
