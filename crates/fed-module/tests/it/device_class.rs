@@ -119,33 +119,6 @@ fn old_trust_document_imports_null_class() {
     assert_eq!(class_at(&target.join("store.db"), f.peer), None);
 }
 
-struct Probe {
-    tx: tokio::sync::mpsc::UnboundedSender<String>,
-    bindings: std::sync::Mutex<std::collections::HashMap<subc_client_rs::RouteHandle, String>>,
-}
-#[async_trait::async_trait]
-impl subc_client_rs::ModuleHandler for Probe {
-    async fn on_bind(
-        &self,
-        req: &subc_client_rs::RouteBindRequest,
-    ) -> subc_client_rs::BindDecision {
-        self.bindings
-            .lock()
-            .unwrap()
-            .insert(req.handle, req.identity.harness.clone());
-        subc_client_rs::BindDecision::accept()
-    }
-    async fn handle(
-        &self,
-        ctx: subc_client_rs::RequestCtx,
-        _body: Vec<u8>,
-    ) -> subc_client_rs::HandlerOutcome {
-        self.tx
-            .send(self.bindings.lock().unwrap()[&ctx.route_handle()].clone())
-            .unwrap();
-        subc_client_rs::HandlerOutcome::Response(b"observed".to_vec())
-    }
-}
 fn locate_store(root: &Path) -> Option<PathBuf> {
     if root.is_dir() {
         return std::fs::read_dir(root)
@@ -264,48 +237,23 @@ async fn assert_session_stamp(
     }
 }
 async fn stamp_rig(class: Option<&str>, repair: bool) {
-    use subc_protocol::manifest::{Concurrency, ExecutionMode, ModuleManifest, ProviderRole, Tool};
-    let rig = crate::common::serving_peer::start_serving_peer_rig(
-        vec![json!({"module":"class-probe", "tool":"stamp"})],
-        json!({}),
-        json!({}),
+    use crate::common::forwarded_provider::{wait_pinned, Driver, ProviderLink, CLASS};
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let probe = ProviderLink::start(CLASS, Driver::Class(tx)).await;
+    let rig = crate::common::serving_peer::start_serving_peer_rig_with_modules(
+        vec![json!({"module":CLASS, "tool":"stamp"})],
+        json!({(CLASS): probe.module_config()}),
         TIMEOUT,
         TIMEOUT,
     )
     .await;
     let daemon = rig.daemon.as_ref().unwrap();
+    wait_pinned(&daemon.connection_file, CLASS, None, TIMEOUT).await;
     let key = DeviceKeypair::load(&rig.peer_key).unwrap().public();
     let store = locate_store(&daemon.rig.join("data")).expect("rig roster store");
     if let Some(class) = class {
         pair(&store, key, class);
     }
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let manifest = ModuleManifest::builder("class-probe", "1.0.0")
-        .protocol_ver(subc_protocol::PROTOCOL_VERSION)
-        .provides(vec![ProviderRole::ToolProvider {
-            tools: vec![Tool {
-                name: "stamp".into(),
-                description: None,
-                execution_mode: ExecutionMode::Pure,
-                schema: json!({"type":"object"}),
-            }],
-            identity_scope: vec![],
-            concurrency: Concurrency::Serial,
-            emits_push: false,
-            sub_supervises: false,
-        }])
-        .build();
-    let (_, serve) = subc_client_rs::serve_with_handle(
-        &daemon.connection_file,
-        manifest,
-        Probe {
-            tx,
-            bindings: std::sync::Mutex::new(std::collections::HashMap::new()),
-        },
-    )
-    .await
-    .unwrap();
-    let task = tokio::spawn(serve);
     assert_session_stamp(
         &rig,
         &mut rx,
@@ -316,7 +264,6 @@ async fn stamp_rig(class: Option<&str>, repair: bool) {
         pair(&store, key, "sim");
         assert_session_stamp(&rig, &mut rx, &format!("fed-sim:{}", key.fingerprint())).await;
     }
-    task.abort();
 }
 
 #[tokio::test]

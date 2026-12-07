@@ -1,18 +1,4 @@
-use std::{
-    net::SocketAddr,
-    path::Path,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
-};
-
-use serde_json::{json, Value};
-use subc_client_rs::{serve_with_handle, HandlerOutcome, ModuleHandler, RequestCtx};
-use subc_protocol::manifest::{
-    Concurrency, ManagementOperation, ManagementOperationKind, ModuleManifest, OperationDelivery,
-    OperationPayload, ProviderRole,
-};
+use std::net::SocketAddr;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -21,89 +7,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub(super) const MODULE: &str = "leaf-probe";
-
-#[derive(Default)]
-pub(super) struct Probe {
-    opened: AtomicUsize,
-    cancelled: AtomicUsize,
-}
-
-impl Probe {
-    pub(super) fn opened(&self) -> usize {
-        self.opened.load(Ordering::SeqCst)
-    }
-
-    pub(super) fn cancelled(&self) -> usize {
-        self.cancelled.load(Ordering::SeqCst)
-    }
-}
-
-struct Handler(Arc<Probe>);
-
-#[async_trait::async_trait]
-impl ModuleHandler for Handler {
-    async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
-        if let Some((head, payload)) = ctx.request_payload().unwrap() {
-            assert_eq!(
-                head,
-                json!({"method":"echo_bytes", "params":{"kind":"binary"}})
-            );
-            ctx.mark_binary_reply();
-            return HandlerOutcome::Response(payload.to_vec());
-        }
-        let request: Value = serde_json::from_slice(&body).unwrap();
-        match request["method"].as_str() {
-            Some("read") => HandlerOutcome::Response(br#"{"daemon":"target"}"#.to_vec()),
-            Some("watch") => {
-                self.0.opened.fetch_add(1, Ordering::SeqCst);
-                ctx.emit(br#"{"event":"daemon-watch"}"#.to_vec())
-                    .await
-                    .unwrap();
-                ctx.cancelled().await;
-                self.0.cancelled.fetch_add(1, Ordering::SeqCst);
-                HandlerOutcome::Streamed
-            }
-            method => panic!("unexpected provider request: {method:?}"),
-        }
-    }
-}
-
-pub(super) async fn register(path: &Path) -> (Arc<Probe>, AbortOnDrop) {
-    let mut manifest = ModuleManifest::builder(MODULE, "1.0.0")
-        .protocol_ver(subc_protocol::PROTOCOL_VERSION)
-        .provides(vec![ProviderRole::ManagementSurface {
-            operations: ["read", "echo_bytes", "watch"]
-                .into_iter()
-                .map(|name| ManagementOperation {
-                    name: name.into(),
-                    description: None,
-                    kind: ManagementOperationKind::Query,
-                })
-                .collect(),
-            config_schema: json!({"type":"object"}),
-            observability: vec![],
-            identity_scope: vec![],
-            concurrency: Concurrency::ModuleManaged,
-        }])
-        .build();
-    manifest
-        .operation_payload
-        .insert("echo_bytes".into(), OperationPayload::new(128));
-    manifest
-        .operation_delivery
-        .insert("watch".into(), OperationDelivery::Watch);
-    let probe = Arc::new(Probe::default());
-    let (_provider, serve) = serve_with_handle(path, manifest, Handler(probe.clone()))
-        .await
-        .unwrap();
-    (
-        probe,
-        AbortOnDrop(tokio::spawn(async { serve.await.unwrap() })),
-    )
-}
-
-pub(super) struct AbortOnDrop(JoinHandle<()>);
+struct AbortOnDrop(JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {

@@ -30,9 +30,13 @@ use subc_client_rs::{CallError, ConsumerOptions, SubcConsumer, SubscribeOptions}
 use subc_protocol::{manifest::ExecutionMode, BindIdentity, RouteTarget};
 use tokio::{net::TcpListener, sync::Semaphore, time::timeout};
 
-use super::remote_pairing::{call, seed_registry, start_computer};
-use crate::common::{ckdev_binary, modeflip};
-use fixture::{Carrier, Probe, MODULE};
+use super::remote_pairing::{call, seed_registry, start_computer, start_computer_with_modules};
+use crate::common::{
+    ckdev_binary,
+    forwarded_provider::{wait_pinned, Driver, LeafProbe as Probe, ProviderLink, LEAF as MODULE},
+    modeflip,
+};
+use fixture::Carrier;
 use memory::MemoryStore;
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -417,8 +421,15 @@ async fn reference_app_pairs_calls_watches_and_recovers() {
     let t = DeviceKeypair::generate().unwrap();
     let c = DeviceKeypair::generate().unwrap();
     let d = Arc::new(DeviceKeypair::generate().unwrap());
-    let (target, target_store, address) =
-        start_computer(&binary, &t, c.public(), None, "approve\n", |settings| {
+    let probe = Arc::new(Probe::default());
+    let provider = ProviderLink::start(MODULE, Driver::Leaf(Arc::clone(&probe))).await;
+    let mutating = modeflip::Registration::prepare(ExecutionMode::Mutating, true, None).await;
+    let (target, target_store, address) = start_computer_with_modules(
+        &binary,
+        &t,
+        c.public(),
+        "approve\n",
+        |settings| {
             settings["remote_pairing"]["profiles"]["app"] = json!("desktop");
             settings["expose_profiles"]["desktop"] = json!({"expose":[
                 {"module":MODULE,"operation":"read"},
@@ -426,8 +437,10 @@ async fn reference_app_pairs_calls_watches_and_recovers() {
                 {"module":MODULE,"operation":"watch"},
                 {"module":"modeflip","tool":"write"}
             ]});
-        })
-        .await;
+        },
+        json!({ (MODULE): provider.module_config(), "modeflip": mutating.module_config() }),
+    )
+    .await;
     let (confirmer, confirmer_store, _) =
         start_computer(&binary, &c, t.public(), Some(&address), "approve\n", |_| {}).await;
     seed_registry(
@@ -444,8 +457,8 @@ async fn reference_app_pairs_calls_watches_and_recovers() {
     let c_local = SubcConsumer::connect(&confirmer.connection_file, ConsumerOptions::default())
         .await
         .unwrap();
-    let (probe, _probe_task) = fixture::register(&target.connection_file).await;
-    let mutating = modeflip::register(&target.connection_file, ExecutionMode::Mutating, true).await;
+    wait_pinned(&target.connection_file, MODULE, None, WAIT).await;
+    mutating.wait_ready(&target.connection_file, WAIT).await;
     let store = Arc::new(MemoryStore::new());
     let leaf = Arc::new(Leaf::new(store.clone()));
     let mut config = LeafDialConfig {

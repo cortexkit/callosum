@@ -141,7 +141,7 @@ async fn start_fed_rig() -> FedRig {
 }
 
 async fn start_fed_rig_with_claims(claims: bool) -> FedRig {
-    start_fed_rig_with_grace(claims, 90_000, false).await
+    start_fed_rig_with_grace(claims, 90_000, false, None).await
 }
 
 fn seed_machine_pairing(
@@ -163,6 +163,7 @@ async fn start_fed_rig_with_grace(
     claims: bool,
     reconnect_grace_ms: u64,
     bind_machine_ids: bool,
+    modeflip: Option<&crate::common::modeflip::Registration>,
 ) -> FedRig {
     let subc_core = ckdev_subc();
     let stub = ckdev_binary(build_subc_binary("fake-aft-stub"));
@@ -250,7 +251,8 @@ async fn start_fed_rig_with_grace(
         serving_rig,
         None,
         scope_test_config(
-            json!({
+            {
+                let mut config = json!({
                 "version": 1,
                 "storage": { "backend": "sqlite" },
                 "modules": {
@@ -270,7 +272,12 @@ async fn start_fed_rig_with_grace(
                         "reserved_prefixes": ["fed:"]
                     }
                 }
-            }),
+                });
+                if let Some(modeflip) = modeflip {
+                    config["modules"]["modeflip"] = modeflip.module_config();
+                }
+                config
+            },
             scope_fixture.as_deref(),
             &keys_dir,
             false,
@@ -455,10 +462,12 @@ async fn cross_daemon_call_succeeds_and_unexposed_is_refused() {
 #[tokio::test]
 #[ignore = "builds sibling binaries and binds loopback ports"]
 async fn pure_to_mutating_catalog_refresh_routes_the_next_call_through_send_log() {
-    let rig = start_fed_rig().await;
     let modeflip =
-        crate::common::modeflip::register(&rig.serving.connection_file, ExecutionMode::Pure, false)
-            .await;
+        crate::common::modeflip::Registration::prepare(ExecutionMode::Pure, false, None).await;
+    let rig = start_fed_rig_with_grace(false, 90_000, false, Some(&modeflip)).await;
+    modeflip
+        .wait_ready(&rig.serving.connection_file, SETUP_TIMEOUT)
+        .await;
 
     let fed_id = format!("fed:{}:modeflip", rig.serving_fp);
     let mut consumer = connect_consumer(&rig.origin.connection_file).await;
@@ -479,7 +488,7 @@ async fn pure_to_mutating_catalog_refresh_routes_the_next_call_through_send_log(
         "the initial pure call must not create an origin send-log intent"
     );
 
-    let modeflip = modeflip
+    modeflip
         .restart(
             &rig.serving.connection_file,
             ExecutionMode::Mutating,
@@ -501,7 +510,6 @@ async fn pure_to_mutating_catalog_refresh_routes_the_next_call_through_send_log(
     }
 
     assert_eq!(modeflip.journal.counts(), (2, 2));
-    modeflip.serve_task.abort();
 }
 
 /// The shared modeflip journal records entry before its controllable dispatch
@@ -509,10 +517,12 @@ async fn pure_to_mutating_catalog_refresh_routes_the_next_call_through_send_log(
 #[tokio::test]
 #[ignore = "builds sibling binaries and binds loopback ports"]
 async fn modeflip_barrier_distinguishes_entered_from_completed() {
-    let rig = start_fed_rig().await;
     let modeflip =
-        crate::common::modeflip::register(&rig.serving.connection_file, ExecutionMode::Pure, true)
-            .await;
+        crate::common::modeflip::Registration::prepare(ExecutionMode::Pure, true, None).await;
+    let rig = start_fed_rig_with_grace(false, 90_000, false, Some(&modeflip)).await;
+    modeflip
+        .wait_ready(&rig.serving.connection_file, SETUP_TIMEOUT)
+        .await;
     let mut consumer = connect_consumer(&rig.origin.connection_file).await;
     let fed_id = format!("fed:{}:modeflip", rig.serving_fp);
     wait_for_module(&mut consumer, &fed_id, SETUP_TIMEOUT).await;
@@ -613,7 +623,7 @@ fn stored_machine_ids(root: &Path) -> Vec<Option<String>> {
 #[tokio::test]
 #[ignore = "builds sibling binaries and binds loopback ports"]
 async fn partition_retains_the_computer_reexport_as_away() {
-    let mut rig = start_fed_rig_with_grace(false, 1_000, false).await;
+    let mut rig = start_fed_rig_with_grace(false, 1_000, false, None).await;
     let fed_id = format!("fed:{}:stub", rig.serving_fp);
 
     let mut consumer = connect_consumer(&rig.origin.connection_file).await;
@@ -989,7 +999,7 @@ async fn call_origin_and_claims_cross_two_daemons_in_provider_scope_stamps() {
         scope::{ScopeKind, ScopeStamp},
         Flags, MachineId, Principal, Priority,
     };
-    let rig = start_fed_rig_with_grace(true, 90_000, true).await;
+    let rig = start_fed_rig_with_grace(true, 90_000, true, None).await;
     async fn supports_origin(daemon: &DaemonRig) -> bool {
         let result = EndingProbe::connect(daemon)
             .await

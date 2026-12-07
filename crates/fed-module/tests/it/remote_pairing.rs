@@ -110,6 +110,47 @@ async fn start_computer_with_roster(
     configure_profile: impl FnOnce(&mut Value),
     configure_store: impl FnOnce(&Path),
 ) -> (DaemonRig, PathBuf, String) {
+    start_computer_configured(
+        binary,
+        key,
+        peer,
+        peer_address,
+        script,
+        configure_profile,
+        (configure_store, json!({})),
+    )
+    .await
+}
+
+pub(super) async fn start_computer_with_modules(
+    binary: &Path,
+    key: &DeviceKeypair,
+    peer: PublicKey,
+    script: &str,
+    configure_profile: impl FnOnce(&mut Value),
+    modules: Value,
+) -> (DaemonRig, PathBuf, String) {
+    start_computer_configured(
+        binary,
+        key,
+        peer,
+        None,
+        script,
+        configure_profile,
+        (|_: &Path| {}, modules),
+    )
+    .await
+}
+
+async fn start_computer_configured(
+    binary: &Path,
+    key: &DeviceKeypair,
+    peer: PublicKey,
+    peer_address: Option<&str>,
+    script: &str,
+    configure_profile: impl FnOnce(&mut Value),
+    (configure_store, mut modules): (impl FnOnce(&Path), Value),
+) -> (DaemonRig, PathBuf, String) {
     let rig = unique_temp_dir("remote-pairing-computer");
     let store = seed_computer_roster(&rig, peer);
     configure_store(&store);
@@ -133,9 +174,20 @@ async fn start_computer_with_roster(
     let fixture = rig_profile(settings);
     let script_path = rig.join("operator-script");
     std::fs::write(&script_path, script).unwrap();
-    let daemon = start_daemon_in_with_env(binary, rig, None,
-        json!({"version":1,"storage":{"backend":"sqlite"},"modules":{"callosum":{"program":ckdev_callosum(),"test_fixture":fixture,"reserved":true,"reserved_prefixes":["fed:"]}}}),
-        WAIT, &[("SUBC_TEST_OPERATOR_SCRIPT", script_path.into_os_string()), ("SUBC_TEST_OPERATOR_TIMEOUT_MS", "1000".into())]).await;
+    assert!(modules.get("callosum").is_none());
+    modules["callosum"] = json!({"program":ckdev_callosum(),"test_fixture":fixture,"reserved":true,"reserved_prefixes":["fed:"]});
+    let daemon = start_daemon_in_with_env(
+        binary,
+        rig,
+        None,
+        json!({"version":1,"storage":{"backend":"sqlite"},"modules":modules}),
+        WAIT,
+        &[
+            ("SUBC_TEST_OPERATOR_SCRIPT", script_path.into_os_string()),
+            ("SUBC_TEST_OPERATOR_TIMEOUT_MS", "1000".into()),
+        ],
+    )
+    .await;
     let address = wait_for_callosum_listener(&daemon, WAIT).await;
     (daemon, store, address)
 }

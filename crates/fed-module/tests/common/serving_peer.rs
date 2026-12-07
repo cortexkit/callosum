@@ -166,34 +166,6 @@ pub(crate) async fn start_serving_peer_rig_with_extra_peers(
     .await
 }
 
-/// Starts the same serving daemon as `start_serving_peer_rig`, and also sets
-/// daemon-side settings on the `callosum` module entry of subc.jsonc (for
-/// example `drain_timeout_ms` or `health`). The rig still supplies that
-/// entry's program, env and reservation; the settings may not override them.
-pub(crate) async fn start_serving_peer_rig_with_callosum_settings(
-    expose: Vec<Value>,
-    stub_env: Value,
-    peer_knobs: Value,
-    callosum_settings: Value,
-    setup_timeout: Duration,
-    read_timeout: Duration,
-) -> ServingPeerRig {
-    start_rig(
-        expose,
-        stub_env,
-        peer_knobs,
-        &[],
-        RigExtensions {
-            callosum_settings,
-            ..Default::default()
-        },
-        setup_timeout,
-        read_timeout,
-    )
-    .await
-    .0
-}
-
 /// Add supervised providers so tests can exercise daemon-verified carrier
 /// principals, which an in-process direct provider cannot present.
 pub(crate) async fn start_serving_peer_rig_with_modules(
@@ -218,9 +190,9 @@ pub(crate) async fn start_serving_peer_rig_with_modules(
     .0
 }
 
-struct RigExtensions {
-    callosum_settings: Value,
-    modules: Value,
+pub(crate) struct RigExtensions {
+    pub(crate) callosum_settings: Value,
+    pub(crate) modules: Value,
 }
 
 impl Default for RigExtensions {
@@ -232,7 +204,7 @@ impl Default for RigExtensions {
     }
 }
 
-async fn start_rig(
+pub(crate) async fn start_rig(
     expose: Vec<Value>,
     stub_env: Value,
     peer_knobs: Value,
