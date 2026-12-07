@@ -1229,3 +1229,56 @@ async fn remote_pair_batch_cancel_during_queue_wait_sends_no_open() {
     rig.shutdown.cancel();
     assert!(rig.hub.drain(WAIT).await);
 }
+
+/// The owner check before a matching confirm can fail without the owner
+/// leaving (here the device's pairing generation reads differently for a
+/// moment). The comparison runs again instead of leaving a matched child to
+/// expire.
+#[tokio::test]
+async fn remote_pair_batch_failed_owner_check_retries_the_comparison() {
+    let rig = Rig::new();
+    let d = d_peer(&rig, &rig.device, true).await;
+    let mut t = t_peer(&rig, &rig.confirmer, "Test computer").await;
+    let batch = start(&rig, &d, true).await;
+    let id = open_reply(&batch).batch_id;
+    let requester = peer(&rig, &d);
+    ok(requester
+        .serve(
+            OFFER_ACCEPT,
+            &request(
+                OFFER_ACCEPT,
+                b::OfferAcceptParams {
+                    batch_id: id,
+                    targets: vec![key(&t)],
+                    excluded: vec![],
+                    capability: None,
+                },
+            ),
+        )
+        .await);
+    let proof = attempt(9);
+    opened(&rig, &d, &mut t, proof).await;
+    ok(requester
+        .serve(
+            OFFER_REPORT,
+            &request(OFFER_REPORT, report(id, &t, proof, proof.transcript_hash)),
+        )
+        .await);
+    let shift = |delta: i64| {
+        rig.db()
+            .execute(
+                "UPDATE roster SET ceremony_counter = ceremony_counter + ?2 WHERE peer_pubkey_hex = ?1",
+                rusqlite::params![rig.device.public().to_hex(), delta],
+            )
+            .unwrap();
+    };
+    shift(1);
+    code(&rig, &t, proof).await;
+    no_frame(&mut t).await;
+    shift(-1);
+    assert!(
+        matches!(t.next().await, FedHeader::RemotePairConfirm { attempt, decision: Decision::Confirm } if attempt == proof)
+    );
+    rig.shutdown.cancel();
+    assert!(rig.hub.drain(WAIT).await);
+}

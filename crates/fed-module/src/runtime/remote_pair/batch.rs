@@ -17,6 +17,8 @@ const RESULT_RETENTION: Duration = Duration::from_secs(600);
 const MAX_BATCHES: usize = 32;
 const PROMPT_LIFETIME: Duration = Duration::from_secs(290);
 const WINDOW_LIFETIME: Duration = Duration::from_secs(wire::WINDOW_LIFETIME_S);
+/// How soon a comparison held up by a failed owner check runs again.
+const COMPARE_RETRY: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub(crate) enum Owner {
@@ -134,6 +136,9 @@ struct Child {
     /// progress lock. The target may act on it before the match is
     /// recorded, so a loss or grant in that gap is treated as after a match.
     confirming: bool,
+    /// When to compare the two hashes again after the owner check failed
+    /// without the owner leaving.
+    compare_retry: Option<Instant>,
 }
 
 impl Child {
@@ -152,6 +157,7 @@ impl Child {
             verdict: None,
             refusal: None,
             confirming: false,
+            compare_retry: None,
         }
     }
 
@@ -162,6 +168,7 @@ impl Child {
         // An ended child has nothing left to cancel. A flag left set here would
         // keep the batch from ever ending (see `Batch::settle`).
         self.cancel_pending = false;
+        self.compare_retry = None;
         if self.lease.is_some() && self.control.unanswered_open.load(Ordering::Acquire) {
             // A response without a window ID cannot safely answer the next open.
             self.control.quarantine();

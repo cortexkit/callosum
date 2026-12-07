@@ -440,7 +440,13 @@ impl RemotePairHub {
             if sent {
                 child.record_match(proof.window, report);
             } else if !owner_live {
-                // As before: the owner's loss ends the batch elsewhere.
+                // The owner's loss ends the batch elsewhere. A check that
+                // failed while the owner is still there (a store read
+                // error, say) must not leave the child to expire with both
+                // hashes in hand: `monitor_batch` compares again shortly.
+                if !batch.owner.ended().is_cancelled() {
+                    child.compare_retry = Some(Instant::now() + COMPARE_RETRY);
+                }
             } else if !matched {
                 self.batch_alert(
                     batch.id,
@@ -574,10 +580,12 @@ impl RemotePairHub {
                     BatchState::Pairing => state
                         .children
                         .iter()
-                        .filter_map(|child| child.deadline)
+                        .flat_map(|child| [child.deadline, child.compare_retry])
+                        .flatten()
                         .min(),
                 }
             };
+            let mut retries = Vec::new();
             let cancels = tokio::select! {
                 biased;
                 () = config.shutdown.cancelled() => return,
@@ -605,6 +613,12 @@ impl RemotePairHub {
                                 .filter(|child| child.deadline.is_some_and(|deadline| now >= deadline))
                                 .filter_map(|child| child.lost(true))
                                 .collect();
+                            for child in &mut state.children {
+                                if child.compare_retry.is_some_and(|at| now >= at) {
+                                    child.compare_retry = None;
+                                    retries.push(*child.control.key.as_bytes());
+                                }
+                            }
                             batch.settle(&mut state);
                             cancels
                         },
@@ -614,6 +628,9 @@ impl RemotePairHub {
                 result = updates.changed() => if result.is_err() { return; } else { Vec::new() },
             };
             send_cancels(cancels).await;
+            for key in retries {
+                self.compare(&batch, key).await;
+            }
         }
         tokio::select! {
             () = config.shutdown.cancelled() => {},
