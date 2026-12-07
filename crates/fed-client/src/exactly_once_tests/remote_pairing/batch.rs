@@ -739,6 +739,41 @@ async fn lost_result(source: &str, observed: TargetState) {
     assert!(script.reports.try_recv().is_err());
 }
 
+/// After the device recorded its match and sent it, a result it can't accept
+/// (here a grant naming another key) may still hide a grant on the target.
+/// The receipt is kept for Check status, so the child is "result not
+/// received", not a plain failure.
+#[tokio::test]
+async fn batch_unusable_result_after_match_keeps_receipt_as_result_not_received() {
+    let fixture = Fixture::new();
+    let listener = listen().await;
+    let key = fixture.peer.public();
+    seed(&fixture, key, Some(&listener), false);
+    let client = fixture.client(None);
+    let mut script = Script::new(&fixture, &client, &[key]);
+    let (_, (_, ack)) = script.choose(BatchDecision::AcceptAll).await;
+    ack.send(()).unwrap();
+    let source = sample(&script, vector!("lost-grant"));
+    let binding = bind_sample(&source.targets[0], script.binding(0));
+    let mut notice = script.pairing();
+    opened(&mut notice.targets[0], &binding);
+    script.publish(notice.clone());
+    let (mut target, attempt) = exchange(&fixture, &listener, &fixture.peer, &binding).await;
+    let report = guarded(script.reports.recv()).await.unwrap();
+    matched(&mut notice.targets[0], &report);
+    script.publish(notice.clone());
+    assert_eq!(target.read().await, Frame::Match(true));
+    grant(&mut target, keypair().public()).await;
+    notice.targets[0].state = TargetState::Granted;
+    script.publish(finish(notice, BatchOutcome::Completed));
+    let result = done(&script.handle).await;
+    assert_eq!(result.targets[0].state, BatchTargetState::ResultNotReceived);
+    let receipt = client.receipt(key).await.unwrap().unwrap();
+    assert_eq!(receipt.attempt, attempt);
+    assert_eq!(Some(receipt.start), result.targets[0].attempt_ref);
+    assert!(!fixture.pinned());
+}
+
 #[tokio::test]
 async fn batch_not_granted_sample_keeps_confirmer_refusal_separate_from_local_failure() {
     let fixture = Fixture::new();

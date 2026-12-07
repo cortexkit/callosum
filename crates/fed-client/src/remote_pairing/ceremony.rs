@@ -76,16 +76,25 @@ impl<S: RemotePairingStore> Context<S> {
                         }
                     }
                 }
-                let lost = !closed.discard_receipt
-                    && matched.is_some()
-                    && matches!(
-                        closed.reason,
-                        PairingFailure::Transport | PairingFailure::Expired
-                    );
+                // A recorded match keeps its receipt unless the target
+                // explicitly refused. Whatever else went wrong, the target may
+                // have granted, so the result was not received and Check
+                // status can recover it.
+                let lost = !closed.discard_receipt && matched.is_some();
                 return (refused(closed.reason), lost);
             }
         };
-        let lost = state == PairingState::Cancelled && matched.is_some();
+        // A cancelled run or a pin that could not be written also leaves
+        // the receipt in place.
+        let lost = matched.is_some()
+            && matches!(
+                state,
+                PairingState::Cancelled
+                    | PairingState::NotGranted {
+                        reason: PairingFailure::Store,
+                        ..
+                    }
+            );
         (state, lost)
     }
 
