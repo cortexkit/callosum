@@ -542,9 +542,10 @@ impl RemotePairHub {
                 } else if matches!(frame, Frame::Code { .. })
                     && !self.current_computer(control).await
                 {
-                    // T is no longer this computer's current pairing, so no
-                    // answer can follow. Cancel the opened window so T and
-                    // the device stop waiting for one.
+                    // The target that sent this code is no longer this
+                    // computer's current computer pairing, so no answer can
+                    // follow. Cancel the opened window so the target and the
+                    // device stop waiting for one.
                     if let Some(window) = self.confirmer.lost(control, RefusalCode::NotPaired) {
                         control.send(Frame::Cancel(window)).await;
                     }

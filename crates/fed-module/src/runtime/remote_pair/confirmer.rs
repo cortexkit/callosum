@@ -36,8 +36,8 @@ struct Outgoing {
     code: Option<(wire::Attempt, wire::Code)>,
     refused: Option<RefusalCode>,
     answering: bool,
-    /// A `confirm` may have reached T, so T may grant without C hearing
-    /// about it if the control session is lost.
+    /// A `confirm` may have reached the target, so the target may grant
+    /// without this computer hearing about it if the control session is lost.
     confirm_sent: bool,
     cancelled: bool,
     finished: bool,
@@ -87,10 +87,11 @@ impl Confirmer {
             .map(|(_, state, _)| state.clone())
     }
 
-    /// End the attempt running on `control` without waiting for T's `done`:
-    /// the control session was lost or T is no longer this computer's current
-    /// pairing. `reason` explains a decline. Returns the attempt's opened
-    /// window, if it had one, for a caller that can still cancel it on T.
+    /// End the attempt running on `control` without waiting for the target's
+    /// `done`: the control session was lost, or the target is no longer this
+    /// computer's current computer pairing. `reason` explains a decline.
+    /// Returns the attempt's opened window, if it had one, for a caller that
+    /// can still cancel it on the target.
     pub(crate) fn lost(&self, control: &Control, reason: RefusalCode) -> Option<wire::Window> {
         let mut current = self.current.lock().ok()?;
         let outgoing = current.as_mut().filter(|attempt| {
@@ -99,9 +100,9 @@ impl Confirmer {
                 && attempt.target.key == control.key
         })?;
         if outgoing.confirm_sent || (outgoing.cancelled && outgoing.window.is_some()) {
-            // T may already have granted: after a `confirm`, or when a
-            // cancel crossed a grant. Only T's `done` would tell, and C
-            // stops waiting for it here.
+            // The target may already have granted: after a `confirm`, or
+            // when a cancel crossed a grant. Only the target's `done` would
+            // tell, and this computer stops waiting for it here.
             self.finish(outgoing, "result_unknown", None);
         } else {
             self.finish(outgoing, "declined", Some(reason));
