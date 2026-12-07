@@ -499,8 +499,8 @@ fn only_the_fixed_list_skips_exposure_in_the_forwarder() {
     // and the guard that refuses a declared-pure call whose mutability no
     // local catalog can confirm: the consent-key, own-declared-operation and
     // batch-offer lists answer mutability themselves.
-    // These operations execute inside callosum, so they never open a route
-    // to a daemon-registered module.
+    // This module answers these operations itself, so they never open a
+    // route to another module the daemon runs.
     assert_eq!(
         production.matches("let relay_target = if consent_key_call || own_declared_operation_call || batch_offer {\n            None").count(),
         1
