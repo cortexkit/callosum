@@ -427,7 +427,7 @@ impl RemotePairHub {
                     controls.remove(&retired.key);
                 }
             }
-            hub.confirmer.lost(&retired);
+            hub.confirmer.lost(&retired, RefusalCode::TargetUnavailable);
             hub.batch_control_lost(&retired).await;
         }) {
             controls.remove(&control.key);
@@ -497,7 +497,12 @@ impl RemotePairHub {
                 } else if matches!(frame, Frame::Code { .. })
                     && !self.current_computer(control).await
                 {
-                    self.confirmer.lost(control);
+                    // T is no longer this computer's current pairing, so no
+                    // answer can follow. Cancel the opened window so T and
+                    // the device stop waiting for one.
+                    if let Some(window) = self.confirmer.lost(control, RefusalCode::NotPaired) {
+                        control.send(Frame::Cancel(window)).await;
+                    }
                 } else {
                     self.confirmer.control_frame(control, frame).await;
                 }

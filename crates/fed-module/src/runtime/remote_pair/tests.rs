@@ -2052,3 +2052,77 @@ async fn remote_pair_confirmer_session_loss_after_confirm_or_cancel_is_result_un
         assert!(rig.hub.drain(WAIT).await);
     }
 }
+
+/// When C finds that T is no longer its current verified computer, the
+/// attempt ends with `fed_not_paired`. At the code, C also cancels the opened
+/// window, so T and the device stop waiting for an answer that cannot come;
+/// an answer the operator gave is sent to T as a decline instead.
+#[tokio::test]
+async fn remote_pair_confirmer_stale_pairing_reports_not_paired_and_ends_the_window() {
+    for at_code in [true, false] {
+        let rig = Rig::new();
+        let mut link = rig.control().await;
+        assert!(rig.hub.register(link.control.clone()));
+        let id = rig
+            .hub
+            .open_confirmer(
+                &rig.confirmer.public().fingerprint(),
+                &rig.device.public().fingerprint(),
+                Class::Phone,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            link.next().await,
+            FedHeader::RemotePairOpen { .. }
+        ));
+        let attempt = wire::Attempt {
+            window: wire::Window {
+                id: [9; 16],
+                generation: std::num::NonZeroU64::MIN,
+            },
+            transcript_hash: [4; 32],
+        };
+        let code = Frame::Code {
+            attempt,
+            code: wire::code(&attempt.transcript_hash),
+        };
+        rig.hub
+            .control_frame(&link.control, Frame::Opened(attempt.window))
+            .await;
+        if !at_code {
+            rig.hub.control_frame(&link.control, code.clone()).await;
+        }
+        // C paired with T again: the computer pairing generation moved on.
+        rig.db()
+            .execute(
+                "UPDATE roster SET ceremony_counter = ceremony_counter + 1 WHERE peer_pubkey_hex = ?1",
+                [rig.confirmer.public().to_hex()],
+            )
+            .unwrap();
+        let watch = rig.hub.confirmer.subscribe();
+        if at_code {
+            rig.hub.control_frame(&link.control, code).await;
+            assert!(
+                matches!(link.next().await, FedHeader::RemotePairCancel(window) if window == attempt.window)
+            );
+        } else {
+            assert_eq!(
+                rig.hub
+                    .confirmer
+                    .send_answer(&rig.hub, &id, Decision::Confirm)
+                    .await,
+                Err("fed_not_paired")
+            );
+            assert!(
+                matches!(link.next().await, FedHeader::RemotePairConfirm { attempt: sent, decision: Decision::Decline } if sent == attempt)
+            );
+        }
+        let terminal = watch.borrow().clone();
+        assert_eq!(terminal["attempt_id"], id);
+        assert_eq!(terminal["state"], "declined", "{terminal}");
+        assert_eq!(terminal["reason"], "fed_not_paired", "{terminal}");
+        rig.shutdown.cancel();
+        assert!(rig.hub.drain(WAIT).await);
+    }
+}

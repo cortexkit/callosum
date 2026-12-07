@@ -87,24 +87,26 @@ impl Confirmer {
             .map(|(_, state, _)| state.clone())
     }
 
-    pub(crate) fn lost(&self, control: &Control) {
-        let Ok(mut current) = self.current.lock() else {
-            return;
-        };
-        if let Some(outgoing) = current.as_mut().filter(|attempt| {
+    /// End the attempt running on `control` without waiting for T's `done`:
+    /// the control session was lost or T is no longer this computer's current
+    /// pairing. `reason` explains a decline. Returns the attempt's opened
+    /// window, if it had one, for a caller that can still cancel it on T.
+    pub(crate) fn lost(&self, control: &Control, reason: RefusalCode) -> Option<wire::Window> {
+        let mut current = self.current.lock().ok()?;
+        let outgoing = current.as_mut().filter(|attempt| {
             !attempt.finished
                 && attempt.target.session == control.session
                 && attempt.target.key == control.key
-        }) {
-            if outgoing.confirm_sent || (outgoing.cancelled && outgoing.window.is_some()) {
-                // T may already have granted: after a `confirm`, or when a
-                // cancel crossed a grant. Only T's `done` would have told,
-                // and it can no longer arrive.
-                self.finish(outgoing, "result_unknown", None);
-            } else {
-                self.finish(outgoing, "declined", Some(RefusalCode::TargetUnavailable));
-            }
+        })?;
+        if outgoing.confirm_sent || (outgoing.cancelled && outgoing.window.is_some()) {
+            // T may already have granted: after a `confirm`, or when a
+            // cancel crossed a grant. Only T's `done` would tell, and C
+            // stops waiting for it here.
+            self.finish(outgoing, "result_unknown", None);
+        } else {
+            self.finish(outgoing, "declined", Some(reason));
         }
+        outgoing.window
     }
 
     fn finish(&self, attempt: &mut Outgoing, state: &str, code: Option<RefusalCode>) {
@@ -314,7 +316,7 @@ impl Confirmer {
                     decision: Decision::Decline,
                 })
                 .await;
-            self.lost(&control);
+            self.lost(&control, RefusalCode::NotPaired);
             return Err("fed_not_paired");
         }
         {
@@ -334,7 +336,7 @@ impl Confirmer {
                     outgoing.confirm_sent = false;
                 }
             }
-            self.lost(&control);
+            self.lost(&control, RefusalCode::TargetUnavailable);
             return Err("fed_target_unavailable");
         }
         Ok(())
@@ -364,7 +366,7 @@ impl Confirmer {
         };
         if let Some(window) = window {
             if !control.send(Frame::Cancel(window)).await {
-                self.lost(&control);
+                self.lost(&control, RefusalCode::TargetUnavailable);
             }
             cancel_sent.cancel();
         }
@@ -411,7 +413,7 @@ impl Confirmer {
         };
         if let Some(window) = window {
             if !control.send(Frame::Cancel(window)).await {
-                self.lost(&control);
+                self.lost(&control, RefusalCode::TargetUnavailable);
             }
             cancel_sent.cancel();
         }
@@ -526,7 +528,8 @@ impl RemotePairHub {
             .await
         {
             control.unanswered_open.store(false, Ordering::Release);
-            self.confirmer.lost(&control);
+            self.confirmer
+                .lost(&control, RefusalCode::TargetUnavailable);
             return Err("fed_target_unavailable");
         }
         let hub = Arc::clone(self);
