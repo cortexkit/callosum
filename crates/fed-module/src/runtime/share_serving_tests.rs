@@ -2702,3 +2702,59 @@ async fn share_session_logs_open_and_close_with_call_count() {
     drop(session);
     h.cleanup();
 }
+
+/// A share refusal is answered even when its audit row cannot be written, but
+/// that failure is a gap in the audit log and must be logged, never dropped.
+#[tokio::test]
+async fn a_share_refusal_audit_append_failure_is_logged() {
+    #[derive(Clone, Default)]
+    struct Logs(Arc<StdMutex<Vec<u8>>>);
+    impl std::io::Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::ERROR)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+    let (_context, session, _events, _dispatch) = context(&mut harness);
+    // A timestamp past SQLite's INTEGER range is refused by the append.
+    let event = crate::store::AuditEvent {
+        ts_unix_ms: u64::MAX,
+        peer_fingerprint: session.peer.public_key.fingerprint(),
+        incarnation: share_id(1),
+        seq: 0,
+        module: "messages".into(),
+        tool: "messages.send".into(),
+        decision: "refused".into(),
+        outcome: Some("error".into()),
+        duration_ms: Some(0),
+        detail: None,
+    };
+    crate::runtime::share_serving::append_refusal_audit(
+        Arc::clone(&session.shared.store),
+        &session.peer,
+        event,
+        "fed_busy",
+    )
+    .await;
+    let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        text.contains("share refusal audit append failed"),
+        "the refused append was not logged: {text:?}"
+    );
+    drop(session);
+    harness.cleanup();
+}
