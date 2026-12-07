@@ -29,6 +29,7 @@ impl Default for HealthState {
             audit_break_evidence: std::sync::Mutex::new(None),
             audit_unacknowledged_breaks: std::sync::atomic::AtomicU64::new(0),
             audit_oldest_retained_ms: std::sync::Mutex::new(None),
+            audit_store: std::sync::OnceLock::new(),
             stored_policy: StdMutex::default(),
             rendezvous: std::sync::Mutex::new(RendezvousHealth::Disabled),
             rendezvous_credential_error: AtomicBool::new(false),
@@ -130,8 +131,13 @@ impl BusPublishHealth {
 #[derive(Default)]
 struct HealthIssues {
     failing: Option<&'static str>,
-    degraded: [Option<Cow<'static, str>>; 11],
+    degraded: [Option<Cow<'static, str>>; 12],
 }
+
+/// The health reason while audit rows go unrecorded. One plain line, well
+/// within the summary limit even beside the longest other reason.
+pub(super) const AUDIT_ROWS_UNRECORDED: &str =
+    "device activity history isn't being recorded; see the Connected Devices log";
 
 impl HealthIssues {
     fn is_degraded(&self) -> bool {
@@ -160,6 +166,17 @@ impl HealthIssues {
 }
 
 impl HealthState {
+    /// Watch `store`'s audit commits: health degrades while audit rows go
+    /// unrecorded (see [`FedStore::audit_rows_unrecorded`]). The first store
+    /// attached is the one watched.
+    pub fn attach_audit_store(&self, store: &Arc<FedStore>) {
+        let _ = self.audit_store.set(Arc::downgrade(store));
+    }
+
+    fn audit_store(&self) -> Option<Arc<FedStore>> {
+        self.audit_store.get().and_then(std::sync::Weak::upgrade)
+    }
+
     pub(super) fn rename_peer(&self, peer: PublicKey, name: &str) {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = peers.get_mut(&peer) {
@@ -1158,6 +1175,10 @@ impl HealthState {
             .unwrap_or_else(|p| p.into_inner())
             .map(|stamp| unix_now_ms().saturating_sub(stamp))
             .into();
+        if let Some(store) = self.audit_store() {
+            audit["writes"] = serde_json::to_value(store.audit_write_health())
+                .expect("audit write health serializes");
+        }
         let peers = self.serialized_peers();
         let (rendezvous, wan_port_mapping, wan_reachability) = self.connectivity_snapshot();
         let rendezvous_credential_error = self
@@ -1283,6 +1304,9 @@ impl HealthState {
         // how a machine restored from an old backup learns it.
         let key_record_echoed = !self.identity_alerts().key_record_echoes.is_empty();
         let audit_broken = crate::lock_poison::lock(&self.audit_chain_broken).is_some();
+        let audit_unrecorded = self
+            .audit_store()
+            .is_some_and(|store| store.audit_rows_unrecorded());
         const RENDEZVOUS_REFUSED: &str = "the device connection service refused the connection";
         let rendezvous_failure = total == 0 && rendezvous_down;
         let failing = if rendezvous == RendezvousHealth::AccountKeyMismatch {
@@ -1318,6 +1342,7 @@ impl HealthState {
                 audit_broken.then_some(Cow::Borrowed(
                     "device activity history could not be verified",
                 )),
+                audit_unrecorded.then_some(Cow::Borrowed(AUDIT_ROWS_UNRECORDED)),
                 key_record_echoed.then_some(Cow::Borrowed(
                     "a paired device last saw newer keys for this computer",
                 )),

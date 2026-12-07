@@ -392,6 +392,9 @@ pub struct HealthState {
     /// How many preserved breaks are not yet acknowledged.
     audit_unacknowledged_breaks: std::sync::atomic::AtomicU64,
     audit_oldest_retained_ms: std::sync::Mutex<Option<u64>>,
+    /// The store whose audit commits health watches, once the daemon has
+    /// attached it. Weak, so health never keeps a closed store alive.
+    audit_store: std::sync::OnceLock<std::sync::Weak<FedStore>>,
     stored_policy: StdMutex<device_configuration::StoredPolicyHealth>,
     #[cfg(test)]
     before_policy_snapshot: StdMutex<Option<OneShotTestHook>>,

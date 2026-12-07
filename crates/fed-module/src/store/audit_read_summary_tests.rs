@@ -465,6 +465,10 @@ async fn failing_summary_backlog_stays_capped_and_counts_dropped_reads() {
     barrier(&store).await;
     assert_eq!(rows(&store).len(), BACKLOG_CAP);
     assert_eq!(store.read_summary_health().unwritten_rows, 0);
+    assert!(
+        store.audit_rows_unrecorded(),
+        "read counts dropped since the store opened stay reported to health"
+    );
     assert_eq!(
         store.verify_audit_chain().unwrap(),
         super::super::AuditChainState::Intact

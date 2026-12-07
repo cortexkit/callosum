@@ -1114,6 +1114,8 @@ async fn run_module(
         startup_buffer_budget: fed_module::runtime::new_startup_buffer_budget(),
         leaf_bridges: Default::default(),
     });
+    // Health degrades while this store's audit rows go unrecorded.
+    health.attach_audit_store(&store);
 
     handler_state.set_startup_stage(Some(("catalog", "Waiting for the local module catalog")));
     seed_catalog_hub(&shared).await?;

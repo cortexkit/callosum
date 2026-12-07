@@ -817,6 +817,11 @@ impl FedStore {
             Ok(LedgerApplyResult::Committed)
         });
 
+        // A refused state (a conflict, an orphan) is not an audit failure; a
+        // store error writing the outcome and its audit rows is.
+        if !audit.is_empty() && state_error.is_none() && !repeated_proof {
+            self.observe_audit_commit(result.is_ok());
+        }
         if let Some(error) = state_error {
             return Err(error);
         }

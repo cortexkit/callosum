@@ -390,6 +390,38 @@ fn a_damaged_newest_audit_hash_does_not_block_an_audited_record() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// A failed audited ledger commit counts as an audit write failure for
+/// health, and the next one that commits clears it.
+#[test]
+fn a_failed_audited_record_is_reported_as_an_audit_write_failure() {
+    let dir = temp_dir("audited-record-write-health");
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    let record = |seq: u64| {
+        store.ledger_record_audited(
+            store.ledger_test_peer_key(PEER).unwrap(),
+            PEER,
+            &effect(seq),
+            "response",
+            b"ok",
+            false,
+            0,
+            &[audit_event(seq, "allowed"), audit_event(seq, "settled")],
+        )
+    };
+    admit(&store, &effect(1));
+    store.fault_hooks().arm(FaultPoint::BeforeLedgerCommit);
+    assert!(record(1).is_err());
+    let health = store.audit_write_health();
+    assert_eq!((health.failed_commits, health.failing), (1, true));
+    assert!(store.audit_rows_unrecorded());
+    record(1).unwrap();
+    let health = store.audit_write_health();
+    assert_eq!((health.failed_commits, health.failing), (1, false));
+    assert!(!store.audit_rows_unrecorded());
+    drop(store);
+    std::fs::remove_dir_all(dir).ok();
+}
+
 #[test]
 fn audited_record_commits_once() {
     let dir = temp_dir("audited-record-commits");
