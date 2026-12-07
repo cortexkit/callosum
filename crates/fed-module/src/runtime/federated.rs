@@ -634,6 +634,7 @@ struct ClaimRoute {
     surface: CallSurfaceKind,
     watch: bool,
     selector: Option<ScopeSelector>,
+    target_pin: Option<subc_control::RouteTargetPin>,
     identity: subc_protocol::BindIdentity,
     activity: Arc<ClaimActivity>,
     closed_at: Option<tokio::time::Instant>,
@@ -654,6 +655,7 @@ impl ClaimRoute {
             self.surface,
             &self.identity,
             self.selector.as_ref(),
+            self.target_pin.as_ref(),
         )
     }
 
@@ -1023,6 +1025,7 @@ impl FederatedScopes {
             route.surface,
             &route.identity,
             route.selector.as_ref(),
+            route.target_pin.as_ref(),
         );
         Ok(task)
     }
@@ -1169,6 +1172,7 @@ impl FederatedScopes {
         surface: CallSurfaceKind,
         identity: subc_protocol::BindIdentity,
         selector: Option<ScopeSelector>,
+        target_pin: Option<&subc_control::RouteTargetPin>,
         watch: bool,
     ) -> Result<Arc<FederatedRouteLease>, String> {
         loop {
@@ -1209,6 +1213,7 @@ impl FederatedScopes {
                         surface,
                         &identity,
                         selector.as_ref(),
+                        target_pin,
                         watch,
                     ) {
                         Ok(RouteReservation::Ready(activity)) => {
@@ -1356,6 +1361,7 @@ impl FederatedScopes {
         surface: CallSurfaceKind,
         identity: &subc_protocol::BindIdentity,
         selector: Option<&ScopeSelector>,
+        target_pin: Option<&subc_control::RouteTargetPin>,
         task: Arc<crate::subc::RouteCloseTask>,
     ) {
         let Ok(mut state) = self.lock_state() else {
@@ -1365,6 +1371,7 @@ impl FederatedScopes {
             if route.module == module
                 && route.surface == surface
                 && route.selector.as_ref() == selector
+                && route.target_pin.as_ref() == target_pin
                 && route.identity.harness == identity.harness
                 && route.identity.session == identity.session
                 && route.identity.build_class != identity.build_class
@@ -1381,6 +1388,7 @@ impl FederatedScopes {
         surface: CallSurfaceKind,
         identity: &subc_protocol::BindIdentity,
         selector: Option<&ScopeSelector>,
+        target_pin: Option<&subc_control::RouteTargetPin>,
         task: Arc<crate::subc::RouteCloseTask>,
     ) -> bool {
         let Ok(mut state) = self.lock_state() else {
@@ -1390,6 +1398,7 @@ impl FederatedScopes {
             route.module == module
                 && route.surface == surface
                 && route.selector.as_ref() == selector
+                && route.target_pin.as_ref() == target_pin
                 && route.identity.harness == identity.harness
                 && route.identity.session == identity.session
                 && route.is_open()
@@ -1824,6 +1833,7 @@ impl FederatedScopes {
         origin: Option<&serde_json::Value>,
         max_claims: usize,
         module_window: usize,
+        target_pin: Option<&subc_control::RouteTargetPin>,
     ) -> Result<crate::forwarder::PreparedDispatch, &'static str> {
         self.prepare_route(
             peer,
@@ -1834,6 +1844,7 @@ impl FederatedScopes {
             origin,
             max_claims,
             module_window,
+            target_pin,
             false,
         )
         .await
@@ -1844,6 +1855,7 @@ impl FederatedScopes {
         peer: PublicKey,
         module: &str,
         identity: subc_protocol::BindIdentity,
+        target_pin: Option<&subc_control::RouteTargetPin>,
         timings: &mut crate::subc::PeerDispatchTimings,
     ) -> Result<crate::forwarder::PreparedDispatch, &'static str> {
         let selector = timings
@@ -1862,6 +1874,7 @@ impl FederatedScopes {
                     CallSurfaceKind::Management,
                     identity,
                     selector.clone(),
+                    target_pin,
                     true,
                 ),
             )
@@ -1885,6 +1898,7 @@ impl FederatedScopes {
         origin: Option<&serde_json::Value>,
         max_claims: usize,
         _module_window: usize,
+        target_pin: Option<&subc_control::RouteTargetPin>,
         watch: bool,
     ) -> Result<crate::forwarder::PreparedDispatch, &'static str> {
         let claim = claim
@@ -2047,6 +2061,7 @@ impl FederatedScopes {
                         surface,
                         &identity,
                         Some(&selector),
+                        target_pin,
                         watch,
                     )? {
                         RouteReservation::Ready(activity) => {
@@ -2475,6 +2490,7 @@ impl FederatedScopes {
         surface: CallSurfaceKind,
         identity: &subc_protocol::BindIdentity,
         selector: Option<&ScopeSelector>,
+        target_pin: Option<&subc_control::RouteTargetPin>,
         watch: bool,
     ) -> Result<RouteReservation, &'static str> {
         // Release credit whose grace has passed since the last sweep.
@@ -2491,6 +2507,7 @@ impl FederatedScopes {
                     && route.module == module
                     && route.surface == surface
                     && route.selector.as_ref() == selector
+                    && route.target_pin.as_ref() == target_pin
                     && route.identity.harness == identity.harness
                     && route.identity.session == identity.session
             })
@@ -2511,6 +2528,7 @@ impl FederatedScopes {
                 && route.surface == surface
                 && route.watch == watch
                 && route.selector.as_ref() == selector
+                && route.target_pin.as_ref() == target_pin
                 && route.identity.harness == identity.harness
                 && route.identity.session == identity.session
                 && route.identity.build_class == identity.build_class
@@ -2534,6 +2552,7 @@ impl FederatedScopes {
                         route.surface,
                         route.identity.clone(),
                         route.watch,
+                        route.target_pin.clone(),
                     );
                     self.close_matching_routes(state, |route| {
                         route.peer == victim.0
@@ -2544,6 +2563,7 @@ impl FederatedScopes {
                             && route.identity.session == victim.4.session
                             && route.identity.build_class == victim.4.build_class
                             && route.watch == victim.5
+                            && route.target_pin == victim.6
                     })
                     .map_err(|_| "fed_busy")?;
                 }
@@ -2585,6 +2605,7 @@ impl FederatedScopes {
                 surface,
                 watch,
                 selector: selector.cloned(),
+                target_pin: target_pin.cloned(),
                 identity: identity.clone(),
                 activity: ClaimActivity::new(tokio::time::Instant::now()),
                 closed_at: None,

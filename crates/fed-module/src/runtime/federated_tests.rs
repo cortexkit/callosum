@@ -73,6 +73,7 @@ async fn ordinary_claim_scopes_share_budget_and_keep_legacy_fallback() {
             None,
             64,
             32,
+            None,
         )
         .await
         .unwrap();
@@ -87,6 +88,7 @@ async fn ordinary_claim_scopes_share_budget_and_keep_legacy_fallback() {
             None,
             1,
             32,
+            None,
         )
         .await;
     assert!(
@@ -103,6 +105,7 @@ async fn ordinary_claim_scopes_share_budget_and_keep_legacy_fallback() {
             None,
             64,
             32,
+            None,
         )
         .await
         .unwrap();
@@ -135,7 +138,8 @@ async fn ordinary_claim_scopes_share_budget_and_keep_legacy_fallback() {
             Some(&claim),
             None,
             64,
-            32
+            32,
+            None,
         )
         .await
         .unwrap()
@@ -497,6 +501,7 @@ async fn claims_route_credit_counts_binding_and_draining_until_provider_close_bo
             module: format!("module-{index}"),
             surface: CallSurfaceKind::Tool,
             watch: false,
+            target_pin: None,
             selector: Some(ScopeSelector::new(
                 Principal::Reserved {
                     module_id: "callosum".into(),
@@ -610,6 +615,7 @@ fn claims_module_windows_sum_scopes_but_keep_surfaces_and_watch_caps_separate() 
             module: "stub".into(),
             surface,
             watch,
+            target_pin: None,
             selector: Some(ScopeSelector::new(owner.clone(), reference, Some(1))),
             identity: subc_protocol::BindIdentity::new(
                 if watch { "watch" } else { "calls" },
@@ -970,7 +976,15 @@ async fn provider_opt_in_change_after_placement_does_not_dispatch() {
         };
         set_registration(before, 1);
         let placed = dispatch
-            .prepare_claim("stub", CallSurfaceKind::Tool, Some(&claim), None, 2, 1)
+            .prepare_claim(
+                "stub",
+                CallSurfaceKind::Tool,
+                Some(&claim),
+                None,
+                2,
+                1,
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(placed.selector.is_some(), before);
@@ -1190,10 +1204,10 @@ async fn call_refused_before_binding_leaves_no_build_class_record() {
         module_id: "stub".into(),
     };
     let identity = subc_protocol::BindIdentity::new("fed-computer:peer", "fed");
-    let first = shared.use_route_build_class(&target, &identity, None);
-    let second = shared.use_route_build_class(&target, &identity, None);
+    let first = shared.use_route_build_class(&target, &identity, None, None);
+    let second = shared.use_route_build_class(&target, &identity, None, None);
     shared
-        .rebind_route_for_build_class(&target, &identity, None)
+        .rebind_route_for_build_class(&target, &identity, None, None)
         .await;
     drop(first);
     assert_eq!(shared.route_build_class_count(), 1);
@@ -1221,9 +1235,9 @@ async fn round_18_last_call_does_not_rebuild_the_warm_route_keys() {
     let target = subc_protocol::RouteTarget::ToolProvider {
         module_id: "target".into(),
     };
-    let call = shared.use_route_build_class(&target, &identity, None);
+    let call = shared.use_route_build_class(&target, &identity, None, None);
     shared
-        .rebind_route_for_build_class(&target, &identity, None)
+        .rebind_route_for_build_class(&target, &identity, None, None)
         .await;
     for module in ["unrelated", "target"] {
         let _lease = scopes
@@ -1232,6 +1246,7 @@ async fn round_18_last_call_does_not_rebuild_the_warm_route_keys() {
                 module,
                 CallSurfaceKind::Tool,
                 identity.clone(),
+                None,
                 None,
                 false,
             )
@@ -1283,6 +1298,7 @@ async fn base_and_claim_routes_share_a_window_of_two_and_third_waits() {
             CallSurfaceKind::Tool,
             identity.clone(),
             None,
+            None,
             false,
         )
         .await
@@ -1298,6 +1314,7 @@ async fn base_and_claim_routes_share_a_window_of_two_and_third_waits() {
             CallSurfaceKind::Tool,
             identity.clone(),
             Some(claim_selector),
+            None,
             false,
         )
         .await
@@ -1309,7 +1326,15 @@ async fn base_and_claim_routes_share_a_window_of_two_and_third_waits() {
             .acquire(peer, "stub", CallSurfaceKind::Tool, 2)
             .await;
         let route = third_scopes
-            .bind_route(peer, "stub", CallSurfaceKind::Tool, identity, None, false)
+            .bind_route(
+                peer,
+                "stub",
+                CallSurfaceKind::Tool,
+                identity,
+                None,
+                None,
+                false,
+            )
             .await?;
         Ok::<_, String>((slot, route))
     };
@@ -1785,6 +1810,7 @@ async fn claims_display_names_reuse_identity_scope_and_reach_provider_stamp() {
                     None,
                     64,
                     32,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -1843,6 +1869,7 @@ async fn later_valid_display_names_update_the_same_claim() {
                 None,
                 2,
                 1,
+                None,
             )
             .await
             .unwrap();
@@ -1939,6 +1966,7 @@ async fn call_origin_placement_keys_claim_and_project_and_stamps_provider_facts(
                 Some(origin),
                 64,
                 32,
+                None,
             )
             .await
             .unwrap();
@@ -2040,6 +2068,7 @@ async fn federated_claim_regression_carrier_is_only_on_the_selected_claim_scope(
             None,
             64,
             32,
+            None,
         )
         .await
         .unwrap();
@@ -2087,6 +2116,7 @@ async fn federated_claim_regression_lost_creation_reply_is_ended_and_not_untrack
             None,
             64,
             32,
+            None,
         )
         .await;
     assert!(matches!(result, Err("fed_busy")));
@@ -2143,6 +2173,7 @@ async fn federated_claim_regression_idle_route_eviction_waits_for_credit_and_com
             module: "stub".into(),
             surface: CallSurfaceKind::Tool,
             watch: false,
+            target_pin: None,
             selector: Some(ScopeSelector::new(
                 scopes.owner.clone(),
                 &reference,
@@ -2227,6 +2258,7 @@ async fn federated_claim_regression_lowered_peer_budget_evicts_down_to_the_cap()
             None,
             2,
             32,
+            None,
         )
         .await
         .unwrap();
@@ -2258,6 +2290,7 @@ async fn federated_claim_regression_route_cap_eviction_holds_then_reuses_credit(
             module: format!("module-{index}"),
             surface: CallSurfaceKind::Tool,
             watch: false,
+            target_pin: None,
             selector: None,
             identity: subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
             activity,
@@ -2275,6 +2308,7 @@ async fn federated_claim_regression_route_cap_eviction_holds_then_reuses_credit(
                     "new-module",
                     CallSurfaceKind::Tool,
                     &identity,
+                    None,
                     None,
                     false,
                 )
@@ -2340,7 +2374,8 @@ async fn federated_claim_regression_failed_cleanup_keeps_the_ref_budgeted_until_
                 Some(&first),
                 None,
                 1,
-                32
+                32,
+                None,
             )
             .await,
         Err("fed_busy")
@@ -2357,7 +2392,8 @@ async fn federated_claim_regression_failed_cleanup_keeps_the_ref_budgeted_until_
                 Some(&other),
                 None,
                 1,
-                32
+                32,
+                None,
             )
             .await,
         Err("fed_busy")
@@ -2379,6 +2415,7 @@ async fn federated_claim_regression_failed_cleanup_keeps_the_ref_budgeted_until_
             None,
             1,
             32,
+            None,
         )
         .await
         .unwrap();
@@ -2417,6 +2454,7 @@ async fn started_close_keeps_credit_until_owned_close_and_grace_finish() {
                 module: format!("module-{index}"),
                 surface: CallSurfaceKind::Tool,
                 watch: false,
+                target_pin: None,
                 selector: None,
                 identity: subc_protocol::BindIdentity::new("fed-computer:peer", "fed"),
                 activity,
@@ -2505,7 +2543,7 @@ async fn ended_claim_scope_forgets_its_route_build_class_records() {
         )
     };
     dispatch
-        .rebind_route_for_build_class(&target, &identity, Some(&base))
+        .rebind_route_for_build_class(&target, &identity, Some(&base), None)
         .await;
     for agent in ["first", "second", "third"] {
         let key = seed_scope_test_claim(&scopes, &control, peer, agent, None).await;
@@ -2519,7 +2557,7 @@ async fn ended_claim_scope_forgets_its_route_build_class_records() {
             )
         };
         dispatch
-            .rebind_route_for_build_class(&target, &identity, Some(&claim))
+            .rebind_route_for_build_class(&target, &identity, Some(&claim), None)
             .await;
         assert_eq!(dispatch.route_build_class_count(), 2);
         let eviction = {
@@ -2567,7 +2605,7 @@ async fn expired_routes_forget_build_classes_without_ending_the_scope() {
             module_id: module.into(),
         };
         dispatch
-            .rebind_route_for_build_class(&target, &identity, selector.as_ref())
+            .rebind_route_for_build_class(&target, &identity, selector.as_ref(), None)
             .await;
         scopes
             .bind_route(
@@ -2576,6 +2614,7 @@ async fn expired_routes_forget_build_classes_without_ending_the_scope() {
                 CallSurfaceKind::Tool,
                 identity.clone(),
                 selector.clone(),
+                None,
                 false,
             )
             .await
@@ -2601,6 +2640,7 @@ async fn expired_routes_forget_build_classes_without_ending_the_scope() {
                     CallSurfaceKind::Tool,
                     identity.clone(),
                     selector,
+                    None,
                     false,
                 )
                 .await
@@ -2671,6 +2711,7 @@ async fn claim_eviction_grace_does_not_stall_another_peers_installed_claim() {
             module: "stub".into(),
             surface: CallSurfaceKind::Tool,
             watch: false,
+            target_pin: None,
             selector: Some(ScopeSelector::new(
                 scopes.owner.clone(),
                 &reference,
@@ -2699,6 +2740,7 @@ async fn claim_eviction_grace_does_not_stall_another_peers_installed_claim() {
                     None,
                     1,
                     32,
+                    None,
                 )
                 .await
                 .map(drop)
@@ -2719,6 +2761,7 @@ async fn claim_eviction_grace_does_not_stall_another_peers_installed_claim() {
             None,
             1,
             32,
+            None,
         ),
     )
     .await;
@@ -2764,6 +2807,7 @@ async fn forwarder_placement_timeout_does_not_cancel_or_multiply_evictions() {
         scope_test_manager("eviction-placement-timeout").await;
     let control = Arc::new(ScriptedScopeControl::default());
     let shared = ConsumerDispatchShared::disconnected();
+    shared.enable_scripted_target_pins();
     let manager = Arc::get_mut(&mut scopes).unwrap();
     manager.handle = control.clone();
     manager.dispatch = Arc::downgrade(&shared);
@@ -2795,6 +2839,7 @@ async fn forwarder_placement_timeout_does_not_cancel_or_multiply_evictions() {
                 CallSurfaceKind::Tool,
                 identity.clone(),
                 Some(selector),
+                None,
                 false,
             )
             .await
@@ -2970,6 +3015,7 @@ async fn parked_scope_apply_does_not_hold_another_devices_unrelated_call() {
                     None,
                     64,
                     32,
+                    None,
                 )
                 .await
                 .map(drop)
@@ -2993,6 +3039,7 @@ async fn parked_scope_apply_does_not_hold_another_devices_unrelated_call() {
             CallSurfaceKind::Tool,
             subc_protocol::BindIdentity::new("fed-phone:peer", "fed"),
             Some(selector),
+            None,
             false,
         ),
     )
@@ -3090,6 +3137,7 @@ async fn a_claim_the_budget_fit_is_ending_takes_no_call_until_the_end_is_acknowl
                     None,
                     32,
                     32,
+                    None,
                 )
                 .await
                 .map(drop)
@@ -3167,6 +3215,7 @@ async fn a_budget_fit_end_with_an_unknown_outcome_keeps_the_claim_unusable_until
             None,
             32,
             32,
+            None,
         )
         .await
         .map(drop);
@@ -3220,6 +3269,7 @@ async fn an_eviction_end_with_an_unknown_outcome_keeps_the_claim_unusable_until_
                     None,
                     1,
                     32,
+                    None,
                 )
                 .await
                 .map(drop)
@@ -3320,6 +3370,7 @@ async fn place_agent_call(
             None,
             max_claims,
             32,
+            None,
         )
         .await
 }
@@ -3393,6 +3444,7 @@ fn open_claim_route(scopes: &FederatedScopes, peer: PublicKey, claim: &(PublicKe
         module: "stub".into(),
         surface: CallSurfaceKind::Tool,
         watch: false,
+        target_pin: None,
         selector: Some(ScopeSelector::new(
             scopes.owner.clone(),
             &reference,
@@ -3596,6 +3648,7 @@ async fn every_claim_scope_kind_is_stamp_required() {
                 origin.as_ref(),
                 64,
                 32,
+                None,
             )
             .await
             .unwrap();
@@ -3657,6 +3710,7 @@ async fn label_refresh_never_holds_the_call_and_reapplies_after_an_unknown_outco
                     None,
                     2,
                     1,
+                    None,
                 )
                 .await
                 .map(drop)

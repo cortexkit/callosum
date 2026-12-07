@@ -524,7 +524,7 @@ fn local_catalog(generation: u64, watch: bool) -> LocalCatalog {
                 vec![],
             ),
         ],
-    )
+    ).with_test_registrations()
 }
 
 fn exposure(exposure: Exposure) -> Vec<ExposeEntry> {
@@ -590,6 +590,7 @@ impl Replay {
             &exposure(spec.setup.exposure),
             catalog,
         );
+        dispatch.enable_scripted_target_pins();
         session
             .shared
             .catalog_tx

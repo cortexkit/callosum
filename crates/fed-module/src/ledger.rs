@@ -682,6 +682,11 @@ impl EffectAdmission for LedgerAdmission {
         body: &[u8],
         binary: bool,
     ) -> Result<(), String> {
+        if !matches!(call.mutating, Some(true)) {
+            return self
+                .effect_registry
+                .settle_without_reservation(&call.effect, call.on_behalf_of.clone());
+        }
         self.settle_audited(peer_fp, call, outcome_kind, body, binary, &[])
             .map(|_| ())
     }
@@ -695,33 +700,30 @@ impl EffectAdmission for LedgerAdmission {
         binary: bool,
         audit: &[AuditEvent],
     ) -> Result<bool, String> {
-        if matches!(call.mutating, Some(true)) {
-            let record = |delta| {
-                self.store.ledger_record_audited(
-                    self.peer,
-                    peer_fp,
-                    &call.effect,
-                    outcome_kind,
-                    body,
-                    binary,
-                    delta,
-                    audit,
-                )
-            };
-            let result = self
-                .reachability
-                .accrue_within_committed(record, |result| result.committed());
-            result.map(|_| true).map_err(|error| {
-                format!(
-                    "serving ledger outcome write failed for {}:{}: {error}",
-                    call.effect.incarnation, call.effect.seq
-                )
-            })
-        } else {
-            self.effect_registry
-                .settle_without_reservation(&call.effect, call.on_behalf_of.clone())?;
-            Ok(false)
-        }
+        // The forwarder uses audited settlement after ledger admission,
+        // including for declared reads whose route could not be tied to the
+        // module process that supplied the catalog entry.
+        let record = |delta| {
+            self.store.ledger_record_audited(
+                self.peer,
+                peer_fp,
+                &call.effect,
+                outcome_kind,
+                body,
+                binary,
+                delta,
+                audit,
+            )
+        };
+        let result = self
+            .reachability
+            .accrue_within_committed(record, |result| result.committed());
+        result.map(|_| true).map_err(|error| {
+            format!(
+                "serving ledger outcome write failed for {}:{}: {error}",
+                call.effect.incarnation, call.effect.seq
+            )
+        })
     }
 }
 

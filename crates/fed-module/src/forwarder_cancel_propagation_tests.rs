@@ -364,7 +364,7 @@ async fn real_wire_forwarder(
     Arc<FedStore>,
     std::path::PathBuf,
 ) {
-    let (consumer, daemon) = crate::subc::scripted_daemon::start(label).await;
+    let (consumer, daemon) = crate::subc::scripted_daemon::start_pin_capable(label, true).await;
     let identity = subc_protocol::BindIdentity::new(
         "fed".to_string(),
         format!("{label}-test"),

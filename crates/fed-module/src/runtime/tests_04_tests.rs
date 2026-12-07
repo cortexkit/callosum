@@ -425,6 +425,7 @@
     async fn active_call_drains_full_terminal_queue_before_inline_refusal() {
         let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
         let (session, events, dispatch, _link) = harness.peer_session(None, None);
+        dispatch.enable_scripted_target_pins();
         let dispatch_gate = dispatch.gate_dispatches();
         let output_attempt_order = Arc::clone(&session.forwarder_output_attempt_order);
         let (inline_entered_tx, inline_entered_rx) = oneshot::channel();
