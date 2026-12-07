@@ -99,12 +99,15 @@ impl Confirmer {
                 && attempt.target.session == control.session
                 && attempt.target.key == control.key
         })?;
-        if outgoing.confirm_sent || (outgoing.cancelled && outgoing.window.is_some()) {
-            // The target may already have granted: after a `confirm`, or
-            // when a cancel crossed a grant. Only the target's `done` would
-            // tell, and this computer stops waiting for it here.
+        if outgoing.confirm_sent {
+            // The target grants only after this computer's `confirm`, and one
+            // may have reached it: the target may already have granted
+            // (a cancel can cross that grant too). Only the target's `done`
+            // would tell, and this computer stops waiting for it here.
             self.finish(outgoing, "result_unknown", None);
         } else {
+            // Without a `confirm` the target cannot have granted, whether or
+            // not a cancel was outstanding.
             self.finish(outgoing, "declined", Some(reason));
         }
         outgoing.window

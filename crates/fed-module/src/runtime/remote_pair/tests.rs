@@ -2004,19 +2004,43 @@ async fn open_with_code(rig: &Rig, link: &mut Link) -> (String, wire::Attempt) {
     (id, attempt)
 }
 
-/// T may commit a grant once C sent `confirm`, and a cancel for an opened
-/// window can cross such a grant. If the control session is lost before T's
-/// `done` arrives, C does not know the outcome and must not say "declined".
-/// A session lost before either still ends `declined` with
-/// `fed_target_unavailable`.
+/// The target grants only after the confirming computer's `confirm`. If the
+/// control session is lost after a confirm went out (a cancel may follow
+/// it), the target may already have granted and the confirmer does not know
+/// the outcome, so it must not say "declined". Without a confirm, cancelled
+/// or not, opened window or not, the target cannot have granted: the attempt
+/// ends `declined` with `fed_target_unavailable`.
 #[tokio::test]
-async fn remote_pair_confirmer_session_loss_after_confirm_or_cancel_is_result_unknown() {
-    for case in ["confirmed", "cancelling", "unanswered"] {
+async fn remote_pair_confirmer_session_loss_is_result_unknown_only_after_a_confirm() {
+    for case in [
+        "confirmed",
+        "confirmed_then_cancelled",
+        "cancelling",
+        "cancelled_before_open",
+        "unanswered",
+    ] {
         let rig = Rig::new();
         let mut link = rig.control().await;
-        let (id, attempt) = open_with_code(&rig, &mut link).await;
-        match case {
-            "confirmed" => {
+        let id = if case == "cancelled_before_open" {
+            assert!(rig.hub.register(link.control.clone()));
+            let id = rig
+                .hub
+                .open_confirmer(
+                    &rig.confirmer.public().fingerprint(),
+                    &rig.device.public().fingerprint(),
+                    Class::Phone,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                link.next().await,
+                FedHeader::RemotePairOpen { .. }
+            ));
+            rig.hub.confirmer.cancel(&id).await.unwrap();
+            id
+        } else {
+            let (id, attempt) = open_with_code(&rig, &mut link).await;
+            if case.starts_with("confirmed") {
                 rig.hub
                     .confirmer
                     .send_answer(&rig.hub, &id, Decision::Confirm)
@@ -2026,31 +2050,39 @@ async fn remote_pair_confirmer_session_loss_after_confirm_or_cancel_is_result_un
                     matches!(link.next().await, FedHeader::RemotePairConfirm { attempt: sent, decision: Decision::Confirm } if sent == attempt)
                 );
             }
-            "cancelling" => {
+            if case.ends_with("cancelled") || case == "cancelling" {
                 rig.hub.confirmer.cancel(&id).await.unwrap();
                 assert!(
                     matches!(link.next().await, FedHeader::RemotePairCancel(window) if window == attempt.window)
                 );
             }
-            _ => {}
-        }
+            id
+        };
         let mut watch = rig.hub.confirmer.subscribe();
         link.control.ended.cancel();
         let terminal = timeout(
             WAIT,
-            watch.wait_for(|value| !matches!(value["state"].as_str(), Some("code" | "cancelling"))),
+            watch.wait_for(|value| {
+                !matches!(
+                    value["state"].as_str(),
+                    Some("open" | "code" | "cancelling")
+                )
+            }),
         )
         .await
         .unwrap()
         .unwrap()
         .clone();
         assert_eq!(terminal["attempt_id"], id);
-        if case == "unanswered" {
-            assert_eq!(terminal["state"], "declined", "{terminal}");
-            assert_eq!(terminal["reason"], "fed_target_unavailable", "{terminal}");
-        } else {
+        if case.starts_with("confirmed") {
             assert_eq!(terminal["state"], "result_unknown", "{case}: {terminal}");
             assert!(terminal.get("reason").is_none(), "{case}: {terminal}");
+        } else {
+            assert_eq!(terminal["state"], "declined", "{case}: {terminal}");
+            assert_eq!(
+                terminal["reason"], "fed_target_unavailable",
+                "{case}: {terminal}"
+            );
         }
         rig.shutdown.cancel();
         assert!(rig.hub.drain(WAIT).await);
