@@ -721,13 +721,17 @@ The peer, module and tool columns keep their meaning. An empty incarnation and
 individual effect IDs, completion timestamps and latency samples. Bodies were
 never recorded. See fed-wire §8.4 for the exact field contract.
 
-Counts stay in memory until the minute boundary, a drain or shutdown. A crash
-can therefore lose at most the acknowledged read counts of the open or closing
-minute; this is accepted because reads change nothing. A count is taken before
-the terminal is handed back. Later minutes wait behind the commits of closed
-minutes, so a stalled writer cannot pile up several unwritten minutes of
-successful terminals. A closing minute stays at risk until its commit finishes;
-reads queued behind it have not yet returned success to their callers.
+Counts stay in memory only for the open UTC minute by the wall clock. Every
+other minute is closed and written: at the minute boundary, or at once when the
+daemon finds the clock has already moved past it. That includes counts recorded
+before the wall clock was set back, which are written as soon as the step is
+noticed instead of waiting for the clock to reach their minute again. A drain or
+shutdown writes the open minute too. A crash can therefore lose the
+acknowledged read counts of the open minute and of a closed minute whose commit
+has not finished; this is accepted because reads change nothing. A count is
+taken before the read's reply is handed back to its caller. While the store commits normally, a
+read in a later minute is acknowledged only after the closed minutes before it
+are committed.
 
 The accumulator holds at most 1,024 distinct keys; reaching that cap flushes
 early. The input queue also holds at most 1,024 entries and applies
@@ -736,10 +740,20 @@ delayed completion that crosses a minute boundary or a clock adjustment, can
 produce several partial rows for one key and minute. Add their counts and total
 latency, and take the minimum and maximum of the latency bounds. Buckets with
 only errors have zero successful calls. All summaries go through the single
-hash-chain batch writer, with v3 hashing. A failure to append audit rows is
-logged loudly; investigate it like a failure of individual rows. Summary
-batches are kept and retried, which applies backpressure to later reads, while
-individual mutation and refusal writes continue on their own paths.
+hash-chain batch writer, with v3 hashing. Once a summary commit fails, its rows
+wait in memory and are retried every second, and reads are acknowledged at once
+instead of waiting: a store that cannot commit never holds back successful
+replies. The waiting rows are capped at 8,192; past that the oldest are dropped
+and counted. Individual mutation and refusal writes continue on their own paths.
+
+A failure to append audit rows is logged loudly; investigate it like a failure
+of individual rows. Health metrics report summary rows still waiting and those
+dropped under `audit.read_summaries` (`unwritten_rows`, `dropped_rows`,
+`dropped_reads`), and failed audit commits under `audit.writes`
+(`failed_commits`, `last_failure_unix_ms`, `failing`). Health is degraded with
+"Device activity history isn't being recorded; see the Connected Devices log"
+while the newest audit commit has failed, and for the rest of the daemon's run
+once any read counts were dropped.
 
 To count calls, add `SUM(json_extract(detail, '$.call_count'))` over
 `read_summary` rows to any historical `allowed` rows; `COUNT(*)` measures rows,
@@ -750,7 +764,10 @@ The retention policy is 30 days, with a warning when the size cap cuts into it.
 Age pruning trusts the wall clock only as far as real time allows. The daemon
 stores how far age pruning has got, and a running daemon may move that point
 forward by at most four times the time it has been running; a restart grants
-nothing. A clock set months ahead therefore erases at most four days of rows
+nothing. It writes that point before age pruning deletes rows, and otherwise
+once the point has moved an hour, so an idle daemon does not write to the store
+every wake; after a restart age pruning may resume up to an hour behind, which
+only prunes less. A clock set months ahead therefore erases at most four days of rows
 per day of uptime instead of the whole log, while lag left by downtime still
 catches up. The row cap applies regardless. The reverse case is accepted:
 rows written while the clock was behind carry old timestamps, so once the
@@ -840,7 +857,10 @@ whose columns cannot even be read, or a row that is present again at or below
 the seal, the daemon first copies exactly the rows it is about to delete,
 column for column, into a new file in the `audit-breaks` folder beside the
 store, named `audit-break-<store incarnation>-<row id>.jsonl`. An existing file
-is never replaced; if the name is taken, the new file gets a `-<n>` suffix. A
+is never replaced; if the name is taken by a file holding other rows, the new
+file gets a `-<n>` suffix. A file that already holds exactly the same rows was
+written by an earlier attempt at the same break whose sealing failed, and is
+reused rather than copied again. A
 store recreated in the same folder has a new incarnation, so its files never
 take an older store's names. The file is readable by your account only. Its
 first line holds the store incarnation and the seal the rows chain from; each
@@ -866,10 +886,13 @@ and nothing else: the evidence files and the audit rows recording the breaks
 stay. It works while the daemon runs; health updates within about 30 seconds.
 
 If the daemon cannot write the evidence file (for example, the disk is full or
-the folder is read-only), it deletes nothing and stops pruning the audit log
-until it restarts, and health reports the break without an `evidence_file`. Fix
-the cause and restart the daemon; the next prune finds the break again and
-preserves it.
+the folder is read-only), or cannot seal past the break after writing it, it
+deletes nothing and stops pruning the audit log until it restarts, and health
+reports the break without an `evidence_file`. Fix the cause and restart the
+daemon; the next prune finds the break again and preserves it, reusing a file
+the earlier attempt wrote. A damaged hash on the newest row does not stop new
+rows: they chain from the damaged value as stored, and the prune that reaches
+that row preserves it as a break like any other.
 
 On Windows the evidence file's contents are flushed to disk before the store
 commits the prune, but Windows offers no way to flush a folder, so a power cut
