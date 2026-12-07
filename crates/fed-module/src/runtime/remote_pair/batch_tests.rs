@@ -1131,3 +1131,65 @@ async fn remote_pair_batch_parked_target_queue_does_not_hold_the_other_target() 
     rig.shutdown.cancel();
     assert!(rig.hub.drain(WAIT).await);
 }
+
+/// Accept only `parked` for the batch and wait until its child holds the
+/// target lease, so the child's open is on its way to `parked`'s control
+/// queue.
+async fn accept_and_wait_for_lease(rig: &Rig, d: &Link, batch: &batch::Batch, parked: &Link) {
+    ok(peer(rig, d)
+        .serve(
+            OFFER_ACCEPT,
+            &request(
+                OFFER_ACCEPT,
+                b::OfferAcceptParams {
+                    batch_id: open_reply(batch).batch_id,
+                    targets: vec![key(parked)],
+                    excluded: vec![],
+                    capability: None,
+                },
+            ),
+        )
+        .await);
+    timeout(WAIT, async {
+        while rig.hub.arbiter.batch(&parked.control).is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// A batch cancelled while a child's open is held up by the target's full
+/// control queue still ends: the child is skipped as cancelled before open,
+/// and the device is free for a new pairing.
+#[tokio::test]
+async fn remote_pair_batch_cancel_during_parked_open_ends_the_batch() {
+    let rig = Rig::new();
+    let d = d_peer(&rig, &rig.device, true).await;
+    let parked = t_peer(&rig, &rig.confirmer, "Parked computer").await;
+    let batch = start(&rig, &d, true).await;
+    let held = hold_queue(&parked.control.handle);
+    assert!(!held.is_empty());
+    accept_and_wait_for_lease(&rig, &d, &batch, &parked).await;
+    rig.hub.cancel_batch(&batch).await;
+    let mut view = batch.subscribe();
+    let ended = timeout(
+        WAIT,
+        view.wait_for(|reply| reply.state == b::BatchState::Ended),
+    )
+    .await
+    .is_ok();
+    drop(held);
+    let state = batch.subscribe().borrow().clone();
+    assert!(ended, "{}", serde_json::to_string(&state).unwrap());
+    assert_eq!(state.outcome, Some(b::BatchOutcome::Cancelled));
+    assert_eq!(state.targets[0].state, b::TargetState::Skipped);
+    assert_eq!(state.targets[0].code, Some(b::TargetCode::Expired));
+    let selection = rig.hub.select_batch(&params(&d), None).await.unwrap();
+    assert!(
+        rig.hub.begin_batch(selection, false).is_ok(),
+        "the ended batch must release the device"
+    );
+    rig.shutdown.cancel();
+    assert!(rig.hub.drain(WAIT).await);
+}

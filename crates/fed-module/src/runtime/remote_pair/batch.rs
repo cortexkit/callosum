@@ -159,6 +159,9 @@ impl Child {
         self.state = state;
         self.code = code;
         self.deadline = None;
+        // An ended child has nothing left to cancel. A flag left set here would
+        // keep the batch from ever ending (see `Batch::settle`).
+        self.cancel_pending = false;
         if self.lease.is_some() && self.control.unanswered_open.load(Ordering::Acquire) {
             // A response without a window ID cannot safely answer the next open.
             self.control.ambiguous_open.store(true, Ordering::Release);

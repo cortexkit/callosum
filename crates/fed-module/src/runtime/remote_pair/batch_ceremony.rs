@@ -178,9 +178,12 @@ impl RemotePairHub {
                     && c.lease.is_some()
                     && c.state == TargetState::Waiting
             }) {
+                // A batch cancelled while the open waited for the queue ends
+                // the child as cancelled before open, like `end_unconfirmed`.
+                let cancelled = child.cancel_pending;
                 child.finish(
                     TargetState::Skipped,
-                    Some(if batch.owner.ended().is_cancelled() {
+                    Some(if cancelled || batch.owner.ended().is_cancelled() {
                         TargetCode::Expired
                     } else {
                         TargetCode::TargetUnavailable
@@ -291,7 +294,6 @@ impl RemotePairHub {
                     }
                     _ => return,
                 }
-                child.cancel_pending = false;
                 child.finish(TargetState::Skipped, Some(TargetCode::Expired));
             } else {
                 match frame {
@@ -494,7 +496,6 @@ impl Child {
             self.finish(TargetState::Expired, Some(TargetCode::Expired));
             cancel.then(|| (self.control.clone(), window))
         } else {
-            self.cancel_pending = false;
             self.finish(
                 TargetState::Skipped,
                 Some(if cancel {
