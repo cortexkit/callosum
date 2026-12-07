@@ -36,6 +36,9 @@ struct Outgoing {
     code: Option<(wire::Attempt, wire::Code)>,
     refused: Option<RefusalCode>,
     answering: bool,
+    /// A `confirm` may have reached T, so T may grant without C hearing
+    /// about it if the control session is lost.
+    confirm_sent: bool,
     cancelled: bool,
     finished: bool,
     prompt_ended: CancellationToken,
@@ -93,7 +96,14 @@ impl Confirmer {
                 && attempt.target.session == control.session
                 && attempt.target.key == control.key
         }) {
-            self.finish(outgoing, "declined", Some(RefusalCode::TargetUnavailable));
+            if outgoing.confirm_sent || (outgoing.cancelled && outgoing.window.is_some()) {
+                // T may already have granted: after a `confirm`, or when a
+                // cancel crossed a grant. Only T's `done` would have told,
+                // and it can no longer arrive.
+                self.finish(outgoing, "result_unknown", None);
+            } else {
+                self.finish(outgoing, "declined", Some(RefusalCode::TargetUnavailable));
+            }
         }
     }
 
@@ -307,14 +317,23 @@ impl Confirmer {
             self.lost(&control);
             return Err("fed_not_paired");
         }
-        if !self.current.lock().is_ok_and(|current| {
-            current
-                .as_ref()
-                .is_some_and(|outgoing| outgoing.id == id && outgoing.live())
-        }) {
-            return Err("fed_pairing_expired");
+        {
+            let mut current = self.current.lock().map_err(|_| "fed_pairing_expired")?;
+            let outgoing = current
+                .as_mut()
+                .filter(|outgoing| outgoing.id == id && outgoing.live())
+                .ok_or("fed_pairing_expired")?;
+            // Mark it before the frame can be queued: from then on T may act
+            // on it.
+            outgoing.confirm_sent = decision == Decision::Confirm;
         }
         if !control.send(Frame::Confirm { attempt, decision }).await {
+            // The frame was not queued, so T cannot have acted on it.
+            if let Ok(mut current) = self.current.lock() {
+                if let Some(outgoing) = current.as_mut().filter(|outgoing| outgoing.id == id) {
+                    outgoing.confirm_sent = false;
+                }
+            }
             self.lost(&control);
             return Err("fed_target_unavailable");
         }
@@ -486,6 +505,7 @@ impl RemotePairHub {
                 code: None,
                 refused: None,
                 answering: false,
+                confirm_sent: false,
                 cancelled: false,
                 finished: false,
                 prompt_ended: CancellationToken::new(),

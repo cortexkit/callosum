@@ -1960,3 +1960,95 @@ async fn remote_pair_status_granted_admits_first_ordinary_app_dial() {
         .await
         .unwrap();
 }
+
+/// Register the control, open an attempt on C and deliver T's `opened` and
+/// code for it.
+async fn open_with_code(rig: &Rig, link: &mut Link) -> (String, wire::Attempt) {
+    assert!(rig.hub.register(link.control.clone()));
+    let id = rig
+        .hub
+        .open_confirmer(
+            &rig.confirmer.public().fingerprint(),
+            &rig.device.public().fingerprint(),
+            Class::Phone,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        link.next().await,
+        FedHeader::RemotePairOpen { .. }
+    ));
+    let attempt = wire::Attempt {
+        window: wire::Window {
+            id: [9; 16],
+            generation: std::num::NonZeroU64::MIN,
+        },
+        transcript_hash: [4; 32],
+    };
+    rig.hub
+        .control_frame(&link.control, Frame::Opened(attempt.window))
+        .await;
+    rig.hub
+        .control_frame(
+            &link.control,
+            Frame::Code {
+                attempt,
+                code: wire::code(&attempt.transcript_hash),
+            },
+        )
+        .await;
+    (id, attempt)
+}
+
+/// T may commit a grant once C sent `confirm`, and a cancel for an opened
+/// window can cross such a grant. If the control session is lost before T's
+/// `done` arrives, C does not know the outcome and must not say "declined".
+/// A session lost before either still ends `declined` with
+/// `fed_target_unavailable`.
+#[tokio::test]
+async fn remote_pair_confirmer_session_loss_after_confirm_or_cancel_is_result_unknown() {
+    for case in ["confirmed", "cancelling", "unanswered"] {
+        let rig = Rig::new();
+        let mut link = rig.control().await;
+        let (id, attempt) = open_with_code(&rig, &mut link).await;
+        match case {
+            "confirmed" => {
+                rig.hub
+                    .confirmer
+                    .send_answer(&rig.hub, &id, Decision::Confirm)
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(link.next().await, FedHeader::RemotePairConfirm { attempt: sent, decision: Decision::Confirm } if sent == attempt)
+                );
+            }
+            "cancelling" => {
+                rig.hub.confirmer.cancel(&id).await.unwrap();
+                assert!(
+                    matches!(link.next().await, FedHeader::RemotePairCancel(window) if window == attempt.window)
+                );
+            }
+            _ => {}
+        }
+        let mut watch = rig.hub.confirmer.subscribe();
+        link.control.ended.cancel();
+        let terminal = timeout(
+            WAIT,
+            watch.wait_for(|value| !matches!(value["state"].as_str(), Some("code" | "cancelling"))),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .clone();
+        assert_eq!(terminal["attempt_id"], id);
+        if case == "unanswered" {
+            assert_eq!(terminal["state"], "declined", "{terminal}");
+            assert_eq!(terminal["reason"], "fed_target_unavailable", "{terminal}");
+        } else {
+            assert_eq!(terminal["state"], "result_unknown", "{case}: {terminal}");
+            assert!(terminal.get("reason").is_none(), "{case}: {terminal}");
+        }
+        rig.shutdown.cancel();
+        assert!(rig.hub.drain(WAIT).await);
+    }
+}
