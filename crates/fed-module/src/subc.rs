@@ -1490,6 +1490,7 @@ pub struct ConsumerDispatchShared {
     /// Serves the phone consent-key operations in-process. Unset only before
     /// startup installs it; a call meanwhile is refused as not sent.
     consent_keys: std::sync::OnceLock<Arc<crate::consent_key::ConsentKeys>>,
+    presence: std::sync::OnceLock<Arc<crate::presence::PresenceRegistry>>,
     /// Always `Some` once [`Self::connect`] has returned; only the test
     /// build's [`Self::disconnected`] holds `None`. Keeping the one type in
     /// both builds means every caller handles a missing consumer the same
@@ -2407,6 +2408,7 @@ impl ConsumerDispatchShared {
             route_build_class_users: std::sync::Mutex::new(HashMap::new()),
             federated_scopes: Default::default(),
             consent_keys: Default::default(),
+            presence: Default::default(),
         }))
     }
 
@@ -2442,6 +2444,15 @@ impl ConsumerDispatchShared {
     /// Installing twice keeps the first.
     pub fn install_consent_keys(&self, keys: Arc<crate::consent_key::ConsentKeys>) {
         let _ = self.consent_keys.set(keys);
+    }
+
+    pub(crate) fn install_presence(&self, presence: Arc<crate::presence::PresenceRegistry>) {
+        let _ = self.presence.set(presence);
+    }
+
+    /// The local phone presence service, available once the peer runtime starts.
+    pub fn presence(&self) -> Option<&Arc<crate::presence::PresenceRegistry>> {
+        self.presence.get()
     }
 
     /// The live consumer, or `None` for the test build's disconnected
@@ -2538,6 +2549,7 @@ impl ConsumerDispatchShared {
             route_build_class_users: std::sync::Mutex::new(HashMap::new()),
             federated_scopes: Default::default(),
             consent_keys: Default::default(),
+            presence: Default::default(),
         })
     }
 
@@ -3657,6 +3669,22 @@ impl LocalDispatch for PeerDispatch {
         if crate::consent_key::is_phone_consent_key_call(module, surface, &name) {
             finish!(self.serve_consent_key_call(&body, framed).await);
         }
+        if crate::consent_key::is_release_phone_operation(module, surface, &name) {
+            if framed || name != crate::presence::ANSWER {
+                finish!(DispatchOutcome::NotExposed);
+            }
+            let (Some(peer), Some(presence)) = (self.federated_peer, self.inner.presence()) else {
+                finish!(DispatchOutcome::NotDispatched(
+                    "presence service is not installed".into(),
+                    None
+                ));
+            };
+            finish!(
+                presence
+                    .serve_answer(peer, self.pairing_counter, &body)
+                    .await
+            );
+        }
         if crate::runtime::declared_operations::is_own_declared_operation_call(
             module, surface, &name,
         ) {
@@ -4045,9 +4073,9 @@ fn peer_route_permits_call(
     name: &str,
     identity: &BindIdentity,
 ) -> bool {
-    // The phone consent-key operations take the place of exposure with this
-    // caller rule: a phone session whose release-build proof (App Attest on iOS) verified.
-    if crate::consent_key::is_phone_consent_key_call(module, surface, name) {
+    // The built-in approval operations take the place of exposure with a
+    // caller rule: a phone session whose release-build proof verified.
+    if crate::consent_key::is_release_phone_operation(module, surface, name) {
         return crate::consent_key::identity_admits(identity);
     }
     if crate::runtime::declared_operations::is_own_declared_operation_call(module, surface, name) {

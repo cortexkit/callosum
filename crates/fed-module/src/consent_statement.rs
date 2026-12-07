@@ -212,14 +212,8 @@ pub fn verify(
 /// the parsed members and comparing bytes also refuses duplicate members,
 /// whitespace and any other encoding of the same values.
 pub fn parse(bytes: &[u8]) -> Option<(Statement, u64)> {
-    let members: BTreeMap<String, Value> = serde_json::from_slice(bytes).ok()?;
-    if members.len() != MEMBERS.len()
-        || !MEMBERS.iter().all(|name| members.contains_key(*name))
-        || !members.values().all(Value::is_string)
-    {
-        return None;
-    }
-    if serde_jcs::to_vec(&members).ok()? != bytes {
+    let members = string_members(bytes, &MEMBERS)?;
+    if !is_canonical(bytes, &members) {
         return None;
     }
     let statement: Statement = serde_json::from_value(serde_json::to_value(members).ok()?).ok()?;
@@ -229,6 +223,18 @@ pub fn parse(bytes: &[u8]) -> Option<(Statement, u64)> {
     let issued_at_ms = decimal_u64(&statement.issued_at_ms)?;
     decimal_u64(&statement.round)?;
     Some((statement, issued_at_ms))
+}
+
+pub(crate) fn string_members(bytes: &[u8], names: &[&str]) -> Option<BTreeMap<String, Value>> {
+    let members: BTreeMap<String, Value> = serde_json::from_slice(bytes).ok()?;
+    (members.len() == names.len()
+        && names.iter().all(|name| members.contains_key(*name))
+        && members.values().all(Value::is_string))
+    .then_some(members)
+}
+
+pub(crate) fn is_canonical(bytes: &[u8], members: &BTreeMap<String, Value>) -> bool {
+    serde_jcs::to_vec(members).is_ok_and(|canonical| canonical == bytes)
 }
 
 /// A canonical unsigned decimal: digits only, no leading zero except `0`
@@ -244,7 +250,11 @@ fn decimal_u64(text: &str) -> Option<u64> {
 }
 
 /// DER ECDSA P-256 over the exact statement bytes (SHA-256 inside).
-fn signature_verifies(key: &[u8; 65], statement: &[u8], signature: Option<&[u8]>) -> bool {
+pub(crate) fn signature_verifies(
+    key: &[u8; 65],
+    statement: &[u8],
+    signature: Option<&[u8]>,
+) -> bool {
     let Some(signature) = signature else {
         return false;
     };

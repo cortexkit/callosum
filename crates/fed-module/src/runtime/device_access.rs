@@ -320,7 +320,7 @@ fn inside_hard_limits(operation: &Operation, class: DeviceClass) -> bool {
         && fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&name);
     (operation.surface != Surface::Management
         || (!crate::forwarder::NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&name)
-            && !crate::consent_key::is_phone_consent_key_call(
+            && !crate::consent_key::is_release_phone_operation(
                 module,
                 CallSurfaceKind::Management,
                 name,

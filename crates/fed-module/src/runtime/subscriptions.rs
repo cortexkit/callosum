@@ -1,5 +1,32 @@
 use super::*;
 
+impl RendezvousRuntime {
+    pub(super) fn install_presence(&self) {
+        let active_peers = Arc::downgrade(&self.peers);
+        self.shared
+            .dispatch
+            .install_presence(crate::presence::PresenceRegistry::new(
+                Arc::clone(&self.shared.store),
+                self.shared.keypair.public(),
+                move |peer| {
+                    let admission = active_peers.upgrade().and_then(|peers| {
+                        peers
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get(&peer)
+                            .filter(|entry| !entry.withdrawing)
+                            .map(|entry| Arc::clone(&entry.admission))
+                    });
+                    admission.is_some_and(|admission| {
+                        let state = admission.lock_state();
+                        PeerAdmission::effective_verified_locked(&state)
+                            && PeerAdmission::release_phone_locked(&state)
+                    })
+                },
+            ));
+    }
+}
+
 impl crate::subscription::SubscriptionAuthority for SessionSubscriptionAuthority {
     fn snapshot(&self) -> DispatchAuthoritySnapshot {
         DispatchAuthoritySnapshot {
@@ -77,6 +104,7 @@ impl crate::subscription::SubscriptionAuthority for SessionSubscriptionAuthority
 }
 
 /// Build one session's subscription relay, with production watch routes.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn session_subscription_relay(
     shared: &Arc<Shared>,
     peer: &Arc<Peer>,
@@ -85,6 +113,7 @@ pub(super) fn session_subscription_relay(
     admission: &Arc<PeerAdmission>,
     session_generation: u64,
     release_build: &Arc<AtomicBool>,
+    pairing_counter: Option<u64>,
 ) -> Arc<crate::subscription::SubscriptionRelay> {
     let routes = Arc::new(
         crate::subscription::PeerWatchRoutes::new(
@@ -92,6 +121,7 @@ pub(super) fn session_subscription_relay(
             watch_bind_identity(peer, Arc::clone(admission), Arc::clone(release_build)),
         )
         .with_federated_peer(peer.public_key)
+        .with_pairing_counter(pairing_counter)
         .with_shared_memo(shared.health.serving_subscriptions()),
     );
     crate::subscription::SubscriptionRelay::new(

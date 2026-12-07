@@ -2576,6 +2576,7 @@ impl ConnectionManager {
                 &self.link.admission,
                 admission_generation,
                 &release_build,
+                prepared.remote_pairing_generation,
             ),
             handshake_hash,
             release_build,

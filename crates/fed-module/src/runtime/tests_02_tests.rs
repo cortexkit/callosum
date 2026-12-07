@@ -2191,6 +2191,7 @@ impl Harness {
                 &self.admission,
                 generation,
                 &release_build,
+                None,
             ),
             handshake_hash: [0; 32],
             release_build,

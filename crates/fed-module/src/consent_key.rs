@@ -2,10 +2,8 @@
 //! `callosum.consent_key_register {public_key}` and
 //! `callosum.consent_key_status {}`.
 //!
-//! They are the only callosum operations a peer can reach, and the only
-//! management operations a peer reaches without an entry in its exposure: the
-//! forwarder admits exactly [`PHONE_CONSENT_KEY_OPERATIONS`] on module
-//! `callosum` in place of the exposure check, and only from a current roster
+//! These operations and phone presence use the same release-build rule in
+//! place of an exposure entry. They are admitted only from a current roster
 //! phone whose current session's release-build proof (App Attest on iOS) verified
 //! (the session's bind identity carries `build_class: production`). Every other peer,
 //! including a simulator paired as a phone and a phone session without a
@@ -45,11 +43,27 @@ pub fn is_phone_consent_key_call(module: &str, surface: CallSurfaceKind, name: &
         && PHONE_CONSENT_KEY_OPERATIONS.contains(&name)
 }
 
+/// Built-in operations restricted to a release-proven phone session.
+pub(crate) fn is_release_phone_operation(
+    module: &str,
+    surface: CallSurfaceKind,
+    name: &str,
+) -> bool {
+    is_phone_consent_key_call(module, surface, name)
+        || (module == MODULE
+            && surface == CallSurfaceKind::Management
+            && matches!(name, crate::presence::ANSWER | crate::presence::WATCH))
+}
+
 /// Whether the operation changes state. Registration is a mutate, so it goes
 /// through the serving ledger and a retried call replays its recorded reply;
 /// status is a query.
 pub fn is_mutating(name: &str) -> bool {
     name == REGISTER_OPERATION
+}
+
+pub(crate) fn release_phone_operation_is_mutating(name: &str) -> bool {
+    is_mutating(name) || name == crate::presence::ANSWER
 }
 
 /// The caller rule, read from the bind identity callosum stamps for the peer's

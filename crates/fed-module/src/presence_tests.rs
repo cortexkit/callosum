@@ -1,0 +1,533 @@
+use super::*;
+use crate::store::{
+    audit_cli_rows, rdv_cli_begin_pairing_ceremony_for_machine,
+    rdv_cli_confirm_pairing_ceremony_for_device, RdvPairingConfirmationOutcome,
+};
+use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const COMPUTER: &str = "0101010101010101010101010101010101010101010101010101010101010101";
+const INCARNATION: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+const EXPIRES: u64 = 4_102_444_800_000;
+const WAIT: Duration = Duration::from_secs(30);
+
+struct Fixture {
+    root: PathBuf,
+    registry: Arc<PresenceRegistry>,
+    proof: Arc<AtomicBool>,
+    phone: PublicKey,
+    key: SigningKey,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "presence-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("store.db");
+        let descriptor = cortexkit_store::StorageDescriptor {
+            module_id: "callosum".into(),
+            storage_namespace: "default".into(),
+            isolation: cortexkit_store::Isolation::Module,
+            backend: cortexkit_store::StorageBackend::Sqlite {
+                path: path.to_string_lossy().into_owned(),
+            },
+        };
+        drop(FedStore::open(&descriptor).unwrap());
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE fed_identity SET incarnation = ?1 WHERE id = 0",
+                [INCARNATION],
+            )
+            .unwrap();
+        let proof = Arc::new(AtomicBool::new(true));
+        let proof_check = Arc::clone(&proof);
+        let fixture = Self {
+            root,
+            registry: PresenceRegistry::new(
+                Arc::new(FedStore::open(&descriptor).unwrap()),
+                PublicKey::from_hex(COMPUTER).unwrap(),
+                move |_| proof_check.load(Ordering::Acquire),
+            ),
+            proof,
+            phone: PublicKey::from_hex(&"02".repeat(32)).unwrap(),
+            key: SigningKey::from_slice(&[0x5a; 32]).unwrap(),
+        };
+        fixture.pair(fixture.phone);
+        fixture
+    }
+
+    fn pair(&self, phone: PublicKey) {
+        let path = self.root.join("store.db");
+        rdv_cli_begin_pairing_ceremony_for_machine(&path, phone, i64::MAX as u64, None).unwrap();
+        assert_eq!(
+            rdv_cli_confirm_pairing_ceremony_for_device(&path, phone, None, "phone").unwrap(),
+            RdvPairingConfirmationOutcome::Granted
+        );
+    }
+
+    fn register(&self, key: &SigningKey) {
+        let point = key.verifying_key().to_encoded_point(false);
+        self.registry
+            .store
+            .consent_key_register(self.phone, 1, point.as_bytes().try_into().unwrap(), 1)
+            .unwrap()
+            .expect("register approval key");
+    }
+
+    fn req(&self, id: u64) -> PresenceRequest {
+        PresenceRequest {
+            request_id: format!("{id:032x}"),
+            device: self.phone.fingerprint(),
+            summary: "Confirm this action ✓".into(),
+            asked_by: "example-module".into(),
+            expires_at_ms: EXPIRES,
+        }
+    }
+
+    fn start(
+        &self,
+        req: PresenceRequest,
+        cancel: CancellationToken,
+    ) -> tokio::task::JoinHandle<PresenceReply> {
+        let registry = Arc::clone(&self.registry);
+        tokio::spawn(async move { registry.request(req, cancel).await })
+    }
+
+    async fn watch(&self) -> Box<dyn ModuleWatch> {
+        self.registry.watch(self.phone, Some(1)).await.unwrap()
+    }
+
+    async fn answer(&self, params: Value) -> Value {
+        self.answer_as(self.phone, Some(1), params).await
+    }
+
+    async fn answer_as(&self, peer: PublicKey, counter: Option<u64>, params: Value) -> Value {
+        match self
+            .registry
+            .serve_answer(
+                peer,
+                counter,
+                &serde_json::to_vec(&json!({"method": ANSWER, "params": params})).unwrap(),
+            )
+            .await
+        {
+            DispatchOutcome::Response {
+                body,
+                binary: false,
+            } => serde_json::from_slice(&body).unwrap(),
+            DispatchOutcome::BuiltinError { code, message } => {
+                json!({"code": code, "message": message})
+            }
+            DispatchOutcome::BuiltinErrorDetail {
+                code,
+                message,
+                detail,
+            } => json!({"code": code, "message": message, "detail": detail}),
+            other => panic!("unexpected dispatch outcome: {other:?}"),
+        }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+async fn notice(watch: &mut dyn ModuleWatch) -> Value {
+    let bytes = tokio::time::timeout(WAIT, watch.next())
+        .await
+        .unwrap()
+        .expect("watch notice");
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn reply(task: tokio::task::JoinHandle<PresenceReply>) -> PresenceReply {
+    tokio::time::timeout(WAIT, task).await.unwrap().unwrap()
+}
+
+fn unsigned(notice: &Value) -> Value {
+    json!({"request_id": notice["request_id"], "answer": "decline"})
+}
+
+fn signed(notice: &Value, answer: Answer, key: &SigningKey) -> Value {
+    let binding = Binding {
+        computer: notice["computer"].as_str().unwrap(),
+        device_fingerprint: notice["device_fingerprint"].as_str().unwrap(),
+        expires_at_ms: notice["expires_at_ms"].as_u64().unwrap(),
+        pairing_id: notice["pairing_id"].as_str().unwrap(),
+        request_id: notice["request_id"].as_str().unwrap(),
+        summary_sha256: notice["summary_sha256"].as_str().unwrap(),
+    };
+    let statement = binding.canonical_statement(answer);
+    let signature: Signature = key.sign(statement.as_bytes());
+    json!({"request_id": notice["request_id"], "statement": statement, "signature": STANDARD.encode(signature.to_der())})
+}
+
+#[tokio::test]
+async fn presence_answer_is_single_use() {
+    let f = Fixture::new();
+    f.register(&f.key);
+    let mut watch = f.watch().await;
+    let task = f.start(f.req(1), CancellationToken::new());
+    let initial = notice(&mut *watch).await;
+    let answer = signed(&initial, Answer::Approve, &f.key);
+
+    // Both calls have a valid signature. Only one can consume the pending ID.
+    let (a, b) = tokio::join!(f.answer(answer.clone()), f.answer(answer));
+    let (accepted, rejected) = if a == json!({}) { (a, b) } else { (b, a) };
+    assert_eq!(accepted, json!({}));
+    assert_eq!(rejected["code"], "fed_presence_unknown");
+    assert_eq!(
+        notice(&mut *watch).await,
+        json!({"request_id": initial["request_id"], "ended": "answered"})
+    );
+    assert_eq!(
+        reply(task).await,
+        PresenceReply {
+            outcome: PresenceOutcome::Verified,
+            reason: None
+        }
+    );
+    let rows = audit_cli_rows(&f.root.join("store.db")).unwrap();
+    let rows: Vec<_> = rows
+        .iter()
+        .filter(|row| row.tool == "presence_request")
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].peer_fingerprint, f.phone.fingerprint());
+    assert_eq!(rows[0].outcome.as_deref(), Some("verified"));
+    assert_eq!(
+        serde_json::from_str::<Value>(rows[0].detail.as_deref().unwrap()).unwrap(),
+        json!({"asked_by": "example-module", "reason": null})
+    );
+}
+
+#[tokio::test]
+async fn presence_declines_signed_and_unsigned() {
+    let f = Fixture::new();
+    f.register(&f.key);
+    let mut watch = f.watch().await;
+    for (id, sign) in [(1, true), (2, false)] {
+        let task = f.start(f.req(id), CancellationToken::new());
+        let initial = notice(&mut *watch).await;
+        let answer = if sign {
+            signed(&initial, Answer::Decline, &f.key)
+        } else {
+            unsigned(&initial)
+        };
+        assert_eq!(f.answer(answer).await, json!({}));
+        assert_eq!(reply(task).await.outcome, PresenceOutcome::Declined);
+        assert_eq!(notice(&mut *watch).await["ended"], "answered");
+    }
+}
+
+#[tokio::test]
+async fn presence_watches_replay_and_share_withdrawal() {
+    let f = Fixture::new();
+    f.register(&f.key);
+    let mut first = f.watch().await;
+    let mut second = f.watch().await;
+    let cancel = CancellationToken::new();
+    let task = f.start(f.req(1), cancel.clone());
+    let initial = notice(&mut *first).await;
+    assert_eq!(notice(&mut *second).await, initial);
+    drop(first);
+    let mut reconnected = f.watch().await;
+    assert_eq!(notice(&mut *reconnected).await, initial);
+    assert_eq!(initial["computer"], COMPUTER);
+    assert_eq!(initial["pairing_id"], format!("{INCARNATION}:1"));
+    assert_eq!(initial["device_fingerprint"], f.phone.fingerprint());
+    assert_eq!(
+        initial["summary_sha256"],
+        "sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf"
+    );
+
+    cancel.cancel();
+    let ended = json!({"request_id": initial["request_id"], "ended": "withdrawn"});
+    assert_eq!(notice(&mut *second).await, ended);
+    assert_eq!(notice(&mut *reconnected).await, ended);
+    assert_eq!(reply(task).await, PresenceReply::unavailable("withdrawn"));
+    assert_eq!(f.answer(unsigned(&initial)).await["code"], UNKNOWN);
+}
+
+async fn unavailable_cases(f: &Fixture) -> Value {
+    let cancel = CancellationToken::new();
+    let mut cases = serde_json::Map::new();
+    let mut invalid_device = f.req(1);
+    invalid_device.device = "not hex".into();
+    let mut invalid_id = f.req(1);
+    invalid_id.request_id = "z".repeat(32);
+    let mut empty = f.req(1);
+    empty.summary.clear();
+    let mut too_long = f.req(1);
+    too_long.summary = "é".repeat(201);
+    for req in [invalid_device, invalid_id, empty, too_long] {
+        let response = f.registry.request(req, cancel.clone()).await;
+        assert_eq!(response, PresenceReply::unavailable("bad_request"));
+        cases.insert("bad_request".into(), json!(response));
+    }
+    let mut unpaired = f.req(1);
+    unpaired.device = "f".repeat(32);
+    assert_eq!(
+        f.registry.request(unpaired, cancel.clone()).await,
+        PresenceReply::unavailable("not_release_proven")
+    );
+    f.proof.store(false, Ordering::Release);
+    let no_proof = f.registry.request(f.req(1), cancel.clone()).await;
+    assert_eq!(no_proof, PresenceReply::unavailable("not_release_proven"));
+    cases.insert("not_release_proven".into(), json!(no_proof));
+    f.proof.store(true, Ordering::Release);
+    let no_key = f.registry.request(f.req(1), cancel.clone()).await;
+    assert_eq!(no_key, PresenceReply::unavailable("no_key"));
+    cases.insert("no_key".into(), json!(no_key));
+    f.register(&f.key);
+    let no_watch = f.registry.request(f.req(1), cancel.clone()).await;
+    assert_eq!(no_watch, PresenceReply::unavailable("not_connected"));
+    cases.insert("not_connected".into(), json!(no_watch));
+    let mut watch = f.watch().await;
+    let mut live = Vec::new();
+    for id in 1..=8 {
+        live.push(f.start(f.req(id), cancel.clone()));
+        assert_eq!(
+            notice(&mut *watch).await["request_id"],
+            f.req(id).request_id
+        );
+    }
+    assert_eq!(
+        f.registry.request(f.req(1), cancel.clone()).await,
+        PresenceReply::unavailable("bad_request")
+    );
+    let busy = f.registry.request(f.req(9), cancel.clone()).await;
+    assert_eq!(busy, PresenceReply::unavailable("busy"));
+    cases.insert("busy".into(), json!(busy));
+    cancel.cancel();
+    for task in live {
+        assert_eq!(reply(task).await, PresenceReply::unavailable("withdrawn"));
+    }
+    assert_eq!(
+        f.registry.request(f.req(1), CancellationToken::new()).await,
+        PresenceReply::unavailable("bad_request")
+    );
+    Value::Object(cases)
+}
+
+#[tokio::test]
+async fn presence_request_unavailable_reasons() {
+    unavailable_cases(&Fixture::new()).await;
+}
+
+#[tokio::test]
+async fn presence_late_answer_requires_own_current_pairing() {
+    let f = Fixture::new();
+    f.register(&f.key);
+    let mut watch = f.watch().await;
+    let other = PublicKey::from_hex(&"03".repeat(32)).unwrap();
+    f.pair(other);
+    let mut req = f.req(1);
+    req.expires_at_ms = fed_core::time::now_ms() + 30_000;
+    let task = f.start(req, CancellationToken::new());
+    let initial = notice(&mut *watch).await;
+    let answer = unsigned(&initial);
+    assert_eq!(
+        f.answer_as(other, Some(1), answer.clone()).await["code"],
+        "fed_presence_unknown"
+    );
+    assert_eq!(
+        f.answer_as(f.phone, Some(0), answer.clone()).await["code"],
+        "fed_presence_unknown"
+    );
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    assert_eq!(notice(&mut *watch).await["ended"], "expired");
+    tokio::time::resume();
+    assert_eq!(reply(task).await, PresenceReply::unavailable("timed_out"));
+    assert_eq!(
+        f.answer(answer.clone()).await["code"],
+        "fed_presence_expired"
+    );
+    assert_eq!(
+        f.answer_as(other, Some(1), answer.clone()).await["code"],
+        "fed_presence_unknown"
+    );
+    assert_eq!(
+        f.answer_as(f.phone, Some(0), answer).await["code"],
+        "fed_presence_unknown"
+    );
+}
+
+fn change_statement(answer: &Value, change: impl FnOnce(&mut Value)) -> Value {
+    let mut answer = answer.clone();
+    let mut statement: Value = serde_json::from_str(answer["statement"].as_str().unwrap()).unwrap();
+    change(&mut statement);
+    answer["statement"] = serde_json::to_string(&statement).unwrap().into();
+    answer
+}
+
+#[tokio::test]
+async fn presence_checks_every_signed_member_and_the_current_key() {
+    let f = Fixture::new();
+    f.register(&f.key);
+    let mut watch = f.watch().await;
+    let task = f.start(f.req(1), CancellationToken::new());
+    let initial = notice(&mut *watch).await;
+    let valid = signed(&initial, Answer::Approve, &f.key);
+    for name in [
+        "answer",
+        "computer",
+        "device_fingerprint",
+        "expires_at_ms",
+        "pairing_id",
+        "request_id",
+        "summary_sha256",
+        "v",
+    ] {
+        let missing = change_statement(&valid, |statement| {
+            statement.as_object_mut().unwrap().remove(name);
+        });
+        assert_eq!(
+            f.answer(missing).await["detail"]["reason"],
+            "members",
+            "absent {name}"
+        );
+        let not_string = change_statement(&valid, |statement| statement[name] = 123.into());
+        assert_eq!(
+            f.answer(not_string).await["detail"]["reason"],
+            "members",
+            "non-string {name}"
+        );
+        let wrong_value = change_statement(&valid, |statement| statement[name] = "wrong".into());
+        assert_eq!(
+            f.answer(wrong_value).await["detail"]["reason"],
+            "value",
+            "mismatched {name}"
+        );
+    }
+    let extra = change_statement(&valid, |statement| statement["extra"] = "more".into());
+    assert_eq!(f.answer(extra).await["detail"]["reason"], "members");
+    let mut whitespace = valid.clone();
+    whitespace["statement"] = format!(" {}", valid["statement"].as_str().unwrap()).into();
+    assert_eq!(f.answer(whitespace).await["detail"]["reason"], "canonical");
+    let mut duplicate = valid.clone();
+    duplicate["statement"] = format!(
+        "{{\"answer\":\"approve\",{}",
+        &valid["statement"].as_str().unwrap()[1..]
+    )
+    .into();
+    assert_eq!(f.answer(duplicate).await["detail"]["reason"], "canonical");
+    let mut not_der = valid.clone();
+    not_der["signature"] = "AAAA".into();
+    assert_eq!(f.answer(not_der).await["detail"]["reason"], "signature");
+
+    let replacement = SigningKey::from_slice(&[0x5b; 32]).unwrap();
+    f.register(&replacement);
+    assert_eq!(f.answer(valid).await["detail"]["reason"], "signature");
+    assert_eq!(
+        f.answer(signed(&initial, Answer::Approve, &replacement))
+            .await,
+        json!({})
+    );
+    assert_eq!(reply(task).await.outcome, PresenceOutcome::Verified);
+}
+
+#[tokio::test]
+async fn presence_vectors_production_matches_published_samples() {
+    let f = Fixture::new();
+    let unavailable = unavailable_cases(&f).await;
+    let mut watch = f.watch().await;
+    let approving = f.start(f.req(16), CancellationToken::new());
+    let initial = notice(&mut *watch).await;
+    let approve = signed(&initial, Answer::Approve, &f.key);
+    let members = change_statement(&approve, |statement| statement["extra"] = "more".into());
+    let value = change_statement(&approve, |statement| statement["answer"] = "wrong".into());
+    let mut canonical = approve.clone();
+    canonical["statement"] = format!(" {}", approve["statement"].as_str().unwrap()).into();
+    let wrong_key = SigningKey::from_slice(&[0x5b; 32]).unwrap();
+    let signature = signed(&initial, Answer::Approve, &wrong_key);
+    let mut refusals = serde_json::Map::new();
+    for (name, answer) in [
+        ("members", members),
+        ("value", value),
+        ("canonical", canonical),
+        ("signature", signature),
+    ] {
+        let error = f.answer(answer.clone()).await;
+        assert_eq!(error["code"], "fed_presence_bad_statement");
+        assert_eq!(error["detail"]["reason"], name);
+        refusals.insert(name.into(), json!({"params": answer, "error": error}));
+    }
+    assert_eq!(f.answer(approve.clone()).await, json!({}));
+    assert_eq!(reply(approving).await.outcome, PresenceOutcome::Verified);
+    let ended = notice(&mut *watch).await;
+    let reused = f.answer(approve.clone()).await;
+    assert_eq!(reused["code"], "fed_presence_unknown");
+    refusals.insert(
+        "unknown".into(),
+        json!({"params": approve, "error": reused}),
+    );
+
+    let declining = f.start(f.req(17), CancellationToken::new());
+    let decline_notice = notice(&mut *watch).await;
+    let decline = signed(&decline_notice, Answer::Decline, &f.key);
+    assert_eq!(f.answer(decline.clone()).await, json!({}));
+    assert_eq!(reply(declining).await.outcome, PresenceOutcome::Declined);
+    assert_eq!(notice(&mut *watch).await["ended"], "answered");
+
+    let declining_unsigned = f.start(f.req(18), CancellationToken::new());
+    let unsigned_params = unsigned(&notice(&mut *watch).await);
+    assert_eq!(f.answer(unsigned_params.clone()).await, json!({}));
+    assert_eq!(
+        reply(declining_unsigned).await.outcome,
+        PresenceOutcome::Declined
+    );
+    assert_eq!(notice(&mut *watch).await["ended"], "answered");
+
+    let expiring = f.start(f.req(19), CancellationToken::new());
+    let expiring_notice = notice(&mut *watch).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(
+        EXPIRES - fed_core::time::now_ms() + 100,
+    ))
+    .await;
+    assert_eq!(notice(&mut *watch).await["ended"], "expired");
+    tokio::time::resume();
+    let timed_out = reply(expiring).await;
+    assert_eq!(timed_out, PresenceReply::unavailable("timed_out"));
+    let late_params = unsigned(&expiring_notice);
+    let late = f.answer(late_params.clone()).await;
+    assert_eq!(late["code"], "fed_presence_expired");
+    refusals.insert(
+        "expired".into(),
+        json!({"params": late_params, "error": late}),
+    );
+
+    let public = f.key.verifying_key().to_encoded_point(false);
+    let vectors = json!({
+        "version": "presence-v1",
+        "approval_public_key_sec1_hex": hex::encode(public.as_bytes()),
+        "notice": initial,
+        "end_notice": ended,
+        "approve": approve,
+        "signed_decline": {"notice": decline_notice, "params": decline},
+        "unsigned_decline": unsigned_params,
+        "answer_refusals": refusals,
+        "request_unavailable": {"immediate": unavailable, "expired": timed_out}
+    });
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&vectors).unwrap());
+    if let Some(output) = std::env::var_os("PRESENCE_VECTOR_OUTPUT") {
+        let output = PathBuf::from(output);
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("cases.json"), &bytes).unwrap();
+    } else {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/presence-v1/cases.json");
+        assert_eq!(std::fs::read(path).unwrap(), bytes.as_bytes());
+    }
+}

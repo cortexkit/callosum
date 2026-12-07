@@ -813,7 +813,7 @@ impl PeerAdmission {
                 .any(target_changed)
     }
 
-    fn release_phone_locked(state: &PeerAdmissionState) -> bool {
+    pub(super) fn release_phone_locked(state: &PeerAdmissionState) -> bool {
         state
             .roster_entry
             .as_ref()
@@ -2029,7 +2029,7 @@ impl PeerAdmission {
             return Err("fed_not_ready");
         }
         if Self::device_access_pending_locked(&state)
-            && !crate::consent_key::is_phone_consent_key_call(module, surface, name)
+            && !crate::consent_key::is_release_phone_operation(module, surface, name)
             && !declared_operations::is_own_declared_operation_call(module, surface, name)
             && !batch_offer
         {
@@ -2080,12 +2080,16 @@ impl PeerAdmission {
                     .as_ref()
                     .and_then(|entry| entry.device_class),
             )
-        } else if crate::consent_key::is_phone_consent_key_call(module, surface, name) {
-            state
-                .roster_entry
-                .as_ref()
-                .and_then(|entry| entry.device_class)
-                == Some(DeviceClass::Phone)
+        } else if crate::consent_key::is_release_phone_operation(module, surface, name) {
+            if name == crate::presence::WATCH {
+                Self::release_phone_locked(&state)
+            } else {
+                state
+                    .roster_entry
+                    .as_ref()
+                    .and_then(|entry| entry.device_class)
+                    == Some(DeviceClass::Phone)
+            }
         } else if declared_operations::is_own_declared_operation_call(module, surface, name) {
             let class = state
                 .roster_entry

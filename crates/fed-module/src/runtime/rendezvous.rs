@@ -1096,11 +1096,11 @@ impl RendezvousRuntime {
     }
 
     pub(super) fn new(shared: Arc<Shared>, router: AcceptRouter) -> Self {
-        Self {
+        let runtime = Self {
             paired_names: Arc::new(StdRwLock::new(pairing_names(&shared.profile))),
             shared,
             router,
-            peers: Arc::new(StdMutex::new(HashMap::new())),
+            peers: Arc::default(),
             peer_lifecycle: Arc::new(Mutex::new(())),
             peer_tasks: Arc::new(StdMutex::new(Some(tokio::task::JoinSet::new()))),
             executor: tokio::runtime::Handle::try_current().ok(),
@@ -1128,7 +1128,9 @@ impl RendezvousRuntime {
             before_peer_retire: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             before_peer_run: Arc::new(StdMutex::new(None)),
-        }
+        };
+        runtime.install_presence();
+        runtime
     }
 
     fn profile_peers_changed(&self, profile: &Profile) -> bool {

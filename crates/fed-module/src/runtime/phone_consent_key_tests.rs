@@ -1,6 +1,7 @@
 use super::*;
 use crate::consent_key::{ConsentKeys, REGISTER_OPERATION, STATUS_OPERATION};
 use crate::forwarder::{CallSurfaceKind, Forwarder, InboundCall, OutboundCallFrame};
+use crate::presence::{self, PresenceRegistry, PresenceRequest};
 
 /// A peer session's serving side for the phone consent-key operations: the
 /// production `PeerDispatch` over a disconnected consumer (so anything
@@ -16,10 +17,11 @@ struct ConsentPeer {
 
 impl ConsentPeer {
     async fn new(class: Option<DeviceClass>, release_build: bool) -> Self {
-        let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+        let mut harness =
+            Harness::new(&[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1]).await;
         let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
         // No exposure at all: the operations must be reachable without it.
-        let (session, _events, dispatch, _link) =
+        let (mut session, _events, dispatch, _link) =
             harness.peer_session_with_catalog_and_exposure(None, None, &[], catalog);
         let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
         entry.device_class = class;
@@ -53,6 +55,27 @@ impl ConsentPeer {
             Arc::clone(&harness.store),
             PublicKey::from_hex(&"01".repeat(32)).unwrap(),
         )));
+        dispatch.install_presence(PresenceRegistry::new(
+            Arc::clone(&harness.store),
+            PublicKey::from_hex(&"01".repeat(32)).unwrap(),
+            move |_| release_build,
+        ));
+        session.release_build = harness
+            .admission
+            .session_release_build(session.admission_generation);
+        session
+            .release_build
+            .store(release_build, Ordering::Release);
+        session.subscriptions = session_subscription_relay(
+            &session.shared,
+            &session.peer,
+            &session.negotiated,
+            &session.handle,
+            &harness.admission,
+            session.admission_generation,
+            &session.release_build,
+            pairing_counter,
+        );
         dispatch.set_scripted_outcome(DispatchOutcome::Response {
             body: b"forwarded to the daemon".to_vec(),
             binary: false,
@@ -63,7 +86,7 @@ impl ConsentPeer {
                 peer_bind_identity(
                     &session.peer,
                     Arc::clone(&harness.admission),
-                    Arc::new(AtomicBool::new(release_build)),
+                    Arc::clone(&session.release_build),
                 ),
             )
             .with_federated_peer(harness.peer_public)
@@ -100,7 +123,7 @@ impl ConsentPeer {
     }
 
     async fn call(&mut self, seq: u64, body: serde_json::Value) -> OutboundCallFrame {
-        let mutating = body["method"] == REGISTER_OPERATION;
+        let mutating = body["method"] == REGISTER_OPERATION || body["method"] == presence::ANSWER;
         self.forwarder
             .on_call(
                 &self.session.peer,
@@ -290,8 +313,13 @@ async fn snapshot_for(class: Option<DeviceClass>, release_build: bool, watches: 
         operation: "usage.get".into(),
     }];
     let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
-    let (session, _events, _dispatch, _link) =
+    let (session, _events, dispatch, _link) =
         harness.peer_session_with_catalog_and_exposure(None, None, &exposure, catalog);
+    dispatch.install_presence(PresenceRegistry::new(
+        Arc::clone(&harness.store),
+        session.shared.keypair.public(),
+        move |_| release_build,
+    ));
     let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
     entry.device_class = class;
     assert!(harness.admission.publish_roster_entry(entry));
@@ -322,6 +350,7 @@ async fn only_an_attested_phone_session_sees_the_consent_key_operations_in_its_c
         Some(serde_json::json!([
             {"name": REGISTER_OPERATION, "kind": "mutate"},
             {"name": STATUS_OPERATION, "kind": "query"},
+            {"name": presence::ANSWER, "kind": "mutate"},
             {"name": "callosum.own_declared_operations_read", "kind": "query"},
         ]))
     );
@@ -349,4 +378,111 @@ async fn only_an_attested_phone_session_sees_the_consent_key_operations_in_its_c
             "the rest of the catalog is unchanged"
         );
     }
+}
+
+#[tokio::test]
+async fn presence_phone_operations_use_the_release_proof_gate() {
+    let with_watch = snapshot_for(Some(DeviceClass::Phone), true, true).await;
+    let operations = callosum_operations(&with_watch).unwrap();
+    assert!(operations.as_array().unwrap().contains(
+        &serde_json::json!({"name": presence::WATCH, "kind": "query", "delivery": "watch"})
+    ));
+
+    const ID: &str = "00000000000000000000000000000001";
+    let answer = serde_json::json!({"method": presence::ANSWER, "params": {"request_id": ID, "answer": "decline"}});
+    let mut unproven = ConsentPeer::new(Some(DeviceClass::Phone), false).await;
+    assert_eq!(
+        body(&unproven.call(1, answer.clone()).await)["code"],
+        "fed_not_exposed"
+    );
+    unproven
+        .session
+        .subscriptions
+        .on_subscribe(1, "callosum".into(), presence::WATCH.into(), b"{}".to_vec())
+        .await;
+    let refused = unproven
+        .harness
+        .next_peer_frame(Duration::from_secs(30))
+        .await;
+    assert!(matches!(
+        refused.header,
+        FedHeader::SubscriptionRefused { .. }
+    ));
+    unproven.cleanup();
+
+    let mut proven = ConsentPeer::new(Some(DeviceClass::Phone), true).await;
+    assert_eq!(proven.call(1, register()).await.kind, "response");
+    proven
+        .session
+        .subscriptions
+        .on_subscribe(1, "callosum".into(), presence::WATCH.into(), b"{}".to_vec())
+        .await;
+    let open = proven
+        .harness
+        .next_peer_frame(Duration::from_secs(30))
+        .await;
+    assert!(
+        matches!(open.header, FedHeader::Open { id: 1 }),
+        "{:?}",
+        open.header
+    );
+
+    let registry = Arc::clone(proven.dispatch.presence().unwrap());
+    let req = PresenceRequest {
+        request_id: ID.into(),
+        device: proven.harness.peer_public.fingerprint(),
+        summary: "Confirm this action".into(),
+        asked_by: "example-module".into(),
+        expires_at_ms: fed_core::time::now_ms() + 30_000,
+    };
+    let reply = tokio::spawn(async move { registry.request(req, CancellationToken::new()).await });
+    let notice = proven
+        .harness
+        .next_peer_frame(Duration::from_secs(30))
+        .await;
+    assert!(
+        matches!(notice.header, FedHeader::Notice { id: 1, .. }),
+        "{:?}",
+        notice.header
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&notice.body).unwrap()["request_id"],
+        ID
+    );
+    let mut invalid = answer.clone();
+    invalid["params"]["answer"] = "approve".into();
+    let error = body(&proven.call(2, invalid).await);
+    assert_eq!(error["code"], "fed_presence_bad_statement");
+    assert_eq!(error["detail"]["reason"], "value");
+    assert_eq!(body(&proven.call(3, answer).await), serde_json::json!({}));
+    assert_eq!(
+        reply.await.unwrap().outcome,
+        presence::PresenceOutcome::Declined
+    );
+    let ended = proven
+        .harness
+        .next_peer_frame(Duration::from_secs(30))
+        .await;
+    assert!(
+        matches!(ended.header, FedHeader::Notice { id: 1, .. }),
+        "{:?}",
+        ended.header
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&ended.body).unwrap(),
+        serde_json::json!({"request_id": ID, "ended": "answered"})
+    );
+    proven.session.release_build.store(false, Ordering::Release);
+    proven.session.subscriptions.reevaluate().await;
+    let revoked = proven
+        .harness
+        .next_peer_frame(Duration::from_secs(30))
+        .await;
+    assert!(
+        matches!(revoked.header, FedHeader::End { id: 1, ref reason } if reason == "revoked"),
+        "{:?}",
+        revoked.header
+    );
+    assert_eq!(proven.dispatch.dispatched_calls(), 0);
+    proven.cleanup();
 }

@@ -379,6 +379,11 @@ pub enum DispatchOutcome {
     /// Callosum refused one of its own operations. A loopback module cannot
     /// produce this outcome or send a code in the reserved federation namespace.
     BuiltinError { code: &'static str, message: String },
+    BuiltinErrorDetail {
+        code: &'static str,
+        message: String,
+        detail: serde_json::Value,
+    },
     /// A target that could not be reached, with no proof covering every
     /// attempt of the call. It is not a non-execution proof: a ledgered call
     /// that ends here is treated as ambiguous, and only a pure call answers
@@ -507,7 +512,7 @@ pub trait LocalDispatch: Send + Sync + 'static {
     /// the session's identity and admits it.
     fn permits_call(&self, module: &str, surface: CallSurfaceKind, name: &str) -> bool {
         self.permits_module(module)
-            && !crate::consent_key::is_phone_consent_key_call(module, surface, name)
+            && !crate::consent_key::is_release_phone_operation(module, surface, name)
             && !phone_switches::is_own_declared_operation_call(module, surface, name)
             && !crate::remote_pairing_batch::offer_operation(module, surface, name)
     }
@@ -2250,15 +2255,15 @@ impl<D: LocalDispatch> Forwarder<D> {
                 "operation is not exposed to this peer",
             ));
         }
-        // The fixed lists for consent keys and own declared operations stand
+        // The fixed lists for release phones and own declared operations stand
         // in for the exposure checks below only for sessions admitted above.
         // Any other caller hears exactly what an unexposed operation answers.
-        let consent_key_call = crate::consent_key::is_phone_consent_key_call(
+        let release_phone_call = crate::consent_key::is_release_phone_operation(
             &call.module,
             surface_kind,
             &canonical.name,
         );
-        if consent_key_call
+        if release_phone_call
             && (!call.authority_snapshot.effective_verified
                 || call.authority_snapshot.device_class != Some(crate::roster::DeviceClass::Phone))
         {
@@ -2285,7 +2290,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         }
         if call.authority_snapshot.device_access_pending
             && call.authority_snapshot.effective_verified
-            && !consent_key_call
+            && !release_phone_call
             && !own_declared_operation_call
             && !batch_offer
             && !(surface_kind == CallSurfaceKind::Management
@@ -2338,7 +2343,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 call.authority_snapshot.org_grant_exposure.as_deref(),
             )
         };
-        if !consent_key_call
+        if !release_phone_call
             && !own_declared_operation_call
             && !batch_offer
             && !declared
@@ -2364,7 +2369,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 MODULE_NOT_READY_MESSAGE,
             ));
         }
-        if !consent_key_call
+        if !release_phone_call
             && !own_declared_operation_call
             && !batch_offer
             && !declared
@@ -2393,7 +2398,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 "operation is not exposed to this peer",
             ));
         }
-        if !consent_key_call
+        if !release_phone_call
             && !own_declared_operation_call
             && !batch_offer
             && !declared
@@ -2410,7 +2415,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 ),
             ));
         }
-        if !consent_key_call
+        if !release_phone_call
             && !own_declared_operation_call
             && !batch_offer
             && !call
@@ -2459,7 +2464,10 @@ impl<D: LocalDispatch> Forwarder<D> {
         }
         let is_watch = matches!(surface_kind, CallSurfaceKind::Management)
             && local.is_some_and(|module| module.is_watch_operation(&canonical.name));
-        if is_watch || (batch_offer && canonical.name == crate::remote_pairing_batch::OFFER_WATCH) {
+        if is_watch
+            || (batch_offer && canonical.name == crate::remote_pairing_batch::OFFER_WATCH)
+            || (release_phone_call && canonical.name == crate::presence::WATCH)
+        {
             // A watch is never a unary call, whatever this session negotiated:
             // it is held open only as a subscription (fed-wire §8.1, §8.9).
             return Err(PreAdmissionRefusal::new(
@@ -2495,7 +2503,7 @@ impl<D: LocalDispatch> Forwarder<D> {
 
         let declared_pure =
             matches!(call.mutating, Some(false)) || (!self.effects_v1 && call.mutating.is_none());
-        let relay_target = if consent_key_call || own_declared_operation_call || batch_offer {
+        let relay_target = if release_phone_call || own_declared_operation_call || batch_offer {
             None
         } else {
             Some(
@@ -2509,8 +2517,8 @@ impl<D: LocalDispatch> Forwarder<D> {
         // even against a now-pure surface. A pure declaration against a
         // ledgered surface lacks durable caller intent and must not execute on
         // the pure path.
-        let requires_ledger = if consent_key_call {
-            crate::consent_key::is_mutating(&canonical.name)
+        let requires_ledger = if release_phone_call {
+            crate::consent_key::release_phone_operation_is_mutating(&canonical.name)
         } else {
             !own_declared_operation_call
                 && Self::surface_requires_ledger(local, surface_kind, &canonical.name)
@@ -2521,7 +2529,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         // record on either side, so it is refused before any dispatch. The
         // fixed lists answer mutability without the catalog, and a batch offer
         // already demanded a ledgered surface above.
-        if declared_pure && !consent_key_call && !own_declared_operation_call && !batch_offer {
+        if declared_pure && !release_phone_call && !own_declared_operation_call && !batch_offer {
             if catalog.is_none() {
                 return Err(PreAdmissionRefusal::new(
                     &canonical.name,
@@ -4479,6 +4487,18 @@ fn dispatch_outcome_to_frame(
         }
         DispatchOutcome::BuiltinError { code, message } => {
             (OutboundCallFrame::error(effect, code, &message), code, None)
+        }
+        DispatchOutcome::BuiltinErrorDetail {
+            code,
+            message,
+            detail,
+        } => {
+            let mut frame = OutboundCallFrame::error(effect, code, &message);
+            frame.body = serde_json::to_vec(
+                &serde_json::json!({"code": code, "message": message, "detail": detail}),
+            )
+            .expect("serialize built-in error");
+            (frame, code, None)
         }
         DispatchOutcome::Unavailable(detail, hint) => {
             tracing::warn!(target: "forwarder", "dispatch unavailable for {module}: {detail}");

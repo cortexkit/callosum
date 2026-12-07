@@ -103,6 +103,8 @@ pub mod pair_join;
 pub mod paired_devices_read;
 pub mod pairing_qr;
 pub mod peer_keys;
+pub mod presence;
+mod presence_statement;
 pub mod profile_import;
 mod qr_pairing;
 pub mod rdv_control;
@@ -163,6 +165,7 @@ mod logger_name_tests {
         ),
         ("ledger.rs", include_str!("ledger.rs"), "ledger"),
         ("main.rs", include_str!("main.rs"), "callosum"),
+        ("presence.rs", include_str!("presence.rs"), "presence"),
         (
             "management_watch.rs",
             include_str!("management_watch.rs"),

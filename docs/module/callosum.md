@@ -353,6 +353,16 @@ These prompts protect the supported commands. They do not prevent a process
 with the same file access as you from editing the store outside Connected
 Devices.
 
+### Check a person's presence on a phone
+
+For actions started on a paired phone that need a separate presence check,
+Connected Devices can show the request on that same phone. The phone must
+have proved it is running a release build and registered its hardware approval
+key. After its local user check, the phone can sign an approval for that one
+request; it can also decline without signing. A request can end if it expires
+or the requester withdraws it. Connected Devices records the requesting
+module, phone, and result in the audit log, but not the prompt or signature.
+
 ### Known limits
 
 - **One hop only.** A computer can use the modules a paired computer runs

@@ -2009,6 +2009,13 @@ impl PeerSession {
                 });
             if offer_consent_key {
                 crate::consent_key::add_to_snapshot(&mut body_value, version);
+                if self.shared.dispatch.presence().is_some() {
+                    crate::presence::add_to_snapshot(
+                        &mut body_value,
+                        version,
+                        self.negotiated.peer_supports_subscriptions(),
+                    );
+                }
             }
             if offer_own_declared {
                 declared_operations::add_to_snapshot(
