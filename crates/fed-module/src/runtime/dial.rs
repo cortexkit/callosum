@@ -2514,6 +2514,7 @@ impl ConnectionManager {
                     ambiguous_open: Arc::new(AtomicBool::new(false)),
                     last_opened: Arc::new(AtomicU64::new(0)),
                     batch_device,
+                    rotate: Some(rotate.clone()),
                 };
                 control.observe_driver(&mut driver);
                 self.link

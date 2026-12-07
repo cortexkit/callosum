@@ -387,10 +387,7 @@ impl Confirmer {
             if outgoing.window.is_none() {
                 // An open refusal carries no window id. Do not let a late
                 // response answer another open on this session.
-                outgoing
-                    .target
-                    .ambiguous_open
-                    .store(true, Ordering::Release);
+                outgoing.target.quarantine();
                 self.finish(outgoing, "expired", Some(RefusalCode::Expired));
                 return;
             }

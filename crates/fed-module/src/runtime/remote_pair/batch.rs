@@ -164,7 +164,7 @@ impl Child {
         self.cancel_pending = false;
         if self.lease.is_some() && self.control.unanswered_open.load(Ordering::Acquire) {
             // A response without a window ID cannot safely answer the next open.
-            self.control.ambiguous_open.store(true, Ordering::Release);
+            self.control.quarantine();
         }
         self.lease.take();
     }
