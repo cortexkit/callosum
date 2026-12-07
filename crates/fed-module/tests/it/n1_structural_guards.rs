@@ -62,6 +62,9 @@ const ALLOWED: &[(&str, &str)] = &[
     // Trust export, import and validation: the column spec, exporting a
     // backup older than the column, and the per-document duplicate check.
     ("store.rs", "TRUST_TABLES"),
+    // Trust import clears the learned facts: they are re-learned when the peer
+    // next connects. The paired machine id itself is on the roster and travels.
+    ("store.rs", "EPHEMERAL_TABLES"),
     ("trust.rs", "export_table_rows"),
     ("trust.rs", "validate_trust_document"),
     // A test that seeds a bound machine id with raw SQL. Its file is included
