@@ -350,6 +350,46 @@ fn audited_records_and_ordinary_appends_share_one_intact_chain() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// A damaged hash on the newest audit row must not refuse the audited ledger
+/// commit that records a call's outcome: the outcome and its rows commit,
+/// chained from the damaged value as stored, and pruning later preserves the
+/// damaged row as a break and leaves an intact chain behind it.
+#[test]
+fn a_damaged_newest_audit_hash_does_not_block_an_audited_record() {
+    let dir = temp_dir("audited-record-damaged-tail");
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    store.append_audit(&audit_event(1, "fed_busy")).unwrap();
+    store
+        .store
+        .with_conn(|conn| {
+            conn.execute("UPDATE fed_audit SET row_hash = x'ff' WHERE row_id = 1", [])?;
+            Ok(())
+        })
+        .unwrap();
+    admit(&store, &effect(1));
+    store
+        .ledger_record_audited(
+            store.ledger_test_peer_key(PEER).unwrap(),
+            PEER,
+            &effect(1),
+            "response",
+            b"ok",
+            false,
+            0,
+            &[audit_event(1, "allowed"), audit_event(1, "settled")],
+        )
+        .unwrap();
+    assert_eq!(decisions(&store, 1), vec!["fed_busy", "allowed", "settled"]);
+    let outcome = store
+        .fed_audit_prune_batch(i64::MAX, 1_000_000, 750_000, 1, None)
+        .unwrap();
+    assert_eq!(outcome.chain_broken_at, Some(1));
+    assert!(outcome.break_preserved);
+    assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+    drop(store);
+    std::fs::remove_dir_all(dir).ok();
+}
+
 #[test]
 fn audited_record_commits_once() {
     let dir = temp_dir("audited-record-commits");

@@ -762,6 +762,88 @@
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
+    /// A damaged hash on the newest row does not stop the daemon from sealing
+    /// past an earlier break: the marker row chains from the damaged value as
+    /// stored, so the reseal commits and its evidence file is the only one.
+    #[cfg(test)]
+    #[test]
+    fn a_break_is_preserved_when_the_newest_row_hash_is_damaged() {
+        let dir = temp_dir("audit-break-damaged-tail");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        append_audit_rows(&store, 3, 1);
+        store
+            .store
+            .with_conn(|conn| {
+                conn.execute("UPDATE fed_audit SET tool = 'corrupt' WHERE row_id = 1", [])?;
+                conn.execute("UPDATE fed_audit SET row_hash = x'ff' WHERE row_id = 3", [])?;
+                Ok(())
+            })
+            .unwrap();
+        let outcome = store
+            .fed_audit_prune_batch(10_000, 100, 75, 1, None)
+            .unwrap();
+        assert_eq!(outcome.chain_broken_at, Some(1));
+        assert!(outcome.break_preserved, "the reseal commits");
+        let name = audit_break_file_name(store.incarnation(), 1, 0);
+        assert_eq!(
+            std::fs::read_dir(dir.join(AUDIT_BREAKS_DIR)).unwrap().count(),
+            1
+        );
+        assert_eq!(store.audit_unacknowledged_breaks().unwrap().newest, Some((1, name)));
+        // The damaged row breaks too once the prune reaches it, and is
+        // preserved the same way; the rows after it then verify.
+        let outcome = store
+            .fed_audit_prune_batch(10_000, 100, 75, 512, None)
+            .unwrap();
+        assert_eq!(outcome.chain_broken_at, Some(3));
+        assert!(outcome.break_preserved);
+        assert_eq!(store.verify_audit_chain().unwrap(), AuditChainState::Intact);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// A break whose seal fails after its evidence file is written (here a
+    /// trigger refuses the break record) leaves that file, and every retry
+    /// reuses it instead of adding a copy. Once the seal commits, the record
+    /// names that same file.
+    #[cfg(test)]
+    #[test]
+    fn a_retried_break_reuses_its_matching_evidence_file() {
+        let dir = temp_dir("audit-break-retry-reuse");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        append_audit_rows(&store, 4, 1);
+        let sql = |statement: &'static str| {
+            store
+                .store
+                .with_conn(|conn| {
+                    conn.execute_batch(statement)?;
+                    Ok(())
+                })
+                .unwrap()
+        };
+        sql("UPDATE fed_audit SET tool = 'corrupt' WHERE row_id = 2;
+             CREATE TRIGGER refuse_breaks BEFORE INSERT ON fed_audit_breaks
+             BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;");
+        for _ in 0..3 {
+            let outcome = store
+                .fed_audit_prune_batch(10_000, 100, 75, 3, None)
+                .unwrap();
+            assert_eq!(outcome.chain_broken_at, Some(2));
+            assert!(!outcome.break_preserved);
+        }
+        let files = || std::fs::read_dir(dir.join(AUDIT_BREAKS_DIR)).unwrap().count();
+        assert_eq!(files(), 1, "each retry reused the same evidence file");
+        sql("DROP TRIGGER refuse_breaks;");
+        let outcome = store
+            .fed_audit_prune_batch(10_000, 100, 75, 3, None)
+            .unwrap();
+        assert!(outcome.break_preserved);
+        assert_eq!(files(), 1);
+        let name = audit_break_file_name(store.incarnation(), 2, 0);
+        assert_eq!(audit_evidence_rows(&dir, &name).len(), 2);
+        assert_eq!(store.audit_unacknowledged_breaks().unwrap().newest, Some((2, name)));
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     /// Health gets the count of unacknowledged breaks and the newest one, and
     /// acknowledging returns every break it cleared with its file.
     #[cfg(test)]

@@ -1060,6 +1060,19 @@ impl FedStore {
             let name = audit_break_file_name(self.incarnation(), break_row_id, attempt);
             let path = dir.join(&name);
             match std::fs::symlink_metadata(&path) {
+                // A file that already holds exactly this evidence was written by
+                // an earlier attempt at this same break whose seal then failed
+                // and rolled back. Reuse it, so retrying a break that cannot be
+                // sealed (once per restart) does not add a copy each time.
+                Ok(metadata)
+                    if metadata.is_file()
+                        && metadata.len() == evidence.len() as u64
+                        && std::fs::read(&path)
+                            .is_ok_and(|stored| stored == evidence.as_bytes()) =>
+                {
+                    file_name = Some(name);
+                    break;
+                }
                 Ok(_) => continue,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(format!("inspect {}: {error}", path.display())),
@@ -1297,6 +1310,13 @@ pub(super) fn audit_checkpoint_hash(
 
 /// Read the predecessor while the append transaction owns the serialized write
 /// lock. A full prune leaves no row, so the seal becomes the next chain root.
+///
+/// The newest row's hash is read whatever its stored type (see
+/// [`audit_hash_lossy`]). A damaged hash there must not refuse every later
+/// append, including the audited ledger commits that record call outcomes:
+/// the new row chains from the damaged value as stored, and the next prune
+/// finds the damaged row, preserves it as a break and seals past it at that
+/// same value, so the rows after it verify again.
 pub(super) fn audit_predecessor_hash(
     transaction: &rusqlite::Transaction<'_>,
 ) -> rusqlite::Result<String> {
@@ -1304,7 +1324,7 @@ pub(super) fn audit_predecessor_hash(
         .query_row(
             "SELECT row_hash FROM fed_audit ORDER BY row_id DESC LIMIT 1",
             [],
-            |row| row.get(0),
+            |row| row.get_ref(0).map(audit_hash_lossy),
         )
         .optional()?;
     if let Some(row_hash) = newest_row {
