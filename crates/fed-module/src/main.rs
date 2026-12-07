@@ -4294,8 +4294,10 @@ mod tests {
         for (index, (route, body, outcome)) in calls.into_iter().enumerate() {
             if index == apply_app_only {
                 use subc_client_rs::config::{ConfigStatus, ConfigView};
-                // The stand-in starts after daemon setup; deliver the new
-                // view here while the same routes are still bound.
+                // This test runs the module against an in-process stand-in
+                // for the SDK, which never delivers settings from a daemon,
+                // so apply the new settings view here while the same routes
+                // stay bound.
                 settings
                     .active
                     .apply(

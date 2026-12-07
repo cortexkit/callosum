@@ -1911,9 +1911,12 @@ identity nor an import file refuses startup rather than silently replacing it.
 Alfonso app callers follow the confirmation rules for each operation. In
 `"app_only"` mode, pairing on this computer (QR and computer pairing), setting
 a device class, widening access, turning on a sharing switch, extending remote
-pairing permission and lifting a vault hold require the daemon's `operator_app`
-route stamp for `alfonso-desktop`, in addition to the existing caller checks.
-Without the stamp, a local request for one of those changes returns
+pairing permission and lifting a vault hold must come from the Alfonso app,
+in addition to the existing caller checks. The daemon proves that: it marks a
+route with an `operator_app` stamp naming `alfonso-desktop` only when the
+connection that opened it belongs to an app build the daemon trusts, checked
+from the app's own signed identity. A request on any other route, `ck`
+included, isn't from the app. Without the stamp, a local request for one of those changes returns
 `fed_app_only`: `This computer's settings allow this change only from the Alfonso app.`
 Narrowing changes, including unpairing, need no app stamp. Remote pairing and
 one-step confirmation keep their existing prompt rules. Previously granted
@@ -2724,7 +2727,8 @@ confirmation fallback as sharing: when the daemon reports that this platform
 has no prompt, the trusted Direct app's own confirmation counts as the operator
 act. There is no confirmation token in the request. With
 `/devices/confirm_hub_change` set to `false`, choosing or clearing skips only
-confirmation. The `only_if_lone` checks are unchanged.
+confirmation. Setup's `only_if_lone` form, which chooses this computer only
+while no hub choice and no paired computer exist, keeps its own checks.
 
 `{"self":true}` skips the first-time prompt if no hub choice has been recorded
 (not even a cleared choice) and there are no computer pairing records. Records

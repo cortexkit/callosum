@@ -498,7 +498,8 @@ Default: `"computer"`. The `ck` commands and the Alfonso app can make local
 access changes, subject to the usual approval checks. Set it to `"app_only"`
 to require the Alfonso app for pairing on this computer, setting a device
 type, giving a device more access, turning on sharing, letting another
-computer add devices here, or lifting a phone's vault hold. You can still
+computer add devices here, or lifting a phone's vault hold (a phone paired
+through another computer gets no vault actions here until you lift it). You can still
 remove access, turn off sharing and unpair a device from `ck`. Remote pairing
 still asks on the confirming computer, and previously granted permissions to
 add devices still stand until you withdraw them.
