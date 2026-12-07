@@ -84,6 +84,12 @@ impl<const MACHINE_IDS: bool> MemoryStore<MACHINE_IDS> {
             pause.entered.send(()).unwrap();
             self.runtime.block_on(pause.resume).unwrap();
         }
+        if self
+            .fail_next_pair_commit
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StoreError::Backend("injected pin write failure".into()));
+        }
         let mut state = self.state.lock().unwrap();
         if state.pairing.get(&receipt.start.target) != Some(&PairingRecord::Matched(*receipt))
             || !receipt.is_unexpired()
@@ -282,7 +288,10 @@ async fn terminal(handle: &PairingHandle) -> PairingState {
     let observed = guarded(states.wait_for(|state| {
         matches!(
             state,
-            PairingState::Granted | PairingState::NotGranted { .. } | PairingState::Cancelled
+            PairingState::Granted
+                | PairingState::NotGranted { .. }
+                | PairingState::ResultNotReceived { .. }
+                | PairingState::Cancelled
         )
     }))
     .await
@@ -816,7 +825,14 @@ async fn lose_final_frame(
         .await;
     assert_eq!(peer.read().await, Frame::Match(true));
     drop(peer);
-    assert_eq!(terminal(&handle).await, denied(PairingFailure::Transport));
+    // The match was recorded and the receipt kept: the result was not
+    // received, so the app can offer Check status.
+    assert_eq!(
+        terminal(&handle).await,
+        PairingState::ResultNotReceived {
+            reason: Some(PairingFailure::Transport)
+        }
+    );
     let receipt = client
         .receipt(fixture.peer.public())
         .await
@@ -1160,7 +1176,16 @@ async fn d_role_does_not_commit_before_binding_or_accept_early_or_wrong_key_gran
                 _ => unreachable!(),
             };
             peer.send(frame).await;
-            assert_eq!(terminal(&handle).await, denied(reason));
+            // A grant the device can't accept after its match may still hide a grant
+            // on the target, so the receipt stays for Check status.
+            let expected = if case == "wrong_key" {
+                PairingState::ResultNotReceived {
+                    reason: Some(reason),
+                }
+            } else {
+                denied(reason)
+            };
+            assert_eq!(terminal(&handle).await, expected);
             assert_eq!(
                 client
                     .receipt(fixture.peer.public())
@@ -1450,4 +1475,59 @@ async fn d_role_cancelled_ceremony_redeems_no_delayed_outbound_grant() {
     let (control_result, ()) = guarded(async { tokio::join!(control_task, server) }).await;
     assert!(control_result.is_ok(), "{control_result:?}");
     assert!(!fixture.pinned());
+}
+
+/// After the device recorded its match, a pin that could not be written and
+/// a cancel by the caller both leave the receipt in place: the target may
+/// have granted, so the single flow reports the result as not received and
+/// the app can offer Check status.
+#[tokio::test]
+async fn d_role_failed_pin_or_cancel_after_match_is_result_not_received() {
+    for case in ["pin_write_failed", "cancelled"] {
+        let mut fixture = Fixture::new();
+        let listener = listen().await;
+        let client = fixture.client(None);
+        let handle = client
+            .start(fixture.target(Some(&listener)), Class::App)
+            .await
+            .unwrap();
+        let mut peer = Target::direct(&listener, &fixture, Purpose::Pair).await;
+        let inputs = peer.start_exchange(Class::App).await;
+        let attempt = peer.finish_exchange(&fixture, Mode::Direct, inputs).await;
+        fixture
+            .answer(
+                remote_pair::code(&attempt.transcript_hash),
+                Decision::Confirm,
+            )
+            .await;
+        assert_eq!(peer.read().await, Frame::Match(true));
+        let reason = if case == "pin_write_failed" {
+            fixture
+                .store
+                .fail_next_pair_commit
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            peer.send(Frame::Result(Outcome::Granted {
+                target_key: *fixture.peer.public().as_bytes(),
+                machine_id: None,
+            }))
+            .await;
+            Some(PairingFailure::Store)
+        } else {
+            handle.cancel();
+            None
+        };
+        assert_eq!(
+            terminal(&handle).await,
+            PairingState::ResultNotReceived { reason },
+            "{case}"
+        );
+        assert!(!fixture.pinned(), "{case}");
+        let receipt = client.receipt(fixture.peer.public()).await.unwrap();
+        assert!(
+            receipt.is_some_and(
+                |receipt| receipt.attempt == attempt && receipt.start == handle.attempt_ref()
+            ),
+            "{case}"
+        );
+    }
 }

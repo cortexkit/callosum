@@ -36,13 +36,15 @@ impl From<PairingFailure> for Closed {
 }
 
 impl<S: RemotePairingStore> Context<S> {
+    /// Run one start to its terminal state (see [`PairingState`] for which
+    /// one applies when).
     pub(super) async fn drive(
         self: &Arc<Self>,
         active: &Arc<Active>,
         target: PairingTarget,
         incoming: mpsc::Receiver<LegResult>,
         batch: Option<&BatchChild>,
-    ) -> (PairingState, bool) {
+    ) -> PairingState {
         let mut matched = None;
         let result = tokio::select! {
             biased;
@@ -51,18 +53,31 @@ impl<S: RemotePairingStore> Context<S> {
             () = sleep_until(active.deadline) => Some(Err(PairingFailure::Expired.into())),
             result = self.ceremony(active, &target, incoming, &mut matched, batch) => Some(result),
         };
+        // After a recorded match the receipt stays unless the target refused
+        // explicitly: the target may have granted, so the outcome is "result
+        // not received" and Check status can recover it.
+        let unknown = |reason| PairingState::ResultNotReceived { reason };
         let Some(result) = result else {
-            return (PairingState::Cancelled, matched.is_some());
+            return if matched.is_some() {
+                unknown(None)
+            } else {
+                PairingState::Cancelled
+            };
         };
-        let state = match result {
+        match result {
+            // `ceremony` returns a grant only after recording the match.
             Ok((receipt, machine_id)) => {
                 match self.commit(receipt, machine_id, Some(&active.cancel)).await {
                     Ok(()) => PairingState::Granted,
+                    // The cancel was seen before the pin was written, which
+                    // leaves the receipt.
                     Err(PairingFailure::NotAdmitted)
                         if active.cancel.is_cancelled() || self.work.is_stopped() =>
                     {
-                        PairingState::Cancelled
+                        unknown(None)
                     }
+                    // A failed write leaves the receipt too.
+                    Err(PairingFailure::Store) => unknown(Some(PairingFailure::Store)),
                     Err(reason) => refused(reason),
                 }
             }
@@ -72,30 +87,17 @@ impl<S: RemotePairingStore> Context<S> {
                         if let Err(reason) =
                             self.replace(PairingRecord::Matched(receipt), None).await
                         {
-                            return (refused(reason), false);
+                            return refused(reason);
                         }
                     }
+                    refused(closed.reason)
+                } else if matched.is_some() {
+                    unknown(Some(closed.reason))
+                } else {
+                    refused(closed.reason)
                 }
-                // A recorded match keeps its receipt unless the target
-                // explicitly refused. Whatever else went wrong, the target may
-                // have granted, so the result was not received and Check
-                // status can recover it.
-                let lost = !closed.discard_receipt && matched.is_some();
-                return (refused(closed.reason), lost);
             }
-        };
-        // A cancelled run or a pin that could not be written also leaves
-        // the receipt in place.
-        let lost = matched.is_some()
-            && matches!(
-                state,
-                PairingState::Cancelled
-                    | PairingState::NotGranted {
-                        reason: PairingFailure::Store,
-                        ..
-                    }
-            );
-        (state, lost)
+        }
     }
 
     /// Check cancellation when the durable operation begins. Once the backend
