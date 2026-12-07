@@ -355,6 +355,7 @@ mod ops_vectors {
             Some(hub),
             Some(&Principal::Direct),
             request,
+            true,
             |_| {
                 prompted = true;
                 ready(Ok(()))
@@ -387,6 +388,7 @@ mod ops_vectors {
             Some(hub),
             Some(&Principal::Direct),
             &request,
+            true,
             |_| async { panic!("a watch never prompts") },
             |body| {
                 notices.push(serde_json::from_slice(&body).unwrap());
@@ -1113,6 +1115,7 @@ async fn remote_pair_watch_for_an_attempt_keeps_its_terminal_after_a_retry() {
                     Some(&hub),
                     Some(&Principal::Direct),
                     &request,
+                    true,
                     |_| async { Ok(()) },
                     |body| {
                         let parked = parked.take();
@@ -1338,6 +1341,7 @@ async fn remote_pair_op_confirm_uses_typed_decision_only_on_unsupported_platform
             Some(&rig.hub),
             Some(&subc_protocol::Principal::Direct),
             &request,
+            false,
             |_| ready(Err(error)),
             |_| ready(true),
             pending(),

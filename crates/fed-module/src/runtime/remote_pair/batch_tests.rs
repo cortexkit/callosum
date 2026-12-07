@@ -1040,6 +1040,7 @@ async fn remote_pair_single_prompt_fits_the_daemon_limit() {
             Some(&Principal::Direct),
             &json!({"method": crate::REMOTE_PAIRING_CONFIRM_OPERATION,
                 "params": {"attempt_id": id, "decision": "confirm"}}),
+            false,
             |summary: String| {
                 let fits = summary.chars().count() <= 200;
                 *shown.lock().unwrap() = Some(summary);

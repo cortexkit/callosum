@@ -53,6 +53,7 @@ fn append_choices(
 pub(crate) enum DeviceAccessWrite {
     NoPairing,
     Conflict,
+    Refused,
     Replay(Vec<u8>),
     Saved {
         body: Vec<u8>,
@@ -152,7 +153,7 @@ impl FedStore {
         revision: u64,
         request_id: &str,
         now_ms: u64,
-        prepare: impl FnOnce(&[Choice]) -> (DeviceAccessEdit, Vec<u8>),
+        prepare: impl FnOnce(&[Choice]) -> Option<(DeviceAccessEdit, Vec<u8>)>,
     ) -> Result<DeviceAccessWrite, StoreError> {
         let peer_hex = peer.to_hex();
         self.store.with_conn(|conn| {
@@ -177,7 +178,9 @@ impl FedStore {
             if loaded.revision != revision {
                 return Ok(DeviceAccessWrite::Conflict);
             }
-            let (edit, body) = prepare(&loaded.choices);
+            let Some((edit, body)) = prepare(&loaded.choices) else {
+                return Ok(DeviceAccessWrite::Refused);
+            };
             if !matches!(edit, DeviceAccessEdit::Unchanged) {
                 bump_revision_conn(&tx, &peer_hex)?;
                 loaded.revision += 1;

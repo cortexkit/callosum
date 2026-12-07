@@ -675,6 +675,46 @@ async fn hub_lone_computer_sets_initial_self_without_confirmation() {
 }
 
 #[tokio::test]
+async fn hub_live_setting_skips_prompt_for_choice_and_clear_but_not_setup_checks() {
+    let f = InventoryFixture::new("hub-live-setting", peer());
+    let own = f.runtime.own_fingerprint();
+    let mut changes = f.shared.store.management_signals.subscribe_hub();
+    f.apply_settings(json!({"devices":{"confirm_hub_change":false}}));
+    for (selector, fingerprint) in [
+        (json!({"fingerprint":own}), Some(own.as_str())),
+        (json!({"clear":true}), None),
+    ] {
+        assert_hub_set_succeeded(
+            set_with(
+                Some(f.runtime.clone()),
+                Some(&Principal::Direct),
+                &json!({"params":selector}),
+                |_| async { panic!("hub confirmation is disabled") },
+            )
+            .await,
+        );
+        assert_eq!(
+            f.shared
+                .store
+                .hub_read()
+                .unwrap()
+                .unwrap()
+                .choice
+                .fingerprint
+                .as_deref(),
+            fingerprint,
+        );
+        assert!(changes.has_changed().unwrap());
+        changes.borrow_and_update();
+    }
+    assert_eq!(
+        code(set_self_only_if_lone(&f).await),
+        "fed_hub_confirmation_required"
+    );
+    assert!(!changes.has_changed().unwrap());
+}
+
+#[tokio::test]
 async fn hub_repeated_self_skips_confirmation_and_does_not_write() {
     let f = InventoryFixture::new("hub-repeated-self", peer());
     let own = f.runtime.own_fingerprint();

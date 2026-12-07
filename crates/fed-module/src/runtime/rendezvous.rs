@@ -1069,6 +1069,12 @@ impl RegistryScopeFacts {
 }
 
 impl RendezvousRuntime {
+    pub(crate) fn access_settings(&self) -> crate::settings::AccessSettings {
+        self.shared
+            .live_settings()
+            .map_or_else(crate::settings::AccessSettings::default, |live| live.access)
+    }
+
     pub fn remote_pairing(&self) -> Arc<crate::remote_pair_runtime::RemotePairHub> {
         self.router.remote_pairing()
     }

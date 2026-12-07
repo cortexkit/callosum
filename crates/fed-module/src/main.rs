@@ -1809,6 +1809,20 @@ impl ModuleHandler for FedModuleHandler {
             }
         };
         let operation = request.method.clone();
+        let app_route = self
+            .state
+            .batch_app_routes
+            .lock()
+            .unwrap()
+            .get(&(route.channel, route.epoch))
+            .cloned();
+        let allow_widening = self
+            .state
+            .settings
+            .as_ref()
+            .map_or_else(Default::default, |settings| settings.active.access())
+            .access_changes_from
+            .allows_widening(app_route.is_some());
         let outcome = match request.method.as_str() {
             HUB_READ_OPERATION | HUB_WATCH_OPERATION => {
                 let runtime = self
@@ -1884,8 +1898,15 @@ impl ModuleHandler for FedModuleHandler {
                         }
                     );
                 };
-                fed_module::sharing::handle(runtime, caller.as_ref(), &request.value, handle, &ctx)
-                    .await
+                fed_module::sharing::handle(
+                    runtime,
+                    caller.as_ref(),
+                    &request.value,
+                    allow_widening,
+                    handle,
+                    &ctx,
+                )
+                .await
             }
             trust_management::SET_CLASS
             | trust_management::SET_PROFILE
@@ -1904,6 +1925,7 @@ impl ModuleHandler for FedModuleHandler {
                             key,
                             caller.as_ref(),
                             &request.value,
+                            allow_widening,
                             handle,
                             &ctx,
                         )
@@ -1925,7 +1947,13 @@ impl ModuleHandler for FedModuleHandler {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .clone();
-                device_access::handle_value(runtime.as_ref(), caller.as_ref(), &request.value).await
+                device_access::handle_value(
+                    runtime.as_ref(),
+                    caller.as_ref(),
+                    &request.value,
+                    allow_widening,
+                )
+                .await
             }
             device_access::WATCH => {
                 let runtime = self
@@ -1980,6 +2008,9 @@ impl ModuleHandler for FedModuleHandler {
                 let route = ctx.route_handle();
                 if let Err(refusal) = fed_module::pairing_qr::authorize(caller.as_ref()) {
                     finish!(operation.clone(), refusal);
+                }
+                if request.method != PAIRING_QR_WATCH_OPERATION && !allow_widening {
+                    finish!(operation.clone(), fed_module::settings::app_only_refusal());
                 }
                 let Some(pairing) = self.state.pairing_qr.get() else {
                     finish!(
@@ -2102,6 +2133,14 @@ impl ModuleHandler for FedModuleHandler {
                 .await
             }
             PAIRING_COMPUTER_OPEN_OPERATION => {
+                if let Err(refusal) =
+                    computer_pairing::authorize(caller.as_ref(), PAIRING_COMPUTER_OPEN_OPERATION)
+                {
+                    finish!(operation.clone(), refusal);
+                }
+                if !allow_widening {
+                    finish!(operation.clone(), fed_module::settings::app_only_refusal());
+                }
                 computer_pairing::open(
                     self.state.local_pairing.get(),
                     self.state.cpair.get(),
@@ -2131,6 +2170,9 @@ impl ModuleHandler for FedModuleHandler {
                     computer_pairing::authorize(caller.as_ref(), PAIRING_COMPUTER_CONFIRM_OPERATION)
                 {
                     finish!(operation.clone(), refusal);
+                }
+                if request.value["params"]["match"].as_bool() == Some(true) && !allow_widening {
+                    finish!(operation.clone(), fed_module::settings::app_only_refusal());
                 }
                 let Some(handle) = self.state.module_handle.get() else {
                     finish!(
@@ -2162,13 +2204,6 @@ impl ModuleHandler for FedModuleHandler {
             | fed_module::remote_pairing_batch::OFFER_WATCH
             | fed_module::remote_pairing_batch::OFFER_ACCEPT
             | fed_module::remote_pairing_batch::OFFER_REPORT => {
-                let app_route = self
-                    .state
-                    .batch_app_routes
-                    .lock()
-                    .unwrap()
-                    .get(&(route.channel, route.epoch))
-                    .cloned();
                 let hub =
                     self.state.peer_keys.lock().ok().and_then(|runtime| {
                         runtime.as_ref().map(|runtime| runtime.remote_pairing())
@@ -2199,6 +2234,7 @@ impl ModuleHandler for FedModuleHandler {
                     hub.as_ref(),
                     caller.as_ref(),
                     &request.value,
+                    allow_widening,
                     self.state.module_handle.get(),
                     &ctx,
                 )
@@ -4032,8 +4068,15 @@ mod tests {
         let root = temp_dir("local-management-log");
         let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
         let incarnation = store.incarnation().to_string();
+        let flags = fed_module::settings::DeveloperFlags::default();
+        let settings = Arc::new(ModuleSettings {
+            module_id: "callosum".into(),
+            user_file: root.join("callosum.jsonc"),
+            flags,
+            active: fed_module::settings::ActiveSettings::new(flags),
+        });
         let state = Arc::new(FedModuleHandlerState {
-            settings: None,
+            settings: Some(Arc::clone(&settings)),
             imported_settings: std::sync::OnceLock::new(),
             legacy_import_notices: std::sync::OnceLock::new(),
             startup_stage: std::sync::Mutex::new(None),
@@ -4099,6 +4142,10 @@ mod tests {
         let direct = module
             .bind_route(bind_request(8, 3, Some(subc_protocol::Principal::Direct)))
             .await;
+        let mut app_request = bind_request(10, 3, Some(subc_protocol::Principal::Direct));
+        app_request.peer.operator_app =
+            Some(subc_protocol::peer::OperatorApp::new("alfonso-desktop", 42));
+        let app = module.bind_route(app_request).await;
         let prefrontal = module
             .bind_route(bind_request(
                 9,
@@ -4119,7 +4166,7 @@ mod tests {
                 "params": { "incarnation": incarnation, "seq": shadow_seq },
             })
         };
-        let calls = vec![
+        let mut calls = vec![
             (
                 anonymous,
                 json!({"method": "callosum.no_such_op", "params": {"probe": shadow_param}}),
@@ -4166,7 +4213,7 @@ mod tests {
                 "fed_not_authorized",
             ),
         ];
-        let expected = vec![
+        let mut expected = vec![
             ("callosum.no_such_op", "none", "fed_bad_request"),
             (ACCOUNT_READ_OPERATION, "none", "not_enrolled"),
             (PUSH_SUBMIT_OPERATION, "none", "fed_not_authorized"),
@@ -4190,7 +4237,79 @@ mod tests {
                 "fed_not_authorized",
             ),
         ];
-        for (route, body, outcome) in calls {
+        let pairing = [
+            (PAIRING_QR_OPEN_OPERATION, json!({"class":"phone"})),
+            (
+                PAIRING_QR_CONFIRM_OPERATION,
+                json!({"window_id":1,"words":"word"}),
+            ),
+            (
+                PAIRING_COMPUTER_OPEN_OPERATION,
+                json!({"fingerprint":"42".repeat(16)}),
+            ),
+            (
+                PAIRING_COMPUTER_CONFIRM_OPERATION,
+                json!({"window_id":1,"match":true}),
+            ),
+        ];
+        // The rig has no pairing runtime, so fed_not_ready means the request
+        // reached pairing rather than being refused by the access setting.
+        let body = |method, params| json!({"method":method,"params":params});
+        calls.push((
+            direct,
+            body(pairing[0].0, pairing[0].1.clone()),
+            "fed_not_ready",
+        ));
+        expected.push((pairing[0].0, "direct", "fed_not_ready"));
+        let apply_app_only = calls.len();
+        for (method, params) in pairing {
+            calls.push((direct, body(method, params.clone()), "fed_app_only"));
+            calls.push((app, body(method, params), "fed_not_ready"));
+            expected.extend([
+                (method, "direct", "fed_app_only"),
+                (method, "direct", "fed_not_ready"),
+            ]);
+        }
+        calls.push((
+            direct,
+            body(
+                PAIRING_COMPUTER_CONFIRM_OPERATION,
+                json!({"window_id":1,"match":false}),
+            ),
+            "fed_not_ready",
+        ));
+        calls.push((
+            direct,
+            body(UNPAIR_OPERATION, json!({"fingerprint":"42".repeat(16)})),
+            "fed_not_ready",
+        ));
+        expected.extend([
+            (
+                PAIRING_COMPUTER_CONFIRM_OPERATION,
+                "direct",
+                "fed_not_ready",
+            ),
+            (UNPAIR_OPERATION, "direct", "fed_not_ready"),
+        ]);
+        for (index, (route, body, outcome)) in calls.into_iter().enumerate() {
+            if index == apply_app_only {
+                use subc_client_rs::config::{ConfigStatus, ConfigView};
+                // The stand-in starts after daemon setup; deliver the new
+                // view here while the same routes are still bound.
+                settings
+                    .active
+                    .apply(
+                        "callosum",
+                        ConfigView::new(
+                            1,
+                            json!({"devices":{"access_changes_from":"app_only"}}),
+                            Default::default(),
+                            vec![],
+                            ConfigStatus::Active,
+                        ),
+                    )
+                    .unwrap();
+            }
             let reply = round_trip(&mut module, route, body).await;
             if outcome == "response" {
                 assert!(

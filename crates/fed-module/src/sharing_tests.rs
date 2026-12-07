@@ -191,6 +191,7 @@ async fn sharing_set_refuses_an_external_repair_during_confirmation() {
         Some(f.runtime.clone()),
         Some(&Principal::Direct),
         &request,
+        true,
         |_| async {
             assert!(crate::store::roster_cli_compare_and_grant(
                 &path,
@@ -234,6 +235,7 @@ async fn sharing_prompt_keeps_the_fingerprint_and_access_count_with_a_long_label
         Some(f.runtime.clone()),
         Some(&Principal::Direct),
         &request(peer, true),
+        true,
         |summary| async move {
             assert!(summary.chars().count() <= 200, "{summary}");
             assert!(
@@ -261,13 +263,14 @@ async fn sharing_set_prompts_refuses_reapproves_and_disables_without_a_prompt() 
         Some(f.runtime.clone()),
         Some(&Principal::Direct),
         &request(peer, true),
+        true,
         |summary| async move {
             assert_eq!(
                 summary,
                 format!(
-                    "Allow \"phone\" ({}) on this computer: Use this computer's vault (6 operations)?",
-                    peer.fingerprint()
-                )
+                "Allow \"phone\" ({}) on this computer: Use this computer's vault (6 operations)?",
+                peer.fingerprint()
+            )
             );
             Err(OperatorConfirmError::OperationInvalid)
         },
@@ -277,7 +280,7 @@ async fn sharing_set_prompts_refuses_reapproves_and_disables_without_a_prompt() 
     assert!(f.shared.store.sharing_approvals(peer).unwrap().is_empty());
     for _ in 0..2 {
         assert!(
-            matches!(set_with(Some(f.runtime.clone()), Some(&Principal::Direct), &request(peer, true), |_| async { Ok(()) }).await, HandlerOutcome::Response(bytes) if bytes == b"{}")
+            matches!(set_with(Some(f.runtime.clone()), Some(&Principal::Direct), &request(peer, true), true, |_| async { Ok(()) }).await, HandlerOutcome::Response(bytes) if bytes == b"{}")
         );
     }
     assert_eq!(share(&f)["enabled"], true);
@@ -286,6 +289,7 @@ async fn sharing_set_prompts_refuses_reapproves_and_disables_without_a_prompt() 
             Some(f.runtime.clone()),
             Some(&Principal::Direct),
             &request(peer, false),
+            true,
             |_| async { panic!("off must not prompt") }
         )
         .await,
@@ -309,6 +313,7 @@ async fn sharing_set_counts_only_platform_absence_as_the_operator_act() {
         Some(f.runtime.clone()),
         Some(&Principal::Direct),
         &request(peer, true),
+        true,
         |_| async { Err(OperatorConfirmError::PresenceUnavailable) },
     )
     .await;
@@ -318,11 +323,63 @@ async fn sharing_set_counts_only_platform_absence_as_the_operator_act() {
         Some(f.runtime.clone()),
         Some(&Principal::Direct),
         &request(peer, true),
+        true,
         |_| async { Err(OperatorConfirmError::PresenceUnsupportedPlatform) },
     )
     .await;
     assert!(matches!(outcome, HandlerOutcome::Response(bytes) if bytes == b"{}"));
     assert_eq!(share(&f)["enabled"], true);
+}
+
+#[tokio::test]
+async fn sharing_live_settings_skip_prompt_but_preserve_switch_checks() {
+    let peer = PublicKey::from_hex(&"5a".repeat(32)).unwrap();
+    let f = setup(peer);
+    f.apply_settings(
+        json!({"devices":{"confirm_sharing_on":false,"access_changes_from":"app_only"}}),
+    );
+    let set = |enabled, from_app| {
+        let allowed = f
+            .settings
+            .access()
+            .access_changes_from
+            .allows_widening(from_app);
+        let request = request(peer, enabled);
+        let runtime = f.runtime.clone();
+        async move {
+            set_with(
+                Some(runtime),
+                Some(&Principal::Direct),
+                &request,
+                allowed,
+                |_| async {
+                    panic!("a route refusal, disabled prompt, or switch off must not prompt")
+                },
+            )
+            .await
+        }
+    };
+    assert_eq!(code(set(true, false).await), "fed_app_only");
+    assert!(f.shared.store.sharing_approvals(peer).unwrap().is_empty());
+    assert!(matches!(set(true, true).await, HandlerOutcome::Response(_)));
+    assert_eq!(share(&f)["enabled"], true);
+    assert!(matches!(
+        set(false, false).await,
+        HandlerOutcome::Response(_)
+    ));
+    assert_eq!(share(&f)["enabled"], false);
+
+    let mut invalid = request(peer, true);
+    invalid["params"]["share"] = json!("missing");
+    let refusal = set_with(
+        Some(f.runtime.clone()),
+        Some(&Principal::Direct),
+        &invalid,
+        true,
+        |_| async { panic!("an undeclared share must not prompt") },
+    )
+    .await;
+    assert_eq!(code(refusal), "fed_bad_request");
 }
 
 #[tokio::test]
@@ -337,9 +394,13 @@ async fn sharing_set_authorizes_before_access_and_has_typed_refusals() {
     ] {
         assert_eq!(
             code(
-                set_with(None, caller.as_ref(), &request(peer, true), |_| async {
-                    panic!("unauthorized")
-                })
+                set_with(
+                    None,
+                    caller.as_ref(),
+                    &request(peer, true),
+                    true,
+                    |_| async { panic!("unauthorized") }
+                )
                 .await
             ),
             "fed_not_authorized"
@@ -352,6 +413,7 @@ async fn sharing_set_authorizes_before_access_and_has_typed_refusals() {
                 Some(f.runtime.clone()),
                 Some(&Principal::Direct),
                 &request(unknown, true),
+                true,
                 |_| async { panic!("unknown peer") }
             )
             .await
@@ -366,6 +428,7 @@ async fn sharing_set_authorizes_before_access_and_has_typed_refusals() {
                 Some(f.runtime.clone()),
                 Some(&Principal::Direct),
                 &bad,
+                true,
                 |_| async { panic!("unknown share") }
             )
             .await
@@ -381,6 +444,7 @@ async fn sharing_set_authorizes_before_access_and_has_typed_refusals() {
                 Some(f.runtime.clone()),
                 Some(&Principal::Direct),
                 &request(peer, true),
+                true,
                 |_| async { panic!("wrong class") }
             )
             .await
@@ -397,6 +461,7 @@ async fn sharing_backoff_and_declaration_races_leave_approval_unchanged() {
         Some(f.runtime.clone()),
         Some(&Principal::Direct),
         &request(peer, true),
+        true,
         |_| async {
             Err(OperatorConfirmError::Backoff {
                 retry_after_ms: Some(123),
@@ -496,6 +561,7 @@ async fn vault_default_follows_added_operations_but_other_shares_hold_for_review
                 Some(f.runtime.clone()),
                 Some(&Principal::Direct),
                 &value,
+                true,
                 |_| async { Ok(()) }
             )
             .await,
@@ -597,6 +663,7 @@ async fn sharing_unpair_and_retirement_journal_remove_approvals_from_old_backups
             Some(f.runtime.clone()),
             Some(&Principal::Direct),
             &request(peer, true),
+            true,
             |_| async { Ok(()) }
         )
         .await,
@@ -663,6 +730,7 @@ async fn sharing_sends_an_enrollment_kind_operator_confirm_over_the_daemon_route
                 Some(self.runtime.clone()),
                 Some(&Principal::Direct),
                 &serde_json::from_slice(&body).unwrap(),
+                true,
                 &self.handle,
                 &ctx,
             )
@@ -729,6 +797,7 @@ async fn sharing_changes_emit_a_fresh_devices_watch_notice() {
                             Some(runtime),
                             Some(&Principal::Direct),
                             &request(peer, true),
+                            true,
                             |_| async { Ok(()) }
                         )
                         .await,

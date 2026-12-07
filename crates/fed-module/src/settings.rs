@@ -73,6 +73,9 @@ pub fn document() -> Value {
                 "change_records_keep_hours": integer("Hours to keep change records", "How many hours per device to keep settled change records before pruning.", 24, 0, 8_760, "live"),
                 "change_records_max": integer("Maximum change records", "Maximum number of change records retained per device.", 4096, 1, 1_000_000, "live"),
                 "change_records_max_mb": integer("Maximum change-record storage", "Maximum change-record storage per device in megabytes (1,048,576 bytes each).", 256, 1, 65_536, "live"),
+                "confirm_sharing_on": leaf(json!({"type":"boolean", "default":true, "x-ck-bound":"raise_only", "x-ck-ordering":[false, true]}), "Confirm turning on sharing", "Ask for this computer's approval when turning on a sharing switch.", "live"),
+                "confirm_hub_change": leaf(json!({"type":"boolean", "default":true, "x-ck-bound":"raise_only", "x-ck-ordering":[false, true]}), "Confirm message hub changes", "Ask for this computer's approval when choosing or clearing the message hub.", "live"),
+                "access_changes_from": leaf(json!({"type":"string", "enum":["computer", "app_only"], "default":"computer", "x-ck-bound":"raise_only", "x-ck-ordering":["computer", "app_only"]}), "Allow device access changes from", "Choose whether device access can be granted from this computer or only from the Alfonso app.", "live"),
             })),
         }),
     );
@@ -219,6 +222,44 @@ pub struct LiveSettings {
     pub ledger_retention_grace_ms: u64,
     pub max_ledger_rows_per_peer: u64,
     pub max_ledger_bytes_per_peer: u64,
+    pub access: AccessSettings,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AccessChangesFrom {
+    #[default]
+    Computer,
+    AppOnly,
+}
+
+impl AccessChangesFrom {
+    pub fn allows_widening(self, from_app: bool) -> bool {
+        self == Self::Computer || from_app
+    }
+}
+
+pub fn app_only_refusal() -> subc_client_rs::HandlerOutcome {
+    crate::sharing::error(
+        "fed_app_only",
+        "This computer's settings allow this change only from the Alfonso app.",
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccessSettings {
+    pub confirm_sharing_on: bool,
+    pub confirm_hub_change: bool,
+    pub access_changes_from: AccessChangesFrom,
+}
+
+impl Default for AccessSettings {
+    fn default() -> Self {
+        Self {
+            confirm_sharing_on: true,
+            confirm_hub_change: true,
+            access_changes_from: AccessChangesFrom::Computer,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -323,6 +364,15 @@ impl Settings {
                 ledger_retention_grace_ms: number("devices", "change_records_keep_hours")? * HOUR,
                 max_ledger_rows_per_peer: number("devices", "change_records_max")?,
                 max_ledger_bytes_per_peer: number("devices", "change_records_max_mb")? * MB,
+                access: AccessSettings {
+                    confirm_sharing_on: boolean("devices", "confirm_sharing_on"),
+                    confirm_hub_change: boolean("devices", "confirm_hub_change"),
+                    access_changes_from: match string("devices", "access_changes_from") {
+                        "computer" => AccessChangesFrom::Computer,
+                        "app_only" => AccessChangesFrom::AppOnly,
+                        _ => unreachable!("validated access source"),
+                    },
+                },
             },
         };
         #[cfg(feature = "fault-hooks")]
@@ -552,6 +602,13 @@ impl ActiveSettings {
         })
     }
 
+    pub fn access(&self) -> AccessSettings {
+        self.active
+            .borrow()
+            .as_ref()
+            .map_or_else(AccessSettings::default, |settings| settings.live.access)
+    }
+
     pub fn apply(&self, module: &str, view: ConfigView) -> Result<(), Vec<String>> {
         if view.project_id.is_some() {
             return Err(vec![
@@ -648,7 +705,8 @@ mod tests {
                 "cloud":{"service_url":"wss://rdv.cortexkit.io/v1/ws","relay_url":"wss://rdv.cortexkit.io"},
                 "audit":{"keep_days":30,"max_records":500000},
                 "devices":{"calls_at_once":64,"live_watches":16,"max_message_mb":16,"call_time_limit_minutes":5,
-                    "reconnect_grace_seconds":90,"change_records_keep_hours":24,"change_records_max":4096,"change_records_max_mb":256}
+                    "reconnect_grace_seconds":90,"change_records_keep_hours":24,"change_records_max":4096,"change_records_max_mb":256,
+                    "confirm_sharing_on":true,"confirm_hub_change":true,"access_changes_from":"computer"}
             })
         );
         assert!(Settings::validate(
@@ -682,6 +740,39 @@ mod tests {
             vec![],
             ConfigStatus::Active,
         )
+    }
+
+    #[test]
+    fn settings_access_preferences_apply_to_existing_readers() {
+        let active = ActiveSettings::new(DeveloperFlags::default());
+        let reader = active.subscribe();
+        assert_eq!(active.access(), AccessSettings::default());
+        active
+            .apply(
+                MODULE,
+                view(json!({"devices": {
+                    "confirm_sharing_on": false,
+                    "confirm_hub_change": false,
+                    "access_changes_from": "app_only"
+                }})),
+            )
+            .unwrap();
+        let access = reader.borrow().as_ref().unwrap().live.access;
+        assert_eq!(access, active.access());
+        assert!(!access.confirm_sharing_on);
+        assert!(!access.confirm_hub_change);
+        assert!(!access.access_changes_from.allows_widening(false));
+        assert!(access.access_changes_from.allows_widening(true));
+        assert!(active
+            .apply(
+                MODULE,
+                view(json!({"devices":{"access_changes_from":"cli"}}))
+            )
+            .is_err());
+        assert_eq!(active.access(), access);
+        active.apply(MODULE, view(json!({}))).unwrap();
+        assert_eq!(active.access(), AccessSettings::default());
+        assert!(active.access().access_changes_from.allows_widening(false));
     }
 
     #[test]

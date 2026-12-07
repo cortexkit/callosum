@@ -66,6 +66,7 @@ async fn call(
         f.local.public(),
         Some(&Principal::Direct),
         request,
+        true,
         confirm,
     )
     .await
@@ -176,6 +177,47 @@ async fn trust_management_grants_require_approval_and_leave_state_unchanged_on_f
 }
 
 #[tokio::test]
+async fn trust_management_app_only_gates_class_and_access_increases_but_not_removals() {
+    for (index, (request, _)) in requests().into_iter().enumerate() {
+        let f = fixture();
+        let before = snapshot(&f);
+        let denied = handle_with(
+            f.store.clone(),
+            f.local.public(),
+            Some(&Principal::Direct),
+            &request,
+            false,
+            |_| async { panic!("a route refusal must not prompt") },
+        )
+        .await;
+        assert_eq!(code(denied), "fed_app_only");
+        assert_eq!(snapshot(&f), before);
+        let accepted = call(&f, &request, |_| ready(Ok(()))).await;
+        assert!(matches!(accepted, HandlerOutcome::Response(_)));
+        let mut narrower = request;
+        match index {
+            0 => continue,
+            1 => narrower["params"]["group"] = json!("basic"),
+            2 => narrower["params"]["add"] = json!(false),
+            _ => unreachable!(),
+        }
+        let removed = handle_with(
+            f.store.clone(),
+            f.local.public(),
+            Some(&Principal::Direct),
+            &narrower,
+            false,
+            |_| async { panic!("a narrower grant must not prompt") },
+        )
+        .await;
+        assert!(
+            matches!(removed, HandlerOutcome::Response(_)),
+            "{removed:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn peer_profile_reply_reports_authoritative_noop_and_update() {
     let f = fixture();
     for (group, changed) in [("basic", false), ("expanded", true), ("expanded", false)] {
@@ -219,6 +261,7 @@ async fn trust_management_refuses_non_direct_callers() {
                 f.local.public(),
                 caller.as_ref(),
                 &request,
+                true,
                 |_| ready(Err(OperatorConfirmError::Declined)),
             )
             .await;

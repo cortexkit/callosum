@@ -1173,6 +1173,7 @@ async fn sharing_cases() -> Vec<Case> {
             Some(f.runtime.clone()),
             Some(&caller),
             &request,
+            true,
             |_| async move {
                 if approve {
                     Ok(())
@@ -1229,6 +1230,7 @@ async fn sharing_cases() -> Vec<Case> {
             Some(f.runtime.clone()),
             Some(&direct()),
             &request,
+            true,
             |_| async { Ok(()) },
         )
         .await;

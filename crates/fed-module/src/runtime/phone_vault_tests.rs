@@ -230,6 +230,7 @@ async fn pairing_without_permission_groups_release_phone_gets_fixed_vault_action
             Some(runtime),
             Some(&subc_protocol::Principal::Direct),
             &serde_json::json!({"method":method,"params":params}),
+            true,
         )
         .await;
         let subc_client_rs::HandlerOutcome::Response(body) = reply else {

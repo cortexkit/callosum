@@ -158,6 +158,7 @@ pub async fn handle(
     hub: Option<&Arc<RemotePairHub>>,
     caller: Option<&Principal>,
     value: &Value,
+    allow_widening: bool,
     handle: Option<&ModuleHandle>,
     ctx: &RequestCtx,
 ) -> HandlerOutcome {
@@ -166,6 +167,7 @@ pub async fn handle(
         hub,
         caller,
         value,
+        allow_widening,
         |summary| async move {
             let Some(handle) = handle else {
                 return Err(OperatorConfirmError::OperationInvalid);
@@ -182,6 +184,7 @@ pub(crate) async fn serve<F, Fut, E, EF>(
     hub: Option<&Arc<RemotePairHub>>,
     caller: Option<&Principal>,
     value: &Value,
+    allow_widening: bool,
     prompt: F,
     mut emit: E,
     ended: impl Future<Output = ()>,
@@ -390,6 +393,9 @@ where
                 app: params.app,
             };
             if (permission.phone && !expected.phone) || (permission.app && !expected.app) {
+                if !allow_widening {
+                    return crate::settings::app_only_refusal();
+                }
                 let summary = format!(
                     "May the computer with key {} confirm new {} for this computer?",
                     &params.fingerprint[..8],
@@ -423,6 +429,9 @@ where
                 Ok(params) if params.clear && fingerprint(&params.fingerprint) => params,
                 _ => return error("fed_bad_request"),
             };
+            if !allow_widening {
+                return crate::settings::app_only_refusal();
+            }
             let store = Arc::clone(&hub.store);
             let fingerprint = params.fingerprint.clone();
             let current = run_blocking("remote pairing vault hold snapshot", move || {

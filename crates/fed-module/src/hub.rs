@@ -280,6 +280,9 @@ where
             return crate::sharing::error("fed_target_unavailable", "could not read hub target")
         }
     };
+    if !runtime.access_settings().confirm_hub_change {
+        return runtime.hub_commit(target).await;
+    }
     let summary = if target.fingerprint.is_none() {
         "Stop using a hub for your computers?".into()
     } else {
