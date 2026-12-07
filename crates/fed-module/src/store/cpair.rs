@@ -25,6 +25,10 @@ use fed_core::cpair::{Role, CONFIRM_DEADLINE_MS, WINDOW_LIFETIME_MS};
 /// the sweep only catches a session that died without saying so.
 const SWEEP_SLACK_MS: u64 = 5_000;
 
+/// The `end_detail` of a granted window whose grant was withdrawn before
+/// this computer could use it (see [`FedStore::cpair_mark_grant_withdrawn`]).
+pub const GRANT_WITHDRAWN: &str = "grant_withdrawn";
+
 /// The states a window can be in. Only the first four are active; at most one
 /// active window exists at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -817,6 +821,37 @@ impl FedStore {
                 rusqlite::params![peer.to_hex(), id, generation, attempt],
             )
             .map(|changed| changed != 0)
+        })
+    }
+
+    /// The grant this attempt committed was withdrawn before this computer
+    /// could use it: the peer was unpaired, tombstoned or retired while its
+    /// admission was being published, and the peer was told the attempt
+    /// failed. The window stays `granted`, since the grant did commit, but
+    /// records [`GRANT_WITHDRAWN`] as how it ended, so its watchers report a
+    /// failure now and after a restart. Returns whether the window was this
+    /// attempt's grant.
+    pub fn cpair_mark_grant_withdrawn(
+        &self,
+        id: i64,
+        generation: i64,
+        attempt: &str,
+        now: u64,
+    ) -> Result<bool, StoreError> {
+        with_write_transaction(self, |tx| {
+            let Some(row) = cpair_window_conn(tx, id)?.filter(|row| {
+                row.state == CpairState::Granted
+                    && row.generation == generation
+                    && row.owner.as_deref() == Some(attempt)
+            }) else {
+                return Ok(false);
+            };
+            tx.execute(
+                "UPDATE cpair_windows SET end_detail = ?2 WHERE id = ?1",
+                rusqlite::params![id, GRANT_WITHDRAWN],
+            )?;
+            cpair_audit(tx, &row, GRANT_WITHDRAWN, Some(GRANT_WITHDRAWN), now)?;
+            Ok(true)
         })
     }
 }

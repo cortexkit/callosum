@@ -1312,6 +1312,36 @@ impl FedStore {
         Ok(ended)
     }
 
+    /// The window's grant committed, but the device was unpaired, tombstoned
+    /// or retired before its admission took effect, so the phone was told
+    /// the pairing was declined. Record the same end on the window: a
+    /// granted window becomes `declined`, with an audit row whose outcome is
+    /// `grant_withdrawn`. The row has no field for the reason; the audit row
+    /// and the log carry it. Returns whether the window changed.
+    pub fn qr_mark_grant_withdrawn(&self, id: i64, now: u64) -> Result<bool, StoreError> {
+        let changed = with_write_transaction(self, |tx| {
+            let Some(row) = window(tx, Some(id))?.filter(|row| row.state == "granted") else {
+                return Ok(false);
+            };
+            tx.execute(
+                "UPDATE qr_pairing_windows SET state = 'declined' WHERE id = ?1 AND state = 'granted'",
+                [id],
+            )?;
+            audit(
+                tx,
+                &row,
+                crate::store::GRANT_WITHDRAWN,
+                &typed_words_audit_hash(""),
+                now,
+            )?;
+            Ok(true)
+        })?;
+        if changed {
+            self.management_signals.qr_changed();
+        }
+        Ok(changed)
+    }
+
     /// The quarantined session's view of its window. It runs on the daemon's
     /// shared connection, so it takes the write lock only when a window is
     /// due to be retired or a lost account binding leaves account rows to

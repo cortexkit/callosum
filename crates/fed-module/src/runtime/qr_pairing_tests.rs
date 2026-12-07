@@ -1237,6 +1237,38 @@ async fn quarantine_missing_window_sends_expired_frame() {
     task.await.unwrap();
 }
 
+/// A grant whose device is no longer on the roster by the time its admission
+/// is published is withdrawn: the phone is told declined, and the window
+/// records the same, with an audit row naming the withdrawal.
+#[tokio::test]
+async fn quarantine_withdrawn_grant_declines_the_phone_and_the_window() {
+    let fixture = Fixture::new();
+    let id = fixture.open();
+    let (addr, shutdown, task, _) = fixture.listener(TrialLimits::default()).await;
+    let mut phone = Phone::dial(&fixture, addr).await;
+    fixture.pending(id).await;
+    // Granted with no roster row: as if the device was unpaired between the
+    // grant and the publication of its admission.
+    let conn = rusqlite::Connection::open(&fixture.path).unwrap();
+    conn.execute(
+        "UPDATE qr_pairing_windows SET state = 'granted' WHERE id = ?1",
+        [id],
+    )
+    .unwrap();
+    phone.result(&fed_core::pairing::declined_frame()).await;
+    shutdown.cancel();
+    task.await.unwrap();
+    assert_eq!(fixture.row(id).state, "declined");
+    let withdrawn: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM fed_audit WHERE tool = 'pair_qr' AND decision = 'grant_withdrawn'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(withdrawn, 1);
+}
+
 #[tokio::test]
 async fn window_trial_cap_holds_while_refusal_writes_are_deferred() {
     let fixture = Fixture::new();

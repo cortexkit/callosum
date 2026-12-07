@@ -1169,6 +1169,43 @@ async fn cpair_grant_publication_does_not_report_withdrawn_grant() {
     );
 }
 
+/// The peer is told a withdrawn grant failed, and this computer's watchers
+/// see the same failure, now and after a restart, not `paired`.
+#[tokio::test]
+async fn cpair_withdrawn_grant_is_reported_failed_to_local_watchers() {
+    let (a, b) = ordered_keys();
+    let key = a.public();
+    let computer = Computer::with_policy_watch(b, &[(key, "Computer A")], 0xbb, None, false).await;
+    let (id, mut peer) = scripted_dialer_with_code(&computer, &a).await;
+    let mut watch = computer.hub.watch(id).unwrap().unwrap();
+    confirm_scripted(&computer, id, &mut peer).await;
+    computer
+        .wait_window(id, |row| row.state == CpairState::Granted)
+        .await;
+    computer.store.roster_delete(key).unwrap();
+    assert_eq!(
+        recv_terminal(&mut peer).await,
+        CpairFrame::Bye(ByeCode::Failed)
+    );
+    let withdrawn = WatchState::Failed {
+        reason: "grant_withdrawn".into(),
+    };
+    let status = tokio::time::timeout(
+        Duration::from_secs(30),
+        watch.wait_for(WatchState::is_terminal),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .clone();
+    assert_eq!(status, withdrawn);
+    assert!(computer.roster(key).is_none());
+    // What a watcher sees once no session is live, as after a restart.
+    let row = computer.window(id);
+    assert_eq!(row.end_detail.as_deref(), Some("grant_withdrawn"));
+    assert_eq!(WatchState::from_window(&row), withdrawn);
+}
+
 /// Both computers, through their real listeners and the dial loop, reach
 /// the same code; both operators confirm; each rosters the other as a
 /// verified computer with the transcript's machine id, and stores the device

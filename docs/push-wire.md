@@ -2033,7 +2033,11 @@ or valid source IP is a store inconsistency: callosum logs an ERROR and emits
 `expired` instead of `claimed`, then ends the stream.
 Each foreign source is reported at most once per subscription. The only terminal
 notices are `granted`, `declined`, and `expired`; exactly one is emitted, then the
-subscription ends with StreamEnd. Readers must skip unknown `state` values.
+subscription ends with StreamEnd. A grant that is withdrawn before it takes
+effect (the device is unpaired or retired while its admission is being
+published) leaves the window `declined`, which is also what the phone is told.
+A watch that already reported `granted` is not corrected: subscribe to the watch
+again or read the device list. Readers must skip unknown `state` values.
 A late subscriber receives the state currently observable in
 the store, so rapid transitions between polls can be coalesced. Words, word
 hashes and PSKs are never notice fields. While a watch request remains open,
@@ -2249,10 +2253,12 @@ under §3.8 Strictness, including an equal nonce), `device_changed` (the grant
 was refused because the pinned coordinates changed or the device is no longer
 a live account device), `confirm_failed` (the operator prompt was refused,
 broke or timed out), `peer_failed` (the other computer's
-`fed_pairing_failed`, or the connection dropped mid-exchange) and
+`fed_pairing_failed`, or the connection dropped mid-exchange),
 `interrupted` (the window was owned or consumed when this computer restarted
 or shut down, or a local store write failed after the claim; nothing reopens
-it).
+it) and `grant_withdrawn` (the local grant committed, but the other computer
+was unpaired, tombstoned or retired before its admission took effect; the
+other computer is sent `fed_pairing_failed`).
 
 `callosum.pairing_computer_confirm` (mutate) takes `{"window_id": <integer>,
 "match": <boolean>}` and replies `{}`. It is valid only while the window shows

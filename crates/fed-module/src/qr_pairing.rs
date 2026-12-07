@@ -719,6 +719,14 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
             .await
             == crate::runtime::GrantPublication::Withdrawn
     {
+        // The device was unpaired or retired while its admission was being
+        // published. The phone is told declined; the window records the same.
+        tracing::warn!(target: "runtime",
+            "QR pairing window {}: the grant was withdrawn before it took effect; the phone is told declined",
+            pending.id,
+        );
+        let withdrawn = store.clone();
+        let _ = blocking(move || withdrawn.qr_mark_grant_withdrawn(pending.id, now_ms())).await;
         result = PairingResult::Declined;
     }
     if verified {

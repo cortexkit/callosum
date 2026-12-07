@@ -82,7 +82,7 @@ pub enum WatchState {
     /// `by` is `here` (deadline, cancel or replacement here) or `peer`.
     Expired { by: String },
     /// One of `commit_mismatch`, `protocol`, `device_changed`,
-    /// `confirm_failed`, `peer_failed`, `interrupted`.
+    /// `confirm_failed`, `peer_failed`, `interrupted`, `grant_withdrawn`.
     Failed { reason: String },
 }
 
@@ -120,6 +120,13 @@ impl WatchState {
         match row.state {
             CpairState::Open => Self::WaitingForDevice,
             CpairState::Held | CpairState::Owned | CpairState::Consumed => Self::Connecting,
+            CpairState::Granted
+                if row.end_detail.as_deref() == Some(crate::store::GRANT_WITHDRAWN) =>
+            {
+                Self::Failed {
+                    reason: crate::store::GRANT_WITHDRAWN.into(),
+                }
+            }
             CpairState::Granted => Self::Paired {
                 name: display_name(row),
                 confirmed_with: row.end_detail.clone().unwrap_or_else(|| "prompt".into()),
@@ -1667,9 +1674,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
             .await
             == crate::runtime::GrantPublication::Withdrawn
         {
-            return self
-                .end(Some(ByeCode::Failed), CpairState::Failed, "grant_withdrawn")
-                .await;
+            return self.grant_withdrawn().await;
         }
         tracing::info!(target: "runtime",
             "computer pairing window {}: {} paired as a computer", self.id, display_name(&self.window));
@@ -1701,6 +1706,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                 }
             }
         }
+    }
+
+    /// The grant committed, but the peer was unpaired, tombstoned or retired
+    /// before its admission was published. The window is already granted, so
+    /// [`Self::end`] could not record this end: mark the granted window
+    /// instead, show the failure to watchers even if that write fails, and
+    /// tell the peer the attempt failed.
+    async fn grant_withdrawn(&mut self) {
+        let (id, generation, attempt) = (self.id, self.window.generation, self.attempt.clone());
+        self.blocking(move |store| {
+            store.cpair_mark_grant_withdrawn(id, generation, &attempt, now_ms())
+        })
+        .await;
+        tracing::warn!(target: "runtime",
+            "computer pairing window {}: the grant was withdrawn before it took effect; the attempt failed", self.id);
+        self.hub.settle_terminal(
+            self.id,
+            None,
+            WatchState::Failed {
+                reason: crate::store::GRANT_WITHDRAWN.into(),
+            },
+        );
+        self.send(CpairFrame::Bye(ByeCode::Failed)).await;
     }
 
     /// Once the blocking grant runs, wait for its result. The transaction
