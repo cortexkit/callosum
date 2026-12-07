@@ -151,7 +151,22 @@ pub enum PairingFailure {
 }
 
 /// Observable state of one ceremony. Only `Granted` means a pin is durable.
+///
+/// The terminal states are `Granted`, `NotGranted`, `ResultNotReceived` and
+/// `Cancelled`; the others are progress. Which terminal state applies turns
+/// on the device's own match: before the device recorded its match for this
+/// attempt the target cannot have granted it, so a failure is `NotGranted`
+/// and a stop is `Cancelled`. After the match was recorded, an explicit
+/// refusal from the target (`not_granted` or a `bye`) is still `NotGranted`
+/// and deletes the receipt, and so is a grant the device itself refused to
+/// pin (see `NotGranted`). Any other ending (a lost connection, the
+/// deadline, an unusable result, a pin that could not be written, or a
+/// cancel or engine stop) is `ResultNotReceived`: the receipt is kept and
+/// [`RemotePairing::status`] can ask the target what happened.
+///
+/// New states may be added in later versions.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PairingState {
     /// Waiting for the target to open a window and authenticate a carrier.
     Connecting,
@@ -161,7 +176,11 @@ pub enum PairingState {
     AwaitingGrant,
     /// The matched grant was durably committed.
     Granted,
-    /// The ceremony ended without a pin.
+    /// The ceremony ended without a pin and with nothing left to check: the
+    /// device had not recorded its match (so the target cannot have granted
+    /// it), or the target refused it explicitly. Also used when the device
+    /// itself refused to pin a grant (`NotAdmitted`: the target was removed
+    /// or a newer start replaced this one).
     NotGranted {
         /// The reason known to the device.
         reason: PairingFailure,
@@ -169,7 +188,18 @@ pub enum PairingState {
         /// hourly-limit hint sent separately to the confirmer.
         retry_after: Option<RetryAfter>,
     },
-    /// The caller cancelled, dropped the handle or stopped the engine.
+    /// The device recorded its match, but did not receive and pin a grant.
+    /// The target may have granted. The receipt is kept, so offer Check
+    /// status ([`RemotePairing::status`] with this handle's
+    /// [`PairingHandle::attempt_ref`]) rather than showing "not paired".
+    ResultNotReceived {
+        /// Why the result was not received. `None` means the caller
+        /// cancelled, dropped the handle or stopped the engine after the
+        /// match.
+        reason: Option<PairingFailure>,
+    },
+    /// The caller cancelled, dropped the handle or stopped the engine before
+    /// the device recorded its match.
     Cancelled,
 }
 
@@ -287,7 +317,7 @@ impl<S: RemotePairingStore> RemotePairing<S> {
                 }
                 active.ready.store(true, Ordering::Release);
                 let _ = started.send(Ok(()));
-                let (state, _) = task.drive(&active, target, received, None).await;
+                let state = task.drive(&active, target, received, None).await;
                 drop(guard);
                 active.states.send_replace(state);
             })

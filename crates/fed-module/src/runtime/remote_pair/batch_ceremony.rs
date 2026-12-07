@@ -158,6 +158,8 @@ impl RemotePairHub {
                 }
             }
         };
+        // A cancel while the open waits for the target's queue keeps it from
+        // going out: no window is opened and no hourly open spent on it.
         let sent = Self::send_under_owner(
             batch,
             &control,
@@ -166,6 +168,7 @@ impl RemotePairHub {
                 device_key: *batch.device_key.as_bytes(),
                 class: batch.class,
             },
+            Some(&batch.stopping),
         )
         .await;
         let mut state = batch.progress.lock().await;
@@ -178,9 +181,12 @@ impl RemotePairHub {
                     && c.lease.is_some()
                     && c.state == TargetState::Waiting
             }) {
+                // A batch cancelled while the open waited for the queue ends
+                // the child as cancelled before open, like `end_unconfirmed`.
+                let cancelled = child.cancel_pending;
                 child.finish(
                     TargetState::Skipped,
-                    Some(if batch.owner.ended().is_cancelled() {
+                    Some(if cancelled || batch.owner.ended().is_cancelled() {
                         TargetCode::Expired
                     } else {
                         TargetCode::TargetUnavailable
@@ -191,20 +197,26 @@ impl RemotePairHub {
         batch.settle(&mut state);
     }
 
+    /// Send `frame` to the target while the batch's owner and the target's
+    /// session last. With `stop`, a cancellation of that token while the
+    /// frame waits for the queue also keeps it from being sent.
     async fn send_under_owner(
         batch: &Batch,
         control: &Control,
         deadline: Instant,
         frame: Frame,
+        stop: Option<&CancellationToken>,
     ) -> bool {
         let ended = batch.owner.ended();
+        let stopped = || stop.is_some_and(CancellationToken::is_cancelled);
         tokio::select! {
             biased;
             () = ended.cancelled() => false,
             () = control.ended.cancelled() => false,
+            () = async { match stop { Some(stop) => stop.cancelled().await, None => std::future::pending().await } } => false,
             result = tokio::time::timeout_at(deadline.min(Instant::now() + Duration::from_secs(3)), control.handle.reserve_send()) => {
                 let Ok(Ok(permit)) = result else { return false };
-                !ended.is_cancelled() && !control.ended.is_cancelled() && Instant::now() < deadline
+                !ended.is_cancelled() && !control.ended.is_cancelled() && !stopped() && Instant::now() < deadline
                     && permit.send(OutboundFrame { header_json: frame.header().into_bytes(), body: Vec::new() }).is_ok()
             }
         }
@@ -291,7 +303,6 @@ impl RemotePairHub {
                     }
                     _ => return,
                 }
-                child.cancel_pending = false;
                 child.finish(TargetState::Skipped, Some(TargetCode::Expired));
             } else {
                 match frame {
@@ -409,6 +420,10 @@ impl RemotePairHub {
                     attempt: proof,
                     decision: Decision::Confirm,
                 },
+                // A matching child is confirmed under the batch's consent; a
+                // later cancel leaves it to finish (fed-wire: only
+                // unconfirmed children end).
+                None,
             )
             .await;
         let mut cancel = false;
@@ -425,7 +440,13 @@ impl RemotePairHub {
             if sent {
                 child.record_match(proof.window, report);
             } else if !owner_live {
-                // As before: the owner's loss ends the batch elsewhere.
+                // The owner's loss ends the batch elsewhere. A check that
+                // failed while the owner is still there (a store read
+                // error, say) must not leave the child to expire with both
+                // hashes in hand: `monitor_batch` compares again shortly.
+                if !batch.owner.ended().is_cancelled() {
+                    child.compare_retry = Some(Instant::now() + COMPARE_RETRY);
+                }
             } else if !matched {
                 self.batch_alert(
                     batch.id,
@@ -494,7 +515,6 @@ impl Child {
             self.finish(TargetState::Expired, Some(TargetCode::Expired));
             cancel.then(|| (self.control.clone(), window))
         } else {
-            self.cancel_pending = false;
             self.finish(
                 TargetState::Skipped,
                 Some(if cancel {
@@ -519,6 +539,7 @@ impl Batch {
         }
         state.exiting = outcome;
         self.prompt_ended.cancel();
+        self.stopping.cancel();
         for child in &mut state.children {
             match child.state {
                 TargetState::Waiting if child.lease.is_some() => {
@@ -559,10 +580,12 @@ impl RemotePairHub {
                     BatchState::Pairing => state
                         .children
                         .iter()
-                        .filter_map(|child| child.deadline)
+                        .flat_map(|child| [child.deadline, child.compare_retry])
+                        .flatten()
                         .min(),
                 }
             };
+            let mut retries = Vec::new();
             let cancels = tokio::select! {
                 biased;
                 () = config.shutdown.cancelled() => return,
@@ -590,6 +613,12 @@ impl RemotePairHub {
                                 .filter(|child| child.deadline.is_some_and(|deadline| now >= deadline))
                                 .filter_map(|child| child.lost(true))
                                 .collect();
+                            for child in &mut state.children {
+                                if child.compare_retry.is_some_and(|at| now >= at) {
+                                    child.compare_retry = None;
+                                    retries.push(*child.control.key.as_bytes());
+                                }
+                            }
                             batch.settle(&mut state);
                             cancels
                         },
@@ -599,6 +628,9 @@ impl RemotePairHub {
                 result = updates.changed() => if result.is_err() { return; } else { Vec::new() },
             };
             send_cancels(cancels).await;
+            for key in retries {
+                self.compare(&batch, key).await;
+            }
         }
         tokio::select! {
             () = config.shutdown.cancelled() => {},

@@ -51,6 +51,8 @@ pub(crate) struct Control {
     pub ambiguous_open: Arc<std::sync::atomic::AtomicBool>,
     pub last_opened: Arc<std::sync::atomic::AtomicU64>,
     pub batch_device: Option<(Class, bool)>,
+    /// Asks the ordinary session to rotate, when its driver supplied one.
+    pub rotate: Option<fed_core::session::RekeyTrigger>,
 }
 
 impl Control {
@@ -60,6 +62,20 @@ impl Control {
     ) {
         let ended = self.ended.clone();
         driver.observe_retirement(move || ended.cancel());
+    }
+
+    /// Stop opening on this session after an open whose answer may still
+    /// arrive: a refusal carries no window id, so it could be taken for the
+    /// answer to the next open. The session is asked to rotate, so the
+    /// quarantine lasts only until the next session rather than for as long
+    /// as this one stays up.
+    pub(crate) fn quarantine(&self) {
+        use std::sync::atomic::Ordering;
+        if !self.ambiguous_open.swap(true, Ordering::AcqRel) {
+            if let Some(rotate) = &self.rotate {
+                rotate.request();
+            }
+        }
     }
     async fn send(&self, frame: Frame) -> bool {
         if self.ended.is_cancelled() {
@@ -184,6 +200,35 @@ impl TargetWindow {
         }
         self.terminal_sent.store(true, Ordering::Release);
     }
+    /// Queue `remote_pair_opened`, the open's only answer, for the confirming
+    /// computer. A confirmer that never gets an answer stops opening on that
+    /// session, so a full queue is retried, as for the terminal frames, while
+    /// the session and the window last.
+    async fn deliver_opened(&self, shutdown: &CancellationToken) -> Result<(), EndFailure> {
+        loop {
+            if self.control.ended.is_cancelled()
+                || self.control.handle.is_closed()
+                || shutdown.is_cancelled()
+                || self.cancel.is_cancelled()
+            {
+                return Err(EndFailure::SESSION_LOST);
+            }
+            if Instant::now() >= self.deadline {
+                return Err(RefusalCode::Expired.into());
+            }
+            if self.control.send(Frame::Opened(self.row.wire)).await {
+                self.opened.cancel();
+                return Ok(());
+            }
+            tokio::select! {
+                () = self.control.ended.cancelled() => {}
+                () = shutdown.cancelled() => {}
+                () = self.cancel.cancelled() => {}
+                () = tokio::time::sleep(TERMINAL_RETRY) => {}
+            }
+        }
+    }
+
     fn admit_leg(self: &Arc<Self>, mode: wire::Mode) -> (Option<ceremony::LegGuard>, bool) {
         if self.cancel.is_cancelled()
             || self.control.ended.is_cancelled()
@@ -427,7 +472,7 @@ impl RemotePairHub {
                     controls.remove(&retired.key);
                 }
             }
-            hub.confirmer.lost(&retired);
+            hub.confirmer.lost(&retired, RefusalCode::TargetUnavailable);
             hub.batch_control_lost(&retired).await;
         }) {
             controls.remove(&control.key);
@@ -497,7 +542,13 @@ impl RemotePairHub {
                 } else if matches!(frame, Frame::Code { .. })
                     && !self.current_computer(control).await
                 {
-                    self.confirmer.lost(control);
+                    // The target that sent this code is no longer this
+                    // computer's current computer pairing, so no answer can
+                    // follow. Cancel the opened window so the target and the
+                    // device stop waiting for one.
+                    if let Some(window) = self.confirmer.lost(control, RefusalCode::NotPaired) {
+                        control.send(Frame::Cancel(window)).await;
+                    }
                 } else {
                     self.confirmer.control_frame(control, frame).await;
                 }
@@ -593,15 +644,18 @@ impl RemotePairHub {
             targets.insert(device, Arc::clone(&window));
             true
         });
-        if !added || !control.send(Frame::Opened(window.row.wire)).await {
+        if !added {
             self.end_target(&window, EndFailure::SESSION_LOST).await;
             return;
         }
-        window.opened.cancel();
         let hub = Arc::clone(self);
         let watched = Arc::clone(&window);
         let shutdown = config.shutdown.clone();
         if !self.spawn_tracked(async move {
+            if let Err(failure) = watched.deliver_opened(&shutdown).await {
+                hub.end_target(&watched, failure).await;
+                return;
+            }
             let failure = tokio::select! {
                 biased;
                 () = watched.control.ended.cancelled() => EndFailure::SESSION_LOST,

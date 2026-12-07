@@ -83,6 +83,8 @@ struct MemoryStore<const MACHINE_IDS: bool = true> {
     next_pair_consume_pause: Mutex<Option<CommitPause>>,
     next_pair_match_pause: Mutex<Option<CommitPause>>,
     next_pair_commit_pause: Mutex<Option<CommitPause>>,
+    /// Makes the next pin write fail with a backend error.
+    fail_next_pair_commit: std::sync::atomic::AtomicBool,
 }
 
 impl MemoryStore {
@@ -115,6 +117,7 @@ impl<const MACHINE_IDS: bool> MemoryStore<MACHINE_IDS> {
             next_pair_consume_pause: Mutex::default(),
             next_pair_match_pause: Mutex::default(),
             next_pair_commit_pause: Mutex::default(),
+            fail_next_pair_commit: Default::default(),
         })
     }
 

@@ -713,7 +713,7 @@ impl<S: RemotePairingStore + RegistryStore> Run<S> {
             updates,
             progress: self.progress.clone(),
         };
-        let (state, lost) = self
+        let state = self
             .context
             .drive(
                 &child.guard.active,
@@ -724,7 +724,7 @@ impl<S: RemotePairingStore + RegistryStore> Run<S> {
             .await;
         drop(child.guard);
         let local = match state {
-            _ if lost => BatchTargetState::ResultNotReceived,
+            PairingState::ResultNotReceived { .. } => BatchTargetState::ResultNotReceived,
             PairingState::Granted => BatchTargetState::Granted,
             PairingState::NotGranted {
                 reason: PairingFailure::Expired,

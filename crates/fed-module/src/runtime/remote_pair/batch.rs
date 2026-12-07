@@ -17,6 +17,8 @@ const RESULT_RETENTION: Duration = Duration::from_secs(600);
 const MAX_BATCHES: usize = 32;
 const PROMPT_LIFETIME: Duration = Duration::from_secs(290);
 const WINDOW_LIFETIME: Duration = Duration::from_secs(wire::WINDOW_LIFETIME_S);
+/// How soon a comparison held up by a failed owner check runs again.
+const COMPARE_RETRY: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub(crate) enum Owner {
@@ -134,6 +136,9 @@ struct Child {
     /// progress lock. The target may act on it before the match is
     /// recorded, so a loss or grant in that gap is treated as after a match.
     confirming: bool,
+    /// When to compare the two hashes again after the owner check failed
+    /// without the owner leaving.
+    compare_retry: Option<Instant>,
 }
 
 impl Child {
@@ -152,6 +157,7 @@ impl Child {
             verdict: None,
             refusal: None,
             confirming: false,
+            compare_retry: None,
         }
     }
 
@@ -159,9 +165,13 @@ impl Child {
         self.state = state;
         self.code = code;
         self.deadline = None;
+        // An ended child has nothing left to cancel. A flag left set here would
+        // keep the batch from ever ending (see `Batch::settle`).
+        self.cancel_pending = false;
+        self.compare_retry = None;
         if self.lease.is_some() && self.control.unanswered_open.load(Ordering::Acquire) {
             // A response without a window ID cannot safely answer the next open.
-            self.control.ambiguous_open.store(true, Ordering::Release);
+            self.control.quarantine();
         }
         self.lease.take();
     }
@@ -240,6 +250,10 @@ pub(crate) struct Batch {
     owner: Owner,
     progress: AsyncMutex<Progress>,
     pub(crate) prompt_ended: CancellationToken,
+    /// Cancelled once the batch stops opening targets: a cancel, the
+    /// device's loss or the end of the offer. An open still waiting for its
+    /// target's control queue is then not sent.
+    stopping: CancellationToken,
     started: Instant,
     local: watch::Sender<BatchWatchReply>,
     remote: watch::Sender<Option<OfferWatchReply>>,
@@ -545,6 +559,7 @@ impl RemotePairHub {
             reply,
             started: Instant::now(),
             prompt_ended: CancellationToken::new(),
+            stopping: CancellationToken::new(),
             progress: AsyncMutex::new(Progress {
                 children,
                 phase: BatchState::Confirming,

@@ -208,6 +208,7 @@ impl Rig {
             ambiguous_open: Arc::default(),
             last_opened: Arc::default(),
             batch_device,
+            rotate: Some(target_driver.rekey_trigger()),
         };
         control.observe_driver(&mut target_driver);
         Link {
@@ -907,13 +908,16 @@ async fn remote_pair_confirmer_expires_opened_windows_and_quarantines_unanswered
                 .control_frame(&link.control, Frame::Opened(window))
                 .await;
             assert_eq!(
-                rig.hub.open_confirmer(&peer, &device, Class::Phone).await,
-                Err("fed_pairing_busy")
-            );
-            assert_eq!(
                 *watch.borrow(),
                 notice,
                 "late open response never revives the expired attempt"
+            );
+            // The quarantined session retires for a rotation, and no open
+            // goes out on it in the meantime.
+            timeout(WAIT, link.control.ended.cancelled()).await.unwrap();
+            assert_eq!(
+                rig.hub.open_confirmer(&peer, &device, Class::Phone).await,
+                Err("fed_target_unavailable")
             );
         }
         rig.shutdown.cancel();
@@ -1959,4 +1963,275 @@ async fn remote_pair_status_granted_admits_first_ordinary_app_dial() {
     timeout(WAIT, ordinary_dial_after_app_grant(true))
         .await
         .unwrap();
+}
+
+/// Register the control, open an attempt on C and deliver T's `opened` and
+/// code for it.
+async fn open_with_code(rig: &Rig, link: &mut Link) -> (String, wire::Attempt) {
+    assert!(rig.hub.register(link.control.clone()));
+    let id = rig
+        .hub
+        .open_confirmer(
+            &rig.confirmer.public().fingerprint(),
+            &rig.device.public().fingerprint(),
+            Class::Phone,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        link.next().await,
+        FedHeader::RemotePairOpen { .. }
+    ));
+    let attempt = wire::Attempt {
+        window: wire::Window {
+            id: [9; 16],
+            generation: std::num::NonZeroU64::MIN,
+        },
+        transcript_hash: [4; 32],
+    };
+    rig.hub
+        .control_frame(&link.control, Frame::Opened(attempt.window))
+        .await;
+    rig.hub
+        .control_frame(
+            &link.control,
+            Frame::Code {
+                attempt,
+                code: wire::code(&attempt.transcript_hash),
+            },
+        )
+        .await;
+    (id, attempt)
+}
+
+/// The target grants only after the confirming computer's `confirm`. If the
+/// control session is lost after a confirm went out (a cancel may follow
+/// it), the target may already have granted and the confirmer does not know
+/// the outcome, so it must not say "declined". Without a confirm, cancelled
+/// or not, opened window or not, the target cannot have granted: the attempt
+/// ends `declined` with `fed_target_unavailable`.
+#[tokio::test]
+async fn remote_pair_confirmer_session_loss_is_result_unknown_only_after_a_confirm() {
+    for case in [
+        "confirmed",
+        "confirmed_then_cancelled",
+        "cancelling",
+        "cancelled_before_open",
+        "unanswered",
+    ] {
+        let rig = Rig::new();
+        let mut link = rig.control().await;
+        let id = if case == "cancelled_before_open" {
+            assert!(rig.hub.register(link.control.clone()));
+            let id = rig
+                .hub
+                .open_confirmer(
+                    &rig.confirmer.public().fingerprint(),
+                    &rig.device.public().fingerprint(),
+                    Class::Phone,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                link.next().await,
+                FedHeader::RemotePairOpen { .. }
+            ));
+            rig.hub.confirmer.cancel(&id).await.unwrap();
+            id
+        } else {
+            let (id, attempt) = open_with_code(&rig, &mut link).await;
+            if case.starts_with("confirmed") {
+                rig.hub
+                    .confirmer
+                    .send_answer(&rig.hub, &id, Decision::Confirm)
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(link.next().await, FedHeader::RemotePairConfirm { attempt: sent, decision: Decision::Confirm } if sent == attempt)
+                );
+            }
+            if case.ends_with("cancelled") || case == "cancelling" {
+                rig.hub.confirmer.cancel(&id).await.unwrap();
+                assert!(
+                    matches!(link.next().await, FedHeader::RemotePairCancel(window) if window == attempt.window)
+                );
+            }
+            id
+        };
+        let mut watch = rig.hub.confirmer.subscribe();
+        link.control.ended.cancel();
+        let terminal = timeout(
+            WAIT,
+            watch.wait_for(|value| {
+                !matches!(
+                    value["state"].as_str(),
+                    Some("open" | "code" | "cancelling")
+                )
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .clone();
+        assert_eq!(terminal["attempt_id"], id);
+        if case.starts_with("confirmed") {
+            assert_eq!(terminal["state"], "result_unknown", "{case}: {terminal}");
+            assert!(terminal.get("reason").is_none(), "{case}: {terminal}");
+        } else {
+            assert_eq!(terminal["state"], "declined", "{case}: {terminal}");
+            assert_eq!(
+                terminal["reason"], "fed_target_unavailable",
+                "{case}: {terminal}"
+            );
+        }
+        rig.shutdown.cancel();
+        assert!(rig.hub.drain(WAIT).await);
+    }
+}
+
+/// When C finds that T is no longer its current verified computer, the
+/// attempt ends with `fed_not_paired`. At the code, C also cancels the opened
+/// window, so T and the device stop waiting for an answer that cannot come;
+/// an answer the operator gave is sent to T as a decline instead.
+#[tokio::test]
+async fn remote_pair_confirmer_stale_pairing_reports_not_paired_and_ends_the_window() {
+    for at_code in [true, false] {
+        let rig = Rig::new();
+        let mut link = rig.control().await;
+        assert!(rig.hub.register(link.control.clone()));
+        let id = rig
+            .hub
+            .open_confirmer(
+                &rig.confirmer.public().fingerprint(),
+                &rig.device.public().fingerprint(),
+                Class::Phone,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            link.next().await,
+            FedHeader::RemotePairOpen { .. }
+        ));
+        let attempt = wire::Attempt {
+            window: wire::Window {
+                id: [9; 16],
+                generation: std::num::NonZeroU64::MIN,
+            },
+            transcript_hash: [4; 32],
+        };
+        let code = Frame::Code {
+            attempt,
+            code: wire::code(&attempt.transcript_hash),
+        };
+        rig.hub
+            .control_frame(&link.control, Frame::Opened(attempt.window))
+            .await;
+        if !at_code {
+            rig.hub.control_frame(&link.control, code.clone()).await;
+        }
+        // C paired with T again: the computer pairing generation moved on.
+        rig.db()
+            .execute(
+                "UPDATE roster SET ceremony_counter = ceremony_counter + 1 WHERE peer_pubkey_hex = ?1",
+                [rig.confirmer.public().to_hex()],
+            )
+            .unwrap();
+        let watch = rig.hub.confirmer.subscribe();
+        if at_code {
+            rig.hub.control_frame(&link.control, code).await;
+            assert!(
+                matches!(link.next().await, FedHeader::RemotePairCancel(window) if window == attempt.window)
+            );
+        } else {
+            assert_eq!(
+                rig.hub
+                    .confirmer
+                    .send_answer(&rig.hub, &id, Decision::Confirm)
+                    .await,
+                Err("fed_not_paired")
+            );
+            assert!(
+                matches!(link.next().await, FedHeader::RemotePairConfirm { attempt: sent, decision: Decision::Decline } if sent == attempt)
+            );
+        }
+        let terminal = watch.borrow().clone();
+        assert_eq!(terminal["attempt_id"], id);
+        assert_eq!(terminal["state"], "declined", "{terminal}");
+        assert_eq!(terminal["reason"], "fed_not_paired", "{terminal}");
+        rig.shutdown.cancel();
+        assert!(rig.hub.drain(WAIT).await);
+    }
+}
+
+/// `remote_pair_opened` is the open's only answer. A control queue that
+/// stays full past one send deadline, then drains while the session lives
+/// on, still delivers it.
+#[tokio::test]
+async fn remote_pair_target_retries_opened_until_queued() {
+    let rig = Rig::new();
+    let mut link = rig.control().await;
+    assert!(rig.hub.register(link.control.clone()));
+    let held = hold_queue(&link.control.handle);
+    assert!(!held.is_empty());
+    let hub = Arc::clone(&rig.hub);
+    let control = link.control.clone();
+    let device = rig.device.public();
+    let open = tokio::spawn(async move {
+        hub.control_frame(
+            &control,
+            Frame::Open {
+                device_key: *device.as_bytes(),
+                class: Class::Phone,
+            },
+        )
+        .await;
+    });
+    // Longer than one three-second send deadline.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    drop(held);
+    assert!(
+        matches!(link.next().await, FedHeader::RemotePairOpened(_)),
+        "the open must be answered once the queue drains"
+    );
+    timeout(WAIT, open).await.unwrap().unwrap();
+    rig.shutdown.cancel();
+    assert!(rig.hub.drain(WAIT).await);
+}
+
+/// An open left unanswered quarantines its control session. The confirmer
+/// asks that session to rotate, so the quarantine lasts until the next
+/// session instead of for as long as this one stays up.
+#[tokio::test]
+async fn remote_pair_confirmer_quarantine_requests_a_session_rotation() {
+    let rig = Rig::new();
+    let mut link = rig.control().await;
+    assert!(rig.hub.register(link.control.clone()));
+    let id = rig
+        .hub
+        .open_confirmer(
+            &rig.confirmer.public().fingerprint(),
+            &rig.device.public().fingerprint(),
+            Class::Phone,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        link.next().await,
+        FedHeader::RemotePairOpen { .. }
+    ));
+    let mut watch = rig.hub.confirmer.subscribe();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(wire::WINDOW_LIFETIME_S)).await;
+    let notice = timeout(WAIT, watch.wait_for(|value| value["state"] == "expired"))
+        .await
+        .unwrap()
+        .unwrap()
+        .clone();
+    tokio::time::resume();
+    assert_eq!(notice["attempt_id"], id);
+    timeout(WAIT, link.control.ended.cancelled())
+        .await
+        .expect("the quarantined session must retire for rotation");
+    rig.shutdown.cancel();
+    assert!(rig.hub.drain(WAIT).await);
 }
