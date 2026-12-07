@@ -1885,3 +1885,58 @@ async fn a_hold_release_waits_again_while_another_handshake_holds_the_window() {
 mod audit {
     include!("cpair_runtime_audit_tests.rs");
 }
+
+/// One computer pairing message 1 from `from` to `to`, through the
+/// listener's admission with `limits` and a QR window open on `to`.
+async fn admit_computer_pairing(
+    to: &Computer,
+    from: Arc<DeviceKeypair>,
+    limits: &crate::qr_pairing::TrialLimits,
+) -> Result<crate::qr_pairing::Accepted, crate::qr_pairing::AcceptError> {
+    let (mut dialer, mut acceptor) = tokio::io::duplex(4096);
+    let target = to.key();
+    let dial = tokio::spawn(async move {
+        let _ = fed_core::transport::initiate_computer_pairing(&mut dialer, from, target).await;
+    });
+    let outcome = crate::qr_pairing::accept_with_computer_pairing(
+        &mut acceptor,
+        &to.keypair,
+        &[],
+        Arc::clone(&to.store),
+        "192.0.2.7:4000".parse().unwrap(),
+        limits,
+        Some((&*to.hub, Instant::now())),
+        None,
+    )
+    .await;
+    drop(acceptor);
+    dial.await.unwrap();
+    outcome
+}
+
+fn open_qr_window(computer: &Computer) -> i64 {
+    crate::store::qr_cli_open_managed(
+        &computer.store_path,
+        &[7; 32],
+        "phone",
+        None,
+        None,
+        now_ms(),
+    )
+    .unwrap()
+}
+
+/// A message 1 that computer pairing accepts was never a guess at the open
+/// QR window's secret, so it leaves the QR window's trial budget as it was.
+#[tokio::test]
+async fn an_accepted_computer_pairing_leaves_the_qr_trial_budget() {
+    let (a, b) = pair().await;
+    let qr = open_qr_window(&b);
+    b.open(a.key());
+    let limits = crate::qr_pairing::TrialLimits::default();
+    let accepted = admit_computer_pairing(&b, Arc::clone(&a.keypair), &limits)
+        .await
+        .expect("computer pairing accepts the dialer");
+    assert!(accepted.cpair.is_some());
+    assert_eq!(limits.window_trials_for_test(qr), Some(0));
+}

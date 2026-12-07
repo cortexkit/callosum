@@ -234,6 +234,29 @@ impl TrialLimits {
         *used += 1;
         Some(previous)
     }
+
+    /// Hand back a trial [`Self::reserve_window_trial`] reserved for window
+    /// `id`, for a message that turned out not to be a QR attempt. A newer
+    /// window has its own budget, and the stored count still floors the
+    /// next reservation.
+    fn release_window_trial(&self, id: i64) {
+        let mut limits = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((window, used)) = limits.window.as_mut() {
+            if *window == id {
+                *used = used.saturating_sub(1);
+            }
+        }
+    }
+
+    /// The trials reserved against window `id` in this process, for tests.
+    #[cfg(test)]
+    pub(crate) fn window_trials_for_test(&self, id: i64) -> Option<i64> {
+        let limits = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+        limits
+            .window
+            .filter(|(window, _)| *window == id)
+            .map(|(_, used)| used)
+    }
     /// The limiter check a message 1 from `source` makes, recording a
     /// failed trial when `failed`.
     #[cfg(test)]
@@ -544,6 +567,13 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
             })
         }
         None => {
+            // A message that computer or remote pairing takes was never a
+            // guess at the QR secret: hand its QR trial back.
+            let release_trial = || {
+                if let (Some(row), Some(_)) = (window.as_ref(), previous_trials) {
+                    limits.release_window_trial(row.id);
+                }
+            };
             if let Some((hub, accepted_at)) = cpair {
                 // The limiters gate computer pairing too: a limited source
                 // runs the same trial and gets the same zero bytes.
@@ -557,6 +587,7 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
                 )
                 .await
                 {
+                    release_trial();
                     return Ok(Accepted {
                         noise,
                         pending: None,
@@ -579,6 +610,7 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
                     )
                     .await
                 {
+                    release_trial();
                     return Ok(Accepted {
                         noise,
                         pending: None,
