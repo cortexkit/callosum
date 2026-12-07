@@ -592,7 +592,7 @@ async fn vectors() -> Value {
         answer["params"]["revision"] = revision;
         cases.push(vector_case(id, &direct, answer, false, vec![pair.clone()]).await);
     }
-    json!({"version":"device-approval-ops-v1.4","clock_ms":NOW,"cases":cases})
+    json!({"version":"device-approval-ops-v1.5","clock_ms":NOW,"cases":cases})
 }
 
 async fn vector_case(
@@ -652,7 +652,7 @@ async fn vectors_match_production() {
     expected.push('\n');
     if std::env::var_os("UPDATE_DEVICE_APPROVAL_VECTORS").is_some() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/device-approval-ops-v1.4");
+            .join("../../test-vectors/device-approval-ops-v1.5");
         std::fs::write(root.join("cases.json"), &expected).unwrap();
         let mut sums = String::new();
         for name in ["README.md", "cases.json"] {
@@ -664,7 +664,7 @@ async fn vectors_match_production() {
     }
     assert_eq!(
         expected,
-        include_str!("../../../test-vectors/device-approval-ops-v1.4/cases.json")
+        include_str!("../../../test-vectors/device-approval-ops-v1.5/cases.json")
     );
     let cases = vectors().await;
     let cases = cases["cases"].as_array().unwrap();
@@ -733,11 +733,28 @@ async fn vectors_match_production() {
         .find(|c| c["id"] == "pair_fingerprint_mismatch_refuses_the_read")
         .unwrap();
     assert_eq!(mismatch["error"]["code"], "fed_target_unavailable");
+
+    // Answers a correct app can still get refused carry a reason; a malformed
+    // request (an approval without a code) carries none.
+    for (name, reason) in [
+        ("pair_approve_stale_revision", "card_changed"),
+        ("bad_code_nothing_sent", "code_mismatch"),
+        ("pair_bad_code_nothing_sent", "code_mismatch"),
+    ] {
+        let case = cases.iter().find(|c| c["id"] == name).unwrap();
+        assert_eq!(case["error"]["code"], "fed_bad_request", "{name}");
+        assert_eq!(case["error"]["detail"]["reason"], reason, "{name}");
+    }
+    assert!(approve_no_code["error"].get("detail").is_none());
 }
 #[test]
 fn vector_checksums() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors");
-    for version in ["device-approval-ops-v1", "device-approval-ops-v1.4"] {
+    for version in [
+        "device-approval-ops-v1",
+        "device-approval-ops-v1.4",
+        "device-approval-ops-v1.5",
+    ] {
         assert_vector_checksums(&root.join(version));
     }
 }

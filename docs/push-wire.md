@@ -1288,8 +1288,10 @@ Use the card's [canonical uppercase ULID](rdv-wire.md#36-approval-before-a-new-c
 as `id`.
 The optional `revision` is the value from the card the person answered. When
 present it must match the freshly fetched card, or the daemon returns
-`fed_bad_request` and asks the caller to refresh before any prompt or action
-proof. The CLI always sends it; older desktop clients can omit it.
+`fed_bad_request` with `detail.reason: "card_changed"` and asks the caller to
+refresh before any prompt or action proof. The CLI always sends it; older
+desktop clients can omit it. An answer naming a card that is no longer pending
+gets `fed_bad_request` with `detail.reason: "not_found"`.
 `code` is required for a join approve and for both removal decisions, and
 optional for a join cancel: the joins worth cancelling are the ones the person
 did not start, whose screen they cannot see, and cancel only refuses entry, so
@@ -1300,7 +1302,10 @@ the expected code from the full device keys independently of the card fields,
 and compares the typed code before any prompt, signature or network write. Code
 input may include CLI-style hyphens and surrounding whitespace. A missing code
 where one is required, a mistyped code, and a code given on a join cancel that
-does not match are all `fed_bad_request`; nothing is sent. Approval then calls
+does not match are all `fed_bad_request`; nothing is sent. A code that doesn't
+match carries `detail.reason: "code_mismatch"`; a missing or malformed code
+carries no reason. Apps decide on `detail.reason`, never on the message
+(`device-approval-ops-v1.5`). Approval then calls
 the daemon's `operator.confirm` with kind `enrollment` on the original route, with the summary `Let "<name>" (<platform>) join your
 account?` for a join and `Remove "<name>" (<platform>) from your account?` for a
 removal; name and platform pass through `display_safe`. On a platform where the
@@ -1333,7 +1338,9 @@ cancel it asks `Cancel the join request from "<name>" (<platform>)? [y/N] `
 and sends no code. For a removal it prints the card including its code and
 prompts `Retype the 12-digit code to remove "<name>": `. Initiating another
 device's removal uses a fresh human sign-in token file (see
-`callosum.device_remove` above). Published samples are in `test-vectors/device-approval-ops-v1/`.
+`callosum.device_remove` above). Published samples are in `test-vectors/device-approval-ops-v1/`;
+`device-approval-ops-v1.4` adds the card `revision`, and `device-approval-ops-v1.5`
+adds the refusal reasons.
 
 The regular `devices_read` and `devices_watch` remain local-only snapshots with
 no network I/O. They carry no `self.pending_approvals` member: approval notices

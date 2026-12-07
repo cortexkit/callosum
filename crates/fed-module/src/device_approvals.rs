@@ -17,6 +17,15 @@ fn error(code: &str, message: &str) -> HandlerOutcome {
         message: message.into(),
     }
 }
+/// A refusal of an answer that a correct app can still receive. Apps decide on
+/// `detail.reason`, because the code is the same as for a malformed request.
+fn answer_refused(reason: &str, message: &str) -> HandlerOutcome {
+    HandlerOutcome::ErrorWithDetail {
+        code: "fed_bad_request".into(),
+        message: message.into(),
+        detail: json!({ "reason": reason }),
+    }
+}
 fn response(value: Value) -> HandlerOutcome {
     HandlerOutcome::Response(serde_json::to_vec(&value).expect("approval reply"))
 }
@@ -337,8 +346,8 @@ where
         .into_iter()
         .find(|r| r.kind() == p.kind && r.id() == p.id)
     else {
-        return error(
-            "fed_bad_request",
+        return answer_refused(
+            "not_found",
             "pending approval not found; refresh device approvals",
         );
     };
@@ -346,8 +355,8 @@ where
         .as_deref()
         .is_some_and(|revision| revision != row.revision())
     {
-        return error(
-            "fed_bad_request",
+        return answer_refused(
+            "card_changed",
             "approval card changed; refresh device approvals",
         );
     }
@@ -357,7 +366,7 @@ where
     };
     if let Some(typed) = &code {
         if expected != *typed {
-            return error("fed_bad_request", "device approval code does not match");
+            return answer_refused("code_mismatch", "device approval code does not match");
         }
     }
     let card = match row.card() {
