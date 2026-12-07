@@ -1940,3 +1940,40 @@ async fn an_accepted_computer_pairing_leaves_the_qr_trial_budget() {
     assert!(accepted.cpair.is_some());
     assert_eq!(limits.window_trials_for_test(qr), Some(0));
 }
+
+/// An account computer that dials before its window is open has proved who
+/// it is: it is not counted as a failed trial, so it isn't locked out once
+/// the window opens, and the QR window's budget is untouched. A key that
+/// isn't an account device is still counted.
+#[tokio::test]
+async fn an_early_account_computer_is_not_a_failed_trial() {
+    let (a, b) = pair().await;
+    let qr = open_qr_window(&b);
+    let source: std::net::IpAddr = "192.0.2.7".parse().unwrap();
+    let limits = crate::qr_pairing::TrialLimits::default();
+    for _ in 0..8 {
+        let refused = admit_computer_pairing(&b, Arc::clone(&a.keypair), &limits).await;
+        assert!(matches!(
+            refused,
+            Err(crate::qr_pairing::AcceptError::Refused { counter: None })
+        ));
+    }
+    assert!(limits.allowed_for_test(source, false));
+    assert_eq!(limits.window_trials_for_test(qr), Some(0));
+    b.open(a.key());
+    let accepted = admit_computer_pairing(&b, Arc::clone(&a.keypair), &limits)
+        .await
+        .expect("the early computer is admitted once its window is open");
+    assert!(accepted.cpair.is_some());
+
+    let stranger = Arc::new(DeviceKeypair::generate().unwrap());
+    let limits = crate::qr_pairing::TrialLimits::default();
+    for _ in 0..6 {
+        let refused = admit_computer_pairing(&b, Arc::clone(&stranger), &limits).await;
+        assert!(matches!(
+            refused,
+            Err(crate::qr_pairing::AcceptError::Refused { .. })
+        ));
+    }
+    assert!(!limits.allowed_for_test(source, false));
+}

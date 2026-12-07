@@ -54,6 +54,7 @@ pub(crate) use pairing::{qr_cli_confirm_managed, qr_cli_open_managed};
 
 #[path = "store/cpair.rs"]
 mod cpair;
+pub(crate) use cpair::CpairHold;
 pub use cpair::{CpairGrantOutcome, CpairOpenRefusal, CpairState, CpairWindow, GRANT_WITHDRAWN};
 
 #[path = "store/remote_pair.rs"]

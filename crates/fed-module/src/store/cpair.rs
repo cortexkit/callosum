@@ -118,6 +118,19 @@ pub enum CpairOpenRefusal {
     NotAvailable,
 }
 
+/// How a computer pairing hold attempt ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CpairHold {
+    /// The window is held for this handshake.
+    Held(Box<CpairWindow>),
+    /// No hold, but the initiator is a live device of the signed account
+    /// list and not this computer: it dialed with no open window naming it,
+    /// or while another handshake held the window.
+    RefusedAccountDevice,
+    /// No hold, and the initiator isn't a live account device.
+    Refused,
+}
+
 /// How a grant ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CpairGrantOutcome {
@@ -436,20 +449,46 @@ impl FedStore {
         now: u64,
         hold_ms: u64,
     ) -> Result<Option<CpairWindow>, StoreError> {
+        Ok(
+            match self.cpair_hold_checked(own, initiator, token, now, hold_ms)? {
+                CpairHold::Held(row) => Some(*row),
+                CpairHold::RefusedAccountDevice | CpairHold::Refused => None,
+            },
+        )
+    }
+
+    /// [`Self::cpair_hold`], also saying whether a refused `initiator` is a
+    /// live device of the signed account list other than this computer, so
+    /// the listener can tell a computer that dialed too early (no window for
+    /// it yet, or another attempt holds it) from a stranger.
+    pub(crate) fn cpair_hold_checked(
+        &self,
+        own: PublicKey,
+        initiator: PublicKey,
+        token: &str,
+        now: u64,
+        hold_ms: u64,
+    ) -> Result<CpairHold, StoreError> {
         with_write_transaction(self, |tx| {
             sweep(tx, now)?;
+            let account_device =
+                initiator != own && pairing::bound(tx)? && target_is_live(tx, initiator)?;
+            let refused = if account_device {
+                CpairHold::RefusedAccountDevice
+            } else {
+                CpairHold::Refused
+            };
             let window = cpair_active_conn(tx)?;
             let Some(row) = window.filter(|row| {
                 row.state == CpairState::Open
                     && row.role == Role::Acceptor
                     && row.target == initiator
-                    && initiator != own
                     && row.expires_at_ms > now
             }) else {
-                return Ok(None);
+                return Ok(refused);
             };
-            if !pairing::bound(tx)? || !target_is_live(tx, initiator)? {
-                return Ok(None);
+            if !account_device {
+                return Ok(refused);
             }
             let held = tx.execute(
                 "UPDATE cpair_windows SET state = 'held', hold_token = ?3,
@@ -463,9 +502,12 @@ impl FedStore {
                 ],
             )? == 1;
             if !held {
-                return Ok(None);
+                return Ok(refused);
             }
-            cpair_window_conn(tx, row.id)
+            Ok(
+                cpair_window_conn(tx, row.id)?
+                    .map_or(refused, |row| CpairHold::Held(Box::new(row))),
+            )
         })
     }
 

@@ -567,17 +567,19 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
             })
         }
         None => {
-            // A message that computer or remote pairing takes was never a
+            // A message that computer or remote pairing takes, or that an
+            // account computer sent before its window was open, was never a
             // guess at the QR secret: hand its QR trial back.
             let release_trial = || {
                 if let (Some(row), Some(_)) = (window.as_ref(), previous_trials) {
                     limits.release_window_trial(row.id);
                 }
             };
+            let mut account_device = false;
             if let Some((hub, accepted_at)) = cpair {
                 // The limiters gate computer pairing too: a limited source
                 // runs the same trial and gets the same zero bytes.
-                if let Some((noise, accepted)) = crate::cpair_runtime::try_accept(
+                match crate::cpair_runtime::try_accept_trial(
                     stream,
                     &message1,
                     local,
@@ -587,13 +589,20 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
                 )
                 .await
                 {
-                    release_trial();
-                    return Ok(Accepted {
-                        noise,
-                        pending: None,
-                        cpair: Some(accepted),
-                        remote_pairing: None,
-                    });
+                    crate::cpair_runtime::CpairTrial::Accepted(accepted) => {
+                        let (noise, accepted) = *accepted;
+                        release_trial();
+                        return Ok(Accepted {
+                            noise,
+                            pending: None,
+                            cpair: Some(accepted),
+                            remote_pairing: None,
+                        });
+                    }
+                    crate::cpair_runtime::CpairTrial::RefusedAccountDevice => {
+                        account_device = true;
+                    }
+                    crate::cpair_runtime::CpairTrial::Refused => {}
                 }
             }
             if let Some((hub, accepted_at)) =
@@ -618,6 +627,15 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
                         remote_pairing: Some(accepted),
                     });
                 }
+            }
+            if account_device {
+                // An account computer that holds its key dialed before its
+                // window opened (or while another handshake held it). It
+                // proved who it is, so it is neither a failed trial for its
+                // source nor one against the QR window; the limiter keeps
+                // counting every trial that didn't authenticate.
+                release_trial();
+                return Err(AcceptError::Refused { counter: None });
             }
             limits.allowed(source.ip(), true);
             // Persist only reserved trials: once the window budget is exhausted,

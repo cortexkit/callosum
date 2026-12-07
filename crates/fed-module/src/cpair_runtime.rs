@@ -846,9 +846,43 @@ pub(crate) async fn try_accept<S: AsyncRead + AsyncWrite + Unpin>(
     accepted_at: Instant,
     admitted: bool,
 ) -> Option<(NoiseSession, CpairAccepted)> {
-    let handshake = fed_core::pairing::computer_pairing_trial(message1, local.clone()).ok()??;
+    match try_accept_trial(stream, message1, local, hub, accepted_at, admitted).await {
+        CpairTrial::Accepted(accepted) => Some(*accepted),
+        CpairTrial::RefusedAccountDevice | CpairTrial::Refused => None,
+    }
+}
+
+/// How [`try_accept_trial`] ended.
+pub(crate) enum CpairTrial {
+    /// Message 2 was sent and the window is held for this session.
+    Accepted(Box<(NoiseSession, CpairAccepted)>),
+    /// Message 1 is a computer pairing message 1 from a live device of the
+    /// signed account list that holds its key; only the hold was refused (no
+    /// window names it yet, or another handshake holds it). Zero bytes were
+    /// written. Such a computer is only early, not guessing, so the listener
+    /// doesn't count it as a failed trial.
+    RefusedAccountDevice,
+    /// Anything else: not a computer pairing message 1, a key that isn't a
+    /// live account device, a limited source, or a failure. Zero bytes were
+    /// written unless message 2 itself failed.
+    Refused,
+}
+
+/// [`try_accept`], saying why a message 1 was refused.
+pub(crate) async fn try_accept_trial<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    message1: &[u8; MESSAGE_1_LEN],
+    local: &Arc<DeviceKeypair>,
+    hub: &CpairHub,
+    accepted_at: Instant,
+    admitted: bool,
+) -> CpairTrial {
+    let Ok(Some(handshake)) = fed_core::pairing::computer_pairing_trial(message1, local.clone())
+    else {
+        return CpairTrial::Refused;
+    };
     if !admitted {
-        return None;
+        return CpairTrial::Refused;
     }
     let initiator = handshake.initiator_static;
     let hold_ms = hub.hold_deadline().as_millis() as u64;
@@ -862,39 +896,44 @@ pub(crate) async fn try_accept<S: AsyncRead + AsyncWrite + Unpin>(
         .hold_write_delay
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let window = crate::blocking::run_blocking("pairing hold", move || {
+    let hold = crate::blocking::run_blocking("pairing hold", move || {
         #[cfg(test)]
         if let Some(delay) = delay {
             std::thread::sleep(delay);
         }
-        store.cpair_hold(own, initiator, &hold_token, now_ms(), hold_ms)
+        store.cpair_hold_checked(own, initiator, &hold_token, now_ms(), hold_ms)
     })
-    .await
-    .ok()?
-    .ok()??;
+    .await;
+    let window = match hold {
+        Ok(Ok(crate::store::CpairHold::Held(window))) => window,
+        Ok(Ok(crate::store::CpairHold::RefusedAccountDevice)) => {
+            return CpairTrial::RefusedAccountDevice
+        }
+        _ => return CpairTrial::Refused,
+    };
     let mut release = HoldRelease {
         store: Arc::clone(&hub.store),
         id: window.id,
         token: Some(token.clone()),
     };
     let Ok(completed) = handshake.finish() else {
-        return None;
+        return CpairTrial::Refused;
     };
     match completed.send_message2(stream).await {
         Ok(noise) => {
             release.token = None;
             let attempt = hub.begin_attempt(window.id);
-            Some((
+            CpairTrial::Accepted(Box::new((
                 noise,
                 CpairAccepted {
-                    window,
+                    window: *window,
                     hold_token: token,
                     hold_deadline: accepted_at + hub.hold_deadline(),
                     attempt,
                 },
-            ))
+            )))
         }
-        Err(_) => None,
+        Err(_) => CpairTrial::Refused,
     }
 }
 
