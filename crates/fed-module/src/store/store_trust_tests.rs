@@ -710,6 +710,39 @@ fn trust_import_rechecks_emptiness_under_its_lease() {
 }
 
 #[test]
+fn trust_import_fences_a_committed_empty_document() {
+    let (target, document) = import_target("trust-empty-committed");
+    arm_trust_import_fault(&target, TrustImportFaultPoint::AfterCommit, || {
+        Some(trust_error("interrupted before writing receipt"))
+    });
+    let first = import_trust_document(&document, &target, None).unwrap_err();
+    assert!(first.to_string().contains("interrupted before writing receipt"));
+    assert!(!target.join("trust-import.json").exists());
+    let incarnation = || {
+        let conn = rusqlite::Connection::open(target.join("store.db")).unwrap();
+        conn.query_row("SELECT incarnation FROM fed_identity", [], |row| row.get::<_, String>(0)).unwrap()
+    };
+    let committed = incarnation();
+    let replay = import_trust_document(&document, &target, None);
+    assert!(replay.is_err_and(|error| error.to_string().contains("already committed")));
+    assert_eq!(incarnation(), committed);
+}
+
+#[test]
+fn trust_import_rechecks_the_commit_marker_under_its_lease() {
+    let (target, document) = import_target("trust-empty-marker-race");
+    let store_path = target.join("store.db");
+    arm_trust_import_fault(&target, TrustImportFaultPoint::AfterLease, move || {
+        let conn = rusqlite::Connection::open(&store_path).unwrap();
+        conn.execute("INSERT INTO fed_migration_markers (name, applied_ms) VALUES (?1, 0)", [TRUST_IMPORT_MARKER]).unwrap();
+        None
+    });
+    let error = import_trust_document(&document, &target, None).unwrap_err();
+    assert!(error.to_string().contains("already committed"), "{error}");
+    assert!(!target.join("trust-import.json").exists());
+}
+
+#[test]
 fn receipt_failure_says_trust_import_committed_and_retry_is_unsafe() {
     let (target, document) = import_target("trust-receipt-failure");
     let receipt_path = target.join("trust-import.json");

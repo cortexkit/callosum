@@ -738,13 +738,33 @@ fn check_never_restore_empty(conn: &rusqlite::Connection) -> Result<(), StoreErr
     }
 }
 
+fn check_import_not_committed(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    // Schema rollout markers also exist in fresh stores. Only a completed
+    // import closes the target even when its portable tables remained empty.
+    if table_exists(conn, "fed_migration_markers")?
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM fed_migration_markers WHERE name = ?1)",
+            [TRUST_IMPORT_MARKER],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "trust import already committed on this target; inspect it or import into a fresh store"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 fn preflight_target(store_path: &Path) -> Result<(), StoreError> {
     if !store_path.exists() {
         return Ok(());
     }
     let connection = open_read_only_store(store_path)?;
     check_never_restore_empty(&connection)?;
-    check_trust_tables_empty(&connection)
+    check_trust_tables_empty(&connection)?;
+    check_import_not_committed(&connection)
+        .map_err(|error| trust_error(format!("check target import marker: {error}")))
 }
 
 fn prepared_trust_rows(
@@ -1826,6 +1846,7 @@ pub(super) fn import_trust_document_with_clock(
             rusqlite::Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
         check_never_restore_empty_conn(&transaction)?;
         check_trust_tables_empty_conn(&transaction)?;
+        check_import_not_committed(&transaction)?;
         #[cfg(test)]
         run_trust_import_after_empty_check_hook(store_directory);
         delete_ephemeral_tables(&transaction)?;
