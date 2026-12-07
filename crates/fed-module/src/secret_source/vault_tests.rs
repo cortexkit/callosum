@@ -920,6 +920,134 @@ fn legacy_token_repair_survives_profile_archive_and_restart() {
 }
 
 #[test]
+fn legacy_token_repair_crash_before_pin_commit_allows_login_again() {
+    let h = Harness::new();
+    let staged = mixed_legacy_token_copies(&h);
+    let source = h.start().unwrap();
+    assert!(source.token().is_err());
+    let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("replacement", [6; 32]).pin();
+    let token = crate::rdv_renew::tests::token(&source.keypair(), 1_900_000_000_000);
+    let conn = rusqlite::Connection::open(h.root.join("store.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER interrupt_pin BEFORE INSERT ON fed_enrollment_state
+        WHEN NEW.name = 'account_signing_key' BEGIN SELECT RAISE(ABORT, 'pin not committed'); END;",
+    )
+    .unwrap();
+    assert!(source
+        .publish_sign_in(token.clone(), pin.clone())
+        .unwrap_err()
+        .contains("pin not committed"));
+    assert_eq!(
+        VaultToken::decode(&h.vault.get(DEVICE_TOKEN).unwrap().bytes)
+            .unwrap()
+            .device_token,
+        token
+    );
+    assert!(h
+        .store
+        .enrollment_field("account_signing_key")
+        .unwrap()
+        .is_none());
+    let intent = h
+        .store
+        .enrollment_field(LEGACY_TOKEN_REPAIR_FIELD)
+        .unwrap()
+        .unwrap();
+    assert!(!intent.to_string().contains(&token));
+    conn.execute_batch("DROP TRIGGER interrupt_pin").unwrap();
+    drop(source);
+
+    let source = h
+        .start()
+        .expect("an interrupted replacement must allow login again");
+    assert!(source.token().is_err());
+    assert!(h.token.exists() && staged.exists());
+    let retry = crate::rdv_renew::tests::token(&source.keypair(), 1_900_000_001_000);
+    source.publish_sign_in(retry.clone(), pin).unwrap();
+    assert_eq!(source.token().unwrap(), retry);
+    assert!(!h.token.exists() && !staged.exists());
+    assert!(h
+        .store
+        .enrollment_field(LEGACY_TOKEN_REPAIR_FIELD)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn legacy_token_repair_crash_after_pin_commit_resumes_cleanup() {
+    let h = Harness::new();
+    let staged = mixed_legacy_token_copies(&h);
+    let token = interrupt_legacy_repair_after_pin_commit(&h);
+    assert!(h.token.exists() && staged.exists());
+    let source = h
+        .start()
+        .expect("a committed replacement must resume cleanup");
+    assert_eq!(source.token().unwrap(), token);
+    assert!(!h.token.exists() && !staged.exists());
+    assert!(h
+        .store
+        .enrollment_field(LEGACY_TOKEN_REPAIR_FIELD)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn legacy_token_repair_does_not_excuse_an_unrecorded_copy() {
+    let h = Harness::new();
+    let staged = mixed_legacy_token_copies(&h);
+    interrupt_legacy_repair_after_pin_commit(&h);
+    let unrelated = h.root.join(".token.json.tmp-345-0123456789abcdef");
+    let original = fs::read(&staged).unwrap();
+    h.secret_file(&unrelated, &original);
+    let Err(StartupError::Invalid(error)) = h.start() else {
+        panic!("the new copy is not part of the repair")
+    };
+    assert!(error.contains("differs from vault"), "{error}");
+    assert!(h.token.exists() && staged.exists() && unrelated.exists());
+    fs::remove_file(unrelated).unwrap();
+    h.secret_file(&staged, br#"{"device_token":"changed-after-sign-in"}"#);
+    assert!(
+        matches!(h.start(), Err(StartupError::Invalid(error)) if error.contains("differs from vault"))
+    );
+    assert!(staged.exists());
+    h.secret_file(&staged, &original);
+    h.start().unwrap();
+    assert!(!h.token.exists() && !staged.exists());
+}
+
+fn mixed_legacy_token_copies(h: &Harness) -> PathBuf {
+    h.identity_file();
+    h.secret_file(&h.token, b"old-plain-token");
+    let staged = h.root.join(".token.json.tmp-123-0123456789abcdef");
+    h.secret_file(&staged, br#"{"device_token":"old-structured-token"}"#);
+    staged
+}
+
+fn interrupt_legacy_repair_after_pin_commit(h: &Harness) -> String {
+    let source = h.start().unwrap();
+    assert!(source.token().is_err());
+    let token = crate::rdv_renew::tests::token(&source.keypair(), 1_900_000_000_000);
+    let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("replacement", [6; 32]).pin();
+    let conn = rusqlite::Connection::open(h.root.join("store.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER interrupt_cleanup BEFORE INSERT ON qr_credential_selector
+        BEGIN SELECT RAISE(ABORT, 'cleanup interrupted'); END;",
+    )
+    .unwrap();
+    assert!(source
+        .publish_sign_in(token.clone(), pin.clone())
+        .unwrap_err()
+        .contains("cleanup interrupted"));
+    assert_eq!(
+        h.store.enrollment_field("account_signing_key").unwrap(),
+        Some(json!(pin))
+    );
+    conn.execute_batch("DROP TRIGGER interrupt_cleanup")
+        .unwrap();
+    token
+}
+
+#[test]
 fn vault_login_supersedes_unimportable_token_only_after_read_back() {
     for raw in [
         b"old-plain-token".as_slice(),
@@ -1053,6 +1181,66 @@ fn vault_lost_renewal_reply_and_read_outage_reconciles_before_retry() {
         puts,
         "a recovered write must not be put twice"
     );
+}
+
+#[test]
+fn vault_token_import_checks_all_copies_before_writing_public_state() {
+    let h = Harness::new();
+    h.identity_file();
+    let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("legacy", [7; 32]).pin();
+    let peer = DeviceKeypair::generate().unwrap().public().to_hex();
+    h.secret_file(&h.token, &serde_json::to_vec(&json!({
+        "device_token": "same-token", "account_signing_key": pin,
+        "tombstones": [{"x25519_pubkey_hex": peer, "enrollment_id": "old", "generation": "1", "issued_at_ms": "1"}]
+    })).unwrap());
+    let staged = h.root.join(".token.json.tmp-123-0123456789abcdef");
+    h.secret_file(
+        &staged,
+        br#"{"device_token":"same-token","tombstones":"not a list"}"#,
+    );
+
+    let Err(StartupError::Invalid(error)) = h.start() else {
+        panic!("a malformed staging document must refuse import")
+    };
+    assert!(error.contains("legacy tombstones"), "{error}");
+    assert_eq!(
+        h.store.enrollment_field("account_signing_key").unwrap(),
+        None
+    );
+    assert!(h.store.enrollment_tombstones().unwrap().is_empty());
+    assert!(matches!(h.vault.get(DEVICE_TOKEN), Err(VaultError::Absent)));
+    assert!(h.token.exists() && staged.exists());
+}
+
+#[test]
+fn vault_token_import_rolls_back_fields_and_earlier_tombstones_on_store_failure() {
+    let h = Harness::new();
+    h.identity_file();
+    let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("legacy", [7; 32]).pin();
+    let peer = DeviceKeypair::generate().unwrap().public().to_hex();
+    let conn = rusqlite::Connection::open(h.root.join("store.db")).unwrap();
+    conn.execute_batch("CREATE TRIGGER reject_second_tombstone BEFORE INSERT ON rdv_tombstones
+                        WHEN NEW.generation = '2' BEGIN SELECT RAISE(ABORT, 'second tombstone blocked'); END;")
+        .unwrap();
+    h.secret_file(&h.token, &serde_json::to_vec(&json!({
+        "device_token": "legacy-token", "account_signing_key": pin,
+        "tombstones": [
+            {"x25519_pubkey_hex": peer, "enrollment_id": "old", "generation": "1", "issued_at_ms": "1"},
+            {"x25519_pubkey_hex": peer, "enrollment_id": "old", "generation": "2", "issued_at_ms": "2"}
+        ]
+    })).unwrap());
+
+    let Err(StartupError::Invalid(error)) = h.start() else {
+        panic!("a storage failure must refuse import")
+    };
+    assert!(error.contains("second tombstone blocked"), "{error}");
+    assert_eq!(
+        h.store.enrollment_field("account_signing_key").unwrap(),
+        None
+    );
+    assert!(h.store.enrollment_tombstones().unwrap().is_empty());
+    assert!(matches!(h.vault.get(DEVICE_TOKEN), Err(VaultError::Absent)));
+    assert!(h.token.exists());
 }
 
 #[test]

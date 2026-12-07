@@ -105,12 +105,11 @@ def data_home_self_test() -> None:
         raise RuntimeError("data-home self-test failed: missing variables must not guess a path")
 GENESIS = "fed-audit-genesis"
 
-# Every column, in schema order. Spelled out rather than SELECT * so that a
-# schema change surfaces here as a loud mismatch instead of silently shifting
-# what each positional field means.
-COLUMNS = (
+# The original columns in hash order. The two later columns are projected
+# separately, using their migration defaults when reading a legacy snapshot.
+BASE_COLUMNS = (
     "row_id, ts_unix_ms, peer_fingerprint, incarnation, seq, module, tool, "
-    "decision, outcome, duration_ms, prev_hash, row_hash, hash_version, detail"
+    "decision, outcome, duration_ms, prev_hash, row_hash"
 )
 
 class PayloadMismatch(NamedTuple):
@@ -290,7 +289,12 @@ def read_store(path: str) -> tuple[list[tuple], tuple[int, str | bytes] | None]:
             # Older stores may predate the checkpoint table; that is equivalent
             # to a store whose checkpoint row has never been created.
             checkpoint = None
-        rows = db.execute(f"SELECT {COLUMNS} FROM fed_audit ORDER BY row_id ASC").fetchall()
+        columns = {row[1] for row in db.execute("PRAGMA table_info(fed_audit)")}
+        version = "hash_version" if "hash_version" in columns else "1 AS hash_version"
+        detail = "detail" if "detail" in columns else "NULL AS detail"
+        rows = db.execute(
+            f"SELECT {BASE_COLUMNS}, {version}, {detail} FROM fed_audit ORDER BY row_id ASC"
+        ).fetchall()
         return rows, checkpoint
     finally:
         db.close()

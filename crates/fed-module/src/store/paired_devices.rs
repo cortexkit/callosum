@@ -606,12 +606,16 @@ impl FedStore {
     }
 
     pub(crate) fn clear_pending_legacy_token_import(&self) -> Result<(), StoreError> {
-        self.store.with_conn(|conn| {
-            conn.execute(
+        with_write_transaction(self, |tx| {
+            tx.execute(
                 "UPDATE device_configuration_state
                  SET legacy_import = json_remove(legacy_import, '$.pending_token_path')
                  WHERE id = 0 AND json_type(legacy_import, '$.pending_token_path') IS NOT NULL",
                 [],
+            )?;
+            tx.execute(
+                "DELETE FROM fed_enrollment_state WHERE name = ?1",
+                [crate::secret_source::LEGACY_TOKEN_REPAIR_FIELD],
             )?;
             Ok(())
         })

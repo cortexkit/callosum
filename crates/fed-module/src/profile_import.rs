@@ -70,7 +70,7 @@ enum Import {
     },
 }
 
-mod source_path {
+pub(crate) mod source_path {
     use super::*;
     use serde::{Deserializer, Serializer};
 
@@ -88,7 +88,7 @@ mod source_path {
         Native(NativePath),
     }
 
-    pub(super) fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+    pub(crate) fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
         // Keep the original JSON string shape when it fully represents the path.
         if let Some(text) = path.to_str() {
             return serializer.serialize_str(text);
@@ -107,7 +107,7 @@ mod source_path {
         Err(serde::ser::Error::custom("unsupported native profile path"))
     }
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<PathBuf, D::Error> {
         match StoredPath::deserialize(deserializer)? {

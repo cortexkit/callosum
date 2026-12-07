@@ -19,8 +19,11 @@ GENESIS = "fed-audit-genesis"
 
 def encoded_row(row_id, previous, version=3):
     # Encode the frozen schema independently: never call the verifier's hasher.
-    fields = [previous, "1000", "fp", "inc", str(row_id), "stub", "read", "allowed",
-              str(version), "1", "response", "1", "42"]
+    fields = [previous, "1000", "fp", "inc", str(row_id), "stub", "read", "allowed"]
+    if version == 1:
+        fields += ["response", "42"]
+    else:
+        fields += [str(version), "1", "response", "1", "42"]
     if version == 3:
         fields += ["0"]
     encoded = b"".join(len(part.encode()).to_bytes(8, "little") + part.encode()
@@ -148,6 +151,31 @@ class SelfTestByVersion(unittest.TestCase):
 
 
 class ReadOnlyOpen(unittest.TestCase):
+    def test_missing_legacy_audit_columns_keep_original_hashes(self):
+        for version in (1, 2):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "store.db"
+                expected = encoded_row(1, GENESIS, version)
+                columns = (
+                    "row_id INTEGER PRIMARY KEY, ts_unix_ms, peer_fingerprint, "
+                    "incarnation, seq, module, tool, decision, outcome, duration_ms, "
+                    "prev_hash, row_hash"
+                )
+                if version == 2:
+                    columns += ", hash_version INTEGER NOT NULL DEFAULT 1"
+                stored = expected[:11 + version]
+                with contextlib.closing(sqlite3.connect(path)) as connection:
+                    connection.execute(f"CREATE TABLE fed_audit ({columns})")
+                    connection.execute(
+                        "INSERT INTO fed_audit VALUES (" + ",".join("?" * len(stored)) + ")",
+                        stored,
+                    )
+                    connection.commit()
+                read, checkpoint = verifier.read_store(str(path))
+                self.assertEqual(read, [expected])
+                self.assertIsNone(checkpoint)
+                self.assertEqual(verifier.walk(read), (1, 1, 1, [], []))
+
     def test_store_path_with_uri_metacharacters_is_read(self):
         # A '#' or '%' in the path must not cut the URI short or decode into a
         # different name, which would open (or create) some other file. ('?' is

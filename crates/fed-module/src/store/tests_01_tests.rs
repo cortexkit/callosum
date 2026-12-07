@@ -115,6 +115,47 @@
     }
     #[cfg(test)]
     #[test]
+    fn verified_registry_snapshot_restores_an_explicit_legacy_placeholder_name() {
+        let directory = TestDir::new("registry-legacy-placeholder-refresh");
+        let peer = DeviceKeypair::generate().unwrap().public();
+        let unnamed = DeviceKeypair::generate().unwrap().public();
+        let legacy = open_sqlite(&descriptor(&directory)).unwrap();
+        legacy.migrate("fed", &MIGRATIONS[..46]).unwrap();
+        legacy.with_conn(|conn| {
+            for key in [peer, unnamed] {
+                conn.execute("INSERT INTO qr_account_devices VALUES (?1, 'Unnamed device')", [key.to_hex()])?;
+            }
+            Ok(())
+        }).unwrap();
+        drop(legacy);
+
+        let store = FedStore::open(&descriptor(&directory)).unwrap();
+        let names = |key: PublicKey| store.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT q.name, r.registry_name FROM qr_account_devices q
+                 LEFT JOIN rdv_registry_platform r USING (peer_pubkey_hex)
+                 WHERE q.peer_pubkey_hex = ?1",
+                [key.to_hex()], |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+        }).unwrap();
+        assert_eq!(names(peer), (None, None));
+        let pin = fed_core::rdv::AccountSigningKeyPair::from_seed("legacy-registry", [7; 32]).pin();
+        store.set_enrollment_fields(&[
+            ("account_id", serde_json::json!("account")),
+            ("account_signing_key", serde_json::json!(pin)),
+        ]).unwrap();
+        store.qr_select_vault_credential(true, 1).unwrap();
+        let binding = store.qr_account_binding().unwrap().unwrap();
+        store.rdv_apply_authoritative_registry_snapshot_bound(
+            &[(peer, &[], None, None, false), (unnamed, &[], None, None, false)],
+            1, &[(peer, "ios"), (unnamed, "ios")], &[(peer, "Unnamed device")], Some(&binding), &[],
+        ).unwrap();
+        assert_eq!(names(peer), (Some("Unnamed device".into()), Some("Unnamed device".into())));
+        assert_eq!(names(unnamed), (None, None));
+    }
+
+    #[cfg(test)]
+    #[test]
     fn maintenance_batches_prepare_repeated_statements_once() {
         use rusqlite::hooks::AuthAction;
         let dir = temp_dir("maintenance-prepare-counts");

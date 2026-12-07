@@ -255,6 +255,86 @@ fn enrollment_trust_exports_public_pins_and_accepts_pre72_documents() {
 }
 
 #[test]
+fn trust_export_and_legacy_import_omit_local_join_workflow() {
+    let source = TestDir::new("trust-local-join-source");
+    let directory = TestDir::new("trust-local-join-restore");
+    let pin =
+        serde_json::json!(fed_core::rdv::AccountSigningKeyPair::from_seed("pin", [7; 32]).pin());
+    let account = serde_json::json!("account");
+    let local_attempt = serde_json::json!({"machine_key_id": "local-vault-id", "push_seal_pubkey_hex": "local-push-seal"});
+    let local_result = serde_json::json!({"state": "active"});
+    let repair =
+        serde_json::json!({"path": "local-source", "bearer_digest": "digest", "files": []});
+    let store = FedStore::open(&descriptor(&source)).unwrap();
+    store
+        .set_enrollment_fields(&[
+            ("account_signing_key", pin.clone()),
+            ("account_id", account.clone()),
+            (crate::pair_join::ATTEMPT_FIELD, local_attempt.clone()),
+            (crate::pair_join::RESULT_FIELD, local_result.clone()),
+            (crate::secret_source::LEGACY_TOKEN_REPAIR_FIELD, repair),
+        ])
+        .unwrap();
+    drop(store);
+
+    let export = export_trust_document(&source.join("store.db")).unwrap();
+    let mut legacy: TrustDocument = serde_json::from_slice(&export.bytes).unwrap();
+    let rows = legacy.tables.get_mut("fed_enrollment_state").unwrap();
+    let exported_names: BTreeSet<_> = rows
+        .iter()
+        .map(|row| match &row["name"] {
+            TrustSqlValue::Text(name) => name.clone(),
+            other => panic!("expected text name, got {other:?}"),
+        })
+        .collect();
+    // Reconstitute the rows as they appeared in an already-issued document.
+    rows.retain(|row| {
+        ![
+            crate::pair_join::ATTEMPT_FIELD,
+            crate::pair_join::RESULT_FIELD,
+        ]
+        .iter()
+        .any(|name| row["name"] == TrustSqlValue::Text((*name).into()))
+    });
+    for (name, value) in [
+        (crate::pair_join::ATTEMPT_FIELD, local_attempt),
+        (crate::pair_join::RESULT_FIELD, local_result),
+    ] {
+        rows.push(TrustRow::from([
+            ("name".into(), TrustSqlValue::Text(name.into())),
+            ("value_json".into(), TrustSqlValue::Text(value.to_string())),
+        ]));
+    }
+    legacy.digest = trust_digest(&legacy).unwrap();
+    import_trust_document(&serde_json::to_vec(&legacy).unwrap(), &directory, None).unwrap();
+    let restored = FedStore::open(&descriptor(&directory)).unwrap();
+    assert_eq!(
+        restored.enrollment_field("account_id").unwrap(),
+        Some(account)
+    );
+    assert_eq!(
+        restored.enrollment_field("account_signing_key").unwrap(),
+        Some(pin)
+    );
+    assert_eq!(
+        (
+            exported_names,
+            restored
+                .enrollment_field(crate::pair_join::ATTEMPT_FIELD)
+                .unwrap(),
+            restored
+                .enrollment_field(crate::pair_join::RESULT_FIELD)
+                .unwrap(),
+        ),
+        (
+            BTreeSet::from(["account_id".into(), "account_signing_key".into()]),
+            None,
+            None
+        ),
+    );
+}
+
+#[test]
 fn authentication_snapshot_never_reads_revocation_history() {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     let h = crate::rdv_renew::tests::Harness::new(1);

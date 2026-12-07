@@ -389,6 +389,18 @@ fn trust_tables_at(schema: u32) -> impl Iterator<Item = TrustTableSpec> {
         .chain((schema < DEVICE_ACCESS_SCHEMA).then_some(LEGACY_OFF_TABLE))
 }
 
+fn omit_local_enrollment_workflow(tables: &mut BTreeMap<String, Vec<TrustRow>>) {
+    if let Some(rows) = tables.get_mut("fed_enrollment_state") {
+        // The account pin travels; join and token repair records refer to
+        // local vault material or files and must not resume from a restore.
+        rows.retain(|row| {
+            !matches!(row.get("name"), Some(TrustSqlValue::Text(name)) if
+                matches!(name.as_str(), crate::pair_join::ATTEMPT_FIELD | crate::pair_join::RESULT_FIELD
+                    | crate::secret_source::LEGACY_TOKEN_REPAIR_FIELD))
+        });
+    }
+}
+
 /// Export the complete Trust and Peer-memory axes from one read transaction.
 ///
 /// The document records the machine id stored in the exported store's
@@ -420,6 +432,7 @@ pub fn export_trust_document(store_path: &Path) -> Result<TrustExportArtifact, S
             export_table_rows(&transaction, spec, schema_version)?,
         );
     }
+    omit_local_enrollment_workflow(&mut tables);
     transaction
         .commit()
         .map_err(|error| trust_error(format!("commit trust export snapshot: {error}")))?;
@@ -726,13 +739,33 @@ fn check_never_restore_empty(conn: &rusqlite::Connection) -> Result<(), StoreErr
     }
 }
 
+fn check_import_not_committed(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    // Schema rollout markers also exist in fresh stores. Only a completed
+    // import closes the target even when its portable tables remained empty.
+    if table_exists(conn, "fed_migration_markers")?
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM fed_migration_markers WHERE name = ?1)",
+            [TRUST_IMPORT_MARKER],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "trust import already committed on this target; inspect it or import into a fresh store"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 fn preflight_target(store_path: &Path) -> Result<(), StoreError> {
     if !store_path.exists() {
         return Ok(());
     }
     let connection = open_read_only_store(store_path)?;
     check_never_restore_empty(&connection)?;
-    check_trust_tables_empty(&connection)
+    check_trust_tables_empty(&connection)?;
+    check_import_not_committed(&connection)
+        .map_err(|error| trust_error(format!("check target import marker: {error}")))
 }
 
 fn prepared_trust_rows(
@@ -1771,6 +1804,7 @@ pub(super) fn import_trust_document_with_clock(
         .map_err(|error| trust_error(format!("parse trust document: {error}")))?;
     validate_trust_document(&document)?;
     check_trust_document_machine(document.machine_id.as_ref(), local_machine_id)?;
+    omit_local_enrollment_workflow(&mut document.tables);
     upgrade_legacy_trust(&mut document);
     upgrade_legacy_device_access(&mut document)?;
     let prepared = prepared_trust_rows(&document)?;
@@ -1813,6 +1847,7 @@ pub(super) fn import_trust_document_with_clock(
             rusqlite::Transaction::new_unchecked(connection, TransactionBehavior::Immediate)?;
         check_never_restore_empty_conn(&transaction)?;
         check_trust_tables_empty_conn(&transaction)?;
+        check_import_not_committed(&transaction)?;
         #[cfg(test)]
         run_trust_import_after_empty_check_hook(store_directory);
         delete_ephemeral_tables(&transaction)?;
@@ -1891,8 +1926,6 @@ pub(super) fn import_trust_document_with_clock(
              UNION SELECT public_key_hex, ?1 FROM paired_devices",
             [imported_at],
         )?;
-        // Imported trust history is not a verified live account snapshot.
-        transaction.execute("DELETE FROM rdv_registry_approval_keys", [])?;
         let ledger_epoch = uuid::Uuid::new_v4().to_string();
         // The identity is fresh, including its machine id: the document's id
         // named the exporting machine and is only compared, never copied, and

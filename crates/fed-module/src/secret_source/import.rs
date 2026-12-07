@@ -3,6 +3,77 @@ use super::vault::{
     Backend, Vault, VaultError, DEVICE_TOKEN, IDENTITY, PENDING, PUSH_CURRENT, TRANSITION,
 };
 use super::*;
+use sha2::{Digest, Sha256};
+
+#[derive(Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(super) struct LegacyTokenFile {
+    #[serde(with = "crate::profile_import::source_path")]
+    path: PathBuf,
+    digest: String,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(super) struct LegacyTokenRepair {
+    #[serde(with = "crate::profile_import::source_path")]
+    path: PathBuf,
+    bearer_digest: String,
+    files: Vec<LegacyTokenFile>,
+}
+
+impl LegacyTokenRepair {
+    pub(super) fn begin(
+        store: &FedStore,
+        path: &Path,
+        token: &str,
+        files: &[LegacyTokenFile],
+    ) -> Result<Self, String> {
+        let intent = Self {
+            path: path.to_owned(),
+            bearer_digest: hex::encode(Sha256::digest(token.as_bytes())),
+            files: files.to_vec(),
+        };
+        store
+            .set_enrollment_field(
+                LEGACY_TOKEN_REPAIR_FIELD,
+                &serde_json::to_value(&intent).map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(intent)
+    }
+
+    fn load(store: &FedStore) -> Result<Option<Self>, String> {
+        store
+            .enrollment_field(LEGACY_TOKEN_REPAIR_FIELD)
+            .map_err(|error| error.to_string())?
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|error| error.to_string())
+    }
+
+    fn matches_replacement(&self, path: &Path, token: &VaultToken) -> bool {
+        self.path == path
+            && self.bearer_digest == hex::encode(Sha256::digest(token.device_token.as_bytes()))
+    }
+
+    pub(super) fn finish(&self, store: &FedStore) -> Result<(), String> {
+        for expected in &self.files {
+            if let Some((observed, _)) = token_file_snapshot(&expected.path)? {
+                if observed != *expected {
+                    return Err("a superseded legacy token file changed; keeping it".into());
+                }
+                fs::remove_file(&expected.path)
+                    .map_err(|_| "delete superseded legacy token file")?;
+            }
+        }
+        if parent(&self.path).exists() {
+            fed_core::identity::sync_parent_directory(&self.path)
+                .map_err(|_| "sync superseded token deletion")?;
+        }
+        store
+            .clear_pending_legacy_token_import()
+            .map_err(|error| error.to_string())
+    }
+}
 
 #[derive(Debug)]
 pub enum StartupError {
@@ -117,76 +188,59 @@ impl SecretSource {
         }
         compare_or_create(&backend, IDENTITY, &bytes, true)?;
         remove_compared_copies(key_path, &identity_copies)?;
-        store
-            .record_public_key(keypair.public(), keypair.cloud_signing_public_hex())
-            .map_err(|e| e.to_string())?;
         let mut source = Self::from_keypair(Arc::new(keypair), store);
         source.backend = Some(backend.clone());
         let pending_token_path = crate::profile_import::pending_token_path(&source.store)?;
-        if let Some(path) = pending_token_path.as_deref().or(token_path) {
+        let repair = LegacyTokenRepair::load(&source.store)?;
+        let legacy_path = pending_token_path
+            .as_deref()
+            .or(token_path)
+            .or_else(|| repair.as_ref().map(|intent| intent.path.as_path()));
+        if let Some(path) = legacy_path {
             let copies = import_copies(path)?;
             let current = backend.read(DEVICE_TOKEN)?;
             let decoded = current.as_deref().map(VaultToken::decode).transpose();
-            let mut token = None;
-            let mut file_digest: Option<String> = None;
-            let mut uncomparable = false;
-            for copy in &copies {
-                if let Some(candidate) = token_copy(copy)? {
-                    if token
-                        .as_ref()
-                        .is_some_and(|known| known != &candidate.device_token)
-                        || decoded
-                            .as_ref()
-                            .map_err(|error| error.clone())?
-                            .as_ref()
-                            .is_some_and(|known| known.device_token != candidate.device_token)
-                    {
-                        return Err("legacy device-token differs from vault or staging copy; keeping the file".into());
-                    }
-                    if let Some(digest) = candidate.pin_digest {
-                        if file_digest.as_ref().is_some_and(|known| *known != digest) {
-                            return Err("credential bindings differ between import copies; keeping the files".into());
-                        }
-                        file_digest = Some(digest);
-                    }
-                    token = Some(candidate.device_token);
-                } else {
-                    uncomparable = true;
-                }
-            }
-            // Check every bearer before importing its adjacent public state.
-            // Replay readable revocations from staging copies too, so deleting
-            // a verified staging file cannot discard a newer revocation.
-            for copy in &copies {
-                source.initialize_credential_file(copy, false)?;
+            let replacement = decoded.as_ref().ok().and_then(Option::as_ref);
+            let recovery = repair.as_ref().filter(|intent| {
+                replacement.is_some_and(|token| intent.matches_replacement(path, token))
+            });
+            let LegacyTokenImport {
+                token,
+                file_digest,
+                uncomparable,
+                fields,
+                tombstones,
+                files,
+            } = prepare_token_import(&source, &copies, &decoded, recovery)?;
+            if recovery.is_none() {
+                source.import_legacy_public_state(&fields, &tombstones)?;
             }
             let mut state = source.token.lock().unwrap_or_else(|p| p.into_inner());
             state.path = Some(path.to_owned());
-            if uncomparable || pending_token_path.is_some() {
-                state.token = Err(
-                    "legacy device token cannot be imported; repair with ck callosum login".into(),
-                );
-                state.legacy_unimportable = copies;
-                // A restart after deleting the files but before removing the
-                // marker still needs a confirmed login to finish the repair.
-                if state.legacy_unimportable.is_empty() {
-                    state.legacy_unimportable.push(path.to_owned());
+            if let Some(intent) = recovery {
+                let record = replacement.ok_or("legacy repair replacement disappeared")?;
+                state.token = Ok(Some(record.device_token.clone()));
+                state.pin_digest = record.pin_digest.clone();
+                // A matching vault write is only half of sign-in. Boot may
+                // clean up files after the pin committed, but never commit it.
+                let confirmed = state.pin_digest.is_some() && source.checked_token(&state).is_ok();
+                let only_superseded_files = files.iter().all(|file| intent.files.contains(file));
+                if confirmed && only_superseded_files {
+                    if let Err(error) = intent.finish(&source.store) {
+                        tracing::warn!(target: "secret-source", %error, "legacy device-token repair cleanup is still pending");
+                        mark_legacy_token_for_repair(&mut state, files);
+                    }
+                } else {
+                    mark_legacy_token_for_repair(&mut state, files);
                 }
+            } else if uncomparable || pending_token_path.is_some() {
+                mark_legacy_token_for_repair(&mut state, files);
                 tracing::warn!(target: "secret-source", path = %path.display(), "legacy device token cannot be imported; keeping the file and disabling cloud credentials; repair with ck callosum login");
             } else if let Some(token) = token {
                 let vault_record = decoded?;
                 let vault_digest = vault_record
                     .as_ref()
                     .and_then(|record| record.pin_digest.as_ref());
-                if file_digest
-                    .as_ref()
-                    .is_some_and(|digest| vault_record.is_some() && vault_digest != Some(digest))
-                {
-                    return Err(
-                        "credential bindings differ between the file and vault; keeping the file"
-                            .into(),
-                    );
-                }
                 // Importing a file-backed credential must preserve its binding.
                 let expected = match current {
                     Some(bytes) => bytes,
@@ -254,6 +308,13 @@ impl SecretSource {
             ));
             source.boot_transition_present = backend.read(TRANSITION)?.is_some();
         }
+        source
+            .store
+            .record_public_key(
+                source.keypair.public(),
+                source.keypair.cloud_signing_public_hex(),
+            )
+            .map_err(|e| e.to_string())?;
         import_bytes(
             &backend,
             PUSH_CURRENT,
@@ -292,31 +353,211 @@ impl SecretSource {
     }
 }
 
-fn token_copy(path: &Path) -> Result<Option<VaultToken>, String> {
+#[derive(Default)]
+struct LegacyTokenImport {
+    token: Option<String>,
+    file_digest: Option<String>,
+    uncomparable: bool,
+    fields: Vec<(String, Value)>,
+    tombstones: Vec<fed_core::rdv::LocalTombstoneRecord>,
+    files: Vec<LegacyTokenFile>,
+}
+
+fn mark_legacy_token_for_repair(state: &mut TokenState, files: Vec<LegacyTokenFile>) {
+    state.token =
+        Err("legacy device token cannot be imported; repair with ck callosum login".into());
+    state.legacy_unimportable = Some(files);
+}
+
+fn prepare_token_import(
+    source: &SecretSource,
+    copies: &[PathBuf],
+    vault: &Result<Option<VaultToken>, String>,
+    recovery: Option<&LegacyTokenRepair>,
+) -> Result<LegacyTokenImport, String> {
+    let mut import = LegacyTokenImport::default();
+    let mut public_pin = None;
+    for path in copies {
+        let (file, raw) =
+            token_file_snapshot(path)?.ok_or("legacy device-token copy disappeared")?;
+        let superseded = recovery.is_some_and(|intent| intent.files.contains(&file));
+        import.files.push(file);
+        if superseded {
+            continue;
+        }
+        let copy = token_copy(path, &raw)?;
+        if let Some(candidate) = copy.credential {
+            let vault = vault.as_ref().map_err(Clone::clone)?;
+            if import
+                .token
+                .as_ref()
+                .is_some_and(|known| known != &candidate.device_token)
+                || vault
+                    .as_ref()
+                    .is_some_and(|known| known.device_token != candidate.device_token)
+            {
+                return Err(
+                    "legacy device-token differs from vault or staging copy; keeping the file"
+                        .into(),
+                );
+            }
+            if let Some(digest) = candidate.pin_digest {
+                if import
+                    .file_digest
+                    .as_ref()
+                    .is_some_and(|known| known != &digest)
+                    || vault
+                        .as_ref()
+                        .is_some_and(|record| record.pin_digest.as_ref() != Some(&digest))
+                {
+                    return Err("credential bindings differ between import copies or the vault; keeping the files".into());
+                }
+                import.file_digest = Some(digest);
+            }
+            import.token = Some(candidate.device_token);
+        } else {
+            import.uncomparable = true;
+        }
+        if let Some(pin) = copy.public_pin {
+            if public_pin.as_ref().is_some_and(|known| known != &pin) {
+                return Err(
+                    "legacy account signing pins differ between import copies; keeping the files"
+                        .into(),
+                );
+            }
+            public_pin = Some(pin);
+        }
+        import.tombstones.extend(copy.tombstones);
+    }
+    if let Some(pin) = public_pin {
+        import
+            .fields
+            .push(("account_signing_key".into(), json!(pin)));
+        if let Some(account) = import
+            .token
+            .as_deref()
+            .and_then(|token| crate::rdv_control::decode_device_token_account_id(token).ok())
+        {
+            import.fields.push(("account_id".into(), json!(account)));
+        }
+    }
+    if import.token.is_some() && recovery.is_none() {
+        let vault_digest = vault
+            .as_ref()
+            .map_err(Clone::clone)?
+            .as_ref()
+            .and_then(|r| r.pin_digest.as_ref());
+        if let Some(expected) = vault_digest.or(import.file_digest.as_ref()) {
+            // Existing fields win during the import. Check the binding against
+            // exactly those values before writing any public state.
+            let effective = |name: &str| {
+                source
+                    .store
+                    .enrollment_field(name)
+                    .map_err(|error| error.to_string())
+                    .map(|value| {
+                        value.or_else(|| {
+                            import
+                                .fields
+                                .iter()
+                                .find(|(key, _)| key == name)
+                                .map(|(_, value)| value.clone())
+                        })
+                    })
+            };
+            let pin = effective("account_signing_key")?
+                .and_then(|value| serde_json::from_value::<AccountSigningKeyPin>(value).ok());
+            let account = serde_json::from_value::<Option<String>>(
+                effective("account_id")?.unwrap_or(Value::Null),
+            );
+            let binding_matches = pin.zip(account.ok()).is_some_and(|(pin, account)| {
+                expected == &credential_pin_digest(account.as_deref().unwrap_or_default(), &pin)
+            });
+            // An old file-backed sign-in could write the bound bearer before
+            // its pin committed. A file containing only that bound credential
+            // can move to the vault as-is; the binding check still requires login.
+            let only_bound_credential = import.file_digest.is_some()
+                && !import.uncomparable
+                && import.fields.is_empty()
+                && import.tombstones.is_empty();
+            if !binding_matches && !only_bound_credential {
+                return Err(CREDENTIAL_BINDING_ERROR.into());
+            }
+        }
+    }
+    Ok(import)
+}
+
+#[derive(Default)]
+struct LegacyTokenCopy {
+    credential: Option<VaultToken>,
+    public_pin: Option<AccountSigningKeyPin>,
+    tombstones: Vec<fed_core::rdv::LocalTombstoneRecord>,
+}
+
+fn token_file_snapshot(path: &Path) -> Result<Option<(LegacyTokenFile, Vec<u8>)>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Err("legacy device-token copy must be a regular file".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("stat legacy device-token copy".into()),
+    }
     files::check_secret_file_permissions(path)?;
-    let raw = fs::read_to_string(path).map_err(|_| "read legacy device-token copy")?;
+    let raw = match fs::read(path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("read legacy device-token copy".into()),
+    };
+    let file = LegacyTokenFile {
+        path: path.to_owned(),
+        digest: hex::encode(Sha256::digest(&raw)),
+    };
+    Ok(Some((file, raw)))
+}
+
+fn token_copy(path: &Path, raw: &[u8]) -> Result<LegacyTokenCopy, String> {
+    let raw = std::str::from_utf8(raw).map_err(|_| "read legacy device-token copy")?;
     if !raw.contains(['{', '[']) {
-        return Ok(None);
+        return Ok(LegacyTokenCopy::default());
     }
     let invalid = || {
         format!("rendezvous credential '{}' has malformed structured JSON; move it aside, restart callosum, then run ck callosum login", path.display())
     };
-    let document: Value = serde_json::from_str(&raw).map_err(|_| invalid())?;
+    let document: Value = serde_json::from_str(raw).map_err(|_| invalid())?;
     if !document.is_object() {
         return Err(invalid());
     }
     if document.get("pin_digest").is_some() {
-        return serde_json::from_value(document)
-            .map(Some)
-            .map_err(|_| invalid());
+        return Ok(LegacyTokenCopy {
+            credential: Some(serde_json::from_value(document).map_err(|_| invalid())?),
+            ..LegacyTokenCopy::default()
+        });
     }
-    Ok(document
+    let credential = document
         .get("device_token")
         .and_then(Value::as_str)
         .map(|token| VaultToken {
             device_token: token.to_owned(),
             pin_digest: None,
-        }))
+        });
+    let public_pin = document
+        .get("account_signing_key")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| "legacy account signing pin is invalid")?;
+    let tombstones = document
+        .get("tombstones")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|error| format!("legacy tombstones: {error}"))?
+        .unwrap_or_default();
+    Ok(LegacyTokenCopy {
+        credential,
+        public_pin,
+        tombstones,
+    })
 }
 
 fn compare_or_create(

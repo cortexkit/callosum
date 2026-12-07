@@ -37,8 +37,10 @@ struct TokenState {
     pin_digest: Option<String>,
     dirty: bool,
     backend: Option<Arc<vault::Backend>>,
-    legacy_unimportable: Vec<PathBuf>,
+    legacy_unimportable: Option<Vec<import::LegacyTokenFile>>,
 }
+
+pub(crate) const LEGACY_TOKEN_REPAIR_FIELD: &str = "legacy_token_repair_intent";
 
 const CREDENTIAL_BINDING_ERROR: &str =
     "device credential does not match the stored account signing pin; repair with ck callosum login";
@@ -128,7 +130,7 @@ impl SecretSource {
                 pin_digest: None,
                 dirty: false,
                 backend: None,
-                legacy_unimportable: Vec::new(),
+                legacy_unimportable: None,
             }),
             enrollment_changes: watch::Sender::new(()),
             approval_account: watch::Sender::new(None),
@@ -190,7 +192,9 @@ impl SecretSource {
     /// restart still requires login. The path is never part of a trust export.
     pub fn pending_legacy_token_import_path(&self) -> Option<PathBuf> {
         let state = crate::lock_poison::lock(&self.token);
-        (!state.legacy_unimportable.is_empty())
+        state
+            .legacy_unimportable
+            .is_some()
             .then(|| state.path.clone())
             .flatten()
     }
@@ -202,10 +206,6 @@ impl SecretSource {
     /// Copy public fields before stripping the old file. A crash between the
     /// store commit and the rewrite simply repeats this idempotent import.
     pub fn initialize_credential(&self, path: &Path) -> Result<(), String> {
-        self.initialize_credential_file(path, true)
-    }
-
-    fn initialize_credential_file(&self, path: &Path, strip: bool) -> Result<(), String> {
         let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
         state.path = Some(path.to_owned());
         state.pin_digest = None;
@@ -266,41 +266,14 @@ impl SecretSource {
                 fields.push(("account_id".into(), json!(account)));
             }
         }
-        let conflicts = self
-            .store
-            .import_enrollment_fields(&fields)
-            .map_err(|e| e.to_string())?;
-        for name in conflicts {
-            tracing::warn!(target: "secret-source", field = name, "credential file differs from public store state; keeping the store value");
-        }
-        if let Some(value) = document.get("tombstones") {
-            let tombstones: Vec<fed_core::rdv::LocalTombstoneRecord> =
-                serde_json::from_value(value.clone())
-                    .map_err(|error| format!("legacy tombstones: {error}"))?;
-            let before = self
-                .store
-                .enrollment_tombstones()
-                .map_err(|error| error.to_string())?
-                .len();
-            for (index, record) in tombstones.iter().enumerate() {
-                match self
-                    .store
-                    .rdv_append_tombstone_classified(record)
-                    .map_err(|error| error.to_string())?
-                {
-                    crate::store::TombstoneAppend::Stored => {}
-                    crate::store::TombstoneAppend::Refused(refusal) => {
-                        tracing::warn!(target: "secret-source", index, ?refusal, "legacy tombstone replay refused; keeping the store's history")
-                    }
-                }
-            }
-            let after = self
-                .store
-                .enrollment_tombstones()
-                .map_err(|error| error.to_string())?
-                .len();
-            tracing::info!(target: "secret-source", new_tombstones = after.saturating_sub(before), "replayed legacy credential tombstones into the store");
-        }
+        let tombstones: Vec<fed_core::rdv::LocalTombstoneRecord> = document
+            .get("tombstones")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|error| format!("legacy tombstones: {error}"))?
+            .unwrap_or_default();
+        self.import_legacy_public_state(&fields, &tombstones)?;
         let Some(token) = token else {
             state.token = Err(format!("device credential '{}' has no string device_token; repair it with ck callosum login", path.display()));
             return Ok(());
@@ -308,8 +281,23 @@ impl SecretSource {
         state.token = Ok(Some(token.to_owned()));
         // Join notices and acknowledgements already have authoritative store
         // tables. The unused legacy lists are deliberately discarded here.
-        if strip && document.as_object().is_some_and(|object| object.len() != 1) {
+        if document.as_object().is_some_and(|object| object.len() != 1) {
             files::write_token_record(path, token, None)?;
+        }
+        Ok(())
+    }
+
+    fn import_legacy_public_state(
+        &self,
+        fields: &[(String, Value)],
+        tombstones: &[fed_core::rdv::LocalTombstoneRecord],
+    ) -> Result<(), String> {
+        for name in self
+            .store
+            .import_legacy_credential(fields, tombstones)
+            .map_err(|error| error.to_string())?
+        {
+            tracing::warn!(target: "secret-source", field = name, "credential file differs from public store state; keeping the store value");
         }
         Ok(())
     }
@@ -488,6 +476,19 @@ impl SecretSource {
         let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
         let account = enrollment_account(&token).ok();
         let digest = credential_pin_digest(account.as_deref().unwrap_or_default(), &pin);
+        // The vault write can succeed before SQLite commits the matching pin.
+        // Record exactly which old files this login supersedes before that gap.
+        let repair = state
+            .legacy_unimportable
+            .as_ref()
+            .map(|files| {
+                let path = state
+                    .path
+                    .as_deref()
+                    .ok_or("legacy repair has no source path")?;
+                import::LegacyTokenRepair::begin(&self.store, path, &token, files)
+            })
+            .transpose()?;
         // Write the bound bearer first. If the pin commit is interrupted, even
         // a sign-in over a legacy unbound record reopens with a digest mismatch.
         let written =
@@ -518,7 +519,7 @@ impl SecretSource {
                 .qr_select_vault_credential(has_account, crate::qr_pairing::now_ms())
                 .map_err(|error| error.to_string())?;
         }
-        if !state.legacy_unimportable.is_empty() {
+        if let Some(repair) = repair {
             let backend = state.backend.as_ref().ok_or("vault backend unavailable")?;
             let raw = backend
                 .read(vault::DEVICE_TOKEN)?
@@ -531,18 +532,8 @@ impl SecretSource {
                     "device token read-back differs after login; keeping legacy file".into(),
                 );
             }
-            for path in &state.legacy_unimportable {
-                match fs::remove_file(path) {
-                    Ok(()) => fed_core::identity::sync_parent_directory(path)
-                        .map_err(|_| "sync superseded token deletion")?,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(_) => return Err("delete superseded legacy token file".into()),
-                }
-            }
-            self.store
-                .clear_pending_legacy_token_import()
-                .map_err(|error| error.to_string())?;
-            state.legacy_unimportable.clear();
+            repair.finish(&self.store)?;
+            state.legacy_unimportable = None;
             tracing::info!(target: "secret-source", "login confirmed the vault device token and removed the superseded invalid legacy token file");
         }
         Ok(())

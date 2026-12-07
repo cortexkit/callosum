@@ -56,10 +56,18 @@ rollback() {
     echo 'deploy-local: rollback refused: no verified backup with schema metadata' >&2
   elif ! verified_binary "$backup/binary"; then
     echo 'deploy-local: rollback refused: backup signature or hardening is invalid' >&2
+  elif ! ck --json module stop callosum | python3 -c '
+import json, sys
+ack = json.load(sys.stdin)
+module = ack["module"]
+sys.exit(not (ack["module_id"] == "callosum" and ack["applied"] is True
+              and module["enabled"] is False and module["state"] == "disabled"))
+'; then
+    echo 'deploy-local: rollback refused: could not confirm callosum is stopped and disabled' >&2
   else
     supported="$(<"$backup/schema")"
-    # Open the actual store read-only. A failed open (including a WAL restart
-    # race) is unknown, never schema zero or evidence that downgrade is safe.
+    # The supervisor keeps the candidate disabled through the schema read and
+    # swap. A failed read is unknown, never evidence that downgrade is safe.
     actual="$(python3 - "$store" <<'PY'
 import pathlib, sqlite3, sys
 db = sqlite3.connect(pathlib.Path(sys.argv[1]).resolve().as_uri() + '?mode=ro', uri=True)
@@ -76,18 +84,18 @@ PY
     else
       restore="$(mktemp "${bin_dir}/.ck-callosum.rollback.XXXXXX")" || return
       if cp "$backup/binary" "$restore" && chmod 755 "$restore" && mv -f "$restore" "$placed"; then
-        if ck module restart callosum; then
-          echo 'deploy-local: restored and restarted previous binary; store untouched' >&2
+        if ck module start callosum; then
+          echo 'deploy-local: restored and started previous binary; store untouched' >&2
           [ -z "$candidate" ] || rm -rf "$candidate"
           candidate=""
           return
         fi
-        echo 'deploy-local: rollback binary restored but restart failed' >&2
+        echo 'deploy-local: rollback binary restored but start failed' >&2
       fi
       rm -f "$restore"
     fi
   fi
-  printf 'deploy-local: manual recovery (only after checking schema compatibility): cp %q %q && chmod 755 %q && ck module restart callosum\n' "$backup/binary" "$placed" "$placed" >&2
+  printf 'deploy-local: manual recovery (only after confirming callosum is stopped and checking schema compatibility): cp %q %q && chmod 755 %q && ck module start callosum\n' "$backup/binary" "$placed" "$placed" >&2
 }
 
 cleanup() {
