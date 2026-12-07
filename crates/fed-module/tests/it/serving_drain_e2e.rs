@@ -29,7 +29,7 @@ use crate::common::{
     },
     conformance_peer::{ConformancePeer, ReadOutcome},
     connect_consumer, control_rpc, modeflip,
-    serving_peer::{start_serving_peer_rig_with_callosum_settings, ServingPeerRig},
+    serving_peer::{start_rig, RigExtensions, ServingPeerRig},
     stub_event_count, wait_for_callosum_listener, DaemonRig,
 };
 use fed_core::frame::{CallFrameKind, CallSurface, EffectStatusKind, FedFrame, FedHeader};
@@ -254,7 +254,9 @@ fn status_kind(frame: &FedFrame) -> EffectStatusKind {
 }
 
 async fn drain_rig() -> (ServingPeerRig, modeflip::Registration) {
-    let rig = start_serving_peer_rig_with_callosum_settings(
+    // The test marks its calls mutating even though the fixture is pure.
+    let registration = modeflip::Registration::prepare(ExecutionMode::Pure, true, None).await;
+    let (rig, _) = start_rig(
         vec![
             json!({"module": "stub", "tool": "stub_echo"}),
             json!({"module": "modeflip", "tool": "write"}),
@@ -264,24 +266,25 @@ async fn drain_rig() -> (ServingPeerRig, modeflip::Registration) {
             "FAKE_AFT_TOOLCALL_RESULT": STUB_RESULT
         }),
         json!({}),
-        json!({
-            "drain_timeout_ms": DRAIN_BUDGET.as_millis() as u64,
-            // The drain re-probes health on this cadence, so the wait ends
-            // soon after the gauge falls.
-            "health": { "cadence_ms": 200, "deadline_ms": 1000 },
-        }),
+        &[],
+        RigExtensions {
+            callosum_settings: json!({
+                "drain_timeout_ms": DRAIN_BUDGET.as_millis() as u64,
+                // Re-probe health so drain ends soon after the gauge falls.
+                "health": { "cadence_ms": 200, "deadline_ms": 1000 },
+            }),
+            modules: json!({"modeflip": registration.module_config()}),
+        },
         SETUP_TIMEOUT,
         READ_TIMEOUT,
     )
     .await;
-    // Pure in the local catalog: the serving side ledgers by the caller's
-    // declaration, so `mutating:true` calls to it are ledgered.
-    let registration = modeflip::register(
-        &rig.daemon.as_ref().expect("serving daemon").connection_file,
-        ExecutionMode::Pure,
-        true,
-    )
-    .await;
+    registration
+        .wait_ready(
+            &rig.daemon.as_ref().expect("serving daemon").connection_file,
+            SETUP_TIMEOUT,
+        )
+        .await;
     (rig, registration)
 }
 

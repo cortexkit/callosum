@@ -3,8 +3,8 @@
 
 use super::conformance_peer::{ConformancePeer, ReadOutcome};
 use super::{
-    modeflip::{self, Registration},
-    serving_peer::{start_serving_peer_rig, ServingPeerRig},
+    modeflip::Registration,
+    serving_peer::{start_rig, RigExtensions, ServingPeerRig},
 };
 use fed_core::{
     frame::{CallFrameKind, CallSurface, EffectRef, FedFrame, FedHeader},
@@ -307,14 +307,16 @@ pub(crate) mod effects {
     }
 
     /// One serving daemon exposing `stub_echo` and the `modeflip` fixture's
-    /// `write` tool, with the fixture registered against that daemon's
-    /// connection file. `gated` installs the fixture's barrier.
+    /// `write` tool, with the fixture owned by that daemon's supervisor.
+    /// `gated` installs the fixture's barrier.
     pub(crate) async fn ledgered_rig(
         peer_knobs: Value,
         gated: bool,
         response_bytes: Option<usize>,
     ) -> (ServingPeerRig, Registration) {
-        let rig = start_serving_peer_rig(
+        // The fixture is pure so either declaration can exercise dedup.
+        let registration = Registration::prepare(ExecutionMode::Pure, gated, response_bytes).await;
+        let (rig, _) = start_rig(
             vec![
                 json!({"module": "stub", "tool": "stub_echo"}),
                 json!({"module": "modeflip", "tool": "write"}),
@@ -324,20 +326,21 @@ pub(crate) mod effects {
                 "FAKE_AFT_TOOLCALL_RESULT": super::serving::STUB_RESULT
             }),
             peer_knobs,
+            &[],
+            RigExtensions {
+                modules: json!({"modeflip": registration.module_config()}),
+                ..Default::default()
+            },
             super::serving::SETUP_TIMEOUT,
             super::serving::READ_TIMEOUT,
         )
         .await;
-        // Register the fixture as Pure. The serving side ledgers by the
-        // caller's declaration, so a `mutating:false` re-send can reach the
-        // ledger without a stale-mutability refusal.
-        let registration = modeflip::register_with_response_bytes(
-            &rig.daemon.as_ref().expect("serving daemon").connection_file,
-            ExecutionMode::Pure,
-            gated,
-            response_bytes,
-        )
-        .await;
+        registration
+            .wait_ready(
+                &rig.daemon.as_ref().expect("serving daemon").connection_file,
+                super::serving::SETUP_TIMEOUT,
+            )
+            .await;
         (rig, registration)
     }
 

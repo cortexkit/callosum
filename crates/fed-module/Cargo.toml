@@ -29,6 +29,11 @@ name = "ck-callosum-test-vault"
 path = "tests/support/claustrum_stub.rs"
 required-features = ["fault-hooks"]
 
+[[bin]]
+name = "ck-callosum-test-provider"
+path = "tests/support/forwarded_provider.rs"
+required-features = ["fault-hooks"]
+
 [features]
 default = []
 # Compiles in the store's fault points and the CLI's environment-variable

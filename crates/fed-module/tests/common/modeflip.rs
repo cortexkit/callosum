@@ -1,22 +1,44 @@
-//! In-process tool provider whose tool's read/mutate kind can be changed by
-//! restarting it.
-use std::{path::Path, sync::Arc, time::Duration};
+//! Daemon-supervised tool provider whose kind can change on restart.
 
-use serde_json::json;
-use subc_client_rs::{
-    serve_with_handle, HandlerOutcome, ModuleHandle, ModuleHandler, RequestCtx, SubcModuleError,
+use std::{
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
 };
-use subc_protocol::manifest::{Concurrency, ExecutionMode, ModuleManifest, ProviderRole, Tool};
+
+use serde_json::{json, Value};
+use subc_protocol::{manifest::ExecutionMode, FrameType};
 use tokio::sync::{watch, Semaphore};
+
+use super::forwarded_provider::{wait_pinned, Driver, ProviderLink, MODEFLIP};
 
 pub(crate) struct Journal {
     events: watch::Sender<(usize, usize)>,
     barrier: Option<Semaphore>,
+    mutating: AtomicBool,
+    pub(crate) response_bytes: Option<usize>,
 }
 
 impl Journal {
+    pub(crate) fn new(mode: ExecutionMode, gated: bool, response_bytes: Option<usize>) -> Self {
+        let (events, _) = watch::channel((0, 0));
+        Self {
+            events,
+            barrier: gated.then(|| Semaphore::new(0)),
+            mutating: AtomicBool::new(mode == ExecutionMode::Mutating),
+            response_bytes,
+        }
+    }
+
     pub(crate) fn counts(&self) -> (usize, usize) {
         *self.events.borrow()
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<(usize, usize)> {
+        self.events.subscribe()
     }
 
     pub(crate) fn release(&self) {
@@ -27,7 +49,7 @@ impl Journal {
     }
 
     pub(crate) async fn wait_entered(&self, setup_timeout: Duration) {
-        let mut events = self.events.subscribe();
+        let mut events = self.subscribe();
         tokio::time::timeout(setup_timeout, async {
             while events.borrow_and_update().0 == 0 {
                 events.changed().await.expect("journal closed");
@@ -36,153 +58,74 @@ impl Journal {
         .await
         .expect("modeflip call did not enter");
     }
-}
 
-/// The fixed answer every caller gets unless it registers a response size.
-const DEFAULT_RESPONSE: &[u8] = b"mode-flip-ok";
+    pub(crate) fn mutating(&self) -> bool {
+        self.mutating.load(Ordering::Acquire)
+    }
 
-struct ModeFlipHandler {
-    journal: Arc<Journal>,
-    response: Vec<u8>,
-}
-
-#[async_trait::async_trait]
-impl ModuleHandler for ModeFlipHandler {
-    async fn handle(&self, _ctx: RequestCtx, _body: Vec<u8>) -> HandlerOutcome {
-        let journal = &self.journal;
-        journal.events.send_modify(|(entered, _)| *entered += 1);
-        if let Some(barrier) = &journal.barrier {
-            // Keep the permit consumed so each release admits exactly one call.
+    pub(crate) async fn enter(&self) {
+        self.events.send_modify(|(entered, _)| *entered += 1);
+        if let Some(barrier) = &self.barrier {
+            // Each release admits exactly one call, even across a restart.
             barrier.acquire().await.expect("barrier closed").forget();
         }
-        journal.events.send_modify(|(_, completed)| *completed += 1);
-        HandlerOutcome::Response(self.response.clone())
     }
-}
 
-pub(crate) fn provides(execution_mode: ExecutionMode) -> Vec<ProviderRole> {
-    vec![ProviderRole::ToolProvider {
-        tools: vec![Tool {
-            name: "write".to_string(),
-            description: Some("catalog mutability reclassification probe".to_string()),
-            execution_mode,
-            schema: json!({ "type": "object" }),
-        }],
-        identity_scope: vec![],
-        concurrency: Concurrency::Serial,
-        emits_push: false,
-        sub_supervises: false,
-    }]
-}
-
-fn manifest(execution_mode: ExecutionMode) -> ModuleManifest {
-    ModuleManifest::builder("modeflip", "1.0.0")
-        .protocol_ver(subc_protocol::PROTOCOL_VERSION)
-        .provides(provides(execution_mode))
-        .build()
+    pub(crate) fn complete(&self) {
+        self.events.send_modify(|(_, completed)| *completed += 1);
+    }
 }
 
 pub(crate) struct Registration {
     pub(crate) journal: Arc<Journal>,
-    pub(crate) serve_task: tokio::task::JoinHandle<Result<(), SubcModuleError>>,
-    response: Vec<u8>,
-    _handle: ModuleHandle,
+    link: ProviderLink,
 }
 
 impl Registration {
-    /// Stops this provider and registers it again with `mode`, keeping its
-    /// journal so call counts run across both registrations. The daemon fixes a
-    /// tool's read/mutate kind for the life of a registration and refuses an
-    /// in-place catalog update that changes it, so a kind change takes a new
-    /// HELLO. The daemon may still hold the old registration for a moment after
-    /// its connection closes, so the new HELLO is retried until it is accepted.
+    pub(crate) async fn prepare(
+        mode: ExecutionMode,
+        gated: bool,
+        response_bytes: Option<usize>,
+    ) -> Self {
+        let journal = Arc::new(Journal::new(mode, gated, response_bytes));
+        let link = ProviderLink::start(MODEFLIP, Driver::ModeFlip(Arc::clone(&journal))).await;
+        Self { journal, link }
+    }
+
+    pub(crate) fn module_config(&self) -> Value {
+        self.link.module_config()
+    }
+
+    pub(crate) async fn wait_ready(&self, connection_file: &Path, budget: Duration) {
+        wait_pinned(connection_file, MODEFLIP, None, budget).await;
+    }
+
+    /// Keep the journal and release barrier while the daemon replaces the
+    /// provider process. The replacement asks the rig for its new kind.
     pub(crate) async fn restart(
-        self,
+        &self,
         connection_file: &Path,
         mode: ExecutionMode,
-        setup_timeout: Duration,
-    ) -> Registration {
-        let journal = Arc::clone(&self.journal);
-        let response = self.response.clone();
-        drop(self);
-        let deadline = tokio::time::Instant::now() + setup_timeout;
-        loop {
-            match try_register(
-                connection_file,
-                mode,
-                Arc::clone(&journal),
-                response.clone(),
-            )
-            .await
-            {
-                Ok(registration) => return registration,
-                Err(error) if tokio::time::Instant::now() < deadline => {
-                    eprintln!("modeflip re-registration not accepted yet: {error}");
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                Err(error) => panic!("re-register mode-flip provider: {error}"),
-            }
-        }
+        budget: Duration,
+    ) {
+        let old = wait_pinned(connection_file, MODEFLIP, None, budget).await;
+        self.journal
+            .mutating
+            .store(mode == ExecutionMode::Mutating, Ordering::Release);
+        let mut control = super::connect_consumer(connection_file).await;
+        let reply = super::control_rpc(
+            &mut control,
+            1,
+            json!({"op":"supervisor.restart", "module_id":MODEFLIP}),
+            budget,
+        )
+        .await;
+        assert_eq!(
+            reply.header.ty,
+            FrameType::Response,
+            "restart modeflip: {}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        wait_pinned(connection_file, MODEFLIP, Some(&old), budget).await;
     }
-}
-
-impl Drop for Registration {
-    fn drop(&mut self) {
-        self.serve_task.abort();
-    }
-}
-
-pub(crate) async fn register(
-    connection_file: &Path,
-    mode: ExecutionMode,
-    gated: bool,
-) -> Registration {
-    register_with_response_bytes(connection_file, mode, gated, None).await
-}
-
-/// `response_bytes: Some(n)` makes every call answer an `n`-byte body (the
-/// default answer repeated and truncated), so a vector can control the size
-/// of the terminal the serving ledger records. `None` answers exactly the
-/// 12-byte `mode-flip-ok`.
-pub(crate) async fn register_with_response_bytes(
-    connection_file: &Path,
-    mode: ExecutionMode,
-    gated: bool,
-    response_bytes: Option<usize>,
-) -> Registration {
-    let response = match response_bytes {
-        None => DEFAULT_RESPONSE.to_vec(),
-        Some(len) => DEFAULT_RESPONSE.iter().copied().cycle().take(len).collect(),
-    };
-    let (events, _) = watch::channel((0, 0));
-    let journal = Arc::new(Journal {
-        events,
-        barrier: gated.then(|| Semaphore::new(0)),
-    });
-    try_register(connection_file, mode, journal, response)
-        .await
-        .expect("register mode-flip provider")
-}
-
-async fn try_register(
-    connection_file: &Path,
-    mode: ExecutionMode,
-    journal: Arc<Journal>,
-    response: Vec<u8>,
-) -> Result<Registration, SubcModuleError> {
-    let (handle, serve_future) = serve_with_handle(
-        connection_file,
-        manifest(mode),
-        ModeFlipHandler {
-            journal: Arc::clone(&journal),
-            response: response.clone(),
-        },
-    )
-    .await?;
-    Ok(Registration {
-        journal,
-        serve_task: tokio::spawn(serve_future),
-        response,
-        _handle: handle,
-    })
 }

@@ -118,6 +118,104 @@ async fn assert_session_survives(
 
 // ---- vectors ---------------------------------------------------------------
 
+#[tokio::test]
+#[ignore = "builds sibling binaries and binds loopback ports"]
+async fn unsupervised_read_uses_the_serving_ledger() {
+    use crate::common::{
+        catalog_modules, conformance::serving::SETUP_TIMEOUT, connect_consumer,
+        serving_peer::start_serving_peer_rig,
+    };
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        sync::Arc,
+    };
+    use subc_client_rs::{serve_with_handle, HandlerOutcome, ModuleHandler, RequestCtx};
+    use subc_protocol::manifest::{Concurrency, ExecutionMode, ModuleManifest, ProviderRole, Tool};
+
+    struct Spawnless(Arc<AtomicUsize>);
+    #[async_trait::async_trait]
+    impl ModuleHandler for Spawnless {
+        async fn handle(&self, _: RequestCtx, _: Vec<u8>) -> HandlerOutcome {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            HandlerOutcome::Response(b"spawnless-read".to_vec())
+        }
+    }
+
+    let rig = start_serving_peer_rig(
+        vec![json!({"module":"modeflip", "tool":"write"})],
+        json!({}),
+        json!({}),
+        SETUP_TIMEOUT,
+        READ_TIMEOUT,
+    )
+    .await;
+    let connection = &rig.daemon.as_ref().unwrap().connection_file;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let manifest = ModuleManifest::builder("modeflip", "1.0.0")
+        .protocol_ver(subc_protocol::PROTOCOL_VERSION)
+        .provides(vec![ProviderRole::ToolProvider {
+            tools: vec![Tool {
+                name: "write".into(),
+                description: None,
+                execution_mode: ExecutionMode::Pure,
+                schema: json!({"type":"object"}),
+            }],
+            identity_scope: vec![],
+            concurrency: Concurrency::Serial,
+            emits_push: false,
+            sub_supervises: false,
+        }])
+        .build();
+    // Deliberately register from the test process instead of the supervisor.
+    let (_module, serve) = serve_with_handle(connection, manifest, Spawnless(Arc::clone(&calls)))
+        .await
+        .unwrap();
+    let serving = tokio::spawn(serve);
+    let mut control = connect_consumer(connection).await;
+    crate::common::forwarded_provider::assert_pin_capability(&mut control, 1, READ_TIMEOUT).await;
+    let catalog = catalog_modules(&mut control, 2, READ_TIMEOUT).await;
+    let entry = catalog
+        .iter()
+        .find(|module| module["module_id"] == "modeflip")
+        .unwrap();
+    assert!(
+        entry["spawn"].is_null(),
+        "fallback fixture must be spawn-less"
+    );
+
+    let mut peer = dial_effects(&rig, INCARNATION_A).await;
+    tokio::time::timeout(SETUP_TIMEOUT, async {
+        loop {
+            let (_, snapshot) = snapshot_or_close(&mut peer, SETUP_TIMEOUT).await.unwrap();
+            if snapshot["modules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["module_id"] == "modeflip")
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("serving did not publish the spawn-less target");
+
+    let mut frames = Vec::new();
+    let expected = effect(INCARNATION_A, 1);
+    send_modeflip(&mut peer, INCARNATION_A, 1, false).await;
+    let first = terminal_for(&mut peer, &mut frames, &expected).await;
+    assert_response(&first, "spawnless-read");
+    send_modeflip(&mut peer, INCARNATION_A, 1, false).await;
+    let replay = terminal_for(&mut peer, &mut frames, &expected).await;
+    assert_response(&replay, "spawnless-read");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "same effect must replay the ledger outcome"
+    );
+    serving.abort();
+}
+
 /// fed-wire §14 11, in-flight arm: "a replayed `call` header (same
 /// incarnation+seq, in-flight ...) gets `fed_duplicate_effect` with zero
 /// loopback frames."
