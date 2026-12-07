@@ -3,6 +3,49 @@
 
 use super::*;
 
+#[test]
+fn trust_restore_classifies_every_migrated_table_exactly_once() {
+    let directory = TestDir::new("trust-table-classification");
+    let store = FedStore::open(&trust_store_descriptor(&directory.join("store.db"))).unwrap();
+    let actual = store
+        .store
+        .with_conn(|conn| {
+            let mut query = conn.prepare(
+                "SELECT name FROM sqlite_schema WHERE type = 'table'
+             AND name NOT IN ('cortexkit_owner', 'cortexkit_schema_version')",
+            )?;
+            let rows = query.query_map([], |row| row.get::<_, String>(0))?;
+            rows.map(|row| row.map(|name| (name, 1)))
+                .collect::<rusqlite::Result<BTreeMap<_, _>>>()
+        })
+        .unwrap();
+    let mut classified = BTreeMap::new();
+    for table in TRUST_TABLES
+        .iter()
+        .map(|spec| spec.name)
+        .chain(NEVER_RESTORE_TABLES.iter().copied())
+        .chain(DERIVED_TABLES.iter().copied())
+        .chain(EPHEMERAL_TABLES.iter().copied())
+    {
+        *classified.entry(table.to_string()).or_insert(0) += 1;
+    }
+    let inconsistencies: Vec<_> = actual
+        .keys()
+        .chain(classified.keys())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|name| {
+            let expected = actual.get(name).copied().unwrap_or(0);
+            let count = classified.get(name).copied().unwrap_or(0);
+            (count != expected).then_some((name, count, expected))
+        })
+        .collect();
+    assert!(
+        inconsistencies.is_empty(),
+        "(table, classification count, expected): {inconsistencies:?}"
+    );
+}
+
 /// An in-memory database holding every table both gates inspect, all empty.
 fn gate_tables() -> rusqlite::Connection {
     let conn = rusqlite::Connection::open_in_memory().unwrap();

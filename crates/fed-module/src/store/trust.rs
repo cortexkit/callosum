@@ -1925,8 +1925,6 @@ pub(super) fn import_trust_document_with_clock(
              UNION SELECT public_key_hex, ?1 FROM paired_devices",
             [imported_at],
         )?;
-        // Imported trust history is not a verified live account snapshot.
-        transaction.execute("DELETE FROM rdv_registry_approval_keys", [])?;
         let ledger_epoch = uuid::Uuid::new_v4().to_string();
         // The identity is fresh, including its machine id: the document's id
         // named the exporting machine and is only compared, never copied, and

@@ -420,6 +420,8 @@ const NEVER_RESTORE_TABLES: &[&str] = &[
     "ledger_meta",
     "ledger_confirmed_ranges",
     "ledger_peer_usage",
+    "share_calls",
+    "share_prune_boundary",
     "fed_counters",
     "fed_audit",
     "fed_audit_checkpoint",
@@ -428,6 +430,10 @@ const NEVER_RESTORE_TABLES: &[&str] = &[
 ];
 
 const DERIVED_TABLES: &[&str] = &[
+    // Store-owned identity and counters are initialized on the destination.
+    "fed_identity",
+    "ceremony_sequence",
+    "fed_roster_revision",
     "rdv_tombstone_summary",
     "rdv_tombstone_revision",
     "device_configuration_state",
@@ -440,8 +446,12 @@ const EPHEMERAL_TABLES: &[&str] = &[
     "hub_peer_choices",
     // Catalogs are local observations, not pairing authority restored by import.
     "peer_catalogs",
+    "federated_scope_epochs",
+    "peer_keys",
+    "peer_facts",
     // Ceremony evidence is local observation, never restored trust authority.
     "cpair_peer_evidence",
+    "cpair_windows",
     "remote_pair_windows",
     "remote_pair_opens",
     "remote_pair_receipts",
@@ -453,10 +463,12 @@ const EPHEMERAL_TABLES: &[&str] = &[
     "qr_credential_selector",
     "rdv_candidates",
     "rdv_registry_platform",
+    "rdv_registry_approval_keys",
     "rdv_own_registry_name",
     "rdv_ack_outbox",
     "device_removed_outbox",
     "rdv_join_notices",
+    "rdv_device_notice_seen",
     "rdv_pairing_windows",
     "rdv_pairing_ceremonies",
     "rdv_relay_attempts",
