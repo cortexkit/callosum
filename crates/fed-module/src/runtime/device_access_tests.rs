@@ -697,13 +697,13 @@ async fn device_access_watch_folds_a_burst_of_pairing_signals_into_two_reads() {
 
 #[tokio::test]
 async fn two_device_access_watches_share_the_initial_read_for_one_device() {
-    let f = Fixture::new();
+    let mut f = Fixture::new();
     f.install(false);
-    let runtime = &f.inventory.runtime;
+    let runtime = Arc::clone(&f.inventory.runtime);
     let started = runtime.inventory_read_count();
     let mut sessions = Vec::new();
     for _ in 0..2 {
-        let runtime = Arc::clone(runtime);
+        let runtime = Arc::clone(&runtime);
         let request = f.request(WATCH, json!({}));
         let (send, receive) = mpsc::channel(2);
         let stop = CancellationToken::new();
@@ -734,13 +734,33 @@ async fn two_device_access_watches_share_the_initial_read_for_one_device() {
     }
     assert_eq!(notices[0], notices[1]);
     assert_eq!(runtime.inventory_read_count() - started, 1);
-    tokio::time::pause();
-    tokio::time::advance(crate::management_watch::LOCAL_BACKSTOP + Duration::from_secs(1)).await;
-    tokio::task::yield_now().await;
-    assert_eq!(
-        runtime.inventory_read_count() - started,
-        2,
-        "both subscribers share the idle backstop"
+
+    // A change reaches both subscribers through one shared read. The shared
+    // store-revision probe also reads once when it takes its first sample,
+    // and when that lands relative to the first read depends on scheduling,
+    // so allow it: shared reads stay at most 3 here (first read, that probe
+    // read, the change), where one read per subscriber would be at least 4.
+    f.save("shared-change", vec![operation("read", false)])
+        .await;
+    let mut changed = Vec::new();
+    for (receive, _, _) in &mut sessions {
+        let notice = timeout(Duration::from_secs(30), async {
+            loop {
+                let notice = receive.recv().await.unwrap();
+                if notice != notices[0] {
+                    break notice;
+                }
+            }
+        })
+        .await
+        .expect("the change reaches every subscriber");
+        changed.push(notice);
+    }
+    assert_eq!(changed[0], changed[1]);
+    let reads = runtime.inventory_read_count() - started;
+    assert!(
+        (2..=3).contains(&reads),
+        "both subscribers share each refresh read, got {reads} reads"
     );
     for (_, stop, task) in sessions {
         stop.cancel();
