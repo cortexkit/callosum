@@ -757,6 +757,86 @@
         );
         harness.cleanup();
     }
+
+    #[tokio::test]
+    async fn remote_tools_off_refuses_bound_tool_call_but_allows_management() {
+        let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+        let (settings_tx, settings_rx) = watch::channel(None);
+        harness.settings = Some(settings_rx);
+        let _pump = harness.spawn_origin_pump();
+        let mut handler = harness.provider_handler(300_000);
+        Arc::get_mut(&mut handler)
+            .unwrap()
+            .ops_modes
+            .insert("usage.get".into(), WireOpKind::Query);
+        handler
+            .bind_surface(
+                11,
+                &subc_protocol::RouteTarget::ToolProvider {
+                    module_id: "fed:peer:remote".into(),
+                },
+            )
+            .unwrap();
+        handler
+            .bind_surface(
+                12,
+                &subc_protocol::RouteTarget::ManagementSurface {
+                    module_id: "fed:peer:remote".into(),
+                },
+            )
+            .unwrap();
+
+        let mut settings = crate::settings::Settings::default();
+        settings.live.access.remote_tools_enabled = false;
+        settings_tx.send_replace(Some(settings));
+        let tool_call =
+            handler.handle_bound_request(11, CancellationToken::new(), call_body("mutate"));
+        tokio::pin!(tool_call);
+        let refusal = tokio::select! {
+            outcome = &mut tool_call => outcome,
+            frame = harness.next_peer_call_frame(Duration::from_secs(30)) => {
+                panic!("refused tool call reached the peer: {frame:?}");
+            }
+        };
+        assert_eq!(
+            refusal,
+            subc_client_rs::HandlerOutcome::Error {
+                code: "fed_remote_tools_off".into(),
+                message: "Tools on other computers are off on this computer.".into(),
+            }
+        );
+        assert!(harness.no_peer_frame_for(Duration::from_millis(100)).await);
+        assert!(harness
+            .store
+            .send_log_unsettled_for_peer(&harness.peer_fp)
+            .unwrap()
+            .is_empty());
+
+        let management = tokio::spawn({
+            let handler = Arc::clone(&handler);
+            async move {
+                handler
+                    .handle_bound_request(
+                        12,
+                        CancellationToken::new(),
+                        management_call_body("usage.get"),
+                    )
+                    .await
+            }
+        });
+        let frame = harness.next_peer_call_frame(Duration::from_secs(30)).await;
+        let (effect, surface, mutating, _) = take_call_surface(frame);
+        assert_eq!(surface, CallSurface::Management);
+        assert_eq!(mutating, Some(false));
+        harness
+            .send_terminal(&effect, "response", b"ok".to_vec())
+            .await;
+        assert_eq!(
+            management.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Response(b"ok".to_vec())
+        );
+        harness.cleanup();
+    }
     #[cfg(test)]
     #[tokio::test]
     async fn vault_reexport_requires_attested_vault_on_bind_and_every_call() {

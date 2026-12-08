@@ -77,6 +77,9 @@ pub fn document() -> Value {
                 "confirm_hub_change": leaf(json!({"type":"boolean", "default":true, "x-ck-bound":"raise_only", "x-ck-ordering":[false, true]}), "Confirm message hub changes", "Ask for this computer's approval when choosing or clearing the message hub.", "live"),
                 "access_changes_from": leaf(json!({"type":"string", "enum":["computer", "app_only"], "default":"computer", "x-ck-bound":"raise_only", "x-ck-ordering":["computer", "app_only"]}), "Allow device access changes from", "Choose whether device access can be granted from this computer or only from the Alfonso app.", "live"),
             })),
+            "remote_tools": group("Remote tools", json!({
+                "enabled": leaf(json!({"type":"boolean", "default":true, "x-ck-bound":"lower_only", "x-ck-ordering":[false, true]}), "Use tools on other computers", "Let agents on this computer use tools on your other paired computers.", "live"),
+            })),
         }),
     );
     root["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
@@ -250,6 +253,7 @@ pub struct AccessSettings {
     pub confirm_sharing_on: bool,
     pub confirm_hub_change: bool,
     pub access_changes_from: AccessChangesFrom,
+    pub remote_tools_enabled: bool,
 }
 
 impl Default for AccessSettings {
@@ -258,7 +262,21 @@ impl Default for AccessSettings {
             confirm_sharing_on: true,
             confirm_hub_change: true,
             access_changes_from: AccessChangesFrom::Computer,
+            remote_tools_enabled: true,
         }
+    }
+}
+
+impl AccessSettings {
+    pub(crate) fn from_live(receiver: Option<&watch::Receiver<Option<Settings>>>) -> Self {
+        receiver
+            .and_then(|receiver| {
+                receiver
+                    .borrow()
+                    .as_ref()
+                    .map(|settings| settings.live.access)
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -372,6 +390,7 @@ impl Settings {
                         "app_only" => AccessChangesFrom::AppOnly,
                         _ => unreachable!("validated access source"),
                     },
+                    remote_tools_enabled: boolean("remote_tools", "enabled"),
                 },
             },
         };
@@ -706,7 +725,8 @@ mod tests {
                 "audit":{"keep_days":30,"max_records":500000},
                 "devices":{"calls_at_once":64,"live_watches":16,"max_message_mb":16,"call_time_limit_minutes":5,
                     "reconnect_grace_seconds":90,"change_records_keep_hours":24,"change_records_max":4096,"change_records_max_mb":256,
-                    "confirm_sharing_on":true,"confirm_hub_change":true,"access_changes_from":"computer"}
+                    "confirm_sharing_on":true,"confirm_hub_change":true,"access_changes_from":"computer"},
+                "remote_tools":{"enabled":true}
             })
         );
         assert!(Settings::validate(
@@ -715,6 +735,18 @@ mod tests {
             DeveloperFlags::default()
         )
         .is_err());
+    }
+
+    #[test]
+    fn remote_tools_setting_is_live_and_can_only_be_restricted() {
+        let declaration = document();
+        let group = &declaration["properties"]["remote_tools"];
+        let enabled = &group["properties"]["enabled"];
+        assert_eq!(group["title"], "Remote tools");
+        assert_eq!(enabled["default"], true);
+        assert_eq!(enabled["x-ck-bound"], "lower_only");
+        assert_eq!(enabled["x-ck-ordering"], json!([false, true]));
+        assert_eq!(enabled["x-ck-apply"], "live");
     }
 
     #[test]
@@ -750,17 +782,21 @@ mod tests {
         active
             .apply(
                 MODULE,
-                view(json!({"devices": {
-                    "confirm_sharing_on": false,
-                    "confirm_hub_change": false,
-                    "access_changes_from": "app_only"
-                }})),
+                view(json!({
+                    "devices": {
+                        "confirm_sharing_on": false,
+                        "confirm_hub_change": false,
+                        "access_changes_from": "app_only"
+                    },
+                    "remote_tools": {"enabled": false}
+                })),
             )
             .unwrap();
         let access = reader.borrow().as_ref().unwrap().live.access;
         assert_eq!(access, active.access());
         assert!(!access.confirm_sharing_on);
         assert!(!access.confirm_hub_change);
+        assert!(!access.remote_tools_enabled);
         assert!(!access.access_changes_from.allows_widening(false));
         assert!(access.access_changes_from.allows_widening(true));
         assert!(active

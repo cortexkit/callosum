@@ -847,6 +847,15 @@ impl ReexportHandler {
         body: Vec<u8>,
         attribution: crate::claims::Attribution,
     ) -> subc_client_rs::HandlerOutcome {
+        if surface_kind == CallSurfaceKind::Tool
+            && !crate::settings::AccessSettings::from_live(self.settings.as_ref())
+                .remote_tools_enabled
+        {
+            return subc_client_rs::HandlerOutcome::Error {
+                code: "fed_remote_tools_off".into(),
+                message: "Tools on other computers are off on this computer.".into(),
+            };
+        }
         if let Some(outcome) = self
             .admission
             .away_error(self.provider_generation, &self.peer_name)

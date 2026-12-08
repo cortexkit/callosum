@@ -1,8 +1,9 @@
 use super::*;
+use subc_protocol::manifest::ProviderRole;
 
 pub(super) struct DrainingRegistration {
     generation: u64,
-    _handle: Box<dyn ProviderModuleHandle>,
+    _catalog: Arc<ProviderCatalog>,
     task: tokio_util::task::AbortOnDropHandle<()>,
     stop: Option<ModuleStopHandle>,
 }
@@ -11,7 +12,7 @@ impl DrainingRegistration {
     fn new(entry: ProviderEntry) -> Self {
         Self {
             generation: entry.authority_generation,
-            _handle: entry.handle,
+            _catalog: entry.catalog,
             task: tokio_util::task::AbortOnDropHandle::new(entry.task),
             stop: entry.stop,
         }
@@ -197,6 +198,93 @@ impl ProviderModuleHandle for FakeProviderModuleHandle {
         _provides: Vec<subc_protocol::manifest::ProviderRole>,
     ) -> Result<(), String> {
         Ok(())
+    }
+}
+
+pub(super) struct ProviderCatalog {
+    handle: Box<dyn ProviderModuleHandle>,
+    settings: Option<watch::Receiver<Option<crate::settings::Settings>>>,
+    // Both the peer catalog and the local setting can change the daemon's list.
+    // Wait for the daemon to acknowledge each update before sending another.
+    state: Mutex<ProviderCatalogState>,
+}
+
+struct ProviderCatalogState {
+    peer_roles: Vec<ProviderRole>,
+    published_tools_enabled: bool,
+}
+
+fn hide_remote_tools(roles: &mut [ProviderRole]) {
+    for role in roles {
+        if let ProviderRole::ToolProvider { tools, .. } = role {
+            // The daemon fixes role kinds at registration. Keep the role and
+            // its routes even when the list is empty.
+            tools.clear();
+        }
+    }
+}
+
+impl ProviderCatalog {
+    fn new(
+        handle: Box<dyn ProviderModuleHandle>,
+        settings: Option<watch::Receiver<Option<crate::settings::Settings>>>,
+        state: ProviderCatalogState,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            handle,
+            settings,
+            state: Mutex::new(state),
+        })
+    }
+
+    fn tools_enabled(&self) -> bool {
+        crate::settings::AccessSettings::from_live(self.settings.as_ref()).remote_tools_enabled
+    }
+
+    async fn publish(
+        &self,
+        peer_roles: &[ProviderRole],
+        tools_enabled: bool,
+    ) -> Result<(), String> {
+        let mut roles = peer_roles.to_vec();
+        if !tools_enabled {
+            hide_remote_tools(&mut roles);
+        }
+        self.handle.catalog_update(roles).await
+    }
+
+    async fn update_metadata(&self, peer_roles: Vec<ProviderRole>) -> Result<(), String> {
+        let mut state = self.state.lock().await;
+        let tools_enabled = self.tools_enabled();
+        self.publish(&peer_roles, tools_enabled).await?;
+        state.peer_roles = peer_roles;
+        state.published_tools_enabled = tools_enabled;
+        Ok(())
+    }
+
+    async fn update_visibility(&self) -> Result<(), String> {
+        let mut state = self.state.lock().await;
+        let tools_enabled = self.tools_enabled();
+        if state.published_tools_enabled != tools_enabled {
+            self.publish(&state.peer_roles, tools_enabled).await?;
+            state.published_tools_enabled = tools_enabled;
+        }
+        Ok(())
+    }
+
+    async fn follow_settings(&self, peer: &str, module: &str) {
+        let mut settings = self.settings.clone();
+        loop {
+            // Also check once after HELLO, in case the value changed while
+            // registration was in flight.
+            if let Err(error) = self.update_visibility().await {
+                tracing::warn!(target: "runtime",
+                    "catalog.update for fed:{peer}:{module} failed ({error})");
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            } else {
+                crate::settings::changed(&mut settings).await;
+            }
+        }
     }
 }
 
@@ -524,7 +612,7 @@ impl ProviderSet {
                     // registered manifest describes one build.
                     // Captured mutability must likewise stay unchanged here.
                     let provides = manifests[id].provides.clone();
-                    let update = entry.handle.catalog_update(provides).await;
+                    let update = entry.catalog.update_metadata(provides).await;
                     match update {
                         Ok(()) => {
                             self.providers.get_mut(id).unwrap().modules_hash = hash;
@@ -760,7 +848,7 @@ impl ProviderSet {
         &self,
         remote_id: &str,
         module: &RemoteModule,
-        manifest: subc_protocol::manifest::ModuleManifest,
+        mut manifest: subc_protocol::manifest::ModuleManifest,
     ) -> Result<SpawnedProvider, String> {
         let registered_module_version = manifest.module_version.clone();
         let (tool_modes, ops_modes) = provider_modes(module);
@@ -785,6 +873,7 @@ impl ProviderSet {
         let handler = Arc::new(ReexportHandler {
             session: self.session.clone(),
             admission: Arc::clone(&self.admission),
+            settings: self.shared.settings.clone(),
             health: Arc::clone(&self.shared.health),
             peer_name: self.peer_name.clone(),
             outbound: Arc::clone(&self.outbound),
@@ -815,6 +904,16 @@ impl ProviderSet {
             .dispatch
             .remote_provider_registrations
             .register(Arc::clone(&handler));
+        let settings = self.shared.settings.clone();
+        let published_tools_enabled =
+            crate::settings::AccessSettings::from_live(settings.as_ref()).remote_tools_enabled;
+        let catalog_state = ProviderCatalogState {
+            peer_roles: manifest.provides.clone(),
+            published_tools_enabled,
+        };
+        if !published_tools_enabled {
+            hide_remote_tools(&mut manifest.provides);
+        }
         #[cfg(test)]
         if self
             .fake_provider_spawn
@@ -846,7 +945,11 @@ impl ProviderSet {
                     operation_delivery: module.operation_delivery.clone(),
                     modules_hash: module_hash(module),
                     module_version: registered_module_version.clone(),
-                    handle: Box::new(FakeProviderModuleHandle),
+                    catalog: ProviderCatalog::new(
+                        Box::new(FakeProviderModuleHandle),
+                        settings,
+                        catalog_state,
+                    ),
                     task,
                     stop: None,
                     concurrency: module.concurrency,
@@ -886,11 +989,30 @@ impl ProviderSet {
             generation: authority_generation,
             repair: Some((self.owner.clone(), remote_id.to_owned())),
         };
+        let catalog = ProviderCatalog::new(Box::new(handle), settings, catalog_state);
+        let follow_settings = !tool_modes.is_empty();
+        let peer = self.fingerprint.clone();
+        let module_id = remote_id.to_owned();
         let task = tokio::spawn(ProviderServeTask::new(
-            async move {
-                let _inventory_registration = inventory_registration;
-                if let Err(e) = serve_future.await {
-                    tracing::warn!(target: "runtime", "re-export provider serve loop ended: {e}");
+            {
+                let catalog = Arc::clone(&catalog);
+                async move {
+                    let _inventory_registration = inventory_registration;
+                    let watch_settings = async {
+                        if follow_settings {
+                            catalog.follow_settings(&peer, &module_id).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    };
+                    tokio::select! {
+                        result = serve_future => {
+                            if let Err(e) = result {
+                                tracing::warn!(target: "runtime", "re-export provider serve loop ended: {e}");
+                            }
+                        }
+                        () = watch_settings => {}
+                    }
                 }
             },
             termination,
@@ -904,7 +1026,7 @@ impl ProviderSet {
                 operation_delivery: module.operation_delivery.clone(),
                 modules_hash: module_hash(module),
                 module_version: registered_module_version,
-                handle: Box::new(handle),
+                catalog,
                 task,
                 stop: Some(stop),
                 concurrency: module.concurrency,
@@ -934,7 +1056,7 @@ impl ProviderSet {
                 }
                 _ => entry.task.abort(),
             }
-            drop(entry.handle);
+            drop(entry.catalog);
             let admission = Arc::clone(&self.admission);
             tokio::spawn(async move {
                 admission.wait_provider_fully_quiescent(generation).await;

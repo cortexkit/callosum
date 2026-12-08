@@ -1170,6 +1170,7 @@
         let handler = Arc::new(ReexportHandler {
             session: manager.link.session.clone(),
             admission: Arc::clone(&manager.link.admission),
+            settings: manager.runtime.shared.settings.clone(),
             health: Arc::clone(&health),
             peer_name: "peer".to_string(),
             outbound: Arc::clone(&manager.link.outbound),

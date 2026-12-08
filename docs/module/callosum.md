@@ -514,6 +514,17 @@ remove access, turn off sharing and unpair a device from `ck`. Remote pairing
 still asks on the confirming computer, and previously granted permissions to
 add devices still stand until you withdraw them.
 
+### Remote tools
+
+### `/remote_tools/enabled`
+
+Default: `true`. Let agents on this computer use tools on your other paired
+computers. Turn it off to hide those tools and refuse calls to them, including
+on routes that are already open. Turn it back on to see the tools again. This
+setting can be set only in your own settings and applies without restarting.
+It does not change what you share with other devices or how paired computers
+stay in sync.
+
 ## Commands
 
 You can also run each command as `ck-callosum <command>`, for example when

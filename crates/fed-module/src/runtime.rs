@@ -2213,7 +2213,7 @@ struct ProviderEntry {
     operation_delivery: std::collections::BTreeMap<String, String>,
     modules_hash: u64,
     module_version: String,
-    handle: Box<dyn ProviderModuleHandle>,
+    catalog: Arc<providers::ProviderCatalog>,
     task: tokio::task::JoinHandle<()>,
     stop: Option<ModuleStopHandle>,
     concurrency: Option<fed_core::catalog::WireConcurrency>,
@@ -2325,6 +2325,7 @@ impl RouteClaims {
 struct ReexportHandler {
     session: PeerLinkHandle,
     admission: Arc<PeerAdmission>,
+    settings: Option<watch::Receiver<Option<crate::settings::Settings>>>,
     health: Arc<HealthState>,
     peer_name: String,
     outbound: Arc<Mutex<HashMap<EffectRef, OutboundEffect>>>,

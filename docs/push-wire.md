@@ -1466,6 +1466,12 @@ effect. The last verified computer catalog is local persisted state, restored
 as away after restart and discarded on revocation or a catalog protocol violation.
 `devices_watch` snapshots have the same additive field.
 
+When `/remote_tools/enabled` is off, calls to tools on paired computers are
+refused locally with `fed_remote_tools_off` and the message "Tools on other
+computers are off on this computer." Nothing is sent to the paired computer,
+so the caller can retry once the setting is back on. Management calls are not
+affected.
+
 `release_build` is `true` only while the device's current session has proved a
 release build: its first frame after `hello` was a `session_assertion` (fed-wire
 §3.6.1) that verified against the App Attest key recorded for an iOS `phone` row at

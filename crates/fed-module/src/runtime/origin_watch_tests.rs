@@ -507,6 +507,13 @@ impl ProviderTestDaemon {
     }
 
     async fn registered(&self) -> TcpStream {
+        self.registered_with_ops(Vec::new()).await.0
+    }
+
+    async fn registered_with_ops(
+        &self,
+        subc_ops: Vec<String>,
+    ) -> (TcpStream, subc_protocol::manifest::ModuleManifest) {
         use crate::subc::scripted_daemon::reply;
         use subc_protocol::FrameType;
         use subc_transport::{connection_file, read_frame, write_frame};
@@ -524,9 +531,11 @@ impl ProviderTestDaemon {
             .unwrap();
             let hello = read_frame(&mut stream).await.unwrap().unwrap();
             assert_eq!(hello.header.ty, FrameType::Hello);
+            let hello_body: subc_protocol::ModuleHelloBody =
+                serde_json::from_slice(&hello.body).unwrap();
             let ack = subc_protocol::ModuleHelloAckBody {
                 negotiated_ver: subc_protocol::PROTOCOL_VERSION,
-                subc_ops: Vec::new(),
+                subc_ops,
                 subc_capabilities: Vec::new(),
                 storage: None,
                 machine_id: None,
@@ -544,11 +553,133 @@ impl ProviderTestDaemon {
             )
             .await
             .unwrap();
-            stream
+            (stream, hello_body.manifest)
         })
         .await
         .expect("the provider never registered with the daemon")
     }
+}
+
+async fn ack_remote_tools_catalog_update(
+    stream: &mut TcpStream,
+) -> Vec<subc_protocol::manifest::ProviderRole> {
+    use crate::subc::scripted_daemon::reply;
+    use subc_protocol::session::{ModuleControlRequestFromModule, ModuleControlResponseToModule};
+    use subc_protocol::FrameType;
+    use subc_transport::{read_frame, write_frame};
+
+    let update = timeout(Duration::from_secs(30), read_frame(stream))
+        .await
+        .expect("the provider never published the tool catalog")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (update.header.ty, update.header.channel),
+        (FrameType::Request, 0)
+    );
+    let ModuleControlRequestFromModule::CatalogUpdate { provides, .. } =
+        serde_json::from_slice(&update.body).unwrap()
+    else {
+        panic!("expected a provider catalog.update");
+    };
+    write_frame(
+        stream,
+        &reply(
+            FrameType::Response,
+            0,
+            0,
+            update.header.corr,
+            serde_json::to_vec(&ModuleControlResponseToModule::CatalogUpdate {}).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    provides
+}
+
+#[tokio::test]
+async fn remote_tools_catalog_follows_setting_and_peer_metadata() {
+    use subc_protocol::manifest::ProviderRole;
+    use subc_protocol::session::MODULE_TO_SUBC_OP_CATALOG_UPDATE;
+
+    let mut harness = Harness::new(&[FEATURE_EFFECTS_V1]).await;
+    let mut settings = crate::settings::Settings::default();
+    settings.live.access.remote_tools_enabled = false;
+    let (settings_tx, settings_rx) = watch::channel(Some(settings.clone()));
+    harness.settings = Some(settings_rx);
+    let (session, _events, _, link) = harness.peer_session(None, None);
+    let daemon = ProviderTestDaemon::new(&session.shared.connection_file).await;
+    let mut module = provider_reconcile_test_module();
+    module.management = Some(fed_core::catalog::ManagementSurface {
+        operations: vec![fed_core::catalog::ManagementOp {
+            payload_max_bytes: None,
+            name: "usage.get".into(),
+            kind: WireOpKind::Query,
+        }],
+        config_schema: serde_json::json!({"type":"object"}),
+    });
+    let ((), (mut local, manifest)) = tokio::join!(
+        link.reconcile_providers(1, vec![module.clone()]),
+        daemon.registered_with_ops(vec![MODULE_TO_SUBC_OP_CATALOG_UPDATE.into()])
+    );
+    let [ProviderRole::ToolProvider { tools, .. }, management @ ProviderRole::ManagementSurface { .. }] =
+        manifest.provides.as_slice()
+    else {
+        panic!("both tool and management roles must stay registered");
+    };
+    assert!(
+        tools.is_empty(),
+        "the catalog must be empty at registration while off"
+    );
+    let generation = link.provider_snapshot();
+    assert_eq!(generation.len(), 1);
+
+    settings.live.access.remote_tools_enabled = true;
+    settings_tx.send_replace(Some(settings.clone()));
+    let enabled = ack_remote_tools_catalog_update(&mut local).await;
+    let [ProviderRole::ToolProvider { tools, .. }, published_management] = enabled.as_slice()
+    else {
+        panic!("expected both roles in catalog update");
+    };
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, "read");
+    assert_eq!(published_management, management);
+
+    settings.live.access.remote_tools_enabled = false;
+    settings_tx.send_replace(Some(settings.clone()));
+    let disabled = ack_remote_tools_catalog_update(&mut local).await;
+    assert_eq!(disabled, manifest.provides);
+
+    let refreshed_description = "Read after the peer catalog changes";
+    module.tools[0].description = Some(refreshed_description.into());
+    let ((), refreshed) = tokio::join!(
+        link.reconcile_providers(2, vec![module]),
+        ack_remote_tools_catalog_update(&mut local)
+    );
+    assert_eq!(
+        refreshed, disabled,
+        "a peer refresh must not restore hidden tools"
+    );
+
+    settings.live.access.remote_tools_enabled = true;
+    settings_tx.send_replace(Some(settings));
+    let reenabled = ack_remote_tools_catalog_update(&mut local).await;
+    let [ProviderRole::ToolProvider { tools, .. }, published_management] = reenabled.as_slice()
+    else {
+        panic!("expected both roles in catalog update");
+    };
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, "read");
+    assert_eq!(tools[0].description.as_deref(), Some(refreshed_description));
+    assert_eq!(published_management, management);
+    assert_eq!(
+        link.provider_snapshot(),
+        generation,
+        "updates must not replace the provider"
+    );
+    drop(local);
+    link.teardown_providers().await;
+    harness.cleanup();
 }
 
 async fn start_provider_drain_call(local: &mut TcpStream, harness: &mut Harness) -> EffectRef {

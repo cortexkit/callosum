@@ -1865,6 +1865,7 @@ impl PhoneHello {
 struct Harness {
     root: PathBuf,
     store: Arc<FedStore>,
+    settings: Option<watch::Receiver<Option<crate::settings::Settings>>>,
     handle: SessionHandle,
     link_handle: PeerLinkHandle,
     admission: Arc<PeerAdmission>,
@@ -2005,6 +2006,7 @@ impl Harness {
         Self {
             root,
             store,
+            settings: None,
             handle,
             link_handle,
             admission,
@@ -2130,7 +2132,7 @@ impl Harness {
         self.admission.state.lock().unwrap().static_expose = peer.expose.clone().into();
         let dispatch = ConsumerDispatchShared::disconnected();
         let shared = Arc::new(Shared {
-            settings: None,
+            settings: self.settings.clone(),
             remote_pairing: Default::default(),
             secrets: Default::default(),
             catalog,
@@ -2236,6 +2238,7 @@ impl Harness {
         Arc::new(ReexportHandler {
             session: self.link_handle.clone(),
             admission: Arc::clone(&self.admission),
+            settings: self.settings.clone(),
             health: Arc::clone(&self.health),
             peer_name: "peer".to_string(),
             outbound: Arc::clone(&self.outbound),
@@ -2271,6 +2274,7 @@ impl Harness {
         Arc::new(ReexportHandler {
             session: self.link_handle.clone(),
             admission: Arc::clone(&self.admission),
+            settings: self.settings.clone(),
             health: Arc::clone(&self.health),
             peer_name: "peer".to_string(),
             outbound: Arc::clone(&self.outbound),
