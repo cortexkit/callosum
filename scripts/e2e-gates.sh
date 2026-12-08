@@ -64,7 +64,8 @@ spawn two-daemon cargo test --locked -p fed-module --test it -- --ignored two_da
 spawn identity-read cargo test --locked -p fed-module --test identity_read_e2e -- --ignored
 for suite in fed_wire_conformance_smoke fed_wire_conformance_refusals \
     fed_wire_conformance_surface fed_wire_conformance_dedup \
-    fed_wire_conformance_budget fed_wire_conformance_effects_v2 serving_drain_e2e device_class federated_scopes rig_ports qr_pairing reference_leaf \
+    fed_wire_conformance_budget fed_wire_conformance_effects_v2 serving_drain_e2e device_class federated_scopes \
+    provider_route_binds rig_ports qr_pairing reference_leaf \
     fed_wire_conformance_origin_smoke fed_wire_conformance_origin_14 \
     fed_wire_conformance_origin_14b fed_wire_conformance_origin_14c share_coexistence remote_pairing; do
     spawn "$suite" cargo test --locked -p fed-module --test it -- --ignored "${suite}::"

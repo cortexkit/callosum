@@ -47,5 +47,5 @@ UPDATE_PROVIDER_ROUTE_BIND_VECTORS=1 cargo test --locked -p fed-module --test it
 ```
 
 Without `UPDATE_PROVIDER_ROUTE_BIND_VECTORS`, the test compares the recording
-against `cases.json` byte for byte. `SHA256SUMS` pins the published sample and
-this README.
+against `cases.json` byte for byte. The daemon suite in `scripts/e2e-gates.sh`
+runs in compare mode. `SHA256SUMS` pins the published sample and this README.

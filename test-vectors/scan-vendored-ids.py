@@ -77,6 +77,8 @@ ALLOWED_MODULE_IDS = {
     "insula",
     # Live locally and exercised by this repository's own wire vectors.
     "aft",
+    # Provider route binds name Connected Devices as the principal and scope owner.
+    "callosum",
     # Remote-provider inventory samples name this live computer module.
     "occipital",
     "prefrontal",
@@ -161,6 +163,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "sha256": "88cbe3cfa45bc5f7568999024dce29e41caf466268e4fb00ef633cdb2526ed98",
         "source_repo": "callosum (production-generated local-caller-outcomes-v1 vectors)",
         "source_path": "crates/fed-module/src/runtime/local_caller_outcomes_tests.rs",
+    },
+    "test-vectors/provider-route-binds-v1/README.md": {
+        "sha256": "b9ae18627aeda3fb3bffb2f87dae1cbb88fd9e0491bb20927a6badbfad3756bc",
+        "source_repo": "callosum (provider-route-binds-v1 vectors)",
+        "source_path": "test-vectors/provider-route-binds-v1/README.md",
+    },
+    "test-vectors/provider-route-binds-v1/SHA256SUMS": {
+        "sha256": "bd242bb2cdc8d8eb73fd9442959ab2f00e25e98fe594e9681d6fd339cb68e0d2",
+        "source_repo": "callosum (provider-route-binds-v1 vectors)",
+        "source_path": "test-vectors/provider-route-binds-v1/SHA256SUMS",
+    },
+    "test-vectors/provider-route-binds-v1/cases.json": {
+        "sha256": "84dca55292d6af0854ed2434ef113f252437e96e277fe394b9db0351af5f5ff3",
+        "source_repo": "callosum (daemon-recorded provider-route-binds-v1 vectors)",
+        "source_path": "crates/fed-module/tests/it/provider_route_binds.rs",
     },
     "test-vectors/call-origin-v1/README.md": {
         "sha256": "8d2bc117e78ed96cbfeb3437b64dd5eaba3fef6f766f22b65cadc0b02654af08",
