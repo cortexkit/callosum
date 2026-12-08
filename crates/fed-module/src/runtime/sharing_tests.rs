@@ -564,6 +564,166 @@ async fn origin_watch_sharing_approved_set_and_live_switch_match_unary_gates() {
 }
 
 #[tokio::test]
+async fn catalog_lifecycle_stopped_module_withdraws_offer_and_ends_watch_as_restarted() {
+    use crate::{
+        subc::tests::phone_catalog_script_modules, subscription::test_support::ScriptedRoutes,
+    };
+    use subc_control::CatalogState;
+    use subc_protocol::manifest::{
+        Concurrency, ManagementOperationKind, OperationDelivery, ProviderRole,
+    };
+
+    const MODULE: &str = "claustrum";
+    const WATCH: &str = "federation.remote_watch";
+    let operations = &[WATCH];
+    let mut running = entry(MODULE, operations, Some(declaration(operations)), true);
+    running.state = Some(CatalogState::Running);
+    running.incarnation = Some("daemon-incarnation".into());
+    running.spawn = Some(7);
+    let ProviderRole::ManagementSurface {
+        operations,
+        concurrency,
+        ..
+    } = &mut running.roles[0]
+    else {
+        panic!("expected a management surface");
+    };
+    operations[0].kind = ManagementOperationKind::Query;
+    *concurrency = Concurrency::ModuleManaged;
+    running
+        .operation_delivery
+        .insert(WATCH.into(), OperationDelivery::Watch);
+    let mut restarting = running.clone();
+    restarting.state = Some(CatalogState::Restarting);
+    restarting.ready = false;
+    restarting.incarnation = None;
+    restarting.spawn = None;
+    let mut stopped = restarting.clone();
+    stopped.state = Some(CatalogState::Stopped);
+    let mut restored = running.clone();
+    restored.spawn = Some(8);
+    let (catalog, server, _, _) = phone_catalog_script_modules(vec![
+        (None, 1, vec![running], Duration::ZERO),
+        (None, 2, vec![restarting], Duration::ZERO),
+        (None, 3, vec![stopped], Duration::ZERO),
+        (None, 4, vec![restored], Duration::ZERO),
+    ])
+    .await;
+
+    let mut harness =
+        Harness::new(&[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1]).await;
+    let peer = harness.peer_public;
+    let mut roster = RosterEntry::local(LocalTrust::Verified, 1);
+    roster.device_class = Some(DeviceClass::Computer);
+    let roster = harness.commit_access_fixture_roster(roster);
+    assert!(harness.admission.publish_roster_entry(roster));
+    assert!(harness
+        .store
+        .sharing_set(peer, MODULE, "vault", Some(&BTreeSet::from([WATCH.into()])))
+        .unwrap());
+    let approvals = harness.store.sharing_approvals(peer).unwrap();
+    let (mut session, _, _, link) =
+        harness.peer_session_with_catalog_and_exposure(None, None, &[], catalog);
+    let _origin_watches = peer_session::WatchRegistration::new(
+        &link.session,
+        session.admission_generation,
+        session.handle.clone(),
+        &session.negotiated,
+    );
+    let shared = Arc::clone(&session.shared);
+    shared
+        .sharing
+        .register(&harness.store, peer, &harness.admission)
+        .unwrap();
+    let routes = ScriptedRoutes::new();
+    session.subscriptions = session_subscription_relay_with_routes(
+        &shared,
+        &session.peer,
+        &session.negotiated,
+        &session.handle,
+        &harness.admission,
+        session.admission_generation,
+        routes.clone(),
+    );
+    link.enable_fake_provider_spawn();
+    let mut last_sent = None;
+    for (generation, offered) in [(1, true), (2, true), (3, false), (4, true)] {
+        seed_catalog_hub(&shared).await.unwrap();
+        let local = shared
+            .catalog_tx
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .clone();
+        assert_eq!(local.generation, generation);
+        let switches =
+            shared
+                .sharing
+                .module_switches(&approvals, Some(DeviceClass::Computer), MODULE);
+        assert_eq!(
+            switches.map(|rows| rows
+                .into_iter()
+                .map(|row| (row.share, row.enabled))
+                .collect::<Vec<_>>()),
+            offered.then(|| vec![("vault".into(), true)]),
+            "vault switch at catalog generation {generation}"
+        );
+        if generation == 2 {
+            // A restarting vault keeps its switch even when it has no route pin.
+            assert!(local.target_pin(MODULE).is_none());
+            continue;
+        }
+        if !offered {
+            assert_eq!(
+                harness.next_peer_catalog_frame().await.header,
+                FedHeader::End {
+                    id: 1,
+                    reason: "module_restarted".into()
+                }
+            );
+            assert!(routes.watch(0).unsubscribed());
+        }
+        session.send_snapshot(&local, &mut last_sent).await;
+        let (revision, body) = catalog_frame(harness.next_peer_catalog_frame().await);
+        assert_eq!(
+            body["modules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["module_id"] == MODULE),
+            offered
+        );
+        link.process_catalog(
+            session.admission_generation,
+            revision,
+            &serde_json::to_vec(&body).unwrap(),
+        )
+        .await
+        .unwrap();
+        link.wait_for_provider_reconcile_quiescence().await;
+        link.with_provider_set(|providers| {
+            assert_eq!(providers.providers.contains_key(MODULE), offered)
+        });
+        if offered {
+            session
+                .subscriptions
+                .on_subscribe(generation, MODULE.into(), WATCH.into(), b"{}".to_vec())
+                .await;
+            assert_eq!(
+                harness.next_peer_catalog_frame().await.header,
+                FedHeader::Open { id: generation }
+            );
+        }
+    }
+    server.await.unwrap();
+    link.teardown_providers().await;
+    drop(session);
+    harness.cleanup();
+}
+
+#[tokio::test]
 async fn named_sharing_live_catalog_dispatch_review_removal_and_off_preserve_the_session() {
     let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
     let peer = harness.peer_public;

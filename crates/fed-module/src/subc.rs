@@ -25,8 +25,8 @@ use subc_client_rs::{
     CallError, CallOptions, CloseRouteOptions, ConsumerOptions, RouteHandle, SubcConsumer,
 };
 use subc_control::{
-    CatalogEntry, ClientControlRequest, ClientControlResponse, NotReadyReason, RouteTargetPin,
-    ROUTE_OPEN_EXPECT_TARGET_CAPABILITY,
+    CatalogEntry, CatalogState, ClientControlRequest, ClientControlResponse, NotReadyReason,
+    RouteTargetPin, ROUTE_OPEN_EXPECT_TARGET_CAPABILITY,
 };
 use subc_protocol::{
     manifest::{Concurrency, ExecutionMode, ManagementOperationKind, OperationGroup, ProviderRole},
@@ -832,7 +832,7 @@ impl CatalogClient {
         })?;
         let ClientControlResponse::CatalogList {
             generation,
-            modules,
+            mut modules,
             ..
         } = response
         else {
@@ -841,6 +841,16 @@ impl CatalogClient {
             ));
         };
 
+        // Keep offers and sharing settings through startup and restart. Older
+        // daemons omit state and only list connected modules.
+        modules.retain(|entry| {
+            matches!(
+                entry.state,
+                None | Some(
+                    CatalogState::Running | CatalogState::Starting | CatalogState::Restarting
+                )
+            )
+        });
         Ok((generation, modules))
     }
 
@@ -6430,6 +6440,72 @@ pub(crate) mod tests {
             ("callosum".into(), phone_declaration(json!({"version": 9}))),
         ]));
         entry
+    }
+
+    #[tokio::test]
+    async fn catalog_lifecycle_filters_before_building_local_views() {
+        let rows = [
+            ("legacy", None, true),
+            ("running", Some("running"), true),
+            ("starting", Some("starting"), true),
+            ("restarting", Some("restarting"), true),
+            ("stopped", Some("stopped"), false),
+            ("disabled", Some("disabled"), false),
+            ("failed", Some("failed"), false),
+            ("future", Some("future_state"), false),
+        ];
+        let entries = rows
+            .iter()
+            .map(|(id, state, _)| {
+                let mut wire = serde_json::to_value(phone_declaration_entry()).unwrap();
+                wire["module_id"] = json!(id);
+                wire["ready"] = json!(matches!(state, None | Some("running")));
+                wire["nonce_verified"] = json!(true);
+                if let Some(state) = state {
+                    wire["state"] = json!(state);
+                }
+                if *id == "restarting" {
+                    wire["effective_declarations_digest"] = json!("approved");
+                }
+                serde_json::from_value::<CatalogEntry>(wire).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let filtered = phone_catalog_filtered(
+            entries
+                .iter()
+                .find(|entry| entry.module_id == "restarting")
+                .unwrap()
+                .clone(),
+        );
+        let (client, server, reads, _) = phone_catalog_script_modules(vec![
+            (None, 1, entries, Duration::ZERO),
+            (Some("restarting"), 1, vec![filtered], Duration::ZERO),
+        ])
+        .await;
+        let catalog = client.list_for_provider("custom-callosum").await.unwrap();
+        for (id, _, keep) in rows {
+            assert_eq!(
+                catalog.modules.iter().any(|entry| entry.module_id == id),
+                keep,
+                "offer for {id}"
+            );
+            assert_eq!(
+                catalog.sharing.modules.contains(id),
+                keep,
+                "sharing for {id}"
+            );
+            assert_eq!(
+                catalog.phone_declarations.contains_key(id),
+                keep,
+                "declarations for {id}"
+            );
+        }
+        assert!(catalog.phone_declarations["restarting"]
+            .operations
+            .contains_key(&(PhoneOperationSurface::Tool, "read".into())));
+        assert!(catalog.target_pin("restarting").is_none());
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
+        server.await.unwrap();
     }
 
     #[tokio::test]

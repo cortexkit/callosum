@@ -1704,6 +1704,8 @@ checked; it is never reopened or resent on another route. A management reply
 keeps its binary flag exactly as on a profile-granted call. A declaration-only
 mutation is ledgered like any other: if the route fails after the request was
 sent, its outcome is unknown, never "not sent".
+While a module restarts, operations granted only by its declarations are
+unavailable until it is running again.
 
 #### Managing device access on the computer
 
