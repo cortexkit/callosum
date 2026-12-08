@@ -129,8 +129,12 @@ pub async fn open_relay_pipe(
         ));
     }
     let deadline = relay_setup_deadline(ticket)?;
-    let connect =
-        connect_relay_carrier_with_ready_deadline(identity, signer, ticket, deadline, observe);
+    // Keep the WebSocket handshake state out of the account-fence select and
+    // the futures that await pipe setup. Moving those futures in debug builds
+    // can otherwise exhaust the smaller stack on Windows threads.
+    let connect = Box::pin(connect_relay_carrier_with_ready_deadline(
+        identity, signer, ticket, deadline, observe,
+    ));
     #[cfg(feature = "daemon-host")]
     if let Some(lifetime) = &ticket.lifetime {
         use crate::renewal::TerminalReason;

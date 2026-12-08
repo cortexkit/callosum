@@ -159,12 +159,14 @@ impl<S: ClientStore> ClientCoordinator<S> {
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        // Hello and recovery carry the transport and session state across
+        // awaits. Keep that state out of the dialer's inline select futures.
         self.work
             .run_ordered(async {
                 tokio::select! {
                     biased;
                     () = self.work.stopping() => Err(CoordinatorError::Stopped.into()),
-                    session = self.open_leaf(stream, noise, device_name, attempt_id, observe_epoch, |_| {}) => session,
+                    session = Box::pin(self.open_leaf(stream, noise, device_name, attempt_id, observe_epoch, |_| {})) => session,
                 }
             })
             .await?

@@ -39,6 +39,22 @@ fn config(leaf: &DeviceKeypair, peer: &DeviceKeypair, direct: Vec<String>) -> Le
 }
 
 #[tokio::test]
+async fn leaf_dial_future_stays_small() {
+    let client = Client::new(MemoryStore::new());
+    let (leaf, peer) = ordered_keys();
+    let config = config(&leaf, &peer, vec![]);
+    let size = std::mem::size_of_val(&client.dial_leaf(&config));
+
+    // Debug builds can move the dial future through multiple stack frames.
+    // Keep its inline state small enough to leave room on Windows threads.
+    const MAX_DIAL_FUTURE_BYTES: usize = 24 * 1024;
+    assert!(
+        size <= MAX_DIAL_FUTURE_BYTES,
+        "leaf dial future is {size} bytes (limit: {MAX_DIAL_FUTURE_BYTES})"
+    );
+}
+
+#[tokio::test]
 async fn leaf_dial_refuses_unpinned_tombstoned_and_unreadable_before_connect() {
     let store = MemoryStore::new();
     let client = Client::new(Arc::clone(&store));
