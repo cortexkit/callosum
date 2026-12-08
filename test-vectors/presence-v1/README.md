@@ -18,5 +18,6 @@ cargo test --locked -p fed-module --lib presence_vectors_production_matches_publ
 
 To regenerate into a scratch directory, set `PRESENCE_VECTOR_OUTPUT` to an
 absolute path and run the same test. Published vectors stay unchanged: a new
-version needs a new directory, `SHA256SUMS`, and pins in
-`test-vectors/scan-vendored-ids.py`.
+version needs a new directory, its own `SHA256SUMS`, and each file's SHA-256
+recorded in `test-vectors/scan-vendored-ids.py`, which checks that copies
+elsewhere still match.

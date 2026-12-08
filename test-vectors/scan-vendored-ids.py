@@ -425,12 +425,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-module/src/hub_tests.rs:hub_set_vectors_production_matches_published_samples",
     },
     "test-vectors/presence-v1/README.md": {
-        "sha256": "3ce655f123300cb80ce4bbe7c270fb9f25e380a7f02454ad8c2f128d2e9cd5a7",
+        "sha256": "28f0c7f8753b815b906be7adb4f5df222b1c9809611f60870f9dc42cb9935029",
         "source_repo": "callosum (presence-v1 vectors)",
         "source_path": "test-vectors/presence-v1/README.md",
     },
     "test-vectors/presence-v1/SHA256SUMS": {
-        "sha256": "c7925193b3665f0b1bd80894fe3ee9533aaa7699e545851ee72eab766259323c",
+        "sha256": "d351852549462da2ce4eb3f5390bf6716fe2d8681b937499e2970a7e48db6d06",
         "source_repo": "callosum (presence-v1 vectors)",
         "source_path": "test-vectors/presence-v1/SHA256SUMS",
     },
