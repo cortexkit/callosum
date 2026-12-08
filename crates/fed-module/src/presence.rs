@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use fed_core::identity::PublicKey;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use subc_protocol::session::{PresenceOutcome, PresenceReply, PresenceRequest};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -36,38 +37,8 @@ pub(crate) fn add_to_snapshot(snapshot: &mut Value, version: &str, supports_watc
     crate::consent_key::add_management_operations(snapshot, version, operations);
 }
 
-/// A daemon request to ask the phone the person used for an action.
-#[derive(Debug, Deserialize)]
-pub struct PresenceRequest {
-    pub request_id: String,
-    pub device: String,
-    pub summary: String,
-    pub asked_by: String,
-    pub expires_at_ms: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PresenceOutcome {
-    Verified,
-    Declined,
-    Unavailable,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub struct PresenceReply {
-    pub outcome: PresenceOutcome,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<&'static str>,
-}
-
-impl PresenceReply {
-    fn unavailable(reason: &'static str) -> Self {
-        Self {
-            outcome: PresenceOutcome::Unavailable,
-            reason: Some(reason),
-        }
-    }
+fn unavailable(reason: &str) -> PresenceReply {
+    PresenceReply::new(PresenceOutcome::Unavailable, Some(reason.into()))
 }
 
 #[derive(Serialize)]
@@ -118,13 +89,10 @@ impl End {
         let outcome = match self {
             Self::Answered(Answer::Approve) => PresenceOutcome::Verified,
             Self::Answered(Answer::Decline) => PresenceOutcome::Declined,
-            Self::Expired => return PresenceReply::unavailable("timed_out"),
-            Self::Withdrawn => return PresenceReply::unavailable("withdrawn"),
+            Self::Expired => return unavailable("timed_out"),
+            Self::Withdrawn => return unavailable("withdrawn"),
         };
-        PresenceReply {
-            outcome,
-            reason: None,
-        }
+        PresenceReply::new(outcome, None)
     }
 }
 
@@ -259,7 +227,7 @@ impl PresenceRegistry {
             let started = Instant::now();
             let req = Arc::new(req);
             let reply = registry.run_request(Arc::clone(&req), cancel).await;
-            registry.audit(&req, reply, started).await;
+            registry.audit(&req, &reply, started).await;
             reply
         })
         .await
@@ -276,7 +244,7 @@ impl PresenceRegistry {
             || req.summary.is_empty()
             || req.summary.chars().count() > 200
         {
-            return PresenceReply::unavailable("bad_request");
+            return unavailable("bad_request");
         }
         let registry = Arc::clone(self);
         let device = req.device.to_ascii_lowercase();
@@ -287,7 +255,7 @@ impl PresenceRegistry {
         .ok()
         .flatten();
         let Some(phone) = phone.filter(|phone| (self.release_proven)(phone.peer)) else {
-            return PresenceReply::unavailable("not_release_proven");
+            return unavailable("not_release_proven");
         };
         let registry = Arc::clone(self);
         let owner = phone.clone();
@@ -300,12 +268,12 @@ impl PresenceRegistry {
         .await
         .unwrap_or(false);
         if !has_key {
-            return PresenceReply::unavailable("no_key");
+            return unavailable("no_key");
         }
         let remaining =
             Duration::from_millis(req.expires_at_ms.saturating_sub(fed_core::time::now_ms()));
         let Some(deadline) = Instant::now().checked_add(remaining) else {
-            return PresenceReply::unavailable("bad_request");
+            return unavailable("bad_request");
         };
         let (finished, mut end) = oneshot::channel();
         let pending = Pending {
@@ -321,16 +289,16 @@ impl PresenceRegistry {
             finished,
         };
         if let Err(reason) = self.insert(pending) {
-            return PresenceReply::unavailable(reason);
+            return unavailable(reason);
         }
         let terminal = tokio::select! {
-            outcome = &mut end => return outcome.map_or_else(|_| PresenceReply::unavailable("internal"), End::reply),
+            outcome = &mut end => return outcome.map_or_else(|_| unavailable("internal"), End::reply),
             () = cancel.cancelled() => End::Withdrawn,
             () = tokio::time::sleep_until(deadline) => End::Expired,
         };
         {
             let Ok(mut state) = lock_or_refuse(&self.state) else {
-                return PresenceReply::unavailable("internal");
+                return unavailable("internal");
             };
             if state
                 .pending
@@ -341,7 +309,7 @@ impl PresenceRegistry {
             }
         }
         end.await
-            .map_or_else(|_| PresenceReply::unavailable("internal"), End::reply)
+            .map_or_else(|_| unavailable("internal"), End::reply)
     }
 
     fn insert(&self, pending: Pending) -> Result<(), &'static str> {
@@ -376,7 +344,7 @@ impl PresenceRegistry {
         Ok(())
     }
 
-    async fn audit(&self, req: &PresenceRequest, reply: PresenceReply, started: Instant) {
+    async fn audit(&self, req: &PresenceRequest, reply: &PresenceReply, started: Instant) {
         let store = Arc::clone(&self.store);
         let outcome = match reply.outcome {
             PresenceOutcome::Verified => "verified",

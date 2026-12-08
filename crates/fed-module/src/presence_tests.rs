@@ -81,13 +81,13 @@ impl Fixture {
     }
 
     fn req(&self, id: u64) -> PresenceRequest {
-        PresenceRequest {
-            request_id: format!("{id:032x}"),
-            device: self.phone.fingerprint(),
-            summary: "Confirm this action ✓".into(),
-            asked_by: "example-module".into(),
-            expires_at_ms: EXPIRES,
-        }
+        PresenceRequest::new(
+            format!("{id:032x}"),
+            self.phone.fingerprint(),
+            "Confirm this action ✓".into(),
+            "example-module".into(),
+            EXPIRES,
+        )
     }
 
     fn start(
@@ -171,6 +171,45 @@ fn signed(notice: &Value, answer: Answer, key: &SigningKey) -> Value {
 }
 
 #[tokio::test]
+async fn presence_request_replies_match_published_samples() {
+    fn assert_reply(reply: PresenceReply, sample: &str) {
+        let expected = serde_json::from_str::<Value>(sample).unwrap();
+        assert_eq!(serde_json::to_value(reply).unwrap(), expected["reply"]);
+    }
+
+    let f = Fixture::new();
+    f.register(&f.key);
+    assert_reply(
+        f.registry.request(f.req(1), CancellationToken::new()).await,
+        include_str!("../tests/fixtures/presence-request-v1/unavailable.json"),
+    );
+
+    for (id, approve, sample) in [
+        (
+            2,
+            true,
+            include_str!("../tests/fixtures/presence-request-v1/verified.json"),
+        ),
+        (
+            3,
+            false,
+            include_str!("../tests/fixtures/presence-request-v1/declined.json"),
+        ),
+    ] {
+        let mut watch = f.watch().await;
+        let task = f.start(f.req(id), CancellationToken::new());
+        let initial = notice(&mut *watch).await;
+        let answer = if approve {
+            signed(&initial, Answer::Approve, &f.key)
+        } else {
+            unsigned(&initial)
+        };
+        assert_eq!(f.answer(answer).await, json!({}));
+        assert_reply(reply(task).await, sample);
+    }
+}
+
+#[tokio::test]
 async fn presence_answer_is_single_use() {
     let f = Fixture::new();
     f.register(&f.key);
@@ -190,10 +229,7 @@ async fn presence_answer_is_single_use() {
     );
     assert_eq!(
         reply(task).await,
-        PresenceReply {
-            outcome: PresenceOutcome::Verified,
-            reason: None
-        }
+        PresenceReply::new(PresenceOutcome::Verified, None)
     );
     let rows = audit_cli_rows(&f.root.join("store.db")).unwrap();
     let rows: Vec<_> = rows
@@ -239,7 +275,7 @@ async fn presence_poisoned_state_refuses_answers_requests_and_watches() {
     );
     assert_eq!(
         f.registry.request(f.req(2), CancellationToken::new()).await,
-        PresenceReply::unavailable("internal")
+        unavailable("internal")
     );
     assert!(matches!(
         f.registry.watch(f.phone, Some(1)).await,
@@ -247,7 +283,7 @@ async fn presence_poisoned_state_refuses_answers_requests_and_watches() {
     ));
 
     cancel.cancel();
-    assert_eq!(reply(task).await, PresenceReply::unavailable("internal"));
+    assert_eq!(reply(task).await, unavailable("internal"));
 }
 
 #[tokio::test]
@@ -294,8 +330,14 @@ async fn presence_watches_replay_and_share_withdrawal() {
     let ended = json!({"request_id": initial["request_id"], "ended": "withdrawn"});
     assert_eq!(notice(&mut *second).await, ended);
     assert_eq!(notice(&mut *reconnected).await, ended);
-    assert_eq!(reply(task).await, PresenceReply::unavailable("withdrawn"));
+    assert_eq!(reply(task).await, unavailable("withdrawn"));
     assert_eq!(f.answer(unsigned(&initial)).await["code"], UNKNOWN);
+}
+
+fn unavailable_vector_reply(reply: PresenceReply) -> Value {
+    // The phone-side presence-v1 vectors record the result fields, not the
+    // daemon control reply's operation discriminator.
+    json!({"outcome": reply.outcome, "reason": reply.reason})
 }
 
 async fn unavailable_cases(f: &Fixture) -> Value {
@@ -311,27 +353,30 @@ async fn unavailable_cases(f: &Fixture) -> Value {
     too_long.summary = "é".repeat(201);
     for req in [invalid_device, invalid_id, empty, too_long] {
         let response = f.registry.request(req, cancel.clone()).await;
-        assert_eq!(response, PresenceReply::unavailable("bad_request"));
-        cases.insert("bad_request".into(), json!(response));
+        assert_eq!(response, unavailable("bad_request"));
+        cases.insert("bad_request".into(), unavailable_vector_reply(response));
     }
     let mut unpaired = f.req(1);
     unpaired.device = "f".repeat(32);
     assert_eq!(
         f.registry.request(unpaired, cancel.clone()).await,
-        PresenceReply::unavailable("not_release_proven")
+        unavailable("not_release_proven")
     );
     f.proof.store(false, Ordering::Release);
     let no_proof = f.registry.request(f.req(1), cancel.clone()).await;
-    assert_eq!(no_proof, PresenceReply::unavailable("not_release_proven"));
-    cases.insert("not_release_proven".into(), json!(no_proof));
+    assert_eq!(no_proof, unavailable("not_release_proven"));
+    cases.insert(
+        "not_release_proven".into(),
+        unavailable_vector_reply(no_proof),
+    );
     f.proof.store(true, Ordering::Release);
     let no_key = f.registry.request(f.req(1), cancel.clone()).await;
-    assert_eq!(no_key, PresenceReply::unavailable("no_key"));
-    cases.insert("no_key".into(), json!(no_key));
+    assert_eq!(no_key, unavailable("no_key"));
+    cases.insert("no_key".into(), unavailable_vector_reply(no_key));
     f.register(&f.key);
     let no_watch = f.registry.request(f.req(1), cancel.clone()).await;
-    assert_eq!(no_watch, PresenceReply::unavailable("not_connected"));
-    cases.insert("not_connected".into(), json!(no_watch));
+    assert_eq!(no_watch, unavailable("not_connected"));
+    cases.insert("not_connected".into(), unavailable_vector_reply(no_watch));
     let mut watch = f.watch().await;
     let mut live = Vec::new();
     for id in 1..=8 {
@@ -343,18 +388,18 @@ async fn unavailable_cases(f: &Fixture) -> Value {
     }
     assert_eq!(
         f.registry.request(f.req(1), cancel.clone()).await,
-        PresenceReply::unavailable("bad_request")
+        unavailable("bad_request")
     );
     let busy = f.registry.request(f.req(9), cancel.clone()).await;
-    assert_eq!(busy, PresenceReply::unavailable("busy"));
-    cases.insert("busy".into(), json!(busy));
+    assert_eq!(busy, unavailable("busy"));
+    cases.insert("busy".into(), unavailable_vector_reply(busy));
     cancel.cancel();
     for task in live {
-        assert_eq!(reply(task).await, PresenceReply::unavailable("withdrawn"));
+        assert_eq!(reply(task).await, unavailable("withdrawn"));
     }
     assert_eq!(
         f.registry.request(f.req(1), CancellationToken::new()).await,
-        PresenceReply::unavailable("bad_request")
+        unavailable("bad_request")
     );
     Value::Object(cases)
 }
@@ -389,7 +434,7 @@ async fn presence_late_answer_requires_own_current_pairing() {
     tokio::time::advance(Duration::from_secs(31)).await;
     assert_eq!(notice(&mut *watch).await["ended"], "expired");
     tokio::time::resume();
-    assert_eq!(reply(task).await, PresenceReply::unavailable("timed_out"));
+    assert_eq!(reply(task).await, unavailable("timed_out"));
     assert_eq!(
         f.answer(answer.clone()).await["code"],
         "fed_presence_expired"
@@ -481,7 +526,7 @@ async fn presence_checks_every_signed_member_and_the_current_key() {
 #[tokio::test]
 async fn presence_vectors_production_matches_published_samples() {
     let f = Fixture::new();
-    let unavailable = unavailable_cases(&f).await;
+    let immediate = unavailable_cases(&f).await;
     let mut watch = f.watch().await;
     let approving = f.start(f.req(16), CancellationToken::new());
     let initial = notice(&mut *watch).await;
@@ -548,7 +593,7 @@ async fn presence_vectors_production_matches_published_samples() {
     assert_eq!(notice(&mut *watch).await["ended"], "expired");
     tokio::time::resume();
     let timed_out = reply(expiring).await;
-    assert_eq!(timed_out, PresenceReply::unavailable("timed_out"));
+    assert_eq!(timed_out, unavailable("timed_out"));
     let late_params = unsigned(&expiring_notice);
     let late = f.answer(late_params.clone()).await;
     assert_eq!(late["code"], "fed_presence_expired");
@@ -568,7 +613,7 @@ async fn presence_vectors_production_matches_published_samples() {
         "signed_decline": {"notice": decline_notice, "params": decline},
         "unsigned_decline": unsigned_params,
         "answer_refusals": refusals,
-        "request_unavailable": {"immediate": unavailable, "expired": timed_out}
+        "request_unavailable": {"immediate": immediate, "expired": unavailable_vector_reply(timed_out)}
     });
     let bytes = format!("{}\n", serde_json::to_string_pretty(&vectors).unwrap());
     if let Some(output) = std::env::var_os("PRESENCE_VECTOR_OUTPUT") {

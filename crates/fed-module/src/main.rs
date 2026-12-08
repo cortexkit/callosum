@@ -31,6 +31,7 @@ use fed_module::management_watch::blocking_management_read;
 use fed_module::peer_keys::{self, local_peer_keys_read};
 #[cfg(test)]
 use fed_module::peer_keys::{handle_local_peer_keys_read, peer_keys_response, PEER_KEYS_LOOKUP};
+use fed_module::presence::PresenceRegistry;
 use fed_module::rdv_control::{
     bind_candidate_listener, spawn_control_client, spawn_local_candidate_advertiser,
     ListenerFamilies,
@@ -75,6 +76,9 @@ use subc_protocol::manifest::{
     build_provenance_from_source, BuildGitShaAbsenceReason, BuildGitShaSource, Concurrency,
     GitTreeState, ManagementOperation, ManagementOperationKind, ModuleManifest, ProviderRole,
     SelfSignalDeclaration, SelfSignalEffect, SelfSignalKind, SignalAnchor, TrustTier,
+};
+use subc_protocol::session::{
+    PresenceOutcome, PresenceReply, PresenceRequest, PRESENCE_REQUEST_CAPABILITY,
 };
 use subc_protocol::MachineId;
 use tokio_util::sync::CancellationToken;
@@ -346,6 +350,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         // name it in `x-ck-requires` (the vault's login sharing does), so apps
         // can say a setting has no effect without it. Never rename it.
         "connected-devices/v1".into(),
+        PRESENCE_REQUEST_CAPABILITY.into(),
     ];
     if fed_module::remote_pairing_batch::LOCAL_APP_ENABLED {
         provided_capabilities.push(subc_protocol::peer::OPERATOR_APP_CAPABILITY.into());
@@ -804,6 +809,7 @@ async fn run_module(
         ))),
         consent_served: fed_module::config_consent::CONSENT_V1_SERVED,
         config_consent: std::sync::OnceLock::new(),
+        presence: std::sync::OnceLock::new(),
         storage_tx: std::sync::Mutex::new(Some(storage_tx)),
         store: std::sync::Mutex::new(None),
         push_device_reader: std::sync::Mutex::new(None),
@@ -1174,6 +1180,9 @@ async fn run_module(
     })
     .await
     .map_err(|error| format!("peer runtime construction failed: {error}"))?;
+    if let Some(registry) = shared.dispatch.presence() {
+        let _ = handler_state.presence.set(Arc::clone(registry));
+    }
     *handler_state
         .peer_keys
         .lock()
@@ -1598,6 +1607,7 @@ struct FedModuleHandlerState {
     startup_stage: std::sync::Mutex<Option<(&'static str, &'static str)>>,
     consent_served: bool,
     config_consent: std::sync::OnceLock<Arc<fed_module::config_consent::ConsentHandler>>,
+    presence: std::sync::OnceLock<Arc<PresenceRegistry>>,
     storage_tx: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Option<serde_json::Value>>>>,
     store: std::sync::Mutex<Option<Arc<FedStore>>>,
     push_device_reader: std::sync::Mutex<Option<PushDeviceReader>>,
@@ -1741,6 +1751,17 @@ impl ModuleHandler for FedModuleHandler {
             .serve_control_request(body, cancel)
             .await
             .map_err(|(code, message)| subc_protocol::ErrorBody::new(code, message))
+    }
+
+    async fn presence_request(
+        &self,
+        request: PresenceRequest,
+        cancel: CancellationToken,
+    ) -> PresenceReply {
+        match self.state.presence.get() {
+            Some(registry) => registry.request(request, cancel).await,
+            None => PresenceReply::new(PresenceOutcome::Unavailable, Some("not_ready".into())),
+        }
     }
 
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
@@ -3686,6 +3707,7 @@ mod tests {
             "agent-run-scopes/v1",
             "scope-workdir/v1",
             "connected-devices/v1",
+            "presence-request/v1",
         ];
         if fed_module::remote_pairing_batch::LOCAL_APP_ENABLED {
             expected.push(subc_protocol::peer::OPERATOR_APP_CAPABILITY);
@@ -4082,6 +4104,7 @@ mod tests {
             startup_stage: std::sync::Mutex::new(None),
             consent_served: fed_module::config_consent::CONSENT_V1_SERVED,
             config_consent: std::sync::OnceLock::new(),
+            presence: std::sync::OnceLock::new(),
             storage_tx: std::sync::Mutex::new(None),
             store: std::sync::Mutex::new(Some(Arc::clone(&store))),
             push_device_reader: std::sync::Mutex::new(None),
@@ -4402,6 +4425,7 @@ mod tests {
                 startup_stage: std::sync::Mutex::new(None),
                 consent_served,
                 config_consent: std::sync::OnceLock::new(),
+                presence: std::sync::OnceLock::new(),
                 storage_tx: std::sync::Mutex::new(None),
                 store: std::sync::Mutex::new(None),
                 push_device_reader: std::sync::Mutex::new(None),
@@ -4422,6 +4446,24 @@ mod tests {
                 health: Arc::new(HealthState::default()),
             }),
         }
+    }
+
+    #[tokio::test]
+    async fn presence_request_reports_not_ready_before_registry_installation() {
+        let request = PresenceRequest::new(
+            "a".repeat(32),
+            "b".repeat(32),
+            "Confirm this action".into(),
+            "example-module".into(),
+            u64::MAX,
+        );
+        let reply = test_handler()
+            .presence_request(request, CancellationToken::new())
+            .await;
+        assert_eq!(
+            serde_json::to_value(reply).unwrap(),
+            json!({"op": "presence.request", "outcome": "unavailable", "reason": "not_ready"})
+        );
     }
 
     mod config_consent_control {

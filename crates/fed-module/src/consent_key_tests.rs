@@ -440,15 +440,33 @@ fn the_caller_rule_needs_a_phone_harness_and_a_verified_release_build() {
 }
 
 /// The forwarder is the one place a peer call can skip the exposure check.
-/// Only the fixed lists of built-in operations and a module's declaration
-/// grant for a release-proven phone may stand in for exposure.
+/// Only the fixed consent-key, presence, own-declared-operation and batch-offer
+/// lists, and a module's declaration grant, may stand in for exposure.
 #[test]
 fn only_the_fixed_list_skips_exposure_in_the_forwarder() {
     let source = include_str!("forwarder.rs");
     let production = source.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+    let release_phone_condition = concat!(
+        "fn is_release_phone_operation(\n",
+        "    module: &str,\n",
+        "    surface: CallSurfaceKind,\n",
+        "    name: &str,\n",
+        ") -> bool {\n",
+        "    is_phone_consent_key_call(module, surface, name)\n",
+        "        || (module == MODULE\n",
+        "            && surface == CallSurfaceKind::Management\n",
+        "            && matches!(name, crate::presence::ANSWER | crate::presence::WATCH))\n",
+        "}\n",
+    );
+    assert_eq!(
+        include_str!("consent_key.rs")
+            .matches(release_phone_condition)
+            .count(),
+        1
+    );
     assert_eq!(
         production
-            .matches("let consent_key_call = crate::consent_key::is_phone_consent_key_call(")
+            .matches("let release_phone_call = crate::consent_key::is_release_phone_operation(")
             .count(),
         1
     );
@@ -467,10 +485,10 @@ fn only_the_fixed_list_skips_exposure_in_the_forwarder() {
         1
     );
     for guarded in [
-        "!consent_key_call\n            && !own_declared_operation_call\n            && !batch_offer\n            && !declared\n            && !peer.configured_module(",
-        "!consent_key_call\n            && !own_declared_operation_call\n            && !batch_offer\n            && !declared\n            && !profile_exposed()",
-        "if call.authority_snapshot.device_access_pending\n            && call.authority_snapshot.effective_verified\n            && !consent_key_call\n            && !own_declared_operation_call\n            && !batch_offer",
-        "if !consent_key_call\n            && !own_declared_operation_call\n            && !batch_offer\n            && !call\n                .authority_snapshot\n                .device_selects(",
+        "if !release_phone_call\n            && !own_declared_operation_call\n            && !batch_offer\n            && !declared\n            && !peer.configured_module(",
+        "if !release_phone_call\n            && !own_declared_operation_call\n            && !batch_offer\n            && !declared\n            && !profile_exposed()\n        {",
+        "if call.authority_snapshot.device_access_pending\n            && call.authority_snapshot.effective_verified\n            && !release_phone_call\n            && !own_declared_operation_call\n            && !batch_offer",
+        "if !release_phone_call\n            && !own_declared_operation_call\n            && !batch_offer\n            && !call\n                .authority_snapshot\n                .device_selects(",
     ] {
         assert_eq!(production.matches(guarded).count(), 1, "{guarded}");
     }
@@ -494,18 +512,18 @@ fn only_the_fixed_list_skips_exposure_in_the_forwarder() {
     // The device-access readiness and selection gates also exempt each
     // fixed list. Its predicate is called by the default dispatch
     // refusal as well as by the binding.
-    assert_eq!(production.matches("is_phone_consent_key_call(").count(), 2);
+    assert_eq!(production.matches("is_release_phone_operation(").count(), 2);
     // Includes the unread-declaration guard, which exempts the fixed list too,
     // and the guard that refuses a declared-pure call whose mutability no
-    // local catalog can confirm: the consent-key, own-declared-operation and
-    // batch-offer lists answer mutability themselves.
+    // local catalog can confirm: the consent-key, presence,
+    // own-declared-operation and batch-offer lists answer mutability themselves.
     // This module answers these operations itself, so they never open a
     // route to another module the daemon runs.
     assert_eq!(
-        production.matches("let relay_target = if consent_key_call || own_declared_operation_call || batch_offer {\n            None").count(),
+        production.matches("let relay_target = if release_phone_call || own_declared_operation_call || batch_offer {\n            None\n        } else {").count(),
         1
     );
-    assert_eq!(production.matches("consent_key_call").count(), 12);
+    assert_eq!(production.matches("release_phone_call").count(), 11);
     assert_eq!(
         production
             .matches("is_own_declared_operation_call(")

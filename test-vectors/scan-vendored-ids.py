@@ -1260,6 +1260,26 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "subconscious@fadfdcf14175622157681d739806d11a256d8991 (fed-subscriptions-v1)",
         "source_path": "vectors/fed-subscriptions-v1/requirements.txt",
     },
+    "crates/fed-module/tests/fixtures/presence-request-v1/SHA256SUMS": {
+        "sha256": "3a0e0206e32c329a99fa155cc282cd922a5364e1f1a2cee697609606c03fa494",
+        "source_repo": "subconscious (presence-request-v1-v1)",
+        "source_path": "vectors/presence-request-v1/SHA256SUMS",
+    },
+    "crates/fed-module/tests/fixtures/presence-request-v1/declined.json": {
+        "sha256": "b3fd19e6a034b0123ce0668d4a1d4c07585d36f20a3139e58f26293112e80661",
+        "source_repo": "subconscious (presence-request-v1-v1)",
+        "source_path": "vectors/presence-request-v1/declined.json",
+    },
+    "crates/fed-module/tests/fixtures/presence-request-v1/unavailable.json": {
+        "sha256": "069550bc0a12a40b82d7fae09da708ac85429628e496058403d9486dca2c64e9",
+        "source_repo": "subconscious (presence-request-v1-v1)",
+        "source_path": "vectors/presence-request-v1/unavailable.json",
+    },
+    "crates/fed-module/tests/fixtures/presence-request-v1/verified.json": {
+        "sha256": "c7d91cdab9fc7ba8113896235f93c0638a35ce37c7e56d1331767b829951fd48",
+        "source_repo": "subconscious (presence-request-v1-v1)",
+        "source_path": "vectors/presence-request-v1/verified.json",
+    },
     "test-vectors/fed-pairing-v1/README.md": {
         "sha256": "7ddef7289b1940c7929b3c1b6b5c3490a4399a048374502e50ebcbdd53820726",
         "source_repo": "subconscious@a71aae3996241b0ad1912f4902990b31da6fb64d (fed-pairing-v1.2)",

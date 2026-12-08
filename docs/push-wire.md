@@ -2663,6 +2663,11 @@ stays in that binding, not in the statement. V1 and v2 statements are refused at
 `parse` with reason code `signature`. Statement and refusal vectors live
 alongside the key replies.
 
+Connected Devices advertises `presence-request/v1`. The daemon sends it a
+`presence.request` to verify the person on the phone that opened the route.
+Until the presence registry is ready, Connected Devices replies `unavailable`
+with reason `not_ready`.
+
 `callosum.presence_watch {}` is a live watch for requests sent to this phone.
 A newly opened watch first sends every request still open for this device.
 The phone discards the requests it held from the old watch and rebuilds its

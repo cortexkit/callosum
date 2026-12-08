@@ -1,7 +1,8 @@
 use super::*;
 use crate::consent_key::{ConsentKeys, REGISTER_OPERATION, STATUS_OPERATION};
 use crate::forwarder::{CallSurfaceKind, Forwarder, InboundCall, OutboundCallFrame};
-use crate::presence::{self, PresenceRegistry, PresenceRequest};
+use crate::presence::{self, PresenceRegistry};
+use subc_protocol::session::{PresenceOutcome, PresenceRequest};
 
 /// A peer session's serving side for the phone consent-key operations: the
 /// production `PeerDispatch` over a disconnected consumer (so anything
@@ -428,13 +429,13 @@ async fn presence_phone_operations_use_the_release_proof_gate() {
     );
 
     let registry = Arc::clone(proven.dispatch.presence().unwrap());
-    let req = PresenceRequest {
-        request_id: ID.into(),
-        device: proven.harness.peer_public.fingerprint(),
-        summary: "Confirm this action".into(),
-        asked_by: "example-module".into(),
-        expires_at_ms: fed_core::time::now_ms() + 30_000,
-    };
+    let req = PresenceRequest::new(
+        ID.into(),
+        proven.harness.peer_public.fingerprint(),
+        "Confirm this action".into(),
+        "example-module".into(),
+        fed_core::time::now_ms() + 30_000,
+    );
     let reply = tokio::spawn(async move { registry.request(req, CancellationToken::new()).await });
     let notice = proven
         .harness
@@ -455,10 +456,7 @@ async fn presence_phone_operations_use_the_release_proof_gate() {
     assert_eq!(error["code"], "fed_presence_bad_statement");
     assert_eq!(error["detail"]["reason"], "value");
     assert_eq!(body(&proven.call(3, answer).await), serde_json::json!({}));
-    assert_eq!(
-        reply.await.unwrap().outcome,
-        presence::PresenceOutcome::Declined
-    );
+    assert_eq!(reply.await.unwrap().outcome, PresenceOutcome::Declined);
     let ended = proven
         .harness
         .next_peer_frame(Duration::from_secs(30))
