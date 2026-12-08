@@ -424,6 +424,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated hub-set-v1 vectors)",
         "source_path": "crates/fed-module/src/hub_tests.rs:hub_set_vectors_production_matches_published_samples",
     },
+    "test-vectors/presence-v1/README.md": {
+        "sha256": "3ce655f123300cb80ce4bbe7c270fb9f25e380a7f02454ad8c2f128d2e9cd5a7",
+        "source_repo": "callosum (presence-v1 vectors)",
+        "source_path": "test-vectors/presence-v1/README.md",
+    },
+    "test-vectors/presence-v1/SHA256SUMS": {
+        "sha256": "c7925193b3665f0b1bd80894fe3ee9533aaa7699e545851ee72eab766259323c",
+        "source_repo": "callosum (presence-v1 vectors)",
+        "source_path": "test-vectors/presence-v1/SHA256SUMS",
+    },
+    "test-vectors/presence-v1/cases.json": {
+        "sha256": "2127d6455c0f382796295ad94af37884c16fcbb18d443e1a8a6d228091fdd663",
+        "source_repo": "callosum (production-generated presence-v1 vectors)",
+        "source_path": "crates/fed-module/src/presence_tests.rs:presence_vectors_production_matches_published_samples",
+    },
     "test-vectors/config-consent-v4/README.md": {
         "sha256": "fd56a403a727618ff290ceec0c559a2150b1e7c5e095d81c914c5b1734320704",
         "source_repo": "callosum (production-generated config-consent-v4 vectors)",

@@ -502,6 +502,10 @@ pub(crate) trait WatchRoutes: Send + Sync + 'static {
     fn permits_module(&self, module: &str) -> bool {
         !fed_core::profile::CONSUMED_SERVICES.contains(&module)
     }
+
+    fn permits_presence_watch(&self) -> bool {
+        false
+    }
     /// Open using the requested class, returning the class actually bound.
     /// Production routes derive it from their live bind identity instead of
     /// assuming the caller's earlier authority read is still current.
@@ -541,10 +545,15 @@ pub(crate) trait WatchRoutes: Send + Sync + 'static {
     async fn close_route(&self, module: &str);
 }
 
+fn is_presence_watch(module: &str, op: &str) -> bool {
+    module == crate::consent_key::MODULE && op == crate::presence::WATCH
+}
+
 /// The production watch routes: one shared consumer, with the peer's watch
 /// bind identity.
 pub(crate) struct PeerWatchRoutes {
     federated_peer: Option<fed_core::identity::PublicKey>,
+    pairing_counter: Option<u64>,
     dispatch: Arc<ConsumerDispatchShared>,
     identity: Arc<dyn Fn() -> BindIdentity + Send + Sync>,
     opened: Arc<OpenedWatchRoutes>,
@@ -588,6 +597,7 @@ impl PeerWatchRoutes {
     ) -> Self {
         Self {
             federated_peer: None,
+            pairing_counter: None,
             dispatch,
             identity,
             opened: Arc::default(),
@@ -596,6 +606,11 @@ impl PeerWatchRoutes {
 
     pub(crate) fn with_federated_peer(mut self, peer: fed_core::identity::PublicKey) -> Self {
         self.federated_peer = Some(peer);
+        self
+    }
+
+    pub(crate) fn with_pairing_counter(mut self, counter: Option<u64>) -> Self {
+        self.pairing_counter = counter;
         self
     }
 
@@ -640,6 +655,12 @@ impl WatchRoutes for PeerWatchRoutes {
     fn permits_module(&self, module: &str) -> bool {
         crate::subc::peer_route_permits_module(module, &(self.identity)())
     }
+
+    fn permits_presence_watch(&self) -> bool {
+        self.federated_peer.is_some()
+            && self.dispatch.presence().is_some()
+            && crate::consent_key::identity_admits(&(self.identity)())
+    }
     async fn subscribe(
         &self,
         module: &str,
@@ -673,7 +694,7 @@ impl WatchRoutes for PeerWatchRoutes {
     async fn subscribe_timed(
         &self,
         module: &str,
-        _op: &str,
+        op: &str,
         request: Vec<u8>,
         _device_class: Option<&'static str>,
         fence: Option<&crate::runtime::DeclarationFence>,
@@ -682,6 +703,20 @@ impl WatchRoutes for PeerWatchRoutes {
         timings: &mut crate::subc::PeerDispatchTimings,
     ) -> Result<(Box<dyn ModuleWatch>, Option<&'static str>), String> {
         let identity = (self.identity)();
+        if is_presence_watch(module, op) {
+            let (Some(peer), Some(presence)) = (self.federated_peer, self.dispatch.presence())
+            else {
+                return Err(FED_NOT_EXPOSED.into());
+            };
+            if !crate::consent_key::identity_admits(&identity) {
+                return Err(FED_NOT_EXPOSED.into());
+            }
+            return presence
+                .watch(peer, self.pairing_counter)
+                .await
+                .map(|watch| (watch, Some("phone")))
+                .map_err(str::to_owned);
+        }
         if !crate::subc::peer_route_permits_module(module, &identity) {
             return Err(FED_NOT_EXPOSED.to_string());
         }
@@ -1461,6 +1496,13 @@ impl SubscriptionRelay {
         }
         let own_watch = self.own_declared_watch(module, op).is_some();
         let batch_watch = Self::is_batch_watch(module, op);
+        let presence_watch = is_presence_watch(module, op);
+        let builtin_watch = own_watch || batch_watch || presence_watch;
+        if (presence_watch && !self.routes.permits_presence_watch())
+            || (module == crate::consent_key::MODULE && op == crate::presence::ANSWER)
+        {
+            return Err(FED_NOT_EXPOSED);
+        }
         if crate::remote_pairing_batch::offer_operation(module, CallSurfaceKind::Management, op)
             && (!batch_watch
                 || self.batch_offers.get().is_none()
@@ -1479,7 +1521,7 @@ impl SubscriptionRelay {
         if !NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&op)
             && !batch_watch
             && (snapshot.module_unavailable(module)
-                || (!own_watch && snapshot.device_access_pending))
+                || (!builtin_watch && snapshot.device_access_pending))
         {
             return Err(FED_TARGET_UNAVAILABLE);
         }
@@ -1488,8 +1530,7 @@ impl SubscriptionRelay {
         let declared = snapshot
             .declaration_fence(module, crate::forwarder::CallSurfaceKind::Management, op)
             .is_some();
-        if !own_watch
-            && !batch_watch
+        if !builtin_watch
             && !declared
             && !NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&op)
             && snapshot.declaration_unread(module)
@@ -1510,8 +1551,7 @@ impl SubscriptionRelay {
         // A module named by either the static profile or the org grant is
         // configured. An org grant of `Some([])` therefore leaves a statically
         // exposed module configured, and the exposure check refuses it.
-        if !own_watch
-            && !batch_watch
+        if !builtin_watch
             && !declared
             && !self
                 .peer
@@ -1520,8 +1560,8 @@ impl SubscriptionRelay {
         {
             return Err(FED_UNKNOWN_MODULE);
         }
-        let pin_required = !own_watch && !batch_watch && self.routes.supports_target_pins();
-        let (concurrency, is_watch, target_pin) = if own_watch || batch_watch {
+        let pin_required = !builtin_watch && self.routes.supports_target_pins();
+        let (concurrency, is_watch, target_pin) = if builtin_watch {
             (WireConcurrency::ModuleManaged, true, None)
         } else {
             let catalog = self.catalog.borrow();
@@ -1556,8 +1596,7 @@ impl SubscriptionRelay {
             return Err(FED_TARGET_UNAVAILABLE);
         }
         if NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&op)
-            || (!own_watch
-                && !batch_watch
+            || (!builtin_watch
                 && !declared
                 && !snapshot.profile_grants(&self.peer, CallSurfaceKind::Management, module, op))
         {
@@ -1579,7 +1618,7 @@ impl SubscriptionRelay {
         if batch_watch {
             crate::remote_pairing_batch::PeerOffers::watch_params(&request)?;
         }
-        if own_watch {
+        if own_watch || presence_watch {
             let request: serde_json::Value =
                 serde_json::from_slice(&request).map_err(|_| FED_BAD_CALL)?;
             if !declared_operations::empty_params(&request["params"]) {
@@ -1638,16 +1677,17 @@ impl SubscriptionRelay {
         } = pending;
         let own_watch = self.own_declared_watch(&module, &op);
         let batch_watch = Self::is_batch_watch(&module, &op);
-        let declaration_fence = if own_watch.is_some() || batch_watch {
-            None
-        } else {
-            snapshot.declaration_only_fence(
-                &self.peer,
-                &module,
-                crate::forwarder::CallSurfaceKind::Management,
-                &op,
-            )
-        };
+        let declaration_fence =
+            if own_watch.is_some() || batch_watch || is_presence_watch(&module, &op) {
+                None
+            } else {
+                snapshot.declaration_only_fence(
+                    &self.peer,
+                    &module,
+                    crate::forwarder::CallSurfaceKind::Management,
+                    &op,
+                )
+            };
         let subscribed = {
             let opening = timings
                 .measure(
@@ -2187,6 +2227,10 @@ impl SubscriptionRelay {
         let snapshot = self.authority.snapshot();
         let membership_refused = self.authority.membership_refused();
         let device_class = self.authority.device_class();
+        let presence_admitted = open
+            .iter()
+            .any(|served| is_presence_watch(&served.module, &served.op))
+            && self.routes.permits_presence_watch();
         // The catalog is borrowed only while deciding, with no other lock held
         // and no await. A subscription that ended meanwhile is skipped by
         // `end`, and one that opened after the list was taken rechecks for
@@ -2219,6 +2263,17 @@ impl SubscriptionRelay {
                     if Self::is_batch_watch(&served.module, &served.op) {
                         return (!crate::remote_pairing_batch::class_admits(snapshot.device_class))
                             .then_some((id, END_REVOKED));
+                    }
+                    if is_presence_watch(&served.module, &served.op) {
+                        if !presence_admitted {
+                            return Some((id, END_REVOKED));
+                        }
+                        if snapshot.module_unavailable(&served.module) {
+                            return Some((id, END_MODULE_RESTARTED));
+                        }
+                        return snapshot
+                            .exposure_indeterminate
+                            .then_some((id, END_NOT_EXPOSED));
                     }
                     let still_watch = match catalog.as_ref() {
                         // A module missing from the catalog has gone away, and

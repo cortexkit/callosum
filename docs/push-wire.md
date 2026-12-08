@@ -2632,6 +2632,8 @@ caller. A local call answers `fed_bad_request`, as an unknown method does.
 | --- | --- | --- |
 | `callosum.consent_key_register` | None | Peers only: a roster phone whose current session's release-build proof (App Attest on iOS) verified, without an exposure entry (fed-wire.md §8.3) |
 | `callosum.consent_key_status` | None | Peers only: the same caller rule as `callosum.consent_key_register` |
+| `callosum.presence_watch` | None | Peers only: the same caller rule as `callosum.consent_key_register`, over `subscribe` |
+| `callosum.presence_answer` | None | Peers only: the same caller rule as `callosum.consent_key_register`, as a mutation |
 | `callosum.own_declared_operations_read` | None | Peers only: roster phones and simulators, without an exposure entry; rows only for a release-proven phone |
 | `callosum.own_declared_operations_watch` | None | Peers only: same caller rule as `callosum.own_declared_operations_read`, over `subscribe` |
 
@@ -2660,6 +2662,45 @@ binding, and the signed round against the answered card. Its private `correlatio
 stays in that binding, not in the statement. V1 and v2 statements are refused at
 `parse` with reason code `signature`. Statement and refusal vectors live
 alongside the key replies.
+
+`callosum.presence_watch {}` is a live watch for requests sent to this phone.
+A newly opened watch first sends every request still open for this device.
+The phone discards the requests it held from the old watch and rebuilds its
+list from these notices. The watch then sends new requests as they arrive:
+
+```json
+{"request_id":"<32 hex>","asked_by":"<requesting module>","summary":"<text to show>","summary_sha256":"sha256:<64 hex>","expires_at_ms":1700000000000,"computer":"<64 hex>","device_fingerprint":"<32 hex>","pairing_id":"<incarnation>:<ceremony counter>"}
+```
+
+`summary_sha256` hashes the exact UTF-8 bytes of `summary`. The three identity
+fields are the same as in `callosum.consent_key_status`. Every open watch on this
+pairing sees the requests. Closing a watch does not cancel them. When a request
+ends, the watch sends `{"request_id":"<32 hex>","ended":"answered"}`; `ended` can
+also be `expired` or `withdrawn`. The watch stays open for other requests.
+
+After the phone verifies the person, it calls `callosum.presence_answer` with
+`{request_id, statement, signature}`. The `statement` is exact RFC 8785 canonical
+JSON text with these eight string members: `answer` (`approve` or `decline`),
+`computer`, `device_fingerprint`, `expires_at_ms` (the notice's integer written
+as a decimal string), `pairing_id`, `request_id`, `summary_sha256`, and
+`v: "cortexkit-operator-presence-v1"`. The `signature` is standard base64 of the
+DER ECDSA P-256 signature (SHA-256 over the statement bytes), made with the
+phone's hardware approval key for this pairing. To decline without a signature,
+send `{"request_id":"<32 hex>","answer":"decline"}` from the same phone and
+pairing instead. An unsigned answer cannot approve a request.
+
+The first valid answer returns `{}` and ends the request. An answer to a
+missing or already answered request, or one for another phone or pairing, gets
+`fed_presence_unknown`. A recent expired request gets `fed_presence_expired`
+only on the request's phone and current pairing. `fed_presence_bad_statement`
+has `detail.reason`: `members` for the wrong shape or member types, `value`
+for incorrect values, `canonical` for noncanonical JSON, or `signature` when
+the signature cannot be verified. For the request, an approval means `verified`
+and a signed or unsigned decline means `declined`. If it cannot be shown, the
+result is `unavailable` with `not_release_proven`, `no_key`, `not_connected`,
+`bad_request`, or `busy` (eight requests are already pending for the phone).
+Expiry returns `unavailable` with `timed_out`. See `test-vectors/presence-v1/`
+for production-generated examples.
 
 Each successful hosted push-device reply is streamed with a 64 KiB maximum body,
 the same reply cap as `callosum.push_submit`. Oversized replies are refused before
