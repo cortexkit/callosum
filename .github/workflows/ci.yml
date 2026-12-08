@@ -86,7 +86,7 @@ jobs:
       - name: Fixture checkout bytes
         run: |
           git --version
-          eol=$(git ls-files --eol -- test-vectors crates/fed-core/data 'docs/*.md' '*.rs')
+          eol=$(git ls-files --eol -- test-vectors crates/fed-core/data crates/fed-module/tests/fixtures 'docs/*.md' '*.rs')
           printf '%s\n' "$eol"
           test -n "$eol" || { echo "git ls-files --eol listed no files"; exit 1; }
           crlf=$(printf '%s\n' "$eol" | awk '$2 == "w/crlf" || $2 == "w/mixed"')
@@ -253,7 +253,7 @@ jobs:
       - name: Fixture checkout bytes
         run: |
           git --version
-          eol=$(git ls-files --eol -- test-vectors crates/fed-core/data 'docs/*.md' '*.rs')
+          eol=$(git ls-files --eol -- test-vectors crates/fed-core/data crates/fed-module/tests/fixtures 'docs/*.md' '*.rs')
           printf '%s\n' "$eol"
           test -n "$eol" || { echo "git ls-files --eol listed no files"; exit 1; }
           crlf=$(printf '%s\n' "$eol" | awk '$2 == "w/crlf" || $2 == "w/mixed"')

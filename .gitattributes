@@ -3,6 +3,10 @@
 # -text also leaves non-text fixtures unchanged rather than normalizing content.
 test-vectors/** -text
 
+# Vendored fixtures from other repositories, pinned by digest in
+# test-vectors/scan-vendored-ids.py, keep their committed bytes too.
+crates/fed-module/tests/fixtures/** -text
+
 # fed-core embeds these with include_str!/include_bytes!, and its tests compare
 # them byte for byte with the published samples, so they keep their LF bytes.
 crates/fed-core/data/** -text
