@@ -331,6 +331,44 @@ async fn sharing_set_counts_only_platform_absence_as_the_operator_act() {
     assert_eq!(share(&f)["enabled"], true);
 }
 
+/// At the Locked safety level the daemon refuses without prompting; the
+/// switch reports where to approve instead of a generic refusal. Any other
+/// prompt failure keeps its code and changes nothing.
+#[tokio::test]
+async fn sharing_set_reports_app_only_without_prompting() {
+    let peer = PublicKey::from_hex(&"4b".repeat(32)).unwrap();
+    let f = setup(peer);
+    let outcome = set_with(
+        Some(f.runtime.clone()),
+        Some(&Principal::Direct),
+        &request(peer, true),
+        true,
+        |_| async { Err(OperatorConfirmError::PresenceAppOnly) },
+    )
+    .await;
+    match outcome {
+        HandlerOutcome::Error { code, message } => {
+            assert_eq!(code, "fed_operator_app_only");
+            assert_eq!(
+                message,
+                "This computer's safety level allows this change only from the Alfonso app."
+            );
+        }
+        other => panic!("unexpected sharing_set outcome: {other:?}"),
+    }
+    assert!(f.shared.store.sharing_approvals(peer).unwrap().is_empty());
+    let outcome = set_with(
+        Some(f.runtime.clone()),
+        Some(&Principal::Direct),
+        &request(peer, true),
+        true,
+        |_| async { Err(OperatorConfirmError::Declined) },
+    )
+    .await;
+    assert_eq!(code(outcome), "fed_operator_confirmation_refused");
+    assert!(f.shared.store.sharing_approvals(peer).unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn sharing_live_settings_skip_prompt_but_preserve_switch_checks() {
     let peer = PublicKey::from_hex(&"5a".repeat(32)).unwrap();

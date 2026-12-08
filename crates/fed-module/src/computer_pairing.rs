@@ -549,6 +549,7 @@ where
                     "fed_operator_confirmation_refused",
                     "confirmation request was cancelled; the pairing failed",
                 ),
+                Some(OperatorConfirmError::PresenceAppOnly) => crate::sharing::app_only(),
                 Some(_) => error(
                     "fed_operator_confirmation_refused",
                     "operator confirmation declined or unavailable; the pairing failed",

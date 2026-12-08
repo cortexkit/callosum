@@ -1328,7 +1328,10 @@ credential failures are `fed_target_unavailable`, never a successful empty list.
 Cloud refusals use `fed_device_approval_refused` with detail `cloud_code`,
 `http_status`, and `retry_after_s`. Operator failures use
 `fed_operator_confirmation_refused` or `fed_operator_confirmation_backoff`
-(with `retry_after_ms` detail). Invalid kinds, unknown/non-pending ids, malformed
+(with `retry_after_ms` detail). At the Locked safety level the daemon refuses
+without prompting (`operator_presence_unavailable` with reason `app_only`);
+that refusal is `fed_operator_app_only`:
+`This computer's safety level allows this change only from the Alfonso app.` Invalid kinds, unknown/non-pending ids, malformed
 or extra params and bad codes use `fed_bad_request`. Non-direct callers get
 `fed_not_authorized` before accessing a credential or the network.
 
@@ -1549,7 +1552,11 @@ act, as for computer pairing; any other unavailability refuses. Refusal changes
 nothing and returns
 `fed_operator_confirmation_refused`; backoff returns
 `fed_operator_confirmation_backoff`, with `retry_after_ms` detail when supplied
-by the daemon. Disabling needs no prompt. An unknown peer returns
+by the daemon. At the Locked safety level the daemon refuses without
+prompting (`operator_presence_unavailable` with reason `app_only`); that
+refusal is `fed_operator_app_only`:
+`This computer's safety level allows this change only from the Alfonso app.`
+Disabling needs no prompt. An unknown peer returns
 `fed_not_paired`; an unknown switch or incompatible current roster class returns
 `fed_bad_request`. A declaration or pairing that changes during the prompt must
 be selected and approved again. The switch write checks the durable pairing in
@@ -1955,7 +1962,10 @@ more operations (used by <devices>)?`. Removing operations, changing groups
 without adding access, and configuring a group for an unpaired device do not
 ask. Approval uses `operator.confirm` with kind `enrollment`. Callosum rechecks
 the change at commit; a refusal or a change to the approved snapshot leaves
-the store unchanged.
+the store unchanged. At the Locked safety level the daemon refuses without
+prompting (`operator_presence_unavailable` with reason `app_only`); that
+refusal is `fed_operator_app_only`:
+`This computer's safety level allows this change only from the Alfonso app.`
 
 ### Typed operator confirmation when no system prompt exists
 
@@ -2111,7 +2121,10 @@ deadline is 290 seconds).
 
 Decline, unavailable presence, unsupported confirmation and other confirmation
 errors return `fed_operator_confirmation_refused` without consuming the window
-or granting trust. Its existing expiry still applies. Cancellation before approval
+or granting trust. At the Locked safety level the daemon refuses without
+prompting (`operator_presence_unavailable` with reason `app_only`); that
+refusal is `fed_operator_app_only`:
+`This computer's safety level allows this change only from the Alfonso app.` Its existing expiry still applies. Cancellation before approval
 also refuses without consuming the window. Once approved, cancellation does not
 race the commit: callosum reports the actual result. When the device has sent a
 release-build proof that is still being verified, callosum waits for that
@@ -2305,7 +2318,11 @@ answer that this platform has no prompt (`operator_presence_unavailable` with
 operator act, `confirmed_with: "typed"`. Every other outcome, including a
 decline, a backoff, an unavailable prompt, a timeout or a cancelled request,
 fails the attempt (`failed {reason: "confirm_failed"}`) and replies
-`fed_operator_confirmation_refused`. If the attempt ends while the prompt is
+`fed_operator_confirmation_refused`. At the Locked safety level the daemon
+refuses without prompting (`operator_presence_unavailable` with reason
+`app_only`); the attempt fails the same way but the reply is
+`fed_operator_app_only`:
+`This computer's safety level allows this change only from the Alfonso app.` If the attempt ends while the prompt is
 open (the window is cancelled or replaced, the code's deadline passes, or the
 other computer declines or disconnects), callosum withdraws the prompt request
 and replies `fed_pairing_not_pending`. The grant writes the peer to the roster as
@@ -2360,12 +2377,19 @@ new device's side of the ceremony.
   uses the explicit `decision: "confirm"` only when the daemon reports that
   the platform does not support the prompt. Cancellation, timeout or
   loss of the prompt declines. An obsolete attempt id gives
-  `fed_pairing_expired`. An accepted answer replies `{}`.
+  `fed_pairing_expired`. An accepted answer replies `{}`. At the Locked
+  safety level the daemon refuses without prompting
+  (`operator_presence_unavailable` with reason `app_only`); that refusal is
+  `fed_operator_app_only`:
+  `This computer's safety level allows this change only from the Alfonso app.`
 - `callosum.remote_pairing_cancel {attempt_id}` cancels the named current
   attempt and replies `{}`. An obsolete attempt id gives `fed_pairing_expired`.
 - `callosum.remote_pairing_permission_set {fingerprint, phone, app}` sets T's
   permission for the paired computer. Both switches are booleans. Enabling
-  either requires local enrollment confirmation; disabling alone does not.
+  either requires local enrollment confirmation; disabling alone does not. A
+  Locked-level refusal (`operator_presence_unavailable` with reason `app_only`)
+  is `fed_operator_app_only`:
+  `This computer's safety level allows this change only from the Alfonso app.`
   On a platform without the prompt, the explicit `true` enabling a previously
   off class is the typed confirmation.
   Success replies `{}`. The permission defaults off and does not survive a
@@ -2373,7 +2397,10 @@ new device's side of the ceremony.
   the optional `allow_remote_pairing: true`, granting both classes at pairing.
 - `callosum.vault_hold_clear {fingerprint, clear}` requires `clear: true` and
   enrollment confirmation on the target computer, then clears the named
-  phone's hold and replies `{}`. If the target reports the platform does not
+  phone's hold and replies `{}`. A Locked-level refusal
+  (`operator_presence_unavailable` with reason `app_only`) is
+  `fed_operator_app_only`:
+  `This computer's safety level allows this change only from the Alfonso app.` If the target reports the platform does not
   support the prompt, `clear: true` is the typed confirmation. A remotely
   paired phone starts held; a QR-paired phone does not. While held, the vault
   actions are omitted from its catalog and refuse with `fed_not_exposed`.
@@ -2449,6 +2476,7 @@ with `fed_pairing_not_found`. Open additionally refuses with exactly these codes
 | `fed_limits_unsupported` | The pinned D↔C session did not negotiate `subscribe-v1`; refuse before showing the prompt. |
 | `fed_pairing_busy` | D already has a single or batch attempt in progress, D's batch prompt cap is full, or the confirming computer holds 32 live or retained batches. |
 | `fed_operator_typed_confirmation_required` | This platform needs the direct caller to obtain typed approval. |
+| `fed_operator_app_only` | The Locked safety level allows approval only from the Alfonso app (`This computer's safety level allows this change only from the Alfonso app.`); the batch ends declined. |
 | `fed_operator_confirmation_stale` | The typed confirmation expired, was already used, or no longer matches the frozen selection. |
 | `fed_prompt_too_long` | The complete summary exceeds the daemon's 200 Unicode scalar prompt limit. No prompt or offer was sent. |
 
@@ -2807,7 +2835,11 @@ Otherwise, if any choice or computer record exists, it returns
 `fed_hub_confirmation_required` without writing. `only_if_lone` is valid
 only as `true` with exactly `self: true`; all other uses return `fed_bad_request`.
 
-A refusal leaves the choice unchanged. An accepted change writes the next
+A refusal leaves the choice unchanged. At the Locked safety level the daemon
+refuses without prompting (`operator_presence_unavailable` with reason
+`app_only`); that refusal is `fed_operator_app_only`:
+`This computer's safety level allows this change only from the Alfonso app.`
+An accepted change writes the next
 generation with this computer as setter and rotates computer sessions to
 propagate it. Hosted hubs cannot be set locally.
 The CLI is `ck callosum hub show`, `hub set <name or fingerprint|self>` or

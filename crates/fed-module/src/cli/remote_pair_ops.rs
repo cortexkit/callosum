@@ -942,6 +942,7 @@ fn finish(
                     "The account device did not match this class, or the target's permission group changed. Start a new attempt if the group changed."
                 }
                 "fed_pairing_failed" => "The daemon could not complete pairing.",
+                "fed_operator_app_only" => "This computer's safety level allows this change only from the Alfonso app.",
                 _ if state == "failed" => "The daemon refused the pairing.",
                 _ => fallback,
             },

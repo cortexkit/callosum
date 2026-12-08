@@ -1521,6 +1521,7 @@ fn only_an_unsupported_platform_counts_as_the_typed_act() {
         E::Backoff {
             retry_after_ms: None,
         },
+        E::PresenceAppOnly,
         E::PresenceUnavailable,
         E::SummaryInvalid,
         E::OperationInvalid,
@@ -1600,6 +1601,39 @@ async fn a_declined_prompt_fails_the_attempt() {
         .await,
         subc_client_rs::HandlerOutcome::Error { .. }
     ));
+    assert_eq!(
+        a.wait_status(id_a, WatchState::is_terminal).await,
+        failed("confirm_failed")
+    );
+    assert_eq!(
+        b.wait_status(id_b, WatchState::is_terminal).await,
+        failed("peer_failed")
+    );
+    assert_eq!(a.roster(b.key()), None);
+}
+
+/// At the Locked safety level the daemon refuses without prompting; the
+/// attempt fails like any other refusal but the reply names the app.
+#[tokio::test]
+async fn an_app_only_refusal_fails_the_attempt_with_the_app_sentence() {
+    let (a, b) = pair().await;
+    let (id_a, id_b) = to_code(&a, &b).await;
+    match confirm_with(
+        &a,
+        id_a,
+        Err(subc_client_rs::OperatorConfirmError::PresenceAppOnly),
+    )
+    .await
+    {
+        subc_client_rs::HandlerOutcome::Error { code, message } => {
+            assert_eq!(code, "fed_operator_app_only");
+            assert_eq!(
+                message,
+                "This computer's safety level allows this change only from the Alfonso app."
+            );
+        }
+        other => panic!("unexpected confirm outcome: {other:?}"),
+    }
     assert_eq!(
         a.wait_status(id_a, WatchState::is_terminal).await,
         failed("confirm_failed")

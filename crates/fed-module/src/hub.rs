@@ -304,6 +304,7 @@ where
             OperatorConfirmError::Backoff {
                 retry_after_ms: None,
             } => crate::sharing::error("fed_operator_confirmation_backoff", "hub choice unchanged"),
+            OperatorConfirmError::PresenceAppOnly => crate::sharing::app_only(),
             _ => crate::sharing::error(
                 "fed_operator_confirmation_refused",
                 "operator confirmation declined or unavailable; hub unchanged",

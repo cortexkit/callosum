@@ -138,6 +138,7 @@ fn operator_refusal(refusal: OperatorConfirmError) -> HandlerOutcome {
         OperatorConfirmError::Backoff {
             retry_after_ms: None,
         } => HandlerOutcome::Error { code, message },
+        OperatorConfirmError::PresenceAppOnly => crate::sharing::app_only(),
         _ => error("fed_operator_confirmation_refused"),
     }
 }

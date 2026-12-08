@@ -139,6 +139,7 @@ pub(crate) fn authorize(
             "fed_operator_confirmation_backoff",
             "operator confirmation is backed off; no change made",
         )),
+        Err(OperatorConfirmError::PresenceAppOnly) => Err(crate::sharing::app_only()),
         Err(_) => Err(error(
             "fed_operator_confirmation_refused",
             "operator confirmation declined or unavailable; no change made",
@@ -195,5 +196,40 @@ mod tests {
         }
         assert!(matches!(claim(token), Err(HandlerOutcome::Error { code, .. }) if code == STALE));
         assert!(!TICKETS.lock().unwrap().contains_key(token));
+    }
+
+    /// At the Locked safety level the daemon refuses without prompting; the
+    /// trust edit reports where to approve instead of a generic refusal. Any
+    /// other prompt failure keeps its code.
+    #[test]
+    fn app_only_refusal_reports_the_app_sentence() {
+        match authorize(
+            Err(OperatorConfirmError::PresenceAppOnly),
+            "Authorize?",
+            "binding".into(),
+            None,
+        ) {
+            Err(HandlerOutcome::Error { code, message }) => {
+                assert_eq!(code, "fed_operator_app_only");
+                assert_eq!(
+                    message,
+                    "This computer's safety level allows this change only from the Alfonso app."
+                );
+            }
+            other => panic!("unexpected refusal: {other:?}"),
+        }
+        assert!(
+            matches!(
+                authorize(
+                    Err(OperatorConfirmError::Declined),
+                    "Authorize?",
+                    "binding".into(),
+                    None,
+                ),
+                Err(HandlerOutcome::Error { code, .. })
+                    if code == "fed_operator_confirmation_refused"
+            ),
+            "declines keep their code"
+        );
     }
 }

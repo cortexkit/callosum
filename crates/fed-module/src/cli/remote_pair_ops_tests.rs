@@ -1051,3 +1051,32 @@ fn set_profile_reports_changed_and_nothing_changed_lines() {
     drop(fed);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// At the Locked safety level the daemon names the app-only refusal; the
+/// command prints where to approve instead of a generic decline.
+#[test]
+fn app_only_decline_prints_the_app_sentence() {
+    let selected = Selection {
+        target: TARGET.into(),
+        target_name: "Build box".into(),
+        device: PHONE.into(),
+        device_name: "Pocket".into(),
+        confirmer: CONFIRMER.into(),
+        class: Class::Phone,
+    };
+    let mut output = Vec::new();
+    let result = finish(
+        "declined",
+        &json!({"reason": "fed_operator_app_only"}),
+        &selected,
+        &mut output,
+    )
+    .unwrap();
+    assert_eq!(result, Some(false));
+    let output = String::from_utf8(output).unwrap();
+    assert!(
+        output
+            .contains("This computer's safety level allows this change only from the Alfonso app."),
+        "{output}"
+    );
+}

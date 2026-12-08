@@ -78,7 +78,7 @@ pub fn document() -> Value {
                 "access_changes_from": leaf(json!({"type":"string", "enum":["computer", "app_only"], "default":"computer", "x-ck-bound":"raise_only", "x-ck-ordering":["computer", "app_only"]}), "Allow device access changes from", "Choose whether device access can be granted from this computer or only from the Alfonso app.", "live"),
             })),
             "remote_tools": group("Remote tools", json!({
-                "enabled": leaf(json!({"type":"boolean", "default":true, "x-ck-bound":"lower_only", "x-ck-ordering":[false, true]}), "Use tools on other computers", "Let agents on this computer use tools on your other paired computers.", "live"),
+                "enabled": leaf(json!({"type":"boolean", "default":true, "x-ck-bound":"lower_only", "x-ck-ordering":[false, true], "x-ck-safety":{"locked":{"value":false, "line":"Your tools on other computers are off"}}}), "Use tools on other computers", "Let agents on this computer use tools on your other paired computers.", "live"),
             })),
         }),
     );
@@ -735,6 +735,35 @@ mod tests {
             DeveloperFlags::default()
         )
         .is_err());
+    }
+
+    #[test]
+    fn remote_tools_enabled_carries_only_the_locked_safety_mark() {
+        let document = document();
+        // The Locked level turns tools off; Open, Balanced and Careful leave
+        // them as configured, so the mark names only Locked.
+        assert_eq!(
+            document["properties"]["remote_tools"]["properties"]["enabled"]["x-ck-safety"],
+            json!({"locked": {"value": false, "line": "Your tools on other computers are off"}})
+        );
+        // Building the schema runs the validator, including the safety-mark
+        // rules, over the declared document.
+        Schema::new(document.clone()).expect("declared settings pass the validator");
+        // No other setting carries a mark.
+        fn check(value: &Value, path: &str) {
+            if let Some(properties) = value.get("properties").and_then(Value::as_object) {
+                for (name, child) in properties {
+                    check(child, &format!("{path}/{name}"));
+                }
+            }
+            if value.get("x-ck-safety").is_some() {
+                assert_eq!(
+                    path, "/remote_tools/enabled",
+                    "only /remote_tools/enabled carries a safety mark"
+                );
+            }
+        }
+        check(&document, "");
     }
 
     #[test]

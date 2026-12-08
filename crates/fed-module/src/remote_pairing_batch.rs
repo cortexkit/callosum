@@ -292,6 +292,13 @@ where
             };
         }
     }
+    if matches!(answer, Err(OperatorConfirmError::PresenceAppOnly)) {
+        // Locked safety level: the daemon showed no prompt because only the
+        // Alfonso app may approve. End the batch as declined and report where
+        // to approve, instead of a generic pairing decline.
+        hub.answer_batch(&batch, false).await;
+        return crate::sharing::app_only();
+    }
     hub.answer_batch(&batch, answer.is_ok()).await;
     reply(Ok(batch.reply()))
 }

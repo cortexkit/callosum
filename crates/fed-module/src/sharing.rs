@@ -296,6 +296,17 @@ pub(crate) fn error(code: &str, message: &str) -> subc_client_rs::HandlerOutcome
     }
 }
 
+/// This computer's Locked safety level lets only the Alfonso app approve the
+/// change, so the daemon showed no prompt to a terminal caller. Every
+/// enrollment-kind confirmation path reports it with this code so the caller
+/// learns where to approve instead of a generic refusal.
+pub(crate) fn app_only() -> subc_client_rs::HandlerOutcome {
+    error(
+        "fed_operator_app_only",
+        "This computer's safety level allows this change only from the Alfonso app.",
+    )
+}
+
 /// On platforms without a daemon prompt, the trusted direct app's own
 /// confirmation is the operator act. All other prompt failures stay closed.
 pub(crate) fn direct_confirmation(
@@ -415,6 +426,7 @@ where
                     "fed_operator_confirmation_backoff",
                     "operator confirmation is backed off; sharing unchanged",
                 ),
+                subc_client_rs::OperatorConfirmError::PresenceAppOnly => app_only(),
                 _ => error(
                     "fed_operator_confirmation_refused",
                     "operator confirmation declined or unavailable; sharing unchanged",

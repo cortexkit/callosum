@@ -64,6 +64,39 @@ fn code(outcome: HandlerOutcome) -> String {
     }
 }
 
+/// At the Locked safety level the daemon refuses without prompting; clearing
+/// the hub reports where to approve instead of a generic refusal. Any other
+/// prompt failure keeps its code and changes nothing.
+#[tokio::test]
+async fn hub_set_reports_app_only_without_prompting() {
+    let f = crate::sharing::tests::setup(peer());
+    let outcome = set_with(
+        Some(f.runtime.clone()),
+        Some(&Principal::Direct),
+        &json!({"params": {"clear": true}}),
+        |_| async { Err(OperatorConfirmError::PresenceAppOnly) },
+    )
+    .await;
+    match outcome {
+        HandlerOutcome::Error { code, message } => {
+            assert_eq!(code, "fed_operator_app_only");
+            assert_eq!(
+                message,
+                "This computer's safety level allows this change only from the Alfonso app."
+            );
+        }
+        other => panic!("unexpected hub_set outcome: {other:?}"),
+    }
+    let outcome = set_with(
+        Some(f.runtime.clone()),
+        Some(&Principal::Direct),
+        &json!({"params": {"clear": true}}),
+        |_| async { Err(OperatorConfirmError::Declined) },
+    )
+    .await;
+    assert_eq!(code(outcome), "fed_operator_confirmation_refused");
+}
+
 fn joined(f: &InventoryFixture, peer: PublicKey) -> bool {
     rusqlite::Connection::open(f.store_root.as_ref().unwrap().join("store.db"))
         .unwrap()

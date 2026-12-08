@@ -118,6 +118,7 @@ fn operator_refusal(refusal: OperatorConfirmError) -> HandlerOutcome {
                 None => error(code, message),
             }
         }
+        OperatorConfirmError::PresenceAppOnly => crate::sharing::app_only(),
         _ => error(
             "fed_operator_confirmation_refused",
             "operator confirmation declined or unavailable; QR window remains pending",
@@ -816,6 +817,33 @@ mod tests {
             }
             other => panic!("expected refusal, got {other:?}"),
         }
+    }
+
+    /// At the Locked safety level the daemon refuses without prompting; the
+    /// QR confirmation reports where to approve instead of a generic refusal.
+    /// Backoff and other failures keep their codes.
+    #[test]
+    fn qr_operator_refusal_maps_app_only_to_the_app_sentence() {
+        match operator_refusal(OperatorConfirmError::PresenceAppOnly) {
+            HandlerOutcome::Error { code, message } => {
+                assert_eq!(code, "fed_operator_app_only");
+                assert_eq!(
+                    message,
+                    "This computer's safety level allows this change only from the Alfonso app."
+                );
+            }
+            other => panic!("unexpected refusal: {other:?}"),
+        }
+        assert_eq!(
+            code(operator_refusal(OperatorConfirmError::Backoff {
+                retry_after_ms: None
+            })),
+            "fed_operator_confirmation_backoff"
+        );
+        assert_eq!(
+            code(operator_refusal(OperatorConfirmError::Declined)),
+            "fed_operator_confirmation_refused"
+        );
     }
 
     const WORDS: &str = "river apple cloud lamp";

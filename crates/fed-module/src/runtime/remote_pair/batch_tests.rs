@@ -1283,3 +1283,52 @@ async fn remote_pair_batch_failed_owner_check_retries_the_comparison() {
     rig.shutdown.cancel();
     assert!(rig.hub.drain(WAIT).await);
 }
+
+/// At the Locked safety level the daemon refuses without prompting; batch
+/// open ends the batch declined and reports where to approve instead of a
+/// generic pairing decline. A declined prompt still answers with the batch
+/// reply, not an error.
+#[tokio::test]
+async fn remote_pair_batch_open_reports_app_only() {
+    let rig = Rig::new();
+    let d = d_peer(&rig, &rig.device, true).await;
+    let result = crate::remote_pairing_batch::open(
+        &rig.hub,
+        None,
+        params(&d),
+        true,
+        |_| async { Err(OperatorConfirmError::PresenceAppOnly) },
+        std::future::pending(),
+    )
+    .await;
+    match result {
+        HandlerOutcome::Error { code, message } => {
+            assert_eq!(code, "fed_operator_app_only");
+            assert_eq!(
+                message,
+                "This computer's safety level allows this change only from the Alfonso app."
+            );
+        }
+        other => panic!("unexpected batch open outcome: {other:?}"),
+    }
+    rig.shutdown.cancel();
+    assert!(rig.hub.drain(WAIT).await);
+
+    let rig = Rig::new();
+    let d = d_peer(&rig, &rig.device, true).await;
+    let result = crate::remote_pairing_batch::open(
+        &rig.hub,
+        None,
+        params(&d),
+        true,
+        |_| async { Err(OperatorConfirmError::Declined) },
+        std::future::pending(),
+    )
+    .await;
+    assert!(
+        matches!(result, HandlerOutcome::Response(_)),
+        "a declined prompt keeps the batch reply: {result:?}"
+    );
+    rig.shutdown.cancel();
+    assert!(rig.hub.drain(WAIT).await);
+}

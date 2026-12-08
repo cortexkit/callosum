@@ -409,6 +409,7 @@ where
                         detail: json!({"retry_after_ms":retry_after_ms}),
                     }
                 }
+                OperatorConfirmError::PresenceAppOnly => crate::sharing::app_only(),
                 _ => error(
                     "fed_operator_confirmation_refused",
                     "operator confirmation declined or unavailable; nothing sent",

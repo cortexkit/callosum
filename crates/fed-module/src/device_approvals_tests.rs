@@ -277,6 +277,40 @@ async fn approval_counts_only_platform_absence_as_the_operator_act() {
     }
 }
 
+/// At the Locked safety level the daemon refuses without prompting; the
+/// answer reports where to approve instead of a generic refusal. Any other
+/// prompt failure keeps its code.
+#[tokio::test]
+async fn app_only_refusal_reports_the_app_sentence() {
+    let backend = Fixture::default();
+    let r = request(&rows()[0], true);
+    let result = answer_with(
+        Some(&backend),
+        Some(&Principal::Direct),
+        &r,
+        |_| async { Err(OperatorConfirmError::PresenceAppOnly) },
+        std::future::pending(),
+    )
+    .await;
+    assert_eq!(
+        outcome(result)["error"],
+        json!({"code": "fed_operator_app_only", "message": "This computer's safety level allows this change only from the Alfonso app."})
+    );
+    let result = answer_with(
+        Some(&backend),
+        Some(&Principal::Direct),
+        &r,
+        |_| async { Err(OperatorConfirmError::Declined) },
+        std::future::pending(),
+    )
+    .await;
+    assert_eq!(
+        outcome(result)["error"]["code"],
+        "fed_operator_confirmation_refused"
+    );
+    assert!(backend.writes.lock().unwrap().is_empty());
+}
+
 /// Join cards omit the code so no UI can display it; removal cards keep it
 /// because a lost device has no screen to compare against.
 #[tokio::test]

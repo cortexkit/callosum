@@ -242,3 +242,36 @@ async fn remote_pair_ops_permission_and_hold_typed_confirmations_require_explici
             .phone
     );
 }
+
+/// At the Locked safety level the daemon refuses without prompting; the
+/// remote pairing attempt reports where to approve instead of a generic
+/// refusal. Backoff and other failures keep their codes.
+#[test]
+fn remote_pairing_refusal_maps_app_only_to_the_app_sentence() {
+    match operator_refusal(OperatorConfirmError::PresenceAppOnly) {
+        HandlerOutcome::Error { code, message } => {
+            assert_eq!(code, "fed_operator_app_only");
+            assert_eq!(
+                message,
+                "This computer's safety level allows this change only from the Alfonso app."
+            );
+        }
+        other => panic!("unexpected refusal: {other:?}"),
+    }
+    assert!(
+        matches!(
+            operator_refusal(OperatorConfirmError::Backoff {
+                retry_after_ms: None
+            }),
+            HandlerOutcome::Error { code, .. } if code == "fed_operator_confirmation_backoff"
+        ),
+        "backoff keeps its code"
+    );
+    assert!(
+        matches!(
+            operator_refusal(OperatorConfirmError::Declined),
+            HandlerOutcome::Error { code, .. } if code == "fed_operator_confirmation_refused"
+        ),
+        "declines keep their code"
+    );
+}
