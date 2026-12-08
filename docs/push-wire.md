@@ -2660,8 +2660,10 @@ stays in that binding, not in the statement. V1 and v2 statements are refused at
 `parse` with reason code `signature`. Statement and refusal vectors live
 alongside the key replies.
 
-`callosum.presence_watch {}` is a live watch for requests sent to this phone. It
-repeats all pending requests when opened, then sends new requests as they arrive:
+`callosum.presence_watch {}` is a live watch for requests sent to this phone.
+A newly opened watch first sends every request still open for this device.
+The phone discards the requests it held from the old watch and rebuilds its
+list from these notices. The watch then sends new requests as they arrive:
 
 ```json
 {"request_id":"<32 hex>","asked_by":"<requesting module>","summary":"<text to show>","summary_sha256":"sha256:<64 hex>","expires_at_ms":1700000000000,"computer":"<64 hex>","device_fingerprint":"<32 hex>","pairing_id":"<incarnation>:<ceremony counter>"}

@@ -425,17 +425,17 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-module/src/hub_tests.rs:hub_set_vectors_production_matches_published_samples",
     },
     "test-vectors/presence-v1/README.md": {
-        "sha256": "85f701611d112035dc60002c950c1d83a93ce5372da6708635aba4d36083e856",
+        "sha256": "3ce655f123300cb80ce4bbe7c270fb9f25e380a7f02454ad8c2f128d2e9cd5a7",
         "source_repo": "callosum (presence-v1 vectors)",
         "source_path": "test-vectors/presence-v1/README.md",
     },
     "test-vectors/presence-v1/SHA256SUMS": {
-        "sha256": "c10ddf92af69e07dd37af9354105df49659e450cc453c86373e8c5171864694b",
+        "sha256": "c7925193b3665f0b1bd80894fe3ee9533aaa7699e545851ee72eab766259323c",
         "source_repo": "callosum (presence-v1 vectors)",
         "source_path": "test-vectors/presence-v1/SHA256SUMS",
     },
     "test-vectors/presence-v1/cases.json": {
-        "sha256": "361087351a4d458daca394fd4b8947950d75f7c20f362119b234388abe70197d",
+        "sha256": "2127d6455c0f382796295ad94af37884c16fcbb18d443e1a8a6d228091fdd663",
         "source_repo": "callosum (production-generated presence-v1 vectors)",
         "source_path": "crates/fed-module/src/presence_tests.rs:presence_vectors_production_matches_published_samples",
     },

@@ -98,6 +98,20 @@
     "summary": "Confirm this action ✓",
     "summary_sha256": "sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf"
   },
+  "reopened_watch": {
+    "notices": [
+      {
+        "asked_by": "example-module",
+        "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+        "device_fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+        "expires_at_ms": 4102444800000,
+        "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+        "request_id": "00000000000000000000000000000010",
+        "summary": "Confirm this action ✓",
+        "summary_sha256": "sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf"
+      }
+    ]
+  },
   "request_unavailable": {
     "expired": {
       "outcome": "unavailable",

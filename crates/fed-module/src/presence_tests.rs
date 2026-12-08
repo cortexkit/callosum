@@ -210,6 +210,47 @@ async fn presence_answer_is_single_use() {
 }
 
 #[tokio::test]
+async fn presence_poisoned_state_refuses_answers_requests_and_watches() {
+    let f = Fixture::new();
+    f.register(&f.key);
+    let mut watch = f.watch().await;
+    let cancel = CancellationToken::new();
+    let task = f.start(f.req(1), cancel.clone());
+    let initial = notice(&mut *watch).await;
+    let params = signed(&initial, Answer::Approve, &f.key);
+
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _state = f.registry.state.lock().unwrap();
+        panic!("poison the pending presence state");
+    }));
+    assert!(panic.is_err());
+
+    let outcome = f
+        .registry
+        .serve_answer(
+            f.phone,
+            Some(1),
+            &serde_json::to_vec(&json!({"method": ANSWER, "params": params})).unwrap(),
+        )
+        .await;
+    assert!(
+        matches!(outcome, DispatchOutcome::Internal(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        f.registry.request(f.req(2), CancellationToken::new()).await,
+        PresenceReply::unavailable("internal")
+    );
+    assert!(matches!(
+        f.registry.watch(f.phone, Some(1)).await,
+        Err("fed_target_unavailable")
+    ));
+
+    cancel.cancel();
+    assert_eq!(reply(task).await, PresenceReply::unavailable("internal"));
+}
+
+#[tokio::test]
 async fn presence_declines_signed_and_unsigned() {
     let f = Fixture::new();
     f.register(&f.key);
@@ -444,6 +485,10 @@ async fn presence_vectors_production_matches_published_samples() {
     let mut watch = f.watch().await;
     let approving = f.start(f.req(16), CancellationToken::new());
     let initial = notice(&mut *watch).await;
+    drop(watch);
+    let mut watch = f.watch().await;
+    let reopened_notices = [notice(&mut *watch).await];
+    assert_eq!(reopened_notices[0], initial);
     let approve = signed(&initial, Answer::Approve, &f.key);
     let members = change_statement(&approve, |statement| statement["extra"] = "more".into());
     let value = change_statement(&approve, |statement| statement["answer"] = "wrong".into());
@@ -466,6 +511,10 @@ async fn presence_vectors_production_matches_published_samples() {
     assert_eq!(f.answer(approve.clone()).await, json!({}));
     assert_eq!(reply(approving).await.outcome, PresenceOutcome::Verified);
     let ended = notice(&mut *watch).await;
+    assert_eq!(
+        ended,
+        json!({"request_id": initial["request_id"], "ended": "answered"})
+    );
     let reused = f.answer(approve.clone()).await;
     assert_eq!(reused["code"], "fed_presence_unknown");
     refusals.insert(
@@ -513,6 +562,7 @@ async fn presence_vectors_production_matches_published_samples() {
         "version": "presence-v1",
         "approval_public_key_sec1_hex": hex::encode(public.as_bytes()),
         "notice": initial,
+        "reopened_watch": {"notices": reopened_notices},
         "end_notice": ended,
         "approve": approve,
         "signed_decline": {"notice": decline_notice, "params": decline},

@@ -1,8 +1,9 @@
 # Phone presence v1
 
-`cases.json` shows a presence notice and its end notice, a signed approval, a
-signed decline, an unsigned decline, each answer refusal and each reason a
-request can be unavailable. All identities and the approval key are synthetic.
+`cases.json` shows a presence notice and its end notice, what a reopened watch
+receives with one request still open, a signed approval, a signed decline, an
+unsigned decline, each answer refusal and each reason a request can be
+unavailable. All identities and the approval key are synthetic.
 `approval_public_key_sec1_hex` is the uncompressed SEC1 P-256 public key. The
 `statement` strings are the exact canonical JSON bytes to verify; do not
 reformat or append a newline. Signatures are DER ECDSA P-256 over the SHA-256

@@ -16,9 +16,10 @@ use tokio_util::sync::CancellationToken;
 use crate::config_consent::StoreDirectory;
 use crate::consent_statement::{CurrentPhone, PhoneDirectory};
 use crate::forwarder::DispatchOutcome;
+use crate::lock_poison::lock_or_refuse;
 use crate::presence_statement::{self, Answer, Binding, Check};
 use crate::store::{pairing_id, AuditEvent, FedStore};
-use crate::subscription::{ModuleWatch, ModuleWatchEnd};
+use crate::subscription::{ModuleWatch, ModuleWatchEnd, FED_TARGET_UNAVAILABLE};
 
 pub(crate) const WATCH: &str = "callosum.presence_watch";
 pub(crate) const ANSWER: &str = "callosum.presence_answer";
@@ -323,12 +324,14 @@ impl PresenceRegistry {
             return PresenceReply::unavailable(reason);
         }
         let terminal = tokio::select! {
-            outcome = &mut end => return outcome.expect("pending presence answer").reply(),
+            outcome = &mut end => return outcome.map_or_else(|_| PresenceReply::unavailable("internal"), End::reply),
             () = cancel.cancelled() => End::Withdrawn,
             () = tokio::time::sleep_until(deadline) => End::Expired,
         };
         {
-            let mut state = self.state.lock().expect("presence state lock");
+            let Ok(mut state) = lock_or_refuse(&self.state) else {
+                return PresenceReply::unavailable("internal");
+            };
             if state
                 .pending
                 .get(&req.request_id)
@@ -337,11 +340,12 @@ impl PresenceRegistry {
                 state.finish(&req.request_id, terminal);
             }
         }
-        end.await.expect("pending presence answer").reply()
+        end.await
+            .map_or_else(|_| PresenceReply::unavailable("internal"), End::reply)
     }
 
     fn insert(&self, pending: Pending) -> Result<(), &'static str> {
-        let mut state = self.state.lock().expect("presence state lock");
+        let mut state = lock_or_refuse(&self.state).map_err(|_| "internal")?;
         state.prune_ended();
         let id = &pending.request.request_id;
         if state.pending.contains_key(id) || state.ended.iter().any(|entry| entry.request_id == *id)
@@ -438,7 +442,7 @@ impl PresenceRegistry {
             .phone_session(peer, counter)
             .await
             .ok_or("fed_not_exposed")?;
-        let mut state = self.state.lock().expect("presence state lock");
+        let mut state = lock_or_refuse(&self.state).map_err(|_| FED_TARGET_UNAVAILABLE)?;
         let (sender, receiver) = mpsc::channel(crate::subscription::RELAY_QUEUE_NOTICES);
         for pending in state
             .pending
@@ -495,7 +499,7 @@ impl PresenceRegistry {
         id: &str,
         params: &Value,
     ) -> Result<(), Refusal> {
-        let mut state = self.state.lock().expect("presence state lock");
+        let mut state = lock_or_refuse(&self.state).map_err(|_| Refusal::Internal)?;
         state.prune_ended();
         let Some(pending) = state
             .pending
@@ -565,6 +569,7 @@ enum Refusal {
     Unknown,
     Expired,
     Statement(Check),
+    Internal,
 }
 
 impl From<Check> for Refusal {
@@ -597,6 +602,7 @@ impl Refusal {
                 message: "invalid presence statement".into(),
                 detail: json!({"reason": check.name()}),
             },
+            Self::Internal => DispatchOutcome::Internal("presence state lock is poisoned".into()),
         }
     }
 }
