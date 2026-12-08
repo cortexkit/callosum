@@ -1614,8 +1614,10 @@ impl ConnectionManager {
                 }
             }
             ActivationRecovery::SynchronousReconnect => {
-                tracing::warn!(target: "runtime",
-                    "peer {} changed ledger epoch during dormant reconnect; settling old rows before activation",
+                // Every serving start mints a fresh ledger epoch, so this is the
+                // ordinary path after the peer restarts within the grace window.
+                tracing::info!(target: "runtime",
+                    "peer {} restarted during dormant reconnect; settling old rows before activation",
                     self.peer().name
                 );
                 self.link
