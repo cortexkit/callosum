@@ -308,6 +308,10 @@ impl SecretSource {
             ));
             source.boot_transition_present = backend.read(TRANSITION)?.is_some();
         }
+        {
+            let mut state = source.token.lock().unwrap_or_else(|p| p.into_inner());
+            source.restore_deleted_account(&mut state)?;
+        }
         source
             .store
             .record_public_key(

@@ -116,14 +116,27 @@ pub trait ControlHooks: Send + Sync {
     ) {
     }
 
-    /// Persist or apply an authenticated notice. Return `true` to send a device
-    /// approval/removal/merge receipt; the notice mark must already be durable.
+    /// Enable delivery of deletion notices to [`Self::notice`]. The app must
+    /// also advertise `account-deletion-v1` through the capabilities route.
+    fn account_deletion_notices(&self) -> bool {
+        false
+    }
+
+    /// Persist or apply an authenticated notice. Return `true` to send its
+    /// receipt only after committing its durable seen-mark.
     async fn notice(
         &self,
         _binding: Option<&str>,
         _payload: SignedPayload,
     ) -> Result<bool, ControlError> {
         Ok(false)
+    }
+
+    /// An authenticated account has permanently lost cloud access. Return
+    /// `true` only after fencing that account's credential, to keep watching
+    /// for a new sign-in. By default the control runner ends.
+    async fn terminal(&self, _account: &str, _reason: TerminalReason) -> bool {
+        false
     }
 
     /// Read pending device-joined acknowledgments in publication order.
@@ -206,7 +219,8 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
         }
     }
 
-    /// Run until cancellation or a pinned account-key mismatch. Pass `None`
+    /// Run until cancellation, a pinned account-key mismatch, or an account
+    /// deletion not handled by the host. Pass `None`
     /// for candidates on a dial-only device; it will not publish addresses or
     /// send candidate exchange requests. Cancel and await this future to let
     /// in-progress registry commits finish before reopening the store. Dropping
@@ -217,37 +231,59 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
         &self,
         renewal: &Renewal,
         relay_requests: &mut RelayControlReceiver,
-        candidates: Option<&mut watch::Receiver<H::Candidates>>,
+        mut candidates: Option<&mut watch::Receiver<H::Candidates>>,
     ) {
-        let stop = self.shutdown.child_token();
-        let client = ControlClient {
-            shutdown: &stop,
-            credentials: Arc::clone(&self.credentials),
-            ..*self
-        };
-        let (renewal_enabled, enabled) = watch::channel(false);
-        let reactive_work = Arc::new(Work::default());
-        let control = client.reconnect(
-            renewal,
-            relay_requests,
-            candidates,
-            &renewal_enabled,
-            &reactive_work,
-        );
-        let scheduled = renewal.run_scheduled(&stop, Some(enabled));
-        tokio::pin!(control);
-        tokio::pin!(scheduled);
-        tokio::select! {
-            () = &mut control => {
-                stop.cancel();
-                scheduled.await;
-            }
-            () = &mut scheduled => {
-                stop.cancel();
-                control.await;
+        let mut deleted_accounts = renewal.deleted_account_changes();
+        deleted_accounts.mark_changed();
+        loop {
+            let stop = self.shutdown.child_token();
+            let client = ControlClient {
+                shutdown: &stop,
+                credentials: Arc::clone(&self.credentials),
+                ..*self
+            };
+            let (renewal_enabled, enabled) = watch::channel(false);
+            let reactive_work = Arc::new(Work::default());
+            let control = client.reconnect(
+                renewal,
+                relay_requests,
+                candidates.as_deref_mut(),
+                &renewal_enabled,
+                &reactive_work,
+            );
+            let scheduled = renewal.run_scheduled(&stop, Some(enabled));
+            tokio::pin!(control);
+            tokio::pin!(scheduled);
+            let deleted_account = tokio::select! {
+                biased;
+                account = deleted_account(&mut deleted_accounts) => {
+                    stop.cancel();
+                    control.await;
+                    scheduled.await;
+                    Some(account)
+                }
+                account = &mut control => {
+                    stop.cancel();
+                    scheduled.await;
+                    account
+                }
+                () = &mut scheduled => {
+                    stop.cancel();
+                    control.await
+                }
+            };
+            reactive_work.drain().await;
+            let Some(account) = deleted_account else {
+                return;
+            };
+            if !self
+                .host
+                .terminal(&account, TerminalReason::AccountDeleted)
+                .await
+            {
+                return;
             }
         }
-        reactive_work.drain().await;
     }
 
     async fn reconnect(
@@ -257,7 +293,7 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
         mut candidates: Option<&mut watch::Receiver<H::Candidates>>,
         renewal_enabled: &watch::Sender<bool>,
         reactive_work: &Arc<Work>,
-    ) {
+    ) -> Option<String> {
         {
             let mut backoff = CONTROL_BACKOFF_INITIAL;
             let mut deterministic_refusal = ConsecutiveDeterministicRefusal::default();
@@ -266,7 +302,7 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
             let mut not_enrolled = false;
             loop {
                 if self.shutdown.is_cancelled() {
-                    return;
+                    return None;
                 }
                 // A write that races the credential read must wake the engine.
                 if let Some(changes) = &mut enrollment_changes {
@@ -291,7 +327,7 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                         tokio::select! {
                             () = enrollment_changed(enrollment_changes.as_mut()) => continue,
                             () = sleep(PENDING_APPROVAL_POLL_INTERVAL) => continue,
-                            () = self.shutdown.cancelled() => return,
+                            () = self.shutdown.cancelled() => return None,
                         }
                     }
                     Ok(false) => self.prepare_session().await,
@@ -310,11 +346,11 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                     if let Some(changes) = &mut enrollment_changes {
                         tokio::select! {
                             change = changes.changed() => if change.is_ok() { continue; },
-                            () = self.shutdown.cancelled() => return,
+                            () = self.shutdown.cancelled() => return None,
                         }
                     }
                     self.shutdown.cancelled().await;
-                    return;
+                    return None;
                 }
                 not_enrolled = false;
                 renewal_enabled.send_replace(true);
@@ -336,6 +372,11 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                             .await;
                         if matches!(result, Err(ControlError::CredentialExpired)) {
                             rejected_bearer = Some(credential.device_token);
+                        } else if matches!(
+                            result,
+                            Err(ControlError::Terminal(TerminalReason::AccountDeleted))
+                        ) {
+                            return decode_device_token_account_id(&credential.device_token).ok();
                         }
                         result
                     }
@@ -361,7 +402,7 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                         tracing::error!(target: "rdv-control",
                             "rendezvous account signing key mismatch; cloud state is locked out until interactive reset");
                         self.host.status(ControlStatus::AccountKeyMismatch);
-                        return;
+                        return None;
                     }
                     Err(ControlError::CredentialExpired) => {
                         self.host.status(ControlStatus::Refused);
@@ -374,7 +415,7 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                         )
                         .await
                         {
-                            return;
+                            return None;
                         }
                     }
                     Err(error) => {
@@ -401,11 +442,20 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                 backoff = (backoff * 2).min(CONTROL_BACKOFF_CAP);
                 tokio::select! {
                     () = sleep(wait) => {},
-                    () = self.shutdown.cancelled() => return,
+                    () = self.shutdown.cancelled() => return None,
                 }
             }
         }
     }
+}
+
+async fn deleted_account(changes: &mut watch::Receiver<Option<String>>) -> String {
+    while changes.changed().await.is_ok() {
+        if let Some(account) = changes.borrow_and_update().clone() {
+            return account;
+        }
+    }
+    std::future::pending().await
 }
 
 impl<H: ControlHooks> ControlClient<'_, H> {
@@ -1328,7 +1378,19 @@ where
         | SignedPayload::DeviceRemovalPending(_)
         | SignedPayload::DeviceRemovalResolved(_)
         | SignedPayload::DeviceMergePending(_)
-        | SignedPayload::DeviceMergeResolved(_)) => {
+        | SignedPayload::DeviceMergeResolved(_)
+        | SignedPayload::AccountDeletionPending(_)
+        | SignedPayload::AccountDeletionResolved(_)) => {
+            if matches!(
+                notice,
+                SignedPayload::AccountDeletionPending(_)
+                    | SignedPayload::AccountDeletionResolved(_)
+            ) && !host.account_deletion_notices()
+            {
+                return Err(ControlError::Protocol(
+                    "account deletion notice without local capability".into(),
+                ));
+            }
             let binding = state.qr_binding.clone();
             write_notice_ack(ws, state, notice, |notice| async move {
                 host.notice(binding.as_deref(), notice).await

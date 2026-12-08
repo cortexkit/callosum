@@ -44,6 +44,8 @@ pub enum RelayDialError {
     WebSocket(String),
     /// Unexpected or malformed relay control message.
     Protocol(String),
+    /// The relay stopped because the account can no longer be used.
+    Terminal(crate::renewal::TerminalReason),
     /// Relay ended the pipe.
     RelayClosed {
         /// Websocket status code, when present.
@@ -73,6 +75,7 @@ impl fmt::Display for RelayDialError {
             Self::BadGrant(message) => write!(f, "bad relay grant: {message}"),
             Self::WebSocket(message) => write!(f, "relay websocket: {message}"),
             Self::Protocol(message) => write!(f, "relay protocol: {message}"),
+            Self::Terminal(reason) => write!(f, "relay account credential stopped: {reason:?}"),
             Self::RelayClosed {
                 code,
                 reason,
@@ -126,7 +129,39 @@ pub async fn open_relay_pipe(
         ));
     }
     let deadline = relay_setup_deadline(ticket)?;
-    connect_relay_carrier_with_ready_deadline(identity, signer, ticket, deadline, observe).await
+    let connect =
+        connect_relay_carrier_with_ready_deadline(identity, signer, ticket, deadline, observe);
+    #[cfg(feature = "daemon-host")]
+    if let Some(lifetime) = &ticket.lifetime {
+        use crate::renewal::TerminalReason;
+        let result = tokio::select! {
+            biased;
+            () = lifetime.fence.cancelled() => return Err(RelayDialError::Terminal(TerminalReason::AccountDeleted)),
+            result = connect => result,
+        };
+        return match result {
+            Ok(mut carrier) => {
+                let terminal = lifetime.terminal.clone();
+                carrier.bind_close_fence(
+                    lifetime.fence.clone().cancelled_owned(),
+                    4011,
+                    move |code| {
+                        if let Some(reason) = TerminalReason::from_close_code(code) {
+                            terminal(reason);
+                        }
+                    },
+                );
+                Ok(carrier)
+            }
+            Err(error) => {
+                if let RelayDialError::Terminal(reason) = &error {
+                    (lifetime.terminal)(reason.clone());
+                }
+                Err(error)
+            }
+        };
+    }
+    connect.await
 }
 
 pub fn relay_pipe_url(ticket: &RelayGrantTicket) -> Result<String, RelayDialError> {
@@ -454,13 +489,18 @@ async fn read_relay_server_message(
             Message::Text(text) => return Ok(text.to_string().into_bytes()),
             Message::Binary(bytes) => return Ok(bytes.to_vec()),
             Message::Close(frame) => {
+                let code = frame.as_ref().map(|frame| u16::from(frame.code));
+                if let Some(reason) = code.and_then(crate::renewal::TerminalReason::from_close_code)
+                {
+                    return Err(RelayDialError::Terminal(reason));
+                }
                 return Err(RelayDialError::RelayClosed {
-                    code: frame.as_ref().map(|frame| u16::from(frame.code)),
+                    code,
                     reason: frame.and_then(|frame| {
                         known_close_reason(frame.reason.as_str()).map(str::to_string)
                     }),
                     stage,
-                })
+                });
             }
             // Tungstenite queued an automatic pong. Flushing it shares the
             // original stage deadline instead of granting more time per ping.
@@ -500,11 +540,16 @@ pub async fn initiate_relay_noise(
 /// Preserve provider errors and relay close codes from the Noise exchange.
 pub fn map_relay_noise_error(error: TransportError) -> RelayDialError {
     match error {
-        TransportError::WsClosed { code } => RelayDialError::RelayClosed {
-            code,
-            reason: None,
-            stage: "noise",
-        },
+        TransportError::WsClosed { code } => code
+            .and_then(crate::renewal::TerminalReason::from_close_code)
+            .map_or(
+                RelayDialError::RelayClosed {
+                    code,
+                    reason: None,
+                    stage: "noise",
+                },
+                RelayDialError::Terminal,
+            ),
         TransportError::Provider(error) => RelayDialError::NoiseProvider(error),
         other => RelayDialError::Noise(other.to_string()),
     }

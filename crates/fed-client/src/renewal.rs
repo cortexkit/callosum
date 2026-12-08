@@ -231,6 +231,7 @@ mod failure {
                 "revoked" => "revoked",
                 "device_removed" => "device_removed",
                 "account_not_active" => "account_not_active",
+                "account_deleted" => "account_deleted",
                 "signature_invalid" => "signature_invalid",
                 "challenge_expired" => "challenge_expired",
                 "challenge_spent" => "challenge_spent",
@@ -485,7 +486,7 @@ fn parse_reply<T: serde::de::DeserializeOwned>(
         // endpoint has no proof to refuse, so the same code there is an
         // unknown refusal and backs off like one.
         (401, "signature_invalid") if !challenge_step => Err(Failure::Terminal(refusal.error)),
-        (401, "device_removed") | (403, "account_not_active") => {
+        (401, "device_removed") | (403, "account_not_active" | "account_deleted") => {
             Err(Failure::Terminal(refusal.error))
         }
         (409, "challenge_expired" | "challenge_spent") => Err(Failure::FreshChallenge(reason)),
@@ -527,8 +528,7 @@ struct State {
     refusal: Option<RetryReason>,
 }
 
-/// Why renewal stopped for the current credential. A check of a different
-/// credential clears the reason before evaluating the new one.
+/// A final reason a cloud credential or session can no longer be used.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalReason {
@@ -538,12 +538,40 @@ pub enum TerminalReason {
     Revoked,
     /// The service reports that the account is not active.
     AccountNotActive,
+    /// Erasure started. Sign out of this account without deleting local data.
+    AccountDeleted,
     /// The service refused the renewal proof's signature.
     SignatureInvalid,
     /// Another terminal service refusal, carrying its protocol code.
     OtherRefusal(String),
     /// Renewal cannot run locally, with the site that reported the failure.
     Local(&'static str),
+}
+
+impl TerminalReason {
+    /// Interpret a rendezvous control or relay WebSocket close code.
+    pub fn from_close_code(code: u16) -> Option<Self> {
+        (code == 4011).then_some(Self::AccountDeleted)
+    }
+
+    fn from_renewal_refusal(code: String) -> Self {
+        match code.as_str() {
+            "device_removed" => Self::DeviceRemoved,
+            "revoked" => Self::Revoked,
+            "account_not_active" => Self::AccountNotActive,
+            "account_deleted" => Self::AccountDeleted,
+            "signature_invalid" => Self::SignatureInvalid,
+            _ => Self::OtherRefusal(code),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn renewal_reply_terminal(reply: HttpReply, challenge: bool) -> Option<TerminalReason> {
+    match parse_reply::<serde_json::Value>(reply, challenge) {
+        Err(Failure::Terminal(code)) => Some(TerminalReason::from_renewal_refusal(code)),
+        _ => None,
+    }
 }
 
 /// Result of a scheduled or forced credential check.
@@ -571,6 +599,7 @@ pub struct Renewal {
     clock: Arc<dyn RenewalClock>,
     state: Mutex<State>,
     terminal: watch::Sender<Option<TerminalReason>>,
+    deleted_account: watch::Sender<Option<String>>,
     work: Arc<Work>,
     warned: Arc<StdMutex<HashSet<RetryReason>>>,
 }
@@ -608,6 +637,7 @@ impl Renewal {
             clock,
             state: Mutex::new(State::default()),
             terminal: watch::channel(None).0,
+            deleted_account: watch::channel(None).0,
             work: Arc::new(Work::default()),
             warned: WARNED
                 .get_or_init(|| Arc::new(StdMutex::new(HashSet::new())))
@@ -762,6 +792,10 @@ impl Renewal {
     /// coalesce if it falls behind.
     pub fn terminal_changes(&self) -> watch::Receiver<Option<TerminalReason>> {
         self.terminal.subscribe()
+    }
+
+    pub(crate) fn deleted_account_changes(&self) -> watch::Receiver<Option<String>> {
+        self.deleted_account.subscribe()
     }
 
     /// Check the renewal schedule, or request a renewal if this bearer has not
@@ -933,7 +967,7 @@ impl Renewal {
             Err(Failure::Terminal(code)) => {
                 state.refusal = Some(RetryReason::http(
                     "renew.refusal",
-                    if code == "account_not_active" {
+                    if matches!(code.as_str(), "account_not_active" | "account_deleted") {
                         403
                     } else {
                         401
@@ -942,13 +976,12 @@ impl Renewal {
                 ));
                 state.failed_attempts = state.failed_attempts.saturating_add(1);
                 tracing::error!(target: "rdv-renew", "rendezvous device credential renewal refused: {code}");
-                let reason = match code.as_str() {
-                    "device_removed" => TerminalReason::DeviceRemoved,
-                    "revoked" => TerminalReason::Revoked,
-                    "account_not_active" => TerminalReason::AccountNotActive,
-                    "signature_invalid" => TerminalReason::SignatureInvalid,
-                    _ => TerminalReason::OtherRefusal(code),
-                };
+                let reason = TerminalReason::from_renewal_refusal(code);
+                if reason == TerminalReason::AccountDeleted {
+                    // Attribute the refusal to the checked credential, not
+                    // one that a concurrent sign-in may have installed.
+                    self.deleted_account.send_replace(Some(old.account_id));
+                }
                 self.terminal.send_replace(Some(reason));
                 CheckOutcome::Terminal
             }
@@ -1058,6 +1091,12 @@ impl Renewal {
                     self.check_locked(false, None, &mut state, Some(scheduled_work)).await
                 } => result,
             };
+            if enabled.is_none()
+                && result == CheckOutcome::Terminal
+                && self.terminal_reason() == Some(TerminalReason::AccountDeleted)
+            {
+                return;
+            }
             let deadline = match result {
                 CheckOutcome::RetryAt(deadline) => deadline.min(Instant::now() + CHECK_INTERVAL),
                 _ => Instant::now() + CHECK_INTERVAL,

@@ -25,6 +25,7 @@ use crate::{
     leaf_session::ObserveEpoch,
     map_relay_noise_error,
     relay_pipe::{initiate_relay_noise, open_relay_pipe},
+    renewal::TerminalReason,
     AppliedCatalog, ClientCoordinator, ClientStore, CoordinatorError, LeafSessionError,
     OriginSession, ReconcileResult, RelayCarrier, RelayDialError,
 };
@@ -58,6 +59,7 @@ enum LeafLinkState {
     Disconnected,
     Connected(OriginSession),
     PoisonedEpoch(String),
+    Terminal(TerminalReason),
 }
 
 impl<S> Clone for ReconnectingSession<S> {
@@ -78,7 +80,9 @@ impl<S: ClientStore> ReconnectingSession<S> {
     pub fn applied_catalog(&self) -> Option<AppliedCatalog> {
         let session = match &*self.current.borrow() {
             LeafLinkState::Connected(session) => session.clone(),
-            LeafLinkState::Disconnected | LeafLinkState::PoisonedEpoch(_) => return None,
+            LeafLinkState::Disconnected
+            | LeafLinkState::PoisonedEpoch(_)
+            | LeafLinkState::Terminal(_) => return None,
         };
         if !session.accepting_calls() {
             return None;
@@ -102,13 +106,14 @@ impl<S: ClientStore> ReconnectingSession<S> {
             () = self.engine.work.stopping() => return Err(CoordinatorError::Stopped),
             session = current.wait_for(|session| match session {
                 LeafLinkState::Connected(session) => session.accepting_calls(),
-                LeafLinkState::PoisonedEpoch(_) => true,
+                LeafLinkState::PoisonedEpoch(_) | LeafLinkState::Terminal(_) => true,
                 LeafLinkState::Disconnected => false,
             }) => session.map_err(|_| CoordinatorError::Stopped)?,
         };
         match &*session {
             LeafLinkState::Connected(session) => Ok(session.clone()),
             LeafLinkState::PoisonedEpoch(_) => Err(CoordinatorError::PoisonedEpoch),
+            LeafLinkState::Terminal(reason) => Err(CoordinatorError::Terminal(reason.clone())),
             LeafLinkState::Disconnected => Err(CoordinatorError::Stopped),
         }
     }
@@ -266,11 +271,15 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 () = current.closed() => {},
                 () = engine.reconnect_loop(config, &current, addresses) => {},
             }
-            if let LeafLinkState::Connected(session) =
-                current.send_replace(LeafLinkState::Disconnected)
-            {
-                session.close();
-            }
+            current.send_if_modified(|state| {
+                if let LeafLinkState::Connected(session) = state {
+                    session.close();
+                    *state = LeafLinkState::Disconnected;
+                    true
+                } else {
+                    false
+                }
+            });
         })?;
         Ok(ReconnectingSession {
             engine: Arc::clone(self),
@@ -325,20 +334,27 @@ impl<S: ClientStore> ClientCoordinator<S> {
                     // waits, bounded, for the driver to report Closed. So the
                     // route task is awaited even then; closing the session here
                     // would fence it before the bye is written.
-                    let rotated = routed
-                        .await
-                        .is_ok_and(|exit| exit == crate::leaf_session::LeafExit::Rotation);
+                    let exit = routed.await.ok();
+                    if exit == Some(crate::leaf_session::LeafExit::AccountDeleted) {
+                        current
+                            .send_replace(LeafLinkState::Terminal(TerminalReason::AccountDeleted));
+                        return;
+                    }
                     current.send_replace(LeafLinkState::Disconnected);
                     if self.work.is_stopped() {
                         return;
                     }
                     backoff = DIAL_BACKOFF_INITIAL;
-                    if rotated {
+                    if exit == Some(crate::leaf_session::LeafExit::Rotation) {
                         continue;
                     }
                 }
                 Err(LeafSessionError::Coordinator(CoordinatorError::PoisonedEpoch)) => {}
                 Err(error) => {
+                    if let Some(reason) = error.terminal_reason() {
+                        current.send_replace(LeafLinkState::Terminal(reason));
+                        return;
+                    }
                     tracing::debug!(target: "fed_client", "leaf reconnect attempt failed: {error}")
                 }
             }

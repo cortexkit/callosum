@@ -28,6 +28,7 @@ use fed_core::{
 };
 use serde_json::{json, Value};
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 use crate::{rdv_control::RendezvousCredential, store::FedStore};
 
@@ -38,6 +39,7 @@ struct TokenState {
     dirty: bool,
     backend: Option<Arc<vault::Backend>>,
     legacy_unimportable: Option<Vec<import::LegacyTokenFile>>,
+    cloud_session: CancellationToken,
 }
 
 pub(crate) const LEGACY_TOKEN_REPAIR_FIELD: &str = "legacy_token_repair_intent";
@@ -131,6 +133,7 @@ impl SecretSource {
                 dirty: false,
                 backend: None,
                 legacy_unimportable: None,
+                cloud_session: CancellationToken::new(),
             }),
             enrollment_changes: watch::Sender::new(()),
             approval_account: watch::Sender::new(None),
@@ -209,6 +212,9 @@ impl SecretSource {
         let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
         state.path = Some(path.to_owned());
         state.pin_digest = None;
+        if self.restore_deleted_account(&mut state)? {
+            return Ok(());
+        }
         match fs::metadata(path) {
             Ok(_) => files::check_secret_file_permissions(path)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -404,6 +410,9 @@ impl SecretSource {
         if let Some(path) = &state.path {
             files::record_credential_load_thread(path);
         }
+        if state.cloud_session.is_cancelled() {
+            return Ok(None);
+        }
         let Some(device_token) = state.token.clone()? else {
             // A sign-in leaves public account metadata even if its secret is
             // later lost. That computer needs repair, not a first enrollment.
@@ -475,6 +484,9 @@ impl SecretSource {
     pub fn publish_sign_in(&self, token: String, pin: AccountSigningKeyPin) -> Result<(), String> {
         let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
         let account = enrollment_account(&token).ok();
+        if account.is_some() && self.deleted_account_id()? == account {
+            return Err("the account was deleted".into());
+        }
         let digest = credential_pin_digest(account.as_deref().unwrap_or_default(), &pin);
         // The vault write can succeed before SQLite commits the matching pin.
         // Record exactly which old files this login supersedes before that gap.
@@ -509,6 +521,16 @@ impl SecretSource {
             self.set_approval_account(None);
             self.enrollment_changes.send_replace(());
             return Err(error);
+        }
+        let previous = state
+            .token
+            .as_ref()
+            .ok()
+            .and_then(Option::as_deref)
+            .and_then(|token| enrollment_account(token).ok());
+        if previous != account || state.cloud_session.is_cancelled() {
+            state.cloud_session.cancel();
+            state.cloud_session = CancellationToken::new();
         }
         state.token = Ok(Some(token));
         let has_account = account.is_some();
@@ -558,6 +580,84 @@ impl SecretSource {
             .filter(|token| !token.trim().is_empty())
             .map(crate::rdv_control::decode_device_token_account_id)
             .transpose()
+    }
+
+    /// The account this computer was signed out of, until its next join.
+    pub fn deleted_account_id(&self) -> Result<Option<String>, String> {
+        let record = self
+            .store
+            .enrollment_field("deleted_account")
+            .map_err(|error| error.to_string())?;
+        record
+            .map(|value| {
+                value["account_id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "invalid deleted account record".into())
+            })
+            .transpose()
+    }
+
+    pub(crate) fn relay_account_lifetime(&self, account: &str) -> Option<CancellationToken> {
+        let state = self.token.lock().unwrap_or_else(|p| p.into_inner());
+        let current = self
+            .checked_token(&state)
+            .ok()
+            .flatten()
+            .and_then(|token| enrollment_account(token).ok());
+        (current.as_deref() == Some(account)).then(|| state.cloud_session.clone())
+    }
+
+    pub(crate) fn sign_out_deleted_account(&self, account: &str) -> bool {
+        let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
+        let current = state
+            .token
+            .as_ref()
+            .ok()
+            .and_then(Option::as_deref)
+            .and_then(|token| enrollment_account(token).ok());
+        // A close can arrive on an old pipe after a new account joined.
+        if current.as_deref() != Some(account) {
+            return false;
+        }
+        self.fence_cloud_session(&mut state);
+        // Leave the marker before deleting the bearer so a crash cannot make
+        // a deleted account look like one that merely lost a credential.
+        if let Err(error) = self
+            .store
+            .record_deleted_account(account, crate::qr_pairing::now_ms())
+        {
+            tracing::error!(target: "secret-source", %error, "could not record deleted account");
+        }
+        self.remove_deleted_bearer(&state);
+        true
+    }
+
+    fn restore_deleted_account(&self, state: &mut TokenState) -> Result<bool, String> {
+        if self.deleted_account_id()?.is_none() {
+            return Ok(false);
+        }
+        self.fence_cloud_session(state);
+        self.remove_deleted_bearer(state);
+        Ok(true)
+    }
+
+    fn fence_cloud_session(&self, state: &mut TokenState) {
+        state.cloud_session.cancel();
+        state.token = Ok(None);
+        state.pin_digest = None;
+        state.dirty = false;
+        self.set_approval_account(None);
+        self.enrollment_changes.send_replace(());
+    }
+
+    fn remove_deleted_bearer(&self, state: &TokenState) {
+        if self.backend.is_some() || state.path.is_some() {
+            let path = state.path.as_deref().unwrap_or_else(|| Path::new(""));
+            if let Err(error) = self.delete_secret(vault::DEVICE_TOKEN, path) {
+                tracing::error!(target: "secret-source", %error, "could not remove deleted account's device credential");
+            }
+        }
     }
 
     pub fn account_pin(&self) -> Result<Option<Value>, String> {

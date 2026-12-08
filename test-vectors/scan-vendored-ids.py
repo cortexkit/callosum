@@ -1074,6 +1074,19 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated registry-capabilities-vectors-v1.1)",
         "source_path": "crates/fed-core/src/rdv/message.rs:registry_capabilities_generated_vectors_match",
     },
+    **{
+        f"test-vectors/account-deletion/{name}": {
+            "sha256": digest,
+            "source_repo": "cortexkit-cloud (account-deletion-vectors-v1)",
+            "source_path": f"test-vectors/account-deletion/{name}",
+        }
+        for name, digest in {
+            "README.md": "213a9718e86c4406dffd0f0c04f6464c83990d24fc027374fa385b846836ca31",
+            "SHA256SUMS": "611708dd772a619a12fa6296e204181c1d5211706c7d1c9045f74a4adfb6cb03",
+            "account.json": "30fdb48bbcb91f52439990e7788865392b69bc58f11d2d3a1617a02ea3639d08",
+            "rendezvous.json": "d92b4fee2290182bb99480f146580eedbff0d524fe3ce9d3b408bde5fceb97e1",
+        }.items()
+    },
     "test-vectors/device-approval-server/enroll-flow.json": {
         "sha256": "8556df675150789cf3139df97206e5e23171e00aaf59a2aaea25636b321c24f1",
         "source_repo": "cortexkit-cloud (enroll-flow-vectors-v1)",

@@ -9,7 +9,9 @@
 
 use std::{
     error::Error,
-    fmt, io,
+    fmt,
+    future::Future,
+    io,
     pin::Pin,
     sync::Arc,
     task::{ready, Context, Poll},
@@ -133,6 +135,13 @@ pub struct WsCarrier<S> {
     write_buf: BytesMut,
     eof: bool,
     close_code: Option<u16>,
+    fence: Option<WsFence>,
+}
+
+struct WsFence {
+    end: Pin<Box<dyn Future<Output = ()> + Send + Sync>>,
+    code: u16,
+    on_close: Option<Box<dyn FnOnce(u16) + Send + Sync>>,
 }
 
 impl<S> WsCarrier<S> {
@@ -144,11 +153,27 @@ impl<S> WsCarrier<S> {
             write_buf: BytesMut::new(),
             eof: false,
             close_code: None,
+            fence: None,
         }
     }
 
     pub fn into_inner(self) -> S {
         self.stream
+    }
+
+    /// End the read side when the owner fences the carrier. Report a remote
+    /// close code once; a local fence never calls the observer.
+    pub fn bind_close_fence(
+        &mut self,
+        end: impl Future<Output = ()> + Send + Sync + 'static,
+        code: u16,
+        on_close: impl FnOnce(u16) + Send + Sync + 'static,
+    ) {
+        self.fence = Some(WsFence {
+            end: Box::pin(end),
+            code,
+            on_close: Some(Box::new(on_close)),
+        });
     }
 
     fn take_message(&mut self, message: Message) -> Result<(), WsFramingError> {
@@ -162,6 +187,13 @@ impl<S> WsCarrier<S> {
             Message::Close(frame) => {
                 self.eof = true;
                 self.close_code = frame.map(|frame| u16::from(frame.code));
+                if let Some(code) = self.close_code {
+                    if let Some(notify) =
+                        self.fence.as_mut().and_then(|fence| fence.on_close.take())
+                    {
+                        notify(code);
+                    }
+                }
                 Ok(())
             }
             Message::Ping(_) => Ok(()),
@@ -185,6 +217,16 @@ where
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if let Some(fence) = self.fence.as_mut() {
+            if fence.end.as_mut().poll(cx).is_ready() {
+                let code = fence.code;
+                self.fence = None;
+                self.read_buf = Bytes::new();
+                self.read_pos = 0;
+                self.eof = true;
+                self.close_code = Some(code);
+            }
+        }
         let mut ignored_messages = 0;
         loop {
             if self.read_pos < self.read_buf.len() {

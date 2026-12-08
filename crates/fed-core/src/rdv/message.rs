@@ -419,6 +419,8 @@ pub enum ClientMessage {
     DeviceRemovalAck(DeviceRemovalAck),
     #[serde(rename = "device_merge_ack")]
     DeviceMergeAck(DeviceMergeAck),
+    #[serde(rename = "account_deletion_ack")]
+    AccountDeletionAck(AccountDeletionAck),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -609,6 +611,10 @@ pub enum SignedPayload {
     DeviceMergePending(DeviceMergePending),
     #[serde(rename = "device_merge_resolved")]
     DeviceMergeResolved(DeviceMergeResolved),
+    #[serde(rename = "account_deletion_pending")]
+    AccountDeletionPending(AccountDeletionPending),
+    #[serde(rename = "account_deletion_resolved")]
+    AccountDeletionResolved(AccountDeletionResolved),
     #[serde(rename = "tombstone")]
     Tombstone(Tombstone),
     #[serde(rename = "resync_required")]
@@ -989,6 +995,8 @@ impl SignedPayload {
             Self::DeviceRemovalResolved(n) => n.validate()?,
             Self::DeviceMergePending(n) => n.validate()?,
             Self::DeviceMergeResolved(n) => n.validate()?,
+            Self::AccountDeletionPending(n) => n.validate()?,
+            Self::AccountDeletionResolved(n) => n.validate()?,
             Self::Tombstone(tombstone) => tombstone.validate()?,
             Self::EpochPush(push) => {
                 if push.jws.is_empty() {
@@ -1106,6 +1114,7 @@ impl ClientMessage {
             Self::DeviceApprovalAck(ack) => ack.validate()?,
             Self::DeviceRemovalAck(ack) => ack.validate()?,
             Self::DeviceMergeAck(ack) => ack.validate()?,
+            Self::AccountDeletionAck(ack) => ack.validate()?,
             Self::ConnectRequest(_)
             | Self::RelayOpen(_)
             | Self::TombstoneAck(_)

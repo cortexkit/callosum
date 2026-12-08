@@ -619,6 +619,11 @@ reasons, separated by `;`. The reasons are:
   refused this computer. When there are no paired devices, this makes health
   failing. Check that the computer is still enrolled in your account. If it was
   removed, enroll it again.
+- **Signed out: this computer's CortexKit account was deleted.** This is a
+  normal signed-out state (`ok`), not a connection failure. Cloud discovery, relay
+  and credential renewal stop. Local pairings, access lists and other local
+  data stay. To connect this computer to a new account, run
+  `ck account login --pair`. This does not restore the deleted account.
 - **Device activity history could not be verified.** The record of device calls
   failed its integrity check. Keep a copy of the store file and report the
   problem.

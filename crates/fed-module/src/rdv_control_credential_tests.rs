@@ -678,6 +678,131 @@ fn unenrolled_control_does_not_hide_a_previously_enrolled_devices_lost_token() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[tokio::test]
+async fn account_deletion_signs_out_parks_and_wakes_on_new_join() {
+    use crate::{
+        roster::{LocalTrust, RosterEntry},
+        store::{PairedDevice, PermissionGroup},
+    };
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+    let (listener, root, shared, renewal, task) =
+        start_unenrolled_control("account-deletion-control").await;
+    let secrets = shared.secrets().unwrap();
+    let pin = AccountSigningKeyPair::from_seed("deletion-test", [22; 32]).pin();
+    let token = crate::rdv_renew::tests::token(&shared.keypair, real_now_ms() + 60 * 86_400_000);
+    let account = decode_device_token_account_id(&token).unwrap();
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let roster = RosterEntry::local(LocalTrust::Verified, 1);
+    shared.store.roster_upsert(peer, roster.clone()).unwrap();
+    shared
+        .store
+        .edit_device_configuration(|state| {
+            state.groups.insert(
+                "basic".into(),
+                PermissionGroup {
+                    expose: vec![serde_json::json!({"module":"notes","operation":"list"})],
+                    share_operations: Vec::new(),
+                },
+            );
+            state.devices.push(PairedDevice {
+                public_key: peer,
+                name: "My device".into(),
+                address: None,
+                bind_session: "fed-peer-test".into(),
+                permission_group: Some("basic".into()),
+            });
+            Ok(())
+        })
+        .unwrap();
+    let pairings = shared.store.device_configuration().unwrap();
+    secrets.publish_sign_in(token.clone(), pin.clone()).unwrap();
+    let lifetime = secrets.relay_account_lifetime(&account).unwrap();
+
+    let (socket, _) = timeout(Duration::from_secs(30), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    #[allow(clippy::result_large_err)] // The WebSocket accept callback fixes the response type.
+    let refused = tokio_tungstenite::accept_hdr_async(socket, |_: &_, _: _| {
+        Err(tokio_tungstenite::tungstenite::http::Response::builder()
+            .status(403)
+            .body(Some(r#"{"error":"account_deleted"}"#.to_owned()))
+            .unwrap())
+    })
+    .await;
+    assert!(refused.is_err());
+    timeout(Duration::from_secs(30), async {
+        while shared.health.snapshot()["account"] != "account_deleted" {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(lifetime.is_cancelled());
+    assert!(secrets
+        .optional_authentication_credential()
+        .unwrap()
+        .is_none());
+    assert!(!root.join("device-token.json").exists());
+    let record = shared
+        .store
+        .enrollment_field("deleted_account")
+        .unwrap()
+        .unwrap();
+    assert_eq!(record["account_id"], account);
+    assert!(record["deleted_at_ms"].as_u64().unwrap() > 0);
+    assert_eq!(shared.store.device_configuration().unwrap(), pairings);
+    assert_eq!(shared.store.roster_entry(peer).unwrap(), Some(roster));
+    let (status, summary, _) = shared.health.report_async().await;
+    assert_eq!(status, subc_protocol::session::HealthStatus::Ok);
+    assert_eq!(
+        summary.as_deref(),
+        Some("Signed out: this computer's CortexKit account was deleted.")
+    );
+    assert!(
+        timeout(Duration::from_millis(1300), listener.accept())
+            .await
+            .is_err(),
+        "a deleted credential must not dial again after the first backoff"
+    );
+
+    let next_account = "01KDY02188DE1E710000000099";
+    let (claims, seal) = token.split_once('.').unwrap();
+    let mut claims: serde_json::Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims).unwrap()).unwrap();
+    claims["account_id"] = next_account.into();
+    let next = format!(
+        "{}.{seal}",
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
+    );
+    secrets.publish_sign_in(next, pin).unwrap();
+    assert_eq!(secrets.deleted_account_id().unwrap(), None);
+    let (next_socket, _) = timeout(Duration::from_secs(30), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    // A terminal report queued by an old relay keeps that relay's account.
+    assert_eq!(
+        cortexkit_fed_client::renewal::TerminalReason::from_close_code(4011),
+        Some(cortexkit_fed_client::renewal::TerminalReason::AccountDeleted)
+    );
+    super::super::async_account_sign_out(Arc::clone(&shared), account).await;
+    assert_eq!(secrets.account_id().unwrap().as_deref(), Some(next_account));
+    assert!(!secrets
+        .relay_account_lifetime(next_account)
+        .unwrap()
+        .is_cancelled());
+    shared.shutdown.cancel();
+    drop(next_socket);
+    timeout(Duration::from_secs(30), task)
+        .await
+        .unwrap()
+        .unwrap();
+    drop((listener, shared, renewal, secrets));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn bad_frame_signature_counts_towards_refused_health() {
     let key = AccountSigningKeyPair::from_seed("account-test", [15; 32]);

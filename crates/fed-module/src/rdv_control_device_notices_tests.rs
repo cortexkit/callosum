@@ -111,9 +111,11 @@ async fn declined_notice_ack_does_not_consume_a_client_sequence() {
     let mut sink = RecordingSink::default();
     let mut state = notice_state();
     let previous = state.next_seq().unwrap();
-    write_notice_ack(&mut sink, &mut state, payload.clone(), |_| async { Ok(false) })
-        .await
-        .unwrap();
+    write_notice_ack(&mut sink, &mut state, payload.clone(), |_| async {
+        Ok(false)
+    })
+    .await
+    .unwrap();
     assert!(sink.sent.is_empty());
     write_notice_ack(&mut sink, &mut state, payload, |_| async { Ok(true) })
         .await
@@ -122,7 +124,12 @@ async fn declined_notice_ack_does_not_consume_a_client_sequence() {
     let ClientMessage::DeviceApprovalAck(ack) = parse_client_message(&bytes).unwrap() else {
         panic!("expected device approval acknowledgement");
     };
-    assert_eq!(ack.seq.as_str(), "2", "sequence {} was already sent", previous.as_str());
+    assert_eq!(
+        ack.seq.as_str(),
+        "2",
+        "sequence {} was already sent",
+        previous.as_str()
+    );
 }
 
 #[tokio::test]
@@ -451,7 +458,7 @@ fn local_seven_day_pruning_is_strict_at_the_receipt_time_boundary() {
 }
 
 #[tokio::test]
-async fn existing_fed_serve_still_adds_the_notice_capability_without_losing_tokens() {
+async fn account_deletion_computer_advertises_approval_but_not_deletion() {
     let mut state = SessionState::new();
     let (base, server) = mock_capabilities_server(200).await;
     let current = vec![

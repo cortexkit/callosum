@@ -172,7 +172,32 @@ impl FedStore {
             if read_field(tx, join)?.is_some_and(|result| result["state"] == "active") {
                 tx.execute("DELETE FROM fed_enrollment_state WHERE name = ?1", [join])?;
             }
+            tx.execute(
+                "DELETE FROM fed_enrollment_state WHERE name = 'deleted_account'",
+                [],
+            )?;
             write_fields(tx, fields)
+        })
+    }
+
+    pub(crate) fn record_deleted_account(
+        &self,
+        account_id: &str,
+        deleted_at_ms: u64,
+    ) -> Result<(), StoreError> {
+        with_write_transaction(self, |tx| {
+            tx.execute("DELETE FROM fed_enrollment_state WHERE name IN ('account_signing_key', 'account_id')", [])?;
+            let join = crate::pair_join::RESULT_FIELD;
+            if read_field(tx, join)?.is_some_and(|result| result["state"] == "active") {
+                tx.execute("DELETE FROM fed_enrollment_state WHERE name = ?1", [join])?;
+            }
+            write_fields(
+                tx,
+                &[(
+                    "deleted_account",
+                    serde_json::json!({"account_id": account_id, "deleted_at_ms": deleted_at_ms}),
+                )],
+            )
         })
     }
 

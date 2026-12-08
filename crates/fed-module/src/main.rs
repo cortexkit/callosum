@@ -2859,7 +2859,18 @@ fn handle_local_account_read_value(
             serde_json::to_vec(&serde_json::json!({ "account_id": account_id }))
                 .expect("account read response serialization cannot fail"),
         ),
-        Ok(None) => local_account_not_enrolled(),
+        Ok(None) => match source.deleted_account_id() {
+            Ok(Some(account_id)) => HandlerOutcome::ErrorWithDetail {
+                code: "account_deleted".to_string(),
+                message: "this computer's CortexKit account was deleted".to_string(),
+                detail: serde_json::json!({"account_id": account_id}),
+            },
+            Ok(None) => local_account_not_enrolled(),
+            Err(error) => HandlerOutcome::Error {
+                code: "credential_invalid".to_string(),
+                message: format!("could not read the deleted account record: {error}"),
+            },
+        },
         Err(error) => HandlerOutcome::Error {
             code: "credential_invalid".to_string(),
             message: format!("could not read the local rendezvous credential: {error}"),
@@ -5502,6 +5513,29 @@ mod tests {
             )),
             "not_enrolled"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn account_deletion_local_read_refuses_with_account_id() {
+        let root = temp_dir("account-read-deleted");
+        let path = root.join("credential.json");
+        let source = test_secret_source(&path);
+        let account_id = "01KDY02188DE1E710000000001";
+        source
+            .store_for_test()
+            .set_enrollment_field(
+                "deleted_account",
+                &json!({"account_id": account_id, "deleted_at_ms": 1}),
+            )
+            .unwrap();
+        let request = account_read_request(json!({}));
+        let result = handle_local_account_read_value(&request, Some(&source));
+        assert!(
+            matches!(result, HandlerOutcome::ErrorWithDetail { code, detail, .. }
+            if code == "account_deleted" && detail == json!({"account_id": account_id}))
+        );
+        drop(source);
         std::fs::remove_dir_all(root).unwrap();
     }
 

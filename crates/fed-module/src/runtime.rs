@@ -580,6 +580,8 @@ pub enum RendezvousHealth {
     Refused,
     #[serde(rename = "not_enrolled")]
     NotEnrolled,
+    #[serde(rename = "account_deleted")]
+    AccountDeleted,
     #[serde(rename = "waiting_for_approval")]
     WaitingForApproval,
     #[serde(rename = "account_key_mismatch")]

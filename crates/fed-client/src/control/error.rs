@@ -38,6 +38,8 @@ pub enum ControlError {
     CandidateUpdateRefused(String),
     /// The service said the bearer expired.
     CredentialExpired,
+    /// The account is gone; the session must not retry with its credential.
+    Terminal(TerminalReason),
     /// The service refused this device: close 4001 (revoked), a close 4003
     /// other than credential expiry, or HTTP 401, 403 or 426 on the upgrade.
     /// The label is built from the code alone, never from server text.
@@ -112,6 +114,10 @@ impl fmt::Display for ControlError {
                 f,
                 "rendezvous device credential expired; replace the credential"
             ),
+            Self::Terminal(TerminalReason::AccountDeleted) => {
+                write!(f, "the rendezvous account was deleted")
+            }
+            Self::Terminal(reason) => write!(f, "rendezvous credential stopped: {reason:?}"),
             Self::NotEnrolled => write!(f, "this computer is not enrolled"),
             Self::LocalCredential(e) => write!(f, "{e}"),
             Self::ServerRefused(label) => write!(f, "rendezvous refused this device: {label}"),

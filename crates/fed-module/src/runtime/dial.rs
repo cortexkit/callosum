@@ -410,6 +410,14 @@ fn relay_attempt_failure(error: &RelayDialError) -> RelayAttemptOutcome {
             relay_refusal_site: None,
             relay_close_stage: None,
         },
+        RelayDialError::Terminal(reason) => RelayAttemptOutcome::Failure {
+            class: "relay_closed".into(),
+            relay_close_code: (*reason
+                == cortexkit_fed_client::renewal::TerminalReason::AccountDeleted)
+                .then_some(4011),
+            relay_refusal_site: None,
+            relay_close_stage: None,
+        },
         RelayDialError::RelayClosed {
             code,
             reason,
