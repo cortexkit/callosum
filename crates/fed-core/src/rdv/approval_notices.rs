@@ -1,8 +1,9 @@
-//! Closed signed control notices and receipt-only acknowledgements (rdv-wire §5.7).
+//! Closed signed control notices and receipt-only acknowledgements.
 
 use serde::{Deserialize, Serialize};
 
 use super::{
+    account_deletion::{DeletionState, DeletionView},
     approval_wire::{EnrollmentView, MergeView, RemovalView},
     device_approval::{PositiveDecimal, Ulid},
     ClientMessage, DecimalString, MessageError, SignedPayload,
@@ -13,6 +14,7 @@ pub enum NoticeFamily {
     Approval,
     Removal,
     Merge,
+    AccountDeletion,
 }
 
 impl NoticeFamily {
@@ -21,6 +23,7 @@ impl NoticeFamily {
             Self::Approval => "approval",
             Self::Removal => "removal",
             Self::Merge => "merge",
+            Self::AccountDeletion => "account_deletion",
         }
     }
 }
@@ -58,7 +61,7 @@ fn validate_context(context: NoticeContext<'_>, seq: &DecimalString) -> Result<(
 }
 
 macro_rules! pending {
-    ($name:ident, $view:ident, $field:ident, $id:ident, $family:ident) => {
+    ($name:ident, $view:ident, $field:ident, $id:ident, $family:ident, $state:expr) => {
         #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(deny_unknown_fields)]
         pub struct $name {
@@ -95,7 +98,7 @@ macro_rules! pending {
             pub(crate) fn validate(&self) -> Result<(), MessageError> {
                 validate_context(self.context(), &self.server_seq)?;
                 self.$field.validate().map_err(validation)?;
-                if self.$field.state != "pending" {
+                if self.$field.state != $state {
                     return Err(validation("pending notice requires a pending view".into()));
                 }
                 Ok(())
@@ -109,16 +112,33 @@ pending!(
     EnrollmentView,
     enrollment,
     enrollment_id,
-    Approval
+    Approval,
+    "pending"
 );
 pending!(
     DeviceRemovalPending,
     RemovalView,
     removal,
     removal_id,
-    Removal
+    Removal,
+    "pending"
 );
-pending!(DeviceMergePending, MergeView, merge, merge_id, Merge);
+pending!(
+    DeviceMergePending,
+    MergeView,
+    merge,
+    merge_id,
+    Merge,
+    "pending"
+);
+pending!(
+    AccountDeletionPending,
+    DeletionView,
+    deletion,
+    deletion_id,
+    AccountDeletion,
+    DeletionState::Pending
+);
 
 macro_rules! resolved {
     ($name:ident, $ack:ident, $id:ident, $family:ident, $($state:literal)|+) => {
@@ -202,6 +222,13 @@ resolved!(
     Merge,
     "cancelled" | "closing" | "merged"
 );
+resolved!(
+    AccountDeletionResolved,
+    AccountDeletionAck,
+    deletion_id,
+    AccountDeletion,
+    "cancelled"
+);
 
 impl SignedPayload {
     pub fn notice_context(&self) -> Option<NoticeContext<'_>> {
@@ -212,6 +239,8 @@ impl SignedPayload {
             Self::DeviceRemovalResolved(n) => n.context(),
             Self::DeviceMergePending(n) => n.context(),
             Self::DeviceMergeResolved(n) => n.context(),
+            Self::AccountDeletionPending(n) => n.context(),
+            Self::AccountDeletionResolved(n) => n.context(),
             _ => return None,
         })
     }
@@ -240,6 +269,14 @@ impl NoticeContext<'_> {
                 merge_id: self.operation_id.into(),
                 state_version: self.state_version.into(),
             }),
+            NoticeFamily::AccountDeletion => {
+                ClientMessage::AccountDeletionAck(AccountDeletionAck {
+                    seq,
+                    notice_id: self.notice_id.into(),
+                    deletion_id: self.operation_id.into(),
+                    state_version: self.state_version.into(),
+                })
+            }
         }
     }
 }

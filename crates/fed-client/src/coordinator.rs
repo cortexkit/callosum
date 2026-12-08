@@ -147,6 +147,8 @@ impl Drop for CatalogLease {
 pub enum CoordinatorError {
     /// The coordinator is shutting down and accepts no new work.
     Stopped,
+    /// A cloud refusal ended the link permanently for this account.
+    Terminal(crate::renewal::TerminalReason),
     /// A local task panicked or was cancelled before producing a result.
     TaskFailed(JoinError),
     /// A store operation failed.
@@ -186,6 +188,7 @@ impl fmt::Display for CoordinatorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Stopped => f.write_str("client coordinator stopped"),
+            Self::Terminal(reason) => write!(f, "cloud link stopped: {reason:?}"),
             Self::TaskFailed(e) => write!(f, "client work failed: {e}"),
             Self::Store(e) => write!(f, "client store failed: {e}"),
             Self::FeatureDowngrade => {
@@ -280,12 +283,19 @@ pub struct OriginSession {
     work: Arc<Work>,
     pub(crate) origin: Arc<OriginWire>,
     pub(crate) watches: Arc<WatchSession>,
+    pub(crate) terminal: Arc<std::sync::OnceLock<crate::renewal::TerminalReason>>,
 }
 
 impl OriginSession {
     /// The authenticated destination facts recorded with mutations on this session.
     pub fn peer_epoch(&self) -> &PeerEpoch {
         &self.peer
+    }
+
+    /// Why an installed cloud link ended permanently, if known. Ordinary
+    /// transport loss is not a terminal cloud refusal.
+    pub fn terminal_reason(&self) -> Option<crate::renewal::TerminalReason> {
+        self.terminal.get().cloned()
     }
 
     pub(crate) fn installation_generation(&self) -> u64 {
@@ -504,6 +514,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
             work: Arc::clone(&self.work),
             origin: Arc::new(origin),
             watches,
+            terminal: Arc::default(),
         })
     }
 

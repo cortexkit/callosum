@@ -2,6 +2,7 @@
 //! possession helpers, candidate hygiene, dial planning, and tombstone/session
 //! decision rules.
 
+pub mod account_deletion;
 pub mod approval_notices;
 pub mod approval_wire;
 pub mod device_approval;

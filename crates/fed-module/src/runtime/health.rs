@@ -798,16 +798,25 @@ impl HealthState {
         } else {
             HealthStatus::Ok
         };
-        (status, issues.summary(identity_ready), metrics)
+        let summary = issues.summary(identity_ready).or_else(|| {
+            (metrics["account"] == "account_deleted")
+                .then(|| "Signed out: this computer's CortexKit account was deleted.".to_owned())
+        });
+        (status, summary, metrics)
     }
 
     pub fn set_rendezvous(&self, status: RendezvousHealth) {
-        *crate::lock_poison::lock(&self.rendezvous) = status;
+        let mut current = crate::lock_poison::lock(&self.rendezvous);
+        if *current == RendezvousHealth::AccountDeleted && status == RendezvousHealth::NotEnrolled {
+            return;
+        }
+        *current = status;
         if matches!(
             status,
             RendezvousHealth::Connected
                 | RendezvousHealth::Disabled
                 | RendezvousHealth::NotEnrolled
+                | RendezvousHealth::AccountDeleted
                 | RendezvousHealth::WaitingForApproval
         ) {
             self.set_rendezvous_credential_error(false);
@@ -1212,7 +1221,11 @@ impl HealthState {
             "peers": peers,
             "profile": profile,
             "audit": audit,
-            "account": (rendezvous == RendezvousHealth::NotEnrolled).then_some("not_enrolled"),
+            "account": match rendezvous {
+                RendezvousHealth::NotEnrolled => Some("not_enrolled"),
+                RendezvousHealth::AccountDeleted => Some("account_deleted"),
+                _ => None,
+            },
             "rendezvous": rendezvous,
             "rendezvous_credential_error": rendezvous_credential_error,
             "bus": matches!(bus, BusPublishHealth::NotSetUp).then_some("not_set_up"),

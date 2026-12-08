@@ -256,12 +256,21 @@ struct CallosumCredentials(Arc<Shared>);
 
 impl ControlCredentials for CallosumCredentials {
     fn credential(&self) -> Result<ControlCredential, ControlError> {
-        let credential = self
-            .0
-            .secrets()
-            .and_then(|secrets| secrets.optional_authentication_credential())
+        let secrets = self.0.secrets().map_err(ControlError::LocalCredential)?;
+        let Some(credential) = secrets
+            .optional_authentication_credential()
             .map_err(ControlError::LocalCredential)?
-            .ok_or(ControlError::NotEnrolled)?;
+        else {
+            if secrets
+                .deleted_account_id()
+                .is_ok_and(|account| account.is_some())
+            {
+                self.0
+                    .health
+                    .set_rendezvous(RendezvousHealth::AccountDeleted);
+            }
+            return Err(ControlError::NotEnrolled);
+        };
         Ok(control_credential(credential))
     }
 
@@ -322,6 +331,20 @@ impl ControlHooks for CallosumControl<'_> {
             ControlStatus::Refused => RendezvousHealth::Refused,
             ControlStatus::AccountKeyMismatch => RendezvousHealth::AccountKeyMismatch,
         });
+    }
+
+    async fn terminal(
+        &self,
+        account: &str,
+        reason: cortexkit_fed_client::renewal::TerminalReason,
+    ) -> bool {
+        if reason == cortexkit_fed_client::renewal::TerminalReason::AccountDeleted {
+            sign_out_deleted_account(self.shared, account.to_owned()).await;
+            // The deleted credential is fenced. The unjoined control loop
+            // parks until a later sign-in wakes the existing enrollment watch.
+            return true;
+        }
+        false
     }
 
     fn credential_error(&self, invalid: bool) {
@@ -525,6 +548,7 @@ impl ControlHooks for CallosumControl<'_> {
         &self,
         mut ticket: RelayGrantTicket,
     ) -> Result<RelayGrantTicket, ControlError> {
+        bind_relay_account(self.shared, &mut ticket).await?;
         let store = Arc::clone(&self.shared.store);
         blocking_control_unit(move || {
             crate::runtime::capture_relay_attempt_receipt(&store, &mut ticket);
@@ -533,8 +557,53 @@ impl ControlHooks for CallosumControl<'_> {
         .await
     }
 
-    async fn unsolicited_grant(&self, ticket: RelayGrantTicket) {
-        self.runtime.apply_relay_grant(ticket).await;
+    async fn unsolicited_grant(&self, mut ticket: RelayGrantTicket) {
+        if bind_relay_account(self.shared, &mut ticket).await.is_ok() {
+            self.runtime.apply_relay_grant(ticket).await;
+        }
+    }
+}
+
+async fn bind_relay_account(
+    shared: &Arc<Shared>,
+    ticket: &mut RelayGrantTicket,
+) -> Result<(), ControlError> {
+    let secrets = shared.secrets().map_err(ControlError::LocalCredential)?;
+    let account = ticket.account_id().to_owned();
+    let lifetime = blocking_control_unit({
+        let account = account.clone();
+        move || secrets.relay_account_lifetime(&account)
+    })
+    .await?
+    .ok_or(ControlError::NotEnrolled)?;
+    let shared = Arc::downgrade(shared);
+    ticket.bind_account_lifetime(lifetime, move |reason| {
+        if reason == cortexkit_fed_client::renewal::TerminalReason::AccountDeleted {
+            if let Some(shared) = shared.upgrade() {
+                tokio::spawn(async_account_sign_out(shared, account.clone()));
+            }
+        }
+    });
+    Ok(())
+}
+
+async fn async_account_sign_out(shared: Arc<Shared>, account: String) {
+    sign_out_deleted_account(&shared, account).await;
+}
+
+async fn sign_out_deleted_account(shared: &Arc<Shared>, account: String) {
+    let Ok(secrets) = shared.secrets() else {
+        return;
+    };
+    let health = Arc::clone(&shared.health);
+    if let Err(error) = crate::blocking::run_blocking("account deletion sign-out", move || {
+        if secrets.sign_out_deleted_account(&account) {
+            health.set_rendezvous(RendezvousHealth::AccountDeleted);
+        }
+    })
+    .await
+    {
+        tracing::error!(target: "rdv-control", %error, "could not sign out the deleted account");
     }
 }
 

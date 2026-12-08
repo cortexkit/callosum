@@ -41,15 +41,15 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::renewal::{CheckOutcome, Renewal};
+use crate::renewal::{CheckOutcome, Renewal, TerminalReason};
 
-mod engine;
+pub(crate) mod engine;
 mod error;
 mod registry;
 mod relay;
 mod signaling;
-mod state;
-mod wire;
+pub(crate) mod state;
+pub(crate) mod wire;
 
 pub use engine::{
     ControlClient, ControlCredential, ControlCredentials, ControlHooks, ControlStatus,

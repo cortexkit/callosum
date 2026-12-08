@@ -71,6 +71,15 @@ pub struct RelayGrantTicket {
     allow_insecure_relay: bool,
     grant: RelayGrant,
     receipt: RelayGrantReceipt,
+    #[cfg(feature = "daemon-host")]
+    pub(crate) lifetime: Option<RelayAccountLifetime>,
+}
+
+#[cfg(feature = "daemon-host")]
+#[derive(Clone)]
+pub(crate) struct RelayAccountLifetime {
+    pub(crate) fence: CancellationToken,
+    pub(crate) terminal: Arc<dyn Fn(TerminalReason) + Send + Sync>,
 }
 
 impl fmt::Debug for RelayGrantTicket {
@@ -100,6 +109,8 @@ impl RelayGrantTicket {
             allow_insecure_relay,
             grant,
             receipt: RelayGrantReceipt::now(),
+            #[cfg(feature = "daemon-host")]
+            lifetime: None,
         }
     }
 
@@ -132,6 +143,20 @@ impl RelayGrantTicket {
     #[cfg(feature = "daemon-host")]
     pub fn set_relay_attempt_row_id(&mut self, row_id: i64) {
         self.receipt.set_relay_attempt_row_id(row_id);
+    }
+
+    /// Bind redemption and the resulting carrier to the authenticated
+    /// account. The observer must only enqueue the terminal event.
+    #[cfg(feature = "daemon-host")]
+    pub fn bind_account_lifetime(
+        &mut self,
+        fence: CancellationToken,
+        terminal: impl Fn(TerminalReason) + Send + Sync + 'static,
+    ) {
+        self.lifetime = Some(RelayAccountLifetime {
+            fence,
+            terminal: Arc::new(terminal),
+        });
     }
 }
 

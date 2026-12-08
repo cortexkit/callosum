@@ -1,6 +1,8 @@
 //! Staged rendezvous enrollment for devices with or without a push-seal key.
 
 mod http;
+#[cfg(test)]
+pub(crate) use http::classify_deletion_refusal;
 mod install;
 
 use std::{sync::Arc, time::Duration};
@@ -98,6 +100,8 @@ impl PairJoinResult {
                 match reason {
                     TerminalReason::Cancelled | TerminalReason::AlreadyCancelled => "cancelled",
                     TerminalReason::AccountNotActive => "account not active",
+                    TerminalReason::AccountDeleted => "account deleted",
+                    TerminalReason::AccountDeletionPending => "account deletion pending",
                     TerminalReason::NotFound => "not found",
                     TerminalReason::Refused => "refused",
                 }
@@ -249,6 +253,10 @@ pub enum TerminalReason {
     Refused,
     /// The service refused the request because the account is not active.
     AccountNotActive,
+    /// The account was deleted and its credential cannot be used again.
+    AccountDeleted,
+    /// The account is awaiting deletion and cannot register a new device.
+    AccountDeletionPending,
     /// The service could not find a request matching the saved ID and token.
     NotFound,
 }
@@ -660,7 +668,7 @@ impl EnrollmentClient {
         if let Some(reason) = reason {
             self.discard_pending(&pending, record_pair.then_some(reason))
                 .await?;
-            if record_pair {
+            if record_pair && reason != TerminalReason::AccountDeleted {
                 return Ok(());
             }
         }
@@ -1235,6 +1243,13 @@ fn retry_delay(error: &EnrollmentError, errors: &mut u32) -> Option<Duration> {
 }
 
 fn terminal_poll_refusal_reason(error: &EnrollmentError) -> Option<TerminalReason> {
+    if let EnrollmentError::Terminal {
+        reason: TerminalReason::AccountDeleted,
+        ..
+    } = error
+    {
+        return Some(TerminalReason::AccountDeleted);
+    }
     let EnrollmentError::Refusal { status, code, .. } = error else {
         return None;
     };

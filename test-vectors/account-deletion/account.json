@@ -1,0 +1,736 @@
+{
+  "cases": [
+    {
+      "name": "completed-poll",
+      "request": {
+        "method": "POST",
+        "path": "/v1/login/poll",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-completed-poll",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"login_handle\":\"87hfw-rt1g0dhBHdWtSJpwUJN2DhyANXVJmQWzgRnrI\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"status\":\"complete\",\"account_jwt\":\"eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMDciLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDA3IiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjA3NDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMiJ9.QNgoKbEzmzMLcOfaSJLNfRCh3lEwwDOCajcbeP3EqgvZS5akFGbc9sSuPHvQQ7uWG_VE5zvC6wweB2YG-irVDw\",\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMDciLCJwdXJwb3NlIjoiYWNjb3VudF9kZWxldGUiLCJtZXRob2QiOiJnaXRodWIiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWFjY291bnQ6YWNjb3VudC1kZWxldGUiLCJzdWIiOiIwMUtEWTAyMTg4REUxRTcxMDAwMDAwMDAwNyIsImlhdCI6MjA1MTMxOTg0NSwiZXhwIjoyMDUxMzIwMTQ1LCJqdGkiOiIwZGUxZTcxMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDMifQ.TsubBLICh6NOONUyAwGikctXjP3OW2_MZ0-HbLkswVGjpEheVRMeTBa6zl1AQBULo6qK3dj4LPCD7Dlz92s_Aw\"}"
+      }
+    },
+    {
+      "name": "completed-verify",
+      "request": {
+        "method": "POST",
+        "path": "/v1/login/verify",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-completed-verify",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"login_handle\":\"kgxm38Jsv0j2OeAuBgcQlv8EpP7zGwkV6PzLx_YNzE0\",\"code\":\"89464549\"}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"status\":\"complete\",\"account_jwt\":\"eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFWUEUzMU00OERWWVhDVFROOFFKNjA5NFciLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxVlBFMzFNNDhEVllYQ1RUTjhRSjYwOTRXIiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjA3NDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwNCJ9.RUG-jeHalNwkHKC4HxfqGhorfeAC8reUu0d0cZb0EOtAL7_rveAhVHRLFxC1FXSmRjyQFJTd_GbDkXoP5i4ZAQ\",\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFWUEUzMU00OERWWVhDVFROOFFKNjA5NFciLCJwdXJwb3NlIjoiYWNjb3VudF9kZWxldGUiLCJtZXRob2QiOiJlbWFpbCIsImlzcyI6Imh0dHBzOi8vYWNjb3VudC5leGFtcGxlLnRlc3QiLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudDphY2NvdW50LWRlbGV0ZSIsInN1YiI6IjAxVlBFMzFNNDhEVllYQ1RUTjhRSjYwOTRXIiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjAxNDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwNSJ9.LPyrA75YBZeyQhF2jb_Wej2q8ZVMKxSTGirxxl2_7GsWmFkE0JMALPlq6cC7zQ9hKuqEtkuk9Wuq4BfDYinqBg\"}"
+      }
+    },
+    {
+      "name": "request-pending",
+      "request": {
+        "method": "POST",
+        "path": "/v1/account/deletion",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-request-pending",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMDEiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDAxIiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjA3NDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwNiJ9.rkPH-tyLuklNyCh7dhTP434NNouxGgjPOhTgSegAbE_g6V2rKpVq3ezSwde0uAoqLIqNC6rYZ8Su7KwfMR5WBA",
+          "Content-Type": "application/json",
+          "CK-Step-Up": "eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMDEiLCJwdXJwb3NlIjoiYWNjb3VudF9kZWxldGUiLCJtZXRob2QiOiJlbWFpbCIsImlzcyI6Imh0dHBzOi8vYWNjb3VudC5leGFtcGxlLnRlc3QiLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudDphY2NvdW50LWRlbGV0ZSIsInN1YiI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDAxIiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjAxNDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAxMyJ9.s2hu6b1zUdbp58YDAGWkJZ7xAy5w6gHFCJYRywPamc_aM1MilC6eh3HQJ5I2lh1VQIr-5O8ahcHdhj9oCZQeBg"
+        },
+        "body": "{}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"status\":\"pending\",\"deletion\":{\"deletion_id\":\"01VPE31M48RW7G2HZ2G29RDQGW\",\"account\":\"01KDY02188DE1E710000000001\",\"state\":\"pending\",\"state_version\":\"1\",\"created_at_ms\":\"2051319845000\",\"execute_after_ms\":\"2051492645000\",\"automatic_hold\":\"coverage_incomplete\",\"requested_method\":\"email\",\"cancel_reason\":null},\"apple_revocation\":\"offered\"}"
+      }
+    },
+    {
+      "name": "request-repeat-same-attestation",
+      "request": {
+        "method": "POST",
+        "path": "/v1/account/deletion",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-request-repeat-same-attestation",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMDEiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDAxIiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjA3NDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwNiJ9.rkPH-tyLuklNyCh7dhTP434NNouxGgjPOhTgSegAbE_g6V2rKpVq3ezSwde0uAoqLIqNC6rYZ8Su7KwfMR5WBA",
+          "Content-Type": "application/json",
+          "CK-Step-Up": "eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMDEiLCJwdXJwb3NlIjoiYWNjb3VudF9kZWxldGUiLCJtZXRob2QiOiJlbWFpbCIsImlzcyI6Imh0dHBzOi8vYWNjb3VudC5leGFtcGxlLnRlc3QiLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudDphY2NvdW50LWRlbGV0ZSIsInN1YiI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDAxIiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjAxNDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAxMyJ9.s2hu6b1zUdbp58YDAGWkJZ7xAy5w6gHFCJYRywPamc_aM1MilC6eh3HQJ5I2lh1VQIr-5O8ahcHdhj9oCZQeBg"
+        },
+        "body": "{}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"status\":\"pending\",\"deletion\":{\"deletion_id\":\"01VPE31M48RW7G2HZ2G29RDQGW\",\"account\":\"01KDY02188DE1E710000000001\",\"state\":\"pending\",\"state_version\":\"1\",\"created_at_ms\":\"2051319845000\",\"execute_after_ms\":\"2051492645000\",\"automatic_hold\":\"coverage_incomplete\",\"requested_method\":\"email\",\"cancel_reason\":null},\"apple_revocation\":\"offered\"}"
+      }
+    },
+    {
+      "name": "request-apple-second-call",
+      "request": {
+        "method": "POST",
+        "path": "/v1/account/deletion",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-request-apple-second-call",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMDEiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDAxIiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjA3NDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwNiJ9.rkPH-tyLuklNyCh7dhTP434NNouxGgjPOhTgSegAbE_g6V2rKpVq3ezSwde0uAoqLIqNC6rYZ8Su7KwfMR5WBA",
+          "Content-Type": "application/json",
+          "CK-Step-Up": "eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMDEiLCJwdXJwb3NlIjoiYWNjb3VudF9kZWxldGUiLCJtZXRob2QiOiJhcHBsZSIsImlzcyI6Imh0dHBzOi8vYWNjb3VudC5leGFtcGxlLnRlc3QiLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudDphY2NvdW50LWRlbGV0ZSIsInN1YiI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDAxIiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjAxNDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAxNSJ9.bEQKfxLmSh6fNj54gq1Q-UbXTaxIw2FbY9e1M3FEQxneD9DDNSktUVTWkLi-6Kn7lknZaKno-OTmdaLztU6OCg"
+        },
+        "body": "{}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"status\":\"pending\",\"deletion\":{\"deletion_id\":\"01VPE31M48RW7G2HZ2G29RDQGW\",\"account\":\"01KDY02188DE1E710000000001\",\"state\":\"pending\",\"state_version\":\"1\",\"created_at_ms\":\"2051319845000\",\"execute_after_ms\":\"2051492645000\",\"automatic_hold\":\"coverage_incomplete\",\"requested_method\":\"email\",\"cancel_reason\":null},\"apple_revocation\":\"ready\"}"
+      }
+    },
+    {
+      "name": "person-read-pending",
+      "request": {
+        "method": "GET",
+        "path": "/v1/account/deletion",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-person-read-pending",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMDEiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDAxIiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjA3NDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwNiJ9.rkPH-tyLuklNyCh7dhTP434NNouxGgjPOhTgSegAbE_g6V2rKpVq3ezSwde0uAoqLIqNC6rYZ8Su7KwfMR5WBA"
+        },
+        "body": null
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"deletion\":{\"deletion_id\":\"01VPE31M48RW7G2HZ2G29RDQGW\",\"account\":\"01KDY02188DE1E710000000001\",\"state\":\"pending\",\"state_version\":\"1\",\"created_at_ms\":\"2051319845000\",\"execute_after_ms\":\"2051492645000\",\"automatic_hold\":\"coverage_incomplete\",\"requested_method\":\"email\",\"cancel_reason\":null},\"apple_revocation\":\"ready\"}"
+      }
+    },
+    {
+      "name": "person-cancel-pending",
+      "request": {
+        "method": "POST",
+        "path": "/v1/account/deletion/cancel",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-person-cancel-pending",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMDEiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDAxIiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjA3NDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwNiJ9.rkPH-tyLuklNyCh7dhTP434NNouxGgjPOhTgSegAbE_g6V2rKpVq3ezSwde0uAoqLIqNC6rYZ8Su7KwfMR5WBA",
+          "Content-Type": "application/json"
+        },
+        "body": "{}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"deletion\":{\"deletion_id\":\"01VPE31M48RW7G2HZ2G29RDQGW\",\"account\":\"01KDY02188DE1E710000000001\",\"state\":\"cancelled\",\"state_version\":\"2\",\"created_at_ms\":\"2051319845000\",\"execute_after_ms\":\"2051492645000\",\"automatic_hold\":\"coverage_incomplete\",\"requested_method\":\"email\",\"cancel_reason\":\"requested\"}}"
+      }
+    },
+    {
+      "name": "person-read-cancelled",
+      "request": {
+        "method": "GET",
+        "path": "/v1/account/deletion",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-person-read-cancelled",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMDEiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDAxIiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjA3NDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwNiJ9.rkPH-tyLuklNyCh7dhTP434NNouxGgjPOhTgSegAbE_g6V2rKpVq3ezSwde0uAoqLIqNC6rYZ8Su7KwfMR5WBA"
+        },
+        "body": null
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"deletion\":{\"deletion_id\":\"01VPE31M48RW7G2HZ2G29RDQGW\",\"account\":\"01KDY02188DE1E710000000001\",\"state\":\"cancelled\",\"state_version\":\"2\",\"created_at_ms\":\"2051319845000\",\"execute_after_ms\":\"2051492645000\",\"automatic_hold\":\"coverage_incomplete\",\"requested_method\":\"email\",\"cancel_reason\":\"requested\"},\"apple_revocation\":\"none\"}"
+      }
+    },
+    {
+      "name": "person-cancel-cancelled",
+      "request": {
+        "method": "POST",
+        "path": "/v1/account/deletion/cancel",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-person-cancel-cancelled",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMDEiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDAxIiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjA3NDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwNiJ9.rkPH-tyLuklNyCh7dhTP434NNouxGgjPOhTgSegAbE_g6V2rKpVq3ezSwde0uAoqLIqNC6rYZ8Su7KwfMR5WBA",
+          "Content-Type": "application/json"
+        },
+        "body": "{}"
+      },
+      "reply": {
+        "status": 404,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"error\":\"deletion_not_found\"}"
+      }
+    },
+    {
+      "name": "person-read-null",
+      "request": {
+        "method": "GET",
+        "path": "/v1/account/deletion",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-person-read-null",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMDEiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDAxIiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjA3NDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwNiJ9.rkPH-tyLuklNyCh7dhTP434NNouxGgjPOhTgSegAbE_g6V2rKpVq3ezSwde0uAoqLIqNC6rYZ8Su7KwfMR5WBA"
+        },
+        "body": null
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"deletion\":null,\"apple_revocation\":\"none\"}"
+      }
+    },
+    {
+      "name": "person-cancel-null",
+      "request": {
+        "method": "POST",
+        "path": "/v1/account/deletion/cancel",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-person-cancel-null",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMDEiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDAxIiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjA3NDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwNiJ9.rkPH-tyLuklNyCh7dhTP434NNouxGgjPOhTgSegAbE_g6V2rKpVq3ezSwde0uAoqLIqNC6rYZ8Su7KwfMR5WBA",
+          "Content-Type": "application/json"
+        },
+        "body": "{}"
+      },
+      "reply": {
+        "status": 404,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"error\":\"deletion_not_found\"}"
+      }
+    },
+    {
+      "name": "request-org-admin-required",
+      "request": {
+        "method": "POST",
+        "path": "/v1/account/deletion",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-request-org-admin-required",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMDIiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDAyIiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjA3NDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwNyJ9.U8d4s8B9Gc797RjMxWud59IIIUqgWjkeUgkczOI2ffgtytaItZdv1x-N0j5Cs-99f5H6zw1k-zMvmKOjMrl_AA",
+          "Content-Type": "application/json",
+          "CK-Step-Up": "eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMDIiLCJwdXJwb3NlIjoiYWNjb3VudF9kZWxldGUiLCJtZXRob2QiOiJlbWFpbCIsImlzcyI6Imh0dHBzOi8vYWNjb3VudC5leGFtcGxlLnRlc3QiLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudDphY2NvdW50LWRlbGV0ZSIsInN1YiI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDAyIiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjAxNDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAxNyJ9.VpN11FBN2-TkfkH8JimXG4Igud4ip06617ylkDUBbrBM7RhxdsJTwpX-3j-I3kOELhZosSwd6-5UObJkYJM8Bw"
+        },
+        "body": "{}"
+      },
+      "reply": {
+        "status": 409,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"error\":\"org_admin_required\",\"orgs\":[\"01KDY02188DE1E710000000010\"]}"
+      }
+    },
+    {
+      "name": "request-approval-unavailable",
+      "request": {
+        "method": "POST",
+        "path": "/v1/account/deletion",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-request-approval-unavailable",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMDQiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDA0IiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjA3NDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwOSJ9.hqCJRjfKmmx-XOw9rSUIONOBKMeIC4pwV9WlbFxOvCanjAKGfb6L-y88iDBLTWotyYhbXBV3V5RGkDCPWYX_Dg",
+          "Content-Type": "application/json",
+          "CK-Step-Up": "eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMDQiLCJwdXJwb3NlIjoiYWNjb3VudF9kZWxldGUiLCJtZXRob2QiOiJlbWFpbCIsImlzcyI6Imh0dHBzOi8vYWNjb3VudC5leGFtcGxlLnRlc3QiLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudDphY2NvdW50LWRlbGV0ZSIsInN1YiI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDA0IiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjAxNDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAxOSJ9.AE9BzKq1GZYYjI2FHf6MW8D2zw0BSnnOlfGaj1EtI5ptDFpp4yzm5gladODRTg2ddXoL6DWSZq5RNPmRTbHKAA"
+        },
+        "body": "{}"
+      },
+      "reply": {
+        "status": 503,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "60"
+        },
+        "body": "{\"error\":\"approval_unavailable\",\"retry_after_s\":60}"
+      }
+    },
+    {
+      "name": "request-step-up-required",
+      "request": {
+        "method": "POST",
+        "path": "/v1/account/deletion",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-request-step-up-required",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMDUiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDA1IiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjA3NDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAxMCJ9.Jby3WHs6zft59cmVm9CXR9WF6SV06O5RETpTGcOVHZH2CoGqfK93colBsiRU3ZfQhXOYH_95dSKDmQDgyI0RBA",
+          "Content-Type": "application/json"
+        },
+        "body": "{}"
+      },
+      "reply": {
+        "status": 403,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"error\":\"step_up_required\"}"
+      }
+    },
+    {
+      "name": "request-rate-limited",
+      "request": {
+        "method": "POST",
+        "path": "/v1/account/deletion",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-request-rate-limited",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMDUiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDA1IiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjA3NDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAxMCJ9.Jby3WHs6zft59cmVm9CXR9WF6SV06O5RETpTGcOVHZH2CoGqfK93colBsiRU3ZfQhXOYH_95dSKDmQDgyI0RBA",
+          "Content-Type": "application/json"
+        },
+        "body": "{}"
+      },
+      "reply": {
+        "status": 429,
+        "headers": {
+          "content-type": "application/json",
+          "retry-after": "75355"
+        },
+        "body": "{\"error\":\"rate_limited\"}"
+      }
+    },
+    {
+      "name": "request-erasing",
+      "request": {
+        "method": "POST",
+        "path": "/v1/account/deletion",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-request-erasing",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMDYiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDA2IiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjA3NDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAxMSJ9.7S9KfCJ-zeJ7-P6mswgvTK4dec5ud8Y-nt3ZSI_05_WpGQuI3iKWp5EnBzuiPrHTL50Qd-yDnqGdGCJ74KulBw",
+          "Content-Type": "application/json",
+          "CK-Step-Up": "eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMDYiLCJwdXJwb3NlIjoiYWNjb3VudF9kZWxldGUiLCJtZXRob2QiOiJlbWFpbCIsImlzcyI6Imh0dHBzOi8vYWNjb3VudC5leGFtcGxlLnRlc3QiLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudDphY2NvdW50LWRlbGV0ZSIsInN1YiI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDA2IiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjAxNDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAyMSJ9.oaTmUHCiJWrOHOmJseb5NqL1u6BH2tR6rTcPDr--vB6t6pjpvrfQJKmDf0ffv-MbwsfGtwJHLPixUmiJFuYcBQ"
+        },
+        "body": "{}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"status\":\"erasing\",\"deletion\":{\"deletion_id\":\"01VPE31M487EK75BDZWYW1HDKS\",\"account\":\"01KDY02188DE1E710000000006\",\"state\":\"erasing\",\"state_version\":\"1\",\"created_at_ms\":\"2051319845000\",\"execute_after_ms\":\"2051319845000\",\"automatic_hold\":null,\"requested_method\":\"email\",\"cancel_reason\":null},\"apple_revocation\":\"none\"}"
+      }
+    },
+    {
+      "name": "request-account-deleted",
+      "request": {
+        "method": "POST",
+        "path": "/v1/account/deletion",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-request-account-deleted",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMDYiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDA2IiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjA3NDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAxMSJ9.7S9KfCJ-zeJ7-P6mswgvTK4dec5ud8Y-nt3ZSI_05_WpGQuI3iKWp5EnBzuiPrHTL50Qd-yDnqGdGCJ74KulBw",
+          "Content-Type": "application/json",
+          "CK-Step-Up": "eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMDYiLCJwdXJwb3NlIjoiYWNjb3VudF9kZWxldGUiLCJtZXRob2QiOiJlbWFpbCIsImlzcyI6Imh0dHBzOi8vYWNjb3VudC5leGFtcGxlLnRlc3QiLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudDphY2NvdW50LWRlbGV0ZSIsInN1YiI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDA2IiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjAxNDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAyMSJ9.oaTmUHCiJWrOHOmJseb5NqL1u6BH2tR6rTcPDr--vB6t6pjpvrfQJKmDf0ffv-MbwsfGtwJHLPixUmiJFuYcBQ"
+        },
+        "body": "{}"
+      },
+      "reply": {
+        "status": 403,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"error\":\"account_deleted\"}"
+      }
+    },
+    {
+      "name": "person-read-account-deleted",
+      "request": {
+        "method": "GET",
+        "path": "/v1/account/deletion",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-person-read-account-deleted",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMDYiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDA2IiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjA3NDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAxMSJ9.7S9KfCJ-zeJ7-P6mswgvTK4dec5ud8Y-nt3ZSI_05_WpGQuI3iKWp5EnBzuiPrHTL50Qd-yDnqGdGCJ74KulBw"
+        },
+        "body": null
+      },
+      "reply": {
+        "status": 403,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"error\":\"account_deleted\"}"
+      }
+    },
+    {
+      "name": "computer-read-null",
+      "request": {
+        "method": "GET",
+        "path": "/v1/machine/deletion",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-computer-read-null",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMjAiLCJkZXZpY2UiOiIwMUtEWTAyMTg4REUxRTcxMDAwMDAwMDAyMSIsImlhdCI6MjA1MTMxOTg0NSwiZXhwIjoyMDUxMzIwNzQ1LCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDIyIn0.xY6Wssvp3GsqL-26XegIVxj0R0762ogtmEyNcmEaf-hTjNdZ8d16JHAR6rWGOCV7_rgagYh4vWTdCQxygGCvDg"
+        },
+        "body": null
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"deletion\":null}"
+      }
+    },
+    {
+      "name": "computer-cancel-null",
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/deletion/cancel",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-computer-cancel-null",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMjAiLCJkZXZpY2UiOiIwMUtEWTAyMTg4REUxRTcxMDAwMDAwMDAyMSIsImlhdCI6MjA1MTMxOTg0NSwiZXhwIjoyMDUxMzIwNzQ1LCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDIyIn0.xY6Wssvp3GsqL-26XegIVxj0R0762ogtmEyNcmEaf-hTjNdZ8d16JHAR6rWGOCV7_rgagYh4vWTdCQxygGCvDg",
+          "Content-Type": "application/json"
+        },
+        "body": "{}"
+      },
+      "reply": {
+        "status": 404,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"error\":\"deletion_not_found\"}"
+      }
+    },
+    {
+      "name": "computer-deletion-request",
+      "request": {
+        "method": "POST",
+        "path": "/v1/account/deletion",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-computer-deletion-request",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMjAiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDIwIiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjA3NDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAyMiJ9.oeZd5MNxKI8lvUXyx7G7_Lc_EWMDRdKAfWFyf5XRyMsdDIhaSqbmJKVtfdYwykUe18vGsFqplFHgae-huTPiBg",
+          "Content-Type": "application/json",
+          "CK-Step-Up": "eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMjAiLCJwdXJwb3NlIjoiYWNjb3VudF9kZWxldGUiLCJtZXRob2QiOiJlbWFpbCIsImlzcyI6Imh0dHBzOi8vYWNjb3VudC5leGFtcGxlLnRlc3QiLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudDphY2NvdW50LWRlbGV0ZSIsInN1YiI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDIwIiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjAxNDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAyNSJ9.44nA0XtH1U2V8pIvwqiHE-ecVNRaVqXZvUJRiAUVLsGi94B26a2pYuu73a_Q7bBrLIsk7K_BX62CvO1FcRRRBA"
+        },
+        "body": "{}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"status\":\"pending\",\"deletion\":{\"deletion_id\":\"01VPE31M48AWM1X5D16TK4Z9EG\",\"account\":\"01KDY02188DE1E710000000020\",\"state\":\"pending\",\"state_version\":\"1\",\"created_at_ms\":\"2051319845000\",\"execute_after_ms\":\"2051492645000\",\"automatic_hold\":\"coverage_incomplete\",\"requested_method\":\"email\",\"cancel_reason\":null},\"apple_revocation\":\"none\"}"
+      }
+    },
+    {
+      "name": "computer-read-pending",
+      "request": {
+        "method": "GET",
+        "path": "/v1/machine/deletion",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-computer-read-pending",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMjAiLCJkZXZpY2UiOiIwMUtEWTAyMTg4REUxRTcxMDAwMDAwMDAyMSIsImlhdCI6MjA1MTMxOTg0NSwiZXhwIjoyMDUxMzIwNzQ1LCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDIyIn0.xY6Wssvp3GsqL-26XegIVxj0R0762ogtmEyNcmEaf-hTjNdZ8d16JHAR6rWGOCV7_rgagYh4vWTdCQxygGCvDg"
+        },
+        "body": null
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"deletion\":{\"deletion_id\":\"01VPE31M48AWM1X5D16TK4Z9EG\",\"account\":\"01KDY02188DE1E710000000020\",\"state\":\"pending\",\"state_version\":\"1\",\"created_at_ms\":\"2051319845000\",\"execute_after_ms\":\"2051492645000\",\"automatic_hold\":\"coverage_incomplete\",\"requested_method\":\"email\",\"cancel_reason\":null}}"
+      }
+    },
+    {
+      "name": "computer-cancel-pending",
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/deletion/cancel",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-computer-cancel-pending",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMjAiLCJkZXZpY2UiOiIwMUtEWTAyMTg4REUxRTcxMDAwMDAwMDAyMSIsImlhdCI6MjA1MTMxOTg0NSwiZXhwIjoyMDUxMzIwNzQ1LCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDIyIn0.xY6Wssvp3GsqL-26XegIVxj0R0762ogtmEyNcmEaf-hTjNdZ8d16JHAR6rWGOCV7_rgagYh4vWTdCQxygGCvDg",
+          "Content-Type": "application/json"
+        },
+        "body": "{}"
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"deletion\":{\"deletion_id\":\"01VPE31M48AWM1X5D16TK4Z9EG\",\"account\":\"01KDY02188DE1E710000000020\",\"state\":\"cancelled\",\"state_version\":\"2\",\"created_at_ms\":\"2051319845000\",\"execute_after_ms\":\"2051492645000\",\"automatic_hold\":\"coverage_incomplete\",\"requested_method\":\"email\",\"cancel_reason\":\"requested\"}}"
+      }
+    },
+    {
+      "name": "computer-read-cancelled",
+      "request": {
+        "method": "GET",
+        "path": "/v1/machine/deletion",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-computer-read-cancelled",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMjAiLCJkZXZpY2UiOiIwMUtEWTAyMTg4REUxRTcxMDAwMDAwMDAyMSIsImlhdCI6MjA1MTMxOTg0NSwiZXhwIjoyMDUxMzIwNzQ1LCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDIyIn0.xY6Wssvp3GsqL-26XegIVxj0R0762ogtmEyNcmEaf-hTjNdZ8d16JHAR6rWGOCV7_rgagYh4vWTdCQxygGCvDg"
+        },
+        "body": null
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"deletion\":{\"deletion_id\":\"01VPE31M48AWM1X5D16TK4Z9EG\",\"account\":\"01KDY02188DE1E710000000020\",\"state\":\"cancelled\",\"state_version\":\"2\",\"created_at_ms\":\"2051319845000\",\"execute_after_ms\":\"2051492645000\",\"automatic_hold\":\"coverage_incomplete\",\"requested_method\":\"email\",\"cancel_reason\":\"requested\"}}"
+      }
+    },
+    {
+      "name": "computer-cancel-cancelled",
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/deletion/cancel",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-computer-cancel-cancelled",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMjAiLCJkZXZpY2UiOiIwMUtEWTAyMTg4REUxRTcxMDAwMDAwMDAyMSIsImlhdCI6MjA1MTMxOTg0NSwiZXhwIjoyMDUxMzIwNzQ1LCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDIyIn0.xY6Wssvp3GsqL-26XegIVxj0R0762ogtmEyNcmEaf-hTjNdZ8d16JHAR6rWGOCV7_rgagYh4vWTdCQxygGCvDg",
+          "Content-Type": "application/json"
+        },
+        "body": "{}"
+      },
+      "reply": {
+        "status": 404,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"error\":\"deletion_not_found\"}"
+      }
+    },
+    {
+      "name": "computer-inbox-opt-in",
+      "request": {
+        "method": "GET",
+        "path": "/v1/machine/notices?accept=account-deletion-v1",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-computer-inbox-opt-in",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMjAiLCJkZXZpY2UiOiIwMUtEWTAyMTg4REUxRTcxMDAwMDAwMDAyMSIsImlhdCI6MjA1MTMxOTg0NSwiZXhwIjoyMDUxMzIwNzQ1LCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDIyIn0.xY6Wssvp3GsqL-26XegIVxj0R0762ogtmEyNcmEaf-hTjNdZ8d16JHAR6rWGOCV7_rgagYh4vWTdCQxygGCvDg"
+        },
+        "body": null
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"notices\":[{\"notice_id\":\"01KDY02188DE1E710000000026\",\"server_seq\":\"1\",\"kind\":\"device-approval-v1\",\"operation_id\":\"01KDY02188DE1E710000000026\",\"state_version\":\"1\",\"enrollment\":{\"enrollment_id\":\"01KDY02188DE1E710000000026\",\"account\":\"01KDY02188DE1E710000000020\",\"roster\":\"rendezvous\",\"device_id\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"fingerprint\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"x25519_pubkey_hex\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"ed25519_pubkey_hex\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"device_name\":\"Test phone\",\"platform\":\"ios\",\"signin_method\":\"email\",\"created_at_ms\":\"2051319844000\",\"activate_after_ms\":\"2051492644000\",\"state\":\"pending\",\"state_version\":\"1\",\"installation_acknowledged\":false,\"access_ready\":false,\"automatic_hold\":null,\"predecessor\":null,\"projection_failure\":null},\"removal\":null,\"merge\":null},{\"notice_id\":\"01VPE31M48D8SCQ0ER3R95JJW9\",\"server_seq\":\"2\",\"kind\":\"account-deletion-v1\",\"operation_id\":\"01VPE31M48AWM1X5D16TK4Z9EG\",\"state_version\":\"1\",\"deletion\":{\"deletion_id\":\"01VPE31M48AWM1X5D16TK4Z9EG\",\"account\":\"01KDY02188DE1E710000000020\",\"state\":\"pending\",\"state_version\":\"1\",\"created_at_ms\":\"2051319845000\",\"execute_after_ms\":\"2051492645000\",\"automatic_hold\":\"coverage_incomplete\",\"requested_method\":\"email\",\"cancel_reason\":null}},{\"notice_id\":\"01VPE31M4867GRWTM3CG8PJ9CZ\",\"server_seq\":\"3\",\"kind\":\"account-deletion-v1\",\"operation_id\":\"01VPE31M48AWM1X5D16TK4Z9EG\",\"state_version\":\"2\",\"deletion\":{\"deletion_id\":\"01VPE31M48AWM1X5D16TK4Z9EG\",\"account\":\"01KDY02188DE1E710000000020\",\"state\":\"cancelled\",\"state_version\":\"2\",\"created_at_ms\":\"2051319845000\",\"execute_after_ms\":\"2051492645000\",\"automatic_hold\":\"coverage_incomplete\",\"requested_method\":\"email\",\"cancel_reason\":\"requested\"}}],\"cursor\":\"eyJhY2NvdW50IjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMjAiLCJrZXlfaWQiOiIwMUtEWTAyMTg4REUxRTcxMDAwMDAwMDAyMSIsInJlY2lwaWVudF9nZW5lcmF0aW9uIjoiMSIsInNlcnZlcl9zZXEiOiIzIn0\"}"
+      }
+    },
+    {
+      "name": "computer-inbox-without-opt-in",
+      "request": {
+        "method": "GET",
+        "path": "/v1/machine/notices",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-computer-inbox-without-opt-in",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMjAiLCJkZXZpY2UiOiIwMUtEWTAyMTg4REUxRTcxMDAwMDAwMDAyMSIsImlhdCI6MjA1MTMxOTg0NSwiZXhwIjoyMDUxMzIwNzQ1LCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDIyIn0.xY6Wssvp3GsqL-26XegIVxj0R0762ogtmEyNcmEaf-hTjNdZ8d16JHAR6rWGOCV7_rgagYh4vWTdCQxygGCvDg"
+        },
+        "body": null
+      },
+      "reply": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"notices\":[{\"notice_id\":\"01KDY02188DE1E710000000026\",\"server_seq\":\"1\",\"kind\":\"device-approval-v1\",\"operation_id\":\"01KDY02188DE1E710000000026\",\"state_version\":\"1\",\"enrollment\":{\"enrollment_id\":\"01KDY02188DE1E710000000026\",\"account\":\"01KDY02188DE1E710000000020\",\"roster\":\"rendezvous\",\"device_id\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"fingerprint\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"x25519_pubkey_hex\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"ed25519_pubkey_hex\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"device_name\":\"Test phone\",\"platform\":\"ios\",\"signin_method\":\"email\",\"created_at_ms\":\"2051319844000\",\"activate_after_ms\":\"2051492644000\",\"state\":\"pending\",\"state_version\":\"1\",\"installation_acknowledged\":false,\"access_ready\":false,\"automatic_hold\":null,\"predecessor\":null,\"projection_failure\":null},\"removal\":null,\"merge\":null}],\"cursor\":\"eyJhY2NvdW50IjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMjAiLCJrZXlfaWQiOiIwMUtEWTAyMTg4REUxRTcxMDAwMDAwMDAyMSIsInJlY2lwaWVudF9nZW5lcmF0aW9uIjoiMSIsInNlcnZlcl9zZXEiOiIxIn0\"}"
+      }
+    },
+    {
+      "name": "link-deletion-pending-secondary",
+      "request": {
+        "method": "POST",
+        "path": "/v1/account/link",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-link-deletion-pending-secondary",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"link_token\":\"eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMzEiLCJwdXJwb3NlIjoibGluayIsInRhcmdldF9hY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMzAiLCJwcmltYXJ5X2F1dGhvcml6YXRpb25fanRpIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMzUiLCJsaW5rX2hhbmRsZSI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDM0IiwiY2xpZW50X3B1YmtleSI6ImlFdUlWX1Rxb1dFOFlWQk5zMDFMNnZOR1VYb09NZDQ4M2RUWnRDQWRuUXMiLCJwcmltYXJ5X21ldGhvZCI6ImdpdGh1YiIsInNlY29uZGFyeV9tZXRob2QiOiJlbWFpbCIsImlzcyI6Imh0dHBzOi8vYWNjb3VudC5leGFtcGxlLnRlc3QiLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudDpsaW5rIiwic3ViIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMzEiLCJpYXQiOjIwNTEzMTk4NDUsImV4cCI6MjA1MTMyMDE0NSwianRpIjoiMDFWUEUzMU00OE02RFdDRUVOTVM2RjRFM1cifQ.09N9IkTqWi3nzvMmsY1ezibWXr99thkp4ocifqsnSEbGTcO8oxf2PQQkx5ViPUyqzG-z2pyp7inV9DXV575iCw\",\"client_nonce\":\"VT2bRKd_qApRL8IiRo2EaZsRNa_prD7ngq1ZbZpMuBQ\",\"client_signature\":\"ULAnTh4iZFp-MPGK_GcqwVFqu82RR-nJxKvg0J02XmF0eyGA-ZQulIOByBlyi9mmhioT5b3g3m-hI-dpw4EvCA\"}"
+      },
+      "reply": {
+        "status": 409,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"error\":\"account_deletion_pending\"}"
+      }
+    },
+    {
+      "name": "link-deletion-pending-primary",
+      "request": {
+        "method": "POST",
+        "path": "/v1/account/link",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-link-deletion-pending-primary",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"link_token\":\"eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMzEiLCJwdXJwb3NlIjoibGluayIsInRhcmdldF9hY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMzAiLCJwcmltYXJ5X2F1dGhvcml6YXRpb25fanRpIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMzUiLCJsaW5rX2hhbmRsZSI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDM0IiwiY2xpZW50X3B1YmtleSI6ImlFdUlWX1Rxb1dFOFlWQk5zMDFMNnZOR1VYb09NZDQ4M2RUWnRDQWRuUXMiLCJwcmltYXJ5X21ldGhvZCI6ImdpdGh1YiIsInNlY29uZGFyeV9tZXRob2QiOiJlbWFpbCIsImlzcyI6Imh0dHBzOi8vYWNjb3VudC5leGFtcGxlLnRlc3QiLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudDpsaW5rIiwic3ViIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMzEiLCJpYXQiOjIwNTEzMTk4NDUsImV4cCI6MjA1MTMyMDE0NSwianRpIjoiMDFWUEUzMU00OE02RFdDRUVOTVM2RjRFM1cifQ.09N9IkTqWi3nzvMmsY1ezibWXr99thkp4ocifqsnSEbGTcO8oxf2PQQkx5ViPUyqzG-z2pyp7inV9DXV575iCw\",\"client_nonce\":\"LEQh4BaR3i5gQlS9_BSgv-JmWsZ8I6GCO2OwL2-8OFA\",\"client_signature\":\"2Amzj2J495q54ZchH6C1C81dEmAK80hVaFN47rcGQefNjE0HX67uMkd2s1lRXtZzlpu3moHoj1IqiWLs0pi0Dg\"}"
+      },
+      "reply": {
+        "status": 409,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"error\":\"account_deletion_pending\"}"
+      }
+    },
+    {
+      "name": "machine-keys-deletion-pending",
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/keys",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-machine-keys-deletion-pending",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMzAiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDMwIiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjA3NDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAyNiJ9.AWgswMsB3DIWuh9qYZIRf5Kl9ck1Eam6EAqz94-7K-ZCxEPV8EXotUNimjMu1XqT9y_q4NzXNA3ZgAZ5Pen5Cg",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay1tYWNoaW5lLWVucm9sbCtqd3QifQ.eyJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWFjY291bnQ6bWFjaGluZS1lbnJvbGwiLCJhY2NvdW50IjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMzAiLCJwdXJwb3NlIjoibWFjaGluZV9lbnJvbGwiLCJmbG93IjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMzMiLCJrZXlfZmluZ2VycHJpbnQiOiI0OGNjYTk3Zjg5OTNmZmFlYmNhYzk3MjhkN2Y5NGY3MTQ0ZjE4MDkwZDMyOWQ5MzcwYTdkZmM0MmRiMzhkMTRkIiwibGFiZWxfaGFzaCI6ImJiYjYyYzhmMGZlYmI5N2QzOGZhODJlNWFhMjk3ZWYzMWNkMTAyYThiZWZjM2NkZTNkMTVhYzUyZmVkYjlkMzAiLCJyZXBsYWNlcyI6bnVsbCwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjAxNDUsImp0aSI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDMyIn0.htryw5_OcbJ49Fbe_XpocbUUEfRIhBau-SBv5iPbhAf5GpDtpSp7isDnrtuyvrVEm6wu7SNIief24kN30PyCBQ\",\"ed25519_pubkey_hex\":\"884b8857f4eaa1613c61504db34d4beaf346517a0e31de3cddd4d9b4201d9d0b\",\"label\":\"Test computer\",\"replaces\":null,\"sig_hex\":\"9eea54da5b63fcdd91bfacbb5424faa082fec79f7886ea49b73e49fe540e1ab8658ba80a5a2e4a3a59579bf335cd09006ad19ec907897cbf55b18d4d085cda00\"}"
+      },
+      "reply": {
+        "status": 409,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"error\":\"account_deletion_pending\"}"
+      }
+    },
+    {
+      "name": "org-create-deletion-pending",
+      "request": {
+        "method": "POST",
+        "path": "/v1/org/create",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-org-create-deletion-pending",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"attestation\":\"eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMzAiLCJwdXJwb3NlIjoiY3JlYXRlX29yZyIsImlzcyI6Imh0dHBzOi8vYWNjb3VudC5leGFtcGxlLnRlc3QiLCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudDpjcmVhdGUtb3JnIiwic3ViIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMzAiLCJpYXQiOjIwNTEzMTk4NDUsImV4cCI6MjA1MTMyMDE0NSwianRpIjoiMGRlMWU3MTAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDI4In0.aCPxLYky90cP4lzSRUYjwh3x_TaUjSNCDqMo4YythHV3gZoSOgpEGcdvsGLKkXqdczEqKlcLfv9FpERIWGEcBQ\",\"name\":\"Blocked\"}"
+      },
+      "reply": {
+        "status": 409,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"error\":\"account_deletion_pending\"}"
+      }
+    },
+    {
+      "name": "usage-limits-account-deleted",
+      "request": {
+        "method": "GET",
+        "path": "/v1/usage/limits",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-usage-limits-account-deleted",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJKV1QifQ.eyJhY2NvdW50X2lkIjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMjAiLCJpc3MiOiJodHRwczovL2FjY291bnQuZXhhbXBsZS50ZXN0IiwiYXVkIjoiY29ydGV4a2l0LWZlZCIsInN1YiI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDIwIiwiaWF0IjoyMDUxMzE5ODQ1LCJleHAiOjIwNTEzMjA3NDUsImp0aSI6IjBkZTFlNzEwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAyMiJ9.oeZd5MNxKI8lvUXyx7G7_Lc_EWMDRdKAfWFyf5XRyMsdDIhaSqbmJKVtfdYwykUe18vGsFqplFHgae-huTPiBg"
+        },
+        "body": null
+      },
+      "reply": {
+        "status": 403,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"error\":\"account_deleted\"}"
+      }
+    },
+    {
+      "name": "machine-account-account-deleted",
+      "request": {
+        "method": "GET",
+        "path": "/v1/machine/account",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-machine-account-account-deleted",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMjAiLCJkZXZpY2UiOiIwMUtEWTAyMTg4REUxRTcxMDAwMDAwMDAyMSIsImlhdCI6MjA1MTMxOTg0NSwiZXhwIjoyMDUxMzIwNzQ1LCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDIyIn0.xY6Wssvp3GsqL-26XegIVxj0R0762ogtmEyNcmEaf-hTjNdZ8d16JHAR6rWGOCV7_rgagYh4vWTdCQxygGCvDg"
+        },
+        "body": null
+      },
+      "reply": {
+        "status": 403,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"error\":\"account_deleted\"}"
+      }
+    },
+    {
+      "name": "machine-token-challenge-account-deleted",
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/token/challenge",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-machine-token-challenge-account-deleted",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"key_id\":\"01KDY02188DE1E710000000021\",\"aud\":\"cortexkit-account\"}"
+      },
+      "reply": {
+        "status": 403,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"error\":\"account_deleted\"}"
+      }
+    },
+    {
+      "name": "machine-token-account-deleted",
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/token",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-machine-token-account-deleted",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"key_id\":\"01KDY02188DE1E710000000021\",\"aud\":\"cortexkit-account\",\"challenge\":\"validly-shaped\",\"sig_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+      },
+      "reply": {
+        "status": 403,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"error\":\"account_deleted\"}"
+      }
+    },
+    {
+      "name": "relay-permit-challenge-account-deleted",
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/relay-credential/challenge",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-relay-permit-challenge-account-deleted",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMjAiLCJkZXZpY2UiOiIwMUtEWTAyMTg4REUxRTcxMDAwMDAwMDAyMSIsImlhdCI6MjA1MTMxOTg0NSwiZXhwIjoyMDUxMzIwNzQ1LCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDIyIn0.xY6Wssvp3GsqL-26XegIVxj0R0762ogtmEyNcmEaf-hTjNdZ8d16JHAR6rWGOCV7_rgagYh4vWTdCQxygGCvDg",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"key_id\":\"01KDY02188DE1E710000000021\",\"source\":\"github\",\"request_id\":\"01KDY02188DE1E710000000036\"}"
+      },
+      "reply": {
+        "status": 403,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"error\":\"account_deleted\"}"
+      }
+    },
+    {
+      "name": "relay-permit-authorize-account-deleted",
+      "request": {
+        "method": "POST",
+        "path": "/v1/machine/relay-credential/authorize",
+        "headers": {
+          "CF-Connecting-IP": "account-deletion-sample-relay-permit-authorize-account-deleted",
+          "Authorization": "Bearer eyJhbGciOiJFZERTQSIsImtpZCI6InRlc3Qta2V5LTEiLCJ0eXAiOiJjay13b3JrZXIrand0In0.eyJhY2NvdW50IjoiMDFLRFkwMjE4OERFMUU3MTAwMDAwMDAwMjAiLCJkZXZpY2UiOiIwMUtEWTAyMTg4REUxRTcxMDAwMDAwMDAyMSIsImlhdCI6MjA1MTMxOTg0NSwiZXhwIjoyMDUxMzIwNzQ1LCJhdWQiOiJjb3J0ZXhraXQtYWNjb3VudCIsImp0aSI6IjAxS0RZMDIxODhERTFFNzEwMDAwMDAwMDIyIn0.xY6Wssvp3GsqL-26XegIVxj0R0762ogtmEyNcmEaf-hTjNdZ8d16JHAR6rWGOCV7_rgagYh4vWTdCQxygGCvDg",
+          "Content-Type": "application/json"
+        },
+        "body": "{\"key_id\":\"01KDY02188DE1E710000000021\",\"source\":\"github\",\"request_id\":\"01KDY02188DE1E710000000036\",\"challenge\":\"validly-shaped\",\"sig_hex\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
+      },
+      "reply": {
+        "status": 403,
+        "headers": {
+          "content-type": "application/json"
+        },
+        "body": "{\"error\":\"account_deleted\"}"
+      }
+    }
+  ]
+}

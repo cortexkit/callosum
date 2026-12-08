@@ -1090,7 +1090,10 @@ update that credential; this query does not reload the bearer from storage.
 It returns exactly `{"account_id":"…"}`; an expired bearer token still identifies
 the account. A missing credential or
 empty device token returns the typed `not_enrolled` refusal, while an unreadable
-or invalid credential returns `credential_invalid`. The query is local-only and
+or invalid credential returns `credential_invalid`. When the cloud deletes this
+computer's account, the daemon discards its credential and returns
+`account_deleted` with detail `{"account_id":"…"}` until a new join succeeds.
+The query is local-only and
 is refused to federation peers even if an expose list names it.
 
 ## Local identity lookup: `callosum.identity_read`

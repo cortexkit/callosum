@@ -187,7 +187,14 @@ where
     W: Sink<Message> + Unpin,
     W::Error: fmt::Display,
 {
-    let text = canonical_json(message).map_err(ControlError::Message)?;
+    let text = if let ClientMessage::AccountDeletionAck(_) = message {
+        // This receipt is unsigned. Use its recorded field order rather than
+        // the sorted canonical form used for signatures.
+        serde_json::to_string(message)
+            .map_err(|error| ControlError::Message(MessageError::Serde(error.to_string())))?
+    } else {
+        canonical_json(message).map_err(ControlError::Message)?
+    };
     write_control_message(ws, Message::Text(text.into())).await
 }
 
@@ -207,6 +214,10 @@ pub fn message_bytes(message: Message) -> Result<Vec<u8>, ControlError> {
         Message::Close(Some(frame)) if frame.code == CloseCode::from(4003) => Err(
             ControlError::ServerRefused("close 4003 (authentication refused)"),
         ),
+        Message::Close(Some(frame)) => match TerminalReason::from_close_code(frame.code.into()) {
+            Some(reason) => Err(ControlError::Terminal(reason)),
+            None => Err(ControlError::Protocol("websocket closed".to_string())),
+        },
         Message::Close(_) => Err(ControlError::Protocol("websocket closed".to_string())),
         Message::Frame(_) => Ok(Vec::new()),
     }
@@ -215,6 +226,13 @@ pub fn message_bytes(message: Message) -> Result<Vec<u8>, ControlError> {
 pub fn control_connect_error(error: tokio_tungstenite::tungstenite::Error) -> ControlError {
     if let tokio_tungstenite::tungstenite::Error::Http(response) = &error {
         let status = response.status().as_u16();
+        if response
+            .body()
+            .as_ref()
+            .is_some_and(|body| crate::account_deletion::account_deleted(status, body))
+        {
+            return ControlError::Terminal(TerminalReason::AccountDeleted);
+        }
         if status == 401
             && response.body().as_ref().is_some_and(|body| {
                 serde_json::from_slice::<Value>(body)

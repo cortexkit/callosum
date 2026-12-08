@@ -16,7 +16,7 @@ use fed_core::{
         FEATURE_FRAMED_CALLS_V1, FEATURE_MGMT_V1, FEATURE_SUBSCRIBE_V1,
     },
     share::SessionKind,
-    transport::NoiseSession,
+    transport::{NoiseSession, TransportError},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -28,7 +28,9 @@ use crate::{
     coordinator::{CatalogHistory, QUEUE_TIMEOUT},
     dial::{exchange_admitted_hello, AdmittedHelloError, DialError},
     origin::Snapshot,
-    pending_status_queries, read_epoch_watermark, route_status_reply,
+    pending_status_queries, read_epoch_watermark,
+    renewal::TerminalReason,
+    route_status_reply,
     work::Work,
     ClientCoordinator, ClientStore, CoordinatorError, OriginCallError, OriginSession,
     PendingStatusQueries, ReconcileResult,
@@ -74,6 +76,20 @@ impl fmt::Display for LeafSessionError {
 }
 
 impl std::error::Error for LeafSessionError {}
+
+impl LeafSessionError {
+    /// A service terminal requires sign-out, not a reconnect backoff.
+    pub fn terminal_reason(&self) -> Option<TerminalReason> {
+        match self {
+            Self::Relay(crate::RelayDialError::Terminal(reason))
+            | Self::Coordinator(CoordinatorError::Terminal(reason)) => Some(reason.clone()),
+            Self::Hello(HelloError::Transport(TransportError::WsClosed { code: Some(code) })) => {
+                TerminalReason::from_close_code(*code)
+            }
+            _ => None,
+        }
+    }
+}
 
 impl From<CoordinatorError> for LeafSessionError {
     fn from(error: CoordinatorError) -> Self {
@@ -364,6 +380,11 @@ impl<S: ClientStore> ClientCoordinator<S> {
                             }
                             Some(SessionEvent::Closed(CloseReason::PeerBye { code }))
                                 if code == "fed_rekey_needed" || code == "fed_rekey" => return LeafExit::Rotation,
+                            Some(SessionEvent::Closed(CloseReason::TransportClosed { code: Some(code) }))
+                                if TerminalReason::from_close_code(code).is_some() => {
+                                    let _ = draining.terminal.set(TerminalReason::AccountDeleted);
+                                    return LeafExit::AccountDeleted;
+                                }
                             event => {
                                 if let Err(error) = router.route(event, &mut events).await {
                                     tracing::debug!(target: "fed_client", "leaf session retired: {error}");
@@ -417,6 +438,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
 pub(crate) enum LeafExit {
     Closed,
     Rotation,
+    AccountDeleted,
 }
 
 struct LeafRouter {
@@ -452,6 +474,11 @@ impl LeafRouter {
                     credit
                 };
                 (frame, Some(credit))
+            }
+            Some(SessionEvent::Closed(CloseReason::TransportClosed { code: Some(code) }))
+                if TerminalReason::from_close_code(code).is_some() =>
+            {
+                return Err(CoordinatorError::Terminal(TerminalReason::AccountDeleted).into());
             }
             Some(SessionEvent::Closed(_) | SessionEvent::RekeyDue { .. }) | None => {
                 return Err(LeafSessionError::SessionClosed);

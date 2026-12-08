@@ -282,6 +282,13 @@ pub(super) fn classify_close(reason: &CloseReason, carrier: CarrierKind) -> Sess
                 unreachable!("TCP sessions cannot carry WebSocket dormant close code 4000")
             }
         },
+        CloseReason::TransportClosed { code: Some(code) }
+            if carrier == CarrierKind::RelayWs
+                && cortexkit_fed_client::renewal::TerminalReason::from_close_code(*code)
+                    .is_some() =>
+        {
+            SessionCloseClass::Dormant
+        }
         CloseReason::LocalBye { code }
         | CloseReason::LocalClose { code }
         | CloseReason::PeerBye { code }

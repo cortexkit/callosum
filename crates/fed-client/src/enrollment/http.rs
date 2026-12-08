@@ -8,7 +8,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
 
-use super::{invalid, EnrollmentError};
+use super::{invalid, EnrollmentError, TerminalReason};
 
 const MAX_REPLY_BODY: usize = 64 * 1024;
 // Allow for addresses, decimal timestamps and JSON keys on every candidate,
@@ -162,6 +162,12 @@ impl Http {
             let code = fields.and_then(|map| map.get("error")?.as_str());
             let message = fields.and_then(|map| map.get("message"));
             let status = status.as_u16();
+            if let Some(error) = body
+                .as_ref()
+                .and_then(|body| classify_deletion_refusal(status, body, is_enroll))
+            {
+                return Err(error.into());
+            }
             let cleanup = if is_enroll
                 && status == 401
                 && code == Some("auth_failed")
@@ -221,6 +227,9 @@ impl Http {
         let raw = read_body(response, limit, || EnrollmentError::Transport).await?;
         let value = fed_core::strict_json::parse(&raw).map_err(short_invalid)?;
         if !status.is_success() {
+            if let Some(error) = classify_deletion_refusal(status.as_u16(), &value, false) {
+                return Err(error);
+            }
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
             struct Refusal {
@@ -239,6 +248,27 @@ impl Http {
             retry,
         })
     }
+}
+
+pub(crate) fn classify_deletion_refusal(
+    status: u16,
+    body: &Value,
+    registering: bool,
+) -> Option<EnrollmentError> {
+    let (reason, message) = match (status, body["error"].as_str()) {
+        (403, Some("account_deleted")) => {
+            (TerminalReason::AccountDeleted, "the account was deleted")
+        }
+        (409, Some("account_deletion_pending")) if registering => (
+            TerminalReason::AccountDeletionPending,
+            "the account is awaiting deletion",
+        ),
+        _ => return None,
+    };
+    Some(EnrollmentError::Terminal {
+        reason,
+        message: message.into(),
+    })
 }
 
 async fn read_body(
