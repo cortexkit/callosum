@@ -177,6 +177,8 @@ pub trait ControlHooks: Send + Sync {
     async fn before_relay_open(&self, peer: PublicKey) -> Result<(), RelayControlError>;
 
     /// Attach local receipt metadata before the grant waiter can observe it.
+    /// Return `NotEnrolled` if the grant's account is no longer current, so
+    /// only that open is refused. Other errors stop the control session.
     async fn capture_relay_attempt(
         &self,
         ticket: RelayGrantTicket,

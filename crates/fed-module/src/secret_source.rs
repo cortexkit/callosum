@@ -598,14 +598,17 @@ impl SecretSource {
             .transpose()
     }
 
-    pub(crate) fn relay_account_lifetime(&self, account: &str) -> Option<CancellationToken> {
+    pub(crate) fn relay_account_lifetime(
+        &self,
+        account: &str,
+    ) -> Result<Option<CancellationToken>, String> {
         let state = self.token.lock().unwrap_or_else(|p| p.into_inner());
-        let current = self
-            .checked_token(&state)
-            .ok()
-            .flatten()
-            .and_then(|token| enrollment_account(token).ok());
-        (current.as_deref() == Some(account)).then(|| state.cloud_session.clone())
+        let Some(token) = self.checked_token(&state)? else {
+            return Ok(None);
+        };
+        let current =
+            enrollment_account(token).map_err(|error| format!("invalid device token {error}"))?;
+        Ok((current == account).then(|| state.cloud_session.clone()))
     }
 
     pub(crate) fn sign_out_deleted_account(&self, account: &str) -> bool {

@@ -206,8 +206,8 @@ pub enum RelayControlError {
     Protocol(String),
     /// The pending open did not get a grant in time.
     GrantWaitExpired,
-    /// Refused before sending: only the side whose public key sorts lower may
-    /// open a relay, and the host's check (paired, not revoked) must pass.
+    /// The local admission check refused the open, or the grant belongs to an
+    /// account that is no longer this computer's current account.
     AdmissionRefused,
 }
 
@@ -478,9 +478,9 @@ pub enum GrantRoute {
 }
 
 /// Routes a relay grant or returns an unsolicited copy for the target side.
-/// If receipt capture fails, this helper disconnects that grant's waiter and
-/// returns the error. The control loop then ends the session, dropping the
-/// waiter map and disconnecting the other pending opens.
+/// A grant for an account that is no longer current refuses only its waiter.
+/// Other capture failures disconnect that waiter and propagate to the control
+/// loop, which ends the session and disconnects the other pending opens.
 pub async fn route_relay_grant_with<C, F>(
     pending: &mut PendingRelayGrants,
     ticket: RelayGrantTicket,
@@ -510,6 +510,10 @@ where
                 ticket,
             }
             .deliver();
+            Ok(None)
+        }
+        Err(ControlError::NotEnrolled) => {
+            let _ = response.send(Err(RelayControlError::AdmissionRefused));
             Ok(None)
         }
         Err(error) => {

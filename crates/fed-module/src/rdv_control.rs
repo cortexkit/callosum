@@ -575,6 +575,7 @@ async fn bind_relay_account(
         move || secrets.relay_account_lifetime(&account)
     })
     .await?
+    .map_err(ControlError::LocalCredential)?
     .ok_or(ControlError::NotEnrolled)?;
     let shared = Arc::downgrade(shared);
     ticket.bind_account_lifetime(lifetime, move |reason| {

@@ -386,6 +386,99 @@ async fn grant_without_of_seq_is_never_matched_to_a_pending_open() {
 }
 
 #[tokio::test]
+async fn relay_grant_for_previous_account_refuses_open_without_ending_control() {
+    use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
+
+    let (root, shared, runtime) = test_runtime("relay-grant-previous-account");
+    let peer = initiator_peers(shared.keypair.public(), 1)[0];
+    let account_key = AccountSigningKeyPair::from_seed("previous-key", [45; 32]);
+    let new_account_key = AccountSigningKeyPair::from_seed("current-key", [46; 32]);
+    let (_, _, mut config, challenge) = authenticated_session_inputs(&shared, &account_key);
+    let credential = seed_control_test_credential(&root, &shared, &account_key, "previous-account");
+    let claims =
+        cortexkit_fed_client::renewal::decode_token_claims(&credential.device_token).unwrap();
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    config.relay_base_url = format!("ws://{}", relay_listener.local_addr().unwrap());
+    config.allow_insecure_relay = true;
+
+    let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+    let mut client = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+    let mut server = WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+    let (relay, mut relay_requests) = crate::rdv_relay::relay_control_channel();
+    let (candidate_sender, mut candidate_updates) = watch::channel(CandidateSet::empty());
+
+    let session = async {
+        test_authenticated_control_session(
+            &mut client,
+            &shared,
+            &runtime,
+            &config,
+            &credential,
+            &claims,
+            challenge,
+            runtime.begin_control_reconnect(),
+            &mut relay_requests,
+            &mut candidate_updates,
+        )
+        .await
+        .expect("account mismatch must not stop the control session");
+    };
+    let scenario = async {
+        server
+            .send(signed_frame(&account_key, empty_snapshot(1)))
+            .await
+            .unwrap();
+        let (result, ()) = tokio::join!(relay.request_grant(peer), async {
+            let of_seq = loop {
+                let bytes = message_bytes(server.next().await.unwrap().unwrap()).unwrap();
+                let message: Value = serde_json::from_slice(&bytes).unwrap();
+                if message["type"] == "relay_open" {
+                    break message["seq"].as_str().unwrap().to_owned();
+                }
+            };
+            // The grant answers an open from the previous account's socket,
+            // but arrives after the local credential has been replaced.
+            seed_control_test_credential(&root, &shared, &new_account_key, "current-account");
+            let mut grant = make_relay_ticket(peer).grant().clone();
+            grant.server_seq = DecimalString::from(2);
+            grant.of_seq = Some(of_seq);
+            grant.relay_url = format!("{}/v1/pipe/{}", config.relay_base_url, grant.pipe_id);
+            server
+                .send(server_message_frame(&ServerMessage::RelayGrant(grant)))
+                .await
+                .unwrap();
+        });
+        assert_eq!(result.unwrap_err(), RelayControlError::AdmissionRefused);
+
+        candidate_sender
+            .send(lan_candidate_set("192.168.4.2:7841"))
+            .unwrap();
+        let bytes = message_bytes(server.next().await.unwrap().unwrap()).unwrap();
+        let message: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            message["type"], "candidate_update",
+            "the same socket must still send updates"
+        );
+        assert!(
+            timeout(Duration::from_millis(100), relay_listener.accept())
+                .await
+                .is_err(),
+            "a refused grant must not trigger a connection to the relay"
+        );
+        shared.shutdown.cancel();
+    };
+    timeout(Duration::from_secs(30), async {
+        tokio::join!(session, scenario);
+    })
+    .await
+    .expect("the waiter and the follow-up control update must complete");
+
+    drop(runtime);
+    drop(shared);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn failed_receipt_capture_costs_only_its_own_relay_open() {
     let peer = DeviceKeypair::generate().unwrap().public();
     let other = DeviceKeypair::generate().unwrap().public();

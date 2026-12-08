@@ -494,6 +494,33 @@ async fn unusable_local_credential_counts_towards_refused_health() {
     std::fs::remove_dir_all(root).ok();
 }
 
+#[tokio::test]
+async fn relay_grant_credential_failures_remain_control_errors() {
+    let (root, shared, runtime) = test_runtime("relay-grant-credential-errors");
+    let key = AccountSigningKeyPair::from_seed("account-test", [14; 32]);
+    seed_control_test_credential(&root, &shared, &key, "account");
+    let mut ticket = make_relay_ticket(DeviceKeypair::generate().unwrap().public());
+
+    write_token(&shared, "not-a-token".into());
+    let error = bind_relay_account(&shared, &mut ticket).await.unwrap_err();
+    assert!(
+        matches!(error, ControlError::LocalCredential(message) if message.contains("invalid device token"))
+    );
+
+    shared
+        .secrets()
+        .unwrap()
+        .fail_read_for_test("unreadable credential");
+    let error = bind_relay_account(&shared, &mut ticket).await.unwrap_err();
+    assert!(
+        matches!(error, ControlError::LocalCredential(message) if message == "unreadable credential")
+    );
+
+    shared.shutdown.cancel();
+    drop((runtime, shared));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 async fn start_unenrolled_control(
     tag: &str,
 ) -> (
@@ -717,7 +744,7 @@ async fn account_deletion_signs_out_parks_and_wakes_on_new_join() {
         .unwrap();
     let pairings = shared.store.device_configuration().unwrap();
     secrets.publish_sign_in(token.clone(), pin.clone()).unwrap();
-    let lifetime = secrets.relay_account_lifetime(&account).unwrap();
+    let lifetime = secrets.relay_account_lifetime(&account).unwrap().unwrap();
 
     let (socket, _) = timeout(Duration::from_secs(30), listener.accept())
         .await
@@ -791,6 +818,7 @@ async fn account_deletion_signs_out_parks_and_wakes_on_new_join() {
     assert_eq!(secrets.account_id().unwrap().as_deref(), Some(next_account));
     assert!(!secrets
         .relay_account_lifetime(next_account)
+        .unwrap()
         .unwrap()
         .is_cancelled());
     shared.shutdown.cancel();

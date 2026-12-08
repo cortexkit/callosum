@@ -205,20 +205,10 @@ async fn relay_grant_of_seq_is_extracted_by_single_decode() {
     );
     let peer = DeviceKeypair::generate().unwrap().public();
     let (root, shared, runtime) = test_runtime("typed-grant-sequence");
-    let credential = RendezvousCredential {
-        device_token: "unused-test-token".into(),
-        account_signing_key: AccountSigningKeyPair::from_seed("key", [1; 32]).pin(),
-        device_joined: Vec::new(),
-        acked_device_fingerprints: Vec::new(),
-        tombstones: Vec::new(),
-    };
-    let claims = DeviceTokenClaims {
-        account_id: "account".into(),
-        x25519_pubkey_hex: shared.keypair.public().to_hex(),
-        token_id: "token".into(),
-        token_version: "1".into(),
-        expires_at_ms: DecimalString::from(4_102_444_800_000_u64),
-    };
+    let account_key = AccountSigningKeyPair::from_seed("key", [1; 32]);
+    let credential = seed_control_test_credential(&root, &shared, &account_key, "account");
+    let claims =
+        cortexkit_fed_client::renewal::decode_token_claims(&credential.device_token).unwrap();
     let config = fed_core::profile::RendezvousConfig {
         control_url: "wss://control.example/v1/ws".into(),
         relay_base_url: "wss://relay.example".into(),
@@ -4075,9 +4065,24 @@ fn control_test_config(
     account_key: &AccountSigningKeyPair,
     address: std::net::SocketAddr,
 ) -> fed_core::profile::RendezvousConfig {
+    seed_control_test_credential(root, shared, account_key, "account-test");
+    fed_core::profile::RendezvousConfig {
+        control_url: format!("ws://{address}/v1/ws"),
+        relay_base_url: "ws://relay.example".to_string(),
+        allow_insecure_relay: true,
+        allow_insecure_enrollment: false,
+    }
+}
+
+fn seed_control_test_credential(
+    root: &std::path::Path,
+    shared: &Shared,
+    account_key: &AccountSigningKeyPair,
+    account_id: &str,
+) -> RendezvousCredential {
     let token_body = URL_SAFE_NO_PAD.encode(
         serde_json::to_vec(&serde_json::json!({
-            "account_id": "account-test",
+            "account_id": account_id,
             "x25519_pubkey_hex": shared.keypair.public().to_hex(),
             "token_id": "token-test",
             "token_version": "1",
@@ -4090,21 +4095,15 @@ fn control_test_config(
     if secrets.credential_path().is_none() {
         secrets.initialize_credential(&device_token_path).unwrap();
     }
-    secrets
-        .replace_for_test(RendezvousCredential {
-            device_token: format!("{token_body}.test-signature"),
-            account_signing_key: account_key.pin(),
-            device_joined: Vec::new(),
-            acked_device_fingerprints: Vec::new(),
-            tombstones: Vec::new(),
-        })
-        .unwrap();
-    fed_core::profile::RendezvousConfig {
-        control_url: format!("ws://{address}/v1/ws"),
-        relay_base_url: "ws://relay.example".to_string(),
-        allow_insecure_relay: true,
-        allow_insecure_enrollment: false,
-    }
+    let credential = RendezvousCredential {
+        device_token: format!("{token_body}.test-signature"),
+        account_signing_key: account_key.pin(),
+        device_joined: Vec::new(),
+        acked_device_fingerprints: Vec::new(),
+        tombstones: Vec::new(),
+    };
+    secrets.replace_for_test(credential.clone()).unwrap();
+    credential
 }
 
 fn hello_challenge_frame() -> Message {
