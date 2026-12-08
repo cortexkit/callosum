@@ -17,7 +17,7 @@ use std::{
 use serde_json::{json, Value};
 use subc_client_rs::{ConsumerOptions, SubcConsumer};
 use subc_control::{RouteTargetPin, ROUTE_OPEN_EXPECT_TARGET_CAPABILITY};
-use subc_protocol::FrameType;
+use subc_protocol::{decode_header, Frame, FrameType, HEADER_LEN};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::mpsc,
@@ -28,11 +28,13 @@ use wire::{Event, Reply};
 pub(crate) const CLASS: &str = wire::CLASS;
 pub(crate) const LEAF: &str = wire::LEAF;
 pub(crate) const MODEFLIP: &str = wire::MODEFLIP;
+pub(crate) const ROUTE_RECORDER: &str = wire::ROUTE_RECORDER;
 
 pub(crate) enum Driver {
     Class(mpsc::UnboundedSender<String>),
     Leaf(Arc<LeafProbe>),
     ModeFlip(Arc<super::modeflip::Journal>),
+    RouteRecorder(mpsc::UnboundedSender<Frame>),
 }
 
 #[derive(Default)]
@@ -69,6 +71,11 @@ impl Driver {
             }
             (Self::ModeFlip(journal), Event::ModeFlipEntered) => journal.enter().await,
             (Self::ModeFlip(journal), Event::ModeFlipCompleted) => journal.complete(),
+            (Self::RouteRecorder(requests), Event::RecordedRequest(mut bytes)) => {
+                let body = bytes.split_off(HEADER_LEN);
+                let header = decode_header(&bytes).unwrap();
+                requests.send(Frame::from_wire(header, body)).unwrap();
+            }
             (_, event) => panic!("unexpected supervised provider event: {event:?}"),
         }
         Reply::Ack

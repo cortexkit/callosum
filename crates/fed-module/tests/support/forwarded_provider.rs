@@ -6,17 +6,26 @@ mod forwarded_provider_wire;
 use std::{collections::HashMap, net::SocketAddr, path::Path, sync::Mutex, time::Duration};
 
 use forwarded_provider_wire::{
-    Event, Reply, Request, CLASS, CONTROL_ENV, LEAF, MODEFLIP, MODULE_ENV, TOKEN_ENV,
+    Event, Reply, Request, CLASS, CONTROL_ENV, LEAF, MODEFLIP, MODULE_ENV, ROUTE_RECORDER,
+    TOKEN_ENV,
 };
 use serde_json::{json, Value};
 use subc_client_rs::{
     serve_with_handle, BindDecision, HandlerOutcome, ModuleHandler, RequestCtx, RouteBindRequest,
     RouteHandle,
 };
-use subc_protocol::manifest::{
-    Concurrency, ExecutionMode, ManagementOperation, ManagementOperationKind, ModuleManifest,
-    OperationDelivery, OperationPayload, ProviderRole, Tool,
+use subc_protocol::{
+    manifest::{
+        CapabilityDeclarations, Concurrency, ExecutionMode, ManagementOperation,
+        ManagementOperationKind, ModuleManifest, OperationDelivery, OperationPayload, ProviderRole,
+        Tool,
+    },
+    peer::PEER_BUILD_CAPABILITY,
+    scope::SCOPE_FEDERATED_CAPABILITY,
+    session::{ModuleControlRequest, ModuleControlResponse},
+    Flags, Frame, FrameType, ModuleHelloBody, Priority, PROTOCOL_VERSION,
 };
+use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 use tokio::net::TcpStream;
 
 const MODEFLIP_RESPONSE: &[u8] = b"mode-flip-ok";
@@ -176,6 +185,91 @@ fn leaf_manifest() -> ModuleManifest {
     manifest
 }
 
+// The SDK's on_bind receives decoded fields, not the daemon's JSON bytes.
+// Read the supervised connection directly only for the byte recorder.
+async fn record_routes(
+    connection: &Path,
+    control: Control,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut manifest = tool_manifest(ROUTE_RECORDER, "stamp", ExecutionMode::Pure);
+    manifest.capabilities = Some(CapabilityDeclarations {
+        provides: vec![
+            SCOPE_FEDERATED_CAPABILITY.into(),
+            PEER_BUILD_CAPABILITY.into(),
+        ],
+        requires: vec![],
+        must_never_reach: vec![],
+    });
+    let mut stream = subc_client_rs::registration::adopt_channel()?
+        .ok_or("route recorder must be started by the daemon")?;
+    let conn = connection_file::read_for_client(connection)?;
+    authenticate_client(&mut stream, &conn, Duration::from_secs(30)).await?;
+    let control_flags = Flags::new(false, Priority::Interactive, false);
+    let hello = ModuleHelloBody {
+        manifest,
+        protocol_ver: PROTOCOL_VERSION,
+        control_ops: None,
+        launch_nonce: None,
+        module_capabilities: None,
+        resume_token: None,
+    };
+    let hello = Frame::build(
+        FrameType::Hello,
+        control_flags,
+        0,
+        0,
+        1,
+        serde_json::to_vec(&hello)?,
+    )?;
+    write_frame(&mut stream, &hello).await?;
+    let ack = read_frame(&mut stream)
+        .await?
+        .ok_or("missing recorder HELLO_ACK")?;
+    assert_eq!(
+        ack.header.ty,
+        FrameType::HelloAck,
+        "recorder registration: {ack:?}"
+    );
+    assert_eq!(ack.header.corr, hello.header.corr);
+
+    while let Some(frame) = read_frame(&mut stream).await? {
+        let header = frame.header;
+        let (flags, body) = match (header.ty, header.channel) {
+            (FrameType::Request, 0) => {
+                assert!(matches!(
+                    serde_json::from_slice(&frame.body)?,
+                    ModuleControlRequest::RouteBind { .. }
+                ));
+                (
+                    control_flags,
+                    serde_json::to_vec(&ModuleControlResponse::RouteBindAck {})?,
+                )
+            }
+            (FrameType::Request, _) => (
+                Flags::new(false, Priority::Interactive, false),
+                b"observed".to_vec(),
+            ),
+            (FrameType::Goodbye, 0) => break,
+            (FrameType::Goodbye, _) => continue,
+            _ => return Err(format!("unexpected route recorder frame: {header:?}").into()),
+        };
+        let mut bytes = header.encode().to_vec();
+        bytes.extend(frame.body);
+        control.notify(Event::RecordedRequest(bytes)).await;
+        let reply = Frame::build_with_version(
+            header.ver,
+            FrameType::Response,
+            flags,
+            header.channel,
+            header.epoch,
+            header.corr,
+            body,
+        )?;
+        write_frame(&mut stream, &reply).await?;
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().collect();
@@ -194,6 +288,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Provider::Class(Mutex::new(HashMap::new())),
         ),
         LEAF => (leaf_manifest(), Provider::Leaf),
+        ROUTE_RECORDER => return record_routes(connection, control).await,
         MODEFLIP => {
             let Reply::ModeFlipConfig {
                 mutating,

@@ -12,6 +12,7 @@ pub(crate) const MODULE_ENV: &str = "CALLOSUM_TEST_PROVIDER_MODULE";
 pub(crate) const CLASS: &str = "class-probe";
 pub(crate) const LEAF: &str = "leaf-probe";
 pub(crate) const MODEFLIP: &str = "modeflip";
+pub(crate) const ROUTE_RECORDER: &str = "route-sample-probe";
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Request {
@@ -28,6 +29,7 @@ pub(crate) enum Event {
     ClassStamp(String),
     LeafOpened,
     LeafCancelled,
+    RecordedRequest(Vec<u8>),
 }
 
 #[derive(Debug, Serialize, Deserialize)]

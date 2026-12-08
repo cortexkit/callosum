@@ -29,6 +29,7 @@ mod federated_scopes;
 mod launch_nonce_readers;
 mod ledger_confirmations;
 mod n1_structural_guards;
+mod provider_route_binds;
 mod qr_pairing;
 mod quota_federation_e2e;
 mod r2_structural_guards;

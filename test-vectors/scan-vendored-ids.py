@@ -109,6 +109,8 @@ SYNTHETIC_SCENARIO_IDS = {
     "boundary",
     "shared",
     "mod:alpha",
+    # Daemon-supervised test provider for the provider-route-binds-v1 samples.
+    "route-sample-probe",
     # Cingulate's config-plan-v1 samples (vendored); their README states
     # every module and project name in them is invented.
     "example-module",

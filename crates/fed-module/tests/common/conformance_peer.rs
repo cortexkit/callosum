@@ -122,6 +122,10 @@ impl ConformancePeer {
         self.try_hello().await.expect("fed hello")
     }
 
+    pub(crate) fn handshake_hash(&self) -> [u8; 32] {
+        self.noise.handshake_hash()
+    }
+
     /// [`Self::hello`], returning a failed exchange instead of panicking. A
     /// server that never answers still panics.
     pub(crate) async fn try_hello(&mut self) -> Result<&NegotiatedSession, HelloError> {
