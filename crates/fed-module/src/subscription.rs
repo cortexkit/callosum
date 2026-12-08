@@ -125,12 +125,11 @@ pub(crate) const MODULE_EVENT_BUFFER: usize = 128;
 /// starts the wait afresh, so a slow phone still receives them all.
 pub(crate) const DRAIN_STALL_LIMIT: Duration = Duration::from_secs(240);
 
-/// The open-rate bucket never holds fewer tokens than this, so a phone that
-/// reopens all of its screens' subscriptions at once (it holds at most nine
-/// per computer) is never throttled by its own reconnect.
+/// Minimum open-rate burst, so a peer can open its initial watches at once.
 pub(crate) const OPEN_RATE_MIN_BURST: u64 = 30;
 /// Tokens returned to the bucket per second: 30 a minute.
 pub(crate) const OPEN_RATE_PER_SECOND: f64 = 0.5;
+const REOPEN_CREDIT_TTL: Duration = Duration::from_secs(60);
 /// Route credits left for anything else on a watch route. A module's window is
 /// the number of requests in flight it accepts on one route, and every held
 /// subscription takes one credit until it ends.
@@ -255,12 +254,20 @@ impl OpenRateBucket {
     }
 }
 
+struct ReopenCredit {
+    module: String,
+    op: String,
+    expires_at: Instant,
+}
+
 #[derive(Default)]
 struct PeerLimits {
     /// Created on the peer's first subscribe. The whole entry is forgotten
     /// once it holds nothing a new entry would not (see
     /// [`PeerLimits::is_idle`]).
     bucket: Option<OpenRateBucket>,
+    /// Oldest first, so expiry and the size cap both discard from the front.
+    reopen_credits: VecDeque<ReopenCredit>,
     /// Pending and open subscriptions across all of the peer's sessions.
     live: u64,
     /// Open watch routes by module. An entry exists from the route's first
@@ -269,13 +276,37 @@ struct PeerLimits {
 }
 
 impl PeerLimits {
-    /// No subscription, no route still open or closing, and a bucket refilled
-    /// to its capacity. Such an entry behaves exactly like a missing one,
-    /// which starts with a full bucket on the peer's next subscribe, so
-    /// forgetting it resets none of the peer's limits.
-    fn is_idle(&self, now: Instant) -> bool {
+    fn expire_reopen_credits(&mut self, now: Instant) {
+        while self
+            .reopen_credits
+            .front()
+            .is_some_and(|credit| credit.expires_at <= now)
+        {
+            self.reopen_credits.pop_front();
+        }
+    }
+
+    fn take_reopen_credit(&mut self, module: &str, op: &str, now: Instant) -> bool {
+        self.expire_reopen_credits(now);
+        if let Some(index) = self
+            .reopen_credits
+            .iter()
+            .position(|credit| credit.module == module && credit.op == op)
+        {
+            self.reopen_credits.remove(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// A peer with no watches, routes or credits and a full bucket behaves
+    /// like a missing entry. Forgetting it resets none of its limits.
+    fn is_idle(&mut self, now: Instant) -> bool {
+        self.expire_reopen_credits(now);
         self.live == 0
             && self.routes.is_empty()
+            && self.reopen_credits.is_empty()
             && self
                 .bucket
                 .as_ref()
@@ -308,31 +339,64 @@ impl SubscriptionLimits {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Take one open-rate token for this peer. Every subscribe from a verified
-    /// peer takes one, whether or not it is admitted.
-    fn take_token(&self, peer_fp: &str, max_subscriptions: u64, now: Instant) -> bool {
-        let burst = open_rate_burst(max_subscriptions);
-        let mut peers = self.lock();
+    fn peer_entry<'a>(
+        peers: &'a mut HashMap<String, PeerLimits>,
+        peer_fp: &str,
+        now: Instant,
+    ) -> &'a mut PeerLimits {
         if !peers.contains_key(peer_fp) {
             // A new entry is the only way the map grows, so forgetting idle
-            // peers here bounds it by the peers that still hold a
-            // subscription, a route or a partly spent bucket, rather than by
-            // every peer ever seen.
+            // peers here leaves only the peers whose limits still have state.
             peers.retain(|_, peer| !peer.is_idle(now));
         }
-        peers
-            .entry(peer_fp.to_string())
-            .or_default()
-            .bucket
-            .get_or_insert_with(|| OpenRateBucket::full(burst, now))
-            .take(burst, now)
+        peers.entry(peer_fp.to_string()).or_default()
     }
 
-    /// Take every open-rate token this peer has right now, as a burst of
-    /// subscribes would.
+    /// Take a matching reopen credit or one token, even if a later check refuses the subscribe.
+    fn take_open_budget(
+        &self,
+        peer_fp: &str,
+        module: &str,
+        op: &str,
+        max_subscriptions: u64,
+        now: Instant,
+    ) -> bool {
+        let mut peers = self.lock();
+        let peer = Self::peer_entry(&mut peers, peer_fp, now);
+        let burst = open_rate_burst(max_subscriptions);
+        peer.take_reopen_credit(module, op, now)
+            || peer
+                .bucket
+                .get_or_insert_with(|| OpenRateBucket::full(burst, now))
+                .take(burst, now)
+    }
+
+    fn record_reopen_credit(&self, peer_fp: &str, module: &str, op: &str, max_subscriptions: u64) {
+        let mut peers = self.lock();
+        let now = Instant::now();
+        let peer = Self::peer_entry(&mut peers, peer_fp, now);
+        peer.expire_reopen_credits(now);
+        // Only a watch that opened and was lost with its session earns a credit.
+        // A reconnect can replace those watches one for one, but every open
+        // still needs a live slot and every subscribe without a match costs a token.
+        peer.reopen_credits.push_back(ReopenCredit {
+            module: module.to_string(),
+            op: op.to_string(),
+            expires_at: now + REOPEN_CREDIT_TTL,
+        });
+        while peer.reopen_credits.len() as u64 > max_subscriptions {
+            peer.reopen_credits.pop_front();
+        }
+    }
+
+    /// Empty the token bucket without spending any reopen credits.
     #[cfg(test)]
     pub(crate) fn empty_bucket_for_test(&self, peer_fp: &str, max_subscriptions: u64) {
-        while self.take_token(peer_fp, max_subscriptions, Instant::now()) {}
+        let mut peers = self.lock();
+        let now = Instant::now();
+        let mut bucket = OpenRateBucket::full(open_rate_burst(max_subscriptions), now);
+        bucket.tokens = 0.0;
+        Self::peer_entry(&mut peers, peer_fp, now).bucket = Some(bucket);
     }
 
     /// Count one more subscription for this peer and its (peer, module) watch
@@ -1455,8 +1519,8 @@ impl SubscriptionRelay {
     /// 9. the module is not serial (`fed_not_exposed`);
     /// 10. a non-empty body is one strict-JSON value (`fed_bad_call`); an empty
     ///     body is valid;
-    /// 11. a token was available and the peer and route are under their caps
-    ///     (`fed_subscription_limit`).
+    /// 11. a matching reopen credit or open-rate token was available and the
+    ///     peer and route are under their caps (`fed_subscription_limit`).
     ///
     /// Check 12, delivering the request to the module
     /// (`fed_target_unavailable`), happens in
@@ -1467,15 +1531,19 @@ impl SubscriptionRelay {
             return Err(FED_NOT_EXPOSED);
         }
         // Taken now, so a subscribe refused by a later check still costs a
-        // token; whether one was there is answered at the limits check.
+        // credit or token; availability is checked at the limits check.
         // The session's own peer settings are the right source for the cap:
         // its hello announced this value, and a profile reload that changes
         // it is not applied to a running daemon (it reports the profile as
         // needing a restart), so no newer value exists to read.
         let max_subscriptions = self.peer.max_subscriptions;
-        let has_token = self
-            .limits
-            .take_token(&self.peer_fp, max_subscriptions, Instant::now());
+        let has_open_budget = self.limits.take_open_budget(
+            &self.peer_fp,
+            module,
+            op,
+            max_subscriptions,
+            Instant::now(),
+        );
         if !self.authority.serving_gate_open() || self.drain.is_draining() {
             return Err(FED_TARGET_UNAVAILABLE);
         }
@@ -1625,7 +1693,7 @@ impl SubscriptionRelay {
                 return Err("fed_bad_request");
             }
         }
-        if !has_token {
+        if !has_open_budget {
             return Err(FED_SUBSCRIPTION_LIMIT);
         }
         let slot = self
@@ -2001,7 +2069,7 @@ impl SubscriptionRelay {
             reason.to_string()
         };
         let reason = reason.as_str();
-        served.count_ended(reason);
+        self.record_end(served, reason);
         let body = if reason == END_MODULE_ERROR {
             served
                 .module_error
@@ -2073,7 +2141,7 @@ impl SubscriptionRelay {
         let events: Vec<AuditEvent> = ended
             .iter()
             .map(|served| {
-                served.count_ended(reason);
+                self.record_end(served, reason);
                 self.ended_event(served, reason, &[])
             })
             .collect();
@@ -2081,6 +2149,18 @@ impl SubscriptionRelay {
         for served in &ended {
             self.announce_end(served, reason, Vec::new()).await;
         }
+    }
+
+    fn record_end(&self, served: &ServedSubscription, reason: &str) {
+        if reason == END_SESSION_CLOSED {
+            self.limits.record_reopen_credit(
+                &self.peer_fp,
+                &served.module,
+                &served.op,
+                self.peer.max_subscriptions,
+            );
+        }
+        served.count_ended(reason);
     }
 
     /// The `subscription_ended` row for `served`. As for a call's module
@@ -3381,6 +3461,15 @@ mod tests {
             self.peer.public_key.fingerprint()
         }
 
+        fn reconnect(&self) -> Self {
+            Self::session(
+                Arc::clone(&self.peer),
+                Arc::clone(&self.limits),
+                Arc::clone(&self.authority),
+                self.catalog.borrow().clone(),
+            )
+        }
+
         async fn subscribe_to(&self, id: u64, module: &str, op: &str, body: &[u8]) {
             self.relay
                 .on_subscribe(id, module.to_string(), op.to_string(), body.to_vec())
@@ -4072,6 +4161,163 @@ mod tests {
         reconnected.expect_refused(1, FED_SUBSCRIPTION_LIMIT).await;
         assert!(reconnected.routes.requests().is_empty());
         reconnected.cleanup();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reopen_thirteen_watches_across_three_quick_reconnects() {
+        let mut fixture = Fixture::new(13);
+        for session in 0..4 {
+            for id in 0..13 {
+                fixture.subscribe(id).await;
+                fixture.expect_open(id).await;
+            }
+            assert_eq!(fixture.limits.live(&fixture.fp()), 13);
+
+            // There are still tokens for a new subscribe, but the live cap holds.
+            fixture.subscribe(13).await;
+            fixture.expect_refused(13, FED_SUBSCRIPTION_LIMIT).await;
+            assert_eq!(fixture.routes.requests().len(), 13);
+
+            fixture.relay.close_session().await;
+            assert_eq!(fixture.limits.live(&fixture.fp()), 0);
+            if session < 3 {
+                let next = fixture.reconnect();
+                fixture.cleanup();
+                fixture = next;
+            }
+        }
+        fixture.cleanup();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reopen_credits_are_granted_for_session_closed_but_not_unsubscribed() {
+        let mut first = Fixture::new(2);
+        for id in 0..2 {
+            first.subscribe(id).await;
+            first.expect_open(id).await;
+        }
+        first.relay.on_unsubscribe(0).await;
+        first.expect_end(0, END_UNSUBSCRIBED).await;
+        first.relay.close_session().await;
+        first.limits.empty_bucket_for_test(&first.fp(), 2);
+
+        let mut next = first.reconnect();
+        first.cleanup();
+        next.subscribe(0).await;
+        next.expect_open(0).await;
+        next.subscribe(1).await;
+        next.expect_refused(1, FED_SUBSCRIPTION_LIMIT).await;
+        assert_eq!(next.routes.requests().len(), 1);
+        next.cleanup();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reopen_credits_survive_idle_sweep_until_sixty_seconds() {
+        let mut first = Fixture::new(2);
+        for id in 0..2 {
+            first.subscribe(id).await;
+            first.expect_open(id).await;
+        }
+        first.relay.close_session().await;
+        first.routes.wait_closes(1).await;
+        assert!(!first.limits.route_open(&first.fp(), MODULE));
+
+        // The bucket refills in four seconds. A new peer then sweeps idle entries.
+        tokio::time::advance(Duration::from_secs(4)).await;
+        first.limits.empty_bucket_for_test("another peer", 2);
+        assert_eq!(first.limits.tracked_peers(), 2);
+        tokio::time::advance(Duration::from_secs(55)).await;
+        first.limits.empty_bucket_for_test(&first.fp(), 2);
+
+        let mut next = first.reconnect();
+        first.cleanup();
+        next.subscribe(0).await;
+        next.expect_open(0).await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        next.subscribe(1).await;
+        next.expect_refused(1, FED_SUBSCRIPTION_LIMIT).await;
+        assert_eq!(next.routes.requests().len(), 1);
+        next.cleanup();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reopen_credits_keep_only_the_newest_up_to_the_peer_cap() {
+        const METER: &str = "meter";
+        let expose = vec![operation(MODULE, WATCH), operation(METER, WATCH)];
+        let mut first = Fixture::session(
+            peer(&expose, 2),
+            SubscriptionLimits::new(),
+            ScriptedAuthority::verified(expose),
+            catalog(
+                [MODULE, METER]
+                    .into_iter()
+                    .map(|name| {
+                        module(
+                            name,
+                            &[(WATCH, Some("watch"))],
+                            WireConcurrency::ModuleManaged,
+                        )
+                    })
+                    .collect(),
+            ),
+        );
+        for id in 0..2 {
+            first.subscribe(id).await;
+            first.expect_open(id).await;
+        }
+        first.relay.close_session().await;
+
+        let mut next = first.reconnect();
+        first.cleanup();
+        for id in 0..2 {
+            next.subscribe_to(id, METER, WATCH, BODY).await;
+            next.expect_open(id).await;
+        }
+        next.relay.close_session().await;
+        next.limits.empty_bucket_for_test(&next.fp(), 2);
+
+        let mut last = next.reconnect();
+        next.cleanup();
+        last.subscribe(0).await;
+        last.expect_refused_undispatched(0, FED_SUBSCRIPTION_LIMIT)
+            .await;
+        for id in 1..=2 {
+            last.subscribe_to(id, METER, WATCH, BODY).await;
+            last.expect_open(id).await;
+        }
+        last.cleanup();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reopen_credit_does_not_spare_a_new_watch_from_the_bucket() {
+        const OTHER: &str = "usage.get";
+        let mut first = Fixture::new(2);
+        first.catalog.send_replace(catalog(vec![module(
+            MODULE,
+            &[(WATCH, Some("watch")), (OTHER, Some("watch"))],
+            WireConcurrency::ModuleManaged,
+        )]));
+        first.subscribe(0).await;
+        first.expect_open(0).await;
+        first.relay.close_session().await;
+
+        let mut next = first.reconnect();
+        first.cleanup();
+        next.routes.refuse();
+        // The first watch spent one token. A different op must spend the other 29.
+        for id in 0..29 {
+            next.subscribe_to(id, MODULE, OTHER, BODY).await;
+            next.expect_refused(id, FED_TARGET_UNAVAILABLE).await;
+        }
+        next.subscribe_to(29, MODULE, OTHER, BODY).await;
+        next.expect_refused(29, FED_SUBSCRIPTION_LIMIT).await;
+        assert_eq!(next.routes.requests().len(), 29);
+
+        let mut last = next.reconnect();
+        next.cleanup();
+        last.subscribe(0).await;
+        last.expect_open(0).await;
+        last.cleanup();
     }
 
     // Admission check 11: the module's own refusal is not relayed.

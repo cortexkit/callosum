@@ -9,12 +9,12 @@ fn idle_peers_with_refilled_buckets_are_forgotten() {
     let limits = SubscriptionLimits::new();
     let start = Instant::now();
     for peer in 0..PEERS {
-        assert!(limits.take_token(&format!("peer-{peer}"), 16, start));
+        assert!(limits.take_open_budget(&format!("peer-{peer}"), MODULE, WATCH, 16, start));
     }
     assert_eq!(limits.tracked_peers(), PEERS);
     // One token refills in two seconds, so every bucket is full again.
     let later = start + Duration::from_secs(3);
-    assert!(limits.take_token("newcomer", 16, later));
+    assert!(limits.take_open_budget("newcomer", MODULE, WATCH, 16, later));
     assert_eq!(
         limits.tracked_peers(),
         1,
@@ -28,11 +28,11 @@ fn idle_peers_with_refilled_buckets_are_forgotten() {
 fn a_peer_with_a_spent_bucket_is_not_forgotten() {
     let limits = SubscriptionLimits::new();
     let now = Instant::now();
-    while limits.take_token("spender", 16, now) {}
-    assert!(limits.take_token("newcomer", 16, now));
+    while limits.take_open_budget("spender", MODULE, WATCH, 16, now) {}
+    assert!(limits.take_open_budget("newcomer", MODULE, WATCH, 16, now));
     assert_eq!(limits.tracked_peers(), 2);
     assert!(
-        !limits.take_token("spender", 16, now),
+        !limits.take_open_budget("spender", MODULE, WATCH, 16, now),
         "a newcomer must not refill another peer's bucket"
     );
 }
@@ -44,11 +44,17 @@ fn a_peer_with_a_live_subscription_is_not_forgotten() {
     let limits = SubscriptionLimits::new();
     let routes: Arc<dyn WatchRoutes> = test_support::ScriptedRoutes::new();
     let start = Instant::now();
-    assert!(limits.take_token("holder", 16, start));
+    assert!(limits.take_open_budget("holder", MODULE, WATCH, 16, start));
     let slot = limits
         .reserve("holder", MODULE, 16, 16, &routes)
         .expect("under the caps");
-    assert!(limits.take_token("newcomer", 16, start + Duration::from_secs(3)));
+    assert!(limits.take_open_budget(
+        "newcomer",
+        MODULE,
+        WATCH,
+        16,
+        start + Duration::from_secs(3)
+    ));
     assert_eq!(limits.live("holder"), 1);
     assert!(limits.route_open("holder", MODULE));
     drop(slot);

@@ -1717,7 +1717,7 @@ The serving side pins a daemon-backed watch open to the same catalog entry it ch
 | 8 | `op` is a watch operation (§7.1) | `fed_not_exposed` |
 | 9 | the module's management concurrency is not `serial` (one held watch would take a serial module's only route credit) | `fed_not_exposed` |
 | 10 | the body is valid (above) | `fed_bad_call` |
-| 11 | the open-rate bucket had a token, the peer is under `max_subscriptions`, and the module's watch route is under its cap (Limits, below) | `fed_subscription_limit` |
+| 11 | a matching reopen credit or open-rate token was available, the peer is under `max_subscriptions`, and the module's watch route is under its cap (Limits, below) | `fed_subscription_limit` |
 | 12 | the watch route opens and the subscribe request is delivered to the module | `fed_target_unavailable` |
 
 - `subscription_refused` carries only a code, never a body or message; a check-12 failure's cause is not relayed either.
@@ -1728,7 +1728,7 @@ The serving side pins a daemon-backed watch open to the same catalog entry it ch
 
 **Limits.** All three limits are kept per peer static key, across all of the peer's concurrent sessions (§3.5 allows two), and for the life of the serving process, so a reconnect resets none of them. Pending subscriptions (admitted, not yet `open`) count.
 - **`max_subscriptions`** (§6, §13; default 16, range 1–64): the most live subscriptions the peer may hold. It is separate from `max_in_flight`, so held subscriptions never take capacity from calls.
-- **Open rate:** a token bucket holding max(30, `max_subscriptions`) tokens that refills at 0.5 tokens per second (30 a minute). Every `subscribe` from a verified peer takes one token, whether or not it is admitted. The burst is never below `max_subscriptions`, so an origin that reopens all its subscriptions at once after a reconnect is never throttled by that.
+- **Open rate:** a token bucket holding max(30, `max_subscriptions`) tokens that refills at 0.5 tokens per second (30 a minute). Each watch ended as `session_closed` gives the peer one credit for the same module and operation, valid for 60 seconds. Other end reasons give no credit. The peer keeps at most `max_subscriptions` credits, dropping the oldest first. A `subscribe` from a verified peer uses a matching credit if available and takes a token otherwise, even if a later check refuses it. Credits do not bypass admission checks or live caps.
 - **Watch route cap.** Watches use a dedicated loopback route per (peer, module), never the route that peer's forwarded calls use (§8.4), so held watches can't take the route credits calls need. It carries the same `fed-<class>:<fingerprint>` harness stamp, and its bind-identity session is the peer's configured session with `#fed-watch` appended. Every held subscription takes one credit of the module's flow-control window: 1 for `serial`, 32 for `module_managed` and 1024 for `stateless_parallel`, by the module's management-surface concurrency (absent counts as `serial`). A route holds at most min(`max_subscriptions`, window − 4) live subscriptions, and at most 24 for a `module_managed` module, the watch lane the local daemon client keeps on such a route. So a `module_managed` module tops out at 24 at the largest `max_subscriptions`, and a `stateless_parallel` one at simply `max_subscriptions`. A subscription over the cap is refused `fed_subscription_limit` before anything is sent to the module. The route opens with the first admitted subscription and closes when its last one ends.
 
 When a module's watch route goes idle, the serving side closes each bind identity and scope used across the peer's sessions, regardless of which session released the last slot.
@@ -2056,7 +2056,7 @@ and claim scopes share the same limits, eviction, and carrier rules (§8.11).
 | session rekey | 2^32 sent msgs per side or 24 h age | message trigger: either side (responder signals `fed_rekey_needed`); age trigger: dialer only |
 | rotation drain deadline from trigger | `ledger_dispatch_max_ms + DRAIN_SETTLE_BUDGET_MS` (1 s) | both (§3.5) |
 | live subscriptions per peer | 16, range 1–64, profile setting, announced in hello; pending ones count | serving (§8.9) |
-| subscription open rate per peer | bucket of max(30, `max_subscriptions`) tokens, refilling 0.5/s; one token per `subscribe` | serving (§8.9) |
+| subscription open rate per peer | bucket of max(30, `max_subscriptions`) tokens, refilling 0.5/s; one token per `subscribe` without a matching reopen credit | serving (§8.9) |
 | live subscriptions per (peer, module) watch route | min(`max_subscriptions`, window − 4), and at most 24 for `module_managed`; `serial` modules refused | serving (§8.9) |
 | relay queue per subscription | 32 notices or 256 KiB; overflow ends it `lagged` | serving (§8.9) |
 | notice frames waiting to be written per session | 8, written only when no other frame waits | serving (§8.9) |
