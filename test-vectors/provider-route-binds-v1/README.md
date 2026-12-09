@@ -11,12 +11,13 @@ The SUBC frame headers and the provider's replies are not included.
 | `phone_production` | Paired phone with a verified release-build assertion | `fed-phone:` identity and `peer_build: "production"` |
 | `phone_no_proof` | The same paired phone, on a new session with no assertion | `fed-phone:` identity and no `peer_build` |
 | `computer` | Paired computer | `fed-computer:` identity and no `peer_build` |
+| `app` | Paired desktop app | `fed-app:` identity, `peer_class: "app"` and no `peer_build` |
 
 The provider opts into `scope-federated/v1` and `peer-build/v1`. Connected
 Devices sends `identity.build_class` on its route open. The daemon does not pass
 that field through: it delivers the verified phone claim to a provider only as
 top-level `peer_build`, and only if the provider declares `peer-build/v1`.
-All three calls use a profile grant, so forwarding does not itself require a
+All calls use a profile grant, so forwarding does not itself require a
 release build. The generated examples are not an admission policy.
 
 The harness uses synthetic peers, keys, and names. It seeds the phone's roster
@@ -32,7 +33,7 @@ including key order and whitespace, is retained. The call body is unchanged.
   bind's one-based index within the case. `scope.scope_epoch` is unchanged.
 - `identity.harness` and `scope.attributes.federated.peer_fingerprint`: only
   the ephemeral fingerprint is replaced, with the same synthetic fingerprint
-  in both phone cases and a different one for the computer.
+  in both phone cases and distinct ones for the computer and desktop app.
 - `scope.attributes.federated.pairing_id`: only the serving incarnation is
   replaced, with `00000000-0000-4000-8000-000000000001`. The pairing counter is
   unchanged.

@@ -242,11 +242,13 @@ fn validate_capture(
     let class = match expected.peer_class {
         FederatedPeerClass::Phone => "phone",
         FederatedPeerClass::Computer => "computer",
+        FederatedPeerClass::App => "app",
         ref other => panic!("unexpected fixture class: {other:?}"),
     };
     for (frame, bind) in capture.binds.iter().zip(decoded) {
         let raw: Value = serde_json::from_slice(&frame.body).unwrap();
         assert_eq!(raw["op"], "route.bind");
+        assert_eq!(raw["scope"]["attributes"]["federated"]["peer_class"], class);
         assert!(raw["identity"].get("build_class").is_none());
         if production {
             assert_eq!(raw["peer_build"], "production");
@@ -315,6 +317,7 @@ fn normalize_bind(frame: &Frame, bind: &RouteBindRequest, number: usize) -> Stri
     let synthetic_key = match facts.peer_class {
         FederatedPeerClass::Phone => 11,
         FederatedPeerClass::Computer => 22,
+        FederatedPeerClass::App => 33,
         ref other => panic!("unexpected fixture class: {other:?}"),
     };
     let mut secret = [synthetic_key; 65];
@@ -366,11 +369,11 @@ fn normalization_keeps_every_byte_outside_the_selected_value() {
 async fn provider_route_bind_vectors() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let provider = ProviderLink::start(ROUTE_RECORDER, Driver::RouteRecorder(tx)).await;
-    let (rig, computers) = start_rig(
+    let (rig, peers) = start_rig(
         vec![json!({"module":ROUTE_RECORDER,"tool":"stamp"})],
         json!({}),
         json!({}),
-        &["sample-computer"],
+        &["sample-computer", "sample-app"],
         RigExtensions {
             modules: json!({(ROUTE_RECORDER):provider.module_config()}),
             ..Default::default()
@@ -383,15 +386,20 @@ async fn provider_route_bind_vectors() {
     wait_pinned(&daemon.connection_file, ROUTE_RECORDER, None, WAIT).await;
     let store = locate_store(&daemon.rig.join("data")).expect("rig roster store");
     let phone = DeviceKeypair::load(&rig.peer_key).unwrap().public();
-    let computer = &computers[0];
+    let [computer, app] = peers.as_slice() else {
+        panic!("expected a computer and an app peer");
+    };
     let computer_public = DeviceKeypair::load(&computer.key).unwrap().public();
+    let app_public = DeviceKeypair::load(&app.key).unwrap().public();
     let (scope_observer, observer) = observer_at(&daemon.connection_file).await;
     let phone_ref = scope_ref_for(phone, &store);
     let computer_ref = scope_ref_for(computer_public, &store);
-    // Wait for both baseline scopes before editing the roster so each class
+    let app_ref = scope_ref_for(app_public, &store);
+    // Wait for the baseline scopes before editing the roster so each class
     // transition advances its scope epoch the same way on every run.
     wait_scope(&scope_observer, &phone_ref, |_| true).await;
     wait_scope(&scope_observer, &computer_ref, |_| true).await;
+    wait_scope(&scope_observer, &app_ref, |_| true).await;
     crate::common::seed_roster_class(&store, phone, Some("phone"), None);
     let signing_key = seed_phone_key(&store, phone);
     crate::common::seed_roster_class(
@@ -400,6 +408,7 @@ async fn provider_route_bind_vectors() {
         Some("computer"),
         Some("0123456789abcdef0123456789abcdef"),
     );
+    crate::common::seed_roster_class(&store, app_public, Some("app"), None);
     let class_is = |class| {
         move |scope: &ScopeStamp| {
             scope
@@ -421,6 +430,7 @@ async fn provider_route_bind_vectors() {
         class_is(FederatedPeerClass::Computer),
     )
     .await;
+    let app_scope = wait_scope(&scope_observer, &app_ref, class_is(FederatedPeerClass::App)).await;
     observer.abort();
 
     let mut cases = String::from("{\"cases\":[");
@@ -433,6 +443,7 @@ async fn provider_route_bind_vectors() {
         ),
         ("phone_no_proof", &rig.peer_key, &phone_scope, None),
         ("computer", &computer.key, &computer_scope, None),
+        ("app", &app.key, &app_scope, None),
     ]
     .into_iter()
     .enumerate()
