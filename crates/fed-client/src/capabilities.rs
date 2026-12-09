@@ -8,8 +8,10 @@ use serde::Serialize;
 
 use crate::{control::ControlError, renewal::TerminalReason};
 
+// The route tests run a raw local HTTP stub, so they live with the other
+// stub-server tests in the test-only directory the network-write scan skips.
 #[cfg(test)]
-#[path = "capabilities_tests.rs"]
+#[path = "exactly_once_tests/capabilities_route_tests.rs"]
 pub(crate) mod tests;
 
 /// Why a capabilities replacement did not succeed.
