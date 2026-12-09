@@ -1,7 +1,10 @@
 use super::*;
-use crate::work::Work;
+use crate::{
+    account_deletion::ACCOUNT_DELETION_CAPABILITY, capabilities::update_device_capabilities,
+    work::Work,
+};
 use fed_core::rdv::lower_pubkey_initiates;
-use fed_core::rdv::message::CandidateKind;
+use fed_core::rdv::message::{CandidateKind, MAX_REGISTRY_CAPABILITIES};
 use fed_core::time::now_ms as unix_now_ms;
 
 /// One consistent snapshot of the bearer and its account signing pin.
@@ -116,8 +119,9 @@ pub trait ControlHooks: Send + Sync {
     ) {
     }
 
-    /// Enable delivery of deletion notices to [`Self::notice`]. The app must
-    /// also advertise `account-deletion-v1` through the capabilities route.
+    /// Enable delivery of deletion notices to [`Self::notice`]. The engine
+    /// also advertises `account-deletion-v1` if it is missing from this device's
+    /// signed capability list.
     fn account_deletion_notices(&self) -> bool {
         false
     }
@@ -1200,20 +1204,27 @@ where
                 payload,
             )
             .await?;
-            if let Some(capabilities) = self_row_capabilities.filter(|_| context.serving) {
-                // The signed row shows the service's current capabilities,
-                // which may differ from what the host requested.
-                tracing::info!(target: "rdv-control",
-                    "rendezvous lists this device's capabilities: {capabilities:?}"
-                );
+            if let Some(capabilities) = self_row_capabilities {
+                if context.serving {
+                    // The signed row shows the service's current capabilities,
+                    // which may differ from what the host requested.
+                    tracing::info!(target: "rdv-control",
+                        "rendezvous lists this device's capabilities: {capabilities:?}"
+                    );
+                }
                 if !state.capability_update_checked {
                     state.capability_update_checked = true;
-                    context.client.host.self_capabilities(
-                        &capabilities,
-                        context.client.config,
-                        &context.credential.device_token,
-                        context.client.shutdown,
-                    );
+                    if context.serving {
+                        context.client.host.self_capabilities(
+                            &capabilities,
+                            context.client.config,
+                            &context.credential.device_token,
+                            context.client.shutdown,
+                        );
+                    }
+                    if context.client.host.account_deletion_notices() {
+                        advertise_account_deletion(&context, capabilities);
+                    }
                 }
             }
             if is_snapshot {
@@ -1352,6 +1363,45 @@ where
     }
     Ok(())
 }
+
+fn advertise_account_deletion<H: ControlHooks>(
+    context: &ControlSessionContext<'_, '_, H>,
+    mut capabilities: Vec<String>,
+) {
+    // The signed row has already passed registry validation, including sort order.
+    let Err(position) =
+        capabilities.binary_search_by(|token| token.as_str().cmp(ACCOUNT_DELETION_CAPABILITY))
+    else {
+        return;
+    };
+    if capabilities.len() == MAX_REGISTRY_CAPABILITIES {
+        tracing::warn!(target: "rdv-control",
+            "cannot advertise account-deletion-v1: adding the token would exceed the rendezvous capability limit"
+        );
+        return;
+    }
+    capabilities.insert(position, ACCOUNT_DELETION_CAPABILITY.to_owned());
+
+    let config = context.client.config.clone();
+    let device_token = context.credential.device_token.clone();
+    let shutdown = context.client.shutdown.clone();
+    // The bounded HTTP request is independent of the control socket and must
+    // not keep operating with the device bearer after shutdown.
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => {}
+            result = update_device_capabilities(&config, &device_token, &capabilities) => {
+                if let Err(error) = result {
+                    tracing::warn!(target: "rdv-control",
+                        "could not advertise account-deletion-v1: {error}; will retry on the next control connection"
+                    );
+                }
+            }
+        }
+    });
+}
+
 pub fn registry_self_row_capabilities(
     rows: &[RegistryRow],
     local_pubkey: PublicKey,

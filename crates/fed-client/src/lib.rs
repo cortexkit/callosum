@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod account_deletion;
+pub mod capabilities;
 pub mod control;
 mod coordinator;
 /// Shared dial and hello mechanisms for hosts that own their session driver.

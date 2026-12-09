@@ -32,6 +32,9 @@ const PIPE_TOKEN_BODY_LEN: usize = 92;
 const PIPE_TOKEN_TOTAL_LEN: usize = PIPE_TOKEN_BODY_LEN + 32;
 /// Maximum number of devices in a registry snapshot.
 pub const MAX_REGISTRY_DEVICES: usize = 50;
+
+/// Maximum number of capability tokens in a registry row or replacement list.
+pub const MAX_REGISTRY_CAPABILITIES: usize = 8;
 /// A live developer computer held 14 non-loopback addresses, including six public
 /// IPv6 addresses on one interface during prefix rotation (three old addresses
 /// were deprecated). Sixteen leaves ordinary hosts headroom while keeping each
@@ -284,28 +287,7 @@ impl RegistryRow {
                     .into(),
             ));
         }
-        if self.capabilities.len() > 8 {
-            return Err(MessageError::Validation(
-                "registry row capabilities allows at most 8 tokens".into(),
-            ));
-        }
-        for token in &self.capabilities {
-            if !(1..=32).contains(&token.len())
-                || !token.as_bytes()[0].is_ascii_lowercase()
-                || !token
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            {
-                return Err(MessageError::Validation(
-                    "registry row capability token must match ^[a-z][a-z0-9-]{0,31}$".into(),
-                ));
-            }
-        }
-        if self.capabilities.windows(2).any(|pair| pair[0] >= pair[1]) {
-            return Err(MessageError::Validation(
-                "registry row capabilities must be sorted and unique".into(),
-            ));
-        }
+        validate_capabilities(&self.capabilities)?;
         if let Some(generation) = &self.supersession_generation {
             // Cannot fail on decoded input: `deserialize_optional_u64_decimal`
             // already refused, while decoding, any value that does not fit a
@@ -1231,6 +1213,33 @@ fn validate_registry_capability_shapes(value: &Value) -> Result<(), MessageError
     Ok(())
 }
 
+/// Validate a capabilities list in a registry row or capabilities update (rdv-wire §5.2).
+pub fn validate_capabilities(capabilities: &[String]) -> Result<(), MessageError> {
+    if capabilities.len() > MAX_REGISTRY_CAPABILITIES {
+        return Err(MessageError::Validation(format!(
+            "registry row capabilities allows at most {MAX_REGISTRY_CAPABILITIES} tokens"
+        )));
+    }
+    for token in capabilities {
+        if !(1..=32).contains(&token.len())
+            || !token.as_bytes()[0].is_ascii_lowercase()
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(MessageError::Validation(
+                "registry row capability token must match ^[a-z][a-z0-9-]{0,31}$".into(),
+            ));
+        }
+    }
+    if capabilities.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err(MessageError::Validation(
+            "registry row capabilities must be sorted and unique".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn deserialize_optional_u64_decimal<'de, D>(
     deserializer: D,
 ) -> Result<Option<DecimalString>, D::Error>
@@ -1978,6 +1987,27 @@ mod tests {
     #[test]
     fn registry_capabilities_accept_unknown_well_formed() {
         check_capability_case("unknown-well-formed");
+    }
+
+    #[test]
+    fn validate_capabilities_matches_registry_rules() {
+        for case in capability_cases() {
+            let Some(capabilities) = case
+                .capabilities
+                .and_then(|value| serde_json::from_value::<Vec<String>>(value).ok())
+            else {
+                continue;
+            };
+            let expected = case.validation_message.map_or(Ok(()), |message| {
+                Err(MessageError::Validation(message.into()))
+            });
+            assert_eq!(
+                validate_capabilities(&capabilities),
+                expected,
+                "{}",
+                case.name
+            );
+        }
     }
 
     /// One generated vector line per case, after checking each case through

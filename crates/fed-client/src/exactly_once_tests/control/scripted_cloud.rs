@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cortexkit_fed_client::control::{
     account_binding_for_pin, relay_control_channel, ControlClient, ControlCredential,
-    ControlCredentials, ControlError, RegistryMirror, RegistryStore, RegistryUpdate,
+    ControlCredentials, ControlError, ControlHooks, RegistryMirror, RegistryStore, RegistryUpdate,
     RegistryUpdateView, RelayControlError,
 };
 use cortexkit_fed_client::{
@@ -41,6 +41,9 @@ use tokio_util::sync::CancellationToken;
 mod lifecycle {
     include!("lifecycle_tests.rs");
 }
+
+#[path = "account_deletion_capabilities_tests.rs"]
+mod account_deletion_capabilities;
 
 const ACCOUNT: &str = "scripted-account";
 
@@ -428,11 +431,11 @@ impl CloudScript {
         }
     }
 
-    pub(super) fn client<'a>(
+    pub(super) fn client<'a, H: ControlHooks>(
         &'a self,
-        mirror: &'a RegistryMirror<MemoryStore>,
+        hooks: &'a H,
         stop: &'a CancellationToken,
-    ) -> ControlClient<'a, RegistryMirror<MemoryStore>> {
+    ) -> ControlClient<'a, H> {
         let body = URL_SAFE_NO_PAD.encode(
             serde_json::to_vec(&serde_json::json!({
                 "account_id": ACCOUNT, "x25519_pubkey_hex": self.identity.public().to_hex(),
@@ -448,7 +451,7 @@ impl CloudScript {
                 format!("{body}.signature"),
                 self.account_key.pin(),
             )),
-            mirror,
+            hooks,
             stop,
         )
     }
