@@ -60,7 +60,8 @@ pub const CONSUMED_SERVICES: &[&str] = &["claustrum"];
 /// ask a vault which computer holds the account's secrets (`secret.home`), and
 /// post a signed approval when a bot's GitHub App gains a repository
 /// (`manifest.approve`) or when a module asks for access to a vault item
-/// (`access.approve`).
+/// (`access.approve`), and seal the vault's recovery passkey file after the
+/// person approves its card (`recovery.passkey_seal_phone`).
 pub const PHONE_VAULT_OPERATIONS: &[&str] = &[
     "secret.home",
     "secret.phone_keys_register",
@@ -72,6 +73,7 @@ pub const PHONE_VAULT_OPERATIONS: &[&str] = &[
     "secret.revoke_grant",
     "manifest.approve",
     "access.approve",
+    "recovery.passkey_seal_phone",
 ];
 
 fn exposable_module(module: &str) -> bool {
@@ -1944,7 +1946,7 @@ impl Error for ProfileError {}
 #[cfg(test)]
 mod tests {
     #[test]
-    fn phone_vault_operations_are_exactly_the_ten_management_names() {
+    fn phone_vault_operations_are_exactly_the_eleven_management_names() {
         assert_eq!(
             PHONE_VAULT_OPERATIONS,
             &[
@@ -1958,12 +1960,13 @@ mod tests {
                 "secret.revoke_grant",
                 "manifest.approve",
                 "access.approve",
+                "recovery.passkey_seal_phone",
             ]
         );
     }
 
     #[test]
-    fn phone_vault_profile_allows_the_ten_without_computer_authority() {
+    fn phone_vault_profile_allows_the_eleven_without_computer_authority() {
         let mut doc: serde_json::Value =
             serde_json::from_str(&minimal_profile_json(&peer_key_hex())).unwrap();
         for operation in PHONE_VAULT_OPERATIONS {

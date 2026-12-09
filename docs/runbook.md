@@ -229,14 +229,15 @@ no access does not. You can assign a group to an unverified device without
 approval; that assignment grants nothing until pairing. `ck callosum expose
 show` lists each device with its exposed tools and operations.
 
-Consumed services stay unexposable, with one exception: ten `claustrum`
+Consumed services stay unexposable, with one exception: eleven `claustrum`
 management operations, `secret.home`, `secret.phone_keys_register`,
 `secret.deposit_keys`, `secret.deposit`, `secret.approve`, `secret.list`,
-`secret.delete`, `secret.revoke_grant`, `manifest.approve` and `access.approve`.
-With them, phones deposit sealed secrets and post signed approvals straight to
-the vault, ask any vault which computer holds the secrets, approve a bot's
-GitHub App gaining a repository, and approve a module's request for access to a
-vault item. Each operation must be exposed explicitly. Each call checks the
+`secret.delete`, `secret.revoke_grant`, `manifest.approve`, `access.approve`
+and `recovery.passkey_seal_phone`. With them, phones deposit sealed secrets and
+post signed approvals straight to the vault, ask any vault which computer holds
+the secrets, approve a bot's GitHub App gaining a repository, approve a
+module's request for access to a vault item, and seal the vault's recovery
+passkey file after the person approves its card. Each operation must be exposed explicitly. Each call checks the
 current roster class: only `phone` may invoke these operations, never
 `computer`, `sim`, `app` or an unknown class. Reclassifying a phone removes this
 access on its next call after the roster cache updates. Calls keep the caller
