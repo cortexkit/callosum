@@ -209,7 +209,10 @@ async fn pairing_without_permission_groups_release_phone_gets_fixed_vault_action
             "{operation}"
         );
     }
-    assert_refused(&peer.call(12, "secret.read").await);
+    // Later calls take sequence numbers after the vault operations above.
+    let vault_operations = fed_core::profile::PHONE_VAULT_OPERATIONS.len() as u64;
+    let next = vault_operations + 2;
+    assert_refused(&peer.call(next, "secret.read").await);
 
     let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&peer.session.shared));
     let key = peer.harness.peer_public;
@@ -247,7 +250,7 @@ async fn pairing_without_permission_groups_release_phone_gets_fixed_vault_action
     assert_eq!(modules.len(), 1);
     assert_eq!(modules[0]["module"], "claustrum");
     let operations = modules[0]["operations"].as_array().unwrap();
-    assert_eq!(operations.len(), 10);
+    assert_eq!(operations.len() as u64, vault_operations);
     for name in fed_core::profile::PHONE_VAULT_OPERATIONS {
         let row = operations.iter().find(|row| row["name"] == *name).unwrap();
         assert_eq!(row["surface"], "management");
@@ -263,8 +266,11 @@ async fn pairing_without_permission_groups_release_phone_gets_fixed_vault_action
     )
     .await;
     assert_eq!(saved["refused"], serde_json::json!([]));
-    assert_refused(&peer.call(13, "secret.home").await);
-    assert_eq!(peer.call(14, "secret.deposit").await.body, b"vault reply");
+    assert_refused(&peer.call(next + 1, "secret.home").await);
+    assert_eq!(
+        peer.call(next + 2, "secret.deposit").await.body,
+        b"vault reply"
+    );
     let before = peer.harness.admission.authority_snapshot();
     let may_start_deposit = || {
         peer.harness
@@ -285,8 +291,11 @@ async fn pairing_without_permission_groups_release_phone_gets_fixed_vault_action
         !may_start_deposit(),
         "final start must not reuse the earlier proof"
     );
-    assert_eq!(peer.call(15, "secret.deposit").await.kind, "error");
-    assert_eq!(peer.dispatch.dispatched_calls(), 11);
+    assert_eq!(peer.call(next + 3, "secret.deposit").await.kind, "error");
+    assert_eq!(
+        peer.dispatch.dispatched_calls() as u64,
+        vault_operations + 1
+    );
     peer.cleanup();
 }
 
