@@ -474,8 +474,15 @@ async fn provider_route_bind_vectors() {
 
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../test-vectors/provider-route-binds-v1/cases.json");
-    if std::env::var_os(UPDATE).is_some() {
-        std::fs::write(&path, cases).unwrap();
+    if let Some(target) = std::env::var_os(UPDATE) {
+        // `1` rewrites the committed file. Any other value names the file to
+        // write instead, for a build server whose checkout is read-only.
+        let target = if target == "1" {
+            path
+        } else {
+            std::path::PathBuf::from(target)
+        };
+        std::fs::write(&target, cases).unwrap();
     } else {
         assert_eq!(cases, std::fs::read_to_string(path).unwrap());
     }

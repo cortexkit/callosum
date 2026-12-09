@@ -165,17 +165,17 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-module/src/runtime/local_caller_outcomes_tests.rs",
     },
     "test-vectors/provider-route-binds-v1/README.md": {
-        "sha256": "b9ae18627aeda3fb3bffb2f87dae1cbb88fd9e0491bb20927a6badbfad3756bc",
+        "sha256": "9400dcbc467911eb369ae373fcef53ddad2000fa8aa4343525c78fa86fd5554d",
         "source_repo": "callosum (provider-route-binds-v1 vectors)",
         "source_path": "test-vectors/provider-route-binds-v1/README.md",
     },
     "test-vectors/provider-route-binds-v1/SHA256SUMS": {
-        "sha256": "bd242bb2cdc8d8eb73fd9442959ab2f00e25e98fe594e9681d6fd339cb68e0d2",
+        "sha256": "05745d40a54ecf762cb38767f5ba174971d6efb80d74bdb2b80de8ea1cbd7f20",
         "source_repo": "callosum (provider-route-binds-v1 vectors)",
         "source_path": "test-vectors/provider-route-binds-v1/SHA256SUMS",
     },
     "test-vectors/provider-route-binds-v1/cases.json": {
-        "sha256": "84dca55292d6af0854ed2434ef113f252437e96e277fe394b9db0351af5f5ff3",
+        "sha256": "c797d2f48854bc60b3cac80a753d8325e2712b6df9a1c41f3f8e1f6d1b9679da",
         "source_repo": "callosum (daemon-recorded provider-route-binds-v1 vectors)",
         "source_path": "crates/fed-module/tests/it/provider_route_binds.rs",
     },
