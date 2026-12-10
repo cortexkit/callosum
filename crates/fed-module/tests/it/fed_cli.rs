@@ -508,7 +508,7 @@ fn argument_errors_name_the_problem_and_point_to_level_help() {
             "--into",
             " trust import",
         ),
-        (&["vault-hold", "clear"], "<phone>", " vault-hold clear"),
+        (&["vault-hold", "clear"], "<device>", " vault-hold clear"),
         (&["withdraw", "--bogus"], "--bogus", " withdraw"),
     ] {
         let output = run(args);
