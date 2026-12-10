@@ -1,5 +1,5 @@
 //! Checks the computer pair builders against the account service's published vectors
-//! (`device-approval-pair-vectors-v1`, vendored in `test-vectors/device-approval-pair/`).
+//! (`device-approval-pair-vectors-v3`, vendored in `test-vectors/device-approval-pair/`).
 use super::*;
 use crate::rdv::message::prove_pair_lines;
 use ed25519_dalek::{Signer, SigningKey};
