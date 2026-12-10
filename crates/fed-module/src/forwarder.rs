@@ -141,6 +141,7 @@ pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::PAIRING_COMPUTER_WATCH_OPERATION,
     crate::PAIRING_COMPUTER_CONFIRM_OPERATION,
     crate::REMOTE_PAIRING_OPEN_OPERATION,
+    crate::APPROVAL_KEY_CONFIRM_OPERATION,
     crate::remote_pairing_batch::BATCH_OPEN,
     crate::remote_pairing_batch::BATCH_WATCH,
     crate::remote_pairing_batch::BATCH_CANCEL,
@@ -512,7 +513,7 @@ pub trait LocalDispatch: Send + Sync + 'static {
     /// the session's identity and admits it.
     fn permits_call(&self, module: &str, surface: CallSurfaceKind, name: &str) -> bool {
         self.permits_module(module)
-            && !crate::consent_key::is_release_phone_operation(module, surface, name)
+            && !crate::consent_key::is_approval_operation(module, surface, name)
             && !phone_switches::is_own_declared_operation_call(module, surface, name)
             && !crate::remote_pairing_batch::offer_operation(module, surface, name)
     }
@@ -1654,7 +1655,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             let module = module.to_owned();
             let name = name.to_owned();
             let snapshot = snapshot.clone();
-            return crate::blocking::run_blocking("phone vault dispatch fence", move || {
+            return crate::blocking::run_blocking("approver vault dispatch fence", move || {
                 let _fence = store
                     .remote_vault_fence
                     .lock()
@@ -2255,17 +2256,17 @@ impl<D: LocalDispatch> Forwarder<D> {
                 "operation is not exposed to this peer",
             ));
         }
-        // The fixed lists for release phones and own declared operations stand
+        // The fixed lists for approving devices and own declared operations stand
         // in for the exposure checks below only for sessions admitted above.
         // Any other caller hears exactly what an unexposed operation answers.
-        let release_phone_call = crate::consent_key::is_release_phone_operation(
-            &call.module,
-            surface_kind,
-            &canonical.name,
-        );
-        if release_phone_call
+        let approval_call =
+            crate::consent_key::is_approval_operation(&call.module, surface_kind, &canonical.name);
+        if approval_call
             && (!call.authority_snapshot.effective_verified
-                || call.authority_snapshot.device_class != Some(crate::roster::DeviceClass::Phone))
+                || !crate::consent_key::approval_class_admits(
+                    call.authority_snapshot.device_class,
+                    &canonical.name,
+                ))
         {
             return Err(PreAdmissionRefusal::new(
                 &canonical.name,
@@ -2290,7 +2291,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         }
         if call.authority_snapshot.device_access_pending
             && call.authority_snapshot.effective_verified
-            && !release_phone_call
+            && !approval_call
             && !own_declared_operation_call
             && !batch_offer
             && !(surface_kind == CallSurfaceKind::Management
@@ -2343,7 +2344,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 call.authority_snapshot.org_grant_exposure.as_deref(),
             )
         };
-        if !release_phone_call
+        if !approval_call
             && !own_declared_operation_call
             && !batch_offer
             && !declared
@@ -2369,7 +2370,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 MODULE_NOT_READY_MESSAGE,
             ));
         }
-        if !release_phone_call
+        if !approval_call
             && !own_declared_operation_call
             && !batch_offer
             && !declared
@@ -2398,7 +2399,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 "operation is not exposed to this peer",
             ));
         }
-        if !release_phone_call
+        if !approval_call
             && !own_declared_operation_call
             && !batch_offer
             && !declared
@@ -2415,7 +2416,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 ),
             ));
         }
-        if !release_phone_call
+        if !approval_call
             && !own_declared_operation_call
             && !batch_offer
             && !call
@@ -2466,7 +2467,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             && local.is_some_and(|module| module.is_watch_operation(&canonical.name));
         if is_watch
             || (batch_offer && canonical.name == crate::remote_pairing_batch::OFFER_WATCH)
-            || (release_phone_call && canonical.name == crate::presence::WATCH)
+            || (approval_call && canonical.name == crate::presence::WATCH)
         {
             // A watch is never a unary call, whatever this session negotiated:
             // it is held open only as a subscription (fed-wire §8.1, §8.9).
@@ -2503,7 +2504,7 @@ impl<D: LocalDispatch> Forwarder<D> {
 
         let declared_pure =
             matches!(call.mutating, Some(false)) || (!self.effects_v1 && call.mutating.is_none());
-        let relay_target = if release_phone_call || own_declared_operation_call || batch_offer {
+        let relay_target = if approval_call || own_declared_operation_call || batch_offer {
             None
         } else {
             Some(
@@ -2517,8 +2518,8 @@ impl<D: LocalDispatch> Forwarder<D> {
         // even against a now-pure surface. A pure declaration against a
         // ledgered surface lacks durable caller intent and must not execute on
         // the pure path.
-        let requires_ledger = if release_phone_call {
-            crate::consent_key::release_phone_operation_is_mutating(&canonical.name)
+        let requires_ledger = if approval_call {
+            crate::consent_key::approval_operation_is_mutating(&canonical.name)
         } else {
             !own_declared_operation_call
                 && Self::surface_requires_ledger(local, surface_kind, &canonical.name)
@@ -2529,7 +2530,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         // record on either side, so it is refused before any dispatch. The
         // fixed lists answer mutability without the catalog, and a batch offer
         // already demanded a ledgered surface above.
-        if declared_pure && !release_phone_call && !own_declared_operation_call && !batch_offer {
+        if declared_pure && !approval_call && !own_declared_operation_call && !batch_offer {
             if catalog.is_none() {
                 return Err(PreAdmissionRefusal::new(
                     &canonical.name,

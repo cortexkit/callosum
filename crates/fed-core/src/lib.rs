@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app_attest;
+pub mod approval_key;
 pub mod atomic_file;
 pub mod authority_digest;
 pub mod bridge;

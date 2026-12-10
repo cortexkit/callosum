@@ -2,15 +2,10 @@
 //! `callosum.consent_key_register {public_key}` and
 //! `callosum.consent_key_status {}`.
 //!
-//! These operations and phone presence use the same release-build rule in
-//! place of an exposure entry. They are admitted only from a current roster
-//! phone whose current session's release-build proof (App Attest on iOS) verified
-//! (the session's bind identity carries `build_class: production`). Every other peer,
-//! including a simulator paired as a phone and a phone session without a
-//! verified proof, gets the refusal an unexposed operation gets. Both
-//! operations are served here, in callosum, and never forwarded to the daemon.
-//! Local callers never reach them: callosum's local management surface does
-//! not serve them.
+//! Registration and phone presence require current-session release proof
+//! (`build_class: production`). A paired desktop app can read its key status
+//! and answer presence requests, but its key must be vouched for by a computer.
+//! None of these peer operations are forwarded to the daemon or served locally.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,12 +38,8 @@ pub fn is_phone_consent_key_call(module: &str, surface: CallSurfaceKind, name: &
         && PHONE_CONSENT_KEY_OPERATIONS.contains(&name)
 }
 
-/// Built-in operations restricted to a release-proven phone session.
-pub(crate) fn is_release_phone_operation(
-    module: &str,
-    surface: CallSurfaceKind,
-    name: &str,
-) -> bool {
+/// Built-in operations whose caller rule takes the place of exposure.
+pub(crate) fn is_approval_operation(module: &str, surface: CallSurfaceKind, name: &str) -> bool {
     is_phone_consent_key_call(module, surface, name)
         || (module == MODULE
             && surface == CallSurfaceKind::Management
@@ -62,7 +53,7 @@ pub fn is_mutating(name: &str) -> bool {
     name == REGISTER_OPERATION
 }
 
-pub(crate) fn release_phone_operation_is_mutating(name: &str) -> bool {
+pub(crate) fn approval_operation_is_mutating(name: &str) -> bool {
     is_mutating(name) || name == crate::presence::ANSWER
 }
 
@@ -73,6 +64,17 @@ pub(crate) fn release_phone_operation_is_mutating(name: &str) -> bool {
 pub fn identity_admits(identity: &subc_protocol::BindIdentity) -> bool {
     identity.harness.starts_with("fed-phone:")
         && identity.build_class.as_deref() == Some(subc_protocol::BUILD_CLASS_PRODUCTION)
+}
+
+pub(crate) fn approval_identity_admits(identity: &subc_protocol::BindIdentity, name: &str) -> bool {
+    identity_admits(identity)
+        || (name != REGISTER_OPERATION && identity.harness.starts_with("fed-app:"))
+}
+
+pub(crate) fn approval_class_admits(class: Option<crate::roster::DeviceClass>, name: &str) -> bool {
+    use crate::roster::DeviceClass;
+    class == Some(DeviceClass::Phone)
+        || (name != REGISTER_OPERATION && class == Some(DeviceClass::App))
 }
 
 /// Add both operations under module `callosum` to a catalog snapshot being
@@ -89,6 +91,14 @@ pub fn add_to_snapshot(snapshot: &mut Value, module_version: &str) {
         })
         .collect::<Vec<_>>();
     add_management_operations(snapshot, module_version, operations);
+}
+
+pub(crate) fn add_app_status_to_snapshot(snapshot: &mut Value, module_version: &str) {
+    add_management_operations(
+        snapshot,
+        module_version,
+        vec![json!({"name": STATUS_OPERATION, "kind": "query"})],
+    );
 }
 
 pub(crate) fn add_management_operations(
@@ -153,7 +163,7 @@ impl ConsentKeys {
             return invalid("the call body is not JSON");
         };
         let Some(pairing_counter) = pairing_counter else {
-            return unavailable("this phone session has no current pairing");
+            return unavailable("this device session has no current pairing");
         };
         let params = &request["params"];
         match request["method"].as_str() {
@@ -250,7 +260,7 @@ impl ConsentKeys {
                 }
                 respond(reply)
             }
-            Ok(Ok(None)) => unavailable("this phone is not paired"),
+            Ok(Ok(None)) => unavailable("this device is not paired"),
             Ok(Err(error)) => {
                 tracing::warn!(target: "consent", "consent key read failed: {error}");
                 unavailable("the approval key could not be read")
@@ -260,11 +270,15 @@ impl ConsentKeys {
     }
 }
 
-/// Tell the person a phone replaced its approval key. Best effort: the
+/// Tell the person a device replaced its approval key. Best effort: the
 /// registration has already committed, and a notice that can't be posted is
-/// logged, never undone. The notice key is per phone, so a later replacement
+/// logged, never undone. The notice key is per device, so a later replacement
 /// updates the same notice.
-async fn post_replacement_notice(notices: &dyn ModuleService, peer: PublicKey, peer_name: &str) {
+pub(crate) async fn post_replacement_notice(
+    notices: &dyn ModuleService,
+    peer: PublicKey,
+    peer_name: &str,
+) {
     let device = peer.fingerprint();
     let params = json!({
         "title": format!("{peer_name} registered a new approval key"),

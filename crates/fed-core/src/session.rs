@@ -191,6 +191,15 @@ impl NegotiatedSession {
                 .any(|feature| feature == crate::remote_pair::FEATURE)
     }
 
+    /// Computer eligibility is checked by the runtime, not by the hello.
+    pub fn peer_supports_approval_key(&self) -> bool {
+        self.peer_session_kind == SessionKind::Ordinary
+            && self
+                .peer_features
+                .iter()
+                .any(|feature| feature == crate::approval_key::FEATURE)
+    }
+
     /// Whether this ordinary computer session negotiated leaf bridges. The
     /// feature is kept in `peer_features` only when both hellos listed it.
     pub fn peer_supports_leaf_bridge(&self) -> bool {
@@ -1127,6 +1136,11 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
                             .features
                             .iter()
                             .any(|offered| offered == crate::remote_pair::FEATURE))
+                    && (*feature != crate::approval_key::FEATURE
+                        || ours
+                            .features
+                            .iter()
+                            .any(|offered| offered == crate::approval_key::FEATURE))
             })
             .cloned()
             .collect(),
@@ -2665,6 +2679,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             {
                 Dispatch::Close(CloseReason::Violation {
                     what: "remote pairing control frame without remote-pair-v1".into(),
+                })
+            }
+            FedHeader::ApprovalKey(_) if !self.negotiated.peer_supports_approval_key() => {
+                Dispatch::Close(CloseReason::Violation {
+                    what: "approval key control frame without approval-key-v1".into(),
                 })
             }
             FedHeader::SessionAssertion { assertion } => match assertion {

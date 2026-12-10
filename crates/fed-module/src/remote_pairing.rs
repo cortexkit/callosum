@@ -43,7 +43,7 @@ pub const OPERATIONS: &[(&str, &str, bool)] = &[
     ),
     (
         VAULT_HOLD_CLEAR_OPERATION,
-        "Confirms enabling vault actions for a remotely paired phone here.",
+        "Confirms enabling vault actions for a remotely paired phone or app here.",
         true,
     ),
 ];
@@ -456,7 +456,7 @@ where
                 _ => return error("fed_not_ready"),
             };
             let summary = format!(
-                "Allow the phone with key {} to use this computer's vault actions?",
+                "Allow the device with key {} to use this computer's vault actions?",
                 &params.fingerprint[..8]
             );
             let answer = crate::sharing::direct_confirmation(tokio::select! {

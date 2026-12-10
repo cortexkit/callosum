@@ -56,7 +56,7 @@ pub const DEFAULT_WAN_PORT_MAPPING: bool = true;
 /// Modules callosum consumes: only static operations may be exposed, with live roster gates.
 pub const CONSUMED_SERVICES: &[&str] = &["claustrum"];
 
-/// Phones deposit sealed secrets and post signed approvals straight to the vault,
+/// Approving devices deposit sealed secrets and post signed approvals straight to the vault,
 /// ask a vault which computer holds the account's secrets (`secret.home`), and
 /// post a signed approval when a bot's GitHub App gains a repository
 /// (`manifest.approve`) or when a module asks for access to a vault item

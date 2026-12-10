@@ -276,7 +276,10 @@ impl Confirmer {
                 "standard phone access",
                 "Its vault actions wait for confirmation on",
             ),
-            Class::App => ("standard desktop app access", "It gets no vault access on"),
+            Class::App => (
+                "standard desktop app access",
+                "Its vault actions wait for confirmation on",
+            ),
         };
         // The names are shortened if the prompt would exceed the daemon's
         // limit; the key, code and access stay whole.
@@ -449,6 +452,7 @@ impl RemotePairHub {
                 .values()
                 .find(|control| {
                     control.key.fingerprint() == target
+                        && control.remote_pair
                         && control.batch_device.is_none()
                         && !control.ended.is_cancelled()
                         && !control.handle.is_closed()

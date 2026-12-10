@@ -25,6 +25,85 @@ use fed_core::{
 use serde_json::json;
 use std::{collections::BTreeSet, path::PathBuf};
 
+#[tokio::test]
+async fn desktop_approval_paired_device_key_is_optional_and_only_visible_to_vault() {
+    let _ = desktop_app_paired_devices_cases().await;
+}
+
+pub(crate) async fn desktop_app_paired_devices_cases() -> Value {
+    let fixture = Fixture::with_incarnation(Some("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0"));
+    let app = PublicKey::from_hex(&"02".repeat(32)).unwrap();
+    let computer = PublicKey::from_hex(&"03".repeat(32)).unwrap();
+    fixture.pair(app, Some(DeviceClass::App));
+    fixture.pair(computer, Some(DeviceClass::Computer));
+    let runtime = fixture.runtime();
+    let runtime = &runtime;
+    let keypair = &fixture.keypair;
+    let read = |principal| async move {
+        let value = response(
+            handle_value(Some(runtime), Some(keypair), Some(&principal), &request()).await,
+        );
+        value["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["fingerprint"] == app.fingerprint())
+            .unwrap()
+            .clone()
+    };
+    let without = read(caller()).await;
+    assert!(without.get("approval_key_fingerprint").is_none());
+
+    let (generation, expected) = fixture
+        .store
+        .remote_pair_permission(computer)
+        .unwrap()
+        .unwrap();
+    assert!(fixture
+        .store
+        .remote_pair_permission_set(
+            computer,
+            generation,
+            expected,
+            crate::store::RemotePairPermission {
+                phone: false,
+                app: true
+            }
+        )
+        .unwrap());
+    let key = p256::ecdsa::SigningKey::from_slice(&[0x5a; 32]).unwrap();
+    let point = key.verifying_key().to_encoded_point(false);
+    let sec1 = point.as_bytes().try_into().unwrap();
+    assert!(matches!(
+        fixture
+            .store
+            .approval_key_vouch(
+                computer,
+                generation,
+                [1; 16],
+                *app.as_bytes(),
+                Some(sec1),
+                || true
+            )
+            .unwrap(),
+        Some(fed_core::approval_key::Outcome::Stored { .. })
+    ));
+    let with = read(caller()).await;
+    assert_eq!(
+        with["approval_key_fingerprint"],
+        crate::consent_statement::key_fingerprint(sec1)
+    );
+    let ckbus = read(Principal::Reserved {
+        module_id: "ckbus".into(),
+    })
+    .await;
+    assert_eq!(
+        ckbus,
+        json!({"class":"app","fingerprint":app.fingerprint()})
+    );
+    json!({"without_key": without, "with_key": with})
+}
+
 struct Fixture {
     root: PathBuf,
     store: Arc<FedStore>,

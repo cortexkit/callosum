@@ -12,6 +12,7 @@ mod aft_federation_e2e;
 #[allow(clippy::module_inception)]
 mod build_script;
 mod ckdev_binary_guard;
+mod desktop_approval;
 mod device_class;
 mod effect_status_list_packing;
 mod fed_cli;

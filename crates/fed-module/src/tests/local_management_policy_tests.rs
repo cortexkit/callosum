@@ -106,6 +106,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.pairing_computer_confirm", "direct caller"),
         ("callosum.pairing_cancel", "direct caller"),
         ("callosum.remote_pairing_open", "direct caller"),
+        ("callosum.approval_key_confirm", "trusted desktop route"),
         (
             "callosum.remote_pairing_batch_open",
             "direct caller or stamped trusted app",
@@ -192,8 +193,10 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         if DELIBERATELY_OPEN.contains(&pattern.as_str()) {
             found_open.push(pattern.clone());
         } else {
-            let names_shared_caller =
-                body.contains("caller.as_ref()") || body.contains("caller.clone()");
+            let names_shared_caller = body.contains("caller.as_ref()")
+                || body.contains("caller.clone()")
+                || (pattern == "fed_module::APPROVAL_KEY_CONFIRM_OPERATION"
+                    && body.contains("app_route,"));
             let delegates_to_policy = body.contains("device_approvals::read(")
                 || body.contains("device_approvals::authorize(")
                 || body.contains("pairing_qr::authorize(")
@@ -219,6 +222,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("computer_pairing::cancel(")
                 || body.contains("remote_pairing::handle(")
                 || body.contains("remote_pairing_batch::handle(")
+                || body.contains("remote_pair_runtime::handle_approval_key_confirm(")
                 || body.contains("push_targets::handle_value(")
                 || body.contains("push_submit::handle_value(")
                 || body.contains("secret_ops::handle(")
@@ -285,6 +289,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "PAIRING_COMPUTER_CONFIRM_OPERATION" => "callosum.pairing_computer_confirm",
                 "PAIRING_CANCEL_OPERATION" => "callosum.pairing_cancel",
                 "REMOTE_PAIRING_OPEN_OPERATION" => "callosum.remote_pairing_open",
+                "fed_module::APPROVAL_KEY_CONFIRM_OPERATION" => "callosum.approval_key_confirm",
                 "fed_module::remote_pairing_batch::BATCH_OPEN" => {
                     "callosum.remote_pairing_batch_open"
                 }

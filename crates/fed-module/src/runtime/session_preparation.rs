@@ -319,6 +319,20 @@ impl SessionPreparation {
                             == Some(DeviceClass::Computer))
                     .then(|| fed_core::remote_pair::FEATURE.to_owned()),
                 )
+                .chain(
+                    (self
+                        .shared
+                        .remote_pairing
+                        .get()
+                        .is_some_and(|hub| hub.ready())
+                        && self.admission.effective_verified()
+                        && self
+                            .admission
+                            .roster_entry()
+                            .and_then(|entry| entry.device_class)
+                            == Some(DeviceClass::Computer))
+                    .then(|| fed_core::approval_key::FEATURE.to_owned()),
+                )
                 .collect(),
             connection_attempt_id: raw.local_attempt_id.clone(),
         };

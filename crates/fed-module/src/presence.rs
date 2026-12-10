@@ -1,4 +1,4 @@
-//! Pending phone presence requests and their local federation operations.
+//! Pending phone and app presence requests and their federation operations.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -39,6 +39,18 @@ pub(crate) fn add_to_snapshot(snapshot: &mut Value, version: &str, supports_watc
 
 fn unavailable(reason: &str) -> PresenceReply {
     PresenceReply::new(PresenceOutcome::Unavailable, Some(reason.into()))
+}
+
+/// Handle the daemon's presence request, including requests before startup completes.
+pub async fn handle_daemon_request(
+    registry: Option<&Arc<PresenceRegistry>>,
+    request: PresenceRequest,
+    cancel: CancellationToken,
+) -> PresenceReply {
+    match registry {
+        Some(registry) => registry.request(request, cancel).await,
+        None => unavailable("not_ready"),
+    }
 }
 
 #[derive(Serialize)]
@@ -167,7 +179,7 @@ impl State {
 
     fn send(&mut self, phone: &CurrentPhone, bytes: Vec<u8>) {
         // A watch that has stopped taking notices must reconnect for a fresh
-        // list; it cannot hold up the other watches of the same phone.
+        // list; it cannot hold up the other watches of the same device.
         self.watches.retain(|(owner, sender)| {
             !sender.is_closed() && (owner != phone || sender.try_send(bytes.clone()).is_ok())
         });
@@ -215,7 +227,7 @@ impl PresenceRegistry {
         })
     }
 
-    /// Ask the phone and return its first valid answer or the terminal reason.
+    /// Ask the device and return its first valid answer or the terminal reason.
     pub async fn request(
         self: &Arc<Self>,
         req: PresenceRequest,
@@ -248,17 +260,21 @@ impl PresenceRegistry {
         }
         let registry = Arc::clone(self);
         let device = req.device.to_ascii_lowercase();
-        let phone = crate::blocking::run_blocking("presence phone lookup", move || {
-            registry.directory.current_phone(&device)
+        let device = crate::blocking::run_blocking("presence device lookup", move || {
+            registry
+                .directory
+                .current_phone(&device)
+                .filter(|phone| (registry.release_proven)(phone.peer))
+                .or_else(|| registry.directory.current_app(&device))
         })
         .await
         .ok()
         .flatten();
-        let Some(phone) = phone.filter(|phone| (self.release_proven)(phone.peer)) else {
+        let Some(device) = device else {
             return unavailable("not_release_proven");
         };
         let registry = Arc::clone(self);
-        let owner = phone.clone();
+        let owner = device.clone();
         let has_key = crate::blocking::run_blocking("presence key lookup", move || {
             registry
                 .directory
@@ -281,9 +297,9 @@ impl PresenceRegistry {
                 "sha256:{}",
                 hex::encode(Sha256::digest(req.summary.as_bytes()))
             ),
-            device_fingerprint: phone.peer.fingerprint(),
+            device_fingerprint: device.peer.fingerprint(),
             request: Arc::clone(&req),
-            phone,
+            phone: device,
             deadline,
             cancel: cancel.clone(),
             finished,
@@ -378,7 +394,7 @@ impl PresenceRegistry {
         }
     }
 
-    async fn phone_session(
+    async fn device_session(
         &self,
         peer: PublicKey,
         counter: Option<u64>,
@@ -407,7 +423,7 @@ impl PresenceRegistry {
         counter: Option<u64>,
     ) -> Result<Box<dyn ModuleWatch>, &'static str> {
         let (phone, _) = self
-            .phone_session(peer, counter)
+            .device_session(peer, counter)
             .await
             .ok_or("fed_not_exposed")?;
         let mut state = lock_or_refuse(&self.state).map_err(|_| FED_TARGET_UNAVAILABLE)?;
@@ -441,7 +457,7 @@ impl PresenceRegistry {
         let Some(id) = params["request_id"].as_str().filter(|id| is_id(id)) else {
             return Refusal::Unknown.dispatch();
         };
-        let Some((phone, key)) = self.phone_session(peer, counter).await else {
+        let Some((phone, key)) = self.device_session(peer, counter).await else {
             return Refusal::Unknown.dispatch();
         };
         let id = id.to_owned();
@@ -591,6 +607,9 @@ impl ModuleWatch for Watch {
         ModuleWatchEnd::Backpressure
     }
 }
+
+#[cfg(test)]
+pub(crate) use tests::desktop_app_presence_cases;
 
 #[cfg(test)]
 mod tests {

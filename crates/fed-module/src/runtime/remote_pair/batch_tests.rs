@@ -926,7 +926,7 @@ async fn remote_pair_batch_typed_approval_and_app_gate_pin_the_prompt() {
             HandlerOutcome::Error { code, .. } if code == "fed_not_authorized")
         );
     }
-    let summary = format!("Pair \"Test phone\" (macos, key {}) with these computers, each with its standard desktop app access? \"Test computer\" (key {}). It gets no vault access on any of them.", &d.control.key.fingerprint()[..8], &t.control.key.fingerprint()[..8]);
+    let summary = format!("Pair \"Test phone\" (macos, key {}) with these computers, each with its standard desktop app access? \"Test computer\" (key {}). Its vault actions wait for confirmation on each computer.", &d.control.key.fingerprint()[..8], &t.control.key.fingerprint()[..8]);
     let HandlerOutcome::Response(reply) = crate::remote_pairing_batch::open(
         &rig.hub,
         Some(route),

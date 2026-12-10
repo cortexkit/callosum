@@ -2505,12 +2505,13 @@ impl ConnectionManager {
             _ => None,
         }
         .map(|class| (class, negotiated.peer_supports_subscriptions()));
+        let computer = class == Some(DeviceClass::Computer);
+        let remote_pair = computer && negotiated.peer_supports_remote_pairing();
+        let approval_key = computer && negotiated.peer_supports_approval_key();
         let remote_pairing = prepared
             .remote_pairing_generation
             .filter(|generation| {
-                (batch_device.is_some() && *generation > 0)
-                    || (class == Some(DeviceClass::Computer)
-                        && negotiated.peer_supports_remote_pairing())
+                (batch_device.is_some() && *generation > 0) || remote_pair || approval_key
             })
             .map(|generation| {
                 let control = crate::remote_pair_runtime::Control {
@@ -2524,6 +2525,8 @@ impl ConnectionManager {
                     ambiguous_open: Arc::new(AtomicBool::new(false)),
                     last_opened: Arc::new(AtomicU64::new(0)),
                     batch_device,
+                    remote_pair,
+                    approval_key,
                     rotate: Some(rotate.clone()),
                 };
                 control.observe_driver(&mut driver);
@@ -2572,7 +2575,7 @@ impl ConnectionManager {
             session_fence,
             remote_pairing,
             pairing_counter: prepared.remote_pairing_generation,
-            phone_vault_hold: StdMutex::default(),
+            vault_hold: StdMutex::default(),
             tombstone_token: self.link.admission.tombstone_token(),
             membership_token: self.link.admission.membership_token(),
             effect_status_limiter: Arc::new(Mutex::new(EffectStatusLimiter::new())),

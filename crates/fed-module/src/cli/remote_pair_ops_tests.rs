@@ -337,9 +337,20 @@ async fn allow_off_reports_changed_and_nothing_changed_lines() {
 
 #[tokio::test]
 async fn clear_reports_changed_and_nothing_changed_lines() {
+    let mut held_app = inventory_with_vault_held();
+    for row in held_app["devices"].as_array_mut().unwrap() {
+        if row["fingerprint"] == PHONE {
+            row["device_class"] = json!("app");
+        }
+    }
     for (before, changed, expect_mutation) in [
         (
             inventory_with_vault_held(),
+            "Pocket (22222222) no longer has a vault hold on this computer.",
+            true,
+        ),
+        (
+            held_app,
             "Pocket (22222222) no longer has a vault hold on this computer.",
             true,
         ),
@@ -395,7 +406,7 @@ async fn ambiguous_and_unknown_names_refuse_before_mutating() {
             ambiguous.message.contains(&format!("Build box ({SHADOW})")),
             "{ambiguous}"
         );
-        let unknown = execute(&ops, Command::Clear { phone: "missing" }, &mut Vec::new())
+        let unknown = execute(&ops, Command::Clear { device: "missing" }, &mut Vec::new())
             .await
             .unwrap_err();
         assert!(

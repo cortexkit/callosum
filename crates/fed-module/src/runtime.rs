@@ -1963,7 +1963,7 @@ struct PeerSession {
     session_fence: CancellationToken,
     remote_pairing: Option<crate::remote_pair_runtime::Control>,
     pairing_counter: Option<u64>,
-    phone_vault_hold: StdMutex<Option<PhoneVaultHold>>,
+    vault_hold: StdMutex<Option<VaultHold>>,
     tombstone_token: CancellationToken,
     membership_token: CancellationToken,
     effect_status_limiter: Arc<Mutex<EffectStatusLimiter>>,
@@ -2026,7 +2026,7 @@ struct PeerSession {
 }
 
 #[derive(Clone, Copy)]
-struct PhoneVaultHold {
+struct VaultHold {
     revision: (u64, u64),
     held: bool,
 }
@@ -2666,6 +2666,7 @@ source_files!(
         "runtime/reexport.rs",
         "runtime/remote_providers.rs",
         "runtime/remote_pair.rs",
+        "runtime/remote_pair/approval_key.rs",
         "runtime/remote_pair/ceremony.rs",
         "runtime/remote_pair/confirmer.rs",
         "runtime/remote_pair/arbiter.rs",
@@ -2679,6 +2680,7 @@ source_files!(
     ],
     tests: [
         "runtime/remote_pair/tests.rs",
+        "runtime/remote_pair/approval_key_tests.rs",
         "runtime/remote_pair/batch_tests.rs",
         "runtime/away_tests.rs",
         "runtime/remote_providers_tests.rs",

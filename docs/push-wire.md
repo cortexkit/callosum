@@ -1702,10 +1702,11 @@ approved set. Duplicate entries combine their audiences.
 
 Connected Devices itself supplies one built-in declaration: the management
 operations on its fixed `PHONE_VAULT_OPERATIONS` list for the vault (`claustrum`).
-Only a phone whose current session proved a release build gets them from this
-source. They have individual off switches under the vault module. They use the
+An app or a phone whose current session proved a release build gets them from
+this source, on by default when the live vault catalog lists them. They have
+individual off switches under the vault module. They use the
 existing vault route and its checks, not a module-declaration digest; they do
-not allow the vault to offer its own declarations. A remote-paired phone's
+not allow the vault to offer its own declarations. A remote-paired device's
 vault hold applies to this source too (see `callosum.vault_hold_clear` below).
 
 The device's profile and eligible declarations are the ceiling for access.
@@ -2397,12 +2398,12 @@ new device's side of the ceremony.
   the optional `allow_remote_pairing: true`, granting both classes at pairing.
 - `callosum.vault_hold_clear {fingerprint, clear}` requires `clear: true` and
   enrollment confirmation on the target computer, then clears the named
-  phone's hold and replies `{}`. A Locked-level refusal
+  phone or app's hold and replies `{}`. A Locked-level refusal
   (`operator_presence_unavailable` with reason `app_only`) is
   `fed_operator_app_only`:
   `This computer's safety level allows this change only from the Alfonso app.` If the target reports the platform does not
   support the prompt, `clear: true` is the typed confirmation. A remotely
-  paired phone starts held; a QR-paired phone does not. While held, the vault
+  paired phone or app starts held; a QR-paired device does not. While held, the vault
   actions are omitted from its catalog and refuse with `fed_not_exposed`.
 
 T chooses the initial permission group from its stored `phone` or `app`
@@ -2412,9 +2413,43 @@ to its device-access switches. An assignment adds the group's operations to
 those declarations. If the assignment or its contents changed since open,
 the grant is refused and the person can retry. The permission for C to confirm
 this class is required whether or not T has an assignment. The T device
-inventory and watch mark held phones with `vault_held: true`; computer
+inventory and watch mark held phones and apps with `vault_held: true`; computer
 rows with remote pairing activity list `remote_pairing.confirm_classes` and
 `remote_pairing.confirmed_devices` (fingerprints).
+
+### Confirming a desktop approval key
+
+`callosum.approval_key_confirm` is local only. An Alfonso Desktop instance D on
+computer A calls it on its daemon-stamped `operator_app: alfonso-desktop`
+route to confirm a key for computer B. Required `params` are `computer`
+(B's 32-hex fingerprint), `device_key` (D's 64-hex static public key), and
+`approval_key` (standard base64 of the 65-byte uncompressed SEC1 P-256 key).
+The optional `confirm` member is for retrying with typed confirmation.
+
+Before prompting, A refuses an unstamped route (`fed_operator_app_only`), D
+not being a live approved account device (`fed_not_enrolled`), B not being a
+current verified computer (`fed_not_paired`), no live session with
+`approval-key-v1` (`fed_peer_unreachable`, retryable), an invalid key or
+request (`fed_bad_request`), or another confirmation already open for D
+(`fed_busy`). The system summary names B, falling back to its short fingerprint
+when the name is empty, over 64 characters, or contains a quote or control
+character. A decline returns `fed_operator_confirmation_refused`.
+
+If the platform requires typed confirmation, A returns
+`fed_operator_typed_confirmation_required` with `detail.summary` and
+`detail.confirm`. After the person accepts the summary, retry with the same
+params and the token as `confirm`. The token expires after two minutes and
+is single use, bound to the stamped route, D and B's static keys, B's current
+pairing generation, and the approval-key bytes.
+
+After confirmation, A vouches for the key over the live session (fed-wire.md
+§3.10). Success has the same `state`, `fingerprint`, `computer`,
+`device_fingerprint` and `pairing_id` members as `consent_key_register`, with
+B's static key and D's pairing on B. `fed_approval_key_refused` relays B's
+`detail.reason` (`not_allowed`, `not_paired` or `bad_key`). If no result arrives
+within 30 seconds, A returns `fed_outcome_unknown`; read
+`callosum.consent_key_status` on B before retrying. See the production samples
+in `test-vectors/desktop-approver-v1/`.
 
 ### Local batch management on C
 
@@ -2441,7 +2476,7 @@ not admit a caller as D.
    display-safe names:
    `Pair "<D name>" (<D platform>, key <8 hex>) with these computers, each with its standard <phone|desktop app> access? "<T name>" (key <8 hex>), "<T name>" (key <8 hex>). <access line>`
    The last sentence is `Its vault actions wait for confirmation on each computer.`
-   for a phone, or `It gets no vault access on any of them.` for an app.
+    for either a phone or an app.
   The reply follows the system prompt's answer, including a decline. It has
   `{batch_id, device, targets}`; `device` is `{fingerprint, name, class}`
    and each frozen target is `{target_key, name, short_fp}`. The stamped
@@ -2604,6 +2639,7 @@ it.
 | `callosum.remote_pairing_cancel` | Direct caller | Never federated |
 | `callosum.remote_pairing_candidates_read` | Direct caller | Never federated |
 | `callosum.remote_pairing_permission_set` | Direct caller | Never federated |
+| `callosum.approval_key_confirm` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
 | `callosum.vault_hold_clear` | Direct caller | Never federated |
 | `callosum.pairing_cancel` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.push_device_read` | `reserved:prefrontal` | Never federated |
@@ -2670,14 +2706,14 @@ caller. A local call answers `fed_bad_request`, as an unknown method does.
 | Operation | Local callers | Federation |
 | --- | --- | --- |
 | `callosum.consent_key_register` | None | Peers only: a roster phone whose current session's release-build proof (App Attest on iOS) verified, without an exposure entry (fed-wire.md §8.3) |
-| `callosum.consent_key_status` | None | Peers only: the same caller rule as `callosum.consent_key_register` |
-| `callosum.presence_watch` | None | Peers only: the same caller rule as `callosum.consent_key_register`, over `subscribe` |
-| `callosum.presence_answer` | None | Peers only: the same caller rule as `callosum.consent_key_register`, as a mutation |
+| `callosum.consent_key_status` | None | Peers only: a current app pairing, or a phone that may call `callosum.consent_key_register` |
+| `callosum.presence_watch` | None | Peers only: the same caller rule as `callosum.consent_key_status`, over `subscribe` |
+| `callosum.presence_answer` | None | Peers only: the same caller rule as `callosum.consent_key_status`, as a mutation |
 | `callosum.own_declared_operations_read` | None | Peers only: roster phones and simulators, without an exposure entry; rows only for a release-proven phone |
 | `callosum.own_declared_operations_watch` | None | Peers only: same caller rule as `callosum.own_declared_operations_read`, over `subscribe` |
 
 Both consent-key operations include `computer` (this computer's static public
-key, 64 lowercase hex), `device_fingerprint` (the calling phone's fingerprint,
+key, 64 lowercase hex), `device_fingerprint` (the calling device's fingerprint,
 32 lowercase hex) and `pairing_id` (its current `<incarnation>:<ceremony counter>`)
 in every success reply. Register replies have `state: "registered"`,
 `"already_registered"` or `"replaced"` and a `fingerprint` (SHA-256 of the
@@ -2703,13 +2739,16 @@ stays in that binding, not in the statement. V1 and v2 statements are refused at
 alongside the key replies.
 
 Connected Devices advertises `presence-request/v1`. The daemon sends it a
-`presence.request` to verify the person on the phone that opened the route.
+`presence.request` to verify the person on the device that opened the route.
+The device must be a release-proven phone or an app in the current roster.
+Both need a key registered for that pairing; a paired app without one returns
+`unavailable` with `no_key`. App routes do not carry a production build stamp.
 Until the presence registry is ready, Connected Devices replies `unavailable`
 with reason `not_ready`.
 
-`callosum.presence_watch {}` is a live watch for requests sent to this phone.
+`callosum.presence_watch {}` is a live watch for requests sent to this device.
 A newly opened watch first sends every request still open for this device.
-The phone discards the requests it held from the old watch and rebuilds its
+The device discards the requests it held from the old watch and rebuilds its
 list from these notices. The watch then sends new requests as they arrive:
 
 ```json
@@ -2722,27 +2761,27 @@ pairing sees the requests. Closing a watch does not cancel them. When a request
 ends, the watch sends `{"request_id":"<32 hex>","ended":"answered"}`; `ended` can
 also be `expired` or `withdrawn`. The watch stays open for other requests.
 
-After the phone verifies the person, it calls `callosum.presence_answer` with
+After the device verifies the person, it calls `callosum.presence_answer` with
 `{request_id, statement, signature}`. The `statement` is exact RFC 8785 canonical
 JSON text with these eight string members: `answer` (`approve` or `decline`),
 `computer`, `device_fingerprint`, `expires_at_ms` (the notice's integer written
 as a decimal string), `pairing_id`, `request_id`, `summary_sha256`, and
 `v: "cortexkit-operator-presence-v1"`. The `signature` is standard base64 of the
 DER ECDSA P-256 signature (SHA-256 over the statement bytes), made with the
-phone's hardware approval key for this pairing. To decline without a signature,
-send `{"request_id":"<32 hex>","answer":"decline"}` from the same phone and
+device's hardware approval key for this pairing. To decline without a signature,
+send `{"request_id":"<32 hex>","answer":"decline"}` from the same device and
 pairing instead. An unsigned answer cannot approve a request.
 
 The first valid answer returns `{}` and ends the request. An answer to a
-missing or already answered request, or one for another phone or pairing, gets
+missing or already answered request, or one for another device or pairing, gets
 `fed_presence_unknown`. A recent expired request gets `fed_presence_expired`
-only on the request's phone and current pairing. `fed_presence_bad_statement`
+only on the request's device and current pairing. `fed_presence_bad_statement`
 has `detail.reason`: `members` for the wrong shape or member types, `value`
 for incorrect values, `canonical` for noncanonical JSON, or `signature` when
 the signature cannot be verified. For the request, an approval means `verified`
 and a signed or unsigned decline means `declined`. If it cannot be shown, the
 result is `unavailable` with `not_release_proven`, `no_key`, `not_connected`,
-`bad_request`, or `busy` (eight requests are already pending for the phone).
+`bad_request`, or `busy` (eight requests are already pending for the device).
 Expiry returns `unavailable` with `timed_out`. See `test-vectors/presence-v1/`
 for production-generated examples.
 
@@ -2979,6 +3018,12 @@ Every successful CLI, registry or QR pairing, including a re-pair that changes
 the device's class, records a fresh ceremony counter in the pairing transaction.
 Re-pairing, even after forgetting the peer, changes the id; a daemon restart
 preserves it.
+
+A `reserved:claustrum` `app` row with a registered approval key also has
+`approval_key_fingerprint`: the SHA-256 of that pairing's SEC1 key, as 64
+lowercase hex. Otherwise the member is absent. The key and pairing id are read
+from the same snapshot. The `reserved:ckbus` membership view never carries the
+fingerprint. The same rules apply to complete watch notices.
 
 Trust import deliberately leaves ceremony counters at their existing non-NULL
 default `0`, and the imported sequence may later repeat an exporting store's

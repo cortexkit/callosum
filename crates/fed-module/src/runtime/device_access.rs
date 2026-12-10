@@ -236,8 +236,8 @@ impl AccessCatalog {
                 },
             );
         }
-        if class == DeviceClass::Phone {
-            for operation in builtin_phone_vault_operations() {
+        if class.is_vault_approver() {
+            for operation in builtin_approver_vault_operations() {
                 let Some(facts) = self.facts.get(&operation.module).and_then(|module| {
                     module
                         .operations
@@ -251,7 +251,8 @@ impl AccessCatalog {
                     .or_insert_with(|| Member {
                         source: Source::Declared,
                         facts: facts.clone(),
-                        unavailable: (!release_phone).then_some(Reason::ReleaseBuildRequired),
+                        unavailable: (class == DeviceClass::Phone && !release_phone)
+                            .then_some(Reason::ReleaseBuildRequired),
                     });
             }
         }
@@ -303,7 +304,7 @@ impl AccessCatalog {
     }
 }
 
-pub(super) fn builtin_phone_vault_operations() -> impl Iterator<Item = Operation> {
+pub(super) fn builtin_approver_vault_operations() -> impl Iterator<Item = Operation> {
     fed_core::profile::PHONE_VAULT_OPERATIONS
         .iter()
         .map(|name| Operation {
@@ -320,7 +321,7 @@ fn inside_hard_limits(operation: &Operation, class: DeviceClass) -> bool {
         && fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&name);
     (operation.surface != Surface::Management
         || (!crate::forwarder::NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&name)
-            && !crate::consent_key::is_release_phone_operation(
+            && !crate::consent_key::is_approval_operation(
                 module,
                 CallSurfaceKind::Management,
                 name,
@@ -334,7 +335,7 @@ fn inside_hard_limits(operation: &Operation, class: DeviceClass) -> bool {
                 name,
                 declared_operations::OWN_READ | declared_operations::OWN_WATCH
             )))
-        && (!phone_vault || class == DeviceClass::Phone)
+        && (!phone_vault || class.is_vault_approver())
         && (!fed_core::profile::CONSUMED_SERVICES.contains(&module) || phone_vault)
 }
 

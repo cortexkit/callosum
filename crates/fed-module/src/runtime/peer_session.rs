@@ -367,6 +367,9 @@ pub(super) fn settled_features(negotiated: &NegotiatedSession) -> Vec<&'static s
     if negotiated.peer_supports_remote_pairing() {
         features.push(fed_core::remote_pair::FEATURE);
     }
+    if negotiated.peer_supports_approval_key() {
+        features.push(fed_core::approval_key::FEATURE);
+    }
     features
 }
 
@@ -1917,7 +1920,7 @@ impl PeerSession {
         }
         #[cfg(test)]
         self.snapshot_build_attempts.fetch_add(1, Ordering::Relaxed);
-        let (_, offer_consent_key, hold_phone_vault, _, offer_own_declared) = catalog_key;
+        let (_, offer_consent_key, hold_vault, _, offer_own_declared) = catalog_key;
         let class = authority.device_class;
         let mut static_expose: Vec<_> = authority
             .static_expose
@@ -1935,7 +1938,7 @@ impl PeerSession {
                         return false;
                     }
                     if fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&operation.as_str()) {
-                        class == Some(DeviceClass::Phone) && !hold_phone_vault
+                        class.is_some_and(DeviceClass::is_vault_approver) && !hold_vault
                     } else {
                         !fed_core::profile::CONSUMED_SERVICES.contains(&module.as_str())
                             || class == Some(DeviceClass::Computer)
@@ -1957,7 +1960,7 @@ impl PeerSession {
                 *org_grant = device_access::filtered_profile(org_grant, enabled);
                 // Pending pairing approval can hold back vault access even
                 // when the operator's saved choices allow it.
-                if hold_phone_vault {
+                if hold_vault {
                     org_grant.retain(|entry| {
                         !matches!(entry, ExposeEntry::Operation { operation, .. }
                         if fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&operation.as_str()))
@@ -2015,7 +2018,11 @@ impl PeerSession {
                     module.module_version.as_str()
                 });
             if offer_consent_key {
-                crate::consent_key::add_to_snapshot(&mut body_value, version);
+                if class == Some(DeviceClass::App) {
+                    crate::consent_key::add_app_status_to_snapshot(&mut body_value, version);
+                } else {
+                    crate::consent_key::add_to_snapshot(&mut body_value, version);
+                }
                 if self.shared.dispatch.presence().is_some() {
                     crate::presence::add_to_snapshot(
                         &mut body_value,
@@ -2166,23 +2173,26 @@ impl PeerSession {
         authority: &DispatchAuthoritySnapshot,
         local_generation: u64,
     ) -> SentCatalogKey {
-        let held = if authority.device_class == Some(DeviceClass::Phone) {
+        let held = if authority
+            .device_class
+            .is_some_and(DeviceClass::is_vault_approver)
+        {
             let revision = self.shared.store.management_signals.vault_hold_revision();
-            let cached = *crate::lock_poison::lock(&self.phone_vault_hold);
+            let cached = *crate::lock_poison::lock(&self.vault_hold);
             if let Some(cached) = cached.filter(|cached| cached.revision == revision) {
                 cached.held
             } else {
                 let store = Arc::clone(&self.shared.store);
                 let key = self.peer().public_key;
-                match run_blocking("phone vault catalog hold", move || {
+                match run_blocking("approver vault catalog hold", move || {
                     store.remote_pair_vault_hold(key)
                 })
                 .await
                 {
                     Ok(Ok(row)) => {
                         let held = row.is_some();
-                        *crate::lock_poison::lock(&self.phone_vault_hold) =
-                            Some(PhoneVaultHold { revision, held });
+                        *crate::lock_poison::lock(&self.vault_hold) =
+                            Some(VaultHold { revision, held });
                         held
                     }
                     // A failed read denies vault publication but is not cached.
@@ -2197,8 +2207,9 @@ impl PeerSession {
         (
             authority.catalog_key(local_generation),
             verified_management
-                && authority.device_class == Some(DeviceClass::Phone)
-                && self.release_build.load(Ordering::Acquire),
+                && (authority.device_class == Some(DeviceClass::App)
+                    || (authority.device_class == Some(DeviceClass::Phone)
+                        && self.release_build.load(Ordering::Acquire))),
             held,
             authority.declared_grants.is_some(),
             verified_management && declared_operations::class_admits_read(authority.device_class),
@@ -2707,7 +2718,7 @@ impl PeerSession {
                 else {
                     return self.begin_protocol_close().await;
                 };
-                if control.batch_device.is_some() {
+                if !control.remote_pair {
                     return self.begin_protocol_close().await;
                 }
                 let frame = match header {
@@ -2732,6 +2743,16 @@ impl PeerSession {
                     _ => unreachable!("only remote pairing control frames"),
                 };
                 hub.control_frame(control, frame).await;
+            }
+            FedHeader::ApprovalKey(frame) => {
+                let (Some(hub), Some(control)) =
+                    (self.shared.remote_pairing.get(), &self.remote_pairing)
+                else {
+                    return self.begin_protocol_close().await;
+                };
+                if !hub.approval_key_frame(control, frame).await {
+                    return self.begin_protocol_close().await;
+                }
             }
             // The session driver closes an ordinary session that receives
             // `bridge_ready`, which belongs only to a leaf bridge (fed-wire

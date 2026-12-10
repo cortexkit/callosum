@@ -1,4 +1,4 @@
-//! Verification of the phone's signed answer to a single presence request.
+//! Verification of a device's signed answer to a single presence request.
 
 use crate::consent_statement::{is_canonical, signature_verifies, string_members};
 

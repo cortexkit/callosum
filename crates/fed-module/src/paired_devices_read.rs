@@ -17,6 +17,8 @@ pub(crate) struct PairedDevice {
     #[serde(skip_serializing_if = "Option::is_none")]
     pairing_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    approval_key_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     shares: Option<Vec<PairedShare>>,
 }
 
@@ -228,6 +230,13 @@ fn validate_reply(reply: &Value, module_id: &str) -> Result<(), &'static str> {
         {
             return Err("device_pairing_id");
         }
+        if let Some(key) = device.get("approval_key_fingerprint") {
+            if device.get("class").and_then(Value::as_str) != Some("app")
+                || !key.as_str().is_some_and(|text| lowercase_hex(text, 64))
+            {
+                return Err("device_approval_key_fingerprint");
+            }
+        }
         let shares = device
             .get("shares")
             .and_then(Value::as_array)
@@ -338,7 +347,8 @@ pub(crate) fn read_devices(
     let include_sharing = module_id != "ckbus";
     let snapshot = store.paired_devices_account_snapshot(include_sharing)?;
     let mut devices = Vec::new();
-    for (state, approvals) in snapshot.devices {
+    for row in snapshot.devices {
+        let state = row.device;
         if !state.entry.effective_verified()
             || state.tombstoned
             || transiently_tombstoned(state.key)
@@ -352,9 +362,10 @@ pub(crate) fn read_devices(
             class,
             pairing_id: include_sharing
                 .then(|| format!("{}:{}", store.incarnation(), state.ceremony_counter)),
+            approval_key_fingerprint: row.approval_key_fingerprint,
             shares: if include_sharing {
                 let Some(shares) =
-                    sharing.module_switches(&approvals, state.entry.device_class, module_id)
+                    sharing.module_switches(&row.approvals, state.entry.device_class, module_id)
                 else {
                     return Ok(None);
                 };
@@ -377,5 +388,7 @@ pub(crate) fn read_devices(
     }))
 }
 
+#[cfg(test)]
+pub(crate) use tests::desktop_app_paired_devices_cases;
 #[cfg(test)]
 mod tests;

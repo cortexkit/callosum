@@ -1637,8 +1637,14 @@ pub(crate) struct PairedDeviceState {
 }
 
 pub(crate) struct PairedDevicesSnapshot {
-    pub devices: Vec<(PairedDeviceState, SharingApprovals)>,
+    pub devices: Vec<PairedDeviceAccountState>,
     pub tombstones: Vec<(PublicKey, LocalTombstoneRecord)>,
+}
+
+pub(crate) struct PairedDeviceAccountState {
+    pub device: PairedDeviceState,
+    pub approvals: SharingApprovals,
+    pub approval_key_fingerprint: Option<String>,
 }
 
 /// In-memory face of a block-reserved counter.

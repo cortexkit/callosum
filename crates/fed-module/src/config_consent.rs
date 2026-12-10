@@ -959,9 +959,7 @@ impl StoreDirectory {
         Self { store }
     }
 
-    /// The peer's current pairing id, when it is a verified, untombstoned
-    /// phone on the roster.
-    fn current_pairing(&self, peer: PublicKey) -> Option<String> {
+    fn current_pairing(&self, peer: PublicKey, class: DeviceClass) -> Option<String> {
         let state = match self.store.paired_device_snapshot(peer) {
             Ok(state) => state?,
             Err(error) => {
@@ -971,13 +969,10 @@ impl StoreDirectory {
         };
         (state.entry.effective_verified()
             && !state.tombstoned
-            && state.entry.device_class == Some(DeviceClass::Phone))
+            && state.entry.device_class == Some(class))
         .then(|| crate::store::pairing_id(self.store.incarnation(), state.ceremony_counter))
     }
-}
-
-impl PhoneDirectory for StoreDirectory {
-    fn current_phone(&self, device_fingerprint: &str) -> Option<CurrentPhone> {
+    fn current_device(&self, device_fingerprint: &str, class: DeviceClass) -> Option<CurrentPhone> {
         let entries = match self.store.roster_entries() {
             Ok(entries) => entries,
             Err(error) => {
@@ -989,8 +984,18 @@ impl PhoneDirectory for StoreDirectory {
             .into_iter()
             .map(|(peer, _)| peer)
             .find(|peer| peer.fingerprint() == device_fingerprint)?;
-        let pairing_id = self.current_pairing(peer)?;
+        let pairing_id = self.current_pairing(peer, class)?;
         Some(CurrentPhone { peer, pairing_id })
+    }
+}
+
+impl PhoneDirectory for StoreDirectory {
+    fn current_phone(&self, device_fingerprint: &str) -> Option<CurrentPhone> {
+        self.current_device(device_fingerprint, DeviceClass::Phone)
+    }
+
+    fn current_app(&self, device_fingerprint: &str) -> Option<CurrentPhone> {
+        self.current_device(device_fingerprint, DeviceClass::App)
     }
 
     fn consent_key(&self, peer: PublicKey, pairing_id: &str) -> Option<[u8; 65]> {
@@ -1005,9 +1010,9 @@ impl PhoneDirectory for StoreDirectory {
 
     fn any_current_key(&self) -> bool {
         match self.store.consent_key_owners() {
-            Ok(owners) => owners
-                .into_iter()
-                .any(|(peer, pairing)| self.current_pairing(peer).as_deref() == Some(&pairing)),
+            Ok(owners) => owners.into_iter().any(|(peer, pairing)| {
+                self.current_pairing(peer, DeviceClass::Phone).as_deref() == Some(&pairing)
+            }),
             Err(error) => {
                 tracing::warn!(target: "consent", "consent key read failed: {error}");
                 false

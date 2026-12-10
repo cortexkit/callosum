@@ -723,7 +723,10 @@ impl WatchRoutes for PeerWatchRoutes {
     fn permits_presence_watch(&self) -> bool {
         self.federated_peer.is_some()
             && self.dispatch.presence().is_some()
-            && crate::consent_key::identity_admits(&(self.identity)())
+            && crate::consent_key::approval_identity_admits(
+                &(self.identity)(),
+                crate::presence::WATCH,
+            )
     }
     async fn subscribe(
         &self,
@@ -772,13 +775,18 @@ impl WatchRoutes for PeerWatchRoutes {
             else {
                 return Err(FED_NOT_EXPOSED.into());
             };
-            if !crate::consent_key::identity_admits(&identity) {
+            if !crate::consent_key::approval_identity_admits(&identity, crate::presence::WATCH) {
                 return Err(FED_NOT_EXPOSED.into());
             }
+            let class = if identity.harness.starts_with("fed-app:") {
+                "app"
+            } else {
+                "phone"
+            };
             return presence
                 .watch(peer, self.pairing_counter)
                 .await
-                .map(|watch| (watch, Some("phone")))
+                .map(|watch| (watch, Some(class)))
                 .map_err(str::to_owned);
         }
         if !crate::subc::peer_route_permits_module(module, &identity) {
@@ -1552,13 +1560,11 @@ impl SubscriptionRelay {
         if self.closing.load(Ordering::Acquire) {
             return Err(FED_TARGET_UNAVAILABLE);
         }
+        // No class can watch vault approver operations: only unary calls check the vault hold.
         if !self.routes.permits_module(module)
             || (fed_core::profile::CONSUMED_SERVICES.contains(&module)
-                && if fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&op) {
-                    self.authority.device_class() != Some("phone")
-                } else {
-                    self.authority.device_class() != Some("computer")
-                })
+                && (fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&op)
+                    || self.authority.device_class() != Some("computer")))
         {
             return Err(FED_NOT_EXPOSED);
         }
@@ -3701,28 +3707,30 @@ mod tests {
         }
     }
 
-    // Admission check 4: no local catalog, or one without the module, refuses.
     #[tokio::test]
-    async fn an_app_cannot_watch_a_phone_only_vault_operation() {
-        let expose = vec![operation("claustrum", "secret.deposit")];
-        let peer = peer(&expose, 8);
-        let authority = ScriptedAuthority::verified(expose);
-        authority.set_device_class(Some("app"));
-        let local = catalog(vec![module(
-            "claustrum",
-            &[("secret.deposit", Some("watch"))],
-            WireConcurrency::ModuleManaged,
-        )]);
-        let mut fixture = Fixture::session(peer, SubscriptionLimits::new(), authority, local);
-        fixture
-            .subscribe_to(1, "claustrum", "secret.deposit", b"{}")
-            .await;
-        fixture
-            .expect_refused_undispatched(1, FED_NOT_EXPOSED)
-            .await;
-        fixture.cleanup();
+    async fn no_class_can_watch_a_vault_approver_operation() {
+        for class in ["phone", "app", "computer", "sim"] {
+            let expose = vec![operation("claustrum", "secret.deposit")];
+            let peer = peer(&expose, 8);
+            let authority = ScriptedAuthority::verified(expose);
+            authority.set_device_class(Some(class));
+            let local = catalog(vec![module(
+                "claustrum",
+                &[("secret.deposit", Some("watch"))],
+                WireConcurrency::ModuleManaged,
+            )]);
+            let mut fixture = Fixture::session(peer, SubscriptionLimits::new(), authority, local);
+            fixture
+                .subscribe_to(1, "claustrum", "secret.deposit", b"{}")
+                .await;
+            fixture
+                .expect_refused_undispatched(1, FED_NOT_EXPOSED)
+                .await;
+            fixture.cleanup();
+        }
     }
 
+    // Admission check 4: no local catalog, or one without the module, refuses.
     #[tokio::test]
     async fn missing_catalog_or_module_is_refused_target_unavailable() {
         let mut fixture = Fixture::new(16);

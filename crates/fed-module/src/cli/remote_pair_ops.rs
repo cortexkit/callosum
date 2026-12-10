@@ -35,7 +35,7 @@ enum Command<'a> {
     },
     Devices,
     Clear {
-        phone: &'a str,
+        device: &'a str,
     },
 }
 
@@ -131,9 +131,9 @@ fn parse_vault_hold<'a>(words: &[&'a str]) -> Result<Command<'a>, CliError> {
     if action != "clear" {
         return Err(unexpected_argument(action));
     }
-    let phone = required_argument(words.get(1).copied(), "phone")?;
+    let device = required_argument(words.get(1).copied(), "device")?;
     no_extra_arguments(words.get(2).copied())?;
-    Ok(Command::Clear { phone })
+    Ok(Command::Clear { device })
 }
 
 pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
@@ -451,16 +451,25 @@ async fn execute(
                 .map_err(output_error)?;
             }
         }
-        Command::Clear { phone } => {
+        Command::Clear { device } => {
             let inventory = ops
                 .call_management(DEVICES_READ_OPERATION, json!({}))
                 .await
                 .map_err(ops_error)?;
-            let phone = paired(&inventory, phone, "phone")?;
-            let name = label(phone);
-            let full = fingerprint(phone)?.to_owned();
+            let device = resolve_device(device_list(&inventory)?, device, "paired device")?;
+            if device["trust"] != "verified"
+                || !device["device_class"]
+                    .as_str()
+                    .is_some_and(crate::roster::DeviceClass::is_vault_approver_class)
+            {
+                return Err(CliError::usage(
+                    "the selected device is not a paired phone or app",
+                ));
+            }
+            let name = label(device);
+            let full = fingerprint(device)?.to_owned();
             let short = full[..8].to_owned();
-            let held = phone
+            let held = device
                 .get("vault_held")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);

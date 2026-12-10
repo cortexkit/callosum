@@ -230,13 +230,13 @@ Restore trust as recorded in a trust export. Stop the daemon before importing.
 
   export   Save trust settings to a JSON file.
   import   Restore trust settings from an export with the daemon stopped."),
-        ("vault-hold", "clear") => ("vault-hold clear", " <phone>
+        ("vault-hold", "clear") => ("vault-hold clear", " <device>
 
-On the target computer, confirm vault access for a remotely paired phone.
-Use the phone's name or full fingerprint."),
+On the target computer, confirm vault access for a remotely paired phone or desktop app.
+Use the device's name or full fingerprint."),
         ("vault-hold", _) => ("vault-hold", " <command>
 
-  clear   Confirm vault access for a remotely paired phone."),
+   clear   Confirm vault access for a remotely paired phone or desktop app."),
         ("devices", "ack") => ("devices ack", " <fingerprint> [--store <store-path>]
 
 Acknowledge a device's join notice by fingerprint.
@@ -326,7 +326,7 @@ Commands:
   roster        View or update the device trust roster.
   share         Turn a named share on or off for a paired device.
   trust         Save or restore trust settings.
-  vault-hold    Manage vault access for a remotely paired phone.
+  vault-hold    Manage vault access for a remotely paired phone or desktop app.
   withdraw      Withdraw this computer's pending enrollment.
 
   --version, -V           Print the version and build commit.

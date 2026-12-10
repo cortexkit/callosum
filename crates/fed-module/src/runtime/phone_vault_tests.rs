@@ -191,13 +191,23 @@ fn assert_refused(frame: &crate::forwarder::OutboundCallFrame) {
 
 #[tokio::test]
 async fn pairing_without_permission_groups_release_phone_gets_fixed_vault_actions() {
-    let mut peer = VaultPeer::new(Some(DeviceClass::Phone), false).await;
+    assert_fixed_vault_actions(DeviceClass::Phone).await;
+}
+
+#[tokio::test]
+async fn app_gets_fixed_vault_actions_and_device_access_switches_without_build_proof() {
+    assert_fixed_vault_actions(DeviceClass::App).await;
+}
+
+async fn assert_fixed_vault_actions(class: DeviceClass) {
+    let mut peer = VaultPeer::new(Some(class), false).await;
     let proof = peer
         .harness
         .admission
         .session_release_build(peer.session.admission_generation);
-    proof.store(true, Ordering::Release);
-    peer.release_build.store(true, Ordering::Release);
+    proof.store(class == DeviceClass::Phone, Ordering::Release);
+    peer.release_build
+        .store(class == DeviceClass::Phone, Ordering::Release);
     let authority = peer.harness.admission.authority_snapshot();
     assert!(authority
         .declaration_fence("claustrum", CallSurfaceKind::Management, "secret.home")
@@ -216,6 +226,13 @@ async fn pairing_without_permission_groups_release_phone_gets_fixed_vault_action
 
     let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&peer.session.shared));
     let key = peer.harness.peer_public;
+    rusqlite::Connection::open(peer.harness.root.join("store.db"))
+        .unwrap()
+        .execute(
+            "UPDATE roster SET device_class = ?2 WHERE peer_pubkey_hex = ?1",
+            rusqlite::params![key.to_hex(), class.as_str()],
+        )
+        .unwrap();
     let entry = peer.harness.store.roster_entry(key).unwrap().unwrap();
     runtime.publish_roster_entry_startup(key, entry);
     // Building the test runtime registers a second admission. Send switch
@@ -287,11 +304,14 @@ async fn pairing_without_permission_groups_release_phone_gets_fixed_vault_action
     assert!(may_start_deposit());
     proof.store(false, Ordering::Release);
     peer.release_build.store(false, Ordering::Release);
-    assert!(
-        !may_start_deposit(),
-        "final start must not reuse the earlier proof"
+    assert_eq!(
+        may_start_deposit(),
+        class == DeviceClass::App,
+        "phone proof is checked again; app routes do not need build proof"
     );
-    assert_eq!(peer.call(next + 3, "secret.deposit").await.kind, "error");
+    if class == DeviceClass::Phone {
+        assert_eq!(peer.call(next + 3, "secret.deposit").await.kind, "error");
+    }
     assert_eq!(
         peer.dispatch.dispatched_calls() as u64,
         vault_operations + 1
@@ -323,15 +343,12 @@ async fn phone_vault_exposed_operations_dispatch_with_phone_harness() {
 }
 
 async fn vault_peer_with_hold(
+    class: DeviceClass,
     exposed: bool,
     release: bool,
 ) -> (VaultPeer, mpsc::Receiver<SessionEvent>) {
-    let (mut peer, events) = VaultPeer::with_events(
-        Some(DeviceClass::Phone),
-        exposed,
-        Arc::new(AtomicBool::new(false)),
-    )
-    .await;
+    let (mut peer, events) =
+        VaultPeer::with_events(Some(class), exposed, Arc::new(AtomicBool::new(false))).await;
     if release {
         let proof = peer
             .harness
@@ -345,6 +362,11 @@ async fn vault_peer_with_hold(
     let store = Arc::clone(&peer.harness.store);
     let path = peer.harness.root.join("store.db");
     let db = rusqlite::Connection::open(path).unwrap();
+    db.execute(
+        "UPDATE roster SET device_class = ?2 WHERE peer_pubkey_hex = ?1",
+        rusqlite::params![key.to_hex(), class.as_str()],
+    )
+    .unwrap();
     db.execute("INSERT INTO remote_pair_grants SELECT peer_pubkey_hex, ceremony_counter, ?2, 1 FROM roster WHERE peer_pubkey_hex = ?1",
         rusqlite::params![key.to_hex(), DeviceKeypair::generate().unwrap().public().to_hex()]).unwrap();
     let dispatch = Arc::new(PeerDispatch::with_identity_provider(
@@ -374,7 +396,7 @@ async fn vault_peer_with_hold(
 }
 
 pub(crate) async fn held_vault_dispatch_case() -> serde_json::Value {
-    let (mut peer, _events) = vault_peer_with_hold(true, false).await;
+    let (mut peer, _events) = vault_peer_with_hold(DeviceClass::Phone, true, false).await;
     let request = serde_json::json!({"method": "secret.home", "params": {}});
     let frame = peer.call_request(1, request.clone()).await;
     assert_refused(&frame);
@@ -413,7 +435,7 @@ async fn remote_pair_vault_hold_applies_to_built_in_operations_for_a_release_pho
 }
 
 async fn assert_remote_pair_vault_hold(exposed: bool, release: bool) {
-    let (mut peer, events) = vault_peer_with_hold(exposed, release).await;
+    let (mut peer, events) = vault_peer_with_hold(DeviceClass::Phone, exposed, release).await;
     let key = peer.harness.peer_public;
     let store = Arc::clone(&peer.harness.store);
     let local = sender_local_catalog(
@@ -477,10 +499,12 @@ async fn assert_remote_pair_vault_hold(exposed: bool, release: bool) {
 }
 
 #[tokio::test]
-async fn phone_vault_secret_home_dispatches_for_phone_only() {
-    let mut phone = VaultPeer::new(Some(DeviceClass::Phone), true).await;
-    assert_eq!(phone.call(1, "secret.home").await.body, b"vault reply");
-    phone.cleanup();
+async fn secret_home_dispatches_only_for_vault_approver_classes() {
+    for (class, explicit) in [(DeviceClass::Phone, true), (DeviceClass::App, false)] {
+        let mut peer = VaultPeer::new(Some(class), explicit).await;
+        assert_eq!(peer.call(1, "secret.home").await.body, b"vault reply");
+        peer.cleanup();
+    }
     for class in [Some(DeviceClass::Sim), Some(DeviceClass::Computer), None] {
         let mut peer = VaultPeer::new(class, true).await;
         assert_refused(&peer.call(1, "secret.home").await);
@@ -529,9 +553,8 @@ async fn phone_exposed_to_transfer_operation_is_refused() {
 }
 
 #[tokio::test]
-async fn app_profile_listing_vault_operations_cannot_dispatch_them() {
-    // Inject stale exposure instead of parsing it: the live app class must
-    // still block both kinds of operation if an invalid assignment slips in.
+async fn app_vault_gate_refuses_nonapprover_operations_even_with_stale_exposure() {
+    // Inject stale exposure instead of accepting an invalid app profile.
     let mut peer = VaultPeer::new(Some(DeviceClass::App), true).await;
     {
         let mut state = peer.harness.admission.lock_state();
@@ -542,9 +565,23 @@ async fn app_profile_listing_vault_operations_cannot_dispatch_them() {
         });
         state.static_expose = expose.into();
     }
-    assert_refused(&peer.call(1, "secret.deposit").await);
+    assert_eq!(peer.call(1, "secret.deposit").await.body, b"vault reply");
     assert_refused(&peer.call(2, "credential.public_key").await);
+    assert_eq!(peer.dispatch.dispatched_calls(), 1);
+    peer.cleanup();
+}
+
+#[tokio::test]
+async fn remote_pair_vault_hold_refuses_an_app_until_local_clear() {
+    let (mut peer, _events) = vault_peer_with_hold(DeviceClass::App, false, false).await;
+    assert_refused(&peer.call(1, "secret.home").await);
     assert_eq!(peer.dispatch.dispatched_calls(), 0);
+    let key = peer.harness.peer_public;
+    let store = &peer.harness.store;
+    let generation = store.remote_pair_vault_hold(key).unwrap().unwrap();
+    assert!(store.remote_pair_vault_hold_clear(key, generation).unwrap());
+    assert_eq!(peer.call(2, "secret.home").await.body, b"vault reply");
+    assert_eq!(peer.dispatch.dispatched_calls(), 1);
     peer.cleanup();
 }
 
@@ -622,10 +659,10 @@ async fn release_build_stamp_needs_a_verified_phone() {
         let mut peer = VaultPeer::new_with_release_build(class, true, Arc::clone(&flag)).await;
         // A phone whose assertion failed never sets the flag: it binds here
         // exactly like a phone that never sent one.
-        let operation = if class == Some(DeviceClass::Phone) {
+        let operation = if class.is_some_and(DeviceClass::is_vault_approver) {
             "secret.deposit"
         } else {
-            // Non-phone classes are refused before dispatch; drive the bind
+            // Other classes are refused before dispatch; drive the bind
             // through the identity directly instead.
             let identity = peer_bind_identity(
                 &peer.session.peer,

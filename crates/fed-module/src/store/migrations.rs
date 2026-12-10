@@ -1871,4 +1871,16 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         version: 92,
         statements: "ALTER TABLE fed_identity ADD COLUMN effect_incarnation TEXT;",
     },
+    Migration {
+        version: 93,
+        statements: "
+            -- Apps could not use vault operations before this upgrade, so no
+            -- existing remote app grant has had its vault access confirmed.
+            UPDATE remote_pair_grants SET vault_held = 1
+                WHERE EXISTS (SELECT 1 FROM roster
+                    WHERE roster.peer_pubkey_hex = remote_pair_grants.peer_pubkey_hex
+                    AND roster.ceremony_counter = remote_pair_grants.pairing_generation
+                    AND roster.device_class = 'app');
+        ",
+    },
 ];

@@ -46,6 +46,7 @@ pub const PAIRING_COMPUTER_CONFIRM_OPERATION: &str = "callosum.pairing_computer_
 /// Local management mutation that cancels a QR or computer pairing window.
 pub const PAIRING_CANCEL_OPERATION: &str = "callosum.pairing_cancel";
 pub const REMOTE_PAIRING_OPEN_OPERATION: &str = "callosum.remote_pairing_open";
+pub const APPROVAL_KEY_CONFIRM_OPERATION: &str = "callosum.approval_key_confirm";
 pub const REMOTE_PAIRING_WATCH_OPERATION: &str = "callosum.remote_pairing_watch";
 pub const REMOTE_PAIRING_CONFIRM_OPERATION: &str = "callosum.remote_pairing_confirm";
 pub const REMOTE_PAIRING_CANCEL_OPERATION: &str = "callosum.remote_pairing_cancel";

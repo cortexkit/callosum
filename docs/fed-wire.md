@@ -505,7 +505,31 @@ C sends one `remote_pair_confirm` for the exact live `(window_id, generation, tr
 
 **Grant and phone vault hold.** T grants only when C and D both confirm for the same live attempt. Under the profile-writer lock, a profile entry written for the grant remains pending and cannot authorize access until the roster commit. T clears the pending marker after commit or removes the pending entry on refusal. T rechecks that it still owns the window at the claimed generation, that the window is durably marked consumed, and that the deadline has not passed. It authenticates D's handshake key against the pinned key, and repeats the open checks, including C's pairing generation, D's enrollment/supersession coordinates, the bound class/profile and expected roster version. On any mismatch, nothing grants. In one durable transaction, T writes the verified roster row under the class profile with a new pairing id, then an audit row naming C, then the granted receipt for that pairing id. When re-pairing, T deletes prior receipts for D in the same transaction before storing the new receipt. Only after commit does T send `granted`, using its authenticated T key, and post a notice on T naming the paired device and C. D pins only after its own local match for this attempt **and** `granted`, and only if `target_key` is the T key authenticated by the handshake. An early or wrong-key `granted` never pins.
 
-A remotely paired phone gets the phone profile, with a separate per-peer hold on `PHONE_VAULT_OPERATIONS`. The catalog omits held operations, and the final dispatch fence refuses them with `fed_not_exposed`. Only a local operator confirmation on T (T's desktop app or `ck callosum`) clears the hold; C's consent and App Attest cannot clear it. `devices_read` on T marks held peers. A phone paired by QR on T does not get this hold.
+A remotely paired phone or app has a separate per-peer hold on `PHONE_VAULT_OPERATIONS`. The catalog omits held operations, and the final dispatch fence refuses them with `fed_not_exposed`. Only a local operator confirmation on T (T's desktop app or `ck callosum`) clears the hold; C's consent and App Attest cannot clear it. `devices_read` on T marks held peers. A phone or app paired by QR on T does not get this hold. On upgrade, existing remote app grants also start held because they have never had this confirmation.
+
+**Vouching for a desktop approval key.** After a person confirms on computer A,
+A may vouch for a desktop app D's hardware approval key on computer B. The two
+frames below have no body and use the same ordinary computer session control path
+as remote pairing. Both hellos must offer `approval-key-v1`; neither a share
+session nor a session from a peer other than a current verified computer may send
+these frames. Receiving one in either case is a protocol violation.
+
+```json
+{"type":"approval_key_vouch","request_id":"<32 hex>","device_key":"<64 hex>","approval_key":"<base64>"}
+{"type":"approval_key_result","request_id":"<32 hex>","outcome":"refused","reason":"not_allowed"}
+{"type":"approval_key_result","request_id":"<32 hex>","outcome":"registered","fingerprint":"<64 lowercase hex>","pairing_id":"<id>"}
+```
+
+Both headers reject additional fields. `device_key` is D's static key, and `approval_key` is
+standard base64 of the 65-byte uncompressed SEC1 P-256 point. B may record it
+only when A's current remote-pair allow state includes `app` and D is a current
+verified roster `app`. A refused result includes just `reason` (`not_allowed`,
+`not_paired` or `bad_key`); a successful result includes just `fingerprint`
+(SHA-256 of the key bytes) and `pairing_id` in addition to the common fields.
+Successful outcomes are `registered`, `already_registered` (the same key) and
+`replaced`. The `request_id` matches the vouch on that session. B commits the
+key and its audit row together before replying. Re-pairing or unpairing D drops
+the key. A vouch does not attest D's later sessions or give them a `build_class`.
 
 **Half-paired and status.** If D recorded its match but lost the result, it remains unpinned and may keep only the attempt's id, generation, transcript hash, authenticated T key and its own match. This is a lookup receipt, never resumable ceremony state or nonces. D does not keep a receipt after a ceremony `not_granted` or `bye`; it deletes an existing receipt on a status `not_granted`. D offers **Check status** separately while holding a receipt. **Start pairing** always supersedes and deletes any old receipt before starting, regardless of status availability.
 
@@ -563,8 +587,8 @@ system-prompt approval or, in case (b) on a platform without a system prompt,
 the typed confirmation specified in push-wire's **Local batch management on C**.
 Build the prompt from C's own records, not caller
 text. Name D and every T with their short fingerprints and say each T gives
-its standard access for D's class. Say phone vault actions wait for a
-confirmation on each T, or that a desktop app gets no vault access. An
+its standard access for D's class. Say that vault actions wait for confirmation
+on each T for either device class. An
 unavailable, cancelled, lost or timed-out prompt outside that typed-confirmation
 flow declines the batch without
 opening any child. Approval covers only the named list or a subset, never
@@ -827,6 +851,8 @@ Protocol-defined integer fields in fed headers/bodies MUST be non-negative integ
 | `remote_pair_cancel` | C → T, ordinary computer session | none | cancel the named live window (§3.10; requires `remote-pair-v1`) |
 | `remote_pair_done` | T → C, ordinary computer session | none | terminal outcome after opened (§3.10; requires `remote-pair-v1`) |
 | `remote_pair_refused` | T → C, ordinary computer session | none | typed open or window failure (§3.10; requires `remote-pair-v1`) |
+| `approval_key_vouch` | A → B, ordinary computer session | none | A vouches for a desktop app approval key (§3.10; requires `approval-key-v1`) |
+| `approval_key_result` | B → A, ordinary computer session | none | recorded key or refusal (§3.10; requires `approval-key-v1`) |
 | `remote_pair_window` | T → D, remote ceremony only | none | the authenticated window binding before the commitment (§3.10) |
 | `remote_pair_match` | D → T, remote ceremony only | none | D's codes-match answer (§3.10) |
 | `remote_pair_status` | D → T, remote status only | none | request the saved result for one attempt (§3.10) |
@@ -899,6 +925,7 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
   - **`share-v1`**: this side serves share sessions (§3.7, §8.10). Only a serving side (a computer) lists it, and it lists it in **every** hello it sends while it can serve them, on ordinary sessions too, because a phone learns it from whatever session it has. It is not negotiated per session: it is an advertisement the phone records. A share session is opened only toward a side whose hello listed it; the three share types are legal only on a share session (§3.7) and are §12 violations on any other.
   - **`leaf-bridge-v1`**: this side opens and serves leaf bridges (§3.9). A computer lists it only in hellos to peers whose roster class is `computer`. It is negotiated when both hellos list it; `bridge_request` and `bridge_refused` are legal only on an ordinary session where it is negotiated, and a computer opens a bridge only to a peer whose current ordinary session negotiated it.
   - **`remote-pair-v1`**: this computer understands the §3.10 C↔T control frames. List it only in ordinary hellos to peers whose roster class is `computer`. Both hellos must list it before either side sends any remote-pairing control frame. It does not itself give permission to confirm.
+  - **`approval-key-v1`**: this computer understands desktop approval-key vouches and results (§3.10). List it only in ordinary hellos to current verified roster computers. Both hellos must list it; negotiation alone does not grant permission to vouch.
   - **`framed-calls-v1`**: the peer understands framed management calls: a `call` with `framed: true` whose body is the §8.1 length-prefixed JSON head followed by raw payload bytes (§8.3), and the catalog's operation `payload` declarations (§7.1). It is negotiated only when both hellos list `framed-calls-v1` and `mgmt-v1` (only management operations accept payloads), the same both-sides rule as `subscribe-v1`. An origin (a phone) sends a framed call only on a session where it is negotiated; receiving one on any other session is a §12 protocol violation, closed before anything is admitted or dispatched. On a session without it the serving side shows no `payload` declarations, so the catalog bytes are exactly those of a module that declares none. Callosum lists it in every hello as a serving side; it never originates framed calls.
 
   **Retired: `deferred-v1`.** Peers running older versions may still offer this feature, but
@@ -1127,9 +1154,9 @@ The tool name lives **inside** the body (the v1 provider tool-call contract: `{ 
 
 **Management calls get the same discipline.** For `surface:"management"`: strict-JSON parse of the body into the management contract: `method` (string, operation identifier rules including dots), `params` (object), and a flatten-map for unknown fields; parse failure → `fed_bad_call`. The step-1 refusals apply unchanged: a top-level `preset` (the management contract has none today; refusing it on both surfaces keeps a later contract version from opening the same hole) and any number that would not survive re-serialization exactly → `fed_bad_call`. Exposure check runs against the parsed `method` on the operation axis of the profile allowlist. A string exposed as a tool name never admits a management method, and vice versa; the axes are disjoint by construction. Allowed → re-serialize and forward on a `RouteTarget::ManagementSurface` loopback route. The check-vs-use guarantee is identical to tools: checked object and executed object are the same value by construction.
 
-**Consumed services and the phone vault exception.** Modules callosum consumes
+**Consumed services and the vault approver exception.** Modules callosum consumes
 (`claustrum`) may expose static management operations to current roster computers,
-except for these eleven phone-only management operations:
+except for these eleven management operations for roster phones and apps:
 `secret.home`, `secret.phone_keys_register`, `secret.deposit_keys`,
 `secret.deposit`, `secret.approve`, `secret.list`, `secret.delete`,
 `secret.revoke_grant`, `manifest.approve`, `access.approve`, and
@@ -1139,36 +1166,35 @@ account's secrets, approve a bot's GitHub App gaining a repository, approve a
 module's request for access to a vault item, and seal the vault's recovery
 passkey file after the person approves its card.
 Each operation must still appear in the peer's effective exposure, and each call
-checks the current roster cache through its `fed-phone:<fingerprint>` identity;
+checks the current roster through its `fed-phone:<fingerprint>` or
+`fed-app:<fingerprint>` identity. An app gets these operations from the live
+vault catalog and its Device Access switches, not through a static profile;
 the forwarded harness is never `callosum-self`, the identity reserved for
 callosum's own vault calls. Computer, simulator, and unknown
 classes are refused for these operations, including after a phone is reclassed.
 Other vault operations require a static profile assigned exclusively to roster
 computers. Startup, CLI load/save, and live profile reload validate those assignments;
 calls, subscriptions, and catalog generation recheck the current roster class.
-Simulators, apps and unknown classes receive no vault operations. All vault tools and
-organization-grant vault exposures remain excluded. Phone operations do not admit
+Simulators and unknown classes receive no vault operations. All vault tools and
+organization-grant vault exposures remain excluded. These operations do not admit
 watches or share sessions; all vault entries in `share_operations` are rejected at
 profile load. Computer-class module-route permission is not exposure authority,
 and the never-federate list still applies.
 
-**Callosum's own operations: the phone consent-key exception.** This is the one
-place a peer reaches an operation callosum serves itself, and the one place a
-management call is admitted without an entry in the peer's exposure. Exactly two
-operations on module `callosum`, named by full method in one fixed list, take the
-place of the exposure check (`fed_unknown_module` and `fed_not_exposed` on the
-operation axis): `callosum.consent_key_register` (kind `mutate`) and
-`callosum.consent_key_status` (kind `query`). Nothing else changes for them: the
+**Callosum's own approval operations.** `callosum.consent_key_register` (kind
+`mutate`) and `callosum.consent_key_status` (kind `query`) are served by
+callosum without an entry in the peer's exposure. The
 call-shape, mgmt-v1, never-federate, mutability and ledger rules apply as to any
-management call, and the final-start fence rechecks them. They are admitted only
-from a peer whose live roster class is `phone`, whose trust is verified, and whose
-current session's release-build proof (App Attest on iOS) verified (§3.6.1; the session's routes carry
-`build_class: production`). Every other peer, including a simulator, a phone on a
+management call, and the final-start fence rechecks them. Both are admitted
+for a verified roster `phone` whose current session's release-build proof
+verified (§3.6.1; routes carry `build_class: production`). A verified roster
+`app` can call status and the presence watch and answer (push-wire.md), without
+build proof, but cannot register directly. Other peers, including a simulator, a phone on a
 session without a verified assertion, a computer, and a phone reclassed away from
 `phone`, gets `fed_not_exposed`, exactly as for an unexposed operation, so the
 exception reveals nothing. They are never forwarded to the local daemon: callosum
 answers them from its own store. No local caller reaches them, and no expose
-profile lists them. A session that qualifies finds both operations under module
+profile lists them. A session that qualifies finds the admitted operations under module
 `callosum` in its catalog snapshot (§7.1); one that verifies its assertion after
 its first snapshot receives a new snapshot listing them.
 
@@ -1714,7 +1740,7 @@ The serving side pins a daemon-backed watch open to the same catalog entry it ch
 | 4 | `module` is configured for the peer | `fed_unknown_module` |
 | 5 | a local catalog is held and lists the module | `fed_target_unavailable` |
 | 6 | the peer's exposure is determinate | `fed_target_unavailable` |
-| 7 | `op` is exposed to the peer on the operation axis (an org-grant exposure takes precedence over the static profile, and an empty grant denies everything) and is not on the never-federate list. A consumed service additionally requires static operation exposure, current roster class `computer`, and route harness `fed-computer:` (§8.4); the eleven phone-only operations of §8.3 cannot be watched | `fed_not_exposed` |
+| 7 | `op` is exposed to the peer on the operation axis (an org-grant exposure takes precedence over the static profile, and an empty grant denies everything) and is not on the never-federate list. A consumed service additionally requires static operation exposure, current roster class `computer`, and route harness `fed-computer:` (§8.4); the eleven vault approver operations of §8.3 cannot be watched | `fed_not_exposed` |
 | 8 | `op` is a watch operation (§7.1) | `fed_not_exposed` |
 | 9 | the module's management concurrency is not `serial` (one held watch would take a serial module's only route credit) | `fed_not_exposed` |
 | 10 | the body is valid (above) | `fed_bad_call` |
@@ -2224,7 +2250,7 @@ Validation and semantics:
   rather than read as "default", so a templated or half-deleted value cannot
   quietly run as a setting nobody chose.
 - **Profile load validation (fail-loud at startup):** a peer `public_key_hex` MUST decode to 32 bytes; the profile is rejected if any peer key equals this device's own public key (self-peering), duplicates another peer's key, or collides with another peer's **fingerprint**; X25519 low-order/small-subgroup points are rejected. `snow` performs no all-zero or small-order check of its own (it completes a handshake whose Diffie-Hellman results are all zero), so rejecting them is the implementation's own job and is required, not optional: at profile load, and again for a remote static as it is received (callosum checks in the IK pin check and in both pairing trials).
-- **Consumed services by device class:** an exposure profile that lists a consumed-service module (in `expose` or `share_operations`) may be assigned to a rostered `computer`. Assigning one to a rostered `app` is a load error. For any other class, the only consumed-service entries allowed are the phone-only vault operations of §8.3; any other consumed-service entry is a load error.
+- **Consumed services by device class:** an exposure profile that lists a consumed-service module (in `expose` or `share_operations`) may be assigned to a rostered `computer`. Assigning one to a rostered `app` is a load error: apps use the built-in vault list instead. For any other class, the only consumed-service entries allowed are the eleven vault approver operations of §8.3; any other consumed-service entry is a load error. The live class gates still apply.
 - Deny-all default: a peer with no `expose_profile` can connect, exchange catalogs (receiving an **empty** snapshot from us), and call nothing. `expose` entries are structured objects, not delimited strings, so there is no split-character ambiguity.
 - **Trust gate (both directions):** a peer the roster does not hold as verified can still establish a Noise session and send keepalives. Its exposure set behaves as empty in both directions: (1) the serving side advertises no tools or management operations to that peer and refuses every forwarded call at the exposure boundary, and (2) the receiving side builds no `fed:<fp>:*` loopback providers from that peer's advertised snapshot.
 - The device private key is held in the vault module and never leaves this computer or reaches a log (I4). Connected Devices creates it on a fresh install and refuses to start rather than replace a recorded identity.
@@ -2379,4 +2405,5 @@ Numbered revisions are listed in order. Later amendments were named by the hello
 | `share-v2` | Added share framing and the v2 share-session budgets (§3.7, §8.10, §10, §14e), leaving the share-v1 wire and vectors unchanged. |
 | `on-behalf-v1` | Added agent claims on calls (§8.11). |
 | `call-origin-v1` | Added call origin facts (§8.12). |
+| `approval-key-v1` | Added computer-to-computer desktop approval-key vouches and results (§3.10, §5.1, §6) and app approval operation admission (§8.3). |
 | `deferred-v1` retired | Removed deferred calls: callosum no longer offers or negotiates `deferred-v1`, and a call still marked `deferred` is answered as §6 and §8.11 describe. |

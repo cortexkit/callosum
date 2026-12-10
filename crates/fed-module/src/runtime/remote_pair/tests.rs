@@ -2,6 +2,9 @@
 // desktop app being paired, C is the computer that confirms it, and T is the
 // computer D is being paired with.
 use super::*;
+
+#[path = "approval_key_tests.rs"]
+mod approval_key_tests;
 use crate::runtime::qr_pairing_tests::Fixture;
 use fed_core::{
     frame::FedHeader,
@@ -160,6 +163,18 @@ impl Rig {
         name: &str,
         batch_device: Option<(Class, bool)>,
     ) -> Link {
+        self.control_with_approval_key(keypair, generation, name, batch_device, false)
+            .await
+    }
+
+    async fn control_with_approval_key(
+        &self,
+        keypair: &DeviceKeypair,
+        generation: u64,
+        name: &str,
+        batch_device: Option<(Class, bool)>,
+        approval_key: bool,
+    ) -> Link {
         let (mut target, mut confirmer) = tokio::io::duplex(4096);
         let pinned = [keypair.public()];
         let (ta, ca) = tokio::join!(
@@ -177,11 +192,17 @@ impl Rig {
         let (mut ta, mut ca) = (ta.unwrap(), ca.unwrap());
         let session = ta.handshake_hash();
         let hello = |name: &str| HelloParams {
-            features: if batch_device.is_some_and(|(_, subs)| subs) {
-                vec![wire::FEATURE.into(), "subscribe-v1".into()]
-            } else {
-                vec![wire::FEATURE.into()]
-            },
+            features: [
+                Some(wire::FEATURE),
+                batch_device
+                    .is_some_and(|(_, subs)| subs)
+                    .then_some("subscribe-v1"),
+                approval_key.then_some(fed_core::approval_key::FEATURE),
+            ]
+            .into_iter()
+            .flatten()
+            .map(str::to_owned)
+            .collect(),
             max_subscriptions: 16,
             max_body_bytes: 16_384,
             max_in_flight: 16,
@@ -211,6 +232,8 @@ impl Rig {
             ambiguous_open: Arc::default(),
             last_opened: Arc::default(),
             batch_device,
+            remote_pair: batch_device.is_none(),
+            approval_key,
             rotate: Some(target_driver.rekey_trigger()),
         };
         control.observe_driver(&mut target_driver);

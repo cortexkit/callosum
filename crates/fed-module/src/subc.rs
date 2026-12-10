@@ -3679,7 +3679,7 @@ impl LocalDispatch for PeerDispatch {
         if crate::consent_key::is_phone_consent_key_call(module, surface, &name) {
             finish!(self.serve_consent_key_call(&body, framed).await);
         }
-        if crate::consent_key::is_release_phone_operation(module, surface, &name) {
+        if crate::consent_key::is_approval_operation(module, surface, &name) {
             if framed || name != crate::presence::ANSWER {
                 finish!(DispatchOutcome::NotExposed);
             }
@@ -4084,9 +4084,9 @@ fn peer_route_permits_call(
     identity: &BindIdentity,
 ) -> bool {
     // The built-in approval operations take the place of exposure with a
-    // caller rule: a phone session whose release-build proof verified.
-    if crate::consent_key::is_release_phone_operation(module, surface, name) {
-        return crate::consent_key::identity_admits(identity);
+    // caller rule, rather than a module exposure entry.
+    if crate::consent_key::is_approval_operation(module, surface, name) {
+        return crate::consent_key::approval_identity_admits(identity, name);
     }
     if crate::runtime::declared_operations::is_own_declared_operation_call(module, surface, name) {
         return crate::runtime::declared_operations::identity_admits_own_call(identity, name);
@@ -4101,7 +4101,13 @@ fn peer_route_permits_call(
             return false;
         }
         if fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&name) {
-            return identity.harness.starts_with("fed-phone:");
+            return identity
+                .harness
+                .strip_prefix("fed-")
+                .and_then(|harness| harness.split_once(':'))
+                .is_some_and(|(class, _)| {
+                    crate::roster::DeviceClass::is_vault_approver_class(class)
+                });
         }
     }
     peer_route_permits_module(module, identity)
@@ -4698,7 +4704,7 @@ mod consumed_route_tests {
     }
 
     #[tokio::test]
-    async fn phone_vault_framed_calls_use_the_same_operation_and_class_gate() {
+    async fn vault_approver_framed_calls_use_the_same_operation_and_class_gate() {
         let inner = ConsumerDispatchShared::disconnected();
         inner.set_scripted_outcome(DispatchOutcome::Response {
             body: vec![],
@@ -4707,6 +4713,8 @@ mod consumed_route_tests {
         for (class, method, allowed) in [
             ("phone", "secret.deposit", true),
             ("phone", "secret.read", false),
+            ("app", "secret.deposit", true),
+            ("app", "secret.read", false),
             ("sim", "secret.deposit", false),
             ("computer", "secret.deposit", false),
             ("unknown", "secret.deposit", false),
@@ -4738,7 +4746,7 @@ mod consumed_route_tests {
                 assert!(matches!(outcome, DispatchOutcome::NotExposed));
             }
         }
-        assert_eq!(inner.dispatched_calls(), 1);
+        assert_eq!(inner.dispatched_calls(), 2);
     }
 
     #[tokio::test]

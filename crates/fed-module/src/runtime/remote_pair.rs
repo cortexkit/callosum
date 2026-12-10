@@ -23,8 +23,11 @@ use tokio_util::task::TaskTracker;
 #[path = "remote_pair/ceremony.rs"]
 mod ceremony;
 pub(crate) use ceremony::Accepted;
+#[path = "remote_pair/approval_key.rs"]
+mod approval_key;
 #[path = "remote_pair/arbiter.rs"]
 mod arbiter;
+pub use approval_key::handle_approval_key_confirm;
 #[path = "remote_pair/batch.rs"]
 pub(crate) mod batch;
 #[path = "remote_pair/confirmer.rs"]
@@ -51,6 +54,8 @@ pub(crate) struct Control {
     pub ambiguous_open: Arc<std::sync::atomic::AtomicBool>,
     pub last_opened: Arc<std::sync::atomic::AtomicU64>,
     pub batch_device: Option<(Class, bool)>,
+    pub remote_pair: bool,
+    pub approval_key: bool,
     /// Asks the ordinary session to rotate, when its driver supplied one.
     pub rotate: Option<fed_core::session::RekeyTrigger>,
 }
@@ -78,6 +83,10 @@ impl Control {
         }
     }
     async fn send(&self, frame: Frame) -> bool {
+        self.send_header(frame.header().into_bytes()).await
+    }
+
+    async fn send_header(&self, header_json: Vec<u8>) -> bool {
         if self.ended.is_cancelled() {
             return false;
         }
@@ -85,7 +94,7 @@ impl Control {
             tokio::time::timeout(
                 Duration::from_secs(3),
                 self.handle.send(OutboundFrame {
-                    header_json: frame.header().into_bytes(),
+                    header_json,
                     body: Vec::new(),
                 })
             )
@@ -323,6 +332,7 @@ pub struct RemotePairHub {
     pub(crate) confirmer: confirmer::Confirmer,
     arbiter: arbiter::Arbiter,
     pub(crate) batches: batch::Coordinator,
+    approval_keys: approval_key::Pending,
     tasks: TaskTracker,
     task_admission: Mutex<()>,
     #[cfg(test)]
@@ -384,6 +394,7 @@ impl RemotePairHub {
             confirmer: confirmer::Confirmer::default(),
             arbiter: arbiter::Arbiter::default(),
             batches: batch::Coordinator::default(),
+            approval_keys: approval_key::Pending::default(),
             tasks: TaskTracker::new(),
             task_admission: Mutex::new(()),
             #[cfg(test)]

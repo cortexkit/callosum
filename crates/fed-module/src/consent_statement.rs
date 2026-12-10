@@ -142,7 +142,7 @@ pub struct CardBinding {
     pub expires_at_ms: u64,
 }
 
-/// A paired phone as the store currently records it.
+/// A paired approving device as the store currently records it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CurrentPhone {
     pub peer: PublicKey,
@@ -155,6 +155,10 @@ pub trait PhoneDirectory: Send + Sync {
     /// The peer whose fingerprint this is, when it is currently paired,
     /// verified, not tombstoned and of class `phone`.
     fn current_phone(&self, device_fingerprint: &str) -> Option<CurrentPhone>;
+    /// Presence can also use an app pairing, but settings cards keep using phones.
+    fn current_app(&self, _device_fingerprint: &str) -> Option<CurrentPhone> {
+        None
+    }
     /// The consent key registered for exactly this pairing of the peer.
     fn consent_key(&self, peer: PublicKey, pairing_id: &str) -> Option<[u8; 65]>;
     /// Whether any currently paired phone has a key for its current pairing,

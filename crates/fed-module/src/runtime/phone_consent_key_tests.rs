@@ -14,15 +14,20 @@ struct ConsentPeer {
     dispatch: Arc<ConsumerDispatchShared>,
     forwarder: Forwarder<PeerDispatch>,
     output: mpsc::Receiver<OutboundCallFrame>,
+    events: mpsc::Receiver<SessionEvent>,
 }
 
 impl ConsentPeer {
     async fn new(class: Option<DeviceClass>, release_build: bool) -> Self {
-        let mut harness =
-            Harness::new(&[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1]).await;
+        let mut harness = Harness::new(&[
+            FEATURE_MGMT_V1,
+            FEATURE_EFFECTS_V1,
+            fed_core::session::FEATURE_SUBSCRIBE_V1,
+        ])
+        .await;
         let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
         // No exposure at all: the operations must be reachable without it.
-        let (mut session, _events, dispatch, _link) =
+        let (mut session, events, dispatch, _link) =
             harness.peer_session_with_catalog_and_exposure(None, None, &[], catalog);
         let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
         entry.device_class = class;
@@ -77,6 +82,7 @@ impl ConsentPeer {
             &session.release_build,
             pairing_counter,
         );
+        session.pairing_counter = pairing_counter;
         dispatch.set_scripted_outcome(DispatchOutcome::Response {
             body: b"forwarded to the daemon".to_vec(),
             binary: false,
@@ -120,6 +126,7 @@ impl ConsentPeer {
             dispatch,
             forwarder,
             output,
+            events,
         }
     }
 
@@ -178,6 +185,156 @@ fn status() -> serde_json::Value {
 
 fn body(frame: &OutboundCallFrame) -> serde_json::Value {
     serde_json::from_slice(&frame.body).unwrap()
+}
+
+#[tokio::test]
+async fn desktop_approval_daemon_request_crosses_the_app_session_and_verifies_its_signature() {
+    use crate::presence_statement::{Answer, Binding};
+    use base64::Engine;
+    use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+    use serde_json::{json, Value};
+
+    let ConsentPeer {
+        mut harness,
+        session,
+        dispatch,
+        events,
+        ..
+    } = ConsentPeer::new(Some(DeviceClass::App), false).await;
+    let device = harness.peer_public;
+    let fingerprint = device.fingerprint();
+    let confirmer = PublicKey::from_hex(&"03".repeat(32)).unwrap();
+    let db = rusqlite::Connection::open(harness.root.join("store.db")).unwrap();
+    db.execute("INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch, device_class, ceremony_counter) VALUES (?1, 'local_verified', 1, '0', 'computer', 1)", [confirmer.to_hex()]).unwrap();
+    db.execute("INSERT INTO remote_pair_permissions (peer_pubkey_hex, pairing_generation, phone, app) VALUES (?1, 1, 0, 1)", [confirmer.to_hex()]).unwrap();
+    drop(db);
+    let key = SigningKey::from_slice(&[0x5a; 32]).unwrap();
+    let point = key.verifying_key().to_encoded_point(false);
+    assert!(matches!(
+        harness
+            .store
+            .approval_key_vouch(
+                confirmer,
+                1,
+                [1; 16],
+                *device.as_bytes(),
+                Some(point.as_bytes().try_into().unwrap()),
+                || true
+            )
+            .unwrap(),
+        Some(fed_core::approval_key::Outcome::Stored { .. })
+    ));
+    let shutdown = session.shared.shutdown.clone();
+    let task = harness.spawn_production_session(session, events);
+
+    async fn receive(h: &mut Harness, wanted: impl Fn(&FedHeader) -> bool) -> FedFrame {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let frame = h.next_peer_frame(Duration::from_secs(30)).await;
+                if wanted(&frame.header) {
+                    return frame;
+                }
+                assert!(
+                    !matches!(
+                        frame.header,
+                        FedHeader::SubscriptionRefused { .. } | FedHeader::Bye { .. }
+                    ),
+                    "{frame:?}"
+                );
+            }
+        })
+        .await
+        .unwrap()
+    }
+    let header = fed_core::frame::subscription_header(&FedHeader::Subscribe {
+        id: 1,
+        module: "callosum".into(),
+        op: presence::WATCH.into(),
+    })
+    .unwrap();
+    harness
+        .peer_noise
+        .send_all(
+            &mut harness.peer_stream,
+            &encode_frame(&header, b"{}").unwrap(),
+        )
+        .await
+        .unwrap();
+    receive(&mut harness, |header| {
+        matches!(header, FedHeader::Open { id: 1 })
+    })
+    .await;
+
+    let registry = Arc::clone(dispatch.presence().unwrap());
+    let req = PresenceRequest::new(
+        "12".repeat(16),
+        fingerprint.clone(),
+        "Confirm this action".into(),
+        "example-module".into(),
+        fed_core::time::now_ms() + 30_000,
+    );
+    let reply = tokio::spawn(async move {
+        presence::handle_daemon_request(Some(&registry), req, CancellationToken::new()).await
+    });
+    let notice = receive(&mut harness, |header| {
+        matches!(header, FedHeader::Notice { id: 1, .. })
+    })
+    .await;
+    let notice: Value = serde_json::from_slice(&notice.body).unwrap();
+    assert_eq!(notice["device_fingerprint"], fingerprint);
+    let binding = Binding {
+        computer: notice["computer"].as_str().unwrap(),
+        device_fingerprint: notice["device_fingerprint"].as_str().unwrap(),
+        expires_at_ms: notice["expires_at_ms"].as_u64().unwrap(),
+        pairing_id: notice["pairing_id"].as_str().unwrap(),
+        request_id: notice["request_id"].as_str().unwrap(),
+        summary_sha256: notice["summary_sha256"].as_str().unwrap(),
+    };
+    let statement = binding.canonical_statement(Answer::Approve);
+    let wrong = SigningKey::from_slice(&[0x5b; 32]).unwrap();
+    for (seq, signing) in [(1, &wrong), (2, &key)] {
+        let signature: Signature = signing.sign(statement.as_bytes());
+        let params = json!({"request_id": binding.request_id, "statement": statement,
+            "signature": base64::engine::general_purpose::STANDARD.encode(signature.to_der())});
+        let header = call_header(
+            INC_B,
+            seq,
+            "callosum",
+            Some(&CallSurface::Management),
+            Some(true),
+            None,
+            30_000,
+        );
+        let body =
+            serde_json::to_vec(&json!({"method": presence::ANSWER, "params": params})).unwrap();
+        harness
+            .peer_noise
+            .send_all(
+                &mut harness.peer_stream,
+                &encode_frame(&header, &body).unwrap(),
+            )
+            .await
+            .unwrap();
+        let terminal = receive(&mut harness, |header| matches!(header, FedHeader::CallFrame { effect, last: true, .. } if effect.seq == seq)).await;
+        let body: Value = serde_json::from_slice(&terminal.body).unwrap();
+        if seq == 1 {
+            assert_eq!(body["code"], "fed_presence_bad_statement");
+            assert_eq!(body["detail"]["reason"], "signature");
+        } else {
+            assert_eq!(body, json!({}));
+        }
+    }
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(30), reply)
+            .await
+            .unwrap()
+            .unwrap()
+            .outcome,
+        PresenceOutcome::Verified
+    );
+    shutdown.cancel();
+    task.await.unwrap();
+    harness.cleanup();
 }
 
 #[tokio::test]
@@ -244,7 +401,6 @@ async fn sims_computers_unknown_classes_and_unattested_phones_are_refused() {
         // test simulator paired with class phone.
         (Some(DeviceClass::Phone), false),
         (Some(DeviceClass::Sim), true),
-        (Some(DeviceClass::App), true),
         (Some(DeviceClass::Computer), true),
         (None, true),
     ] {
@@ -257,6 +413,21 @@ async fn sims_computers_unknown_classes_and_unattested_phones_are_refused() {
                 "{class:?} release_build={release_build}"
             );
         }
+        assert!(peer.harness.store.consent_key_owners().unwrap().is_empty());
+        assert_eq!(peer.dispatch.dispatched_calls(), 0);
+        peer.cleanup();
+    }
+}
+
+#[tokio::test]
+async fn desktop_approval_app_can_read_key_status_but_cannot_register() {
+    for release_build in [false, true] {
+        let mut peer = ConsentPeer::new(Some(DeviceClass::App), release_build).await;
+        assert_eq!(
+            body(&peer.call(1, register()).await)["code"],
+            "fed_not_exposed"
+        );
+        assert_eq!(body(&peer.call(2, status()).await)["state"], "none");
         assert!(peer.harness.store.consent_key_owners().unwrap().is_empty());
         assert_eq!(peer.dispatch.dispatched_calls(), 0);
         peer.cleanup();
@@ -344,7 +515,7 @@ async fn snapshot_for(class: Option<DeviceClass>, release_build: bool, watches: 
 }
 
 #[tokio::test]
-async fn only_an_attested_phone_session_sees_the_consent_key_operations_in_its_catalog() {
+async fn consent_key_catalog_keeps_phone_proof_and_omits_registration_for_apps() {
     let frame = snapshot_for(Some(DeviceClass::Phone), true, false).await;
     assert_eq!(
         callosum_operations(&frame),
@@ -355,10 +526,18 @@ async fn only_an_attested_phone_session_sees_the_consent_key_operations_in_its_c
             {"name": "callosum.own_declared_operations_read", "kind": "query"},
         ]))
     );
+    let app = snapshot_for(Some(DeviceClass::App), false, true).await;
+    assert_eq!(
+        callosum_operations(&app),
+        Some(serde_json::json!([
+            {"name": STATUS_OPERATION, "kind": "query"},
+            {"name": presence::ANSWER, "kind": "mutate"},
+            {"name": presence::WATCH, "kind": "query", "delivery": "watch"},
+        ]))
+    );
     for (class, release_build) in [
         (Some(DeviceClass::Phone), false),
         (Some(DeviceClass::Sim), true),
-        (Some(DeviceClass::App), true),
         (Some(DeviceClass::Computer), true),
         (None, true),
     ] {

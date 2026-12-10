@@ -1,0 +1,175 @@
+{
+  "local_replies": [
+    {
+      "code": "fed_operator_app_only",
+      "message": "This computer's safety level allows this change only from the Alfonso app."
+    },
+    {
+      "code": "fed_not_enrolled",
+      "message": "the app is not a live approved account device"
+    },
+    {
+      "code": "fed_not_paired",
+      "message": "the target is not a current verified computer"
+    },
+    {
+      "code": "fed_peer_unreachable",
+      "detail": {
+        "retryable": true
+      },
+      "message": "the computer has no live approval-key session"
+    },
+    {
+      "code": "fed_bad_request",
+      "message": "expected a computer fingerprint, an app static key, and an uncompressed P-256 approval key"
+    },
+    {
+      "code": "fed_busy",
+      "message": "an approval-key confirmation for this app is already open"
+    },
+    {
+      "code": "fed_operator_confirmation_refused",
+      "message": "operator confirmation declined or unavailable; no change made"
+    },
+    {
+      "code": "fed_approval_key_refused",
+      "detail": {
+        "reason": "not_allowed"
+      },
+      "message": "the target computer refused the approval key"
+    },
+    {
+      "code": "fed_approval_key_refused",
+      "detail": {
+        "reason": "not_paired"
+      },
+      "message": "the target computer refused the approval key"
+    },
+    {
+      "code": "fed_operator_typed_confirmation_required",
+      "detail": {
+        "confirm": "00000000000000000000000000000000",
+        "summary": "Let Alfonso Desktop on this computer answer approvals from \"Test VM\"?"
+      },
+      "message": "this platform requires typed operator confirmation"
+    },
+    {
+      "computer": "5dfedd3b6bd47f6fa28ee15d969d5bb0ea53774d488bdaf9df1c6e0124b3ef22",
+      "device_fingerprint": "99428f8b20c25e950740451df43b4ace",
+      "fingerprint": "16ae88b8403de2b42369857421e7ad43491657651fc1af301c8cc9a5b74a27d6",
+      "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+      "state": "registered"
+    },
+    {
+      "code": "fed_operator_confirmation_stale",
+      "message": "confirmation expired or the requested change no longer matches; start over"
+    },
+    {
+      "computer": "5dfedd3b6bd47f6fa28ee15d969d5bb0ea53774d488bdaf9df1c6e0124b3ef22",
+      "device_fingerprint": "99428f8b20c25e950740451df43b4ace",
+      "fingerprint": "16ae88b8403de2b42369857421e7ad43491657651fc1af301c8cc9a5b74a27d6",
+      "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+      "state": "already_registered"
+    },
+    {
+      "computer": "5dfedd3b6bd47f6fa28ee15d969d5bb0ea53774d488bdaf9df1c6e0124b3ef22",
+      "device_fingerprint": "99428f8b20c25e950740451df43b4ace",
+      "fingerprint": "d4d5a15e3311097ca196aac44f08fd16fc8bb621aae34e95c45d3f81647784c6",
+      "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+      "state": "replaced"
+    },
+    {
+      "code": "fed_outcome_unknown",
+      "message": "the computer did not confirm the outcome; read consent_key_status before retrying"
+    }
+  ],
+  "paired_devices": {
+    "with_key": {
+      "approval_key_fingerprint": "d12fb2a6953f71ca1db2bb3853709e1afa1835b83c0dd113b64eeadeddeb4913",
+      "class": "app",
+      "fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+      "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+      "shares": []
+    },
+    "without_key": {
+      "class": "app",
+      "fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+      "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+      "shares": []
+    }
+  },
+  "presence": {
+    "answer": {
+      "request_id": "0000000000000000000000000000000c",
+      "signature": "MEYCIQC3M/N8laqt94L9jttFrqfWE+Sq136Qliyw68mReeJ3bwIhAJsRiij+2hAeFRlfSPetlfX7z3iyrniO+Jr4+7v2LpK0",
+      "statement": "{\"answer\":\"approve\",\"computer\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"device_fingerprint\":\"75877bb41d393b5fb8455ce60ecd8dda\",\"expires_at_ms\":\"4102444800000\",\"pairing_id\":\"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1\",\"request_id\":\"0000000000000000000000000000000c\",\"summary_sha256\":\"sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf\",\"v\":\"cortexkit-operator-presence-v1\"}"
+    },
+    "notice": {
+      "asked_by": "example-module",
+      "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+      "device_fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+      "expires_at_ms": 4102444800000,
+      "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+      "request_id": "0000000000000000000000000000000c",
+      "summary": "Confirm this action ✓",
+      "summary_sha256": "sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf"
+    }
+  },
+  "tag": "desktop-approver-v1.0",
+  "target": {
+    "frames": [
+      {
+        "approval_key": "BAeBDql0zqV3PmO4l/N+O+mgnnpf6blxpE0QZawqOpMRY35HpPmUZKD9zkSojsfXA6kYPB0GVS2eLWt2BpSBxXc=",
+        "device_key": "ac01b2209e86354fb853237b5de0f4fab13c7fcbf433a61c019369617fecf10b",
+        "request_id": "07070707070707070707070707070707",
+        "type": "approval_key_vouch"
+      },
+      {
+        "outcome": "refused",
+        "reason": "not_allowed",
+        "request_id": "07070707070707070707070707070707",
+        "type": "approval_key_result"
+      },
+      {
+        "outcome": "refused",
+        "reason": "not_paired",
+        "request_id": "07070707070707070707070707070707",
+        "type": "approval_key_result"
+      },
+      {
+        "outcome": "refused",
+        "reason": "bad_key",
+        "request_id": "07070707070707070707070707070707",
+        "type": "approval_key_result"
+      },
+      {
+        "fingerprint": "16ae88b8403de2b42369857421e7ad43491657651fc1af301c8cc9a5b74a27d6",
+        "outcome": "registered",
+        "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+        "request_id": "07070707070707070707070707070707",
+        "type": "approval_key_result"
+      },
+      {
+        "fingerprint": "16ae88b8403de2b42369857421e7ad43491657651fc1af301c8cc9a5b74a27d6",
+        "outcome": "already_registered",
+        "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+        "request_id": "07070707070707070707070707070707",
+        "type": "approval_key_result"
+      },
+      {
+        "fingerprint": "d4d5a15e3311097ca196aac44f08fd16fc8bb621aae34e95c45d3f81647784c6",
+        "outcome": "replaced",
+        "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+        "request_id": "07070707070707070707070707070707",
+        "type": "approval_key_result"
+      }
+    ],
+    "status": {
+      "computer": "5dfedd3b6bd47f6fa28ee15d969d5bb0ea53774d488bdaf9df1c6e0124b3ef22",
+      "device_fingerprint": "99428f8b20c25e950740451df43b4ace",
+      "fingerprint": "d4d5a15e3311097ca196aac44f08fd16fc8bb621aae34e95c45d3f81647784c6",
+      "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+      "state": "registered"
+    }
+  }
+}

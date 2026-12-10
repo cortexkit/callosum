@@ -77,9 +77,7 @@ use subc_protocol::manifest::{
     GitTreeState, ManagementOperation, ManagementOperationKind, ModuleManifest, ProviderRole,
     SelfSignalDeclaration, SelfSignalEffect, SelfSignalKind, SignalAnchor, TrustTier,
 };
-use subc_protocol::session::{
-    PresenceOutcome, PresenceReply, PresenceRequest, PRESENCE_REQUEST_CAPABILITY,
-};
+use subc_protocol::session::{PresenceReply, PresenceRequest, PRESENCE_REQUEST_CAPABILITY};
 use subc_protocol::MachineId;
 use tokio_util::sync::CancellationToken;
 
@@ -630,6 +628,11 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                 ManagementOperation {
                     name: PAIRING_CANCEL_OPERATION.to_string(),
                     description: Some("Cancels a QR or computer pairing window; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: fed_module::APPROVAL_KEY_CONFIRM_OPERATION.into(),
+                    description: Some("Confirms this desktop's approval key for a paired computer; trusted desktop only.".into()),
                     kind: ManagementOperationKind::Mutate,
                 },
             ].into_iter().chain(fed_module::remote_pairing::OPERATIONS.iter().chain(fed_module::remote_pairing_batch::OPERATIONS).map(|&(name, description, mutate)| ManagementOperation {
@@ -1758,10 +1761,8 @@ impl ModuleHandler for FedModuleHandler {
         request: PresenceRequest,
         cancel: CancellationToken,
     ) -> PresenceReply {
-        match self.state.presence.get() {
-            Some(registry) => registry.request(request, cancel).await,
-            None => PresenceReply::new(PresenceOutcome::Unavailable, Some("not_ready".into())),
-        }
+        fed_module::presence::handle_daemon_request(self.state.presence.get(), request, cancel)
+            .await
     }
 
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
@@ -2235,6 +2236,20 @@ impl ModuleHandler for FedModuleHandler {
                     app_route,
                     &request.method,
                     &body,
+                    self.state.module_handle.get(),
+                    &ctx,
+                )
+                .await
+            }
+            fed_module::APPROVAL_KEY_CONFIRM_OPERATION => {
+                let hub =
+                    self.state.peer_keys.lock().ok().and_then(|runtime| {
+                        runtime.as_ref().map(|runtime| runtime.remote_pairing())
+                    });
+                fed_module::remote_pair_runtime::handle_approval_key_confirm(
+                    hub.as_ref(),
+                    app_route,
+                    &request.value["params"],
                     self.state.module_handle.get(),
                     &ctx,
                 )

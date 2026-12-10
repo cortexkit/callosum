@@ -243,6 +243,50 @@ fn remote_pair_window_migration_preserves_profiles_slots_and_generation() {
 }
 
 #[test]
+fn remote_pair_app_hold_migration_preserves_phone_holds_and_blocks_rollback() {
+    let fixture = Fixture::new();
+    let legacy = open_sqlite(&trust_store_descriptor(&fixture.dir.join("legacy.db"))).unwrap();
+    let (migration, previous) = MIGRATIONS.split_last().unwrap();
+    assert_eq!(migration.version, 93);
+    legacy.migrate("fed", previous).unwrap();
+    let peer = |byte: u8| hex::encode([byte; 32]);
+    let mut setup = [
+        (peer(1), "app", false),
+        (peer(2), "phone", false),
+        (peer(3), "phone", true),
+        (peer(4), "app", true),
+        (peer(5), "computer", false),
+    ];
+    legacy.with_conn(|conn| {
+        for (key, class, held) in &setup {
+            conn.execute("INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch, device_class, ceremony_counter) VALUES (?1, 'local_verified', 1, '0', ?2, 1)", rusqlite::params![key, class])?;
+            conn.execute("INSERT INTO remote_pair_grants (peer_pubkey_hex, pairing_generation, confirmer, vault_held) VALUES (?1, 1, ?2, ?3)", rusqlite::params![key, peer(7), held])?;
+        }
+        Ok(())
+    }).unwrap();
+    legacy
+        .migrate("fed", std::slice::from_ref(migration))
+        .unwrap();
+    setup[0].2 = true;
+    legacy
+        .with_conn(|conn| {
+            for (key, _, expected) in &setup {
+                let held: bool = conn.query_row(
+                    "SELECT vault_held FROM remote_pair_grants WHERE peer_pubkey_hex = ?1",
+                    [key],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(held, *expected, "{key}");
+            }
+            Ok(())
+        })
+        .unwrap();
+    let rollback = legacy.migrate("fed", previous).unwrap();
+    assert!(rollback.store_ahead());
+    assert_eq!((rollback.recorded, rollback.chain_max), (93, 92));
+}
+
+#[test]
 fn remote_pair_permissions_default_off_and_unknown_registry_fails_closed() {
     let (fixture, c, generation) = setup();
     assert!(matches!(

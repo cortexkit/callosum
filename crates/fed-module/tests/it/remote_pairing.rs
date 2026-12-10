@@ -20,6 +20,7 @@ use subc_protocol::{BindIdentity, RouteTarget};
 use tokio::net::TcpStream;
 
 const WAIT: Duration = Duration::from_secs(30);
+pub(super) const DESKTOP_APPROVAL_HARNESS: &str = "desktop-approval-e2e";
 
 fn route() -> RouteTarget {
     RouteTarget::ManagementSurface {
@@ -101,7 +102,7 @@ pub(super) async fn start_computer(
     .await
 }
 
-async fn start_computer_with_roster(
+pub(super) async fn start_computer_with_roster(
     binary: &Path,
     key: &DeviceKeypair,
     peer: PublicKey,
@@ -185,6 +186,10 @@ async fn start_computer_configured(
         &[
             ("SUBC_TEST_OPERATOR_SCRIPT", script_path.into_os_string()),
             ("SUBC_TEST_OPERATOR_TIMEOUT_MS", "1000".into()),
+            (
+                "SUBC_TEST_OPERATOR_APP_HARNESS",
+                DESKTOP_APPROVAL_HARNESS.into(),
+            ),
         ],
     )
     .await;

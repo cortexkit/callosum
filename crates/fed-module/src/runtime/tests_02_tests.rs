@@ -2203,7 +2203,7 @@ impl Harness {
             test_effect_status_lookup_panics: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             before_confirmation_store: StdMutex::new(None),
-            phone_vault_hold: StdMutex::default(),
+            vault_hold: StdMutex::default(),
             #[cfg(test)]
             before_snapshot_mint: Arc::new(StdMutex::new(None)),
             startup_buffered,

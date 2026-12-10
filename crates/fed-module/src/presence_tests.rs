@@ -171,6 +171,60 @@ fn signed(notice: &Value, answer: Answer, key: &SigningKey) -> Value {
 }
 
 #[tokio::test]
+async fn desktop_approval_presence_requires_the_apps_current_key_not_phone_proof() {
+    let _ = desktop_app_presence_cases().await;
+}
+
+pub(crate) async fn desktop_app_presence_cases() -> Value {
+    let f = Fixture::new();
+    let app = f.phone;
+    f.proof.store(false, Ordering::Release);
+    let request = |id| f.start(f.req(id), CancellationToken::new());
+    assert_eq!(reply(request(10)).await, unavailable("not_release_proven"));
+
+    let app_hex = app.to_hex();
+    let confirmer = PublicKey::from_hex(&"03".repeat(32)).unwrap();
+    let db = rusqlite::Connection::open(f.root.join("store.db")).unwrap();
+    db.execute(
+        "UPDATE roster SET device_class = 'app' WHERE peer_pubkey_hex = ?1",
+        [&app_hex],
+    )
+    .unwrap();
+    db.execute("INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch, device_class, ceremony_counter) VALUES (?1, 'local_verified', 1, '0', 'computer', 1)", [confirmer.to_hex()]).unwrap();
+    db.execute("INSERT INTO remote_pair_permissions (peer_pubkey_hex, pairing_generation, phone, app) VALUES (?1, 1, 0, 1)", [confirmer.to_hex()]).unwrap();
+    drop(db);
+
+    let mut watch = f.watch().await;
+    assert_eq!(reply(request(11)).await, unavailable("no_key"));
+    let point = f.key.verifying_key().to_encoded_point(false);
+    assert!(matches!(
+        f.registry
+            .store
+            .approval_key_vouch(
+                confirmer,
+                1,
+                [1; 16],
+                *app.as_bytes(),
+                Some(point.as_bytes().try_into().unwrap()),
+                || true
+            )
+            .unwrap(),
+        Some(fed_core::approval_key::Outcome::Stored { .. })
+    ));
+    let active = request(12);
+    let shown = notice(&mut *watch).await;
+    assert_eq!(shown["device_fingerprint"], app.fingerprint());
+    let wrong = SigningKey::from_slice(&[0x5b; 32]).unwrap();
+    let wrong_answer = f.answer(signed(&shown, Answer::Approve, &wrong)).await;
+    assert_eq!(wrong_answer["code"], "fed_presence_bad_statement");
+    assert_eq!(wrong_answer["detail"]["reason"], "signature");
+    let answer = signed(&shown, Answer::Approve, &f.key);
+    assert_eq!(f.answer(answer.clone()).await, json!({}));
+    assert_eq!(reply(active).await.outcome, PresenceOutcome::Verified);
+    json!({"notice": shown, "answer": answer})
+}
+
+#[tokio::test]
 async fn presence_request_replies_match_published_samples() {
     fn assert_reply(reply: PresenceReply, sample: &str) {
         let expected = serde_json::from_str::<Value>(sample).unwrap();

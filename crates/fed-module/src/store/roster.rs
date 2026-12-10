@@ -372,7 +372,23 @@ impl FedStore {
                     } else {
                         SharingApprovals::new()
                     };
-                    Ok((device, approvals))
+                    let approval_key_fingerprint = if include_approvals
+                        && device.entry.effective_verified()
+                        && !device.tombstoned
+                        && device.entry.device_class == Some(crate::roster::DeviceClass::App)
+                    {
+                        let pairing = pairing_id(self.incarnation(), device.ceremony_counter);
+                        super::consent_key::read_key(&tx, &device.key.to_hex(), &pairing)?
+                            .and_then(|key| <[u8; 65]>::try_from(key).ok())
+                            .map(|key| crate::consent_statement::key_fingerprint(&key))
+                    } else {
+                        None
+                    };
+                    Ok(PairedDeviceAccountState {
+                        device,
+                        approvals,
+                        approval_key_fingerprint,
+                    })
                 })
                 .collect::<rusqlite::Result<_>>()?;
             let tombstones = rendezvous::current_account_tombstones_conn(&tx)?;

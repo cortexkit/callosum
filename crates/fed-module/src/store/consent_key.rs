@@ -1,4 +1,4 @@
-//! Phone config-approval keys (`consent_keys`).
+//! Hardware approval keys (`consent_keys`).
 //!
 //! A phone that may approve this computer's settings changes registers the
 //! P-256 public key its hardware key store signs those approvals with. The key
@@ -10,6 +10,8 @@
 //! again.
 
 use super::*;
+use crate::roster::DeviceClass;
+use fed_core::approval_key::{Outcome, Refusal, State};
 
 /// What a registration changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,33 +24,45 @@ pub(crate) enum ConsentKeyRegistration {
     Replaced,
 }
 
+impl From<ConsentKeyRegistration> for State {
+    fn from(outcome: ConsentKeyRegistration) -> Self {
+        match outcome {
+            ConsentKeyRegistration::Registered => Self::Registered,
+            ConsentKeyRegistration::AlreadyRegistered => Self::AlreadyRegistered,
+            ConsentKeyRegistration::Replaced => Self::Replaced,
+        }
+    }
+}
+
 /// The pairing id of a roster row, in the form federated scopes and signed
 /// approvals name it.
 pub(crate) fn pairing_id(incarnation: &str, ceremony_counter: u64) -> String {
     format!("{incarnation}:{ceremony_counter}")
 }
 
-fn eligible_pairing(
+fn eligible_pairing_counter(
     conn: &rusqlite::Connection,
     peer_hex: &str,
-    expected: u64,
-) -> rusqlite::Result<bool> {
+    admits: impl FnOnce(DeviceClass) -> bool,
+) -> rusqlite::Result<Option<u64>> {
     let Some(entry) = super::roster::roster_entry_conn(conn, peer_hex)? else {
-        return Ok(false);
+        return Ok(None);
     };
-    if !entry.effective_verified() || entry.device_class != Some(crate::roster::DeviceClass::Phone)
+    if !entry.effective_verified()
+        || !entry.device_class.is_some_and(admits)
+        || super::rendezvous::rdv_is_tombstoned_conn(conn, peer_hex)?
     {
-        return Ok(false);
+        return Ok(None);
     }
-    let current = conn.query_row(
+    conn.query_row(
         "SELECT ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1",
         [peer_hex],
         |row| nonnegative_i64(row.get(0)?, "ceremony_counter"),
-    )?;
-    Ok(current == expected && !super::rendezvous::rdv_is_tombstoned_conn(conn, peer_hex)?)
+    )
+    .map(Some)
 }
 
-fn read_key(
+pub(super) fn read_key(
     conn: &rusqlite::Connection,
     peer_hex: &str,
     pairing: &str,
@@ -61,13 +75,41 @@ fn read_key(
     .optional()
 }
 
-fn decode_key(stored: Option<Vec<u8>>) -> Result<Option<[u8; 65]>, StoreError> {
+pub(super) fn decode_key(stored: Option<Vec<u8>>) -> Result<Option<[u8; 65]>, StoreError> {
     stored
         .map(|bytes| {
             <[u8; 65]>::try_from(bytes.as_slice())
                 .map_err(|_| StoreError::Backend("stored consent key is not 65 bytes".into()))
         })
         .transpose()
+}
+
+fn write_key(
+    tx: &rusqlite::Transaction<'_>,
+    peer_hex: &str,
+    pairing: &str,
+    public_key: &[u8; 65],
+    now_ms: i64,
+) -> rusqlite::Result<ConsentKeyRegistration> {
+    tx.execute(
+        "DELETE FROM consent_keys WHERE peer_pubkey_hex = ?1 AND pairing_id != ?2",
+        rusqlite::params![peer_hex, pairing],
+    )?;
+    let existing = read_key(tx, peer_hex, pairing)?;
+    if existing.as_deref() == Some(public_key.as_slice()) {
+        return Ok(ConsentKeyRegistration::AlreadyRegistered);
+    }
+    tx.execute(
+        "INSERT INTO consent_keys (peer_pubkey_hex, pairing_id, public_key, registered_ms)
+         VALUES (?1, ?2, ?3, ?4) ON CONFLICT(peer_pubkey_hex, pairing_id) DO UPDATE
+         SET public_key = excluded.public_key, registered_ms = excluded.registered_ms",
+        rusqlite::params![peer_hex, pairing, public_key.as_slice(), now_ms],
+    )?;
+    Ok(if existing.is_some() {
+        ConsentKeyRegistration::Replaced
+    } else {
+        ConsentKeyRegistration::Registered
+    })
 }
 
 impl FedStore {
@@ -88,44 +130,98 @@ impl FedStore {
         self.store.with_conn(|conn| {
             let transaction =
                 rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-            if !eligible_pairing(&transaction, &peer_hex, expected_counter)? {
+            if eligible_pairing_counter(&transaction, &peer_hex, |class| {
+                class == DeviceClass::Phone
+            })? != Some(expected_counter)
+            {
                 return Ok(None);
             }
             let pairing = pairing_id(&incarnation, expected_counter);
-            transaction.execute(
-                "DELETE FROM consent_keys WHERE peer_pubkey_hex = ?1 AND pairing_id != ?2",
-                rusqlite::params![peer_hex, pairing],
-            )?;
-            let existing = read_key(&transaction, &peer_hex, &pairing)?;
-            let outcome = match existing {
-                Some(existing) if existing == public_key.as_slice() => {
-                    ConsentKeyRegistration::AlreadyRegistered
-                }
-                Some(_) => {
-                    transaction.execute(
-                        "UPDATE consent_keys SET public_key = ?3, registered_ms = ?4
-                         WHERE peer_pubkey_hex = ?1 AND pairing_id = ?2",
-                        rusqlite::params![peer_hex, pairing, public_key.as_slice(), now_ms],
-                    )?;
-                    ConsentKeyRegistration::Replaced
-                }
-                None => {
-                    transaction.execute(
-                        "INSERT INTO consent_keys
-                            (peer_pubkey_hex, pairing_id, public_key, registered_ms)
-                         VALUES (?1, ?2, ?3, ?4)",
-                        rusqlite::params![peer_hex, pairing, public_key.as_slice(), now_ms],
-                    )?;
-                    ConsentKeyRegistration::Registered
-                }
-            };
+            let outcome = write_key(&transaction, &peer_hex, &pairing, public_key, now_ms)?;
             transaction.commit()?;
             Ok(Some((outcome, pairing)))
         })
     }
 
+    /// A vouch may only write against the same snapshot that grants permission
+    /// to the confirming computer and establishes the app's current pairing.
+    /// No outcome means the confirming session itself is no longer admissible.
+    pub(crate) fn approval_key_vouch(
+        &self,
+        confirmer: PublicKey,
+        generation: u64,
+        request_id: [u8; 16],
+        device_key: [u8; 32],
+        approval_key: Option<&[u8; 65]>,
+        live: impl Fn() -> bool,
+    ) -> Result<Option<Outcome>, StoreError> {
+        use sha2::{Digest, Sha256};
+
+        let now = fed_core::time::now_ms();
+        let sqlite_now = i64::try_from(now)
+            .map_err(|_| StoreError::Backend("current time exceeds SQLite INTEGER".into()))?;
+        let device_hex = hex::encode(device_key);
+        let outcome = self.store.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            if !live() {
+                return Ok(None);
+            }
+            if super::remote_pair::verified_generation(&tx, confirmer, "computer")? != Some(generation) {
+                return Ok(None);
+            }
+            let outcome = if !super::remote_pair::permission_conn(&tx, &confirmer.to_hex(), generation)?.app {
+                Outcome::Refused(Refusal::NotAllowed)
+            } else {
+                match (eligible_pairing_counter(&tx, &device_hex, |class| class == DeviceClass::App)?, approval_key) {
+                    (None, _) => Outcome::Refused(Refusal::NotPaired),
+                    (_, None) => Outcome::Refused(Refusal::BadKey),
+                    (Some(counter), Some(key)) => {
+                        let pairing_id = pairing_id(self.incarnation(), counter);
+                        let state = write_key(&tx, &device_hex, &pairing_id, key, sqlite_now)?.into();
+                        Outcome::Stored { state, fingerprint: Sha256::digest(key).into(), pairing_id }
+                    }
+                }
+            };
+            let (decision, state, reason) = match &outcome {
+                Outcome::Stored { state, .. } => ("allowed", serde_json::json!(state), None),
+                Outcome::Refused(reason) => ("refused", serde_json::json!("refused"), Some(reason)),
+            };
+            super::audit::append_audit_rows_tx(&tx, &[AuditEvent {
+                ts_unix_ms: now,
+                peer_fingerprint: confirmer.fingerprint(),
+                incarnation: String::new(),
+                seq: 0,
+                module: "callosum".into(),
+                tool: fed_core::approval_key::VOUCH.into(),
+                decision: decision.into(),
+                outcome: state.as_str().map(str::to_owned),
+                duration_ms: None,
+                detail: Some(serde_json::json!({"device_key": device_hex, "request_id": hex::encode(request_id), "reason": reason}).to_string()),
+            }])?;
+            // A retired session cannot leave behind a vouch it queued before retirement.
+            if !live() {
+                return Ok(None);
+            }
+            tx.commit()?;
+            Ok(Some(outcome))
+        })?;
+        if outcome.is_some() {
+            self.notify_audit_prune_wake();
+        }
+        if matches!(
+            outcome,
+            Some(Outcome::Stored {
+                state: State::Registered | State::Replaced,
+                ..
+            })
+        ) {
+            self.management_signals.pairing_changed();
+        }
+        Ok(outcome)
+    }
+
     /// Status for the session's pairing, or `None` if the pairing moved or
-    /// is no longer an eligible phone. Read both parts in the same snapshot.
+    /// is no longer an eligible phone or app. Read both parts in the same snapshot.
     pub(crate) fn consent_key_status(
         &self,
         peer: PublicKey,
@@ -135,7 +231,10 @@ impl FedStore {
         let pairing = pairing_id(self.incarnation(), expected_counter);
         let stored = self.store.with_conn(|conn| {
             let transaction = conn.unchecked_transaction()?;
-            if !eligible_pairing(&transaction, &peer_hex, expected_counter)? {
+            if eligible_pairing_counter(&transaction, &peer_hex, |class| {
+                matches!(class, DeviceClass::Phone | DeviceClass::App)
+            })? != Some(expected_counter)
+            {
                 return Ok(None);
             }
             let key = read_key(&transaction, &peer_hex, &pairing)?;

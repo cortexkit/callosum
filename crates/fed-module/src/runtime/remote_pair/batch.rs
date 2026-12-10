@@ -91,7 +91,10 @@ impl Selection {
                 "phone",
                 "Its vault actions wait for confirmation on each computer.",
             ),
-            wire::Class::App => ("desktop app", "It gets no vault access on any of them."),
+            wire::Class::App => (
+                "desktop app",
+                "Its vault actions wait for confirmation on each computer.",
+            ),
         };
         format!("Pair \"{}\" ({}, key {}) with these computers, each with its standard {category} access? {names}. {access}", prompt_name(&self.device.name, self.key), self.platform, &self.key.fingerprint()[..8])
     }
@@ -452,6 +455,7 @@ impl RemotePairHub {
             .into_iter()
             .filter(|c| {
                 c.key != key
+                    && c.remote_pair
                     && c.batch_device.is_none()
                     && rows.iter().any(|row| {
                         row.key == c.key

@@ -544,20 +544,17 @@ impl PeerAdmission {
     }
 
     pub(crate) fn authority_snapshot(&self) -> DispatchAuthoritySnapshot {
-        self.snapshot_with_builtin_phone_vault(true)
+        self.snapshot_with_builtin_vault(true)
     }
 
     pub(super) fn authority_snapshot_for_device_access(&self) -> DispatchAuthoritySnapshot {
         // The device-access screen lists the built-in vault operations as
         // declared. Giving it dispatch exposure would also list them as part
         // of the permission group, even when there is no group.
-        self.snapshot_with_builtin_phone_vault(false)
+        self.snapshot_with_builtin_vault(false)
     }
 
-    fn snapshot_with_builtin_phone_vault(
-        &self,
-        include_builtin: bool,
-    ) -> DispatchAuthoritySnapshot {
+    fn snapshot_with_builtin_vault(&self, include_builtin: bool) -> DispatchAuthoritySnapshot {
         #[cfg(test)]
         self.authority_snapshot_attempts
             .fetch_add(1, Ordering::Relaxed);
@@ -585,8 +582,11 @@ impl PeerAdmission {
                     )
                 },
             );
-        if include_builtin && release_phone && org_grant_exposure.is_none() {
-            Self::add_builtin_phone_vault(&mut static_expose, device_enabled.as_deref());
+        if include_builtin
+            && (release_phone || device_class == Some(DeviceClass::App))
+            && org_grant_exposure.is_none()
+        {
+            Self::add_builtin_vault(&mut static_expose, device_enabled.as_deref());
         }
         DispatchAuthoritySnapshot {
             effective_verified: Self::effective_verified_locked(&state),
@@ -610,7 +610,7 @@ impl PeerAdmission {
         }
     }
 
-    fn add_builtin_phone_vault(
+    fn add_builtin_vault(
         static_expose: &mut Arc<[ExposeEntry]>,
         enabled: Option<&BTreeSet<crate::device_access::Operation>>,
     ) {
@@ -620,7 +620,7 @@ impl PeerAdmission {
         // Use the static route to keep vault restrictions, including the block
         // until someone confirms vault access on the remote pairing target.
         // These operations are never added to an org grant.
-        let mut added = device_access::builtin_phone_vault_operations()
+        let mut added = device_access::builtin_approver_vault_operations()
             .filter(|operation| enabled.contains(operation))
             .map(|operation| ExposeEntry::Operation {
                 module: operation.module,
@@ -2001,11 +2001,11 @@ impl PeerAdmission {
             && crate::forwarder::NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&name))
             || (matches!(surface, CallSurfaceKind::Management)
                 && fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&name)
-                && state
+                && !state
                     .roster_entry
                     .as_ref()
                     .and_then(|entry| entry.device_class)
-                    != Some(DeviceClass::Phone))
+                    .is_some_and(DeviceClass::is_vault_approver))
             || (fed_core::profile::CONSUMED_SERVICES.contains(&module)
                 && !fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&name)
                 && state
@@ -2029,7 +2029,7 @@ impl PeerAdmission {
             return Err("fed_not_ready");
         }
         if Self::device_access_pending_locked(&state)
-            && !crate::consent_key::is_release_phone_operation(module, surface, name)
+            && !crate::consent_key::is_approval_operation(module, surface, name)
             && !declared_operations::is_own_declared_operation_call(module, surface, name)
             && !batch_offer
         {
@@ -2067,12 +2067,18 @@ impl PeerAdmission {
         if surface == CallSurfaceKind::Management
             && module == "claustrum"
             && org_grant_exposure.is_none()
-            && Self::release_phone_locked(&state)
+            && (Self::release_phone_locked(&state)
+                || state
+                    .roster_entry
+                    .as_ref()
+                    .and_then(|entry| entry.device_class)
+                    == Some(DeviceClass::App))
         {
-            Self::add_builtin_phone_vault(&mut static_expose, snapshot.device_enabled.as_deref());
+            Self::add_builtin_vault(&mut static_expose, snapshot.device_enabled.as_deref());
         }
         // These built-ins use the live roster class instead of an exposure
-        // entry. Unary dispatch checks the release proof on the bind identity.
+        // entry. Unary dispatch checks the bind identity, and watches require
+        // phones to have proved their release build before opening.
         let exposed = if batch_offer {
             crate::remote_pairing_batch::class_admits(
                 state
@@ -2080,16 +2086,15 @@ impl PeerAdmission {
                     .as_ref()
                     .and_then(|entry| entry.device_class),
             )
-        } else if crate::consent_key::is_release_phone_operation(module, surface, name) {
-            if name == crate::presence::WATCH {
-                Self::release_phone_locked(&state)
-            } else {
-                state
-                    .roster_entry
-                    .as_ref()
-                    .and_then(|entry| entry.device_class)
-                    == Some(DeviceClass::Phone)
-            }
+        } else if crate::consent_key::is_approval_operation(module, surface, name) {
+            let class = state
+                .roster_entry
+                .as_ref()
+                .and_then(|entry| entry.device_class);
+            crate::consent_key::approval_class_admits(class, name)
+                && (name != crate::presence::WATCH
+                    || class == Some(DeviceClass::App)
+                    || Self::release_phone_locked(&state))
         } else if declared_operations::is_own_declared_operation_call(module, surface, name) {
             let class = state
                 .roster_entry

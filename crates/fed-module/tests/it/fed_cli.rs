@@ -233,7 +233,7 @@ fn help_at_every_command_level_without_a_store() {
         ("trust export", &["<out.json>"]),
         ("trust import", &["<in.json>", "--into"]),
         ("vault-hold", &["clear"]),
-        ("vault-hold clear", &["<phone>"]),
+        ("vault-hold clear", &["<device>"]),
         ("withdraw", &["--json"]),
     ];
     for (path, expected) in cases {
@@ -372,7 +372,9 @@ fn remote_pair_cli_help_and_invalid_args_do_not_need_a_daemon() {
         "{stdout}"
     );
     assert!(
-        stdout.contains("vault-hold    Manage vault access for a remotely paired phone."),
+        stdout.contains(
+            "vault-hold    Manage vault access for a remotely paired phone or desktop app."
+        ),
         "{stdout}"
     );
 
@@ -387,7 +389,7 @@ fn remote_pair_cli_help_and_invalid_args_do_not_need_a_daemon() {
         ),
         (
             &["vault-hold", "clear", "--help"][..],
-            &["vault-hold clear <phone>"][..],
+            &["vault-hold clear <device>"][..],
         ),
     ] {
         let output = cli_command().args(args).output().unwrap();

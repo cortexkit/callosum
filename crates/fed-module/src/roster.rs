@@ -88,6 +88,18 @@ pub enum DeviceClass {
 }
 
 impl DeviceClass {
+    const VAULT_APPROVERS: [Self; 2] = [Self::Phone, Self::App];
+
+    pub(crate) fn is_vault_approver(self) -> bool {
+        Self::VAULT_APPROVERS.contains(&self)
+    }
+
+    pub(crate) fn is_vault_approver_class(name: &str) -> bool {
+        Self::VAULT_APPROVERS
+            .iter()
+            .any(|class| class.as_str() == name)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Phone => "phone",

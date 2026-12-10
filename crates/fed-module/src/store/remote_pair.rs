@@ -69,7 +69,7 @@ fn registered_device(
     }))
 }
 
-fn verified_generation(
+pub(super) fn verified_generation(
     conn: &rusqlite::Connection,
     peer: PublicKey,
     class: &str,
@@ -121,6 +121,11 @@ fn allow_confirmer(
 }
 
 impl FedStore {
+    /// The account device rule used for the trusted desktop route.
+    pub(crate) fn remote_pair_account_app(&self, device: PublicKey) -> Result<bool, StoreError> {
+        self.store.with_conn(|conn| account_app_conn(conn, device))
+    }
+
     pub(crate) fn remote_pair_computer_generation(
         &self,
         peer: PublicKey,
@@ -198,7 +203,9 @@ impl FedStore {
         generation: u64,
     ) -> Result<bool, StoreError> {
         let cleared = with_write_transaction(self, |tx| {
-            if verified_generation(tx, peer, "phone")? != Some(generation) {
+            if verified_generation(tx, peer, "phone")? != Some(generation)
+                && verified_generation(tx, peer, "app")? != Some(generation)
+            {
                 return Ok(false);
             }
             let updated = tx.execute(
@@ -238,6 +245,10 @@ impl FedStore {
             Ok(devices)
         })
     }
+}
+
+fn account_app_conn(conn: &rusqlite::Connection, device: PublicKey) -> rusqlite::Result<bool> {
+    Ok(registered_device(conn, device)?.is_some_and(|row| row.class == Some(Class::App)))
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -795,7 +806,7 @@ impl FedStore {
                 |row| sql_unsigned(row, 0),
             )?;
             tx.execute("INSERT INTO remote_pair_grants (peer_pubkey_hex, pairing_generation, confirmer, vault_held)
-                VALUES (?1, ?2, ?3, ?4)", rusqlite::params![peer_hex, sql_integer(generation)?, window.confirmer.to_hex(), window.class == Class::Phone])?;
+                VALUES (?1, ?2, ?3, 1)", rusqlite::params![peer_hex, sql_integer(generation)?, window.confirmer.to_hex()])?;
             audit(tx, window, "granted", false, now)?;
             let pairing = pairing_id(self.incarnation(), generation);
             receipt(tx, window, Some(grant.transcript), Some(&pairing), now)?;
