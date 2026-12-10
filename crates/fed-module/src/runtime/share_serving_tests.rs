@@ -382,8 +382,12 @@ async fn consumed_operations_recheck_current_class_at_final_start_and_share_disp
             harness.admission.final_start(
                 &session.peer, CallSurfaceKind::Management, "claustrum", "secret.deposit", &snapshot,
             ).is_some(),
-            class == Some(DeviceClass::Phone),
+            matches!(class, Some(DeviceClass::Phone | DeviceClass::App)),
         );
+        assert!(matches!(
+            harness.admission.share_authorize(&session.peer, "claustrum", "secret.deposit", None),
+            Err("fed_not_exposed")
+        ), "vault operations cannot be shared by {class:?}");
         phone.send(
             &share_call_header(&share_id(index as u64 + 1), "claustrum").unwrap(),
             br#"{"method":"credential.public_key","params":{}}"#,
@@ -401,7 +405,7 @@ async fn consumed_operations_recheck_current_class_at_final_start_and_share_disp
         let (_, body) = catalog_frame(harness.next_peer_catalog_frame().await);
         let modules = modules_without_own_declared(&body);
         let modules = modules.as_array().unwrap();
-        if matches!(class, Some(DeviceClass::Computer | DeviceClass::Phone)) {
+        if matches!(class, Some(DeviceClass::Computer | DeviceClass::Phone | DeviceClass::App)) {
             assert_eq!(modules[0]["module_id"], "claustrum");
             let operations = modules[0]["management"]["operations"].as_array().unwrap();
             assert_eq!(operations.len(), 1);
@@ -410,6 +414,13 @@ async fn consumed_operations_recheck_current_class_at_final_start_and_share_disp
             } else {
                 "secret.deposit"
             });
+            if class == Some(DeviceClass::App) {
+                assert_eq!(modules.len(), 2);
+                assert_eq!(modules[1]["module_id"], "callosum");
+                assert_eq!(modules[1]["management"]["operations"], serde_json::json!([
+                    {"name": crate::consent_key::STATUS_OPERATION, "kind": "query"}
+                ]));
+            }
         } else {
             assert!(modules.is_empty());
         }

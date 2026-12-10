@@ -514,8 +514,12 @@ fn management_operation_names(catalog: &serde_json::Value) -> Vec<&str> {
 
 fn assert_management_schema(body: &serde_json::Value, class: Option<DeviceClass>) {
     let modules = body["modules"].as_array().unwrap();
-    let offers_own_read = matches!(class, Some(DeviceClass::Phone | DeviceClass::Sim));
-    assert_eq!(modules.len(), 1 + usize::from(offers_own_read));
+    let builtin_query = match class {
+        Some(DeviceClass::Phone | DeviceClass::Sim) => Some("callosum.own_declared_operations_read"),
+        Some(DeviceClass::App) => Some(crate::consent_key::STATUS_OPERATION),
+        _ => None,
+    };
+    assert_eq!(modules.len(), 1 + usize::from(builtin_query.is_some()), "{class:?}");
     assert_eq!(modules[0]["module_id"], "quota", "schema omission must not hide the module");
     let management = &modules[0]["management"];
     assert_eq!(
@@ -533,12 +537,12 @@ fn assert_management_schema(body: &serde_json::Value, class: Option<DeviceClass>
             "non-computer catalog must omit config_schema: {class:?}"
         );
     }
-    if offers_own_read {
+    if let Some(name) = builtin_query {
         assert_eq!(modules[1]["module_id"], "callosum");
         assert_eq!(
             modules[1]["management"]["operations"],
-            serde_json::json!([{"name": "callosum.own_declared_operations_read", "kind": "query"}]),
-            "without subscriptions the catalog offers only the own-declared read"
+            serde_json::json!([{"name": name, "kind": "query"}]),
+            "only the built-in query belongs in callosum's catalog for {class:?}"
         );
         assert!(modules[1]["management"].get("config_schema").is_none());
     }

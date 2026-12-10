@@ -396,7 +396,7 @@ impl RemotePairHub {
                     Ok(Ok(Some(outcome))) => outcome,
                     Ok(Ok(None)) => return false,
                     _ => {
-                        tracing::warn!(target: "consent", "could not commit the approval-key vouch and its audit row");
+                        tracing::warn!(target: "runtime", "could not commit the approval-key vouch and its audit row");
                         return true;
                     }
                 };
@@ -484,7 +484,7 @@ impl RemotePairHub {
             .await,
             Ok(Ok(()))
         ) {
-            tracing::warn!(target: "consent", "could not append the approval-key confirmation audit row");
+            tracing::warn!(target: "runtime", "could not append the approval-key confirmation audit row");
         }
     }
 }

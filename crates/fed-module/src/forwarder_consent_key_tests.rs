@@ -51,26 +51,52 @@ fn status_call(class: Option<DeviceClass>, verified: bool) -> InboundCall {
 }
 
 #[tokio::test]
-async fn the_forwarder_refuses_consent_key_calls_from_anything_but_a_verified_phone() {
+async fn the_forwarder_admits_verified_app_status_but_keeps_registration_phone_only() {
     let profile = profile_with_expose("");
     let peer = &profile.peers[0];
     for (class, verified) in [
         (Some(DeviceClass::Computer), true),
         (Some(DeviceClass::Sim), true),
         (Some(DeviceClass::App), true),
+        (Some(DeviceClass::App), false),
         (Some(DeviceClass::Phone), false),
         (None, true),
     ] {
         let dispatch = admitting();
         let (store, dir) = temp_store("consent-key-forwarder-gate");
-        let (fwd, mut rx) = forwarder(Arc::clone(&dispatch), store, 4);
+        let (fwd, mut rx) = pure_forwarder_with_admission(
+            Arc::clone(&dispatch),
+            Arc::new(RingAdmission::new()),
+            store,
+            true,
+        );
+        let admits_status = class == Some(DeviceClass::App) && verified;
         fwd.on_call(peer, status_call(class, verified)).await;
+        let status = recv_frame(&mut rx, "consent-key status").await;
+        if admits_status {
+            assert_eq!(status.kind, "response");
+            assert_eq!(status.body, br#"{"state":"none"}"#);
+        } else {
+            assert_eq!(
+                error_code(&status),
+                "fed_not_exposed",
+                "{class:?} verified={verified}"
+            );
+        }
+
+        let mut register = management_call(2, "callosum", REGISTER_OPERATION);
+        register.mutating = Some(true);
+        register.authority_snapshot = status_call(class, verified).authority_snapshot;
+        fwd.on_call(peer, register).await;
         assert_eq!(
-            error_code(&recv_frame(&mut rx, "consent-key refusal").await),
+            error_code(&recv_frame(&mut rx, "consent-key registration refusal").await),
             "fed_not_exposed",
             "{class:?} verified={verified}"
         );
-        assert_eq!(dispatch.inner.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            dispatch.inner.calls.load(Ordering::SeqCst),
+            usize::from(admits_status)
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 }
