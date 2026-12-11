@@ -389,6 +389,6 @@ pub(crate) fn read_devices(
 }
 
 #[cfg(test)]
-pub(crate) use tests::desktop_app_paired_devices_cases;
+pub(crate) use tests::{desktop_app_paired_devices_cases, desktop_rsa_paired_devices_case};
 #[cfg(test)]
 mod tests;

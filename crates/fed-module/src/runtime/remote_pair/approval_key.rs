@@ -14,14 +14,16 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::{prompt_name, Control, RemotePairHub};
+use crate::approval_public_key::{fingerprint, key_fingerprint, ApprovalKey, RSA_SPKI_LEN};
 use crate::blocking::run_blocking;
-use crate::consent_statement::{key_fingerprint, uncompressed_p256_key};
 use crate::roster::{DeviceClass, LocalTrust, Provenance};
 use crate::sharing::error;
 use crate::store::AuditEvent;
 use crate::{trust_confirmation, APPROVAL_KEY_CONFIRM_OPERATION};
 
 const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
+const P256_ENCODED_LEN: usize = 88;
+const RSA_ENCODED_LEN: usize = RSA_SPKI_LEN.div_ceil(3) * 4;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,15 +34,23 @@ struct Params {
     confirm: Option<String>,
 }
 
-fn decode_key(encoded: &str) -> Option<[u8; 65]> {
-    if encoded.len() != 88 {
+fn decode_key(encoded: &str) -> Option<ApprovalKey> {
+    if !matches!(encoded.len(), P256_ENCODED_LEN | RSA_ENCODED_LEN) {
         return None;
     }
-    uncompressed_p256_key(&STANDARD.decode(encoded).ok()?)
+    ApprovalKey::parse(&STANDARD.decode(encoded).ok()?)
 }
 
 fn bad_request() -> HandlerOutcome {
     error("fed_bad_request", "expected a computer fingerprint, an app static key, and an uncompressed P-256 approval key")
+}
+
+fn unsupported_key_type() -> HandlerOutcome {
+    HandlerOutcome::ErrorWithDetail {
+        code: "fed_approval_key_refused".into(),
+        message: "the target computer does not support this approval key type; update Connected Devices on that computer".into(),
+        detail: json!({"reason": "key_type_unsupported"}),
+    }
 }
 
 fn not_enrolled() -> HandlerOutcome {
@@ -130,13 +140,22 @@ where
         return bad_request();
     };
     let Some(key) = decode_key(&params.approval_key) else {
-        return bad_request();
+        if params.approval_key.len() == P256_ENCODED_LEN {
+            return bad_request();
+        }
+        return error(
+            "fed_bad_request",
+            "expected an uncompressed P-256 or canonical RSA-2048 approval key",
+        );
     };
     let Some(hub) = hub else { return not_paired() };
     let (control, name) = match hub.approval_target(device, params.computer).await {
         Ok(target) => target,
         Err(outcome) => return outcome,
     };
+    if key.is_rsa() && !control.rsa_approval_key {
+        return unsupported_key_type();
+    }
     let Some(_lease) = hub.approval_keys.device(device) else {
         return error(
             "fed_busy",
@@ -158,7 +177,7 @@ where
         device.to_hex(),
         control.key.to_hex(),
         control.generation,
-        key_fingerprint(&key),
+        key_fingerprint(key.as_bytes()),
     ])
     .to_string();
     let summary = format!("Let Alfonso Desktop on this computer answer approvals from \"{name}\"?");
@@ -314,7 +333,7 @@ impl RemotePairHub {
         &self,
         control: &Control,
         device: PublicKey,
-        key: [u8; 65],
+        key: ApprovalKey,
         approval_key: String,
         queued: &mut bool,
     ) -> Result<Outcome, HandlerOutcome> {
@@ -347,7 +366,7 @@ impl RemotePairHub {
             () = control.ended.cancelled() => return Err(unknown()),
             () = tokio::time::sleep_until(deadline) => return Err(unknown()),
         };
-        if matches!(&outcome, Outcome::Stored { fingerprint, .. } if hex::encode(fingerprint) != key_fingerprint(&key))
+        if matches!(&outcome, Outcome::Stored { fingerprint: claimed, .. } if *claimed != fingerprint(key.as_bytes()))
         {
             return Err(unknown());
         }
@@ -381,13 +400,18 @@ impl RemotePairHub {
                 let store = Arc::clone(&self.store);
                 let ended = control.ended.clone();
                 let (confirmer, generation) = (control.key, control.generation);
+                let rsa_approval_key = control.rsa_approval_key;
                 let stored = run_blocking("approval-key vouch", move || {
+                    let key = decode_key(&approval_key);
+                    if key.as_ref().is_some_and(ApprovalKey::is_rsa) && !rsa_approval_key {
+                        return Ok(None);
+                    }
                     store.approval_key_vouch(
                         confirmer,
                         generation,
                         request_id,
                         device_key,
-                        decode_key(&approval_key).as_ref(),
+                        key.as_ref(),
                         || !ended.is_cancelled(),
                     )
                 })

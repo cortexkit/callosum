@@ -14,6 +14,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::approval_public_key::{ApprovalKey, RSA_SIGNATURE_LEN};
 use crate::config_consent::StoreDirectory;
 use crate::consent_statement::{CurrentPhone, PhoneDirectory};
 use crate::forwarder::DispatchOutcome;
@@ -278,7 +279,7 @@ impl PresenceRegistry {
         let has_key = crate::blocking::run_blocking("presence key lookup", move || {
             registry
                 .directory
-                .consent_key(owner.peer, &owner.pairing_id)
+                .approval_key(owner.peer, &owner.pairing_id)
                 .is_some()
         })
         .await
@@ -398,7 +399,7 @@ impl PresenceRegistry {
         &self,
         peer: PublicKey,
         counter: Option<u64>,
-    ) -> Option<(CurrentPhone, Option<[u8; 65]>)> {
+    ) -> Option<(CurrentPhone, Option<ApprovalKey>)> {
         let counter = counter?;
         let store = Arc::clone(&self.store);
         let pairing = pairing_id(store.incarnation(), counter);
@@ -479,7 +480,7 @@ impl PresenceRegistry {
     fn answer(
         &self,
         phone: &CurrentPhone,
-        key: Option<&[u8; 65]>,
+        key: Option<&ApprovalKey>,
         id: &str,
         params: &Value,
     ) -> Result<(), Refusal> {
@@ -520,7 +521,7 @@ fn is_id(id: &str) -> bool {
 
 fn check_answer(
     params: &Value,
-    key: Option<&[u8; 65]>,
+    key: Option<&ApprovalKey>,
     binding: &Binding<'_>,
 ) -> Result<Answer, Refusal> {
     let fields = params.as_object().ok_or(Check::Members)?;
@@ -536,9 +537,14 @@ fn check_answer(
         return Err(Check::Members.into());
     }
     let statement = params["statement"].as_str().ok_or(Check::Members)?;
+    let max_encoded_len = if key.is_some_and(ApprovalKey::is_rsa) {
+        RSA_SIGNATURE_LEN.div_ceil(3) * 4
+    } else {
+        96
+    };
     let signature = params["signature"]
         .as_str()
-        .filter(|text| text.len() <= 96)
+        .filter(|text| text.len() <= max_encoded_len)
         .and_then(|text| STANDARD.decode(text).ok());
     Ok(presence_statement::verify(
         statement.as_bytes(),
@@ -609,7 +615,7 @@ impl ModuleWatch for Watch {
 }
 
 #[cfg(test)]
-pub(crate) use tests::desktop_app_presence_cases;
+pub(crate) use tests::{desktop_app_presence_cases, desktop_rsa_presence_cases};
 
 #[cfg(test)]
 mod tests {

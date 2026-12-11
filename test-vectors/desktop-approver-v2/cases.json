@@ -1,0 +1,99 @@
+{
+  "local_replies": [
+    {
+      "computer": "5dfedd3b6bd47f6fa28ee15d969d5bb0ea53774d488bdaf9df1c6e0124b3ef22",
+      "device_fingerprint": "99428f8b20c25e950740451df43b4ace",
+      "fingerprint": "67261d9a3a5483bbbe22eee2d6b3561dc31d8eb45615b0585e34f10344e246e3",
+      "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+      "state": "registered"
+    },
+    {
+      "computer": "5dfedd3b6bd47f6fa28ee15d969d5bb0ea53774d488bdaf9df1c6e0124b3ef22",
+      "device_fingerprint": "99428f8b20c25e950740451df43b4ace",
+      "fingerprint": "67261d9a3a5483bbbe22eee2d6b3561dc31d8eb45615b0585e34f10344e246e3",
+      "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+      "state": "already_registered"
+    },
+    {
+      "computer": "5dfedd3b6bd47f6fa28ee15d969d5bb0ea53774d488bdaf9df1c6e0124b3ef22",
+      "device_fingerprint": "99428f8b20c25e950740451df43b4ace",
+      "fingerprint": "67261d9a3a5483bbbe22eee2d6b3561dc31d8eb45615b0585e34f10344e246e3",
+      "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+      "state": "replaced"
+    },
+    {
+      "code": "fed_approval_key_refused",
+      "detail": {
+        "reason": "key_type_unsupported"
+      },
+      "message": "the target computer does not support this approval key type; update Connected Devices on that computer"
+    },
+    {
+      "code": "fed_bad_request",
+      "message": "expected an uncompressed P-256 or canonical RSA-2048 approval key"
+    }
+  ],
+  "paired_device": {
+    "approval_key_fingerprint": "67261d9a3a5483bbbe22eee2d6b3561dc31d8eb45615b0585e34f10344e246e3",
+    "class": "app",
+    "fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+    "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+    "shares": []
+  },
+  "presence": {
+    "notice": {
+      "asked_by": "example-module",
+      "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+      "device_fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+      "expires_at_ms": 4102444800000,
+      "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+      "request_id": "0000000000000000000000000000000d",
+      "summary": "Confirm this action ✓",
+      "summary_sha256": "sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf"
+    },
+    "verified": {
+      "answer": {
+        "request_id": "0000000000000000000000000000000d",
+        "signature": "GJXlwV6YA9ucEyIP20eCocdie4I5B07e7b3BCSDUDwTfNus/mFc0UsfER0iDjZ91A47VZMpnUR9DAK9I28OVZJqtvjhajGb1gfH6fE3OL+eaV+Y3ZMTjjTd1Z83tE3TMag5gW7DBV0320fO7bGalohBEZT4kfq1EiDQsYBoK+bsXJsiCAcUHsH/+aXm+DuruAFJX7x+Wmegqa5UVv5zjAiaxcMhAmljVvwJwQaRqaCPDNU70afib8EjShln3fLYbKA9ke7l5ATRRPvL75KBasvEhLJdvhlhjDAfR0K45ikiWcsGeKH8RPovuFaOgK4xicrXua/u46xT3UVWila6UTA==",
+        "statement": "{\"answer\":\"approve\",\"computer\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"device_fingerprint\":\"75877bb41d393b5fb8455ce60ecd8dda\",\"expires_at_ms\":\"4102444800000\",\"pairing_id\":\"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1\",\"request_id\":\"0000000000000000000000000000000d\",\"summary_sha256\":\"sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf\",\"v\":\"cortexkit-operator-presence-v1\"}"
+      },
+      "reply": {}
+    },
+    "wrong_key": {
+      "answer": {
+        "request_id": "0000000000000000000000000000000d",
+        "signature": "Q5h37oPVm5BdnbI0Ivk+A8uPmR3zuRLO8I6GO777Re3KKkkpqVvMjySVCv4SRjDhMipjE942tstX/5Qc4JdGzImQwY0DSh4nR6X+JHO6uQr6l4q1bSC7Q/y2DN/BkNhD3JIhsCtTlN9MibcfCUEc+n3zc2mlAAsDckMhynOB6gkJ9N8mYWseTfAEU+ke396V5hdJ3BbkQogTtf6Pejk0OmDWDuHEfPYSYduMIGroVQD4CeGv1QRri4Zp/lav7+nEmuyT+B0bSw/GW/njlEeUgyEX+der8ihFaiFGIkQJLaUznfhHvY5r5+We3e29/mRIZru7XvppZSfVGdqI4Voz1g==",
+        "statement": "{\"answer\":\"approve\",\"computer\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"device_fingerprint\":\"75877bb41d393b5fb8455ce60ecd8dda\",\"expires_at_ms\":\"4102444800000\",\"pairing_id\":\"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1\",\"request_id\":\"0000000000000000000000000000000d\",\"summary_sha256\":\"sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf\",\"v\":\"cortexkit-operator-presence-v1\"}"
+      },
+      "reply": {
+        "code": "fed_presence_bad_statement",
+        "detail": {
+          "reason": "signature"
+        },
+        "message": "invalid presence statement"
+      }
+    }
+  },
+  "tag": "desktop-approver-v2.0",
+  "target": {
+    "malformed_result": {
+      "outcome": "refused",
+      "reason": "bad_key",
+      "request_id": "07070707070707070707070707070707",
+      "type": "approval_key_result"
+    },
+    "result": {
+      "fingerprint": "67261d9a3a5483bbbe22eee2d6b3561dc31d8eb45615b0585e34f10344e246e3",
+      "outcome": "registered",
+      "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+      "request_id": "07070707070707070707070707070707",
+      "type": "approval_key_result"
+    },
+    "vouch": {
+      "approval_key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqZbyxTbhvfI9R/cRstzwb0HVZZIzBdvTdrC79oDMLY+3qPaLVuVLiYJtQ1KcxbdAZTG5bwjWFuJdCTCe62LV/Ynwmi+A4uc8ZQgv3ERyHL9325YEY3AWkTjgbP+QTbTw5v+uWsG4KZeA56MicL5yPmYIMLbJGRKqXu/ao2M7nwt9m17LjkmqqRCP0bRwrGppBoH8VpyIZN7HC9fKe616BIggk91wGr1LS3/G8FFQJY0+jPFRtzP/EoUtK/2asSLX53T88XXLkh+e31XM6hCFV4Bb5cB4bdxyPkwwPdJyU6Qv/TN9YmBbuSqyy7GaihPcQHCbH33ALGYYp9BRxC2I5wIDAQAB",
+      "device_key": "ac01b2209e86354fb853237b5de0f4fab13c7fcbf433a61c019369617fecf10b",
+      "request_id": "07070707070707070707070707070707",
+      "type": "approval_key_vouch"
+    }
+  }
+}

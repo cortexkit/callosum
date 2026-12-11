@@ -1,6 +1,7 @@
 //! Verification of a device's signed answer to a single presence request.
 
-use crate::consent_statement::{is_canonical, signature_verifies, string_members};
+use crate::approval_public_key::ApprovalKey;
+use crate::consent_statement::{is_canonical, string_members};
 
 const VERSION: &str = "cortexkit-operator-presence-v1";
 const MEMBERS: [&str; 8] = [
@@ -94,7 +95,7 @@ impl Binding<'_> {
 pub(crate) fn verify(
     bytes: &[u8],
     signature: Option<&[u8]>,
-    key: Option<&[u8; 65]>,
+    key: Option<&ApprovalKey>,
     binding: &Binding<'_>,
 ) -> Result<Answer, Check> {
     let members = string_members(bytes, &MEMBERS).ok_or(Check::Members)?;
@@ -113,7 +114,7 @@ pub(crate) fn verify(
     if !is_canonical(bytes, &members) {
         return Err(Check::Canonical);
     }
-    if !key.is_some_and(|key| signature_verifies(key, bytes, signature)) {
+    if !key.is_some_and(|key| key.verify(bytes, signature)) {
         return Err(Check::Signature);
     }
     Ok(answer)

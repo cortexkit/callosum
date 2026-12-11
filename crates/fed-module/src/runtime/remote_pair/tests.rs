@@ -163,7 +163,7 @@ impl Rig {
         name: &str,
         batch_device: Option<(Class, bool)>,
     ) -> Link {
-        self.control_with_approval_key(keypair, generation, name, batch_device, false)
+        self.control_with_approval_key(keypair, generation, name, batch_device, &[])
             .await
     }
 
@@ -173,7 +173,7 @@ impl Rig {
         generation: u64,
         name: &str,
         batch_device: Option<(Class, bool)>,
-        approval_key: bool,
+        approval_features: &[&str],
     ) -> Link {
         let (mut target, mut confirmer) = tokio::io::duplex(4096);
         let pinned = [keypair.public()];
@@ -197,10 +197,10 @@ impl Rig {
                 batch_device
                     .is_some_and(|(_, subs)| subs)
                     .then_some("subscribe-v1"),
-                approval_key.then_some(fed_core::approval_key::FEATURE),
             ]
             .into_iter()
             .flatten()
+            .chain(approval_features.iter().copied())
             .map(str::to_owned)
             .collect(),
             max_subscriptions: 16,
@@ -217,8 +217,11 @@ impl Rig {
             exchange_hello(&mut target, &mut ta, &tp),
             exchange_hello(&mut confirmer, &mut ca, &cp)
         );
+        let negotiated = tn.unwrap();
+        let approval_key = negotiated.peer_supports_approval_key();
+        let rsa_approval_key = negotiated.peer_supports_rsa_approval_key();
         let (mut target_driver, handle, target_events) =
-            SessionDriver::new(target, ta, tn.unwrap(), tp);
+            SessionDriver::new(target, ta, negotiated, tp);
         let (confirmer_driver, c_handle, events) =
             SessionDriver::new(confirmer, ca, cn.unwrap(), cp);
         let control = Control {
@@ -234,6 +237,7 @@ impl Rig {
             batch_device,
             remote_pair: batch_device.is_none(),
             approval_key,
+            rsa_approval_key,
             rotate: Some(target_driver.rekey_trigger()),
         };
         control.observe_driver(&mut target_driver);

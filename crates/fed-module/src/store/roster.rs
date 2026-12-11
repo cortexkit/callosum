@@ -379,8 +379,8 @@ impl FedStore {
                     {
                         let pairing = pairing_id(self.incarnation(), device.ceremony_counter);
                         super::consent_key::read_key(&tx, &device.key.to_hex(), &pairing)?
-                            .and_then(|key| <[u8; 65]>::try_from(key).ok())
-                            .map(|key| crate::consent_statement::key_fingerprint(&key))
+                            .and_then(|key| crate::approval_public_key::ApprovalKey::parse(&key))
+                            .map(|key| crate::approval_public_key::key_fingerprint(key.as_bytes()))
                     } else {
                         None
                     };

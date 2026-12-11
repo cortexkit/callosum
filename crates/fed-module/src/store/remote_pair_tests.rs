@@ -246,8 +246,12 @@ fn remote_pair_window_migration_preserves_profiles_slots_and_generation() {
 fn remote_pair_app_hold_migration_preserves_phone_holds_and_blocks_rollback() {
     let fixture = Fixture::new();
     let legacy = open_sqlite(&trust_store_descriptor(&fixture.dir.join("legacy.db"))).unwrap();
-    let (migration, previous) = MIGRATIONS.split_last().unwrap();
-    assert_eq!(migration.version, 93);
+    let app_hold = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 93)
+        .unwrap();
+    let (previous, remaining) = MIGRATIONS.split_at(app_hold);
+    let migration = &remaining[0];
     legacy.migrate("fed", previous).unwrap();
     let peer = |byte: u8| hex::encode([byte; 32]);
     let mut setup = [

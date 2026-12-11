@@ -520,12 +520,22 @@ these frames. Receiving one in either case is a protocol violation.
 {"type":"approval_key_result","request_id":"<32 hex>","outcome":"registered","fingerprint":"<64 lowercase hex>","pairing_id":"<id>"}
 ```
 
-Both headers reject additional fields. `device_key` is D's static key, and `approval_key` is
-standard base64 of the 65-byte uncompressed SEC1 P-256 point. B may record it
-only when A's current remote-pair allow state includes `app` and D is a current
-verified roster `app`. A refused result includes just `reason` (`not_allowed`,
+Both headers reject additional fields. `device_key` is D's static key, and
+`approval_key` is standard base64 of either the 65-byte uncompressed SEC1 P-256
+point or a canonical X.509 SubjectPublicKeyInfo (SPKI) DER RSA key. The RSA key
+must use exactly `rsaEncryption` with explicit NULL parameters, a 2048-bit
+modulus with its top bit set, and public exponent 65537. Re-encoding must give
+the same bytes, including the DER public key inside the SPKI BIT STRING.
+
+A sends an RSA vouch only when both hellos also offer `approval-key-rsa-v1`.
+A receiver that implements RSA closes the session as a protocol violation if
+it receives a well-formed RSA vouch without that feature negotiated. A legacy
+receiver only understands the 65-byte SEC1 form and would return `bad_key`.
+Malformed keys still receive `bad_key` from an otherwise eligible vouch.
+B may record either form only when A's current remote-pair allow state includes
+`app` and D is a current verified roster `app`. A refused result includes just `reason` (`not_allowed`,
 `not_paired` or `bad_key`); a successful result includes just `fingerprint`
-(SHA-256 of the key bytes) and `pairing_id` in addition to the common fields.
+(SHA-256 of the decoded SEC1 or DER bytes) and `pairing_id` in addition to the common fields.
 Successful outcomes are `registered`, `already_registered` (the same key) and
 `replaced`. The `request_id` matches the vouch on that session. B commits the
 key and its audit row together before replying. Re-pairing or unpairing D drops
@@ -926,6 +936,7 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
   - **`leaf-bridge-v1`**: this side opens and serves leaf bridges (§3.9). A computer lists it only in hellos to peers whose roster class is `computer`. It is negotiated when both hellos list it; `bridge_request` and `bridge_refused` are legal only on an ordinary session where it is negotiated, and a computer opens a bridge only to a peer whose current ordinary session negotiated it.
   - **`remote-pair-v1`**: this computer understands the §3.10 C↔T control frames. List it only in ordinary hellos to peers whose roster class is `computer`. Both hellos must list it before either side sends any remote-pairing control frame. It does not itself give permission to confirm.
   - **`approval-key-v1`**: this computer understands desktop approval-key vouches and results (§3.10). List it only in ordinary hellos to current verified roster computers. Both hellos must list it; negotiation alone does not grant permission to vouch.
+  - **`approval-key-rsa-v1`**: this computer accepts the RSA-2048 SPKI key form in desktop approval-key vouches (§3.10). List it alongside `approval-key-v1`; both hellos must offer both features to send RSA vouches.
   - **`framed-calls-v1`**: the peer understands framed management calls: a `call` with `framed: true` whose body is the §8.1 length-prefixed JSON head followed by raw payload bytes (§8.3), and the catalog's operation `payload` declarations (§7.1). It is negotiated only when both hellos list `framed-calls-v1` and `mgmt-v1` (only management operations accept payloads), the same both-sides rule as `subscribe-v1`. An origin (a phone) sends a framed call only on a session where it is negotiated; receiving one on any other session is a §12 protocol violation, closed before anything is admitted or dispatched. On a session without it the serving side shows no `payload` declarations, so the catalog bytes are exactly those of a module that declares none. Callosum lists it in every hello as a serving side; it never originates framed calls.
 
   **Retired: `deferred-v1`.** Peers running older versions may still offer this feature, but
@@ -2406,4 +2417,5 @@ Numbered revisions are listed in order. Later amendments were named by the hello
 | `on-behalf-v1` | Added agent claims on calls (§8.11). |
 | `call-origin-v1` | Added call origin facts (§8.12). |
 | `approval-key-v1` | Added computer-to-computer desktop approval-key vouches and results (§3.10, §5.1, §6) and app approval operation admission (§8.3). |
+| `approval-key-rsa-v1` | Added the negotiated RSA-2048 SPKI key form for app approval-key vouches (§3.10, §6), leaving P-256 vouches and frame members unchanged. |
 | `deferred-v1` retired | Removed deferred calls: callosum no longer offers or negotiates `deferred-v1`, and a call still marked `deferred` is answered as §6 and §8.11 describe. |

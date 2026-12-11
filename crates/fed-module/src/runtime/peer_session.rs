@@ -370,6 +370,9 @@ pub(super) fn settled_features(negotiated: &NegotiatedSession) -> Vec<&'static s
     if negotiated.peer_supports_approval_key() {
         features.push(fed_core::approval_key::FEATURE);
     }
+    if negotiated.peer_supports_rsa_approval_key() {
+        features.push(fed_core::approval_key::RSA_FEATURE);
+    }
     features
 }
 

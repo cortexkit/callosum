@@ -1,9 +1,95 @@
 use super::*;
 
+#[test]
+fn consent_key_migration_preserves_schema_and_accepts_both_lengths() {
+    let dir = temp_dir("consent-key-migration");
+    let sqlite = open_sqlite(&descriptor(&dir)).unwrap();
+    let legacy = MIGRATIONS
+        .iter()
+        .position(|migration| migration.version == 93)
+        .unwrap();
+    sqlite.migrate("fed", &MIGRATIONS[..=legacy]).unwrap();
+    let schema = || {
+        sqlite
+            .with_conn(|conn| {
+                let mut query = conn
+                    .prepare("SELECT name, coalesce(sql, '') FROM sqlite_schema ORDER BY name")?;
+                let rows = query.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap()
+    };
+    let mut before = schema();
+    let (_, consent_table) = before
+        .iter_mut()
+        .find(|(name, _)| name == "consent_keys")
+        .unwrap();
+    *consent_table =
+        consent_table.replace("length(public_key) = 65", "length(public_key) IN (65, 294)");
+    let insert = |owner: &str, bytes: &[u8]| {
+        sqlite.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO consent_keys VALUES (?1, 'pairing:1', ?2, 42)",
+                rusqlite::params![owner, bytes],
+            )
+        })
+    };
+    let p256 = key(1);
+    insert("phone", &p256).unwrap();
+    sqlite.migrate("fed", MIGRATIONS).unwrap();
+    let rsa = include_bytes!("../../tests/fixtures/approval-rsa/test-only-rsa-primary.spki.der");
+    insert("app", rsa).expect("the migrated table must accept an RSA key");
+    let mut after = schema();
+    let (_, consent_table) = after
+        .iter_mut()
+        .find(|(name, _)| name == "consent_keys")
+        .unwrap();
+    *consent_table = consent_table.replace("\"consent_keys\"", "consent_keys");
+    assert_eq!(before, after, "only the key length constraint changes");
+    assert_eq!(
+        sqlite
+            .with_conn(|conn| {
+                let mut query =
+                    conn.prepare("SELECT * FROM consent_keys ORDER BY peer_pubkey_hex")?;
+                let rows = query.query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap(),
+        vec![
+            ("app".into(), "pairing:1".into(), rsa.to_vec(), 42),
+            ("phone".into(), "pairing:1".into(), p256.to_vec(), 42),
+        ]
+    );
+    for len in [0, 64, 66, 293, 295] {
+        assert!(
+            insert("bad-length", &vec![0; len]).is_err(),
+            "accepted length {len}"
+        );
+    }
+    let rollback = sqlite.migrate("fed", &MIGRATIONS[..=legacy]).unwrap();
+    assert!(rollback.store_ahead());
+    assert_eq!((rollback.recorded, rollback.chain_max), (94, 93));
+    drop(sqlite);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn key(byte: u8) -> [u8; 65] {
-    let mut key = [byte; 65];
-    key[0] = 0x04;
-    key
+    let signer = p256::ecdsa::SigningKey::from_slice(&[byte; 32]).unwrap();
+    signer
+        .verifying_key()
+        .to_encoded_point(false)
+        .as_bytes()
+        .try_into()
+        .unwrap()
 }
 
 fn pair_phone(path: &Path, phone: PublicKey) {
@@ -56,7 +142,10 @@ fn registration_is_per_pairing_and_reports_what_changed() {
         register(2),
         Some((ConsentKeyRegistration::Replaced, pairing.clone()))
     );
-    assert_eq!(store.consent_key(phone, &pairing).unwrap(), Some(key(2)));
+    assert_eq!(
+        store.consent_key(phone, &pairing).unwrap(),
+        Some(crate::approval_public_key::ApprovalKey::P256(key(2)))
+    );
     assert_eq!(store.consent_key(phone, "other:1").unwrap(), None);
     assert_eq!(
         store.consent_key_owners().unwrap(),

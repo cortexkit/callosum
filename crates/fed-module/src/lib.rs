@@ -71,6 +71,7 @@ pub const REMOTE_PROVIDERS_WATCH_OPERATION: &str = "callosum.remote_providers_wa
 pub const PUSH_SUBMIT_OPERATION: &str = "callosum.push_submit";
 
 pub mod admission;
+mod approval_public_key;
 mod backoff;
 pub mod blocking;
 mod claims;

@@ -1883,4 +1883,21 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                     AND roster.device_class = 'app');
         ",
     },
+    Migration {
+        version: 94,
+        statements: "
+            -- The canonical RSA-2048 SPKI is 294 bytes; keep existing SEC1 keys.
+            CREATE TABLE consent_keys_new (
+                peer_pubkey_hex TEXT NOT NULL,
+                pairing_id TEXT NOT NULL,
+                public_key BLOB NOT NULL CHECK (length(public_key) IN (65, 294)),
+                registered_ms INTEGER NOT NULL CHECK (registered_ms >= 0),
+                PRIMARY KEY (peer_pubkey_hex, pairing_id)
+            );
+            INSERT INTO consent_keys_new (peer_pubkey_hex, pairing_id, public_key, registered_ms)
+                SELECT peer_pubkey_hex, pairing_id, public_key, registered_ms FROM consent_keys;
+            DROP TABLE consent_keys;
+            ALTER TABLE consent_keys_new RENAME TO consent_keys;
+        ",
+    },
 ];

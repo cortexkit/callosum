@@ -6,6 +6,7 @@ use serde_json::{json, Map, Value};
 use crate::pairing::decode_lower_hex;
 
 pub const FEATURE: &str = "approval-key-v1";
+pub const RSA_FEATURE: &str = "approval-key-rsa-v1";
 pub const VOUCH: &str = "approval_key_vouch";
 pub const RESULT: &str = "approval_key_result";
 

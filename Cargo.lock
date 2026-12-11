@@ -823,6 +823,7 @@ name = "fed-module"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
  "base64 0.22.1",
  "blake3",
  "bytes",
@@ -836,6 +837,7 @@ dependencies = [
  "cortexkit-store-types",
  "cortexkit-test-support",
  "default-net",
+ "der",
  "ed25519-dalek",
  "fed-module",
  "futures-util",

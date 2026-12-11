@@ -2423,7 +2423,11 @@ rows with remote pairing activity list `remote_pairing.confirm_classes` and
 computer A calls it on its daemon-stamped `operator_app: alfonso-desktop`
 route to confirm a key for computer B. Required `params` are `computer`
 (B's 32-hex fingerprint), `device_key` (D's 64-hex static public key), and
-`approval_key` (standard base64 of the 65-byte uncompressed SEC1 P-256 key).
+`approval_key` (standard base64 of either the 65-byte uncompressed SEC1 P-256
+key or the canonical RSA-2048 SPKI DER key Windows Hello uses). The RSA form
+uses `rsaEncryption` with explicit NULL parameters, a 2048-bit modulus with
+its top bit set and public exponent 65537 (fed-wire.md §3.10). Only desktop
+apps can register RSA keys; `consent_key_register` for phones stays P-256 only.
 The optional `confirm` member is for retrying with typed confirmation.
 
 Before prompting, A refuses an unstamped route (`fed_operator_app_only`), D
@@ -2431,7 +2435,11 @@ not being a live approved account device (`fed_not_enrolled`), B not being a
 current verified computer (`fed_not_paired`), no live session with
 `approval-key-v1` (`fed_peer_unreachable`, retryable), an invalid key or
 request (`fed_bad_request`), or another confirmation already open for D
-(`fed_busy`). The system summary names B, falling back to its short fingerprint
+(`fed_busy`). With an RSA key, A also refuses before prompting if the live
+approval-key session did not negotiate `approval-key-rsa-v1`. It returns
+`fed_approval_key_refused` with `detail.reason: "key_type_unsupported"`; the
+desktop tells the person to update Connected Devices on B. The system summary
+names B, falling back to its short fingerprint
 when the name is empty, over 64 characters, or contains a quote or control
 character. A decline returns `fed_operator_confirmation_refused`.
 
@@ -2445,11 +2453,13 @@ pairing generation, and the approval-key bytes.
 After confirmation, A vouches for the key over the live session (fed-wire.md
 §3.10). Success has the same `state`, `fingerprint`, `computer`,
 `device_fingerprint` and `pairing_id` members as `consent_key_register`, with
-B's static key and D's pairing on B. `fed_approval_key_refused` relays B's
+B's static key and D's pairing on B. The fingerprint is SHA-256 of the decoded
+SEC1 or DER bytes, as 64 lowercase hex. `fed_approval_key_refused` relays B's
 `detail.reason` (`not_allowed`, `not_paired` or `bad_key`). If no result arrives
 within 30 seconds, A returns `fed_outcome_unknown`; read
 `callosum.consent_key_status` on B before retrying. See the production samples
-in `test-vectors/desktop-approver-v1/`.
+in `test-vectors/desktop-approver-v1/` (P-256) and
+`test-vectors/desktop-approver-v2/` (RSA).
 
 ### Local batch management on C
 
@@ -2719,7 +2729,8 @@ in every success reply. Register replies have `state: "registered"`,
 `"already_registered"` or `"replaced"` and a `fingerprint` (SHA-256 of the
 SEC1 approval-key bytes, 64 lowercase hex). Status replies have
 `state: "registered"` and `fingerprint`, or `state: "none"` without
-`fingerprint`; the three identity fields are present in both states. Re-pairing
+`fingerprint`. Status hashes the registered key's original bytes, SEC1 for
+P-256 or DER for RSA. The three identity fields are present in both states. Re-pairing
 drops the key, so status returns `none` with a new `pairing_id` and the phone
 registers again. Production-handler samples live in
 `test-vectors/config-consent-v3/key-operations.json`.
@@ -2766,9 +2777,13 @@ After the device verifies the person, it calls `callosum.presence_answer` with
 JSON text with these eight string members: `answer` (`approve` or `decline`),
 `computer`, `device_fingerprint`, `expires_at_ms` (the notice's integer written
 as a decimal string), `pairing_id`, `request_id`, `summary_sha256`, and
-`v: "cortexkit-operator-presence-v1"`. The `signature` is standard base64 of the
-DER ECDSA P-256 signature (SHA-256 over the statement bytes), made with the
-device's hardware approval key for this pairing. To decline without a signature,
+`v: "cortexkit-operator-presence-v1"`. The verifier takes the signature algorithm
+from the approval key registered for this pairing. For P-256 (including all
+phones), `signature` is standard base64 of the DER ECDSA P-256 signature. For
+RSA-2048 it is standard base64 of the raw, exactly 256-byte RSASSA-PKCS1-v1_5
+signature. Both sign the unchanged statement bytes with SHA-256. With a valid
+statement, a signature of the wrong length or shape is a `signature` refusal.
+To decline without a signature,
 send `{"request_id":"<32 hex>","answer":"decline"}` from the same device and
 pairing instead. An unsigned answer cannot approve a request.
 
@@ -3020,8 +3035,9 @@ Re-pairing, even after forgetting the peer, changes the id; a daemon restart
 preserves it.
 
 A `reserved:claustrum` `app` row with a registered approval key also has
-`approval_key_fingerprint`: the SHA-256 of that pairing's SEC1 key, as 64
-lowercase hex. Otherwise the member is absent. The key and pairing id are read
+`approval_key_fingerprint`: the SHA-256 of that pairing's raw key bytes
+(uncompressed SEC1 for P-256 or canonical SPKI DER for RSA), as 64 lowercase
+hex. Otherwise the member is absent. The key and pairing id are read
 from the same snapshot. The `reserved:ckbus` membership view never carries the
 fingerprint. The same rules apply to complete watch notices.
 

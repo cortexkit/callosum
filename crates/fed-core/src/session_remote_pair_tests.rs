@@ -107,3 +107,33 @@ async fn approval_key_control_needs_both_offers_and_an_ordinary_session() {
         }
     }
 }
+
+#[tokio::test]
+async fn rsa_approval_key_requires_both_features_from_both_hellos() {
+    use crate::approval_key::{FEATURE, RSA_FEATURE};
+    let both = &[FEATURE, RSA_FEATURE][..];
+    let legacy = &[FEATURE][..];
+    let rsa_only = &[RSA_FEATURE][..];
+    for (a, b, expected) in [
+        (both, both, true),
+        (both, legacy, false),
+        (legacy, both, false),
+        (both, rsa_only, false),
+        (rsa_only, both, false),
+    ] {
+        let alice = params_with_features("alice", INC_A, a);
+        let bob = params_with_features("bob", INC_B, b);
+        let pair = establish_pair_with_params(CarrierKind::Tcp, alice, bob).await;
+        for result in [&pair.0 .2, &pair.1 .2] {
+            assert_eq!(
+                result.peer_supports_rsa_approval_key(),
+                expected,
+                "{a:?}, {b:?}"
+            );
+            assert_eq!(
+                result.peer_features.iter().any(|f| f == RSA_FEATURE),
+                expected
+            );
+        }
+    }
+}

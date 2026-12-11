@@ -10,6 +10,7 @@
 //! again.
 
 use super::*;
+use crate::approval_public_key::{fingerprint, ApprovalKey};
 use crate::roster::DeviceClass;
 use fed_core::approval_key::{Outcome, Refusal, State};
 
@@ -75,11 +76,11 @@ pub(super) fn read_key(
     .optional()
 }
 
-pub(super) fn decode_key(stored: Option<Vec<u8>>) -> Result<Option<[u8; 65]>, StoreError> {
+pub(super) fn decode_key(stored: Option<Vec<u8>>) -> Result<Option<ApprovalKey>, StoreError> {
     stored
         .map(|bytes| {
-            <[u8; 65]>::try_from(bytes.as_slice())
-                .map_err(|_| StoreError::Backend("stored consent key is not 65 bytes".into()))
+            ApprovalKey::parse(&bytes)
+                .ok_or_else(|| StoreError::Backend("stored consent key has an invalid form".into()))
         })
         .transpose()
 }
@@ -88,7 +89,7 @@ fn write_key(
     tx: &rusqlite::Transaction<'_>,
     peer_hex: &str,
     pairing: &str,
-    public_key: &[u8; 65],
+    public_key: &[u8],
     now_ms: i64,
 ) -> rusqlite::Result<ConsentKeyRegistration> {
     tx.execute(
@@ -96,14 +97,14 @@ fn write_key(
         rusqlite::params![peer_hex, pairing],
     )?;
     let existing = read_key(tx, peer_hex, pairing)?;
-    if existing.as_deref() == Some(public_key.as_slice()) {
+    if existing.as_deref() == Some(public_key) {
         return Ok(ConsentKeyRegistration::AlreadyRegistered);
     }
     tx.execute(
         "INSERT INTO consent_keys (peer_pubkey_hex, pairing_id, public_key, registered_ms)
          VALUES (?1, ?2, ?3, ?4) ON CONFLICT(peer_pubkey_hex, pairing_id) DO UPDATE
          SET public_key = excluded.public_key, registered_ms = excluded.registered_ms",
-        rusqlite::params![peer_hex, pairing, public_key.as_slice(), now_ms],
+        rusqlite::params![peer_hex, pairing, public_key, now_ms],
     )?;
     Ok(if existing.is_some() {
         ConsentKeyRegistration::Replaced
@@ -152,11 +153,9 @@ impl FedStore {
         generation: u64,
         request_id: [u8; 16],
         device_key: [u8; 32],
-        approval_key: Option<&[u8; 65]>,
+        approval_key: Option<&ApprovalKey>,
         live: impl Fn() -> bool,
     ) -> Result<Option<Outcome>, StoreError> {
-        use sha2::{Digest, Sha256};
-
         let now = fed_core::time::now_ms();
         let sqlite_now = i64::try_from(now)
             .map_err(|_| StoreError::Backend("current time exceeds SQLite INTEGER".into()))?;
@@ -177,8 +176,9 @@ impl FedStore {
                     (_, None) => Outcome::Refused(Refusal::BadKey),
                     (Some(counter), Some(key)) => {
                         let pairing_id = pairing_id(self.incarnation(), counter);
-                        let state = write_key(&tx, &device_hex, &pairing_id, key, sqlite_now)?.into();
-                        Outcome::Stored { state, fingerprint: Sha256::digest(key).into(), pairing_id }
+                        let bytes = key.as_bytes();
+                        let state = write_key(&tx, &device_hex, &pairing_id, bytes, sqlite_now)?.into();
+                        Outcome::Stored { state, fingerprint: fingerprint(bytes), pairing_id }
                     }
                 }
             };
@@ -226,7 +226,7 @@ impl FedStore {
         &self,
         peer: PublicKey,
         expected_counter: u64,
-    ) -> Result<Option<Option<[u8; 65]>>, StoreError> {
+    ) -> Result<Option<Option<ApprovalKey>>, StoreError> {
         let peer_hex = peer.to_hex();
         let pairing = pairing_id(self.incarnation(), expected_counter);
         let stored = self.store.with_conn(|conn| {
@@ -249,7 +249,7 @@ impl FedStore {
         &self,
         peer: PublicKey,
         pairing: &str,
-    ) -> Result<Option<[u8; 65]>, StoreError> {
+    ) -> Result<Option<ApprovalKey>, StoreError> {
         let peer_hex = peer.to_hex();
         decode_key(
             self.store

@@ -200,6 +200,14 @@ impl NegotiatedSession {
                 .any(|feature| feature == crate::approval_key::FEATURE)
     }
 
+    pub fn peer_supports_rsa_approval_key(&self) -> bool {
+        self.peer_supports_approval_key()
+            && self
+                .peer_features
+                .iter()
+                .any(|feature| feature == crate::approval_key::RSA_FEATURE)
+    }
+
     /// Whether this ordinary computer session negotiated leaf bridges. The
     /// feature is kept in `peer_features` only when both hellos listed it.
     pub fn peer_supports_leaf_bridge(&self) -> bool {
@@ -1141,6 +1149,19 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
                             .features
                             .iter()
                             .any(|offered| offered == crate::approval_key::FEATURE))
+                    && (*feature != crate::approval_key::RSA_FEATURE
+                        || (ours
+                            .features
+                            .iter()
+                            .any(|f| f == crate::approval_key::RSA_FEATURE)
+                            && ours
+                                .features
+                                .iter()
+                                .any(|f| f == crate::approval_key::FEATURE)
+                            && theirs
+                                .features
+                                .iter()
+                                .any(|f| f == crate::approval_key::FEATURE)))
             })
             .cloned()
             .collect(),

@@ -56,6 +56,7 @@ pub(crate) struct Control {
     pub batch_device: Option<(Class, bool)>,
     pub remote_pair: bool,
     pub approval_key: bool,
+    pub rsa_approval_key: bool,
     /// Asks the ordinary session to rotate, when its driver supplied one.
     pub rotate: Option<fed_core::session::RekeyTrigger>,
 }

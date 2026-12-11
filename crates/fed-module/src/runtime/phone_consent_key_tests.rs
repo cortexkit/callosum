@@ -218,7 +218,7 @@ async fn desktop_approval_daemon_request_crosses_the_app_session_and_verifies_it
                 1,
                 [1; 16],
                 *device.as_bytes(),
-                Some(point.as_bytes().try_into().unwrap()),
+                crate::approval_public_key::ApprovalKey::parse(point.as_bytes()).as_ref(),
                 || true
             )
             .unwrap(),
@@ -365,6 +365,25 @@ async fn an_attested_phone_registers_and_reads_its_key_without_any_exposure() {
         0,
         "served by callosum itself, never forwarded to the daemon"
     );
+    peer.cleanup();
+}
+
+#[tokio::test]
+async fn an_attested_phone_accepts_p256_but_not_an_rsa_approval_key() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+
+    let mut peer = ConsentPeer::new(Some(DeviceClass::Phone), true).await;
+    let registered = body(&peer.call(1, register()).await);
+    assert_eq!(registered["state"], "registered");
+    let mut rsa = register();
+    rsa["params"]["public_key"] = URL_SAFE_NO_PAD
+        .encode(crate::approval_public_key::fixture::SPKI)
+        .into();
+    assert_eq!(
+        body(&peer.call(2, rsa).await)["code"],
+        "consent_key_invalid"
+    );
+    assert_eq!(body(&peer.call(3, status()).await), registered);
     peer.cleanup();
 }
 

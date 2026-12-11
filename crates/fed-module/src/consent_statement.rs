@@ -24,9 +24,11 @@
 use std::collections::BTreeMap;
 
 use fed_core::identity::PublicKey;
-use p256::ecdsa::signature::Verifier;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::approval_public_key::p256_signature_verifies;
+pub use crate::approval_public_key::{key_fingerprint, uncompressed_p256_key};
 
 /// The statement's `v` member.
 pub const STATEMENT_VERSION: &str = "ck-config-consent/v3";
@@ -197,7 +199,7 @@ pub fn verify(
     let key = directory
         .consent_key(phone.peer, &phone.pairing_id)
         .ok_or(Check::Key)?;
-    if !signature_verifies(&key, statement, signature) {
+    if !p256_signature_verifies(&key, statement, signature) {
         return Err(Check::Signature);
     }
     let earliest = card.filed_at_ms.saturating_sub(CLOCK_SKEW_MS);
@@ -251,41 +253,6 @@ fn decimal_u64(text: &str) -> Option<u64> {
         return None;
     }
     text.parse().ok()
-}
-
-/// DER ECDSA P-256 over the exact statement bytes (SHA-256 inside).
-pub(crate) fn signature_verifies(
-    key: &[u8; 65],
-    statement: &[u8],
-    signature: Option<&[u8]>,
-) -> bool {
-    let Some(signature) = signature else {
-        return false;
-    };
-    let Ok(key) = p256::ecdsa::VerifyingKey::from_sec1_bytes(key) else {
-        return false;
-    };
-    let Ok(signature) = p256::ecdsa::Signature::from_der(signature) else {
-        return false;
-    };
-    key.verify(statement, &signature).is_ok()
-}
-
-/// Whether `bytes` is a P-256 public key in uncompressed SEC1 form (65 bytes,
-/// `0x04` prefix, on the curve). Phones register keys in this form, and the
-/// key's fingerprint is the SHA-256 of exactly these bytes.
-pub fn uncompressed_p256_key(bytes: &[u8]) -> Option<[u8; 65]> {
-    let key = <[u8; 65]>::try_from(bytes).ok()?;
-    if key[0] != 0x04 || p256::ecdsa::VerifyingKey::from_sec1_bytes(&key).is_err() {
-        return None;
-    }
-    Some(key)
-}
-
-/// The registered key's fingerprint: SHA-256 of its SEC1 bytes, lowercase hex.
-pub fn key_fingerprint(key: &[u8; 65]) -> String {
-    use sha2::Digest;
-    hex::encode(sha2::Sha256::digest(key))
 }
 
 #[cfg(test)]

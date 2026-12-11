@@ -331,7 +331,13 @@ impl SessionPreparation {
                             .roster_entry()
                             .and_then(|entry| entry.device_class)
                             == Some(DeviceClass::Computer))
-                    .then(|| fed_core::approval_key::FEATURE.to_owned()),
+                    .then_some([
+                        fed_core::approval_key::FEATURE,
+                        fed_core::approval_key::RSA_FEATURE,
+                    ])
+                    .into_iter()
+                    .flatten()
+                    .map(str::to_owned),
                 )
                 .collect(),
             connection_attempt_id: raw.local_attempt_id.clone(),

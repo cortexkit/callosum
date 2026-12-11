@@ -1567,6 +1567,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated desktop-approver-v1 vectors)",
         "source_path": "crates/fed-module/src/runtime/remote_pair/approval_key_tests.rs",
     },
+    "test-vectors/desktop-approver-v2/README.md": {
+        "sha256": "188e671b94c8cb86564f8bcbe5a54fa8fc38dc2ad77fc93a6fb66d93d4ab3edf",
+        "source_repo": "callosum (production-generated desktop-approver-v2 vectors)",
+        "source_path": "test-vectors/desktop-approver-v2/README.md",
+    },
+    "test-vectors/desktop-approver-v2/SHA256SUMS": {
+        "sha256": "e75db10e952cf919ae578203101fc4841ff32fbdbe4b4968f0f903bc18624410",
+        "source_repo": "callosum (production-generated desktop-approver-v2 vectors)",
+        "source_path": "crates/fed-module/src/runtime/remote_pair/approval_key_tests.rs",
+    },
+    "test-vectors/desktop-approver-v2/cases.json": {
+        "sha256": "cd9e207901645525c2494378ea10d7347210d9ed9d602f461b4e634bda794acc",
+        "source_repo": "callosum (production-generated desktop-approver-v2 vectors)",
+        "source_path": "crates/fed-module/src/runtime/remote_pair/approval_key_tests.rs",
+    },
     "test-vectors/device-removed-v1/README.md": {
         "sha256": "1dc996e46600e94c0101c6200c1cd1b96dfc4c023b08fbeddd307998c2b85082",
         "source_repo": "callosum (production-generated device-removed-v1 vectors)",

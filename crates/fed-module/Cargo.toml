@@ -74,6 +74,8 @@ hex = { workspace = true }
 # both the canonical bytes and the ECDSA signature. Both crates are already in
 # the lock (fed-core uses p256; the role-tool crates use serde_jcs).
 p256 = { workspace = true }
+der = { workspace = true }
+aws-lc-rs = { version = "1.19", default-features = false }
 serde_jcs = "0.2"
 async-trait = "0.1"
 ed25519-dalek = { workspace = true }

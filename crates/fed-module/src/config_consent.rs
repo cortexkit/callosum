@@ -39,6 +39,7 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::approval_public_key::ApprovalKey;
 use crate::consent_statement::{verify, CardBinding, Check, CurrentPhone, PhoneDirectory};
 use crate::roster::DeviceClass;
 use crate::store::FedStore;
@@ -987,6 +988,16 @@ impl StoreDirectory {
         let pairing_id = self.current_pairing(peer, class)?;
         Some(CurrentPhone { peer, pairing_id })
     }
+
+    pub(crate) fn approval_key(&self, peer: PublicKey, pairing_id: &str) -> Option<ApprovalKey> {
+        match self.store.consent_key(peer, pairing_id) {
+            Ok(key) => key,
+            Err(error) => {
+                tracing::warn!(target: "consent", "consent key read failed: {error}");
+                None
+            }
+        }
+    }
 }
 
 impl PhoneDirectory for StoreDirectory {
@@ -999,12 +1010,9 @@ impl PhoneDirectory for StoreDirectory {
     }
 
     fn consent_key(&self, peer: PublicKey, pairing_id: &str) -> Option<[u8; 65]> {
-        match self.store.consent_key(peer, pairing_id) {
-            Ok(key) => key,
-            Err(error) => {
-                tracing::warn!(target: "consent", "consent key read failed: {error}");
-                None
-            }
+        match self.approval_key(peer, pairing_id)? {
+            ApprovalKey::P256(key) => Some(key),
+            ApprovalKey::Rsa2048(_) => None,
         }
     }
 

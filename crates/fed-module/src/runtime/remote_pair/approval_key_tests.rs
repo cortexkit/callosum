@@ -1,7 +1,8 @@
 use super::*;
+use crate::approval_public_key::fixture as rsa;
 use crate::remote_pair_runtime::approval_key::confirm;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use fed_core::approval_key::{Frame as KeyFrame, Outcome, Refusal, State};
+use fed_core::approval_key::{Frame as KeyFrame, Outcome, Refusal, State, FEATURE, RSA_FEATURE};
 use p256::ecdsa::SigningKey;
 use serde_json::{json, Value};
 use std::future::{pending, ready};
@@ -116,14 +117,30 @@ async fn send_and_reply(
     route: CancellationToken,
     typed: bool,
 ) -> Value {
+    send_and_capture(rig, link, params, route, typed).await.0
+}
+
+async fn send_and_capture(
+    rig: &Rig,
+    link: &mut Link,
+    params: Value,
+    route: CancellationToken,
+    typed: bool,
+) -> (Value, Value, Value) {
     let relay = async {
         let FedHeader::ApprovalKey(vouch @ KeyFrame::Vouch { .. }) = link.next().await else {
             panic!("confirmation did not send a vouch")
         };
+        let mut vouch_header = vouch.header();
         let result = expect_result(rig, link, vouch).await;
+        let mut result_header = result.header();
         assert!(rig.hub.approval_key_frame(&link.control, result).await);
+        for header in [&mut vouch_header, &mut result_header] {
+            header["request_id"] = json!(hex::encode(EXAMPLE_REQUEST));
+        }
+        (vouch_header, result_header)
     };
-    let (reply, ()) = tokio::join!(
+    let (reply, (vouch, mut result)) = tokio::join!(
         confirm(
             Some(&rig.hub),
             Some(route),
@@ -144,9 +161,149 @@ async fn send_and_reply(
     let mut reply = export_reply(reply);
     if let Some(pairing) = reply["pairing_id"].as_str() {
         assert_eq!(pairing, format!("{}:1", rig.hub.store.incarnation()));
+        assert_eq!(result["pairing_id"], pairing);
         reply["pairing_id"] = json!("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1");
+        result["pairing_id"] = reply["pairing_id"].clone();
     }
-    reply
+    (reply, vouch, result)
+}
+
+#[tokio::test]
+async fn desktop_approval_rsa_is_gated_before_prompt_and_on_receipt() {
+    let _ = rsa_cases().await;
+}
+
+async fn rsa_cases() -> Value {
+    let rig = sample_rig();
+    pair_app(&rig);
+    allow_app(&rig);
+    let route = CancellationToken::new();
+    let p256 = request(&rig);
+    let mut params = p256.clone();
+    params["approval_key"] = json!(STANDARD.encode(rsa::SPKI));
+    let device = *rig.device.public().as_bytes();
+
+    let mut legacy = rig
+        .control_with_approval_key(&rig.confirmer, rig.generation, "Test VM", None, &[FEATURE])
+        .await;
+    assert!(rig.hub.register(legacy.control.clone()));
+    let unsupported = local_refusal(
+        &rig,
+        &params,
+        Some(route.clone()),
+        "fed_approval_key_refused",
+    )
+    .await;
+    assert_eq!(
+        unsupported["detail"],
+        json!({"reason": "key_type_unsupported"})
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), legacy.next())
+            .await
+            .is_err(),
+        "A must not send a vouch on the legacy session"
+    );
+    assert!(
+        !rig.hub
+            .approval_key_frame(&legacy.control, vouch(device, STANDARD.encode(rsa::SPKI)))
+            .await
+    );
+    assert_eq!(
+        rig.hub
+            .store
+            .consent_key_status(rig.device.public(), 1)
+            .unwrap(),
+        Some(None)
+    );
+    drop(legacy);
+
+    let mut link = rig
+        .control_with_approval_key(
+            &rig.confirmer,
+            rig.generation,
+            "Test VM",
+            None,
+            &[FEATURE, RSA_FEATURE],
+        )
+        .await;
+    assert!(rig.hub.register(link.control.clone()));
+    let mut bad = rsa::SPKI.to_vec();
+    bad[16] = 0x0a;
+    let mut malformed = params.clone();
+    malformed["approval_key"] = json!(STANDARD.encode(bad));
+    let bad_local = local_refusal(&rig, &malformed, Some(route.clone()), "fed_bad_request").await;
+    let bad_vouch = expect_result(
+        &rig,
+        &mut link,
+        vouch(device, malformed["approval_key"].as_str().unwrap().into()),
+    )
+    .await;
+    assert!(matches!(
+        bad_vouch,
+        KeyFrame::Result {
+            outcome: Outcome::Refused(Refusal::BadKey),
+            ..
+        }
+    ));
+
+    let (registered, vouch, result) =
+        send_and_capture(&rig, &mut link, params.clone(), route.clone(), false).await;
+    assert_eq!(registered["state"], "registered");
+    assert_eq!(vouch["approval_key"], params["approval_key"]);
+    assert_eq!(result["outcome"], "registered");
+    assert_eq!(result["fingerprint"], rsa::FINGERPRINT);
+    let repeated = send_and_reply(&rig, &mut link, params.clone(), route.clone(), false).await;
+    assert_eq!(repeated["state"], "already_registered");
+    assert_eq!(
+        send_and_reply(&rig, &mut link, p256, route.clone(), false).await["state"],
+        "replaced"
+    );
+    let replaced = send_and_reply(&rig, &mut link, params, route, false).await;
+    assert_eq!(replaced["state"], "replaced");
+    for reply in [&registered, &repeated, &replaced] {
+        assert_eq!(reply["fingerprint"], rsa::FINGERPRINT);
+    }
+    json!({"local_replies": [registered, repeated, replaced, unsupported, bad_local], "target": {"vouch": vouch, "result": result, "malformed_result": bad_vouch.header()}})
+}
+
+#[tokio::test]
+async fn desktop_approval_rsa_vouch_cannot_register_for_a_phone() {
+    let rig = sample_rig();
+    pair_app(&rig);
+    rig.db()
+        .execute(
+            "UPDATE roster SET device_class = 'phone' WHERE peer_pubkey_hex = ?1",
+            [rig.device.public().to_hex()],
+        )
+        .unwrap();
+    allow_app(&rig);
+    let mut link = rig
+        .control_with_approval_key(
+            &rig.confirmer,
+            rig.generation,
+            "Test VM",
+            None,
+            &[FEATURE, RSA_FEATURE],
+        )
+        .await;
+    assert!(rig.hub.register(link.control.clone()));
+    let frame = vouch(*rig.device.public().as_bytes(), STANDARD.encode(rsa::SPKI));
+    let result = expect_result(&rig, &mut link, frame).await;
+    assert!(matches!(
+        result,
+        KeyFrame::Result {
+            outcome: Outcome::Refused(Refusal::NotPaired),
+            ..
+        }
+    ));
+    assert_eq!(
+        rig.hub
+            .store
+            .consent_key_status(rig.device.public(), 1)
+            .unwrap(),
+        Some(None)
+    );
 }
 
 #[tokio::test]
@@ -171,7 +328,7 @@ async fn local_cases() -> Value {
     cases.push(local_refusal(&rig, &changed, Some(route.clone()), "fed_bad_request").await);
 
     let mut link = rig
-        .control_with_approval_key(&rig.confirmer, rig.generation, "Test VM", None, true)
+        .control_with_approval_key(&rig.confirmer, rig.generation, "Test VM", None, &[FEATURE])
         .await;
     assert!(rig.hub.register(link.control.clone()));
     let busy = rig.hub.approval_keys.device(rig.device.public()).unwrap();
@@ -330,7 +487,7 @@ async fn remote_cases() -> Value {
     let posted = Arc::new(NoticeRecorder(posted));
     assert!(rig.hub.notices.set(posted.clone()).is_ok());
     let mut link = rig
-        .control_with_approval_key(&rig.confirmer, rig.generation, "Test VM", None, true)
+        .control_with_approval_key(&rig.confirmer, rig.generation, "Test VM", None, &[FEATURE])
         .await;
     let mut no_feature = link.control.clone();
     no_feature.approval_key = false;
@@ -454,6 +611,23 @@ async fn remote_cases() -> Value {
     assert_eq!(status["fingerprint"], frames.last().unwrap()["fingerprint"]);
     status["pairing_id"] = json!("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1");
     json!({"frames": frames, "status": status})
+}
+
+#[tokio::test]
+async fn desktop_approval_rsa_vectors_match_production() {
+    let mut cases = rsa_cases().await;
+    cases["tag"] = json!("desktop-approver-v2.0");
+    cases["presence"] = crate::presence::desktop_rsa_presence_cases().await;
+    cases["paired_device"] = crate::paired_devices_read::desktop_rsa_paired_devices_case().await;
+    let mut generated = serde_json::to_string_pretty(&cases).unwrap();
+    generated.push('\n');
+    if let Some(output) = std::env::var_os("WRITE_DESKTOP_APPROVER_RSA_VECTORS") {
+        std::fs::write(output, generated).unwrap();
+    } else {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/desktop-approver-v2/cases.json");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), generated);
+    }
 }
 
 #[tokio::test]

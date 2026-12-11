@@ -156,7 +156,7 @@ fn unsigned(notice: &Value) -> Value {
     json!({"request_id": notice["request_id"], "answer": "decline"})
 }
 
-fn signed(notice: &Value, answer: Answer, key: &SigningKey) -> Value {
+fn statement_from_notice(notice: &Value, answer: Answer) -> String {
     let binding = Binding {
         computer: notice["computer"].as_str().unwrap(),
         device_fingerprint: notice["device_fingerprint"].as_str().unwrap(),
@@ -165,7 +165,11 @@ fn signed(notice: &Value, answer: Answer, key: &SigningKey) -> Value {
         request_id: notice["request_id"].as_str().unwrap(),
         summary_sha256: notice["summary_sha256"].as_str().unwrap(),
     };
-    let statement = binding.canonical_statement(answer);
+    binding.canonical_statement(answer)
+}
+
+fn signed(notice: &Value, answer: Answer, key: &SigningKey) -> Value {
+    let statement = statement_from_notice(notice, answer);
     let signature: Signature = key.sign(statement.as_bytes());
     json!({"request_id": notice["request_id"], "statement": statement, "signature": STANDARD.encode(signature.to_der())})
 }
@@ -182,35 +186,11 @@ pub(crate) async fn desktop_app_presence_cases() -> Value {
     let request = |id| f.start(f.req(id), CancellationToken::new());
     assert_eq!(reply(request(10)).await, unavailable("not_release_proven"));
 
-    let app_hex = app.to_hex();
-    let confirmer = PublicKey::from_hex(&"03".repeat(32)).unwrap();
-    let db = rusqlite::Connection::open(f.root.join("store.db")).unwrap();
-    db.execute(
-        "UPDATE roster SET device_class = 'app' WHERE peer_pubkey_hex = ?1",
-        [&app_hex],
-    )
-    .unwrap();
-    db.execute("INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch, device_class, ceremony_counter) VALUES (?1, 'local_verified', 1, '0', 'computer', 1)", [confirmer.to_hex()]).unwrap();
-    db.execute("INSERT INTO remote_pair_permissions (peer_pubkey_hex, pairing_generation, phone, app) VALUES (?1, 1, 0, 1)", [confirmer.to_hex()]).unwrap();
-    drop(db);
-
+    let confirmer = prepare_app(&f);
     let mut watch = f.watch().await;
     assert_eq!(reply(request(11)).await, unavailable("no_key"));
     let point = f.key.verifying_key().to_encoded_point(false);
-    assert!(matches!(
-        f.registry
-            .store
-            .approval_key_vouch(
-                confirmer,
-                1,
-                [1; 16],
-                *app.as_bytes(),
-                Some(point.as_bytes().try_into().unwrap()),
-                || true
-            )
-            .unwrap(),
-        Some(fed_core::approval_key::Outcome::Stored { .. })
-    ));
+    vouch_app(&f, confirmer, point.as_bytes());
     let active = request(12);
     let shown = notice(&mut *watch).await;
     assert_eq!(shown["device_fingerprint"], app.fingerprint());
@@ -222,6 +202,97 @@ pub(crate) async fn desktop_app_presence_cases() -> Value {
     assert_eq!(f.answer(answer.clone()).await, json!({}));
     assert_eq!(reply(active).await.outcome, PresenceOutcome::Verified);
     json!({"notice": shown, "answer": answer})
+}
+
+fn prepare_app(f: &Fixture) -> PublicKey {
+    let app_hex = f.phone.to_hex();
+    let confirmer = PublicKey::from_hex(&"03".repeat(32)).unwrap();
+    let db = rusqlite::Connection::open(f.root.join("store.db")).unwrap();
+    db.execute(
+        "UPDATE roster SET device_class = 'app' WHERE peer_pubkey_hex = ?1",
+        [&app_hex],
+    )
+    .unwrap();
+    db.execute("INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch, device_class, ceremony_counter) VALUES (?1, 'local_verified', 1, '0', 'computer', 1)", [confirmer.to_hex()]).unwrap();
+    db.execute("INSERT INTO remote_pair_permissions (peer_pubkey_hex, pairing_generation, phone, app) VALUES (?1, 1, 0, 1)", [confirmer.to_hex()]).unwrap();
+    confirmer
+}
+
+fn vouch_app(f: &Fixture, confirmer: PublicKey, bytes: &[u8]) {
+    let key = crate::approval_public_key::ApprovalKey::parse(bytes).unwrap();
+    assert!(matches!(
+        f.registry
+            .store
+            .approval_key_vouch(
+                confirmer,
+                1,
+                [1; 16],
+                *f.phone.as_bytes(),
+                Some(&key),
+                || true
+            )
+            .unwrap(),
+        Some(fed_core::approval_key::Outcome::Stored { .. })
+    ));
+}
+
+#[tokio::test]
+async fn desktop_approval_presence_uses_registered_rsa_and_rejects_bad_signatures() {
+    let _ = desktop_rsa_presence_cases().await;
+}
+
+pub(crate) async fn desktop_rsa_presence_cases() -> Value {
+    use crate::approval_public_key::fixture as rsa;
+
+    let f = Fixture::new();
+    f.proof.store(false, Ordering::Release);
+    let confirmer = prepare_app(&f);
+    vouch_app(&f, confirmer, rsa::SPKI);
+    let mut watch = f.watch().await;
+    let start = |id| f.start(f.req(id), CancellationToken::new());
+    let assert_refused = |refusal: &Value| {
+        assert_eq!(refusal["code"], "fed_presence_bad_statement");
+        assert_eq!(refusal["detail"]["reason"], "signature");
+    };
+    let active = start(13);
+    let shown = notice(&mut *watch).await;
+    let statement = statement_from_notice(&shown, Answer::Approve);
+    let answer_with = |signature: &[u8]| json!({"request_id": shown["request_id"], "statement": statement, "signature": STANDARD.encode(signature)});
+    let correct = rsa::sign(statement.as_bytes(), false);
+    let wrong = answer_with(&rsa::sign(statement.as_bytes(), true));
+    let wrong_reply = f.answer(wrong.clone()).await;
+    assert_refused(&wrong_reply);
+    assert_refused(&f.answer(signed(&shown, Answer::Approve, &f.key)).await);
+    for bad in [
+        correct[..255].to_vec(),
+        [correct.as_slice(), &[0]].concat(),
+        vec![0; 256],
+    ] {
+        assert_refused(&f.answer(answer_with(&bad)).await);
+    }
+    let answer = answer_with(&correct);
+    let verified_reply = f.answer(answer.clone()).await;
+    assert_eq!(verified_reply, json!({}));
+    assert_eq!(reply(active).await.outcome, PresenceOutcome::Verified);
+    assert_eq!(
+        notice(&mut *watch).await,
+        json!({"request_id": shown["request_id"], "ended": "answered"})
+    );
+
+    let point = f.key.verifying_key().to_encoded_point(false);
+    vouch_app(&f, confirmer, point.as_bytes());
+    let active = start(14);
+    let second = notice(&mut *watch).await;
+    let statement = statement_from_notice(&second, Answer::Approve);
+    let rsa_signature = rsa::sign(statement.as_bytes(), false);
+    assert_refused(&f.answer(json!({"request_id": second["request_id"], "statement": statement, "signature": STANDARD.encode(rsa_signature)})).await);
+    assert_eq!(
+        f.answer(signed(&second, Answer::Approve, &f.key)).await,
+        json!({})
+    );
+    assert_eq!(reply(active).await.outcome, PresenceOutcome::Verified);
+
+    json!({"notice": shown, "verified": {"answer": answer, "reply": verified_reply}, "wrong_key": {"answer": wrong, "reply": wrong_reply}})
 }
 
 #[tokio::test]

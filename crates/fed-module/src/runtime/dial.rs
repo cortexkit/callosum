@@ -2527,6 +2527,7 @@ impl ConnectionManager {
                     batch_device,
                     remote_pair,
                     approval_key,
+                    rsa_approval_key: approval_key && negotiated.peer_supports_rsa_approval_key(),
                     rotate: Some(rotate.clone()),
                 };
                 control.observe_driver(&mut driver);
