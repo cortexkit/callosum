@@ -514,12 +514,18 @@ fn management_operation_names(catalog: &serde_json::Value) -> Vec<&str> {
 
 fn assert_management_schema(body: &serde_json::Value, class: Option<DeviceClass>) {
     let modules = body["modules"].as_array().unwrap();
-    let builtin_query = match class {
-        Some(DeviceClass::Phone | DeviceClass::Sim) => Some("callosum.own_declared_operations_read"),
-        Some(DeviceClass::App) => Some(crate::consent_key::STATUS_OPERATION),
+    // The operations callosum adds itself for each class, in catalog order.
+    let builtin_operations = match class {
+        Some(DeviceClass::Phone | DeviceClass::Sim) => Some(serde_json::json!([
+            {"name": "callosum.own_declared_operations_read", "kind": "query"}
+        ])),
+        Some(DeviceClass::App) => Some(serde_json::json!([
+            {"name": crate::consent_key::STATUS_OPERATION, "kind": "query"},
+            {"name": crate::consent_key::REMOVE_OPERATION, "kind": "mutate"}
+        ])),
         _ => None,
     };
-    assert_eq!(modules.len(), 1 + usize::from(builtin_query.is_some()), "{class:?}");
+    assert_eq!(modules.len(), 1 + usize::from(builtin_operations.is_some()), "{class:?}");
     assert_eq!(modules[0]["module_id"], "quota", "schema omission must not hide the module");
     let management = &modules[0]["management"];
     assert_eq!(
@@ -537,12 +543,11 @@ fn assert_management_schema(body: &serde_json::Value, class: Option<DeviceClass>
             "non-computer catalog must omit config_schema: {class:?}"
         );
     }
-    if let Some(name) = builtin_query {
+    if let Some(operations) = builtin_operations {
         assert_eq!(modules[1]["module_id"], "callosum");
         assert_eq!(
-            modules[1]["management"]["operations"],
-            serde_json::json!([{"name": name, "kind": "query"}]),
-            "only the built-in query belongs in callosum's catalog for {class:?}"
+            modules[1]["management"]["operations"], operations,
+            "only callosum's built-in operations belong in its catalog for {class:?}"
         );
         assert!(modules[1]["management"].get("config_schema").is_none());
     }
