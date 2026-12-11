@@ -616,6 +616,8 @@ impl ModuleWatch for Watch {
 
 #[cfg(test)]
 pub(crate) use tests::{desktop_app_presence_cases, desktop_rsa_presence_cases};
+#[cfg(test)]
+pub(crate) use tests::{signed, statement_from_notice, unsigned};
 
 #[cfg(test)]
 mod tests {

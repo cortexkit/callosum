@@ -152,11 +152,11 @@ async fn reply(task: tokio::task::JoinHandle<PresenceReply>) -> PresenceReply {
     tokio::time::timeout(WAIT, task).await.unwrap().unwrap()
 }
 
-fn unsigned(notice: &Value) -> Value {
+pub(crate) fn unsigned(notice: &Value) -> Value {
     json!({"request_id": notice["request_id"], "answer": "decline"})
 }
 
-fn statement_from_notice(notice: &Value, answer: Answer) -> String {
+pub(crate) fn statement_from_notice(notice: &Value, answer: Answer) -> String {
     let binding = Binding {
         computer: notice["computer"].as_str().unwrap(),
         device_fingerprint: notice["device_fingerprint"].as_str().unwrap(),
@@ -168,7 +168,7 @@ fn statement_from_notice(notice: &Value, answer: Answer) -> String {
     binding.canonical_statement(answer)
 }
 
-fn signed(notice: &Value, answer: Answer, key: &SigningKey) -> Value {
+pub(crate) fn signed(notice: &Value, answer: Answer, key: &SigningKey) -> Value {
     let statement = statement_from_notice(notice, answer);
     let signature: Signature = key.sign(statement.as_bytes());
     json!({"request_id": notice["request_id"], "statement": statement, "signature": STANDARD.encode(signature.to_der())})

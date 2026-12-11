@@ -2381,7 +2381,10 @@ impl LiveRecovery {
 pub(crate) mod qr_pairing_tests;
 
 #[cfg(test)]
-pub(crate) use tests::{assert_group_free_pairing_access, held_vault_dispatch_case};
+pub(crate) use tests::{
+    assert_group_free_pairing_access, desktop_held_vault_exchanges, desktop_peer_exchanges,
+    held_vault_dispatch_case,
+};
 
 #[cfg(test)]
 mod tests {
@@ -2421,11 +2424,12 @@ mod tests {
     mod phone_vault_tests {
         include!("runtime/phone_vault_tests.rs");
     }
-    pub(crate) use phone_vault_tests::held_vault_dispatch_case;
+    pub(crate) use phone_vault_tests::{desktop_held_vault_exchanges, held_vault_dispatch_case};
 
     mod phone_consent_key_tests {
         include!("runtime/phone_consent_key_tests.rs");
     }
+    pub(crate) use phone_consent_key_tests::desktop_peer_exchanges;
     mod own_declared_operations_tests {
         include!("runtime/own_declared_operations_tests.rs");
     }

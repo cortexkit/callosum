@@ -140,6 +140,11 @@ impl VaultPeer {
         seq: u64,
         request: serde_json::Value,
     ) -> crate::forwarder::OutboundCallFrame {
+        self.call_bytes(seq, serde_json::to_vec(&request).unwrap())
+            .await
+    }
+
+    async fn call_bytes(&mut self, seq: u64, body: Vec<u8>) -> crate::forwarder::OutboundCallFrame {
         self.forwarder
             .on_call(
                 &self.session.peer,
@@ -159,7 +164,7 @@ impl VaultPeer {
                     authority_snapshot: self.harness.admission.authority_snapshot(),
                     deadline_ms: 30_000,
                     framed: false,
-                    body: serde_json::to_vec(&request).unwrap(),
+                    body,
                 },
             )
             .await;
@@ -583,6 +588,29 @@ async fn remote_pair_vault_hold_refuses_an_app_until_local_clear() {
     assert_eq!(peer.call(2, "secret.home").await.body, b"vault reply");
     assert_eq!(peer.dispatch.dispatched_calls(), 1);
     peer.cleanup();
+}
+
+pub(crate) async fn desktop_held_vault_exchanges() -> serde_json::Value {
+    let (mut peer, _events) = vault_peer_with_hold(DeviceClass::App, false, false).await;
+    let request = serde_json::json!({"method": "secret.list", "params": {}}).to_string();
+    let held = peer.call_bytes(1, request.as_bytes().to_vec()).await;
+    assert_refused(&held);
+    assert_eq!(peer.dispatch.dispatched_calls(), 0);
+
+    let key = peer.harness.peer_public;
+    let store = &peer.harness.store;
+    let generation = store.remote_pair_vault_hold(key).unwrap().unwrap();
+    assert!(store.remote_pair_vault_hold_clear(key, generation).unwrap());
+    let cleared = peer.call_bytes(2, request.as_bytes().to_vec()).await;
+    assert_eq!(cleared.kind, "response");
+    assert_eq!(cleared.body, b"vault reply");
+    assert_eq!(peer.dispatch.dispatched_calls(), 1);
+    peer.cleanup();
+    serde_json::json!({
+        "module": "claustrum",
+        "held": {"request": request, "reply": String::from_utf8(held.body).unwrap()},
+        "cleared": {"request": request, "reply": String::from_utf8(cleared.body).unwrap()},
+    })
 }
 
 #[tokio::test]

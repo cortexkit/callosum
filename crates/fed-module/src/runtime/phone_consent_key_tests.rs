@@ -19,12 +19,16 @@ struct ConsentPeer {
 
 impl ConsentPeer {
     async fn new(class: Option<DeviceClass>, release_build: bool) -> Self {
-        let mut harness = Harness::new(&[
+        let harness = Harness::new(&[
             FEATURE_MGMT_V1,
             FEATURE_EFFECTS_V1,
             fed_core::session::FEATURE_SUBSCRIBE_V1,
         ])
         .await;
+        Self::with_harness(harness, class, release_build)
+    }
+
+    fn with_harness(mut harness: Harness, class: Option<DeviceClass>, release_build: bool) -> Self {
         let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
         // No exposure at all: the operations must be reachable without it.
         let (mut session, events, dispatch, _link) =
@@ -168,6 +172,26 @@ impl ConsentPeer {
     }
 }
 
+async fn receive(h: &mut Harness, wanted: impl Fn(&FedHeader) -> bool) -> FedFrame {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let frame = h.next_peer_frame(Duration::from_secs(30)).await;
+            if wanted(&frame.header) {
+                return frame;
+            }
+            assert!(
+                !matches!(
+                    frame.header,
+                    FedHeader::SubscriptionRefused { .. } | FedHeader::Bye { .. }
+                ),
+                "{frame:?}"
+            );
+        }
+    })
+    .await
+    .unwrap()
+}
+
 fn key() -> String {
     use base64::Engine;
     let key =
@@ -185,6 +209,292 @@ fn status() -> serde_json::Value {
 
 fn body(frame: &OutboundCallFrame) -> serde_json::Value {
     serde_json::from_slice(&frame.body).unwrap()
+}
+
+struct DesktopPeerRecorder {
+    harness: Harness,
+    seq: u64,
+    notices: VecDeque<String>,
+}
+
+impl DesktopPeerRecorder {
+    async fn send(&mut self, frame: &[u8]) {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            self.harness
+                .peer_noise
+                .send_all(&mut self.harness.peer_stream, frame),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+
+    async fn call(
+        &mut self,
+        request: serde_json::Value,
+        expected: CallFrameKind,
+    ) -> serde_json::Value {
+        self.seq += 1;
+        let seq = self.seq;
+        let header = call_header(
+            INC_B,
+            seq,
+            "callosum",
+            Some(&CallSurface::Management),
+            Some(request["method"] == presence::ANSWER),
+            None,
+            30_000,
+        );
+        let request = request.to_string();
+        self.send(&encode_frame(&header, request.as_bytes()).unwrap())
+            .await;
+        loop {
+            let frame = receive(&mut self.harness, |header| {
+                matches!(
+                    header,
+                    FedHeader::Notice { id: 1, .. } | FedHeader::CallFrame { last: true, .. }
+                )
+            })
+            .await;
+            match frame.header {
+                FedHeader::Notice { .. } => self
+                    .notices
+                    .push_back(String::from_utf8(frame.body).unwrap()),
+                FedHeader::CallFrame {
+                    effect,
+                    kind,
+                    body_omitted: false,
+                    binary: false,
+                    ..
+                } => {
+                    assert_eq!(effect.seq, seq);
+                    assert_eq!(kind, expected);
+                    return serde_json::json!({"request": request, "reply": String::from_utf8(frame.body).unwrap()});
+                }
+                other => panic!("expected a presence notice or JSON terminal, got {other:?}"),
+            }
+        }
+    }
+
+    async fn notice(&mut self) -> String {
+        if let Some(notice) = self.notices.pop_front() {
+            return notice;
+        }
+        let frame = receive(&mut self.harness, |header| {
+            matches!(header, FedHeader::Notice { id: 1, .. })
+        })
+        .await;
+        String::from_utf8(frame.body).unwrap()
+    }
+}
+
+fn exchange_reply(exchange: &serde_json::Value) -> serde_json::Value {
+    serde_json::from_str(exchange["reply"].as_str().unwrap()).unwrap()
+}
+
+fn presence_answer(params: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"method": presence::ANSWER, "params": params})
+}
+
+pub(crate) async fn desktop_peer_exchanges() -> serde_json::Value {
+    use crate::{approval_public_key::fixture as rsa, presence_statement::Answer};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use p256::ecdsa::SigningKey;
+    use serde_json::{json, Value};
+
+    let serving = &[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1];
+    let features = &[
+        FEATURE_MGMT_V1,
+        FEATURE_EFFECTS_V1,
+        fed_core::session::FEATURE_SUBSCRIBE_V1,
+    ];
+    let mut secret = [0x44; 65];
+    secret[0] = 1;
+    let harness = Harness::new_with_phone_identity(
+        serving,
+        false,
+        PhoneHello::Params(params("Test Desktop", INC_B, features, 60_000)),
+        Some((
+            DeviceKeypair::from_secret_bytes(&secret).unwrap(),
+            "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
+        )),
+    )
+    .await;
+    let ConsentPeer {
+        harness,
+        session,
+        dispatch,
+        events,
+        ..
+    } = ConsentPeer::with_harness(harness, Some(DeviceClass::App), false);
+    let app = harness.peer_public;
+    let confirmer = PublicKey::from_hex(&"03".repeat(32)).unwrap();
+    let fingerprint = app.fingerprint();
+    let store = Arc::clone(&harness.store);
+    let db = rusqlite::Connection::open(harness.root.join("store.db")).unwrap();
+    db.execute("INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch, device_class, ceremony_counter) VALUES (?1, 'local_verified', 1, '0', 'computer', 1)", [confirmer.to_hex()]).unwrap();
+    db.execute("INSERT INTO remote_pair_permissions (peer_pubkey_hex, pairing_generation, phone, app) VALUES (?1, 1, 0, 1)", [confirmer.to_hex()]).unwrap();
+    drop(db);
+    let vouch = |id, key: &[u8]| {
+        assert!(matches!(
+            store
+                .approval_key_vouch(
+                    confirmer,
+                    1,
+                    [id; 16],
+                    *app.as_bytes(),
+                    crate::approval_public_key::ApprovalKey::parse(key).as_ref(),
+                    || true,
+                )
+                .unwrap(),
+            Some(fed_core::approval_key::Outcome::Stored { .. })
+        ));
+    };
+    let shutdown = session.shared.shutdown.clone();
+    let task = harness.spawn_production_session(session, events);
+    let mut peer = DesktopPeerRecorder {
+        harness,
+        seq: 0,
+        notices: VecDeque::new(),
+    };
+    let none = peer.call(status(), CallFrameKind::Response).await;
+    let body = exchange_reply(&none);
+    assert_eq!(body["state"], "none");
+    assert!(body.get("fingerprint").is_none());
+
+    let signing = SigningKey::from_slice(&[0x5a; 32]).unwrap();
+    vouch(
+        1,
+        signing.verifying_key().to_encoded_point(false).as_bytes(),
+    );
+    let registered = peer.call(status(), CallFrameKind::Response).await;
+    let body = exchange_reply(&registered);
+    assert_eq!(body["state"], "registered");
+    assert!(body["fingerprint"].is_string());
+
+    let header = fed_core::frame::subscription_header(&FedHeader::Subscribe {
+        id: 1,
+        module: "callosum".into(),
+        op: presence::WATCH.into(),
+    })
+    .unwrap();
+    let opener = encode_frame(&header, b"{}").unwrap();
+    peer.send(&opener).await;
+    receive(&mut peer.harness, |header| {
+        matches!(header, FedHeader::Open { id: 1 })
+    })
+    .await;
+
+    let registry = Arc::clone(dispatch.presence().unwrap());
+    let open = |id: u64, expires, cancel| {
+        let req = PresenceRequest::new(
+            format!("{id:032x}"),
+            fingerprint.clone(),
+            "Confirm this action ✓".into(),
+            "example-module".into(),
+            expires,
+        );
+        let registry = Arc::clone(&registry);
+        tokio::spawn(
+            async move { presence::handle_daemon_request(Some(&registry), req, cancel).await },
+        )
+    };
+    const EXPIRES: u64 = 4_102_444_800_000;
+    let active = open(12, EXPIRES, CancellationToken::new());
+    let opened = peer.notice().await;
+    let notice: Value = serde_json::from_str(&opened).unwrap();
+    let wrong = SigningKey::from_slice(&[0x5b; 32]).unwrap();
+    let refused = peer
+        .call(
+            presence_answer(presence::signed(&notice, Answer::Approve, &wrong)),
+            CallFrameKind::Error,
+        )
+        .await;
+    let error = exchange_reply(&refused);
+    assert_eq!(error["code"], "fed_presence_bad_statement");
+    assert_eq!(error["detail"]["reason"], "signature");
+    let p256 = peer
+        .call(
+            presence_answer(presence::signed(&notice, Answer::Approve, &signing)),
+            CallFrameKind::Response,
+        )
+        .await;
+    assert_eq!(p256["reply"], "{}");
+    assert_presence_reply(active, PresenceOutcome::Verified, None).await;
+    let answered = desktop_ended_notice(&mut peer, 12, "answered").await;
+
+    vouch(2, rsa::SPKI);
+    let active = open(13, EXPIRES, CancellationToken::new());
+    let rsa_opened = peer.notice().await;
+    let notice: Value = serde_json::from_str(&rsa_opened).unwrap();
+    let statement = presence::statement_from_notice(&notice, Answer::Approve);
+    let signature = STANDARD.encode(rsa::sign(statement.as_bytes(), false));
+    let rsa = peer.call(presence_answer(json!({"request_id": notice["request_id"], "statement": statement, "signature": signature})), CallFrameKind::Response).await;
+    assert_eq!(rsa["reply"], "{}");
+    assert_presence_reply(active, PresenceOutcome::Verified, None).await;
+    desktop_ended_notice(&mut peer, 13, "answered").await;
+
+    let active = open(14, EXPIRES, CancellationToken::new());
+    let notice = serde_json::from_str(&peer.notice().await).unwrap();
+    let decline = peer
+        .call(
+            presence_answer(presence::unsigned(&notice)),
+            CallFrameKind::Response,
+        )
+        .await;
+    assert_eq!(decline["reply"], "{}");
+    assert_presence_reply(active, PresenceOutcome::Declined, None).await;
+    desktop_ended_notice(&mut peer, 14, "answered").await;
+
+    let cancel = CancellationToken::new();
+    let active = open(15, EXPIRES, cancel.clone());
+    peer.notice().await;
+    cancel.cancel();
+    let withdrawn = desktop_ended_notice(&mut peer, 15, "withdrawn").await;
+    assert_presence_reply(active, PresenceOutcome::Unavailable, Some("withdrawn")).await;
+
+    // The expiry notice carries no clock value. Only use the live deadline to
+    // drive expiry; the open notice for this request is not a published sample.
+    let active = open(16, fed_core::time::now_ms() + 500, CancellationToken::new());
+    peer.notice().await;
+    let expired = desktop_ended_notice(&mut peer, 16, "expired").await;
+    assert_presence_reply(active, PresenceOutcome::Unavailable, Some("timed_out")).await;
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(30), task)
+        .await
+        .unwrap()
+        .unwrap();
+    peer.harness.cleanup();
+    json!({
+        "consent_key_status": {"none": none, "registered": registered},
+        "presence_watch": {"subscribe_frame_hex": hex::encode(opener), "opened": opened,
+            "rsa_opened": rsa_opened, "ended": {"answered": answered, "expired": expired, "withdrawn": withdrawn}},
+        "presence_answer": {"p256": p256, "rsa": rsa, "unsigned_decline": decline, "bad_statement": refused},
+    })
+}
+
+async fn desktop_ended_notice(peer: &mut DesktopPeerRecorder, id: u64, reason: &str) -> String {
+    let notice = peer.notice().await;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&notice).unwrap(),
+        serde_json::json!({"request_id": format!("{id:032x}"), "ended": reason})
+    );
+    notice
+}
+
+async fn assert_presence_reply(
+    task: tokio::task::JoinHandle<subc_protocol::session::PresenceReply>,
+    outcome: PresenceOutcome,
+    reason: Option<&str>,
+) {
+    let reply = tokio::time::timeout(Duration::from_secs(30), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply.outcome, outcome);
+    assert_eq!(reply.reason.as_deref(), reason);
 }
 
 #[tokio::test]
@@ -227,25 +537,6 @@ async fn desktop_approval_daemon_request_crosses_the_app_session_and_verifies_it
     let shutdown = session.shared.shutdown.clone();
     let task = harness.spawn_production_session(session, events);
 
-    async fn receive(h: &mut Harness, wanted: impl Fn(&FedHeader) -> bool) -> FedFrame {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                let frame = h.next_peer_frame(Duration::from_secs(30)).await;
-                if wanted(&frame.header) {
-                    return frame;
-                }
-                assert!(
-                    !matches!(
-                        frame.header,
-                        FedHeader::SubscriptionRefused { .. } | FedHeader::Bye { .. }
-                    ),
-                    "{frame:?}"
-                );
-            }
-        })
-        .await
-        .unwrap()
-    }
     let header = fed_core::frame::subscription_header(&FedHeader::Subscribe {
         id: 1,
         module: "callosum".into(),

@@ -1927,10 +1927,32 @@ impl Harness {
         with_exposure: bool,
         phone: PhoneHello,
     ) -> Self {
+        Self::new_with_phone_identity(serving_features, with_exposure, phone, None).await
+    }
+
+    async fn new_with_phone_identity(
+        serving_features: &[&str],
+        with_exposure: bool,
+        phone: PhoneHello,
+        fixture_identity: Option<(DeviceKeypair, &str)>,
+    ) -> Self {
         let root = temp_dir("runtime");
-        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        let desc = descriptor(&root);
+        let mut store = FedStore::open(&desc).unwrap();
+        let bob = match fixture_identity {
+            Some((key, incarnation)) => {
+                drop(store);
+                rusqlite::Connection::open(root.join("store.db"))
+                    .unwrap()
+                    .execute("UPDATE fed_identity SET incarnation = ?1 WHERE id = 0", [incarnation])
+                    .unwrap();
+                store = FedStore::open(&desc).unwrap();
+                key
+            }
+            None => DeviceKeypair::generate().unwrap(),
+        };
+        let store = Arc::new(store);
         let alice = DeviceKeypair::generate().unwrap();
-        let bob = DeviceKeypair::generate().unwrap();
         // The serving ledger refuses a device the store shows as removed, so
         // the remote peer is paired in the store as well as in memory.
         store.pair_device_for_test(bob.public()).unwrap();

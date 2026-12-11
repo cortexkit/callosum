@@ -1,0 +1,88 @@
+{
+  "approval_key_confirm": {
+    "fed_busy": {
+      "reply": "{\"code\":\"fed_busy\",\"message\":\"an approval-key confirmation for this app is already open\"}",
+      "request": "{\"method\":\"callosum.approval_key_confirm\",\"params\":{\"approval_key\":\"BAeBDql0zqV3PmO4l/N+O+mgnnpf6blxpE0QZawqOpMRY35HpPmUZKD9zkSojsfXA6kYPB0GVS2eLWt2BpSBxXc=\",\"computer\":\"3d74359e38a88a425a57d8716fe3c08d\",\"device_key\":\"ac01b2209e86354fb853237b5de0f4fab13c7fcbf433a61c019369617fecf10b\"}}"
+    },
+    "fed_operator_app_only": {
+      "reply": "{\"code\":\"fed_operator_app_only\",\"message\":\"This computer's safety level allows this change only from the Alfonso app.\"}",
+      "request": "{\"method\":\"callosum.approval_key_confirm\",\"params\":{\"approval_key\":\"BAeBDql0zqV3PmO4l/N+O+mgnnpf6blxpE0QZawqOpMRY35HpPmUZKD9zkSojsfXA6kYPB0GVS2eLWt2BpSBxXc=\",\"computer\":\"3d74359e38a88a425a57d8716fe3c08d\",\"device_key\":\"ac01b2209e86354fb853237b5de0f4fab13c7fcbf433a61c019369617fecf10b\"}}"
+    },
+    "fed_outcome_unknown": {
+      "reply": "{\"code\":\"fed_outcome_unknown\",\"message\":\"the computer did not confirm the outcome; read consent_key_status before retrying\"}",
+      "request": "{\"method\":\"callosum.approval_key_confirm\",\"params\":{\"approval_key\":\"BAeBDql0zqV3PmO4l/N+O+mgnnpf6blxpE0QZawqOpMRY35HpPmUZKD9zkSojsfXA6kYPB0GVS2eLWt2BpSBxXc=\",\"computer\":\"3d74359e38a88a425a57d8716fe3c08d\",\"device_key\":\"ac01b2209e86354fb853237b5de0f4fab13c7fcbf433a61c019369617fecf10b\"}}"
+    },
+    "fed_peer_unreachable": {
+      "reply": "{\"code\":\"fed_peer_unreachable\",\"message\":\"the computer has no live approval-key session\",\"detail\":{\"retryable\":true}}",
+      "request": "{\"method\":\"callosum.approval_key_confirm\",\"params\":{\"approval_key\":\"BAeBDql0zqV3PmO4l/N+O+mgnnpf6blxpE0QZawqOpMRY35HpPmUZKD9zkSojsfXA6kYPB0GVS2eLWt2BpSBxXc=\",\"computer\":\"3d74359e38a88a425a57d8716fe3c08d\",\"device_key\":\"ac01b2209e86354fb853237b5de0f4fab13c7fcbf433a61c019369617fecf10b\"}}"
+    },
+    "p256": {
+      "reply": "{\"computer\":\"5dfedd3b6bd47f6fa28ee15d969d5bb0ea53774d488bdaf9df1c6e0124b3ef22\",\"device_fingerprint\":\"99428f8b20c25e950740451df43b4ace\",\"fingerprint\":\"16ae88b8403de2b42369857421e7ad43491657651fc1af301c8cc9a5b74a27d6\",\"pairing_id\":\"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1\",\"state\":\"registered\"}",
+      "request": "{\"method\":\"callosum.approval_key_confirm\",\"params\":{\"approval_key\":\"BAeBDql0zqV3PmO4l/N+O+mgnnpf6blxpE0QZawqOpMRY35HpPmUZKD9zkSojsfXA6kYPB0GVS2eLWt2BpSBxXc=\",\"computer\":\"3d74359e38a88a425a57d8716fe3c08d\",\"device_key\":\"ac01b2209e86354fb853237b5de0f4fab13c7fcbf433a61c019369617fecf10b\"}}"
+    },
+    "rsa": {
+      "reply": "{\"computer\":\"5dfedd3b6bd47f6fa28ee15d969d5bb0ea53774d488bdaf9df1c6e0124b3ef22\",\"device_fingerprint\":\"99428f8b20c25e950740451df43b4ace\",\"fingerprint\":\"67261d9a3a5483bbbe22eee2d6b3561dc31d8eb45615b0585e34f10344e246e3\",\"pairing_id\":\"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1\",\"state\":\"registered\"}",
+      "request": "{\"method\":\"callosum.approval_key_confirm\",\"params\":{\"approval_key\":\"MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqZbyxTbhvfI9R/cRstzwb0HVZZIzBdvTdrC79oDMLY+3qPaLVuVLiYJtQ1KcxbdAZTG5bwjWFuJdCTCe62LV/Ynwmi+A4uc8ZQgv3ERyHL9325YEY3AWkTjgbP+QTbTw5v+uWsG4KZeA56MicL5yPmYIMLbJGRKqXu/ao2M7nwt9m17LjkmqqRCP0bRwrGppBoH8VpyIZN7HC9fKe616BIggk91wGr1LS3/G8FFQJY0+jPFRtzP/EoUtK/2asSLX53T88XXLkh+e31XM6hCFV4Bb5cB4bdxyPkwwPdJyU6Qv/TN9YmBbuSqyy7GaihPcQHCbH33ALGYYp9BRxC2I5wIDAQAB\",\"computer\":\"3d74359e38a88a425a57d8716fe3c08d\",\"device_key\":\"ac01b2209e86354fb853237b5de0f4fab13c7fcbf433a61c019369617fecf10b\"}}"
+    },
+    "typed": {
+      "initial": {
+        "reply": "{\"code\":\"fed_operator_typed_confirmation_required\",\"message\":\"this platform requires typed operator confirmation\",\"detail\":{\"confirm\":\"00000000000000000000000000000000\",\"summary\":\"Let Alfonso Desktop on this computer answer approvals from \\\"Test VM\\\"?\"}}",
+        "request": "{\"method\":\"callosum.approval_key_confirm\",\"params\":{\"approval_key\":\"BAeBDql0zqV3PmO4l/N+O+mgnnpf6blxpE0QZawqOpMRY35HpPmUZKD9zkSojsfXA6kYPB0GVS2eLWt2BpSBxXc=\",\"computer\":\"3d74359e38a88a425a57d8716fe3c08d\",\"device_key\":\"ac01b2209e86354fb853237b5de0f4fab13c7fcbf433a61c019369617fecf10b\"}}"
+      },
+      "retry": {
+        "reply": "{\"computer\":\"5dfedd3b6bd47f6fa28ee15d969d5bb0ea53774d488bdaf9df1c6e0124b3ef22\",\"device_fingerprint\":\"99428f8b20c25e950740451df43b4ace\",\"fingerprint\":\"16ae88b8403de2b42369857421e7ad43491657651fc1af301c8cc9a5b74a27d6\",\"pairing_id\":\"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1\",\"state\":\"registered\"}",
+        "request": "{\"method\":\"callosum.approval_key_confirm\",\"params\":{\"approval_key\":\"BAeBDql0zqV3PmO4l/N+O+mgnnpf6blxpE0QZawqOpMRY35HpPmUZKD9zkSojsfXA6kYPB0GVS2eLWt2BpSBxXc=\",\"computer\":\"3d74359e38a88a425a57d8716fe3c08d\",\"confirm\":\"00000000000000000000000000000000\",\"device_key\":\"ac01b2209e86354fb853237b5de0f4fab13c7fcbf433a61c019369617fecf10b\"}}"
+      }
+    }
+  },
+  "consent_key_status": {
+    "none": {
+      "reply": "{\"computer\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"device_fingerprint\":\"34a31a0d016fad9b86b70ba95f4b21b7\",\"pairing_id\":\"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:0\",\"state\":\"none\"}",
+      "request": "{\"method\":\"callosum.consent_key_status\",\"params\":{}}"
+    },
+    "registered": {
+      "reply": "{\"computer\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"device_fingerprint\":\"34a31a0d016fad9b86b70ba95f4b21b7\",\"fingerprint\":\"d12fb2a6953f71ca1db2bb3853709e1afa1835b83c0dd113b64eeadeddeb4913\",\"pairing_id\":\"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:0\",\"state\":\"registered\"}",
+      "request": "{\"method\":\"callosum.consent_key_status\",\"params\":{}}"
+    }
+  },
+  "presence_answer": {
+    "bad_statement": {
+      "reply": "{\"code\":\"fed_presence_bad_statement\",\"detail\":{\"reason\":\"signature\"},\"message\":\"invalid presence statement\"}",
+      "request": "{\"method\":\"callosum.presence_answer\",\"params\":{\"request_id\":\"0000000000000000000000000000000c\",\"signature\":\"MEUCIQDQ3yy0Kc+xvStkVEw7sKNYEVYu5egNKIdRV83iiIlvDQIgYm/tu19n4CqtUBIYrO1MXYYd4C4O8RRVWDyHAAc/Zok=\",\"statement\":\"{\\\"answer\\\":\\\"approve\\\",\\\"computer\\\":\\\"0101010101010101010101010101010101010101010101010101010101010101\\\",\\\"device_fingerprint\\\":\\\"34a31a0d016fad9b86b70ba95f4b21b7\\\",\\\"expires_at_ms\\\":\\\"4102444800000\\\",\\\"pairing_id\\\":\\\"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:0\\\",\\\"request_id\\\":\\\"0000000000000000000000000000000c\\\",\\\"summary_sha256\\\":\\\"sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf\\\",\\\"v\\\":\\\"cortexkit-operator-presence-v1\\\"}\"}}"
+    },
+    "p256": {
+      "reply": "{}",
+      "request": "{\"method\":\"callosum.presence_answer\",\"params\":{\"request_id\":\"0000000000000000000000000000000c\",\"signature\":\"MEUCIQD4DbJAk1LIFy1BMwhOaZqlStCO54qX2VPQLwj5fv3WdAIgbVKiH/HSmuoqbLAOoKf7kWBAakzzS8ON4meW1nSJsqc=\",\"statement\":\"{\\\"answer\\\":\\\"approve\\\",\\\"computer\\\":\\\"0101010101010101010101010101010101010101010101010101010101010101\\\",\\\"device_fingerprint\\\":\\\"34a31a0d016fad9b86b70ba95f4b21b7\\\",\\\"expires_at_ms\\\":\\\"4102444800000\\\",\\\"pairing_id\\\":\\\"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:0\\\",\\\"request_id\\\":\\\"0000000000000000000000000000000c\\\",\\\"summary_sha256\\\":\\\"sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf\\\",\\\"v\\\":\\\"cortexkit-operator-presence-v1\\\"}\"}}"
+    },
+    "rsa": {
+      "reply": "{}",
+      "request": "{\"method\":\"callosum.presence_answer\",\"params\":{\"request_id\":\"0000000000000000000000000000000d\",\"signature\":\"AGvOJRMm4FUBDeRAnMG0qgvrABg6wUFG3xhgxIwnsX1fV8B1JkkG5JNXh5a5m3In8BOgJ7P1D4FbSGEFxbaweZLSI8Fi28u8rw3aVjqJobcxjCHg3w00KX47r5y+IsRTHO66ScgfqH9jYau8vu+4j1ULnq4JEuVnBpQ4F4a1dPUDX34HVB4k5c1sV4svCIi4Mog+Bps30GrEP32hoi/YPueqd/NvRaBcQhJ9SQ4aUpqnZem8EOVMHu+XrTNGI0f/ts3O2dPUomyhAOaMuf1TqGaYZOC4EtaTRBmA/7kWgdByl1k58NBTrEqGwo5yv+vMOSNR0CLdeZ65qvlzL+IZkQ==\",\"statement\":\"{\\\"answer\\\":\\\"approve\\\",\\\"computer\\\":\\\"0101010101010101010101010101010101010101010101010101010101010101\\\",\\\"device_fingerprint\\\":\\\"34a31a0d016fad9b86b70ba95f4b21b7\\\",\\\"expires_at_ms\\\":\\\"4102444800000\\\",\\\"pairing_id\\\":\\\"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:0\\\",\\\"request_id\\\":\\\"0000000000000000000000000000000d\\\",\\\"summary_sha256\\\":\\\"sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf\\\",\\\"v\\\":\\\"cortexkit-operator-presence-v1\\\"}\"}}"
+    },
+    "unsigned_decline": {
+      "reply": "{}",
+      "request": "{\"method\":\"callosum.presence_answer\",\"params\":{\"answer\":\"decline\",\"request_id\":\"0000000000000000000000000000000e\"}}"
+    }
+  },
+  "presence_watch": {
+    "ended": {
+      "answered": "{\"ended\":\"answered\",\"request_id\":\"0000000000000000000000000000000c\"}",
+      "expired": "{\"ended\":\"expired\",\"request_id\":\"00000000000000000000000000000010\"}",
+      "withdrawn": "{\"ended\":\"withdrawn\",\"request_id\":\"0000000000000000000000000000000f\"}"
+    },
+    "opened": "{\"request_id\":\"0000000000000000000000000000000c\",\"asked_by\":\"example-module\",\"summary\":\"Confirm this action ✓\",\"summary_sha256\":\"sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf\",\"expires_at_ms\":4102444800000,\"computer\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"device_fingerprint\":\"34a31a0d016fad9b86b70ba95f4b21b7\",\"pairing_id\":\"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:0\"}",
+    "rsa_opened": "{\"request_id\":\"0000000000000000000000000000000d\",\"asked_by\":\"example-module\",\"summary\":\"Confirm this action ✓\",\"summary_sha256\":\"sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf\",\"expires_at_ms\":4102444800000,\"computer\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"device_fingerprint\":\"34a31a0d016fad9b86b70ba95f4b21b7\",\"pairing_id\":\"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:0\"}",
+    "subscribe_frame_hex": "4e0000007b2274797065223a22737562736372696265222c226964223a312c226d6f64756c65223a2263616c6c6f73756d222c226f70223a2263616c6c6f73756d2e70726573656e63655f7761746368227d020000007b7d"
+  },
+  "tag": "desktop-approver-v2.1",
+  "vault_hold": {
+    "cleared": {
+      "reply": "vault reply",
+      "request": "{\"method\":\"secret.list\",\"params\":{}}"
+    },
+    "held": {
+      "reply": "{\"code\":\"fed_not_exposed\",\"message\":\"authority changed before dispatch\"}",
+      "request": "{\"method\":\"secret.list\",\"params\":{}}"
+    },
+    "module": "claustrum"
+  }
+}

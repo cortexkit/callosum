@@ -6,6 +6,9 @@ use fed_core::approval_key::{Frame as KeyFrame, Outcome, Refusal, State, FEATURE
 use p256::ecdsa::SigningKey;
 use serde_json::{json, Value};
 use std::future::{pending, ready};
+use subc_client_rs::test_support::ModuleHarness;
+use subc_client_rs::{ModuleHandler, RequestCtx, RouteBindRequest, RouteHandle};
+use subc_protocol::{BindIdentity, FrameType, RouteTarget};
 
 const EXAMPLE_REQUEST: [u8; 16] = [7; 16];
 
@@ -645,5 +648,245 @@ async fn desktop_approval_vectors_match_production() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../test-vectors/desktop-approver-v1/cases.json");
         assert_eq!(std::fs::read_to_string(path).unwrap(), generated);
+    }
+}
+
+const SAMPLE_INCARNATION: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+
+// Stand in for the local route admission and operator, then let the SDK send
+// the real confirmation handler's terminal, including structured errors.
+struct RecordedConfirmation {
+    hub: Arc<RemotePairHub>,
+    app: bool,
+    typed: bool,
+}
+
+#[async_trait::async_trait]
+impl ModuleHandler for RecordedConfirmation {
+    async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
+        let request = fed_core::strict_json::parse(&body).unwrap();
+        assert_eq!(request["method"], crate::APPROVAL_KEY_CONFIRM_OPERATION);
+        let route = ctx.route_handle();
+        confirm(
+            Some(&self.hub),
+            self.app.then(CancellationToken::new),
+            &request["params"],
+            (route.channel, route.epoch),
+            |summary| {
+                assert!(self.app && request["params"].get("confirm").is_none());
+                assert_eq!(
+                    summary,
+                    "Let Alfonso Desktop on this computer answer approvals from \"Test VM\"?"
+                );
+                ready(if self.typed {
+                    Err(OperatorConfirmError::PresenceUnsupportedPlatform)
+                } else {
+                    Ok(())
+                })
+            },
+            ctx.cancelled(),
+        )
+        .await
+    }
+}
+
+async fn recording_module(rig: &Rig, app: bool, typed: bool) -> (ModuleHarness, RouteHandle) {
+    let mut module = ModuleHarness::start(
+        |_| RecordedConfirmation {
+            hub: Arc::clone(&rig.hub),
+            app,
+            typed,
+        },
+        [],
+    )
+    .await;
+    let route = module
+        .bind_route(RouteBindRequest::new(
+            RouteHandle::detached(7, 3),
+            RouteTarget::ManagementSurface {
+                module_id: "callosum".into(),
+            },
+            BindIdentity::new("test", "desktop"),
+        ))
+        .await;
+    (module, route)
+}
+
+fn confirmation_request(params: &Value) -> String {
+    json!({"method": crate::APPROVAL_KEY_CONFIRM_OPERATION, "params": params}).to_string()
+}
+
+async fn record_confirmation(
+    module: &mut ModuleHarness,
+    route: RouteHandle,
+    request: &str,
+    terminal: FrameType,
+) -> String {
+    let corr = module
+        .send_request(route, request.as_bytes().to_vec())
+        .await;
+    let reply = tokio::time::timeout(Duration::from_secs(30), module.read_reply(route, corr))
+        .await
+        .unwrap();
+    assert_eq!(reply.header.ty, terminal, "{reply:?}");
+    String::from_utf8(reply.body).unwrap()
+}
+
+fn reply_json(reply: &str) -> Value {
+    serde_json::from_str(reply).unwrap()
+}
+
+fn fixed_pairing_reply(rig: &Rig, reply: &str) -> String {
+    let body = reply_json(reply);
+    let actual = format!("{}:1", rig.hub.store.incarnation());
+    assert_eq!(body["state"], "registered");
+    assert_eq!(body["pairing_id"], actual);
+    reply.replace(&actual, &format!("{SAMPLE_INCARNATION}:1"))
+}
+
+async fn confirm_exchanges() -> Value {
+    let mut cases = serde_json::Map::new();
+    for (name, rsa_key, typed) in [
+        ("p256", false, false),
+        ("rsa", true, false),
+        ("typed", false, true),
+    ] {
+        let rig = sample_rig();
+        pair_app(&rig);
+        allow_app(&rig);
+        let mut params = request(&rig);
+        if rsa_key {
+            params["approval_key"] = json!(STANDARD.encode(rsa::SPKI));
+        }
+        let mut link = rig
+            .control_with_approval_key(
+                &rig.confirmer,
+                rig.generation,
+                "Test VM",
+                None,
+                &[FEATURE, RSA_FEATURE],
+            )
+            .await;
+        assert!(rig.hub.register(link.control.clone()));
+        let (mut module, route) = recording_module(&rig, true, typed).await;
+        let first = confirmation_request(&params);
+        let challenge = if typed {
+            let reply = record_confirmation(&mut module, route, &first, FrameType::Error).await;
+            let body = reply_json(&reply);
+            assert_eq!(body["code"], "fed_operator_typed_confirmation_required");
+            let token = body["detail"]["confirm"].as_str().unwrap().to_owned();
+            params["confirm"] = json!(token);
+            Some((reply, token))
+        } else {
+            None
+        };
+        let request = confirmation_request(&params);
+        let relay = async {
+            let FedHeader::ApprovalKey(vouch @ KeyFrame::Vouch { .. }) = link.next().await else {
+                panic!("expected a vouch from confirmation");
+            };
+            let result = expect_result(&rig, &mut link, vouch).await;
+            assert!(rig.hub.approval_key_frame(&link.control, result).await);
+        };
+        let (reply, ()) = tokio::join!(
+            record_confirmation(&mut module, route, &request, FrameType::Response),
+            relay,
+        );
+        let reply = fixed_pairing_reply(&rig, &reply);
+        if let Some((challenge, token)) = challenge {
+            // Exercise the real ticket before replacing it on both sides for publication.
+            let fixed = "00".repeat(16);
+            cases.insert(
+                name.into(),
+                json!({
+                    "initial": {"request": first, "reply": challenge.replace(&token, &fixed)},
+                    "retry": {"request": request.replace(&token, &fixed), "reply": reply},
+                }),
+            );
+        } else {
+            cases.insert(name.into(), json!({"request": request, "reply": reply}));
+        }
+        module.shutdown().await;
+    }
+    cases.extend(confirm_refusal_exchanges().await);
+    Value::Object(cases)
+}
+
+async fn confirm_refusal_exchanges() -> serde_json::Map<String, Value> {
+    let rig = sample_rig();
+    pair_app(&rig);
+    allow_app(&rig);
+    let request = confirmation_request(&request(&rig));
+    let mut cases = serde_json::Map::new();
+    for (app, code) in [
+        (false, "fed_operator_app_only"),
+        (true, "fed_peer_unreachable"),
+    ] {
+        let (mut module, route) = recording_module(&rig, app, false).await;
+        let reply = record_confirmation(&mut module, route, &request, FrameType::Error).await;
+        let body = reply_json(&reply);
+        assert_eq!(body["code"], code);
+        if app {
+            assert_eq!(body["detail"]["retryable"], true);
+        }
+        cases.insert(code.into(), json!({"request": request, "reply": reply}));
+        module.shutdown().await;
+    }
+
+    let mut link = rig
+        .control_with_approval_key(&rig.confirmer, rig.generation, "Test VM", None, &[FEATURE])
+        .await;
+    assert!(rig.hub.register(link.control.clone()));
+    let (mut first, first_route) = recording_module(&rig, true, false).await;
+    let corr = first
+        .send_request(first_route, request.as_bytes().to_vec())
+        .await;
+    assert!(matches!(
+        link.next().await,
+        FedHeader::ApprovalKey(KeyFrame::Vouch { .. })
+    ));
+    // The target has received the first vouch but has not replied. A second
+    // app route reaches the handler while the first confirmation is still open.
+    let (mut second, second_route) = recording_module(&rig, true, false).await;
+    let busy = record_confirmation(&mut second, second_route, &request, FrameType::Error).await;
+    assert_eq!(reply_json(&busy)["code"], "fed_busy");
+    second.shutdown().await;
+    cases.insert(
+        "fed_busy".into(),
+        json!({"request": request, "reply": busy}),
+    );
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    let unknown =
+        tokio::time::timeout(Duration::from_secs(30), first.read_reply(first_route, corr))
+            .await
+            .unwrap();
+    assert_eq!(unknown.header.ty, FrameType::Error);
+    let unknown = String::from_utf8(unknown.body).unwrap();
+    assert_eq!(reply_json(&unknown)["code"], "fed_outcome_unknown");
+    cases.insert(
+        "fed_outcome_unknown".into(),
+        json!({"request": request, "reply": unknown}),
+    );
+    first.shutdown().await;
+    cases
+}
+
+#[tokio::test]
+async fn desktop_approver_exchange_vectors_match_production() {
+    let mut samples = crate::runtime::desktop_peer_exchanges().await;
+    samples["tag"] = json!("desktop-approver-v2.1");
+    samples["approval_key_confirm"] = confirm_exchanges().await;
+    samples["vault_hold"] = crate::runtime::desktop_held_vault_exchanges().await;
+    let mut generated = serde_json::to_vec_pretty(&samples).unwrap();
+    generated.push(b'\n');
+    if let Some(output) = std::env::var_os("WRITE_DESKTOP_APPROVER_EXCHANGE_VECTORS") {
+        std::fs::write(output, generated).unwrap();
+    } else {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/desktop-approver-v2.1/cases.json");
+        assert_eq!(std::fs::read(path).unwrap(), generated);
     }
 }
