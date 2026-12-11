@@ -4243,8 +4243,7 @@ mod tests {
             ),
             (prefrontal, effect_status(), "response"),
             (direct, effect_status(), "response"),
-            // The phone consent-key operations are served only to phones on
-            // the peer path; no local caller reaches them.
+            // Only admitted paired sessions reach the consent-key operations.
             (
                 direct,
                 json!({"method": fed_module::consent_key::REGISTER_OPERATION, "params": {}}),
@@ -4253,6 +4252,11 @@ mod tests {
             (
                 prefrontal,
                 json!({"method": fed_module::consent_key::STATUS_OPERATION, "params": {}}),
+                "fed_bad_request",
+            ),
+            (
+                direct,
+                json!({"method": fed_module::consent_key::REMOVE_OPERATION, "params": {}}),
                 "fed_bad_request",
             ),
             // A refused remote-providers call is logged like every other.
@@ -4278,6 +4282,11 @@ mod tests {
             (
                 fed_module::consent_key::STATUS_OPERATION,
                 "reserved:prefrontal",
+                "fed_bad_request",
+            ),
+            (
+                fed_module::consent_key::REMOVE_OPERATION,
+                "direct",
                 "fed_bad_request",
             ),
             (

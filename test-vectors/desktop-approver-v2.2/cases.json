@@ -1,0 +1,61 @@
+{
+  "app": {
+    "none": {
+      "reply": "{\"state\":\"none\"}",
+      "request": "{\"method\":\"callosum.consent_key_remove\",\"params\":{}}"
+    },
+    "p256": {
+      "paired_devices": {
+        "after": {
+          "class": "app",
+          "fingerprint": "34a31a0d016fad9b86b70ba95f4b21b7",
+          "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:0",
+          "shares": []
+        },
+        "before": {
+          "approval_key_fingerprint": "d12fb2a6953f71ca1db2bb3853709e1afa1835b83c0dd113b64eeadeddeb4913",
+          "class": "app",
+          "fingerprint": "34a31a0d016fad9b86b70ba95f4b21b7",
+          "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:0",
+          "shares": []
+        }
+      },
+      "remove": {
+        "reply": "{\"state\":\"removed\"}",
+        "request": "{\"method\":\"callosum.consent_key_remove\",\"params\":{}}"
+      }
+    },
+    "rsa": {
+      "paired_devices": {
+        "after": {
+          "class": "app",
+          "fingerprint": "34a31a0d016fad9b86b70ba95f4b21b7",
+          "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:0",
+          "shares": []
+        },
+        "before": {
+          "approval_key_fingerprint": "67261d9a3a5483bbbe22eee2d6b3561dc31d8eb45615b0585e34f10344e246e3",
+          "class": "app",
+          "fingerprint": "34a31a0d016fad9b86b70ba95f4b21b7",
+          "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:0",
+          "shares": []
+        }
+      },
+      "remove": {
+        "reply": "{\"state\":\"removed\"}",
+        "request": "{\"method\":\"callosum.consent_key_remove\",\"params\":{}}"
+      }
+    }
+  },
+  "phone": {
+    "remove": {
+      "reply": "{\"state\":\"removed\"}",
+      "request": "{\"method\":\"callosum.consent_key_remove\",\"params\":{}}"
+    },
+    "status": {
+      "reply": "{\"computer\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"device_fingerprint\":\"1f254155943b88edf203e5f671cd540f\",\"pairing_id\":\"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:0\",\"state\":\"none\"}",
+      "request": "{\"method\":\"callosum.consent_key_status\",\"params\":{}}"
+    }
+  },
+  "tag": "desktop-approver-v2.2"
+}

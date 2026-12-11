@@ -244,6 +244,36 @@ impl FedStore {
         stored.map(decode_key).transpose()
     }
 
+    /// Delete only the key for the pairing that admitted the session. A stale
+    /// session must not be able to remove a key from a newer pairing.
+    pub(crate) fn consent_key_remove(
+        &self,
+        peer: PublicKey,
+        expected_counter: u64,
+    ) -> Result<Option<bool>, StoreError> {
+        let peer_hex = peer.to_hex();
+        let pairing = pairing_id(self.incarnation(), expected_counter);
+        let removed = self.store.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            if eligible_pairing_counter(&tx, &peer_hex, |class| {
+                matches!(class, DeviceClass::Phone | DeviceClass::App)
+            })? != Some(expected_counter)
+            {
+                return Ok(None);
+            }
+            let deleted = tx.execute(
+                "DELETE FROM consent_keys WHERE peer_pubkey_hex = ?1 AND pairing_id = ?2",
+                rusqlite::params![peer_hex, pairing],
+            )?;
+            tx.commit()?;
+            Ok(Some(deleted != 0))
+        })?;
+        if removed == Some(true) {
+            self.management_signals.pairing_changed();
+        }
+        Ok(removed)
+    }
+
     /// The key registered for exactly this pairing of the peer, if any.
     pub(crate) fn consent_key(
         &self,

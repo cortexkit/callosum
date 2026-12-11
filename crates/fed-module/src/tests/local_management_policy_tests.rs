@@ -95,6 +95,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.device_access_reset", "direct caller"),
         ("callosum.own_declared_operations_read", "none"),
         ("callosum.own_declared_operations_watch", "none"),
+        ("callosum.consent_key_remove", "none"),
         ("callosum.pairing_qr_open", "direct caller"),
         ("callosum.pairing_qr_watch", "direct caller"),
         ("callosum.pairing_qr_confirm", "direct caller"),

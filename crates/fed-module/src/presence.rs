@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
+use cortexkit_store::StoreError;
 use fed_core::identity::PublicKey;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -84,6 +85,7 @@ enum End {
     Answered(Answer),
     Expired,
     Withdrawn,
+    KeyRemoved,
 }
 
 impl End {
@@ -91,7 +93,7 @@ impl End {
         let ended = match self {
             Self::Answered(_) => "answered",
             Self::Expired => "expired",
-            Self::Withdrawn => "withdrawn",
+            Self::Withdrawn | Self::KeyRemoved => "withdrawn",
         };
         json!({"request_id": request_id, "ended": ended})
             .to_string()
@@ -104,6 +106,7 @@ impl End {
             Self::Answered(Answer::Decline) => PresenceOutcome::Declined,
             Self::Expired => return unavailable("timed_out"),
             Self::Withdrawn => return unavailable("withdrawn"),
+            Self::KeyRemoved => return unavailable("no_key"),
         };
         PresenceReply::new(outcome, None)
     }
@@ -210,6 +213,9 @@ pub struct PresenceRegistry {
     directory: StoreDirectory,
     computer: String,
     release_proven: Box<dyn Fn(PublicKey) -> bool + Send + Sync>,
+    // Keep key lookup and use ordered with removal so a request or answer
+    // cannot use a key it read before the removal committed.
+    key_gate: Arc<tokio::sync::Mutex<()>>,
     state: Mutex<State>,
 }
 
@@ -224,6 +230,7 @@ impl PresenceRegistry {
             store,
             computer: computer.to_hex(),
             release_proven: Box::new(release_proven),
+            key_gate: Arc::default(),
             state: Mutex::default(),
         })
     }
@@ -274,6 +281,7 @@ impl PresenceRegistry {
         let Some(device) = device else {
             return unavailable("not_release_proven");
         };
+        let key_guard = self.key_gate.lock().await;
         let registry = Arc::clone(self);
         let owner = device.clone();
         let has_key = crate::blocking::run_blocking("presence key lookup", move || {
@@ -308,6 +316,7 @@ impl PresenceRegistry {
         if let Err(reason) = self.insert(pending) {
             return unavailable(reason);
         }
+        drop(key_guard);
         let terminal = tokio::select! {
             outcome = &mut end => return outcome.map_or_else(|_| unavailable("internal"), End::reply),
             () = cancel.cancelled() => End::Withdrawn,
@@ -418,11 +427,47 @@ impl PresenceRegistry {
         ))
     }
 
+    pub(crate) async fn remove_key(
+        self: &Arc<Self>,
+        peer: PublicKey,
+        counter: u64,
+    ) -> Result<Option<bool>, StoreError> {
+        let key_guard = Arc::clone(&self.key_gate).lock_owned().await;
+        let registry = Arc::clone(self);
+        crate::blocking::run_blocking("consent key remove", move || {
+            // The blocking task can outlive the caller. Keep the guard until
+            // deletion and the in-memory withdrawal have both finished.
+            let _key_guard = key_guard;
+            let removed = registry.store.consent_key_remove(peer, counter)?;
+            if removed == Some(true) {
+                let pairing = pairing_id(registry.store.incarnation(), counter);
+                let mut state = lock_or_refuse(&registry.state)
+                    .map_err(|error| StoreError::Backend(error.to_string()))?;
+                let pending: Vec<_> = state
+                    .pending
+                    .iter()
+                    .filter(|(_, pending)| {
+                        pending.phone.peer == peer && pending.phone.pairing_id == pairing
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in pending {
+                    state.finish(&id, End::KeyRemoved);
+                }
+            }
+            Ok(removed)
+        })
+        .await
+        .map_err(|error| StoreError::Backend(error.to_string()))?
+    }
+
     pub(crate) async fn watch(
         &self,
         peer: PublicKey,
         counter: Option<u64>,
     ) -> Result<Box<dyn ModuleWatch>, &'static str> {
+        // Do not replay a pending notice between key deletion and withdrawal.
+        let _key_guard = self.key_gate.lock().await;
         let (phone, _) = self
             .device_session(peer, counter)
             .await
@@ -458,12 +503,14 @@ impl PresenceRegistry {
         let Some(id) = params["request_id"].as_str().filter(|id| is_id(id)) else {
             return Refusal::Unknown.dispatch();
         };
+        let key_guard = Arc::clone(&self.key_gate).lock_owned().await;
         let Some((phone, key)) = self.device_session(peer, counter).await else {
             return Refusal::Unknown.dispatch();
         };
         let id = id.to_owned();
         let registry = Arc::clone(self);
         match crate::blocking::run_blocking("presence answer", move || {
+            let _key_guard = key_guard;
             registry.answer(&phone, key.as_ref(), &id, &call["params"])
         })
         .await

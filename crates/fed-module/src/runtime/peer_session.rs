@@ -2022,7 +2022,7 @@ impl PeerSession {
                 });
             if offer_consent_key {
                 if class == Some(DeviceClass::App) {
-                    crate::consent_key::add_app_status_to_snapshot(&mut body_value, version);
+                    crate::consent_key::add_app_operations_to_snapshot(&mut body_value, version);
                 } else {
                     crate::consent_key::add_to_snapshot(&mut body_value, version);
                 }

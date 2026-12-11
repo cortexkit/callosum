@@ -2717,12 +2717,13 @@ caller. A local call answers `fed_bad_request`, as an unknown method does.
 | --- | --- | --- |
 | `callosum.consent_key_register` | None | Peers only: a roster phone whose current session's release-build proof (App Attest on iOS) verified, without an exposure entry (fed-wire.md §8.3) |
 | `callosum.consent_key_status` | None | Peers only: a current app pairing, or a phone that may call `callosum.consent_key_register` |
+| `callosum.consent_key_remove` | None | Peers only: the same caller rule as `callosum.consent_key_status`, over the device's own session; never forwarded or re-exported |
 | `callosum.presence_watch` | None | Peers only: the same caller rule as `callosum.consent_key_status`, over `subscribe` |
 | `callosum.presence_answer` | None | Peers only: the same caller rule as `callosum.consent_key_status`, as a mutation |
 | `callosum.own_declared_operations_read` | None | Peers only: roster phones and simulators, without an exposure entry; rows only for a release-proven phone |
 | `callosum.own_declared_operations_watch` | None | Peers only: same caller rule as `callosum.own_declared_operations_read`, over `subscribe` |
 
-Both consent-key operations include `computer` (this computer's static public
+Register and status include `computer` (this computer's static public
 key, 64 lowercase hex), `device_fingerprint` (the calling device's fingerprint,
 32 lowercase hex) and `pairing_id` (its current `<incarnation>:<ceremony counter>`)
 in every success reply. Register replies have `state: "registered"`,
@@ -2735,11 +2736,23 @@ drops the key, so status returns `none` with a new `pairing_id` and the phone
 registers again. Production-handler samples live in
 `test-vectors/config-consent-v3/key-operations.json`.
 
+`callosum.consent_key_remove {}` is a mutation on the device's own paired
+session to this computer. It takes exactly empty object params; there is no
+device selector. It removes only the key for the caller's current pairing,
+whether a phone or an app and whether the key is P-256 or RSA. It never prompts
+and does not unpair the device. Its bare reply is `{"state":"removed"}` if the
+key was deleted, or `{"state":"none"}` if the pairing already held no key. A
+retry of the same effect replays the recorded reply. After removal, status
+returns `none` and the app's `approval_key_fingerprint` disappears from the
+`claustrum` projection of `paired_devices_read` and `paired_devices_watch`.
+The paired-device watch is notified of that change. Phone rows never include
+this field. Production samples are in `test-vectors/desktop-approver-v2.2/`.
+
 For a config-plan approval the phone signs JCS canonical JSON with exactly
 these ten string members: `v: "ck-config-consent/v3"`, `computer`,
 `device_fingerprint`, `pairing_id`, `elicitation_id`, `plan_digest`,
 `base_revision`, `decision`, `issued_at_ms` and `round`. The three identity values come
-from either key operation's reply; the card id and plan fields come from the
+from register or status; the card id and plan fields come from the
 card the phone rendered. The signed `round` is the canonical decimal reopen
 count: an absent `round` on the initial card is signed as `"0"`; after a reopen,
 sign the decimal form of the integer `round` used as `consent.answer.expectedRound`.
@@ -2752,7 +2765,7 @@ alongside the key replies.
 Connected Devices advertises `presence-request/v1`. The daemon sends it a
 `presence.request` to verify the person on the device that opened the route.
 The device must be a release-proven phone or an app in the current roster.
-Both need a key registered for that pairing; a paired app without one returns
+Both need a key registered for that pairing; a device without one returns
 `unavailable` with `no_key`. App routes do not carry a production build stamp.
 Until the presence registry is ready, Connected Devices replies `unavailable`
 with reason `not_ready`.
@@ -2771,6 +2784,8 @@ fields are the same as in `callosum.consent_key_status`. Every open watch on thi
 pairing sees the requests. Closing a watch does not cancel them. When a request
 ends, the watch sends `{"request_id":"<32 hex>","ended":"answered"}`; `ended` can
 also be `expired` or `withdrawn`. The watch stays open for other requests.
+Removing the pairing's key ends its open requests as `withdrawn` on the device
+watch and `unavailable` with reason `no_key` to the daemon.
 
 After the device verifies the person, it calls `callosum.presence_answer` with
 `{request_id, statement, signature}`. The `statement` is exact RFC 8785 canonical

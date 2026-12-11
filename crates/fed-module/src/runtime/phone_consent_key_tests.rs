@@ -1,5 +1,5 @@
 use super::*;
-use crate::consent_key::{ConsentKeys, REGISTER_OPERATION, STATUS_OPERATION};
+use crate::consent_key::{ConsentKeys, REGISTER_OPERATION, REMOVE_OPERATION, STATUS_OPERATION};
 use crate::forwarder::{CallSurfaceKind, Forwarder, InboundCall, OutboundCallFrame};
 use crate::presence::{self, PresenceRegistry};
 use subc_protocol::session::{PresenceOutcome, PresenceRequest};
@@ -135,7 +135,8 @@ impl ConsentPeer {
     }
 
     async fn call(&mut self, seq: u64, body: serde_json::Value) -> OutboundCallFrame {
-        let mutating = body["method"] == REGISTER_OPERATION || body["method"] == presence::ANSWER;
+        let mutating =
+            crate::consent_key::approval_operation_is_mutating(body["method"].as_str().unwrap());
         self.forwarder
             .on_call(
                 &self.session.peer,
@@ -163,6 +164,13 @@ impl ConsentPeer {
             .await
             .unwrap()
             .unwrap()
+    }
+
+    async fn exchange(&mut self, seq: u64, request: serde_json::Value) -> serde_json::Value {
+        let request_bytes = request.to_string();
+        let response = self.call(seq, request).await;
+        assert_eq!(response.kind, "response", "{:?}", body(&response));
+        serde_json::json!({"request": request_bytes, "reply": String::from_utf8(response.body).unwrap()})
     }
 
     fn cleanup(self) {
@@ -205,6 +213,10 @@ fn register() -> serde_json::Value {
 
 fn status() -> serde_json::Value {
     serde_json::json!({"method": STATUS_OPERATION, "params": {}})
+}
+
+fn remove() -> serde_json::Value {
+    serde_json::json!({"method": REMOVE_OPERATION, "params": {}})
 }
 
 fn body(frame: &OutboundCallFrame) -> serde_json::Value {
@@ -497,6 +509,232 @@ async fn assert_presence_reply(
     assert_eq!(reply.reason.as_deref(), reason);
 }
 
+async fn removal_sample_peer(class: DeviceClass, secret_byte: u8) -> ConsentPeer {
+    let serving = &[FEATURE_MGMT_V1];
+    let features = &[FEATURE_MGMT_V1, FEATURE_EFFECTS_V1];
+    let mut secret = [secret_byte; 65];
+    secret[0] = 1;
+    let harness = Harness::new_with_phone_identity(
+        serving,
+        false,
+        PhoneHello::Params(params("Test device", INC_B, features, 60_000)),
+        Some((
+            DeviceKeypair::from_secret_bytes(&secret).unwrap(),
+            "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
+        )),
+    )
+    .await;
+    ConsentPeer::with_harness(harness, Some(class), class == DeviceClass::Phone)
+}
+
+fn paired_devices_runtime(peer: &ConsentPeer) -> Arc<RendezvousRuntime> {
+    use crate::sharing::{tests::entry, Declarations};
+    peer.session.shared.sharing.catalog(
+        &peer.harness.store,
+        &Declarations::from_catalog(&[entry(
+            "claustrum",
+            &[],
+            Some(serde_json::json!({"shares": []})),
+            true,
+        )]),
+    );
+    build_runtimes_with_control(Arc::clone(&peer.session.shared)).2
+}
+
+fn inventory_caller() -> subc_protocol::Principal {
+    subc_protocol::Principal::Reserved {
+        module_id: "claustrum".into(),
+    }
+}
+
+fn inventory_row(bytes: &[u8], peer: PublicKey) -> serde_json::Value {
+    let reply: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    reply["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["fingerprint"] == peer.fingerprint())
+        .unwrap()
+        .clone()
+}
+
+async fn read_inventory_row(
+    runtime: &Arc<RendezvousRuntime>,
+    peer: &ConsentPeer,
+) -> serde_json::Value {
+    let outcome = crate::paired_devices_read::handle_value(
+        Some(runtime),
+        Some(&peer.session.shared.keypair),
+        Some(&inventory_caller()),
+        &serde_json::json!({"method": crate::PAIRED_DEVICES_READ_OPERATION, "params": {}}),
+    )
+    .await;
+    let subc_client_rs::HandlerOutcome::Response(bytes) = outcome else {
+        panic!("expected a paired-devices response: {outcome:?}");
+    };
+    inventory_row(&bytes, peer.harness.peer_public)
+}
+
+async fn phone_removal_samples() -> serde_json::Value {
+    use serde_json::json;
+
+    let mut peer = removal_sample_peer(DeviceClass::Phone, 0x45).await;
+    assert_eq!(body(&peer.call(1, register()).await)["state"], "registered");
+    let runtime = paired_devices_runtime(&peer);
+    let before = read_inventory_row(&runtime, &peer).await;
+    assert!(before.get("approval_key_fingerprint").is_none());
+    let removed = peer.exchange(2, remove()).await;
+    assert_eq!(exchange_reply(&removed), json!({"state": "removed"}));
+    let status = peer.exchange(3, status()).await;
+    assert_eq!(exchange_reply(&status)["state"], "none");
+    assert!(exchange_reply(&status).get("fingerprint").is_none());
+    assert_eq!(read_inventory_row(&runtime, &peer).await, before);
+    drop(runtime);
+    peer.cleanup();
+    json!({"remove": removed, "status": status})
+}
+
+async fn app_removal_samples() -> serde_json::Value {
+    use crate::approval_public_key::{fixture as rsa, ApprovalKey};
+    use serde_json::{json, Value};
+
+    let mut peer = removal_sample_peer(DeviceClass::App, 0x44).await;
+    let app = peer.harness.peer_public;
+    let confirmer = PublicKey::from_hex(&"03".repeat(32)).unwrap();
+    let other = PublicKey::from_hex(&"04".repeat(32)).unwrap();
+    let db = rusqlite::Connection::open(peer.harness.root.join("store.db")).unwrap();
+    for (device, class) in [(confirmer, "computer"), (other, "phone")] {
+        db.execute(
+            "INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch, device_class, ceremony_counter) VALUES (?1, 'local_verified', 1, '0', ?2, 1)",
+            rusqlite::params![device.to_hex(), class],
+        )
+        .unwrap();
+    }
+    db.execute("INSERT INTO remote_pair_permissions (peer_pubkey_hex, pairing_generation, phone, app) VALUES (?1, 1, 0, 1)", [confirmer.to_hex()]).unwrap();
+    drop(db);
+
+    let signing = p256::ecdsa::SigningKey::from_slice(&[0x5a; 32]).unwrap();
+    let point = signing.verifying_key().to_encoded_point(false);
+    peer.harness
+        .store
+        .consent_key_register(other, 1, point.as_bytes().try_into().unwrap(), 1)
+        .unwrap()
+        .unwrap();
+    let runtime = paired_devices_runtime(&peer);
+    let cancel = CancellationToken::new();
+    let (notices, mut received) = mpsc::channel(8);
+    let watch = tokio::spawn({
+        let runtime = Arc::clone(&runtime);
+        let keypair = Arc::clone(&peer.session.shared.keypair);
+        let cancel = cancel.clone();
+        async move {
+            crate::paired_devices_read::serve_watch(
+                Some(&runtime),
+                Some(&keypair),
+                Some(&inventory_caller()),
+                &json!({"method": crate::PAIRED_DEVICES_WATCH_OPERATION, "params": {}}),
+                |bytes| {
+                    let notices = notices.clone();
+                    async move { notices.send(bytes).await.is_ok() }
+                },
+                cancel.cancelled(),
+                Duration::ZERO,
+                Duration::from_secs(3600),
+            )
+            .await
+        }
+    });
+    async fn next_row(received: &mut mpsc::Receiver<Vec<u8>>, app: PublicKey) -> Value {
+        let bytes = tokio::time::timeout(Duration::from_secs(30), received.recv())
+            .await
+            .expect("paired-devices watch did not emit on the pairing signal")
+            .unwrap();
+        inventory_row(&bytes, app)
+    }
+
+    let initial = next_row(&mut received, app).await;
+    assert!(initial.get("approval_key_fingerprint").is_none());
+    let mut cases = serde_json::Map::new();
+    for (id, name, bytes, fingerprint) in [
+        (
+            1,
+            "p256",
+            point.as_bytes(),
+            crate::consent_statement::key_fingerprint(point.as_bytes()),
+        ),
+        (2, "rsa", rsa::SPKI, rsa::FINGERPRINT.to_owned()),
+    ] {
+        assert!(matches!(
+            peer.harness
+                .store
+                .approval_key_vouch(
+                    confirmer,
+                    1,
+                    [id; 16],
+                    *app.as_bytes(),
+                    ApprovalKey::parse(bytes).as_ref(),
+                    || true,
+                )
+                .unwrap(),
+            Some(fed_core::approval_key::Outcome::Stored { .. })
+        ));
+        let before = next_row(&mut received, app).await;
+        assert_eq!(before["approval_key_fingerprint"], fingerprint);
+        assert_eq!(before, read_inventory_row(&runtime, &peer).await);
+
+        let removed = peer.exchange(u64::from(id), remove()).await;
+        assert_eq!(exchange_reply(&removed), json!({"state":"removed"}));
+        let after = next_row(&mut received, app).await;
+        assert_eq!(after, initial);
+        assert_eq!(after, read_inventory_row(&runtime, &peer).await);
+        cases.insert(
+            name.to_owned(),
+            json!({"remove": removed, "paired_devices": {"before": before, "after": after}}),
+        );
+    }
+
+    let none = peer.exchange(3, remove()).await;
+    assert_eq!(exchange_reply(&none), json!({"state":"none"}));
+    assert_eq!(
+        peer.harness
+            .store
+            .consent_key_status(other, 1)
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .as_bytes(),
+        point.as_bytes(),
+    );
+    assert_eq!(peer.dispatch.dispatched_calls(), 0);
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(30), watch)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(runtime);
+    peer.cleanup();
+    cases.insert("none".into(), none);
+    Value::Object(cases)
+}
+
+#[tokio::test]
+async fn desktop_approver_remove_vectors_match_production() {
+    let samples = serde_json::json!({
+        "tag": "desktop-approver-v2.2",
+        "app": app_removal_samples().await,
+        "phone": phone_removal_samples().await,
+    });
+    let mut generated = serde_json::to_vec_pretty(&samples).unwrap();
+    generated.push(b'\n');
+    if let Some(output) = std::env::var_os("WRITE_DESKTOP_APPROVER_REMOVE_VECTORS") {
+        std::fs::write(output, generated).unwrap();
+    } else {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/desktop-approver-v2.2/cases.json");
+        assert_eq!(std::fs::read(path).unwrap(), generated);
+    }
+}
+
 #[tokio::test]
 async fn desktop_approval_daemon_request_crosses_the_app_session_and_verifies_its_signature() {
     use crate::presence_statement::{Answer, Binding};
@@ -660,6 +898,151 @@ async fn an_attested_phone_registers_and_reads_its_key_without_any_exposure() {
 }
 
 #[tokio::test]
+async fn consent_key_remove_ends_open_presence_and_refuses_a_late_answer() {
+    use serde_json::{json, Value};
+
+    let mut peer = ConsentPeer::new(Some(DeviceClass::Phone), true).await;
+    assert_eq!(body(&peer.call(1, register()).await)["state"], "registered");
+    let registry = Arc::clone(peer.dispatch.presence().unwrap());
+    let mut watch = registry
+        .watch(peer.harness.peer_public, peer.session.pairing_counter)
+        .await
+        .unwrap();
+    let request = |id: u64| {
+        PresenceRequest::new(
+            format!("{id:032x}"),
+            peer.harness.peer_public.fingerprint(),
+            "Confirm this action".into(),
+            "example-module".into(),
+            fed_core::time::now_ms() + 60_000,
+        )
+    };
+    let active = request(1);
+    let later = request(2);
+    let after_register = request(3);
+    let waiting = {
+        let registry = Arc::clone(&registry);
+        tokio::spawn(async move { registry.request(active, CancellationToken::new()).await })
+    };
+    let opened: Value = serde_json::from_slice(
+        &tokio::time::timeout(Duration::from_secs(30), watch.next())
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(opened["request_id"], format!("{:032x}", 1));
+
+    assert_eq!(
+        body(&peer.call(2, remove()).await),
+        json!({"state": "removed"})
+    );
+    assert_presence_reply(waiting, PresenceOutcome::Unavailable, Some("no_key")).await;
+    let ended: Value = serde_json::from_slice(
+        &tokio::time::timeout(Duration::from_secs(30), watch.next())
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        ended,
+        json!({"request_id": opened["request_id"], "ended": "withdrawn"})
+    );
+
+    let signing = p256::ecdsa::SigningKey::from_slice(&[0x5a; 32]).unwrap();
+    let answer = presence_answer(presence::signed(
+        &opened,
+        crate::presence_statement::Answer::Approve,
+        &signing,
+    ));
+    assert_eq!(
+        body(&peer.call(3, answer.clone()).await)["code"],
+        "fed_presence_unknown"
+    );
+    assert_eq!(
+        registry
+            .request(later, CancellationToken::new())
+            .await
+            .reason
+            .as_deref(),
+        Some("no_key")
+    );
+    // Re-registering the same key cannot make the otherwise valid late answer
+    // usable for the request that was open at removal.
+    assert_eq!(body(&peer.call(4, register()).await)["state"], "registered");
+    assert_eq!(
+        body(&peer.call(5, answer).await)["code"],
+        "fed_presence_unknown"
+    );
+
+    let cancel = CancellationToken::new();
+    let waiting = {
+        let cancel = cancel.clone();
+        tokio::spawn(async move { registry.request(after_register, cancel).await })
+    };
+    let opened: Value = serde_json::from_slice(
+        &tokio::time::timeout(Duration::from_secs(30), watch.next())
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(opened["request_id"], format!("{:032x}", 3));
+    cancel.cancel();
+    assert_presence_reply(waiting, PresenceOutcome::Unavailable, Some("withdrawn")).await;
+    peer.cleanup();
+}
+
+#[tokio::test]
+async fn consent_key_remove_refuses_params_does_not_prompt_and_is_repeatable() {
+    use serde_json::json;
+
+    let mut peer = ConsentPeer::new(Some(DeviceClass::Phone), true).await;
+    let registered = body(&peer.call(1, register()).await);
+    assert_eq!(registered["state"], "registered");
+    for (seq, params, code) in [
+        (2, json!({"device": "other"}), "consent_key_invalid"),
+        (3, json!(null), "fed_bad_call"),
+    ] {
+        let bad = json!({"method": REMOVE_OPERATION, "params": params});
+        assert_eq!(body(&peer.call(seq, bad).await)["code"], code);
+    }
+    assert_eq!(
+        body(&peer.call(4, status()).await)["fingerprint"],
+        registered["fingerprint"]
+    );
+    assert_eq!(
+        body(&peer.call(5, remove()).await),
+        json!({"state": "removed"})
+    );
+    assert_eq!(
+        body(&peer.call(5, remove()).await),
+        json!({"state": "removed"}),
+        "same effect replays"
+    );
+    assert_eq!(
+        body(&peer.call(6, remove()).await),
+        json!({"state": "none"})
+    );
+    let status = body(&peer.call(7, status()).await);
+    assert_eq!(status["state"], "none");
+    assert!(status.get("fingerprint").is_none());
+    assert_eq!(peer.dispatch.dispatched_calls(), 0);
+    let audit = crate::store::audit_cli_rows(&peer.harness.root.join("store.db")).unwrap();
+    for seq in [5, 6] {
+        assert!(audit.iter().any(|row| {
+            row.peer_fingerprint == peer.harness.peer_fp
+                && row.seq == seq
+                && row.tool == REMOVE_OPERATION
+                && row.decision == "settled"
+                && row.outcome.as_deref() == Some("response")
+        }));
+    }
+    peer.cleanup();
+}
+
+#[tokio::test]
 async fn an_attested_phone_accepts_p256_but_not_an_rsa_approval_key() {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 
@@ -701,6 +1084,27 @@ async fn consent_key_calls_cannot_cross_the_sessions_pairing_boundary() {
         "consent_key_unavailable"
     );
     assert!(peer.harness.store.consent_key_owners().unwrap().is_empty());
+    let key = p256::ecdsa::SigningKey::from_slice(&[0x5a; 32]).unwrap();
+    let bytes = key.verifying_key().to_encoded_point(false);
+    let device = peer.harness.peer_public;
+    let new_counter = peer.session.pairing_counter.unwrap() + 1;
+    assert!(peer
+        .harness
+        .store
+        .consent_key_register(device, new_counter, bytes.as_bytes().try_into().unwrap(), 1)
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        body(&peer.call(4, remove()).await)["code"],
+        "consent_key_unavailable"
+    );
+    assert_eq!(
+        peer.harness.store.consent_key_owners().unwrap(),
+        vec![(
+            device,
+            crate::store::pairing_id(peer.harness.store.incarnation(), new_counter)
+        )]
+    );
     peer.cleanup();
 }
 
@@ -715,7 +1119,7 @@ async fn sims_computers_unknown_classes_and_unattested_phones_are_refused() {
         (None, true),
     ] {
         let mut peer = ConsentPeer::new(class, release_build).await;
-        for (seq, call) in [register(), status()].into_iter().enumerate() {
+        for (seq, call) in [register(), status(), remove()].into_iter().enumerate() {
             let frame = peer.call(seq as u64 + 1, call).await;
             assert_eq!(
                 body(&frame)["code"],
@@ -832,6 +1236,7 @@ async fn consent_key_catalog_keeps_phone_proof_and_omits_registration_for_apps()
         Some(serde_json::json!([
             {"name": REGISTER_OPERATION, "kind": "mutate"},
             {"name": STATUS_OPERATION, "kind": "query"},
+            {"name": REMOVE_OPERATION, "kind": "mutate"},
             {"name": presence::ANSWER, "kind": "mutate"},
             {"name": "callosum.own_declared_operations_read", "kind": "query"},
         ]))
@@ -841,6 +1246,7 @@ async fn consent_key_catalog_keeps_phone_proof_and_omits_registration_for_apps()
         callosum_operations(&app),
         Some(serde_json::json!([
             {"name": STATUS_OPERATION, "kind": "query"},
+            {"name": REMOVE_OPERATION, "kind": "mutate"},
             {"name": presence::ANSWER, "kind": "mutate"},
             {"name": presence::WATCH, "kind": "query", "delivery": "watch"},
         ]))

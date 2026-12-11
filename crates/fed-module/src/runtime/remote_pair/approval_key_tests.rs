@@ -600,6 +600,7 @@ async fn remote_cases() -> Value {
             "Alfonso Desktop",
             br#"{"method":"callosum.consent_key_status","params":{}}"#,
             posted.as_ref(),
+            None,
         )
         .await;
     let crate::forwarder::DispatchOutcome::Response {

@@ -89,6 +89,7 @@ impl Fixture {
                 "Test iPhone",
                 &serde_json::to_vec(&body).unwrap(),
                 notices,
+                None,
             )
             .await;
         match outcome {
@@ -384,7 +385,7 @@ async fn a_phone_without_a_pairing_has_no_success_reply() {
 }
 
 #[test]
-fn only_the_two_operations_on_callosum_management_are_the_carve_out() {
+fn only_the_key_operations_on_callosum_management_are_the_carve_out() {
     assert!(is_phone_consent_key_call(
         "callosum",
         CallSurfaceKind::Management,
@@ -394,6 +395,11 @@ fn only_the_two_operations_on_callosum_management_are_the_carve_out() {
         "callosum",
         CallSurfaceKind::Management,
         STATUS_OPERATION
+    ));
+    assert!(is_phone_consent_key_call(
+        "callosum",
+        CallSurfaceKind::Management,
+        REMOVE_OPERATION
     ));
     assert!(!is_phone_consent_key_call(
         "callosum",

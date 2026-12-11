@@ -2681,8 +2681,15 @@ impl PeerDispatch {
             Arc::clone(&self.inner) as Arc<dyn LocalManagementCall>,
             "prefrontal",
         );
-        keys.serve(peer, self.pairing_counter, &self.peer_name, body, &notices)
-            .await
+        keys.serve(
+            peer,
+            self.pairing_counter,
+            &self.peer_name,
+            body,
+            &notices,
+            self.inner.presence(),
+        )
+        .await
     }
 
     async fn prepare_federated_scope_selector(

@@ -1,10 +1,8 @@
-//! The two operations a phone calls to manage its config-approval key:
-//! `callosum.consent_key_register {public_key}` and
-//! `callosum.consent_key_status {}`.
+//! The paired-session operations for managing an approval key.
 //!
-//! Registration and phone presence require current-session release proof
-//! (`build_class: production`). A paired desktop app can read its key status
-//! and answer presence requests, but its key must be vouched for by a computer.
+//! Phone sessions require current-session release proof
+//! (`build_class: production`). A paired app can read or remove its key and
+//! answer presence requests, but its key must be vouched for by a computer.
 //! None of these peer operations are forwarded to the daemon or served locally.
 
 use std::sync::Arc;
@@ -17,6 +15,7 @@ use serde_json::{json, Value};
 use crate::config_consent::ModuleService;
 use crate::consent_statement::{key_fingerprint, uncompressed_p256_key};
 use crate::forwarder::{CallSurfaceKind, DispatchOutcome};
+use crate::presence::PresenceRegistry;
 use crate::store::{ConsentKeyRegistration, FedStore};
 
 /// The module these operations are addressed to.
@@ -25,8 +24,11 @@ pub const MODULE: &str = "callosum";
 pub const REGISTER_OPERATION: &str = "callosum.consent_key_register";
 /// Read the registered key's fingerprint.
 pub const STATUS_OPERATION: &str = "callosum.consent_key_status";
+/// Remove the key held by the calling device's current pairing.
+pub const REMOVE_OPERATION: &str = "callosum.consent_key_remove";
 /// The fixed list of operations admitted without an exposure entry.
-pub const PHONE_CONSENT_KEY_OPERATIONS: &[&str] = &[REGISTER_OPERATION, STATUS_OPERATION];
+pub const PHONE_CONSENT_KEY_OPERATIONS: &[&str] =
+    &[REGISTER_OPERATION, STATUS_OPERATION, REMOVE_OPERATION];
 
 /// Bound on posting the replacement notice to Core.
 const NOTICE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -46,11 +48,10 @@ pub(crate) fn is_approval_operation(module: &str, surface: CallSurfaceKind, name
             && matches!(name, crate::presence::ANSWER | crate::presence::WATCH))
 }
 
-/// Whether the operation changes state. Registration is a mutate, so it goes
-/// through the serving ledger and a retried call replays its recorded reply;
-/// status is a query.
+/// Registration and removal go through the serving ledger, so a retried
+/// effect replays its recorded reply; status is a query.
 pub fn is_mutating(name: &str) -> bool {
-    name == REGISTER_OPERATION
+    matches!(name, REGISTER_OPERATION | REMOVE_OPERATION)
 }
 
 pub(crate) fn approval_operation_is_mutating(name: &str) -> bool {
@@ -77,11 +78,23 @@ pub(crate) fn approval_class_admits(class: Option<crate::roster::DeviceClass>, n
         || (name != REGISTER_OPERATION && class == Some(DeviceClass::App))
 }
 
-/// Add both operations under module `callosum` to a catalog snapshot being
+/// Add the phone's operations under module `callosum` to a catalog snapshot being
 /// sent to a session the caller rule admits. `module_version` is used only
 /// when the snapshot has no `callosum` entry yet.
 pub fn add_to_snapshot(snapshot: &mut Value, module_version: &str) {
-    let operations = PHONE_CONSENT_KEY_OPERATIONS
+    add_key_operations(snapshot, module_version, PHONE_CONSENT_KEY_OPERATIONS);
+}
+
+pub(crate) fn add_app_operations_to_snapshot(snapshot: &mut Value, module_version: &str) {
+    add_key_operations(
+        snapshot,
+        module_version,
+        &[STATUS_OPERATION, REMOVE_OPERATION],
+    );
+}
+
+fn add_key_operations(snapshot: &mut Value, module_version: &str, names: &[&str]) {
+    let operations = names
         .iter()
         .map(|name| {
             json!({
@@ -91,14 +104,6 @@ pub fn add_to_snapshot(snapshot: &mut Value, module_version: &str) {
         })
         .collect::<Vec<_>>();
     add_management_operations(snapshot, module_version, operations);
-}
-
-pub(crate) fn add_app_status_to_snapshot(snapshot: &mut Value, module_version: &str) {
-    add_management_operations(
-        snapshot,
-        module_version,
-        vec![json!({"name": STATUS_OPERATION, "kind": "query"})],
-    );
 }
 
 pub(crate) fn add_management_operations(
@@ -137,7 +142,7 @@ pub(crate) fn add_management_operations(
     }
 }
 
-/// Serves the two operations for an admitted phone.
+/// Serves the key operations for an admitted device.
 pub struct ConsentKeys {
     store: Arc<FedStore>,
     computer: PublicKey,
@@ -158,6 +163,7 @@ impl ConsentKeys {
         peer_name: &str,
         body: &[u8],
         notices: &dyn ModuleService,
+        presence: Option<&Arc<PresenceRegistry>>,
     ) -> DispatchOutcome {
         let Ok(request) = serde_json::from_slice::<Value>(body) else {
             return invalid("the call body is not JSON");
@@ -172,6 +178,7 @@ impl ConsentKeys {
                     .await
             }
             Some(STATUS_OPERATION) => self.status(peer, pairing_counter, params).await,
+            Some(REMOVE_OPERATION) => remove(peer, pairing_counter, params, presence).await,
             _ => invalid("unknown consent key operation"),
         }
     }
@@ -266,6 +273,28 @@ impl ConsentKeys {
                 unavailable("the approval key could not be read")
             }
             Err(_) => unavailable("the approval key could not be read"),
+        }
+    }
+}
+
+async fn remove(
+    peer: PublicKey,
+    pairing_counter: u64,
+    params: &Value,
+    presence: Option<&Arc<PresenceRegistry>>,
+) -> DispatchOutcome {
+    if !params.as_object().is_some_and(|params| params.is_empty()) {
+        return invalid("params must be {}");
+    }
+    let Some(presence) = presence else {
+        return unavailable("the approval key could not be removed");
+    };
+    match presence.remove_key(peer, pairing_counter).await {
+        Ok(Some(removed)) => respond(json!({"state": if removed { "removed" } else { "none" }})),
+        Ok(None) => unavailable("this device is not paired"),
+        Err(error) => {
+            tracing::warn!(target: "consent", "consent key removal failed: {error}");
+            unavailable("the approval key could not be removed")
         }
     }
 }

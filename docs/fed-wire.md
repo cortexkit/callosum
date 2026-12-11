@@ -1192,14 +1192,15 @@ watches or share sessions; all vault entries in `share_operations` are rejected 
 profile load. Computer-class module-route permission is not exposure authority,
 and the never-federate list still applies.
 
-**Callosum's own approval operations.** `callosum.consent_key_register` (kind
-`mutate`) and `callosum.consent_key_status` (kind `query`) are served by
-callosum without an entry in the peer's exposure. The
-call-shape, mgmt-v1, never-federate, mutability and ledger rules apply as to any
-management call, and the final-start fence rechecks them. Both are admitted
+**Callosum's own approval operations.** Callosum serves `callosum.consent_key_register`
+and `callosum.consent_key_remove` (kind `mutate`) and `callosum.consent_key_status`
+(kind `query`) without an entry in the peer's exposure. The call-shape, mgmt-v1,
+never-federate, mutability and ledger rules apply as to any management call.
+Callosum rechecks that the peer is still allowed to call the operation just
+before dispatch. All three are admitted
 for a verified roster `phone` whose current session's release-build proof
 verified (§3.6.1; routes carry `build_class: production`). A verified roster
-`app` can call status and the presence watch and answer (push-wire.md), without
+`app` can call status, remove, and the presence watch and answer (push-wire.md), without
 build proof, but cannot register directly. Other peers, including a simulator, a phone on a
 session without a verified assertion, a computer, and a phone reclassed away from
 `phone`, gets `fed_not_exposed`, exactly as for an unexposed operation, so the
@@ -1231,8 +1232,12 @@ of a trust export.
   for the key registered under the phone's current pairing, or `{"state": "none"}`.
   The phone reads it after connecting and registers when it sees `none` or a
   fingerprint that is not its own key's.
+- `callosum.consent_key_remove {}`: deletes only the approval key of the calling
+  device's current pairing without prompting. It answers `{"state":"removed"}`
+  if a key was deleted or `{"state":"none"}` if none was registered. No other
+  parameters or reply fields are defined. See push-wire.md for its watch effects.
 
-Every successful reply from either operation also carries `computer` (this
+Every successful register or status reply also carries `computer` (this
 computer's static public key, 64 lowercase hex), `device_fingerprint` (the
 calling phone's fingerprint, 32 lowercase hex) and `pairing_id` (the calling
 phone's current pairing, `<incarnation>:<ceremony counter>`). These fields are
