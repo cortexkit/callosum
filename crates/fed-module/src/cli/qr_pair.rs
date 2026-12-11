@@ -83,6 +83,88 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
     runtime.block_on(run_daemon(purpose))
 }
 
+/// Light modules surrounding the code on every side, in modules. A phone
+/// camera needs this calm margin to find the code's edges.
+const QR_QUIET_ZONE: usize = 4;
+
+/// The code as coloured text when ANSI escapes will render, and as plain
+/// half-blocks otherwise: escapes would corrupt piped or filed output, and
+/// the classic Windows console only understands them after virtual terminal
+/// processing is turned on.
+fn render_qr(code: &qrcode::QrCode) -> String {
+    if ansi_colours_available() {
+        render_qr_coloured(code)
+    } else {
+        render_qr_plain(code)
+    }
+}
+
+/// Whether ANSI colour escapes will render on stdout. Pipes and files never
+/// take escapes; on Windows the console takes them only after virtual
+/// terminal processing is enabled for it.
+fn ansi_colours_available() -> bool {
+    #[cfg(windows)]
+    {
+        io::stdout().is_terminal() && winnet::enable_virtual_terminal_processing().is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        io::stdout().is_terminal()
+    }
+}
+
+/// The code as plain half-blocks in the terminal's own colours, for pipes,
+/// files and consoles without ANSI support.
+fn render_qr_plain(code: &qrcode::QrCode) -> String {
+    code.render::<qrcode::render::unicode::Dense1x2>()
+        .quiet_zone(true)
+        .build()
+}
+
+/// The code in explicit black and white, two module rows per text row. Each
+/// text cell is an upper half block whose foreground paints the top module
+/// and whose background paints the bottom one; the background fills the
+/// cell's full height, including the line gap, so rows touch instead of
+/// showing dark stripes. Every line drops all attributes at its end, so the
+/// prompt and later output keep the terminal's own colours.
+fn render_qr_coloured(code: &qrcode::QrCode) -> String {
+    render_qr_matrix(code.width(), |x, y| {
+        matches!(code[(x, y)], qrcode::Color::Dark)
+    })
+}
+
+/// The module grid as coloured text: `is_dark` names the dark modules of a
+/// `width`-square grid, and the result wraps the grid in a light quiet zone.
+fn render_qr_matrix(width: usize, is_dark: impl Fn(usize, usize) -> bool) -> String {
+    let padded = width + 2 * QR_QUIET_ZONE;
+    // Inside the quiet zone, or past the grid on the final half row of an
+    // odd-height picture, a cell is light.
+    let dark_at = |x: usize, y: usize| {
+        x >= QR_QUIET_ZONE
+            && y >= QR_QUIET_ZONE
+            && x < QR_QUIET_ZONE + width
+            && y < QR_QUIET_ZONE + width
+            && is_dark(x - QR_QUIET_ZONE, y - QR_QUIET_ZONE)
+    };
+    let mut out = String::new();
+    for top in (0..padded).step_by(2) {
+        for x in 0..padded {
+            let cell = match (dark_at(x, top), dark_at(x, top + 1)) {
+                (true, true) => "\x1b[30;40m▀",
+                (true, false) => "\x1b[30;47m▀",
+                (false, true) => "\x1b[37;40m▀",
+                (false, false) => "\x1b[37;47m▀",
+            };
+            out.push_str(cell);
+        }
+        out.push_str("\x1b[0m");
+        if top + 2 < padded {
+            out.push('\n');
+        }
+    }
+    out
+}
+
 async fn run_daemon(purpose: Purpose) -> Result<(), CliError> {
     let ops = connect_daemon().await?;
     let (params, success) = match purpose {
@@ -113,8 +195,8 @@ async fn run_daemon(purpose: Purpose) -> Result<(), CliError> {
     let id = opened.window_id;
     let text = opened.qr_payload;
     let qr = qrcode::QrCode::new(text.as_bytes()).map_err(failure)?;
-    println!("Scan on your phone, or paste the text below on that device. This code expires in five minutes.\n{}\n{text}",
-        qr.render::<qrcode::render::unicode::Dense1x2>().quiet_zone(true).build());
+    let picture = render_qr(&qr);
+    println!("Scan on your phone, or paste the text below on that device. This code expires in five minutes.\n{picture}\n{text}");
     let mut watch = ops
         .subscribe_management(
             crate::PAIRING_QR_WATCH_OPERATION,
@@ -202,6 +284,119 @@ pub(crate) struct OpenedWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn qr_coloured_rendering_wraps_one_module_in_a_quiet_zone() {
+        let light = "\x1b[37;47m▀";
+        let rendered = render_qr_matrix(1, |x, y| x == 0 && y == 0);
+        // The picture is lines of cells, each line dropping all attributes
+        // at its end; no trailing newline, the caller's message supplies it.
+        assert!(!rendered.ends_with('\n'));
+        let margin_row = format!("{l}{l}{l}{l}{l}{l}{l}{l}{l}\x1b[0m", l = light);
+        let code_row = format!("{l}{l}{l}{l}\x1b[30;47m▀{l}{l}{l}{l}\x1b[0m", l = light);
+        assert_eq!(
+            rendered,
+            [
+                margin_row.clone(),
+                margin_row.clone(),
+                code_row,
+                margin_row.clone(),
+                margin_row
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn qr_coloured_rendering_paints_all_four_half_block_combinations() {
+        // The left column is dark in both rows, the right one only below.
+        let rendered = render_qr_matrix(2, |x, y| x == 0 || (x == 1 && y == 1));
+        let light = "\x1b[37;47m▀";
+        let line = rendered.split('\n').nth(2).expect("middle text row");
+        assert_eq!(
+            line,
+            format!(
+                "{l}{l}{l}{l}\x1b[30;40m▀\x1b[37;40m▀{l}{l}{l}{l}\x1b[0m",
+                l = light
+            )
+        );
+    }
+
+    #[test]
+    fn qr_coloured_rendering_round_trips_through_its_escapes() {
+        let code = qrcode::QrCode::new(b"callosum pairing qr round trip").expect("test payload");
+        let width = code.width();
+        let padded = width + 2 * QR_QUIET_ZONE;
+        let rendered = render_qr_coloured(&code);
+        let lines: Vec<&str> = rendered.split('\n').collect();
+        assert_eq!(lines.len(), padded.div_ceil(2));
+        let mut grid = vec![false; padded * padded];
+        for (row, line) in lines.iter().enumerate() {
+            let body = line
+                .strip_suffix("\x1b[0m")
+                .expect("every line drops its attributes");
+            let mut cells: Vec<&str> = body.split('▀').collect();
+            assert!(cells.pop().is_some_and(|last| last.is_empty()));
+            assert_eq!(cells.len(), padded, "every row spans the quiet zone");
+            for (x, cell) in cells.iter().enumerate() {
+                let sgr = cell
+                    .strip_prefix("\x1b[")
+                    .and_then(|rest| rest.strip_suffix('m'))
+                    .expect("every cell sets its colours");
+                let (top_dark, bottom_dark) = match sgr.split_once(';') {
+                    Some(("30", "40")) => (true, true),
+                    Some(("30", "47")) => (true, false),
+                    Some(("37", "40")) => (false, true),
+                    Some(("37", "47")) => (false, false),
+                    other => panic!("unexpected cell colours: {other:?}"),
+                };
+                grid[row * 2 * padded + x] = top_dark;
+                if row * 2 + 1 < padded {
+                    grid[(row * 2 + 1) * padded + x] = bottom_dark;
+                } else {
+                    assert!(!bottom_dark, "past the last row a cell is light");
+                }
+            }
+        }
+        // The margin stays light, and the middle matches the module grid.
+        let colours = code.to_colors();
+        for y in 0..padded {
+            for x in 0..padded {
+                let margin = x < QR_QUIET_ZONE
+                    || y < QR_QUIET_ZONE
+                    || x >= QR_QUIET_ZONE + width
+                    || y >= QR_QUIET_ZONE + width;
+                if margin {
+                    assert!(!grid[y * padded + x], "quiet zone is light at ({x}, {y})");
+                } else {
+                    assert_eq!(
+                        grid[y * padded + x],
+                        matches!(
+                            colours[(y - QR_QUIET_ZONE) * width + (x - QR_QUIET_ZONE)],
+                            qrcode::Color::Dark
+                        ),
+                        "module at ({x}, {y})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn qr_plain_fallback_matches_todays_uncoloured_output() {
+        let code =
+            qrcode::QrCode::new(b"callosum pairing qr plain fallback").expect("test payload");
+        assert_eq!(
+            render_qr_plain(&code),
+            code.render::<qrcode::render::unicode::Dense1x2>()
+                .quiet_zone(true)
+                .build()
+        );
+        assert!(
+            !render_qr_plain(&code).contains('\x1b'),
+            "the fallback carries no escapes"
+        );
+    }
+
     #[test]
     fn qr_options_cannot_mix_ceremonies_or_choose_computer_class() {
         for args in [

@@ -249,6 +249,39 @@ pub fn bind_ipv4_unicast(socket: &impl AsRawSocket, index: u32) -> io::Result<()
     Ok(())
 }
 
+/// Turn on ANSI escape processing for the console attached to stdout, so
+/// coloured terminal output renders instead of printing raw escape bytes.
+/// The classic console starts with this off; the call is a no-op where it
+/// is already on. It fails when stdout is redirected, which tells the
+/// caller to fall back to plain output.
+pub fn enable_virtual_terminal_processing() -> io::Result<()> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{
+        GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+        STD_OUTPUT_HANDLE,
+    };
+    // SAFETY: `GetStdHandle` takes no pointers and leaves nothing to free;
+    // the handle is only used for the two console-mode calls below.
+    let handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return Err(io::Error::other("stdout is not a Windows console"));
+    }
+    let mut mode = 0;
+    // SAFETY: `mode` is writable stack storage for the duration of the call.
+    if unsafe { GetConsoleMode(handle, &mut mode) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING != 0 {
+        return Ok(());
+    }
+    // SAFETY: `handle` came from `GetStdHandle` and `mode` came from
+    // `GetConsoleMode` on that same handle, with one flag added.
+    if unsafe { SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
