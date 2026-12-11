@@ -640,6 +640,10 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// Long enough for every setup stage before the one a test is about to
+    /// finish on a loaded runner.
+    const SETUP_STAGE_TEST_DEADLINE: Duration = Duration::from_secs(2);
+
     #[tokio::test]
     async fn relay_setup_tolerates_ping_and_pong_before_challenge_and_ready() {
         relay_roundtrip(true, None, false).await;
@@ -659,8 +663,12 @@ mod tests {
             ws.send(Message::Pong(vec![2].into())).await.unwrap();
             let _ = done_rx.await;
         });
+        // The connect stage shares this deadline, so it must leave a loaded
+        // runner time to finish the loopback WebSocket handshake. The server
+        // holds the socket open until the client gives up, so a longer
+        // deadline still ends at the challenge stage.
         let result =
-            connect_relay_carrier_with_ready_timeout(&client, &ticket, Duration::from_millis(100))
+            connect_relay_carrier_with_ready_timeout(&client, &ticket, SETUP_STAGE_TEST_DEADLINE)
                 .await;
         assert!(
             matches!(result, Err(RelayDialError::Protocol(ref message)) if message == "relay challenge timeout"),
@@ -992,10 +1000,12 @@ mod tests {
             drop(ws);
         });
 
+        // As above: a 20 ms deadline let the WebSocket connect itself time
+        // out on a loaded CI runner, which is a different error.
         let error = match connect_relay_carrier_with_ready_timeout(
             &client,
             &ticket,
-            Duration::from_millis(20),
+            SETUP_STAGE_TEST_DEADLINE,
         )
         .await
         {
