@@ -1568,7 +1568,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-module/src/runtime/remote_pair/approval_key_tests.rs",
     },
     "test-vectors/desktop-approver-v2/README.md": {
-        "sha256": "188e671b94c8cb86564f8bcbe5a54fa8fc38dc2ad77fc93a6fb66d93d4ab3edf",
+        "sha256": "39495cab4ef33574560bd5b13051793e865c1a8579d15656698e31b32f5a7b21",
         "source_repo": "callosum (production-generated desktop-approver-v2 vectors)",
         "source_path": "test-vectors/desktop-approver-v2/README.md",
     },
