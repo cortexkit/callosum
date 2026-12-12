@@ -871,3 +871,233 @@ async fn device_access_repair_fences_a_stale_desktop_revision() {
     assert_eq!(result["error"]["code"], "fed_conflict");
     assert_eq!(row(&f.read("new_pairing").await, "read")["state"], "on");
 }
+
+/// Folder-browse vectors (device-access-v1.2): the prefrontal folders-only
+/// read switch for a paired desktop app device. The declaration lives in the
+/// live catalog through the scripted daemon catalog, with no production
+/// change: module `prefrontal`, management operation `folder.browse` as a
+/// query, title "Browse folders", group `folder_browse` titled
+/// "Browse folders on this computer", audience app only.
+fn prefrontal_catalog_entry() -> (CatalogEntry, CatalogEntry) {
+    let roles = vec![ProviderRole::ManagementSurface {
+        operations: vec![ManagementOperation {
+            name: "folder.browse".into(),
+            kind: ManagementOperationKind::Query,
+            description: Some("Browse folders".into()),
+        }],
+        config_schema: json!({"type":"object"}),
+        concurrency: Concurrency::Serial,
+        identity_scope: vec![],
+        observability: vec![],
+    }];
+    let mut plain = CatalogEntry::new("prefrontal", roles, vec![]);
+    plain.display_name = Some("Prefrontal".into());
+    plain.incarnation = Some("fixture-daemon".into());
+    plain.spawn = Some(7);
+    plain.effective_declarations_digest = Some("b".repeat(64));
+    plain.operation_titles = BTreeMap::from([("folder.browse".into(), "Browse folders".into())]);
+    plain.operation_groups = BTreeMap::from([(
+        "folder_browse".into(),
+        OperationGroup::new(
+            "Browse folders on this computer",
+            None,
+            vec!["folder.browse".into()],
+        ),
+    )]);
+    let mut filtered = plain.clone();
+    let declaration = json!({"version":1,"phone_operations":[
+        {"surface":"management","name":"folder.browse","audience":["app"]}
+    ]});
+    filtered.effective_declarations = Some(BTreeMap::from([(
+        "callosum".into(),
+        declaration.as_object().unwrap().clone(),
+    )]));
+    (plain, filtered)
+}
+
+struct FolderBrowseFixture {
+    inventory: InventoryFixture,
+    key: PublicKey,
+    cases: Vec<Value>,
+}
+
+impl FolderBrowseFixture {
+    fn new(tag: &str, byte: &str, name: &str, class: &str) -> Self {
+        use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
+        let key = PublicKey::from_hex(&byte.repeat(32)).unwrap();
+        let store_root = std::env::temp_dir().join(format!("{tag}-store-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&store_root).unwrap();
+        let store = std::sync::Arc::new(
+            crate::store::FedStore::open(&StorageDescriptor {
+                module_id: "callosum".into(),
+                storage_namespace: "default".into(),
+                isolation: Isolation::Module,
+                backend: StorageBackend::Sqlite {
+                    path: store_root.join("store.db").to_string_lossy().into_owned(),
+                },
+            })
+            .unwrap(),
+        );
+        let local_keypair =
+            std::sync::Arc::new(fed_core::identity::DeviceKeypair::generate().unwrap());
+        let mut inventory = InventoryFixture::with_named_peer(tag, key, name, store, local_keypair);
+        inventory.store_root = Some(store_root.clone());
+        let path = store_root.join("store.db");
+        crate::store::rdv_cli_begin_pairing_ceremony_for_machine(
+            &path,
+            key,
+            unix_now_ms() + 30_000,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::store::rdv_cli_confirm_pairing_ceremony_for_device(&path, key, None, class)
+                .unwrap(),
+            crate::store::RdvPairingConfirmationOutcome::Granted
+        );
+        let entry = inventory.shared.store.roster_entry(key).unwrap().unwrap();
+        inventory.runtime.publish_roster_entry_startup(key, entry);
+        Self {
+            inventory,
+            key,
+            cases: Vec::new(),
+        }
+    }
+
+    fn request(&self, method: &str, mut params: Value) -> Value {
+        params["fingerprint"] = json!(self.key.fingerprint());
+        json!({"method": method, "params": params})
+    }
+
+    async fn call(&mut self, label: &str, method: &str, params: Value) -> Value {
+        let request = self.request(method, params);
+        let output = handle_value(
+            Some(&self.inventory.runtime),
+            Some(&Principal::Direct),
+            &request,
+            true,
+        )
+        .await;
+        let reply = match output {
+            HandlerOutcome::Response(body) => {
+                json!({"body": serde_json::from_slice::<Value>(&body).unwrap()})
+            }
+            HandlerOutcome::Error { code, message } => {
+                json!({"error":{"code":code,"message":message}})
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        };
+        self.cases
+            .push(json!({"case":label,"request":request,"reply":reply}));
+        reply
+    }
+
+    async fn read(&mut self, label: &str) -> Value {
+        self.call(label, READ, json!({})).await["body"].clone()
+    }
+
+    fn revision(&self) -> u64 {
+        self.inventory
+            .shared
+            .store
+            .device_access_choices(self.key)
+            .unwrap()
+            .unwrap()
+            .revision
+    }
+
+    async fn save(&mut self, label: &str, changes: Vec<Value>) -> Value {
+        self.call(
+            label,
+            SAVE,
+            json!({"revision":self.revision(),"request_id":label,"changes":changes}),
+        )
+        .await["body"]
+            .clone()
+    }
+}
+
+/// Byte-compare the v1.2 access samples: desktop read on, save off plus
+/// read off, and a phone read with no folder browse. The session catalogs
+/// and the refused call live in `session.json`, generated from a live peer
+/// session in the own-declared operations tests.
+#[tokio::test]
+async fn device_access_folder_browse_vectors() {
+    let mut desktop = FolderBrowseFixture::new("device-access-v12-desktop", "44", "desktop", "app");
+    let mut phone = Fixture::new();
+    phone.proof.store(true, Ordering::Release);
+    let (plain, filtered) = prefrontal_catalog_entry();
+    let (catalog, server, _, _) = phone_catalog_script_modules(vec![
+        (None, 1, vec![plain], Duration::ZERO),
+        (Some("prefrontal"), 1, vec![filtered], Duration::ZERO),
+    ])
+    .await;
+    let local = catalog.list().await.unwrap();
+    desktop
+        .inventory
+        .shared
+        .sharing
+        .install_access_catalog(&local);
+    phone
+        .inventory
+        .shared
+        .sharing
+        .install_access_catalog(&local);
+    let on = desktop.read("desktop_read_on").await;
+    assert_eq!(on["class"], "app");
+    assert_eq!(on["name"], "desktop");
+    assert_eq!(on["customized"], false);
+    assert_eq!(on["revision"], 1);
+    let prefrontal = module_row(&on, "prefrontal");
+    assert_eq!(prefrontal["display_name"], "Prefrontal");
+    assert_eq!(prefrontal["state"], "on");
+    assert_eq!(prefrontal["operations"], json!([]));
+    let groups = prefrontal["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["id"], "folder_browse");
+    assert_eq!(groups[0]["title"], "Browse folders on this computer");
+    assert_eq!(groups[0]["state"], "on");
+    let members = groups[0]["operations"].as_array().unwrap();
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0]["name"], "folder.browse");
+    assert_eq!(members[0]["surface"], "management");
+    assert_eq!(members[0]["kind"], "read");
+    assert_eq!(members[0]["title"], "Browse folders");
+    assert_eq!(members[0]["source"], "declared");
+    assert_eq!(members[0]["state"], "on");
+    assert_eq!(members[0]["requires"], json!([]));
+    let off = desktop
+        .save(
+            "folder_off",
+            vec![json!({"module":"prefrontal","surface":"management","name":"folder.browse","enabled":false})],
+        )
+        .await;
+    assert_eq!(off["refused"], json!([]));
+    assert_eq!(row(&off["access"], "folder.browse")["state"], "off");
+    assert_eq!(desktop.revision(), 2);
+    let closed = desktop.read("desktop_read_off").await;
+    assert_eq!(closed["customized"], true);
+    assert_eq!(closed["revision"], 2);
+    assert_eq!(row(&closed, "folder.browse")["state"], "off");
+    let phone_read = phone.read("phone_read_without_folder_browse").await;
+    assert_eq!(phone_read["class"], "phone");
+    let mut names = Vec::new();
+    for module in phone_read["modules"].as_array().unwrap() {
+        for operation in module["operations"].as_array().unwrap() {
+            names.push(operation["name"].as_str().unwrap().to_owned());
+        }
+        for group in module["groups"].as_array().unwrap() {
+            for operation in group["operations"].as_array().unwrap() {
+                names.push(operation["name"].as_str().unwrap().to_owned());
+            }
+        }
+    }
+    assert!(
+        !names.contains(&"folder.browse".to_owned()),
+        "phones must not be offered folder.browse: {phone_read}"
+    );
+    let mut cases = std::mem::take(&mut desktop.cases);
+    cases.extend(std::mem::take(&mut phone.cases));
+    vector_file("1.2", "access", cases);
+    server.await.unwrap();
+}

@@ -867,3 +867,240 @@ async fn own_declared_operations_refuses_computer() {
 async fn own_declared_operations_refuses_app() {
     refused_class(DeviceClass::App, "app-refusals").await;
 }
+
+/// Live-session proof for the v1.2 folder-browse switch: the catalog this
+/// computer sends a desktop app session with `prefrontal/folder.browse`
+/// present and absent, plus a call refused while the switch is off.
+/// The declaration is scripted into the live catalog; production code is
+/// unchanged.
+#[tokio::test]
+async fn device_access_folder_browse_session_vectors() {
+    let mut harness = SwitchPeer::harness().await;
+    let entry = harness
+        .store
+        .roster_commit(
+            harness.peer_public,
+            RosterEntry::local(LocalTrust::Verified, 1),
+        )
+        .unwrap();
+    crate::store::roster_cli_set_class(
+        &harness.root.join("store.db"),
+        harness.peer_public,
+        entry.roster_version,
+        None,
+        "app",
+    )
+    .unwrap();
+    let entry = harness
+        .store
+        .roster_entry(harness.peer_public)
+        .unwrap()
+        .unwrap();
+    assert_eq!(entry.device_class, Some(DeviceClass::App));
+    harness.admission.publish_roster_entry(entry.clone());
+    let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
+    let (session, events, dispatch, _) =
+        harness.peer_session_with_catalog_and_exposure(None, None, &[], catalog);
+    let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&session.shared));
+    runtime.publish_roster_entry_startup(harness.peer_public, entry);
+    let release_proof = harness
+        .admission
+        .session_release_build(session.admission_generation);
+    release_proof.store(false, Ordering::Release);
+    session.release_build.store(false, Ordering::Release);
+    session
+        .shared
+        .health
+        .track_release_build(harness.peer_public, &session.release_build);
+    let mut local = sender_local_catalog(
+        1,
+        vec![sender_local_module(
+            "prefrontal".into(),
+            vec![],
+            vec!["folder.browse".into()],
+        )],
+    );
+    local.phone_declarations = Arc::new(BTreeMap::from([(
+        "prefrontal".into(),
+        ModulePhoneDeclaration {
+            management_descriptions: BTreeMap::from([(
+                "folder.browse".into(),
+                "Browse folders".into(),
+            )]),
+            unread: false,
+            module_name: "Prefrontal".into(),
+            incarnation: Some("daemon".into()),
+            spawn: Some(7),
+            effective_digest: Some("b".repeat(64)),
+            operations: BTreeMap::from([(
+                (PhoneOperationSurface::Management, "folder.browse".into()),
+                PhoneOperation {
+                    audiences: BTreeSet::from([PhoneAudience::App]),
+                    ..PhoneOperation::default()
+                },
+            )]),
+        },
+    )]));
+    super::super::catalog::publish_catalog_if_changed(&session.shared, local.clone())
+        .await
+        .unwrap();
+    let published = session
+        .shared
+        .catalog_tx
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .clone();
+    let mut facts = device_access::catalog_facts(&published);
+    let prefrontal = facts.get_mut("prefrontal").unwrap();
+    let row = prefrontal
+        .operations
+        .get_mut(&(
+            crate::device_access::Surface::Management,
+            "folder.browse".into(),
+        ))
+        .unwrap();
+    row.title = Some("Browse folders".into());
+    row.group = Some("folder_browse".into());
+    row.kind = Some(crate::device_access::Kind::Read);
+    prefrontal.groups.insert(
+        "folder_browse".into(),
+        crate::device_access::GroupFacts {
+            title: "Browse folders on this computer".into(),
+            description: None,
+        },
+    );
+    session
+        .shared
+        .sharing
+        .install_access_catalog_with_facts(&published, facts);
+    session
+        .shared
+        .sharing
+        .register(&harness.store, harness.peer_public, &harness.admission)
+        .unwrap();
+    let mut session = session;
+    session.release_build = release_proof;
+    let session_task = harness.spawn_production_session(session, events);
+    let mut cases = Vec::new();
+    let frame_on = harness.next_peer_catalog_frame().await;
+    let FedHeader::Catalog {
+        generation: generation_on,
+    } = frame_on.header
+    else {
+        panic!("expected a catalog frame, got {:?}", frame_on.header);
+    };
+    let body_on: Value = serde_json::from_slice(&frame_on.body).unwrap();
+    let prefrontal_on = body_on["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|module| module["module_id"] == "prefrontal")
+        .expect("the on catalog must offer prefrontal");
+    assert_eq!(
+        prefrontal_on["management"]["operations"],
+        json!([{"name": "folder.browse", "kind": "query"}]),
+    );
+    cases.push(json!({"case":"catalog_on","generation":generation_on,"body":body_on}));
+    let revision = runtime
+        .shared
+        .store
+        .device_access_choices(harness.peer_public)
+        .unwrap()
+        .unwrap()
+        .revision;
+    let result = device_access::handle_value(
+        Some(&runtime),
+        Some(&subc_protocol::Principal::Direct),
+        &json!({"method":SAVE,"params":{"fingerprint":harness.peer_public.fingerprint(),
+            "revision":revision,"request_id":"folder-off",
+            "changes":[{"module":"prefrontal","surface":"management","name":"folder.browse","enabled":false}]}}),
+        true,
+    )
+    .await;
+    assert!(matches!(result, HandlerOutcome::Response(_)), "{result:?}");
+    let frame_off = loop {
+        let frame = harness.next_peer_catalog_frame().await;
+        let FedHeader::Catalog { .. } = frame.header else {
+            continue;
+        };
+        let body: Value = serde_json::from_slice(&frame.body).unwrap();
+        let offers = body["modules"].as_array().unwrap().iter().any(|module| {
+            module["module_id"] == "prefrontal"
+                && module["management"]["operations"]
+                    .as_array()
+                    .is_some_and(|operations| {
+                        operations
+                            .iter()
+                            .any(|operation| operation["name"] == "folder.browse")
+                    })
+        });
+        if !offers {
+            break frame;
+        }
+    };
+    let FedHeader::Catalog {
+        generation: generation_off,
+    } = frame_off.header
+    else {
+        panic!("expected a catalog frame, got {:?}", frame_off.header);
+    };
+    let body_off: Value = serde_json::from_slice(&frame_off.body).unwrap();
+    cases.push(json!({"case":"catalog_off","generation":generation_off,"body":body_off}));
+    let seq = 1;
+    let request = json!({"name":"folder.browse","arguments":{}});
+    let header = json!({"type":"call","effect":{"incarnation":INC_B,"seq":seq},
+        "module":"prefrontal","surface":"management","mutating":false,"deadline_ms":30_000});
+    let frame = encode_frame(
+        &serde_json::to_vec(&header).unwrap(),
+        &serde_json::to_vec(&request).unwrap(),
+    )
+    .unwrap();
+    harness
+        .peer_noise
+        .send_all(&mut harness.peer_stream, &frame)
+        .await
+        .unwrap();
+    let (kind, body) = loop {
+        let frame = harness.next_peer_catalog_frame().await;
+        if matches!(frame.header, FedHeader::Catalog { .. }) {
+            continue;
+        }
+        let FedHeader::CallFrame { effect, kind, .. } = frame.header else {
+            panic!("expected a call frame, got {:?}", frame.header);
+        };
+        assert_eq!(effect.seq, seq);
+        if kind.is_terminal() {
+            let kind = match kind {
+                fed_core::frame::CallFrameKind::Response => "response",
+                fed_core::frame::CallFrameKind::Error => "error",
+                other => panic!("expected a response or an error, got {other:?}"),
+            }
+            .to_owned();
+            break (kind, serde_json::from_slice::<Value>(&frame.body).unwrap());
+        }
+    };
+    assert_eq!(kind, "error", "{body}");
+    assert_eq!(body["code"], "fed_not_exposed", "{body}");
+    assert_eq!(
+        body["message"], "operation is off or unavailable for this device",
+        "{body}"
+    );
+    cases.push(json!({"case":"call_refused_while_off","request":request,"kind":kind,"body":body}));
+    assert_eq!(dispatch.dispatched_calls(), 0);
+    let path = "../../test-vectors/device-access-v1.2/session.json";
+    let bytes = serde_json::to_string_pretty(&json!({"cases":cases})).unwrap() + "\n";
+    if std::env::var_os("WRITE_DEVICE_ACCESS_VECTORS").is_some() {
+        std::fs::write(path, bytes).unwrap();
+    } else {
+        assert_eq!(std::fs::read_to_string(path).unwrap(), bytes);
+    }
+    harness.handle.fence();
+    timeout(Duration::from_secs(30), session_task)
+        .await
+        .unwrap()
+        .unwrap();
+    harness.cleanup();
+}
