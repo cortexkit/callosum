@@ -1,0 +1,303 @@
+{
+  "cases": [
+    {
+      "case": "desktop_read_on",
+      "reply": {
+        "body": {
+          "class": "app",
+          "customized": false,
+          "fingerprint": "bb391415c05e39d77ca17381d3be3f7d",
+          "modules": [
+            {
+              "display_name": "Prefrontal",
+              "groups": [
+                {
+                  "id": "folder_browse",
+                  "operations": [
+                    {
+                      "description": "Browse folders",
+                      "kind": "read",
+                      "name": "folder.browse",
+                      "requires": [],
+                      "source": "declared",
+                      "state": "on",
+                      "surface": "management",
+                      "title": "Browse folders"
+                    }
+                  ],
+                  "state": "on",
+                  "title": "Browse folders on this computer"
+                }
+              ],
+              "module": "prefrontal",
+              "operations": [],
+              "state": "on",
+              "view_only": true
+            },
+            {
+              "display_name": "remote",
+              "groups": [],
+              "module": "remote",
+              "operations": [
+                {
+                  "description": null,
+                  "kind": null,
+                  "name": "read",
+                  "reason": "module_not_running",
+                  "requires": [],
+                  "source": "profile",
+                  "state": "unavailable",
+                  "surface": "tool",
+                  "title": null
+                },
+                {
+                  "description": null,
+                  "kind": null,
+                  "name": "write",
+                  "reason": "module_not_running",
+                  "requires": [],
+                  "source": "profile",
+                  "state": "unavailable",
+                  "surface": "tool",
+                  "title": null
+                }
+              ],
+              "state": "off",
+              "view_only": false
+            }
+          ],
+          "name": "desktop",
+          "profile": "mobile",
+          "revision": 1
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_read",
+        "params": {
+          "fingerprint": "bb391415c05e39d77ca17381d3be3f7d"
+        }
+      }
+    },
+    {
+      "case": "folder_off",
+      "reply": {
+        "body": {
+          "access": {
+            "class": "app",
+            "customized": true,
+            "fingerprint": "bb391415c05e39d77ca17381d3be3f7d",
+            "modules": [
+              {
+                "display_name": "Prefrontal",
+                "groups": [
+                  {
+                    "id": "folder_browse",
+                    "operations": [
+                      {
+                        "description": "Browse folders",
+                        "kind": "read",
+                        "name": "folder.browse",
+                        "requires": [],
+                        "source": "declared",
+                        "state": "off",
+                        "surface": "management",
+                        "title": "Browse folders"
+                      }
+                    ],
+                    "state": "off",
+                    "title": "Browse folders on this computer"
+                  }
+                ],
+                "module": "prefrontal",
+                "operations": [],
+                "state": "off",
+                "view_only": false
+              },
+              {
+                "display_name": "remote",
+                "groups": [],
+                "module": "remote",
+                "operations": [
+                  {
+                    "description": null,
+                    "kind": null,
+                    "name": "read",
+                    "reason": "module_not_running",
+                    "requires": [],
+                    "source": "profile",
+                    "state": "unavailable",
+                    "surface": "tool",
+                    "title": null
+                  },
+                  {
+                    "description": null,
+                    "kind": null,
+                    "name": "write",
+                    "reason": "module_not_running",
+                    "requires": [],
+                    "source": "profile",
+                    "state": "unavailable",
+                    "surface": "tool",
+                    "title": null
+                  }
+                ],
+                "state": "off",
+                "view_only": false
+              }
+            ],
+            "name": "desktop",
+            "profile": "mobile",
+            "revision": 2
+          },
+          "refused": []
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_save",
+        "params": {
+          "changes": [
+            {
+              "enabled": false,
+              "module": "prefrontal",
+              "name": "folder.browse",
+              "surface": "management"
+            }
+          ],
+          "fingerprint": "bb391415c05e39d77ca17381d3be3f7d",
+          "request_id": "folder_off",
+          "revision": 1
+        }
+      }
+    },
+    {
+      "case": "desktop_read_off",
+      "reply": {
+        "body": {
+          "class": "app",
+          "customized": true,
+          "fingerprint": "bb391415c05e39d77ca17381d3be3f7d",
+          "modules": [
+            {
+              "display_name": "Prefrontal",
+              "groups": [
+                {
+                  "id": "folder_browse",
+                  "operations": [
+                    {
+                      "description": "Browse folders",
+                      "kind": "read",
+                      "name": "folder.browse",
+                      "requires": [],
+                      "source": "declared",
+                      "state": "off",
+                      "surface": "management",
+                      "title": "Browse folders"
+                    }
+                  ],
+                  "state": "off",
+                  "title": "Browse folders on this computer"
+                }
+              ],
+              "module": "prefrontal",
+              "operations": [],
+              "state": "off",
+              "view_only": false
+            },
+            {
+              "display_name": "remote",
+              "groups": [],
+              "module": "remote",
+              "operations": [
+                {
+                  "description": null,
+                  "kind": null,
+                  "name": "read",
+                  "reason": "module_not_running",
+                  "requires": [],
+                  "source": "profile",
+                  "state": "unavailable",
+                  "surface": "tool",
+                  "title": null
+                },
+                {
+                  "description": null,
+                  "kind": null,
+                  "name": "write",
+                  "reason": "module_not_running",
+                  "requires": [],
+                  "source": "profile",
+                  "state": "unavailable",
+                  "surface": "tool",
+                  "title": null
+                }
+              ],
+              "state": "off",
+              "view_only": false
+            }
+          ],
+          "name": "desktop",
+          "profile": "mobile",
+          "revision": 2
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_read",
+        "params": {
+          "fingerprint": "bb391415c05e39d77ca17381d3be3f7d"
+        }
+      }
+    },
+    {
+      "case": "phone_read_without_folder_browse",
+      "reply": {
+        "body": {
+          "class": "phone",
+          "customized": false,
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649",
+          "modules": [
+            {
+              "display_name": "remote",
+              "groups": [],
+              "module": "remote",
+              "operations": [
+                {
+                  "description": null,
+                  "kind": null,
+                  "name": "read",
+                  "reason": "module_not_running",
+                  "requires": [],
+                  "source": "profile",
+                  "state": "unavailable",
+                  "surface": "tool",
+                  "title": null
+                },
+                {
+                  "description": null,
+                  "kind": null,
+                  "name": "write",
+                  "reason": "module_not_running",
+                  "requires": [],
+                  "source": "profile",
+                  "state": "unavailable",
+                  "surface": "tool",
+                  "title": null
+                }
+              ],
+              "state": "off",
+              "view_only": false
+            }
+          ],
+          "name": "phone",
+          "profile": "mobile",
+          "revision": 1
+        }
+      },
+      "request": {
+        "method": "callosum.device_access_read",
+        "params": {
+          "fingerprint": "425ed4e4a36b30ea21b90e21c712c649"
+        }
+      }
+    }
+  ]
+}

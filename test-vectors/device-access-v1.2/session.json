@@ -1,0 +1,118 @@
+{
+  "cases": [
+    {
+      "body": {
+        "modules": [
+          {
+            "concurrency": "serial",
+            "management": {
+              "operations": [
+                {
+                  "kind": "query",
+                  "name": "folder.browse"
+                }
+              ]
+            },
+            "module_id": "prefrontal",
+            "module_version": "1",
+            "tools": [
+              {
+                "execution_mode": "pure",
+                "name": "list",
+                "schema": {
+                  "type": "object"
+                }
+              }
+            ]
+          },
+          {
+            "management": {
+              "operations": [
+                {
+                  "kind": "query",
+                  "name": "callosum.consent_key_status"
+                },
+                {
+                  "kind": "mutate",
+                  "name": "callosum.consent_key_remove"
+                },
+                {
+                  "kind": "mutate",
+                  "name": "callosum.presence_answer"
+                },
+                {
+                  "delivery": "watch",
+                  "kind": "query",
+                  "name": "callosum.presence_watch"
+                }
+              ]
+            },
+            "module_id": "callosum",
+            "module_version": "0.1.0"
+          }
+        ]
+      },
+      "case": "catalog_on",
+      "generation": 0
+    },
+    {
+      "body": {
+        "modules": [
+          {
+            "concurrency": "serial",
+            "module_id": "prefrontal",
+            "module_version": "1",
+            "tools": [
+              {
+                "execution_mode": "pure",
+                "name": "list",
+                "schema": {
+                  "type": "object"
+                }
+              }
+            ]
+          },
+          {
+            "management": {
+              "operations": [
+                {
+                  "kind": "query",
+                  "name": "callosum.consent_key_status"
+                },
+                {
+                  "kind": "mutate",
+                  "name": "callosum.consent_key_remove"
+                },
+                {
+                  "kind": "mutate",
+                  "name": "callosum.presence_answer"
+                },
+                {
+                  "delivery": "watch",
+                  "kind": "query",
+                  "name": "callosum.presence_watch"
+                }
+              ]
+            },
+            "module_id": "callosum",
+            "module_version": "0.1.0"
+          }
+        ]
+      },
+      "case": "catalog_off",
+      "generation": 1
+    },
+    {
+      "body": {
+        "code": "fed_not_exposed",
+        "message": "operation 'folder.browse' on module 'prefrontal' is not exposed to this peer"
+      },
+      "case": "call_refused_while_off",
+      "kind": "error",
+      "request": {
+        "method": "folder.browse",
+        "params": {}
+      }
+    }
+  ]
+}

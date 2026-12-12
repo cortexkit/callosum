@@ -19,13 +19,22 @@ synthetic deterministic identities:
 - one phone device's read, showing `folder.browse` is not offered to
   phones at all.
 
+The fixture's default mobile profile also exposes a synthetic `remote`
+module that has no running provider in these samples, so it appears in
+`access.json` as `module_not_running`. It is unrelated to the switch.
+
 `session.json` captures the live session proof for the same switch,
 from a production peer session in `own_declared_operations_tests.rs`:
 
 - the catalog this computer sends the desktop's session with
   `prefrontal/folder.browse` present (op on) and absent (op off);
 - a `prefrontal/folder.browse` call from that desktop while off,
-  refused exactly as production refuses a switched-off op.
+  refused exactly as production refuses a switched-off declared-only
+  operation (`fed_not_exposed`). A scaffold profile tool (`list`) keeps
+  the `prefrontal` module itself exposed after the switch goes off, so the
+  call takes the not-exposed operation path instead of the unknown-module
+  path. The catalogs also carry the consent-key and presence operations
+  this computer offers every app-class session.
 
 The original [v1 vectors](../device-access-v1/) and
 [v1.1 vectors](../device-access-v1.1/) are unchanged. To regenerate
