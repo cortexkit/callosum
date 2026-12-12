@@ -1116,8 +1116,12 @@ async fn device_access_folder_browse_session_vectors() {
     };
     assert_eq!(kind, "error", "{body}");
     assert_eq!(body["code"], "fed_not_exposed", "{body}");
+    // A declared-only operation leaves neither a profile nor a declared grant
+    // once its switch goes off, so production refuses the call as not
+    // exposed (the module itself stays exposed through the scaffold tool).
     assert_eq!(
-        body["message"], "operation is off or unavailable for this device",
+        body["message"],
+        "operation 'folder.browse' on module 'prefrontal' is not exposed to this peer",
         "{body}"
     );
     cases.push(json!({"case":"call_refused_while_off","request":request,"kind":kind,"body":body}));
