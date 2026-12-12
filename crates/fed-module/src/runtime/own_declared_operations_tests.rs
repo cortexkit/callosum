@@ -899,8 +899,15 @@ async fn device_access_folder_browse_session_vectors() {
     assert_eq!(entry.device_class, Some(DeviceClass::App));
     harness.admission.publish_roster_entry(entry.clone());
     let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
-    let (session, events, dispatch, _) =
-        harness.peer_session_with_catalog_and_exposure(None, None, &[], catalog);
+    let (session, events, dispatch, _) = harness.peer_session_with_catalog_and_exposure(
+        None,
+        None,
+        &[ExposeEntry::Tool {
+            module: "prefrontal".into(),
+            tool: "folder.list".into(),
+        }],
+        catalog,
+    );
     let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&session.shared));
     runtime.publish_roster_entry_startup(harness.peer_public, entry);
     let release_proof = harness
@@ -916,7 +923,7 @@ async fn device_access_folder_browse_session_vectors() {
         1,
         vec![sender_local_module(
             "prefrontal".into(),
-            vec![],
+            vec!["folder.list".into()],
             vec!["folder.browse".into()],
         )],
     );
@@ -999,9 +1006,20 @@ async fn device_access_folder_browse_session_vectors() {
         .iter()
         .find(|module| module["module_id"] == "prefrontal")
         .expect("the on catalog must offer prefrontal");
+    // A scaffold profile tool keeps the module exposed after the switch goes
+    // off, so the refused call below takes the switched-off operation path
+    // instead of the unknown-module path.
     assert_eq!(
         prefrontal_on["management"]["operations"],
         json!([{"name": "folder.browse", "kind": "query"}]),
+    );
+    assert!(
+        prefrontal_on["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "folder.list"),
+        "the scaffold tool must keep prefrontal exposed: {body_on}"
     );
     cases.push(json!({"case":"catalog_on","generation":generation_on,"body":body_on}));
     let revision = runtime
@@ -1048,6 +1066,20 @@ async fn device_access_folder_browse_session_vectors() {
         panic!("expected a catalog frame, got {:?}", frame_off.header);
     };
     let body_off: Value = serde_json::from_slice(&frame_off.body).unwrap();
+    let prefrontal_off = body_off["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|module| module["module_id"] == "prefrontal")
+        .expect("prefrontal must stay exposed through the scaffold tool");
+    assert!(
+        prefrontal_off["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "folder.list"),
+        "the scaffold tool must survive the switch: {body_off}"
+    );
     cases.push(json!({"case":"catalog_off","generation":generation_off,"body":body_off}));
     let seq = 1;
     let request = json!({"method":"folder.browse","params":{}});
