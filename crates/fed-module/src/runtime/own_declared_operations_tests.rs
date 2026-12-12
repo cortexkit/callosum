@@ -1006,9 +1006,10 @@ async fn device_access_folder_browse_session_vectors() {
         .iter()
         .find(|module| module["module_id"] == "prefrontal")
         .expect("the on catalog must offer prefrontal");
-    // A scaffold profile tool keeps the module exposed after the switch goes
-    // off, so the refused call below takes the switched-off operation path
-    // instead of the unknown-module path.
+    // The test profile also grants prefrontal's `list` tool, which keeps the
+    // module exposed after the switch goes off, so the refused call below
+    // takes the switched-off operation path instead of the unknown-module
+    // path.
     assert_eq!(
         prefrontal_on["management"]["operations"],
         json!([{"name": "folder.browse", "kind": "query"}]),
@@ -1019,7 +1020,7 @@ async fn device_access_folder_browse_session_vectors() {
             .unwrap()
             .iter()
             .any(|tool| tool["name"] == "list"),
-        "the scaffold tool must keep prefrontal exposed: {body_on}"
+        "the profile's `list` tool must keep prefrontal exposed: {body_on}"
     );
     cases.push(json!({"case":"catalog_on","generation":generation_on,"body":body_on}));
     let revision = runtime
@@ -1071,14 +1072,14 @@ async fn device_access_folder_browse_session_vectors() {
         .unwrap()
         .iter()
         .find(|module| module["module_id"] == "prefrontal")
-        .expect("prefrontal must stay exposed through the scaffold tool");
+        .expect("prefrontal must stay exposed through the profile's `list` tool");
     assert!(
         prefrontal_off["tools"]
             .as_array()
             .unwrap()
             .iter()
             .any(|tool| tool["name"] == "list"),
-        "the scaffold tool must survive the switch: {body_off}"
+        "the profile's `list` tool must survive the switch: {body_off}"
     );
     cases.push(json!({"case":"catalog_off","generation":generation_off,"body":body_off}));
     let seq = 1;
@@ -1118,7 +1119,7 @@ async fn device_access_folder_browse_session_vectors() {
     assert_eq!(body["code"], "fed_not_exposed", "{body}");
     // A declared-only operation leaves neither a profile nor a declared grant
     // once its switch goes off, so production refuses the call as not
-    // exposed (the module itself stays exposed through the scaffold tool).
+    // exposed (the module itself stays exposed through the profile's `list` tool).
     assert_eq!(
         body["message"],
         "operation 'folder.browse' on module 'prefrontal' is not exposed to this peer",

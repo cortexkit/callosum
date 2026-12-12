@@ -30,8 +30,8 @@ from a production peer session in `own_declared_operations_tests.rs`:
   `prefrontal/folder.browse` present (op on) and absent (op off);
 - a `prefrontal/folder.browse` call from that desktop while off,
   refused exactly as production refuses a switched-off declared-only
-  operation (`fed_not_exposed`). A scaffold profile tool (`list`) keeps
-  the `prefrontal` module itself exposed after the switch goes off, so the
+  operation (`fed_not_exposed`). The test profile also grants
+  prefrontal's `list` tool, which keeps the `prefrontal` module itself exposed after the switch goes off, so the
   call takes the not-exposed operation path instead of the unknown-module
   path. The catalogs also carry the consent-key and presence operations
   this computer offers every app-class session.

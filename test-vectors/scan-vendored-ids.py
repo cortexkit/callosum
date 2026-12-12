@@ -1270,7 +1270,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             ),
         }
         for name, sha256 in {
-            "README.md": "b0f673ba09658be531a4027f7a29617505370e2b7c263d9cf3cef0cf2ebecc7f",
+            "README.md": "55c30fbe59bfced890ed92964a54e454df55bf8022add718e91ad240e4fc2857",
             "SHA256SUMS": "bc60dc3277847ea1b68eb8bb085288029e0b9354faa0bf9ffeacf011981edfb3",
             "access.json": "2d46330e757cfaa7eb6ba86c7888fa7b102729f172e5d11cc03ea4a02a5d5ea8",
             "session.json": "18bfe5f55567a3838f8e54f1a34b73ef4b697384b1e3200368611220269002f3",
@@ -1815,7 +1815,7 @@ SCOPED_SCENARIO_IDS = {
     # The catalog metadata fixture pairs a synthetic notes and media module.
     "test-vectors/device-access-v1.1/catalog-metadata.json": {"remote", "media"},
     # The v1.2 access fixture pairs the live prefrontal module with the
-    # synthetic notes module the default mobile profile exposes.
+    # synthetic `remote` module the default mobile profile exposes.
     "test-vectors/device-access-v1.2/access.json": {"remote"},
 }
 
