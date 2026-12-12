@@ -1102,7 +1102,14 @@ Any local caller can request `{"method":"callosum.identity_read","params":{}}`
 to read this computer's public identity. The reply is
 `{"x25519_pubkey_hex":"…","ed25519_pubkey_hex":"…","fingerprint_hex":"…"}`:
 the static X25519 public key, the Ed25519 public key this computer signs cloud
-requests with, and the key fingerprint. Before the identity has loaded the
+requests with, and the key fingerprint. When the signed account device list
+names this computer, the reply also carries `account_name`: the same
+display-filtered name `callosum.devices_read` serves as `self.account_name`.
+The member is omitted when the name is unknown (this computer holds no signed
+list for its selected credential, or the list does not name it); it is never
+`null`, never an empty string, and never the fingerprint. A failed registry
+read omits the member rather than failing the reply. Before the identity has
+loaded the
 reply is `fed_not_ready`, and an identity without its Ed25519 key returns
 `fed_internal`. The values are public, but the operation has no
 legitimate remote caller, so it is never federated, even when an expose list

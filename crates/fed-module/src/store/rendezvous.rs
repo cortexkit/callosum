@@ -274,6 +274,20 @@ impl FedStore {
         })
     }
 
+    /// This computer's account display name: the signed registry name above,
+    /// passed through display filtering. `callosum.devices_read` serves it as
+    /// `self.account_name`, and `callosum.identity_read` serves the same value
+    /// as `account_name`; both read through this one method so the two
+    /// replies cannot disagree on the source or the filtering.
+    pub fn rdv_own_account_display_name(
+        &self,
+        own: PublicKey,
+    ) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .rdv_own_registry_name(own)?
+            .map(|name| fed_core::pairing::display_safe(&name)))
+    }
+
     /// Store only this computer's signed label: a named registry platform row
     /// would also offer this computer in the registry pairing picker.
     pub(crate) fn rdv_apply_own_registry_name_bound(
