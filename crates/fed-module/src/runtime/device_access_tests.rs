@@ -1017,6 +1017,27 @@ impl FolderBrowseFixture {
     }
 }
 
+/// Find an operation row anywhere in a device-access reply, across all
+/// modules and groups. The shared `row` helper only looks in the `remote`
+/// module, which the folder-browse samples do not use.
+fn any_row<'a>(access: &'a Value, name: &str) -> &'a Value {
+    access["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|module| {
+            module["operations"].as_array().unwrap().iter().chain(
+                module["groups"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|group| group["operations"].as_array().unwrap()),
+            )
+        })
+        .find(|operation| operation["name"] == name)
+        .unwrap_or_else(|| panic!("missing {name}: {access}"))
+}
+
 /// Byte-compare the v1.2 access samples: desktop read on, save off plus
 /// read off, and a phone read with no folder browse. The session catalogs
 /// and the refused call live in `session.json`, generated from a live peer
@@ -1073,12 +1094,12 @@ async fn device_access_folder_browse_vectors() {
         )
         .await;
     assert_eq!(off["refused"], json!([]));
-    assert_eq!(row(&off["access"], "folder.browse")["state"], "off");
+    assert_eq!(any_row(&off["access"], "folder.browse")["state"], "off");
     assert_eq!(desktop.revision(), 2);
     let closed = desktop.read("desktop_read_off").await;
     assert_eq!(closed["customized"], true);
     assert_eq!(closed["revision"], 2);
-    assert_eq!(row(&closed, "folder.browse")["state"], "off");
+    assert_eq!(any_row(&closed, "folder.browse")["state"], "off");
     let phone_read = phone.read("phone_read_without_folder_browse").await;
     assert_eq!(phone_read["class"], "phone");
     let mut names = Vec::new();
