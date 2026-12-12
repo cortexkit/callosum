@@ -198,8 +198,9 @@ fn help_at_every_command_level_without_a_store() {
                 "--computer",
             ],
         ),
-        ("peer", &["set-profile"]),
+        ("peer", &["set-profile", "access"]),
         ("peer set-profile", &["--peer", "--profile"]),
+        ("peer access", &["<device>", "--json"]),
         (
             "remote-pair",
             &["allow", "add", "add-all", "devices", "set-profile"],
@@ -351,6 +352,7 @@ fn daemon_trust_commands_refuse_old_store_override() {
     for args in [
         &["pair", "--qr", "--store", "offline.db"][..],
         &["peer", "set-profile", "--store", "offline.db"][..],
+        &["peer", "access", "phone", "--store", "offline.db"][..],
         &["expose", "add", "--store", "offline.db"][..],
         &["expose", "remove", "--store", "offline.db"][..],
         &["roster", "set-class", "--store", "offline.db"][..],
@@ -480,6 +482,7 @@ fn argument_errors_name_the_problem_and_point_to_level_help() {
         (&["login", "--bogus"], "--bogus", " login"),
         (&["pair", "--computer"], "--computer", " pair"),
         (&["peer", "set-profile"], "--peer", " peer set-profile"),
+        (&["peer", "access"], "<device>", " peer access"),
         (
             &["remote-pair", "allow", "Box", "--bogus"],
             "--bogus",

@@ -31,6 +31,7 @@ impl Help {
                 | "join status"
                 | "join cancel"
                 | "rename"
+                | "peer access"
         )
     }
 
@@ -38,7 +39,7 @@ impl Help {
         println!("usage: {}{}", self.command(), self.body);
         println!("\n  --help, -h              Show this help.");
         if self.supports_json() {
-            if matches!(self.path, "hub set" | "hub clear") {
+            if matches!(self.path, "hub set" | "hub clear" | "peer access") {
                 println!("  --json                  Print the daemon's reply as JSON.");
             } else {
                 println!("  --json                  Print JSON (already the default).");
@@ -162,7 +163,13 @@ Widening a paired device's access requires approval through the local daemon.
 
   --peer <name>           Choose the paired device.
   --profile <name>        Choose which tools and operations it can access."),
-        ("peer", _) => ("peer", " <command>\n\n  set-profile   Change a paired device's access profile."),
+        ("peer", "access") => ("peer access", " <device> [--json]
+
+Show what one paired device can use on this computer. Select the device by
+name, public key or fingerprint.
+
+  <device>                Show access for this paired device."),
+        ("peer", _) => ("peer", " <command>\n\n  access        Show what one paired device can use.\n  set-profile   Change a paired device's access profile."),
         ("expose", "show") => ("expose show", " [--store <store-path>]
 
 Show which tools and operations paired devices can access.

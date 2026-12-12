@@ -229,6 +229,22 @@ no access does not. You can assign a group to an unverified device without
 approval; that assignment grants nothing until pairing. `ck callosum expose
 show` lists each device with its exposed tools and operations.
 
+### See what a device can use
+
+`expose show` lists only the hand-made permission lists. To see what one
+paired device can actually use on this computer, including operations modules
+declare for its class and Device Access switches, run:
+
+```sh
+ck callosum peer access <device>
+```
+
+Select the device by name, public key or fingerprint. The output groups one
+line per operation by module, with each operation's reported state and whether
+its access comes from a declaration, the hand-made list, or both. A short
+count summary ends the listing. Use this to retire hand grants that
+declarations now cover. Add `--json` to print the read reply unchanged.
+
 Consumed services stay unexposable, with one exception: eleven `claustrum`
 management operations, `secret.home`, `secret.phone_keys_register`,
 `secret.deposit_keys`, `secret.deposit`, `secret.approve`, `secret.list`,

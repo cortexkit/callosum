@@ -142,7 +142,7 @@ fn dispatch(args: &[OsString], json: bool) -> Result<(), CliError> {
         "audit" => cmd_audit(args),
         "fingerprint" => cmd_fingerprint(args),
         "add-peer" => cmd_add_peer(args, &mut std::io::stdout().lock()),
-        "peer" => cmd_peer(args),
+        "peer" => cmd_peer(args, json),
         "expose" => cmd_expose(args),
         "enroll" => cmd_enroll(args),
         "withdraw" => device_approval::withdraw(args),
@@ -418,14 +418,19 @@ async fn peer_set_profile_with_ops(
     .map_err(device_store_error)
 }
 
-fn cmd_peer(args: &[OsString]) -> Result<(), CliError> {
+fn cmd_peer(args: &[OsString], json: bool) -> Result<(), CliError> {
     reject_edit_store(args)?;
     let action = required_argument(args.first(), "action")?;
-    if action != "set-profile" {
-        return Err(unexpected_argument(action));
+    match string_arg(action, "action")?.as_str() {
+        "set-profile" => cmd_peer_set_profile(&args[1..]),
+        "access" => cmd_peer_access(&args[1..], json),
+        _ => Err(unexpected_argument(action)),
     }
+}
+
+fn cmd_peer_set_profile(args: &[OsString]) -> Result<(), CliError> {
     let (mut peer, mut group) = (None, None);
-    let mut i = 1;
+    let mut i = 0;
     while i < args.len() {
         match string_arg(&args[i], "flag")?.as_str() {
             "--peer" => peer = Some(parse_string_flag(args, &mut i, "--peer")?),
@@ -444,6 +449,155 @@ fn cmd_peer(args: &[OsString]) -> Result<(), CliError> {
         let mut output = std::io::stdout().lock();
         peer_set_profile_with_ops(&ops, &peer, &group, &mut output).await
     })
+}
+
+fn cmd_peer_access(args: &[OsString], json: bool) -> Result<(), CliError> {
+    let wanted = string_arg(required_argument(args.first(), "device")?, "device")?;
+    no_extra_arguments(args.get(1))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(device_store_error)?;
+    runtime.block_on(async {
+        let ops = connect_daemon().await?;
+        let mut output = std::io::stdout().lock();
+        peer_access_with_ops(&ops, &wanted, json, &mut output).await
+    })
+}
+
+/// Resolve the `peer access` device argument to a fingerprint. A public key
+/// selects its own fingerprint; otherwise an exact fingerprint wins over a
+/// name, and a name must select exactly one device.
+pub(crate) fn resolve_peer_access_fingerprint(
+    inventory: &Value,
+    wanted: &str,
+) -> Result<String, CliError> {
+    if let Ok(key) = PublicKey::from_hex(wanted) {
+        let fingerprint = key.fingerprint();
+        let known = inventory["devices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|device| device["fingerprint"].as_str() == Some(fingerprint.as_str()));
+        if known {
+            return Ok(fingerprint);
+        }
+        return Err(CliError::usage(
+            "no paired device matches; pass its fingerprint",
+        ));
+    }
+    let devices = inventory["devices"]
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| CliError::new(EXIT_FAILURE, "the daemon returned no valid device list"))?;
+    let device = computer_pair::resolve_device(devices, wanted, "paired device")?;
+    device["fingerprint"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| CliError::new(EXIT_FAILURE, "the daemon returned no valid fingerprint"))
+}
+
+/// Format a `callosum.device_access_read` reply as grouped text: one line per
+/// operation with its reported state and where its access comes from.
+pub(crate) fn render_peer_access(reply: &Value) -> Result<String, CliError> {
+    use std::fmt::Write as _;
+    let invalid = || CliError::new(EXIT_FAILURE, "invalid device access reply from the daemon");
+    let name = reply["name"].as_str().ok_or_else(invalid)?;
+    let fingerprint = reply["fingerprint"].as_str().ok_or_else(invalid)?;
+    let class = reply["class"].as_str().unwrap_or("unknown");
+    let profile = reply["profile"]
+        .as_str()
+        .map_or_else(|| "none".to_owned(), str::to_owned);
+    let revision = reply["revision"].as_u64().ok_or_else(invalid)?;
+    let modules = reply["modules"].as_array().ok_or_else(invalid)?;
+    let mut output = String::new();
+    let short = fingerprint.get(..8).unwrap_or(fingerprint);
+    writeln!(
+        output,
+        "{} ({short}) access: profile {profile}, revision {revision}, class {class}",
+        fed_core::pairing::display_safe(name)
+    )
+    .expect("string write");
+    let mut counts = [0_usize; 3];
+    let mut total = 0_usize;
+    for module in modules {
+        let id = module["module"].as_str().ok_or_else(invalid)?;
+        let display = module["display_name"].as_str().unwrap_or(id);
+        let state = module["state"].as_str().unwrap_or("unknown");
+        let view_only = module["view_only"].as_bool().unwrap_or(false);
+        if view_only {
+            writeln!(output, "{id} ({display}) {state} view-only:").expect("string write");
+        } else {
+            writeln!(output, "{id} ({display}) {state}:").expect("string write");
+        }
+        let groups = module["groups"].as_array().ok_or_else(invalid)?;
+        let top = module["operations"].as_array().ok_or_else(invalid)?;
+        let mut rows = Vec::new();
+        for group in groups {
+            for operation in group["operations"].as_array().ok_or_else(invalid)? {
+                rows.push(operation);
+            }
+        }
+        rows.extend(top);
+        for operation in rows {
+            let name = operation["name"].as_str().ok_or_else(invalid)?;
+            let surface = operation["surface"].as_str().ok_or_else(invalid)?;
+            let state = operation["state"].as_str().ok_or_else(invalid)?;
+            let source = operation["source"].as_str().ok_or_else(invalid)?;
+            match state {
+                "on" => counts[0] += 1,
+                "off" => counts[1] += 1,
+                "unavailable" => counts[2] += 1,
+                _ => {}
+            }
+            total += 1;
+            writeln!(output, "  {surface}/{name} {state} ({source})").expect("string write");
+        }
+    }
+    writeln!(
+        output,
+        "{} on, {} off, {} unavailable ({} operations in {} modules)",
+        counts[0],
+        counts[1],
+        counts[2],
+        total,
+        modules.len()
+    )
+    .expect("string write");
+    Ok(output)
+}
+
+async fn peer_access_with_ops(
+    ops: &impl computer_pair::PairOps,
+    wanted: &str,
+    json: bool,
+    output: &mut impl Write,
+) -> Result<(), CliError> {
+    let refused = |refusal: (String, String)| {
+        CliError::new(EXIT_FAILURE, format!("{} ({})", refusal.1, refusal.0))
+    };
+    let inventory = ops
+        .call(crate::DEVICES_READ_OPERATION, serde_json::json!({}))
+        .await
+        .map_err(refused)?;
+    let fingerprint = resolve_peer_access_fingerprint(&inventory, wanted)?;
+    let reply = ops
+        .call(
+            crate::runtime::device_access::READ,
+            serde_json::json!({"fingerprint": fingerprint}),
+        )
+        .await
+        .map_err(refused)?;
+    if json {
+        writeln!(
+            output,
+            "{}",
+            serde_json::to_string_pretty(&reply).expect("daemon reply serializes")
+        )
+        .map_err(device_store_error)
+    } else {
+        write!(output, "{}", render_peer_access(&reply)?).map_err(device_store_error)
+    }
 }
 
 fn require_device_store(explicit: Option<PathBuf>) -> Result<PathBuf, CliError> {
@@ -2073,6 +2227,185 @@ mod tests {
         assert_eq!(error.exit_code, EXIT_FAILURE);
         assert!(error.message.contains("unexpected argument \"add\""));
         assert!(error.message.contains("ck callosum peer --help"));
+    }
+
+    #[test]
+    fn peer_access_requires_a_device_and_refuses_unknown_options() {
+        let error = run(vec!["peer".into(), "access".into()]).err().unwrap();
+        assert_eq!(error.exit_code, EXIT_FAILURE);
+        assert!(error.message.contains("missing required argument <device>"));
+        assert!(error.message.contains("ck callosum peer access --help"));
+        for args in [
+            vec!["peer".into(), "access".into(), "a".into(), "b".into()],
+            vec!["peer".into(), "access".into(), "--bogus".into()],
+        ] {
+            let error = run(args).err().unwrap();
+            assert_eq!(error.exit_code, EXIT_FAILURE);
+            assert!(error.message.contains("unexpected argument"));
+            assert!(error.message.contains("ck callosum peer access --help"));
+        }
+    }
+
+    /// The text format is built from a production-generated read reply: the
+    /// off line comes straight from the checked-in v1.2 sample, and the
+    /// both-sources line reuses that sample's shape with one operation also
+    /// granted by the hand-made list.
+    #[test]
+    fn peer_access_formats_a_fixed_read_reply_with_both_and_off_lines() {
+        let vectors: Value = serde_json::from_str(include_str!(
+            "../../../test-vectors/device-access-v1.2/access.json"
+        ))
+        .unwrap();
+        let off = vectors["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["case"] == "desktop_read_off")
+            .unwrap()["reply"]["body"]
+            .clone();
+        let text = render_peer_access(&off).unwrap();
+        assert!(text.contains("folder.browse"), "{text}");
+        assert!(text.contains(" off ("), "{text}");
+        assert!(text.contains("(declared)"), "{text}");
+        assert!(text.contains("operations in"), "{text}");
+        let mut both = off.clone();
+        both["modules"][1]["operations"][0]["source"] = serde_json::json!("both");
+        let text = render_peer_access(&both).unwrap();
+        assert!(text.contains("(both)"), "{text}");
+    }
+
+    struct AccessOps {
+        inventory: Value,
+        read: Value,
+        calls: std::sync::Mutex<Vec<(String, Value)>>,
+    }
+
+    impl computer_pair::PairOps for AccessOps {
+        async fn call(&self, method: &str, params: Value) -> Result<Value, (String, String)> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.to_owned(), params.clone()));
+            match method {
+                "callosum.devices_read" => Ok(self.inventory.clone()),
+                "callosum.device_access_read" => Ok(self.read.clone()),
+                other => Err((
+                    "fed_bad_request".to_owned(),
+                    format!("unexpected call {other}"),
+                )),
+            }
+        }
+
+        async fn watch(
+            &self,
+            _window_id: i64,
+        ) -> Result<tokio::sync::mpsc::Receiver<Value>, (String, String)> {
+            Err(("fed_bad_request".to_owned(), "no watch".to_owned()))
+        }
+    }
+
+    fn access_inventory(fingerprint: &str) -> Value {
+        serde_json::json!({
+            "devices": [
+                {"name": "Office Mac", "fingerprint": fingerprint},
+                {"name": "Other", "fingerprint": "22".repeat(16)},
+            ]
+        })
+    }
+
+    fn access_read(fingerprint: &str) -> Value {
+        serde_json::json!({
+            "name": "Office Mac",
+            "fingerprint": fingerprint,
+            "class": "app",
+            "profile": "mobile",
+            "revision": 2,
+            "modules": [{
+                "module": "prefrontal",
+                "display_name": "Prefrontal",
+                "state": "off",
+                "view_only": false,
+                "groups": [{
+                    "id": "folder_browse",
+                    "title": "Browse folders on this computer",
+                    "state": "off",
+                    "operations": [{
+                        "name": "folder.browse",
+                        "surface": "management",
+                        "state": "off",
+                        "source": "declared"
+                    }]
+                }],
+                "operations": []
+            }]
+        })
+    }
+
+    #[test]
+    fn peer_access_resolves_names_fingerprints_and_public_keys() {
+        let key = DeviceKeypair::generate().unwrap();
+        let fingerprint = key.public().fingerprint();
+        let inventory = serde_json::json!({
+            "devices": [
+                {"name": "Office Mac", "fingerprint": fingerprint},
+                {"name": "Office Mac", "fingerprint": "22".repeat(16)},
+            ]
+        });
+        let error = resolve_peer_access_fingerprint(&inventory, "Office Mac").unwrap_err();
+        assert!(error.message.contains("more than one"), "{error:?}");
+        assert!(error.message.contains(&fingerprint), "{error:?}");
+        assert_eq!(
+            resolve_peer_access_fingerprint(&inventory, &fingerprint).unwrap(),
+            fingerprint
+        );
+        assert_eq!(
+            resolve_peer_access_fingerprint(&inventory, &key.public().to_hex()).unwrap(),
+            fingerprint
+        );
+        let single = serde_json::json!({
+            "devices": [{"name": "Office Mac", "fingerprint": fingerprint}]
+        });
+        assert_eq!(
+            resolve_peer_access_fingerprint(&single, "Office Mac").unwrap(),
+            fingerprint
+        );
+        assert!(resolve_peer_access_fingerprint(&single, "unknown").is_err());
+    }
+
+    #[tokio::test]
+    async fn peer_access_reads_through_the_resolved_fingerprint() {
+        let key = DeviceKeypair::generate().unwrap();
+        let fingerprint = key.public().fingerprint();
+        let ops = AccessOps {
+            inventory: access_inventory(&fingerprint),
+            read: access_read(&fingerprint),
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+        let mut output = Vec::new();
+        peer_access_with_ops(&ops, "Office Mac", false, &mut output)
+            .await
+            .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("folder.browse"), "{text}");
+        assert!(text.contains(" off (declared)"), "{text}");
+        assert_eq!(
+            *ops.calls.lock().unwrap(),
+            vec![
+                ("callosum.devices_read".to_owned(), serde_json::json!({})),
+                (
+                    "callosum.device_access_read".to_owned(),
+                    serde_json::json!({"fingerprint": fingerprint})
+                ),
+            ]
+        );
+        let mut output = Vec::new();
+        peer_access_with_ops(&ops, &fingerprint, true, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output).unwrap(),
+            access_read(&fingerprint)
+        );
     }
 
     #[test]
