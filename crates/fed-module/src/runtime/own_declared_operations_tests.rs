@@ -1050,7 +1050,7 @@ async fn device_access_folder_browse_session_vectors() {
     let body_off: Value = serde_json::from_slice(&frame_off.body).unwrap();
     cases.push(json!({"case":"catalog_off","generation":generation_off,"body":body_off}));
     let seq = 1;
-    let request = json!({"name":"folder.browse","arguments":{}});
+    let request = json!({"method":"folder.browse","params":{}});
     let header = json!({"type":"call","effect":{"incarnation":INC_B,"seq":seq},
         "module":"prefrontal","surface":"management","mutating":false,"deadline_ms":30_000});
     let frame = encode_frame(
