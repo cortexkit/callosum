@@ -81,6 +81,7 @@ fn automatic_share_class_ceilings_override_declarations_but_not_other_shares() {
         ("claustrum", "vault"),
         ("ckbus", "hub"),
         ("entorhinal", "hub-move"),
+        ("prefrontal", "alfonso-coordination"),
     ] {
         let share = Share {
             id: id.into(),
@@ -92,6 +93,7 @@ fn automatic_share_class_ceilings_override_declarations_but_not_other_shares() {
         assert!(share.allows_class(module, "computer"));
         assert!(!share.allows_class(module, "phone"));
         assert!(!share.allows_class(module, "sim"));
+        assert!(!share.allows_class(module, "app"));
         assert_eq!(
             share.effective_peer_classes(module),
             BTreeSet::from(["computer".into()])

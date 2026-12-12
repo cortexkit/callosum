@@ -77,7 +77,7 @@ fn consent_key_migration_preserves_schema_and_accepts_both_lengths() {
     }
     let rollback = sqlite.migrate("fed", &MIGRATIONS[..=legacy]).unwrap();
     assert!(rollback.store_ahead());
-    assert_eq!((rollback.recorded, rollback.chain_max), (94, 93));
+    assert_eq!((rollback.recorded, rollback.chain_max), (95, 93));
     drop(sqlite);
     std::fs::remove_dir_all(dir).unwrap();
 }

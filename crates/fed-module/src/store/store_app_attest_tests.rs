@@ -71,6 +71,7 @@ fn migration_app_attest_defaults_constraints_and_legacy_export() {
              DROP TABLE fed_enrollment_seal_intent;
              DROP TABLE fed_enrollment_previous_seal;
              DELETE FROM fed_migration_markers WHERE name = 'peer_sharing_hub_move_default_v1';
+             DELETE FROM fed_migration_markers WHERE name = 'peer_sharing_alfonso_coordination_default_v1';
              DELETE FROM sqlite_sequence WHERE name = 'cpair_windows';
              DELETE FROM cortexkit_schema_version WHERE namespace = 'fed' AND version > 52;"
         )?;

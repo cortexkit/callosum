@@ -9,6 +9,8 @@ pub const OPERATION: &str = "callosum.sharing_set";
 pub const ROLE: &str = "peer-sharing/v1";
 pub(crate) const HUB_MOVE_SHARE: (&str, &str) = ("entorhinal", "hub-move");
 pub(crate) const HUB_MOVE_SHARING_SCHEMA: u32 = 77;
+pub(crate) const ALFONSO_COORDINATION_SHARE: (&str, &str) = ("prefrontal", "alfonso-coordination");
+pub(crate) const ALFONSO_COORDINATION_SHARING_SCHEMA: u32 = 95;
 
 pub enum AutomaticOperations {
     AllDeclared,
@@ -44,6 +46,17 @@ pub const AUTOMATIC_SHARES: &[AutomaticShare] = &[
         operations: AutomaticOperations::Fixed(&["hub.move_status"]),
         introduced_schema: HUB_MOVE_SHARING_SCHEMA,
         rollout_marker: "peer_sharing_hub_move_default_v1",
+    },
+    AutomaticShare {
+        module: ALFONSO_COORDINATION_SHARE.0,
+        share: ALFONSO_COORDINATION_SHARE.1,
+        operations: AutomaticOperations::Fixed(&[
+            "fleet.board_item",
+            "fleet.waits_on",
+            "fleet.workspace_read",
+        ]),
+        introduced_schema: ALFONSO_COORDINATION_SHARING_SCHEMA,
+        rollout_marker: "peer_sharing_alfonso_coordination_default_v1",
     },
 ];
 

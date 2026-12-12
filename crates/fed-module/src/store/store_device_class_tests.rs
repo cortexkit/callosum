@@ -1,6 +1,95 @@
 use super::*;
 
 #[test]
+fn alfonso_coordination_migration_enables_verified_computers_once_and_preserves_off() {
+    use crate::sharing::Approval;
+
+    let dir = temp_dir("alfonso-coordination-upgrade");
+    let legacy = store_at_schema(&dir, 94);
+    let [computer, org, off, pending, phone, sim, app, later] =
+        std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+    let insert = |conn: &rusqlite::Connection, peer: PublicKey, class, provenance| {
+        conn.execute(
+            "INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch, device_class)
+             VALUES (?1, ?2, 1, '0', ?3)",
+            rusqlite::params![peer.to_hex(), provenance, class],
+        )
+    };
+    legacy.with_conn(|conn| {
+        for (peer, class, provenance) in [
+            (computer, "computer", "local_verified"),
+            (org, "computer", "org_member"),
+            (off, "computer", "local_verified"),
+            (pending, "computer", "local_pending"),
+            (phone, "phone", "local_verified"),
+            (sim, "sim", "local_verified"),
+            (app, "app", "local_verified"),
+        ] {
+            insert(conn, peer, class, provenance)?;
+        }
+        conn.execute(
+            "INSERT INTO peer_sharing (peer_pubkey_hex, module, share, approved_operations, approved_digest, approval_kind)
+             VALUES (?1, 'prefrontal', 'alfonso-coordination', '[]', '', 'off')",
+            [off.to_hex()],
+        )?;
+        Ok(())
+    }).unwrap();
+    drop(legacy);
+
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    let key = ("prefrontal".into(), "alfonso-coordination".into());
+    let expected = Approval::Snapshot(BTreeSet::from([
+        "fleet.board_item".into(),
+        "fleet.waits_on".into(),
+        "fleet.workspace_read".into(),
+    ]));
+    for peer in [computer, org] {
+        assert_eq!(
+            store.sharing_approvals(peer).unwrap().get(&key),
+            Some(&expected)
+        );
+    }
+    assert_eq!(
+        store.sharing_approvals(off).unwrap().get(&key),
+        Some(&Approval::Off)
+    );
+    for peer in [pending, phone, sim, app] {
+        assert!(!store.sharing_approvals(peer).unwrap().contains_key(&key));
+    }
+    assert!(store
+        .sharing_set(computer, "prefrontal", "alfonso-coordination", None)
+        .unwrap());
+    store
+        .store
+        .with_conn(|conn| {
+            insert(conn, later, "computer", "local_verified")?;
+            conn.execute_batch(
+                MIGRATIONS
+                    .iter()
+                    .find(|migration| migration.version == 95)
+                    .unwrap()
+                    .statements,
+            )
+        })
+        .unwrap();
+    drop(store);
+
+    let reopened = FedStore::open(&descriptor(&dir)).unwrap();
+    for peer in [computer, off] {
+        assert_eq!(
+            reopened.sharing_approvals(peer).unwrap().get(&key),
+            Some(&Approval::Off)
+        );
+    }
+    assert!(!reopened
+        .sharing_approvals(later)
+        .unwrap()
+        .contains_key(&key));
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn hub_move_status_backfill_runs_once_for_verified_computers_and_preserves_off() {
     use crate::sharing::Approval;
 
@@ -159,11 +248,11 @@ fn hub_default_backfill_runs_once_and_only_for_verified_computers() {
 }
 
 #[test]
-fn hub_default_legacy_pair_and_repair_but_not_phone_sim_or_reclass() {
+fn automatic_shares_legacy_pair_and_repair_but_not_phone_sim_app_or_reclass() {
     let dir = temp_dir("hub-default-legacy-pair");
     drop(FedStore::open(&descriptor(&dir)).unwrap());
     let path = dir.join("store.db");
-    let [computer, phone, sim, unknown] =
+    let [computer, phone, sim, app, unknown] =
         std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
     let pair = |peer, class| {
         rdv_cli_begin_pairing_ceremony(&path, peer, now_unix_ms() + 30_000).unwrap();
@@ -172,7 +261,12 @@ fn hub_default_legacy_pair_and_repair_but_not_phone_sim_or_reclass() {
             RdvPairingConfirmationOutcome::Granted
         );
     };
-    for (peer, class) in [(computer, "computer"), (phone, "phone"), (sim, "sim")] {
+    for (peer, class) in [
+        (computer, "computer"),
+        (phone, "phone"),
+        (sim, "sim"),
+        (app, "app"),
+    ] {
         pair(peer, class);
     }
     rdv_cli_begin_pairing_ceremony(&path, unknown, now_unix_ms() + 30_000).unwrap();
@@ -187,7 +281,7 @@ fn hub_default_legacy_pair_and_repair_but_not_phone_sim_or_reclass() {
         "ckbus.hub_status".into(),
     ]));
     assert_eq!(store.sharing_approvals(computer).unwrap()[&hub], expected);
-    for peer in [phone, sim, unknown] {
+    for peer in [phone, sim, app, unknown] {
         assert!(store.sharing_approvals(peer).unwrap().is_empty());
     }
     let row = store.roster_entry(unknown).unwrap().unwrap();

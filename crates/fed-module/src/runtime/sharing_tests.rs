@@ -347,6 +347,94 @@ async fn hub_move_status_stays_inert_and_unadvertised_until_declared() {
 }
 
 #[tokio::test]
+async fn alfonso_coordination_is_dormant_and_only_grants_declared_approved_queries() {
+    let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+    let peer = harness.peer_public;
+    let f = setup(peer);
+    let [board, waits, workspace, extra] = [
+        "fleet.board_item",
+        "fleet.waits_on",
+        "fleet.workspace_read",
+        "fleet.extra_query",
+    ];
+    let operations = [board, waits, workspace, extra];
+    let prefrontal = |declaration| {
+        use subc_protocol::manifest::{ManagementOperationKind, ProviderRole};
+
+        let mut entry = entry("prefrontal", &operations, declaration, true);
+        let ProviderRole::ManagementSurface { operations, .. } = &mut entry.roles[0] else {
+            panic!("expected a management surface");
+        };
+        for operation in operations {
+            operation.kind = ManagementOperationKind::Query;
+        }
+        entry
+    };
+    install(&f, &[prefrontal(None)]);
+    pair_automatic(&f, peer, "computer");
+    let catalog_client = CatalogClient::new(&harness.root.join("missing-connection.json"));
+    let (session, _, _, _) =
+        harness.peer_session_with_catalog_and_exposure(None, None, &[], catalog_client);
+    harness
+        .admission
+        .lock_state()
+        .roster_entry
+        .as_mut()
+        .unwrap()
+        .device_class = Some(DeviceClass::Computer);
+    f.shared
+        .sharing
+        .register(&f.shared.store, peer, &harness.admission)
+        .unwrap();
+    let allowed = |op| {
+        harness
+            .admission
+            .final_start(
+                session.peer(),
+                CallSurfaceKind::Management,
+                "prefrontal",
+                op,
+                &harness.admission.authority_snapshot(),
+            )
+            .is_some()
+    };
+    assert!(operations.iter().all(|op| !allowed(op)));
+    assert!(!harness
+        .admission
+        .authority_snapshot()
+        .module_unavailable("prefrontal"));
+    assert_eq!(
+        f.runtime.devices_read().unwrap()["devices"][0]["shares"],
+        serde_json::json!([])
+    );
+
+    let declare = |live: &[&str]| {
+        install(
+            &f,
+            &[prefrontal(Some(serde_json::json!({"shares":[{
+                "id":"alfonso-coordination", "label":"Read Alfonso coordination",
+                "operations":live, "peer_classes":["computer"]
+            }]})))],
+        );
+    };
+    declare(&[board, waits]);
+    assert!(allowed(board));
+    assert!(allowed(waits));
+    assert!(!allowed(workspace));
+    assert!(!allowed(extra));
+    assert_eq!(share(&f)["enabled"], true);
+    assert_eq!(share(&f)["needs_review"], false);
+
+    declare(&[waits, workspace, extra]);
+    assert!(!allowed(board));
+    assert!(allowed(waits));
+    assert!(allowed(workspace));
+    assert!(!allowed(extra));
+    assert_eq!(share(&f)["needs_review"], true);
+    harness.cleanup();
+}
+
+#[tokio::test]
 async fn hub_move_status_extends_enabled_hub_snapshot_without_review() {
     let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
     let peer = harness.peer_public;

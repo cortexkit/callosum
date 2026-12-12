@@ -549,7 +549,7 @@ async fn devices_pairing_fields_preserve_shares_and_tunnel_time() {
 }
 
 #[test]
-fn hub_move_status_cpair_enables_all_automatic_shares() {
+fn cpair_enables_alfonso_coordination_and_the_other_automatic_shares() {
     let source = Fixture::new();
     synced_registry(&source);
     let peer = available();
@@ -572,13 +572,21 @@ fn hub_move_status_cpair_enables_all_automatic_shares() {
             (
                 ("entorhinal".into(), "hub-move".into()),
                 sharing::Approval::Snapshot(BTreeSet::from(["hub.move_status".into()]))
+            ),
+            (
+                ("prefrontal".into(), "alfonso-coordination".into()),
+                sharing::Approval::Snapshot(BTreeSet::from([
+                    "fleet.board_item".into(),
+                    "fleet.waits_on".into(),
+                    "fleet.workspace_read".into(),
+                ]))
             )
         ])
     );
 }
 
 #[test]
-fn hub_move_status_cpair_reenables_switches_after_operator_switch_off() {
+fn cpair_reenables_alfonso_coordination_and_other_fixed_shares_after_off() {
     let source = Fixture::new();
     synced_registry(&source);
     let peer = available();
@@ -590,6 +598,11 @@ fn hub_move_status_cpair_reenables_switches_after_operator_switch_off() {
             &["ckbus.hub_leaf_issue", "ckbus.hub_status"][..],
         ),
         ("entorhinal", "hub-move", &["hub.move_status"][..]),
+        (
+            "prefrontal",
+            "alfonso-coordination",
+            &["fleet.board_item", "fleet.waits_on", "fleet.workspace_read"][..],
+        ),
     ];
     let before = source.store.sharing_approvals(peer).unwrap();
     for (module, share, _) in switches {

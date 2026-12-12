@@ -1900,4 +1900,21 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             ALTER TABLE consent_keys_new RENAME TO consent_keys;
         ",
     },
+    Migration {
+        version: crate::sharing::ALFONSO_COORDINATION_SHARING_SCHEMA,
+        statements: "
+            -- Grant the paired-computer default once without overriding any switch choice.
+            INSERT OR IGNORE INTO peer_sharing
+                (peer_pubkey_hex, module, share, approved_operations, approved_digest, approval_kind)
+                SELECT peer_pubkey_hex, 'prefrontal', 'alfonso-coordination',
+                    '[\"fleet.board_item\",\"fleet.waits_on\",\"fleet.workspace_read\"]',
+                    'afe483030b49ce28975e5eb2c8a1cf7deff6c6e62d790883d8d17ec2f89cffb5', 'snapshot'
+                FROM roster WHERE device_class = 'computer' AND provenance NOT IN (
+                    'local_pending', 'local_revoked', 'org_suspended', 'org_dissolved', 'org_tombstoned')
+                AND NOT EXISTS (SELECT 1 FROM fed_migration_markers
+                    WHERE name = 'peer_sharing_alfonso_coordination_default_v1');
+            INSERT OR IGNORE INTO fed_migration_markers (name, applied_ms)
+                VALUES ('peer_sharing_alfonso_coordination_default_v1', 0);
+        ",
+    },
 ];

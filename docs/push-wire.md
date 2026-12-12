@@ -1526,9 +1526,9 @@ whose `expose_profile` names it.
 ### Named sharing switches: `callosum.sharing_set` and `peer-sharing/v1`
 
 Pairing or re-pairing a computer turns on the automatic shares `claustrum/vault`,
-`ckbus/hub` and `entorhinal/hub-move` in the same store transaction as its
-verified roster grant. Pairing already carries the operator's approval, so
-these defaults need no separate operator confirmation on the computer. Phone,
+`ckbus/hub`, `entorhinal/hub-move` and `prefrontal/alfonso-coordination` in the
+same store transaction as its verified roster grant. Pairing already carries the
+operator's approval, so these defaults need no separate confirmation. Phone,
 simulator, desktop-app and unknown-class pairing do not enable them, nor does a
 later class edit. No other sharing switch is enabled by pairing. The operator,
 through the `ck` command or the desktop app (the daemon's direct caller), can
@@ -1612,16 +1612,23 @@ The fixed automatic set for `ckbus/hub` is `ckbus.hub_leaf_issue`, which issues 
 leaf credential for this computer's hub, and the read-only `ckbus.hub_status`.
 The fixed automatic set for `entorhinal/hub-move` is just the read-only
 `hub.move_status`. These reads let a paired computer check hub move progress.
+The fixed automatic set for `prefrontal/alfonso-coordination` is the read-only
+`fleet.board_item`, `fleet.waits_on` and `fleet.workspace_read`. They let Alfonso
+on a paired computer read board items, waits and workspace information to
+coordinate work without changing it.
 The switches appear with their modules' `peer-sharing/v1` labels. An undeclared
-switch is not listed, and an undeclared
-operation is neither advertised nor callable through these shares.
+switch is not listed. Until Prefrontal publishes its declaration the approval
+stays dormant without an error. Operations in the fixed set become effective
+when declared and stop when removed; undeclared operations are neither
+advertised nor callable through these shares.
 
 An enabled fixed share approves its current fixed set, including a newly added
 fixed operation such as `ckbus.hub_status`, without separate review. Other added
 operations are held with `needs_review` until the operator confirms re-approval
 through `callosum.sharing_set`. Such confirmation adds the live operation set to
 the fixed approval. Migration 71 enables `ckbus/hub` once for already-paired
-verified computers; migration 77 does the same for `entorhinal/hub-move`.
+verified computers; migrations 77 and 95 do the same for `entorhinal/hub-move`
+and `prefrontal/alfonso-coordination`, respectively.
 Trust imports from before each rollout apply its one-time default. Rollout
 markers and explicit off rows travel with trust exports. An explicit off
 survives upgrades and restarts; re-pairing turns the switch back on.

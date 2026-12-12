@@ -136,6 +136,75 @@ fn paired_device_configuration_trust_round_trip_and_cli_commit() {
 }
 
 #[test]
+fn alfonso_coordination_trust_restore_applies_legacy_default_and_keeps_off() {
+    use crate::sharing::Approval;
+
+    let source = temp_dir("alfonso-coordination-legacy-trust");
+    let legacy = store_at_schema(&source, 94);
+    let [computer, off, app] = std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+    legacy.with_conn(|conn| {
+        for (peer, class) in [(computer, "computer"), (off, "computer"), (app, "app")] {
+            conn.execute(
+                "INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch, device_class)
+                 VALUES (?1, 'local_verified', 1, '0', ?2)",
+                rusqlite::params![peer.to_hex(), class],
+            )?;
+        }
+        conn.execute(
+            "INSERT INTO peer_sharing (peer_pubkey_hex, module, share, approved_operations, approved_digest, approval_kind)
+             VALUES (?1, 'prefrontal', 'alfonso-coordination', '[]', '', 'off')",
+            [off.to_hex()],
+        )?;
+        Ok(())
+    }).unwrap();
+    drop(legacy);
+
+    let key = ("prefrontal".into(), "alfonso-coordination".into());
+    let expected = Approval::Snapshot(BTreeSet::from([
+        "fleet.board_item".into(),
+        "fleet.waits_on".into(),
+        "fleet.workspace_read".into(),
+    ]));
+    let assert_restored = |root: &Path| {
+        let restored = FedStore::open(&descriptor(root)).unwrap();
+        assert_eq!(
+            restored.sharing_approvals(computer).unwrap().get(&key),
+            Some(&expected)
+        );
+        assert_eq!(
+            restored.sharing_approvals(off).unwrap().get(&key),
+            Some(&Approval::Off)
+        );
+        assert!(!restored.sharing_approvals(app).unwrap().contains_key(&key));
+    };
+
+    let artifact = export_trust_document(&source.join("store.db")).unwrap();
+    let target = temp_dir("alfonso-coordination-legacy-import");
+    import_trust_document(&artifact.bytes, &target, None).unwrap();
+    assert_restored(&target);
+
+    let artifact = export_trust_document(&target.join("store.db")).unwrap();
+    let document: TrustDocument = serde_json::from_slice(&artifact.bytes).unwrap();
+    assert!(document.tables["fed_migration_markers"].iter().any(|row| {
+        row.get("name")
+            == Some(&TrustSqlValue::Text(
+                "peer_sharing_alfonso_coordination_default_v1".into(),
+            ))
+    }));
+    let roundtrip = temp_dir("alfonso-coordination-trust-roundtrip");
+    import_trust_document(&artifact.bytes, &roundtrip, None).unwrap();
+    assert_restored(&roundtrip);
+
+    let backup = temp_dir("alfonso-coordination-backup-restore");
+    std::fs::copy(target.join("store.db"), backup.join("store.db")).unwrap();
+    assert_restored(&backup);
+
+    for dir in [source, target, roundtrip, backup] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
 fn hub_default_pre71_trust_import_and_current_opt_out_roundtrip() {
     let source = temp_dir("hub-default-old-trust");
     let store = FedStore::open(&descriptor(&source)).unwrap();
