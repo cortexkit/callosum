@@ -1995,7 +1995,7 @@ impl ModuleHandler for FedModuleHandler {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .clone();
-                devices_read::handle_identity_read(keypair.as_deref(), Some(store.as_ref()))
+                devices_read::handle_identity_read(keypair.as_deref(), Some(store)).await
             }
             ACCOUNT_READ_OPERATION => {
                 let path = self
