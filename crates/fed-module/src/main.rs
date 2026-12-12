@@ -1995,7 +1995,7 @@ impl ModuleHandler for FedModuleHandler {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .clone();
-                handle_local_identity_read(keypair.as_deref())
+                devices_read::handle_identity_read(keypair.as_deref(), Some(store.as_ref()))
             }
             ACCOUNT_READ_OPERATION => {
                 let path = self
@@ -2810,30 +2810,6 @@ impl PushDeviceReader {
         validate_push_device_reply(&body)?;
         Ok(body)
     }
-}
-
-fn handle_local_identity_read(keypair: Option<&DeviceKeypair>) -> HandlerOutcome {
-    let Some(keypair) = keypair else {
-        return HandlerOutcome::Error {
-            code: "fed_not_ready".to_string(),
-            message: "device identity is not available".to_string(),
-        };
-    };
-    let Some(ed25519_pubkey_hex) = keypair.cloud_signing_public_hex() else {
-        tracing::error!(target: "callosum", "callosum.identity_read requested without an Ed25519 signing key");
-        return HandlerOutcome::Error {
-            code: "fed_internal".to_string(),
-            message: "device identity signing key is unavailable".to_string(),
-        };
-    };
-    let response = serde_json::json!({
-        "x25519_pubkey_hex": keypair.public().to_hex(),
-        "ed25519_pubkey_hex": ed25519_pubkey_hex,
-        "fingerprint_hex": keypair.public().fingerprint(),
-    });
-    HandlerOutcome::Response(
-        serde_json::to_vec(&response).expect("identity response serialization cannot fail"),
-    )
 }
 
 const EFFECT_STATUS_LOOKUP: &str = "effect status lookup";
@@ -5407,52 +5383,6 @@ mod tests {
         match outcome {
             HandlerOutcome::Error { code, .. } => code,
             other => panic!("expected a handler error, got {other:?}"),
-        }
-    }
-
-    fn test_identity_keypair(root: &Path) -> DeviceKeypair {
-        let path = root.join("device.key");
-        std::fs::create_dir_all(root).unwrap();
-        std::fs::write(
-            &path,
-            br#"{
-  "private_key_hex": "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
-  "public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
-  "ed25519_private_hex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
-}"#,
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        DeviceKeypair::load(&path).unwrap()
-    }
-
-    #[test]
-    fn local_identity_read_returns_exact_public_identity_fields() {
-        let root = temp_dir("identity-read");
-        let keypair = test_identity_keypair(&root);
-        let outcome = handle_local_identity_read(Some(&keypair));
-        let response = response_value(outcome);
-        assert_eq!(
-            response,
-            json!({
-                "x25519_pubkey_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
-                "ed25519_pubkey_hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
-                "fingerprint_hex": "300c9c9603b92a4b39ed3958bf924011",
-            })
-        );
-        assert_eq!(response.as_object().unwrap().len(), 3);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn local_identity_read_without_device_key_is_error() {
-        match handle_local_identity_read(None) {
-            HandlerOutcome::Error { code, .. } => assert_eq!(code, "fed_not_ready"),
-            other => panic!("missing device key must be an execution error: {other:?}"),
         }
     }
 

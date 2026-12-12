@@ -1,4 +1,5 @@
-use crate::{runtime::RendezvousRuntime, DEVICES_READ_OPERATION};
+use crate::{runtime::RendezvousRuntime, store::FedStore, DEVICES_READ_OPERATION};
+use fed_core::identity::DeviceKeypair;
 use serde_json::Value;
 use std::{net::SocketAddr, sync::Arc};
 use subc_client_rs::HandlerOutcome;
@@ -11,6 +12,72 @@ pub fn lan_addrs_from_candidates(
 ) -> Vec<String> {
     let snapshot = updates.borrow().clone();
     snapshot.devices_read_lan_addrs()
+}
+
+/// Serve `callosum.identity_read`: this computer's public identity for any
+/// local caller, plus its account display name when the signed device list
+/// names it.
+///
+/// The name is the same value `callosum.devices_read` serves as
+/// `self.account_name`: the own name from the signed registry, passed through
+/// display filtering, and only when the selected credential's list is this
+/// account's. Both replies read through
+/// [`FedStore::rdv_own_account_display_name`], so they cannot disagree on the
+/// source or the filtering.
+///
+/// The member is additive: an unknown, unlisted, unbound or empty-filtered
+/// name is omitted, never `null`, never an empty string, and never the
+/// fingerprint. A failed registry read warns once and omits the member
+/// rather than failing the reply. The caller rule, the existing members and
+/// the `fed_not_ready` / `fed_internal` behaviour are unchanged.
+pub fn handle_identity_read(
+    keypair: Option<&DeviceKeypair>,
+    store: Option<&FedStore>,
+) -> HandlerOutcome {
+    let Some(keypair) = keypair else {
+        return HandlerOutcome::Error {
+            code: "fed_not_ready".to_string(),
+            message: "device identity is not available".to_string(),
+        };
+    };
+    let Some(ed25519_pubkey_hex) = keypair.cloud_signing_public_hex() else {
+        tracing::error!(target: "callosum", "callosum.identity_read requested without an Ed25519 signing key");
+        return HandlerOutcome::Error {
+            code: "fed_internal".to_string(),
+            message: "device identity signing key is unavailable".to_string(),
+        };
+    };
+    let mut response = serde_json::json!({
+        "x25519_pubkey_hex": keypair.public().to_hex(),
+        "ed25519_pubkey_hex": ed25519_pubkey_hex,
+        "fingerprint_hex": keypair.public().fingerprint(),
+    });
+    if let Some(account_name) = identity_account_name(
+        store.map(|store| store.rdv_own_account_display_name(keypair.public())),
+    ) {
+        response["account_name"] = Value::String(account_name);
+    }
+    HandlerOutcome::Response(
+        serde_json::to_vec(&response).expect("identity response serialization cannot fail"),
+    )
+}
+
+/// Map the registry name read to the optional `account_name` member. No store
+/// or no name yields no member; an empty display form is no name either. A
+/// failed read logs once and yields no member, so a broken registry lookup
+/// cannot fail the identity reply.
+fn identity_account_name(
+    lookup: Option<Result<Option<String>, cortexkit_store::StoreError>>,
+) -> Option<String> {
+    match lookup {
+        Some(Ok(Some(name))) if !name.is_empty() => Some(name),
+        Some(Ok(_)) => None,
+        Some(Err(error)) => {
+            tracing::warn!(target: "callosum", "callosum.identity_read registry name lookup failed: {error}; omitting account_name");
+            None
+        }
+        None => None,
+    }
 }
 
 /// Serve the local operator inventory using the daemon-stamped caller.
@@ -250,6 +317,256 @@ mod tests {
             .qr_select_credential(None, crate::qr_pairing::now_ms())
             .unwrap();
         assert_eq!(read()["account_name"], Value::Null);
+    }
+
+    fn identity_reply(outcome: HandlerOutcome) -> Value {
+        match outcome {
+            HandlerOutcome::Response(bytes) => serde_json::from_slice(&bytes).unwrap(),
+            other => panic!("expected identity reply, got {other:?}"),
+        }
+    }
+
+    /// A fixed identity whose keys never change between runs, so the pinned
+    /// replies below stay byte-identical.
+    fn deterministic_identity_keypair() -> DeviceKeypair {
+        let mut bytes = vec![1u8];
+        bytes.extend_from_slice(&[0xA5u8; 32]);
+        bytes.extend_from_slice(&[0x5Au8; 32]);
+        DeviceKeypair::from_secret_bytes(&bytes).unwrap()
+    }
+
+    fn file_backed_identity_keypair() -> (std::path::PathBuf, DeviceKeypair) {
+        let root = std::env::temp_dir().join(format!("identity-read-{}", uuid::Uuid::new_v4()));
+        let path = root.join("device.key");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            &path,
+            br#"{
+  "private_key_hex": "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
+  "public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+  "ed25519_private_hex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+}"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let keypair = DeviceKeypair::load(&path).unwrap();
+        (root, keypair)
+    }
+
+    #[test]
+    fn identity_read_without_store_returns_exact_public_identity_fields() {
+        let (root, keypair) = file_backed_identity_keypair();
+        let response = identity_reply(handle_identity_read(Some(&keypair), None));
+        assert_eq!(
+            response,
+            json!({
+                "x25519_pubkey_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+                "ed25519_pubkey_hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+                "fingerprint_hex": "300c9c9603b92a4b39ed3958bf924011",
+            })
+        );
+        assert_eq!(response.as_object().unwrap().len(), 3);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn identity_read_without_device_key_is_error() {
+        match handle_identity_read(None, None) {
+            HandlerOutcome::Error { code, .. } => assert_eq!(code, "fed_not_ready"),
+            other => panic!("missing device key must be an execution error: {other:?}"),
+        }
+    }
+
+    fn apply_own_name(
+        store: &FedStore,
+        own: fed_core::identity::PublicKey,
+        name: &str,
+        generation: u64,
+    ) {
+        let binding = store.qr_account_binding().unwrap().unwrap();
+        store
+            .rdv_apply_authoritative_registry_snapshot_with_own_name_bound(
+                &[(own, &[][..], None, None, false)],
+                generation,
+                &[],
+                &[(own, name)],
+                Some(&binding),
+                &[],
+                Some(own),
+                None,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn identity_read_includes_account_name_from_signed_registry() {
+        use crate::runtime::qr_pairing_tests::Fixture;
+        let f = Fixture::new();
+        let keypair = deterministic_identity_keypair();
+        let own = keypair.public();
+        apply_own_name(&f.store, own, "Studio\u{200b} Desk", 2);
+        let response = identity_reply(handle_identity_read(Some(&keypair), Some(&f.store)));
+        assert_eq!(response["account_name"], "Studio Desk");
+        assert_eq!(response.as_object().unwrap().len(), 4);
+        assert_eq!(response["fingerprint_hex"], own.fingerprint());
+    }
+
+    #[test]
+    fn identity_read_omits_account_name_when_unknown() {
+        use crate::runtime::qr_pairing_tests::Fixture;
+        let f = Fixture::new();
+        let keypair = deterministic_identity_keypair();
+        let own = keypair.public();
+        let read = || identity_reply(handle_identity_read(Some(&keypair), Some(&f.store)));
+        // The seeded list names only the phone, so this computer is unlisted.
+        assert!(read().get("account_name").is_none());
+        // A listed name is served.
+        apply_own_name(&f.store, own, "Studio Desk", 2);
+        assert_eq!(read()["account_name"], "Studio Desk");
+        // Without a selected credential the list is not this account's.
+        f.store
+            .qr_select_credential(None, crate::qr_pairing::now_ms())
+            .unwrap();
+        assert!(read().get("account_name").is_none());
+        // Without an account binding there is no list to read.
+        f.store
+            .qr_select_credential(Some(&f.credential), crate::qr_pairing::now_ms())
+            .unwrap();
+        f.clear_account_binding();
+        assert!(read().get("account_name").is_none());
+    }
+
+    #[test]
+    fn identity_read_omits_empty_display_name() {
+        use crate::runtime::qr_pairing_tests::Fixture;
+        let f = Fixture::new();
+        let keypair = deterministic_identity_keypair();
+        // A name of only invisible characters filters to nothing, which is
+        // no name: the reply omits the member instead of sending `""`.
+        apply_own_name(&f.store, keypair.public(), "\u{200b}", 2);
+        let response = identity_reply(handle_identity_read(Some(&keypair), Some(&f.store)));
+        assert!(response.get("account_name").is_none());
+        assert_eq!(response.as_object().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn identity_read_reflects_rename() {
+        use crate::runtime::qr_pairing_tests::Fixture;
+        let f = Fixture::new();
+        let keypair = deterministic_identity_keypair();
+        let own = keypair.public();
+        let read = || identity_reply(handle_identity_read(Some(&keypair), Some(&f.store)));
+        apply_own_name(&f.store, own, "Studio Desk", 2);
+        assert_eq!(read()["account_name"], "Studio Desk");
+        apply_own_name(&f.store, own, "Workshop Desk", 3);
+        assert_eq!(read()["account_name"], "Workshop Desk");
+    }
+
+    /// Run `f` with a subscriber that records every event, and return the log.
+    fn captured_log(f: impl FnOnce()) -> String {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone)]
+        struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for LogBuffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let output = LogBuffer(Arc::new(Mutex::new(Vec::new())));
+        let writer = output.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        let bytes = output.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn identity_account_name_maps_lookup_outcomes_to_an_optional_member() {
+        use cortexkit_store::StoreError;
+        assert_eq!(identity_account_name(None), None);
+        assert_eq!(identity_account_name(Some(Ok(None))), None);
+        assert_eq!(
+            identity_account_name(Some(Ok(Some(String::new())))),
+            None,
+            "an empty display form is no name"
+        );
+        assert_eq!(
+            identity_account_name(Some(Ok(Some("Studio Desk".into())))),
+            Some("Studio Desk".into())
+        );
+        let mut result = Some(String::new());
+        let log = captured_log(|| {
+            result = identity_account_name(Some(Err(StoreError::Backend(
+                "disk image is malformed".into(),
+            ))));
+        });
+        assert_eq!(result, None);
+        assert!(log.contains("WARN"), "{log}");
+        assert!(
+            log.contains("callosum.identity_read registry name lookup failed"),
+            "{log}"
+        );
+        assert!(log.contains("disk image is malformed"), "{log}");
+    }
+
+    fn identity_read_request() -> Value {
+        json!({"method": crate::IDENTITY_READ_OPERATION, "params": {}})
+    }
+
+    fn identity_read_vector_bytes() -> String {
+        use crate::runtime::qr_pairing_tests::Fixture;
+        let keypair = deterministic_identity_keypair();
+        let own = keypair.public();
+        let request = identity_read_request();
+        // A seeded store whose signed list names only the phone: unlisted.
+        let unlisted = Fixture::new();
+        let without = identity_reply(handle_identity_read(Some(&keypair), Some(&unlisted.store)));
+        assert!(without.get("account_name").is_none());
+        // The same account's list naming this computer, then a rename.
+        let listed = Fixture::new();
+        apply_own_name(&listed.store, own, "Studio\u{200b} Desk", 2);
+        let with = identity_reply(handle_identity_read(Some(&keypair), Some(&listed.store)));
+        assert_eq!(with["account_name"], "Studio Desk");
+        apply_own_name(&listed.store, own, "Workshop Desk", 3);
+        let renamed = identity_reply(handle_identity_read(Some(&keypair), Some(&listed.store)));
+        assert_eq!(renamed["account_name"], "Workshop Desk");
+        let value = json!({
+            "cases": [
+                {"name": "with_account_name", "request": request, "reply": with},
+                {"name": "without_account_name", "request": request, "reply": without},
+                {"name": "after_rename", "request": request, "reply": renamed},
+            ]
+        });
+        format!("{}\n", serde_json::to_string_pretty(&value).unwrap())
+    }
+
+    #[test]
+    fn identity_read_vectors_match_production() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/identity-read-v1/cases.json");
+        if let Some(output) = std::env::var_os("IDENTITY_READ_VECTOR_OUTPUT") {
+            let output = std::path::PathBuf::from(output);
+            std::fs::create_dir_all(&output).unwrap();
+            std::fs::write(output.join("cases.json"), identity_read_vector_bytes()).unwrap();
+        } else {
+            assert_eq!(
+                std::fs::read_to_string(path).unwrap(),
+                identity_read_vector_bytes()
+            );
+        }
     }
 }
 
