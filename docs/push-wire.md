@@ -1613,11 +1613,11 @@ leaf credential for this computer's hub, and the read-only `ckbus.hub_status`.
 The fixed automatic set for `entorhinal/hub-move` is just the read-only
 `hub.move_status`. These reads let a paired computer check hub move progress.
 The fixed automatic set for `prefrontal/alfonso-coordination` is the read-only
-`fleet.board_item`, `fleet.waits_on` and `fleet.workspace_read`. They let Alfonso
-on a paired computer read board items, waits and workspace information to
-coordinate work without changing it.
+`fleet.board_item`, `fleet.waits_on` and `fleet.workspace_read`. They let the
+agents (Alfonsos) that prefrontal runs on a paired computer read board items,
+waits and workspace information here, to coordinate work without changing it.
 The switches appear with their modules' `peer-sharing/v1` labels. An undeclared
-switch is not listed. Until Prefrontal publishes its declaration the approval
+switch is not listed. Until prefrontal publishes its declaration the approval
 stays dormant without an error. Operations in the fixed set become effective
 when declared and stop when removed; undeclared operations are neither
 advertised nor callable through these shares.
