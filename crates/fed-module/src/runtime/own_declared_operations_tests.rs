@@ -904,7 +904,7 @@ async fn device_access_folder_browse_session_vectors() {
         None,
         &[ExposeEntry::Tool {
             module: "prefrontal".into(),
-            tool: "folder.list".into(),
+            tool: "list".into(),
         }],
         catalog,
     );
@@ -923,7 +923,7 @@ async fn device_access_folder_browse_session_vectors() {
         1,
         vec![sender_local_module(
             "prefrontal".into(),
-            vec!["folder.list".into()],
+            vec!["list".into()],
             vec!["folder.browse".into()],
         )],
     );
@@ -1018,7 +1018,7 @@ async fn device_access_folder_browse_session_vectors() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|tool| tool["name"] == "folder.list"),
+            .any(|tool| tool["name"] == "list"),
         "the scaffold tool must keep prefrontal exposed: {body_on}"
     );
     cases.push(json!({"case":"catalog_on","generation":generation_on,"body":body_on}));
@@ -1077,7 +1077,7 @@ async fn device_access_folder_browse_session_vectors() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|tool| tool["name"] == "folder.list"),
+            .any(|tool| tool["name"] == "list"),
         "the scaffold tool must survive the switch: {body_off}"
     );
     cases.push(json!({"case":"catalog_off","generation":generation_off,"body":body_off}));
