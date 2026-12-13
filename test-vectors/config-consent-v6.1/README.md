@@ -24,7 +24,7 @@ Cases:
   and the test asserts the new `fleet_since_ms` is strictly later than the
   recorded removal before normalizing it to 400.
 - `desktop_status_no_voucher`: a vouched key with no recorded voucher
-  (`vouched_by` cleared, as after an audit-less backfill). `fleet_records`
+  (`vouched_by` empty). `fleet_records`
   is `false` and `fleet_since_ms` is `null`.
 
 Generate a copy to compare on a writable build output path:

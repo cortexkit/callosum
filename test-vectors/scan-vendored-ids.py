@@ -1654,12 +1654,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-module/src/consent_key_tests.rs",
     },
     "test-vectors/config-consent-v6.1/README.md": {
-        "sha256": "ece02519fa2c147b633853093a72ffd5c7019ad8753950baf19927385e8779fd",
+        "sha256": "8f899614b62ff941e004bf61a71e6b61a82bee4a654ab6f5bdce6d0e384e9efa",
         "source_repo": "callosum (production-generated config-consent-v6.1 vectors)",
         "source_path": "test-vectors/config-consent-v6.1/README.md",
     },
     "test-vectors/config-consent-v6.1/SHA256SUMS": {
-        "sha256": "9a77cbd5684d8ecc5e8463a8ad18efb3952b6a3a551d7e159094f360c88d460d",
+        "sha256": "a3d9efe2dbec6cc42680cb75abed2bc27e5c0eb9e0dd694ff64c210e4a097785",
         "source_repo": "callosum (production-generated config-consent-v6.1 vectors)",
         "source_path": "crates/fed-module/src/consent_key_tests.rs",
     },
@@ -1774,12 +1774,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-module/src/runtime/phone_consent_key_tests.rs:desktop_approver_remove_vectors_match_production",
     },
     "test-vectors/desktop-approver-v2.3/README.md": {
-        "sha256": "aebe56a7fb6fb3f4dfffe6600d77ec47879e3d90dd3917751343d66fb74f10e7",
+        "sha256": "3e7fa438ef5841d38e2d4a3f1d76418de39313a0bb2096a79733533155da5786",
         "source_repo": "callosum (desktop-approver-v2.3 vectors)",
         "source_path": "test-vectors/desktop-approver-v2.3/README.md",
     },
     "test-vectors/desktop-approver-v2.3/SHA256SUMS": {
-        "sha256": "ec51922c5402c841232cf26826fa312049201ff1e3ff094d2d7a0eabe68b6251",
+        "sha256": "ac709aaae79e7ef2e28ddde4bb87bacb10c9ea0ced57ebdfc9521ea284c18fd9",
         "source_repo": "callosum (desktop-approver-v2.3 vectors)",
         "source_path": "crates/fed-module/src/runtime/remote_pair/desktop_approver_revouch_tests.rs:desktop_approver_revouch_vectors_match_production",
     },

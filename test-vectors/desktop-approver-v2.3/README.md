@@ -27,8 +27,9 @@ New `revouch` group:
   mints the token at random, so the test normalizes it to 32 zeros in the
   published sample after verifying its shape.
 
-All identities and keys are synthetic. Pairing ids use the fixed
-`0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0` incarnation, the typed `confirm` is
+All identities and keys are synthetic. Pairing ids use the fixed store id
+`0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0` (the confirming computer's store, as
+in `pairing_id`), the typed `confirm` is
 published as 32 zeros after the test verifies the real token is 32 hex chars,
 and the vouch `request_id` values are fixed for the sample.
 
