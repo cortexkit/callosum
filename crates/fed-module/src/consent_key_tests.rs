@@ -578,3 +578,239 @@ fn only_the_fixed_list_skips_exposure_in_the_forwarder() {
     );
     assert_eq!(production.matches("batch_offer").count(), 14);
 }
+#[tokio::test]
+async fn desktop_app_status_vectors_match_production() {
+    let fixture = Fixture::new("desktop-vectors");
+    let notices = Notices::default();
+    let mut cases = Vec::new();
+    for (name, request) in [
+        ("status_none", status()),
+        ("register", register(&public_key(0x5a))),
+        ("register_same_key", register(&public_key(0x5a))),
+        ("status_registered", status()),
+        ("register_replacement", register(&public_key(0x33))),
+    ] {
+        let (ok, mut reply) = fixture.call(request.clone(), &notices).await;
+        assert!(ok, "{name}: {reply}");
+        assert_eq!(reply["pairing_id"], json!(format!("{INCARNATION}:1")));
+        if name == "status_registered" {
+            normalize_fleet_time(&mut reply, 100);
+        }
+        cases.push(json!({"name": name, "request": request, "reply": reply}));
+    }
+    fixture.pair();
+    for (name, request, state) in [
+        ("status_after_repair", status(), "none"),
+        (
+            "register_after_repair",
+            register(&public_key(0x5a)),
+            "registered",
+        ),
+        ("status_reregistered", status(), "registered"),
+    ] {
+        let (ok, mut reply) = fixture.call(request.clone(), &notices).await;
+        assert!(ok, "{name}: {reply}");
+        assert_eq!(reply["state"], json!(state));
+        assert_eq!(reply["pairing_id"], json!(format!("{INCARNATION}:2")));
+        assert_eq!(reply.get("fingerprint").is_none(), state == "none");
+        if name == "status_reregistered" {
+            normalize_fleet_time(&mut reply, 200);
+        }
+        cases.push(json!({"name": name, "request": request, "reply": reply}));
+    }
+    let app = PublicKey::from_hex(&"03".repeat(32)).unwrap();
+    let voucher_first = PublicKey::from_hex(&"04".repeat(32)).unwrap();
+    let voucher_second = PublicKey::from_hex(&"05".repeat(32)).unwrap();
+    let path = fixture.root.join("store.db");
+    for (peer, class) in [
+        (app, "app"),
+        (voucher_first, "computer"),
+        (voucher_second, "computer"),
+    ] {
+        rdv_cli_begin_pairing_ceremony_for_machine(&path, peer, i64::MAX as u64, None).unwrap();
+        assert_eq!(
+            rdv_cli_confirm_pairing_ceremony_for_device(&path, peer, None, class).unwrap(),
+            RdvPairingConfirmationOutcome::Granted
+        );
+    }
+    for voucher in [voucher_first, voucher_second] {
+        let (generation, expected) = fixture
+            .store
+            .remote_pair_permission(voucher)
+            .unwrap()
+            .unwrap();
+        assert!(fixture
+            .store
+            .remote_pair_permission_set(
+                voucher,
+                generation,
+                expected,
+                crate::store::RemotePairPermission {
+                    phone: false,
+                    app: true,
+                },
+            )
+            .unwrap());
+    }
+    let approval_bytes = public_key(0x77);
+    let approval_key = crate::approval_public_key::ApprovalKey::parse(&approval_bytes).unwrap();
+    let fingerprint = key_fingerprint(&approval_bytes);
+    let app_counter = || {
+        fixture
+            .store
+            .roster_ceremony_counter(app)
+            .unwrap()
+            .and_then(|counter| counter.try_into().ok())
+            .unwrap()
+    };
+    let app_status = |fixture: &Fixture, notices: &Notices| async move {
+        let outcome = fixture
+            .keys
+            .serve(
+                app,
+                Some(app_counter()),
+                "Alfonso Desktop",
+                &serde_json::to_vec(&status()).unwrap(),
+                notices,
+                None,
+            )
+            .await;
+        match outcome {
+            DispatchOutcome::Response { body, .. } => {
+                (true, serde_json::from_slice::<Value>(&body).unwrap())
+            }
+            DispatchOutcome::ModuleError(body) => {
+                (false, serde_json::from_slice::<Value>(&body).unwrap())
+            }
+            other => panic!("unexpected app status outcome {other:?}"),
+        }
+    };
+    let app_pairing = format!("{INCARNATION}:1");
+    let mut desktop = Vec::new();
+    let (ok, reply) = app_status(&fixture, &notices).await;
+    assert!(ok, "desktop_status_none: {reply}");
+    assert_eq!(reply["state"], json!("none"));
+    assert_eq!(reply["pairing_id"], json!(app_pairing));
+    assert_eq!(reply["device_fingerprint"], json!(app.fingerprint()));
+    assert!(reply.get("source").is_none());
+    desktop.push(json!({"name": "desktop_status_none", "request": status(), "reply": reply}));
+    let (generation, _) = fixture
+        .store
+        .remote_pair_permission(voucher_first)
+        .unwrap()
+        .unwrap();
+    assert!(fixture
+        .store
+        .approval_key_vouch(
+            voucher_first,
+            generation,
+            [1; 16],
+            *app.as_bytes(),
+            Some(&approval_key),
+            || true,
+        )
+        .unwrap()
+        .is_some());
+    let (ok, mut reply) = app_status(&fixture, &notices).await;
+    assert!(ok, "desktop_status_vouched: {reply}");
+    assert_eq!(reply["state"], json!("registered"));
+    assert_eq!(reply["fingerprint"], json!(fingerprint));
+    assert!(reply.get("source").is_none());
+    normalize_fleet_time(&mut reply, 300);
+    assert_eq!(reply["pairing_id"], json!(app_pairing));
+    desktop.push(json!({"name": "desktop_status_vouched", "request": status(), "reply": reply}));
+    let (generation, expected) = fixture
+        .store
+        .remote_pair_permission(voucher_first)
+        .unwrap()
+        .unwrap();
+    assert!(fixture
+        .store
+        .remote_pair_permission_set(
+            voucher_first,
+            generation,
+            expected,
+            crate::store::RemotePairPermission {
+                phone: false,
+                app: false,
+            },
+        )
+        .unwrap());
+    let removed = fixture
+        .store
+        .approval_key_removed_after(&fingerprint)
+        .unwrap()
+        .unwrap();
+    let (ok, reply) = app_status(&fixture, &notices).await;
+    assert!(ok, "desktop_status_unvouched: {reply}");
+    assert_eq!(reply["state"], json!("registered"));
+    assert_eq!(reply["fingerprint"], json!(fingerprint));
+    assert_eq!(reply["fleet_records"], json!(false));
+    assert_eq!(reply["fleet_since_ms"], Value::Null);
+    assert!(reply.get("source").is_none());
+    desktop.push(json!({"name": "desktop_status_unvouched", "request": status(), "reply": reply}));
+    let (generation, _) = fixture
+        .store
+        .remote_pair_permission(voucher_second)
+        .unwrap()
+        .unwrap();
+    assert!(fixture
+        .store
+        .approval_key_vouch(
+            voucher_second,
+            generation,
+            [2; 16],
+            *app.as_bytes(),
+            Some(&approval_key),
+            || true,
+        )
+        .unwrap()
+        .is_some());
+    let (ok, mut reply) = app_status(&fixture, &notices).await;
+    assert!(ok, "desktop_status_revouched: {reply}");
+    assert_eq!(reply["state"], json!("registered"));
+    assert_eq!(reply["fingerprint"], json!(fingerprint));
+    assert_eq!(reply["fleet_records"], json!(true));
+    let restarted = reply["fleet_since_ms"].as_u64().unwrap();
+    assert!(
+        restarted > removed,
+        "revouch restarts after the recorded removal"
+    );
+    reply["fleet_since_ms"] = json!(400);
+    assert!(reply.get("source").is_none());
+    desktop.push(json!({"name": "desktop_status_revouched", "request": status(), "reply": reply}));
+    {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute(
+            "UPDATE consent_keys SET vouched_by = NULL WHERE peer_pubkey_hex = ?1",
+            [app.to_hex()],
+        )
+        .unwrap();
+    }
+    let (ok, reply) = app_status(&fixture, &notices).await;
+    assert!(ok, "desktop_status_no_voucher: {reply}");
+    assert_eq!(reply["state"], json!("registered"));
+    assert_eq!(reply["fingerprint"], json!(fingerprint));
+    assert_eq!(reply["fleet_records"], json!(false));
+    assert_eq!(reply["fleet_since_ms"], Value::Null);
+    assert!(reply.get("source").is_none());
+    desktop.push(json!({"name": "desktop_status_no_voucher", "request": status(), "reply": reply}));
+    cases.extend(desktop);
+    let generated = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&json!({
+            "version": 6.1,
+            "computer": COMPUTER_HEX,
+            "phone_static_key_hex": fixture.phone.to_hex(),
+            "cases": cases,
+        }))
+        .unwrap()
+    );
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/config-consent-v6.1/key-operations.json");
+    if let Some(output) = std::env::var_os("WRITE_CONSENT_KEY_V61_VECTORS") {
+        std::fs::write(output, generated).unwrap();
+    } else {
+        assert_eq!(std::fs::read(path).unwrap(), generated.as_bytes());
+    }
+}

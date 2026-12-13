@@ -280,3 +280,217 @@ async fn local_approval_key_decline_or_route_end_does_not_replace_a_key() {
         assert_eq!(row.registered_ms, 10);
     }
 }
+#[tokio::test]
+async fn local_approval_key_confirmation_vectors_match_production() {
+    let fixture = Fixture::new();
+    let register_new = registration(&p256());
+    let replace = registration(crate::approval_public_key::fixture::SPKI);
+    let read = request(STATUS, json!({}));
+    let remove = request(REMOVE, json!({}));
+    let p256 =
+        json!({"registered":true,"registered_at_ms":100,"fingerprint":key_fingerprint(&p256())});
+    let rsa = json!({"registered":true,"registered_at_ms":300,"fingerprint":crate::approval_public_key::fixture::FINGERPRINT});
+    let mut cases = Vec::new();
+    for (name, value, time, prompt, expected) in [
+        ("register", &register_new, 100, Some("Let Alfonso Desktop use this key to approve requests from this computer?"), p256.clone()),
+        ("register_same", &register_new, 200, None, p256),
+        ("replace", &replace, 300, Some("Replace the approval key Alfonso Desktop uses to approve requests from this computer?"), rsa.clone()),
+        ("status", &read, 400, None, rsa),
+        ("remove", &remove, 500, None, json!({"removed":true})),
+        ("remove_absent", &remove, 600, None, json!({"removed":false})),
+        ("status_absent", &read, 700, None, json!({"registered":false})),
+    ] {
+        let reply = call(&fixture.store, Some(tokio_util::sync::CancellationToken::new()), value, time, prompt).await;
+        let subc_client_rs::HandlerOutcome::Response(bytes) = reply else { panic!("{name}: {reply:?}") };
+        assert_eq!(bytes, serde_json::to_vec(&expected).unwrap());
+        cases.push(json!({"name":name,"caller":"trusted desktop route","request":value,"prompt":prompt,"reply":serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()}));
+    }
+    let outcome = call(&fixture.store, None, &register_new, 800, None).await;
+    let subc_client_rs::HandlerOutcome::Error { code, message } = outcome else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(code, "fed_operator_app_only");
+    cases.push(json!({"name":"unstamped_direct","caller":"direct without desktop stamp","request":register_new,"reply":{"code":code,"message":message}}));
+    let fixed_confirm = "00".repeat(16);
+    let summary = "Let Alfonso Desktop use this key to approve requests from this computer?";
+    let challenge_request = registration(&p256());
+    let challenge = serve(
+        std::sync::Arc::clone(&fixture.store),
+        Some(tokio_util::sync::CancellationToken::new()),
+        (11, 5),
+        tokio_util::sync::CancellationToken::new(),
+        &challenge_request,
+        |_| {
+            std::future::ready(Err(
+                subc_client_rs::OperatorConfirmError::PresenceUnsupportedPlatform,
+            ))
+        },
+        || 900,
+    )
+    .await;
+    let token = match challenge {
+        subc_client_rs::HandlerOutcome::ErrorWithDetail {
+            code,
+            message,
+            detail,
+        } if code == crate::trust_confirmation::TYPED_REQUIRED => {
+            assert_eq!(
+                message,
+                "this platform requires typed operator confirmation"
+            );
+            assert_eq!(detail["summary"], json!(summary));
+            let token = detail["confirm"].as_str().unwrap().to_owned();
+            assert_eq!(token.len(), 32, "typed token is 32 hex chars");
+            assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+            assert_ne!(token, fixed_confirm);
+            token
+        }
+        other => panic!("expected a typed challenge, got {other:?}"),
+    };
+    assert!(fixture.store.local_approval_key().unwrap().is_none());
+    let published_challenge = json!({"code": crate::trust_confirmation::TYPED_REQUIRED, "message": "this platform requires typed operator confirmation", "detail": {"summary": summary, "confirm": fixed_confirm.clone()}});
+    cases.push(json!({"name":"typed_challenge","caller":"trusted desktop route","request":challenge_request,"prompt":summary,"reply":published_challenge}));
+    let mut retry_request = registration(&p256());
+    retry_request["params"]["confirm"] = json!(token.clone());
+    let retry = serve(
+        std::sync::Arc::clone(&fixture.store),
+        Some(tokio_util::sync::CancellationToken::new()),
+        (11, 5),
+        tokio_util::sync::CancellationToken::new(),
+        &retry_request,
+        |_| -> std::future::Ready<Result<(), subc_client_rs::OperatorConfirmError>> {
+            panic!("a typed retry never prompts")
+        },
+        || 1000,
+    )
+    .await;
+    let subc_client_rs::HandlerOutcome::Response(bytes) = retry else {
+        panic!("typed retry unexpected")
+    };
+    let expected_retry =
+        json!({"registered":true,"registered_at_ms":1000,"fingerprint":key_fingerprint(&p256())});
+    assert_eq!(bytes, serde_json::to_vec(&expected_retry).unwrap());
+    let mut published_retry_request = retry_request.clone();
+    published_retry_request["params"]["confirm"] = json!(fixed_confirm.clone());
+    cases.push(json!({"name":"typed_retry_accepted","caller":"trusted desktop route","request":published_retry_request,"prompt":serde_json::Value::Null,"reply":expected_retry}));
+    let reused = serve(
+        std::sync::Arc::clone(&fixture.store),
+        Some(tokio_util::sync::CancellationToken::new()),
+        (11, 5),
+        tokio_util::sync::CancellationToken::new(),
+        &retry_request,
+        |_| -> std::future::Ready<Result<(), subc_client_rs::OperatorConfirmError>> {
+            panic!("a reused ticket never prompts")
+        },
+        || 1100,
+    )
+    .await;
+    let subc_client_rs::HandlerOutcome::Error { code, message } = reused else {
+        panic!("reused unexpected")
+    };
+    assert_eq!(code, crate::trust_confirmation::STALE);
+    assert_eq!(
+        message,
+        "confirmation expired or the requested change no longer matches; start over"
+    );
+    cases.push(json!({"name":"typed_reused_is_stale","caller":"trusted desktop route","request":published_retry_request,"prompt":serde_json::Value::Null,"reply":{"code":code,"message":message}}));
+    let declined = serve(
+        std::sync::Arc::clone(&fixture.store),
+        Some(tokio_util::sync::CancellationToken::new()),
+        (11, 5),
+        tokio_util::sync::CancellationToken::new(),
+        &replace,
+        |_| std::future::ready(Err(subc_client_rs::OperatorConfirmError::Declined)),
+        || 1200,
+    )
+    .await;
+    let subc_client_rs::HandlerOutcome::Error { code, message } = declined else {
+        panic!("declined unexpected")
+    };
+    assert_eq!(code, "fed_operator_confirmation_refused");
+    assert_eq!(
+        message,
+        "operator confirmation declined or unavailable; no change made"
+    );
+    cases.push(json!({"name":"declined","caller":"trusted desktop route","request":replace,"prompt":"Replace the approval key Alfonso Desktop uses to approve requests from this computer?","reply":{"code":code,"message":message}}));
+    let row = fixture.store.local_approval_key().unwrap().unwrap();
+    assert_eq!(row.registered_ms, 1000);
+    let app = tokio_util::sync::CancellationToken::new();
+    let closed = serve(
+        std::sync::Arc::clone(&fixture.store),
+        Some(app.clone()),
+        (11, 5),
+        tokio_util::sync::CancellationToken::new(),
+        &replace,
+        |_| async {
+            app.cancel();
+            Ok(())
+        },
+        || 1300,
+    )
+    .await;
+    let subc_client_rs::HandlerOutcome::Error { code, message } = closed else {
+        panic!("closed unexpected")
+    };
+    assert_eq!(code, "fed_operator_confirmation_refused");
+    assert_eq!(message, "the trusted desktop route or request closed");
+    cases.push(json!({"name":"route_closed","caller":"trusted desktop route","request":replace,"prompt":"Replace the approval key Alfonso Desktop uses to approve requests from this computer?","reply":{"code":code,"message":message}}));
+    assert_eq!(
+        fixture
+            .store
+            .local_approval_key()
+            .unwrap()
+            .unwrap()
+            .registered_ms,
+        1000
+    );
+    let backed_off = serve(
+        std::sync::Arc::clone(&fixture.store),
+        Some(tokio_util::sync::CancellationToken::new()),
+        (11, 5),
+        tokio_util::sync::CancellationToken::new(),
+        &replace,
+        |_| {
+            std::future::ready(Err(subc_client_rs::OperatorConfirmError::Backoff {
+                retry_after_ms: Some(30000),
+            }))
+        },
+        || 1400,
+    )
+    .await;
+    let (code, message, detail) = match backed_off {
+        subc_client_rs::HandlerOutcome::ErrorWithDetail {
+            code,
+            message,
+            detail,
+        } => (code, message, detail),
+        other => panic!("backoff unexpected: {other:?}"),
+    };
+    assert_eq!(code, "fed_operator_confirmation_backoff");
+    assert_eq!(
+        message,
+        "operator confirmation is backed off; no change made"
+    );
+    assert_eq!(detail, json!({"retry_after_ms": 30000}));
+    cases.push(json!({"name":"backoff","caller":"trusted desktop route","request":replace,"prompt":"Replace the approval key Alfonso Desktop uses to approve requests from this computer?","reply":{"code":code,"message":message,"detail":detail}}));
+    assert_eq!(
+        fixture
+            .store
+            .local_approval_key()
+            .unwrap()
+            .unwrap()
+            .registered_ms,
+        1000
+    );
+    let generated = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&json!({"version": 1.1, "cases": cases})).unwrap()
+    );
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/local-approval-key-v1.1/cases.json");
+    if let Some(output) = std::env::var_os("WRITE_LOCAL_APPROVAL_KEY_V11_VECTORS") {
+        std::fs::write(output, generated).unwrap();
+    } else {
+        assert_eq!(std::fs::read(path).unwrap(), generated.as_bytes());
+    }
+}
