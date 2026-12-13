@@ -234,6 +234,114 @@ const THIRD: &str = "0000000000000000000000000000000c";
 const FLEET: &str = "fixture-fleet";
 const ISSUER: &str = "test-guard";
 
+#[tokio::test]
+async fn fleet_carrier_management_replies_and_watch_notices_are_bare_objects() {
+    use subc_client_rs::{
+        test_support::ModuleHarness, HandlerOutcome, ModuleHandler, RequestCtx, RouteBindRequest,
+        RouteHandle,
+    };
+    use subc_protocol::{BindIdentity, FrameType, Principal, RouteTarget};
+
+    struct ManagementHandler(Arc<FleetCarrier>);
+
+    #[async_trait::async_trait]
+    impl ModuleHandler for ManagementHandler {
+        async fn handle(&self, ctx: RequestCtx, request: Vec<u8>) -> HandlerOutcome {
+            let request_value: Value = serde_json::from_slice(&request).unwrap();
+            let method = request_value["method"].as_str().unwrap();
+            let caller = if matches!(method, STATUS | STATUS_WATCH) {
+                Principal::Direct
+            } else {
+                Principal::Reserved {
+                    module_id: ISSUER.into(),
+                }
+            };
+            super::handle(Some(&self.0), Some(&caller), method, &request, &ctx).await
+        }
+    }
+
+    let fixture = Fixture::new();
+    let mut module =
+        ModuleHarness::start(|_| ManagementHandler(fixture.carrier.clone()), Vec::new()).await;
+    let route = module
+        .bind_route(RouteBindRequest::new(
+            RouteHandle::detached(7, 3),
+            RouteTarget::ManagementSurface {
+                module_id: "callosum".into(),
+            },
+            BindIdentity::new("test", "fleet-carrier"),
+        ))
+        .await;
+    let (_, revoke, canonical) = record_vector("revoke_ed25519");
+    let id = Meta::from_record(&revoke).unwrap().id;
+    let book = json!({"devices":[],"computers":[]});
+    let status = json!({"records":[]});
+    for (method, params, expected) in [
+        (KEYBOOK_READ, json!({}), book.clone()),
+        (
+            REVOKE_SIGN,
+            json!({"record":revoke}),
+            json!({"queued":true,"record_id":id}),
+        ),
+        (
+            REPORT,
+            json!({"record_id":id,"record_digest":fingerprint(&canonical),"seq":1,"state":"removed"}),
+            json!({"queued":true}),
+        ),
+        (STATUS, json!({"records":[]}), status.clone()),
+        (RESYNC, json!({}), json!({})),
+    ] {
+        let corr = module
+            .send_request(
+                route,
+                json!({"method":method,"params":params})
+                    .to_string()
+                    .into_bytes(),
+            )
+            .await;
+        let frame = tokio::time::timeout(Duration::from_secs(30), module.read_reply(route, corr))
+            .await
+            .unwrap();
+        assert_eq!(frame.header.ty, FrameType::Response, "{method}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&frame.body).unwrap(),
+            expected,
+            "{method}"
+        );
+    }
+    for (method, params, expected) in [
+        (KEYBOOK_WATCH, json!({}), book),
+        (STATUS_WATCH, json!({"records":[]}), status),
+    ] {
+        let corr = module
+            .send_request(
+                route,
+                json!({"method":method,"params":params})
+                    .to_string()
+                    .into_bytes(),
+            )
+            .await;
+        let frame = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let frame = module.next_frame().await.unwrap();
+                if frame.header.channel == route.channel && frame.header.corr == corr {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(frame.header.ty, FrameType::StreamData, "{method}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&frame.body).unwrap(),
+            expected,
+            "{method}"
+        );
+        module.cancel_request(route, corr).await;
+    }
+    module.shutdown().await;
+}
+
 struct Fixture {
     carrier: Arc<FleetCarrier>,
     bucket: Arc<MemoryBucket>,

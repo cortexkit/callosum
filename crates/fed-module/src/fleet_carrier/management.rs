@@ -93,8 +93,8 @@ fn params<T: DeserializeOwned>(body: &[u8]) -> Result<T, Error> {
         .map_err(|error| Error::bad(error.to_string()))
 }
 
-fn body(value: Value) -> Vec<u8> {
-    json!({"result":value}).to_string().into_bytes()
+fn body(value: &Value) -> Vec<u8> {
+    serde_json::to_vec(value).expect("JSON values serialize")
 }
 
 pub async fn handle(
@@ -106,7 +106,7 @@ pub async fn handle(
 ) -> HandlerOutcome {
     let result = handle_request(carrier, caller, method, request, ctx).await;
     match result {
-        Ok(Some(reply)) => HandlerOutcome::Response(body(reply)),
+        Ok(Some(reply)) => HandlerOutcome::Response(body(&reply)),
         Ok(None) => HandlerOutcome::Streamed,
         Err(error) => error.outcome(),
     }
@@ -420,7 +420,7 @@ async fn watch(
             return Err(Error::denied());
         }
         if last.as_ref() != Some(&value) {
-            tokio::select! { biased; () = &mut ended => return Ok(()), sent = ctx.emit(body(value.clone())) => if sent.is_err() { return Ok(()); } }
+            tokio::select! { biased; () = &mut ended => return Ok(()), sent = ctx.emit(body(&value)) => if sent.is_err() { return Ok(()); } }
             last = Some(value);
         }
         tokio::select! {

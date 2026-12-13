@@ -3251,7 +3251,12 @@ Admit only `reserved:callosum` on your local management surface:
 
 ### Operations your guard calls
 
-- `callosum.fleet_keybook_read {}` returns `{devices, computers}`.
+Send requests as `{"method": "…", "params": {...}}`. Connected Devices sends
+successful replies and watch notices as bare JSON objects, without a `result`
+wrapper.
+
+- `callosum.fleet_keybook_read {}` returns an object with `devices` and
+  `computers` arrays, for example `{"devices": [], "computers": []}`.
   The device rows are `{fingerprint, public_key_b64url, registered_at_ms, removed_after?}`;
   the computer rows are `{box_id, public_keys_b64url: [...]}`. A retained removed device
   without an active registration has `registered_at_ms: 0` and `removed_after` set.
@@ -3261,10 +3266,10 @@ Admit only `reserved:callosum` on your local management surface:
   announcement, when available. The process also keeps earlier versions it
   has seen for this computer and for each peer's unchanged pairing and machine
   id. `callosum.fleet_keybook_watch {}`
-  sends a complete initial book and the complete book on changes. The vault
-  keeps its own key book.
+  sends the same bare object initially and again whenever the book changes.
+  The vault keeps its own key book.
 - `callosum.fleet_result_report {record_id, record_digest, seq, state, reason?, superseded_by?}`
-  replies `{queued: true}` after recording the answer and its outbox entry.
+  replies `{"queued": true}` after recording the answer and its outbox entry.
   Only the issuer may report, for an exact id and digest delivered to it or
   held locally (a record returned by its `fleet.records_held`, or a local revoke
   already queued). Increase `seq` per record in your store; a report at or below
@@ -3279,7 +3284,8 @@ Admit only `reserved:callosum` on your local management surface:
   must decode as `fleet-revoke/v1`, name the caller as `issuer`, name the current
   fleet, and scope `computers` to `"fleet"` or exactly this machine in a list.
   `issued_at_ms` can be up to five minutes ahead; there is no lower bound.
-  `{queued: true, record_id}` means the record is durable, not signed or published.
+  `{"queued": true, "record_id": "<record id>"}` means the record is durable,
+  not signed or published.
   Persist the person's confirmed intent with the local removal and retry the
   exact same record after a lost reply. If fleet identity is unavailable, the
   call refuses with retryable `fed_not_ready`.
@@ -3293,7 +3299,8 @@ Admit only `reserved:callosum` on your local management surface:
 ### Status for clients
 
 `callosum.fleet_record_status {records: [{id, digest}]}` accepts up to 64 records
-and returns `{records: [...]}`. An unseen record is `{id, digest, known: false}`.
+and returns a bare object with a `records` array (`{"records": []}` for an empty
+request). An unseen record is `{id, digest, known: false}`.
 A known record also has `kind`, `targets_complete` and `targets`. For a fleet-wide
 record without the authenticated member list, `targets_complete` is false;
 the list contains this machine and computers with verified results, not every
@@ -3310,7 +3317,7 @@ paired computer. Each target has `machine_id`, `state` and, when applicable,
 | `applied`, `applied_overridden`, `refused`, `expired`, `removed`, `superseded` | The guard's answer. A remote answer shows its signed time and revision, not an assertion that it is current. |
 
 `callosum.fleet_record_status_watch` takes the same parameters and sends the
-full status response initially and on change. Both status operations are local
+same bare status object initially and on change. Both status operations are local
 and admit only `reserved:cingulate` or the direct caller.
 
 ## Local producer operation: `callosum.push_submit`
