@@ -151,12 +151,15 @@ impl FedStore {
             let answer = report.answer;
             // A big-endian blob preserves the full unsigned counter range and its ordering.
             let seq = report.seq.to_be_bytes();
+            // A new guard spawn can start with a restored counter. Within one
+            // spawn, a replay at or below the last counter changes nothing.
             let changed = tx.execute(
                 "INSERT INTO fleet_answers (fleet_id, record_id, record_digest, issuer, seq, answered_by, answer, record)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(fleet_id, record_id, record_digest) DO UPDATE SET
                     seq = excluded.seq, answered_by = excluded.answered_by, answer = excluded.answer
-                 WHERE issuer = excluded.issuer AND (seq IS NULL OR seq < excluded.seq)",
+                 WHERE issuer = excluded.issuer
+                   AND (answered_by != excluded.answered_by OR seq IS NULL OR seq < excluded.seq)",
                 rusqlite::params![answer.fleet_id, answer.record_id, answer.record_digest, answer.guard, seq.as_slice(), report.incarnation, report.answer_bytes, report.record],
             )?;
             if changed != 0 {
@@ -165,14 +168,6 @@ impl FedStore {
                      VALUES (?1, 'answer', ?2, ?3, ?4, ?5)
                      ON CONFLICT(fleet_id, kind, record_id, record_digest) DO UPDATE SET value = excluded.value",
                     rusqlite::params![answer.fleet_id, answer.record_id, answer.record_digest, answer.guard, report.answer_bytes],
-                )?;
-            } else {
-                // A new guard spawn can replay its last accepted report. A
-                // lower counter cannot catch that spawn up without a resync.
-                tx.execute(
-                    "UPDATE fleet_answers SET answered_by = ?5
-                     WHERE fleet_id = ?1 AND record_id = ?2 AND record_digest = ?3 AND issuer = ?4 AND seq = ?6",
-                    rusqlite::params![answer.fleet_id, answer.record_id, answer.record_digest, answer.guard, report.incarnation, seq.as_slice()],
                 )?;
             }
             tx.commit()

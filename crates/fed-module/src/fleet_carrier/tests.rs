@@ -644,7 +644,7 @@ fn fleet_carrier_broken_copy_never_shadows_genuine_container() {
 }
 
 #[tokio::test]
-async fn fleet_carrier_reports_deduplicate_by_sequence_and_reset_only_on_resync() {
+async fn fleet_carrier_reports_deduplicate_within_a_spawn_and_reset_on_resync() {
     let fixture = Fixture::new();
     let carrier = &fixture.carrier;
     let (_, record, canonical) = record_vector("revoke_ed25519");
@@ -721,6 +721,72 @@ async fn fleet_carrier_reports_deduplicate_by_sequence_and_reset_only_on_resync(
     let mut invalid = report(&record, 5, State::Applied);
     invalid.reason = Some("not permitted on applied".into());
     assert!(carrier.report(&lease, &guard, invalid).await.is_err());
+}
+
+#[tokio::test]
+async fn fleet_carrier_reports_restart_sequence_on_new_spawn_and_fence_old_spawn() {
+    let fixture = Fixture::new();
+    let carrier = &fixture.carrier;
+    let (_, record, canonical) = record_vector("revoke_ed25519");
+    let lease = carrier.active().unwrap();
+    let id = Meta::from_record(&record).unwrap().id;
+    let digest = fingerprint(&canonical);
+    carrier
+        .store
+        .fleet_queue_revoke(FLEET, id, &digest, ISSUER, &canonical)
+        .unwrap();
+    let stored_answer = || {
+        carrier
+            .store
+            .fleet_answer(FLEET, id, &digest)
+            .unwrap()
+            .unwrap()
+    };
+    let old = fixture.guards.borrow()[ISSUER].clone();
+    carrier
+        .report(&lease, &old, report(&record, 100, State::Removed))
+        .await
+        .unwrap();
+
+    fixture
+        .guards
+        .send_modify(|guards| guards.get_mut(ISSUER).unwrap().pin.spawn += 1);
+    let current = fixture.guards.borrow()[ISSUER].clone();
+    carrier
+        .report(&lease, &current, report(&record, 2, State::Refused))
+        .await
+        .unwrap();
+    let accepted = stored_answer();
+    assert_eq!(
+        accepted.incarnation,
+        current.token(),
+        "the new spawn starts its own counter"
+    );
+    assert!(
+        matches!(Record::decode(&accepted.answer).unwrap(), Record::Result(r) if r.state == State::Refused)
+    );
+    assert!(accepted.queued);
+
+    carrier
+        .report(&lease, &current, report(&record, 1, State::Expired))
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_answer().answer,
+        accepted.answer,
+        "lower reports within the same spawn are duplicates"
+    );
+
+    assert!(
+        carrier
+            .report(&lease, &old, report(&record, 101, State::Removed))
+            .await
+            .is_err(),
+        "reports from the old spawn are refused even with a higher counter"
+    );
+    let final_answer = stored_answer();
+    assert_eq!(final_answer.incarnation, current.token());
+    assert_eq!(final_answer.answer, accepted.answer);
 }
 
 #[tokio::test]

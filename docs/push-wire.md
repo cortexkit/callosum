@@ -3269,11 +3269,15 @@ wrapper.
   sends the same bare object initially and again whenever the book changes.
   The vault keeps its own key book.
 - `callosum.fleet_result_report {record_id, record_digest, seq, state, reason?, superseded_by?}`
-  replies `{"queued": true}` after recording the answer and its outbox entry.
+  replies `{"queued": true}` after recording the answer and queuing it for publication.
   Only the issuer may report, for an exact id and digest delivered to it or
   held locally (a record returned by its `fleet.records_held`, or a local revoke
-  already queued). Increase `seq` per record in your store; a report at or below
-  the last accepted `seq` is acknowledged without replacing the accepted answer.
+  already queued). Increase `seq` per record within your guard spawn.
+  The first report from a new spawn starts a new counter; within that spawn,
+  reports at or below the last accepted `seq` are acknowledged without replacing
+  the answer. Connected Devices owns the signed result's `revision`, which is
+  not part of the guard protocol: it advances only when the answer changes and
+  resumes above the revision stored in the bucket.
   Use the crate's result states and field rules. `waiting` requires
   `signer_unknown` or `guard_unavailable`; `refused` can carry a reason;
   `superseded` can carry `generation_conflict` and/or the winning setting id.
@@ -3291,10 +3295,8 @@ wrapper.
   call refuses with retryable `fed_not_ready`.
 - `callosum.fleet_resync {}` replies `{}` and requests full redelivery, including
   grants already answered. Use it after a store restore or loss. Connected
-  Devices accepts `seq` from the start again. Published result revisions still
-  build on the last known revision so readers do not prefer a stale result to
-  the guard's new answer. Connected Devices runs the caught-up barrier for the
-  new cut.
+  Devices accepts `seq` from the start again and takes a fresh snapshot of the
+  record bucket for the `fleet.records_caught_up` checks above.
 
 ### Status for clients
 
