@@ -156,6 +156,7 @@ pub struct CatalogClient {
     phone_declarations: Mutex<PhoneDeclarationCache>,
     phone_declarations_incomplete: std::sync::atomic::AtomicBool,
     fleet_guards: tokio::sync::watch::Sender<crate::fleet_carrier::Guards>,
+    entorhinal_registration: tokio::sync::watch::Sender<Option<serde_json::Value>>,
     #[cfg(test)]
     scripted: Option<ScriptedCatalog>,
 }
@@ -574,6 +575,7 @@ impl CatalogClient {
             phone_declarations: Default::default(),
             phone_declarations_incomplete: Default::default(),
             fleet_guards: Default::default(),
+            entorhinal_registration: Default::default(),
             #[cfg(test)]
             scripted: None,
         }
@@ -592,6 +594,7 @@ impl CatalogClient {
             phone_declarations: Default::default(),
             phone_declarations_incomplete: Default::default(),
             fleet_guards: Default::default(),
+            entorhinal_registration: Default::default(),
             scripted: Some(ScriptedCatalog {
                 results: std::sync::Mutex::new(results.into()),
                 poll_count: std::sync::atomic::AtomicUsize::new(0),
@@ -734,6 +737,7 @@ impl CatalogClient {
                 }
             };
         self.publish_fleet_guards(crate::fleet_carrier::guard_registry(&modules));
+        self.publish_entorhinal_registration(&modules);
         let mut next = if cache.provider == provider
             && !reconnected
             && cache
@@ -915,6 +919,28 @@ impl CatalogClient {
 
     fn publish_fleet_guards(&self, next: crate::fleet_carrier::Guards) {
         self.fleet_guards.send_if_modified(|previous| {
+            if *previous == next {
+                return false;
+            }
+            *previous = next;
+            true
+        });
+    }
+
+    pub fn entorhinal_registration(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<serde_json::Value>> {
+        self.entorhinal_registration.subscribe()
+    }
+
+    fn publish_entorhinal_registration(&self, entries: &[CatalogEntry]) {
+        // catalog.watch reports only a generation. Compare Entorhinal's entry
+        // after the list read so unrelated module changes do not wake the carrier.
+        let next = entries
+            .iter()
+            .find(|entry| entry.module_id == crate::fleet_carrier::ENTORHINAL_MODULE)
+            .and_then(|entry| serde_json::to_value(entry).ok());
+        self.entorhinal_registration.send_if_modified(|previous| {
             if *previous == next {
                 return false;
             }
@@ -6869,6 +6895,41 @@ pub(crate) mod tests {
         let offers = client.list().await.unwrap().drain_offers.unwrap();
         assert!(!offers.sharing.modules.contains(MODULE));
         assert!(offers.phone_declarations[MODULE].incarnation.is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fleet_carrier_catalog_wakes_only_on_entorhinal_changes() {
+        let mut unrelated = phone_declaration_entry();
+        unrelated.effective_declarations_digest = None;
+        let mut entorhinal = unrelated.clone();
+        entorhinal.module_id = crate::fleet_carrier::ENTORHINAL_MODULE.into();
+        let mut changed_entorhinal = entorhinal.clone();
+        changed_entorhinal.ready = !entorhinal.ready;
+        let (client, server, _, _) = phone_catalog_script_modules(vec![
+            (None, 1, vec![entorhinal.clone()], Duration::ZERO),
+            (None, 2, vec![entorhinal, unrelated.clone()], Duration::ZERO),
+            (
+                None,
+                3,
+                vec![changed_entorhinal, unrelated.clone()],
+                Duration::ZERO,
+            ),
+            (None, 4, vec![unrelated], Duration::ZERO),
+        ])
+        .await;
+        let mut changes = client.entorhinal_registration();
+        client.list().await.unwrap();
+        assert!(changes.has_changed().unwrap());
+        assert!(changes.borrow_and_update().is_some());
+        client.list().await.unwrap();
+        assert!(!changes.has_changed().unwrap());
+        client.list().await.unwrap();
+        assert!(changes.has_changed().unwrap());
+        assert!(changes.borrow_and_update().is_some());
+        client.list().await.unwrap();
+        assert!(changes.has_changed().unwrap());
+        assert!(changes.borrow_and_update().is_none());
         server.await.unwrap();
     }
 

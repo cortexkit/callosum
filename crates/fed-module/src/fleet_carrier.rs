@@ -3,6 +3,7 @@
 mod delivery;
 mod keybook;
 mod management;
+mod membership;
 mod protocol;
 mod status;
 
@@ -28,6 +29,7 @@ use crate::{
 pub use management::{
     handle, KEYBOOK_READ, KEYBOOK_WATCH, REPORT, RESYNC, REVOKE_SIGN, STATUS, STATUS_WATCH,
 };
+pub(crate) use membership::ENTORHINAL_MODULE;
 
 const ROLE: &str = "fleet-guard/v1";
 const GRANT: &str = "fleet-grant/v1";
@@ -161,18 +163,6 @@ pub trait FleetIdentity: Send + Sync {
     async fn current(&self) -> Result<Option<String>, String>;
 }
 
-/// Authenticated membership, independent of the paired-computer roster.
-pub trait FleetMembers: Send + Sync {
-    fn members(&self, fleet: &str) -> Option<Vec<String>>;
-}
-
-struct AwaitingIdentityLog;
-impl FleetMembers for AwaitingIdentityLog {
-    fn members(&self, _fleet: &str) -> Option<Vec<String>> {
-        None
-    }
-}
-
 #[async_trait::async_trait]
 impl FleetIdentity for ConsumerDispatchShared {
     async fn current(&self) -> Result<Option<String>, String> {
@@ -241,7 +231,7 @@ pub struct FleetCarrier {
     guards: watch::Receiver<Guards>,
     caller: Arc<dyn GuardCaller>,
     identity: Arc<dyn FleetIdentity>,
-    members: Arc<dyn FleetMembers>,
+    membership: membership::Membership,
     bucket: Option<Arc<dyn FleetBucket>>,
     fence: Mutex<Fence>,
     keybook: Mutex<keybook::ComputerHistory>,
@@ -260,6 +250,7 @@ impl FleetCarrier {
         runtime: Arc<RendezvousRuntime>,
         guards: watch::Receiver<Guards>,
         dispatch: Arc<ConsumerDispatchShared>,
+        entorhinal_catalog: watch::Receiver<Option<Value>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             store,
@@ -267,8 +258,8 @@ impl FleetCarrier {
             runtime: Some(runtime),
             guards,
             caller: dispatch.clone(),
-            identity: dispatch,
-            members: Arc::new(AwaitingIdentityLog),
+            identity: dispatch.clone(),
+            membership: membership::Membership::new(dispatch, entorhinal_catalog),
             bucket: None,
             fence: Mutex::default(),
             keybook: Mutex::default(),

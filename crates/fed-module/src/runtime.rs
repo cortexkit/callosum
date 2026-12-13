@@ -2650,6 +2650,7 @@ source_files!(
         "fleet_carrier/delivery.rs",
         "fleet_carrier/keybook.rs",
         "fleet_carrier/management.rs",
+        "fleet_carrier/membership.rs",
         "fleet_carrier/protocol.rs",
         "fleet_carrier/status.rs",
         "runtime/admission.rs",
@@ -2694,6 +2695,7 @@ source_files!(
         "runtime/subscriptions.rs",
     ],
     tests: [
+        "fleet_carrier/membership_tests.rs",
         "fleet_carrier/tests.rs",
         "runtime/remote_pair/tests.rs",
         "runtime/remote_pair/approval_key_tests.rs",

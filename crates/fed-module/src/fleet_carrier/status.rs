@@ -225,14 +225,21 @@ impl FleetCarrier {
         } else {
             BTreeMap::new()
         };
+        let members = keys.membership.as_ref().filter(|view| {
+            !matches!(meta.computers, Some(Computers::Listed(_))) && !view.members.is_empty()
+        });
         let (targets, complete) = match meta.computers {
             Some(Computers::Listed(targets)) => {
                 (targets.iter().cloned().collect::<BTreeSet<_>>(), true)
             }
-            _ => match self.members.members(&lease.id) {
-                Some(targets) => (
-                    targets.into_iter().chain([self.machine.clone()]).collect(),
-                    true,
+            _ => match members {
+                Some(view) => (
+                    view.members
+                        .iter()
+                        .filter(|(_, row)| !row.removed)
+                        .map(|(machine, _)| machine.clone())
+                        .collect(),
+                    !view.stale,
                 ),
                 None => (
                     verified
@@ -277,10 +284,13 @@ impl FleetCarrier {
                 } else {
                     json!({"machine_id":machine,"state":"pending"})
                 }
+            } else if match members {
+                Some(_) => !keys.paired_computers.contains(&machine),
+                None => keys.computer(&machine).is_empty(),
+            } {
+                json!({"machine_id":machine,"state":"unverifiable","reason":"not_paired"})
             } else if let Some(answer) = verified.get(&machine) {
                 answer_row(answer, true)
-            } else if keys.computer(&machine).is_empty() {
-                json!({"machine_id":machine,"state":"unverifiable","reason":"not_paired"})
             } else {
                 json!({"machine_id":machine,"state":"unconfirmed"})
             };

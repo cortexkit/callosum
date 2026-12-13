@@ -19,6 +19,9 @@ use cortexkit_store_types::{StorageBackend, StorageDescriptor};
 use ed25519_dalek::{Signer as _, SigningKey};
 use tokio::sync::{broadcast, mpsc};
 
+#[path = "membership_tests.rs"]
+mod membership_tests;
+
 fn vectors() -> Value {
     serde_json::from_str(records::vectors::VECTORS_JSON).unwrap()
 }
@@ -64,7 +67,11 @@ fn vector_book(vectors: &Value, context: &Value) -> FleetKeyBook {
             )
         })
         .collect();
-    FleetKeyBook { devices, computers }
+    FleetKeyBook {
+        devices,
+        computers,
+        ..FleetKeyBook::default()
+    }
 }
 
 fn vector(vectors: &Value, name: &str) -> Value {
@@ -384,7 +391,7 @@ impl Fixture {
             caller: Arc::new(FakeGuard(sender)),
             identity: Arc::new(FakeIdentity),
             bucket: Some(bucket.clone()),
-            members: Arc::new(AwaitingIdentityLog),
+            membership: membership::Membership::new(Arc::new(NoHubMembers), watch::channel(None).1),
             fence: Mutex::default(),
             keybook: Mutex::default(),
             results: Mutex::default(),
@@ -443,6 +450,14 @@ struct FakeIdentity;
 impl FleetIdentity for FakeIdentity {
     async fn current(&self) -> Result<Option<String>, String> {
         Ok(Some(FLEET.into()))
+    }
+}
+
+struct NoHubMembers;
+#[async_trait::async_trait]
+impl membership::HubMembersSource for NoHubMembers {
+    async fn read_hub_members(&self) -> Result<membership::HubMembers, String> {
+        Err("hub.members is unavailable".into())
     }
 }
 

@@ -1240,6 +1240,7 @@ async fn run_module(
             rendezvous_runtime.clone(),
             shared.catalog.fleet_guards(),
             shared.dispatch.clone(),
+            shared.catalog.entorhinal_registration(),
         );
         let _ = handler_state.fleet_carrier.set(carrier.clone());
         tokio::spawn(carrier.run(shutdown.clone()));

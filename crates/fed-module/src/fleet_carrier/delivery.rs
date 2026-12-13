@@ -27,7 +27,15 @@ impl FleetCarrier {
         tokio::select! {
             biased;
             () = stop.cancelled() => {},
-            () = async { tokio::join!(self.refresh_identity(), self.drive_records(), self.drive_results(), self.track_keys()); } => {},
+            () = async {
+                tokio::join!(
+                    self.refresh_identity(),
+                    self.drive_records(),
+                    self.drive_results(),
+                    self.track_keys(),
+                    self.membership.run(),
+                );
+            } => {},
         }
         if let Some(lease) = self.active() {
             lease.cancelled.cancel();
@@ -82,6 +90,8 @@ impl FleetCarrier {
 
     async fn track_keys(self: &Arc<Self>) {
         let mut pairing = self.store.management_signals.subscribe_pairing();
+        let mut hub = self.store.management_signals.subscribe_hub();
+        let mut members = self.membership.changes();
         let external = self
             .store
             .external_revision(crate::management_watch::LOCAL_BACKSTOP);
@@ -103,6 +113,8 @@ impl FleetCarrier {
             }
             tokio::select! {
                 _ = pairing.changed() => {},
+                _ = hub.changed() => {},
+                _ = members.changed() => {},
                 _ = external_changes.changed() => {},
                 () = async {
                     match own.as_mut() {

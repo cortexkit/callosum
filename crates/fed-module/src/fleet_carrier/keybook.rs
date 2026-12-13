@@ -1,16 +1,27 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cortexkit_fleet_records::{DeviceKey, KeyBook};
 use serde_json::{json, Value};
 
-use super::FleetCarrier;
-use crate::{roster::DeviceClass, runtime::FLEET_RECORD_KIND};
+use super::{
+    membership::{view_matches_hub, HubMembers, HubProjection},
+    FleetCarrier,
+};
+use crate::{
+    roster::DeviceClass,
+    runtime::{PeerKeys, FLEET_RECORD_KIND},
+};
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct FleetKeyBook {
     pub devices: BTreeMap<String, DeviceKey>,
     pub computers: BTreeMap<String, BTreeSet<[u8; 32]>>,
+    pub paired_computers: BTreeSet<String>,
+    pub membership: Option<Arc<HubMembers>>,
 }
 
 impl KeyBook for FleetKeyBook {
@@ -43,11 +54,13 @@ impl FleetKeyBook {
 // Announcements persist the latest version per kind. Keep rotations seen in
 // this process, but never carry a key across a changed pairing or machine id.
 type PairingBinding = (String, String, String);
+type KeyMismatch = ([u8; 32], [u8; 32]);
 
 #[derive(Default)]
 pub(super) struct ComputerHistory {
     paired: BTreeMap<PairingBinding, BTreeSet<[u8; 32]>>,
     own: BTreeSet<[u8; 32]>,
+    mismatches: BTreeMap<PairingBinding, KeyMismatch>,
 }
 
 fn verification_key(record: &fed_core::frame::KeyRecord) -> Option<[u8; 32]> {
@@ -59,52 +72,96 @@ impl FleetCarrier {
     pub(super) fn book(&self) -> Result<FleetKeyBook, String> {
         let mut history = self.keybook.lock().unwrap_or_else(|p| p.into_inner());
         let devices = self.store.fleet_device_keys().map_err(|e| e.to_string())?;
-        let mut still_paired = BTreeSet::new();
-        for peer in self
+        let members = self.membership.view_for_hub(|installed_hub_id| {
+            self.runtime
+                .as_ref()
+                .and_then(|runtime| runtime.hub_read().ok())
+                .is_some_and(|body| view_matches_hub(installed_hub_id, &HubProjection::from(&body)))
+        });
+        let peers = self
             .runtime
             .as_ref()
-            .map_or_else(Vec::new, |runtime| runtime.peer_keys_read())
-        {
-            let Some(box_id) = peer.machine_id else {
-                continue;
-            };
-            if peer.device_class != Some(DeviceClass::Computer) {
-                continue;
-            }
-            let binding = (peer.public_key.to_hex(), peer.pairing_id, box_id);
-            if let Some(key) = peer.key_record.as_ref().and_then(verification_key) {
-                history
-                    .paired
-                    .entry(binding.clone())
-                    .or_default()
-                    .insert(key);
-            }
-            still_paired.insert(binding);
-        }
-        history
-            .paired
-            .retain(|binding, _| still_paired.contains(binding));
-        let mut computers = unpaired_fleet_member_keys();
-        for ((_, _, box_id), keys) in &history.paired {
-            computers.entry(box_id.clone()).or_default().extend(keys);
-        }
-        if let Some(key) = self
+            .map_or_else(Vec::new, |runtime| runtime.peer_keys_read());
+        let own = self
             .runtime
             .as_ref()
             .and_then(|runtime| runtime.announced_own_keys())
             .as_ref()
-            .and_then(verification_key)
-        {
-            history.own.insert(key);
-        }
-        computers.remove(&self.machine);
-        if !history.own.is_empty() {
-            computers.insert(self.machine.clone(), history.own.clone());
-        }
-        Ok(FleetKeyBook { devices, computers })
+            .and_then(verification_key);
+        let mut book = history.build(&self.machine, peers, own, members);
+        book.devices = devices;
+        Ok(book)
     }
 }
 
-fn unpaired_fleet_member_keys() -> BTreeMap<String, BTreeSet<[u8; 32]>> {
-    BTreeMap::new()
+impl ComputerHistory {
+    pub(super) fn build(
+        &mut self,
+        machine: &str,
+        peers: Vec<PeerKeys>,
+        own: Option<[u8; 32]>,
+        membership: Option<Arc<HubMembers>>,
+    ) -> FleetKeyBook {
+        let mut book = FleetKeyBook {
+            membership,
+            ..FleetKeyBook::default()
+        };
+        let mut still_paired = BTreeSet::new();
+        let mut mismatches = BTreeMap::new();
+        for peer in peers {
+            let Some(box_id) = peer.machine_id else {
+                continue;
+            };
+            if box_id == machine || peer.device_class != Some(DeviceClass::Computer) {
+                continue;
+            }
+            book.paired_computers.insert(box_id.clone());
+            let binding = (peer.public_key.to_hex(), peer.pairing_id, box_id.clone());
+            let hello_key = peer.key_record.as_ref().and_then(verification_key);
+            if let Some(key) = hello_key {
+                self.paired.entry(binding.clone()).or_default().insert(key);
+            }
+            still_paired.insert(binding.clone());
+            let member = book
+                .membership
+                .as_ref()
+                .and_then(|view| view.members.get(&box_id));
+            if member.is_some_and(|row| row.removed) {
+                continue;
+            }
+            if let Some(keys) = self.paired.get(&binding) {
+                book.computers
+                    .entry(box_id.clone())
+                    .or_default()
+                    .extend(keys);
+            }
+            if let (Some(hello), Some(member)) = (hello_key, member) {
+                if let Some(current) = member.key.current {
+                    if hello == current.0 {
+                        book.computers
+                            .entry(box_id)
+                            .or_default()
+                            .extend(member.key.history.iter().map(|old| old.key.0));
+                    } else {
+                        let mismatch = (hello, current.0);
+                        if self.mismatches.get(&binding) != Some(&mismatch) {
+                            tracing::warn!(target: "runtime", machine_id = %box_id,
+                                "hub member key does not match the paired computer's hello; ignoring hub key history");
+                        }
+                        mismatches.insert(binding, mismatch);
+                    }
+                }
+            }
+        }
+        self.paired
+            .retain(|binding, _| still_paired.contains(binding));
+        self.mismatches = mismatches;
+        if let Some(key) = own {
+            self.own.insert(key);
+        }
+        if !self.own.is_empty() {
+            book.computers.insert(machine.to_owned(), self.own.clone());
+        }
+        book
+    }
 }
