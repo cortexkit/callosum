@@ -1801,6 +1801,91 @@ async fn share_real_exposure_applier_fences_withdrawal_and_reexposure() {
 }
 
 #[tokio::test]
+async fn share_edit_wakes_policy_reload_and_changes_admission_on_a_live_session() {
+    use crate::{store::DeviceConfiguration, trust_management};
+    use subc_client_rs::HandlerOutcome;
+
+    let mut h = Harness::new(&[]).await;
+    let (context, session, _events, dispatch) = context(&mut h);
+    context.admission.lock_state().share_operations = Arc::from([]);
+    h.store
+        .edit_device_configuration(|state| {
+            *state = DeviceConfiguration::from_profile(&context.shared.profile);
+            Ok(())
+        })
+        .unwrap();
+    h.store
+        .roster_upsert(h.peer_public, RosterEntry::local(LocalTrust::Verified, 1))
+        .unwrap();
+    let revision = h.store.device_configuration_revision().unwrap();
+    let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&context.shared));
+    runtime
+        .peers
+        .lock()
+        .unwrap()
+        .get_mut(&context.peer.public_key)
+        .unwrap()
+        .admission = Arc::clone(&context.admission);
+    // Use a slow backstop so the test exercises the local wake instead of periodic reloads.
+    let mut store_changes = h.store.management_signals.device_configuration_changes();
+    let worker = runtime.watch_device_configuration(revision, Duration::from_secs(3600));
+    let mut phone = Phone::open(&context, &h.phone_keypair, false, Some("share")).await;
+    phone.ready().await;
+    error(
+        &phone.call(&share_id(1), "messages.send").await,
+        "fed_not_exposed",
+        true,
+    );
+    assert_eq!(dispatch.dispatched_calls(), 0);
+
+    for add in [true, false] {
+        let reply = trust_management::handle_with(
+            Arc::clone(&h.store),
+            context.shared.keypair.public(),
+            Some(&subc_protocol::Principal::Direct),
+            &serde_json::json!({"method": trust_management::EXPOSE_EDIT, "params": {
+                "add": add, "group": "test", "module": "messages", "operation": "messages.send", "share": true
+            }}),
+            true,
+            |_| {
+                assert!(add, "removing a share grant must not prompt");
+                std::future::ready(Ok(()))
+            },
+        )
+        .await;
+        assert!(matches!(reply, HandlerOutcome::Response(_)), "{reply:?}");
+        assert!(store_changes.has_changed().unwrap());
+        store_changes.borrow_and_update();
+        timeout(Duration::from_secs(30), async {
+            loop {
+                let changed = context.admission.changed.notified();
+                let granted = !context.admission.lock_state().share_operations.is_empty();
+                if granted == add {
+                    break;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .expect("committed share edit did not reach the live admission state");
+        let frame = phone
+            .call(&share_id(if add { 2 } else { 3 }), "messages.send")
+            .await;
+        if add {
+            assert_eq!(frame.body, b"answer");
+        } else {
+            error(&frame, "fed_not_exposed", true);
+        }
+        assert_eq!(dispatch.dispatched_calls(), 1);
+    }
+    drop(phone);
+    context.shared.shutdown.cancel();
+    worker.await.unwrap();
+    drop((runtime, context, session));
+    h.cleanup();
+}
+
+#[tokio::test]
 async fn share_maintenance_sweeps_stranded_rows_while_serving_is_ready() {
     let mut h = Harness::new(&[]).await;
     let (context, session, _events, _dispatch) = context(&mut h);

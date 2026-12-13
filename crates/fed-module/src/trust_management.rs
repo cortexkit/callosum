@@ -55,6 +55,8 @@ struct ExposeParams {
     module: String,
     tool: Option<String>,
     operation: Option<String>,
+    #[serde(default)]
+    share: bool,
     confirm: Option<String>,
 }
 
@@ -205,6 +207,9 @@ fn prepare(
             device.permission_group = Some(p.group.clone());
         }
         Request::Expose(p) => {
+            if p.share && (p.tool.is_some() || p.operation.is_none()) {
+                return Err(bad_request("share edits require an operation, not a tool"));
+            }
             let entry = match (&p.tool, &p.operation) {
                 (Some(tool), None) => json!({"module":p.module,"tool":tool}),
                 (None, Some(op)) => json!({"module":p.module,"operation":op}),
@@ -214,6 +219,23 @@ fn prepare(
                     ))
                 }
             };
+            if p.share
+                && p.add
+                && !state.groups.get(&p.group).is_some_and(|group| {
+                    group.share_operations.contains(&entry)
+                        || group.expose.iter().any(|grant| {
+                            grant["module"] == entry["module"]
+                                && grant["operation"] == entry["operation"]
+                        })
+                })
+            {
+                let module = display_safe(&p.module);
+                let operation = display_safe(p.operation.as_deref().expect("share operation"));
+                let group = display_safe(&p.group);
+                return Err(bad_request(format!(
+                    "group '{group}' must expose operation {module}/{operation} before adding it to the share sheet"
+                )));
+            }
             let mut devices: Vec<_> = state
                 .devices
                 .iter()
@@ -227,49 +249,76 @@ fn prepare(
                 .filter(|d| verified(d.public_key))
                 .map(|d| name(d))
                 .collect();
-            edit.reply = json!({"devices": devices.iter().map(|d| json!({"name": name(d), "verified": verified(d.public_key)})).collect::<Vec<_>>()});
-            if p.add {
-                let expose = &mut state.groups.entry(p.group.clone()).or_default().expose;
-                if expose.contains(&entry) {
-                    return Err(bad_request("group already exposes the requested operation"));
-                }
-                expose.push(entry);
-                if !affected.is_empty() {
-                    let group = display_safe(&p.group);
-                    let full = format!(
-                        "Give the \"{}\" group 1 more operations (used by {})?",
-                        group,
-                        affected.join(", ")
-                    );
-                    edit.summary = Some(
-                        if full.chars().count() <= confirmation::MAX_PROMPT_CHARS {
-                            full
-                        } else {
-                            let mut names = vec![group.as_str()];
-                            names.extend(affected.iter().take(2).map(String::as_str));
-                            let remaining = affected.len().saturating_sub(2);
-                            confirmation::fit_prompt(&names, |names| {
-                                let listed = names[1..].join(", ");
-                                let others = if remaining == 0 {
-                                    String::new()
-                                } else {
-                                    format!(" and {remaining} more")
-                                };
-                                format!("Give the \"{}\" group 1 more operations (used by {listed}{others})?", names[0])
-                            })
-                        },
-                    );
-                }
+            let devices: Vec<_> = devices
+                .iter()
+                .map(|d| json!({"name": name(d), "verified": verified(d.public_key)}))
+                .collect();
+            let group = if p.add {
+                Some(state.groups.entry(p.group.clone()).or_default())
             } else {
-                let group = state
-                    .groups
-                    .get_mut(&p.group)
-                    .ok_or_else(|| bad_request("undefined expose profile"))?;
-                let before = group.expose.len();
-                group.expose.retain(|item| item != &entry);
-                if group.expose.len() == before {
-                    return Err(bad_request("group does not expose the requested operation"));
+                state.groups.get_mut(&p.group)
+            };
+            let changed = match group {
+                Some(group) => {
+                    let entries = if p.share {
+                        &mut group.share_operations
+                    } else {
+                        &mut group.expose
+                    };
+                    if p.add {
+                        if entries.contains(&entry) {
+                            false
+                        } else {
+                            entries.push(entry);
+                            true
+                        }
+                    } else {
+                        let before = entries.len();
+                        entries.retain(|item| item != &entry);
+                        entries.len() != before
+                    }
                 }
+                None if p.share => false,
+                None => return Err(bad_request("undefined expose profile")),
+            };
+            if !changed && !p.share {
+                return Err(bad_request(if p.add {
+                    "group already exposes the requested operation"
+                } else {
+                    "group does not expose the requested operation"
+                }));
+            }
+            edit.reply = json!({"changed": changed, "devices": devices});
+            if p.add && changed && !affected.is_empty() {
+                let group = display_safe(&p.group);
+                let grant = if p.share {
+                    "1 more share-sheet operation"
+                } else {
+                    "1 more operations"
+                };
+                let full = format!(
+                    "Give the \"{group}\" group {grant} (used by {})?",
+                    affected.join(", ")
+                );
+                edit.summary = Some(if full.chars().count() <= confirmation::MAX_PROMPT_CHARS {
+                    full
+                } else {
+                    let mut names = vec![group.as_str()];
+                    names.extend(affected.iter().take(2).map(String::as_str));
+                    let remaining = affected.len().saturating_sub(2);
+                    confirmation::fit_prompt(&names, |names| {
+                        let listed = names[1..].join(", ");
+                        let others = if remaining == 0 {
+                            String::new()
+                        } else {
+                            format!(" and {remaining} more")
+                        };
+                        format!(
+                            "Give the \"{}\" group {grant} (used by {listed}{others})?",
+                            names[0]
+                        )
+                    })
+                });
             }
         }
     }

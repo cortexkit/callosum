@@ -385,3 +385,154 @@ async fn trust_management_typed_confirmation_is_single_use_and_bound_to_the_revi
         confirmation::STALE
     );
 }
+
+fn share_edit(add: bool, operation: &str) -> Value {
+    json!({"method": EXPOSE_EDIT, "params": {
+        "add": add, "group": "basic", "module": "notes", "operation": operation, "share": true
+    }})
+}
+
+fn share_edit_changed(outcome: HandlerOutcome) -> bool {
+    let HandlerOutcome::Response(body) = outcome else {
+        panic!("expected a share edit reply, got {outcome:?}");
+    };
+    serde_json::from_slice::<Value>(&body).unwrap()["changed"]
+        .as_bool()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn share_edit_requires_approval_to_add_and_removes_without_prompting() {
+    let f = fixture();
+    let before = snapshot(&f).0;
+    let add = share_edit(true, "list");
+    let remove = share_edit(false, "list");
+    let declined = call(&f, &add, |summary| {
+        assert_eq!(
+            summary,
+            "Give the \"basic\" group 1 more share-sheet operation (used by My device)?"
+        );
+        ready(Err(OperatorConfirmError::Declined))
+    })
+    .await;
+    assert_eq!(code(declined), "fed_operator_confirmation_refused");
+    assert_eq!(snapshot(&f).0, before);
+
+    let no_prompt = |_| panic!("only a widening edit should prompt");
+    assert!(!share_edit_changed(call(&f, &remove, no_prompt).await));
+    assert_eq!(snapshot(&f).0, before);
+    assert!(share_edit_changed(call(&f, &add, |_| ready(Ok(()))).await));
+    let added = snapshot(&f).0;
+    assert_eq!(added.groups["basic"].expose, before.groups["basic"].expose);
+    assert_eq!(
+        added.groups["basic"].share_operations,
+        vec![json!({"module":"notes","operation":"list"})]
+    );
+    assert!(added.revision > before.revision);
+    assert!(!share_edit_changed(call(&f, &add, no_prompt).await));
+    assert_eq!(snapshot(&f).0, added);
+
+    assert!(share_edit_changed(call(&f, &remove, no_prompt).await));
+    let removed = snapshot(&f).0;
+    assert_eq!(removed.groups, before.groups);
+    assert!(removed.revision > added.revision);
+    let mut missing_group = remove;
+    missing_group["params"]["group"] = json!("missing");
+    assert!(!share_edit_changed(
+        call(&f, &missing_group, no_prompt).await
+    ));
+    assert_eq!(snapshot(&f).0, removed);
+
+    f.store
+        .roster_upsert(f.phone, RosterEntry::local(LocalTrust::Pending, 2))
+        .unwrap();
+    assert!(share_edit_changed(call(&f, &add, no_prompt).await));
+}
+
+#[tokio::test]
+async fn share_edit_refuses_a_missing_regular_grant_or_a_tool_before_prompting() {
+    let f = fixture();
+    let before = snapshot(&f).0;
+    let no_prompt = |_| panic!("an invalid edit should not prompt");
+    let absent = call(&f, &share_edit(true, "write"), no_prompt).await;
+    let HandlerOutcome::Error {
+        code: refusal_code,
+        message,
+        ..
+    } = absent
+    else {
+        panic!("expected exposure refusal, got {absent:?}");
+    };
+    assert_eq!(refusal_code, "fed_bad_request");
+    assert!(
+        message.contains("group 'basic' must expose operation notes/write"),
+        "{message}"
+    );
+
+    let tool = json!({"method": EXPOSE_EDIT, "params": {
+        "add": true, "group": "basic", "module": "notes", "tool": "read", "share": true
+    }});
+    assert_eq!(code(call(&f, &tool, no_prompt).await), "fed_bad_request");
+    assert_eq!(snapshot(&f).0, before);
+}
+
+#[tokio::test]
+async fn share_edit_rechecks_the_regular_grant_after_approval() {
+    let f = fixture();
+    let outcome = call(&f, &share_edit(true, "list"), |_| {
+        f.store
+            .edit_device_configuration(|state| {
+                state.groups.get_mut("basic").unwrap().expose.clear();
+                Ok(())
+            })
+            .unwrap();
+        ready(Ok(()))
+    })
+    .await;
+    assert_eq!(code(outcome), confirmation::STALE);
+    let state = snapshot(&f).0;
+    assert!(state.groups["basic"].expose.is_empty());
+    assert!(state.groups["basic"].share_operations.is_empty());
+}
+
+#[tokio::test]
+async fn share_edit_typed_confirmation_is_bound_to_the_requested_operation() {
+    let f = fixture();
+    f.store
+        .edit_device_configuration(|state| {
+            state
+                .groups
+                .get_mut("basic")
+                .unwrap()
+                .expose
+                .push(json!({"module":"notes","operation":"read"}));
+            Ok(())
+        })
+        .unwrap();
+    let before = snapshot(&f).0;
+    let unsupported = |_| ready(Err(OperatorConfirmError::PresenceUnsupportedPlatform));
+    let mut add = share_edit(true, "list");
+    let issue_ticket = || async {
+        let outcome = call(&f, &add, unsupported).await;
+        let HandlerOutcome::ErrorWithDetail { code, detail, .. } = outcome else {
+            panic!("expected typed confirmation, got {outcome:?}");
+        };
+        assert_eq!(code, confirmation::TYPED_REQUIRED);
+        detail["confirm"].clone()
+    };
+    let mut other = share_edit(true, "read");
+    other["params"]["confirm"] = issue_ticket().await;
+    assert_eq!(
+        code(call(&f, &other, unsupported).await),
+        confirmation::STALE
+    );
+    assert_eq!(snapshot(&f).0, before);
+
+    let confirm = issue_ticket().await;
+    add["params"]["confirm"] = confirm;
+    assert!(share_edit_changed(call(&f, &add, unsupported).await));
+    assert_eq!(
+        snapshot(&f).0.groups["basic"].share_operations,
+        vec![json!({"module":"notes","operation":"list"})]
+    );
+}

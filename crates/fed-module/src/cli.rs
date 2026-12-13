@@ -304,6 +304,23 @@ fn render_exposures(profile: &Profile) -> String {
             writeln!(output, "  {module} {axis} {name}").expect("string write");
         }
     }
+    for (group, entries) in &profile.share_operations {
+        let mut operations: Vec<_> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ExposeEntry::Operation { module, operation } => Some((module, operation)),
+                ExposeEntry::Tool { .. } => None,
+            })
+            .collect();
+        if operations.is_empty() {
+            continue;
+        }
+        operations.sort_unstable();
+        writeln!(output, "Share-sheet operations for profile {group}:").expect("string write");
+        for (module, operation) in operations {
+            writeln!(output, "  {module} operation {operation}").expect("string write");
+        }
+    }
     if output.is_empty() {
         output.push('\n');
     }
@@ -311,8 +328,18 @@ fn render_exposures(profile: &Profile) -> String {
 }
 
 fn cmd_expose_edit(args: &[OsString], action: &str) -> Result<(), CliError> {
+    expose_edit_with(args, action, trust_ops, std::io::stdout())
+}
+
+fn expose_edit_with(
+    args: &[OsString],
+    action: &str,
+    edit: impl FnOnce(&str, Value) -> Result<Value, CliError>,
+    output: impl Write,
+) -> Result<(), CliError> {
     reject_edit_store(args)?;
     let (mut group, mut module, mut tool, mut operation) = (None, None, None, None);
+    let mut share = false;
     let mut i = 0;
     while i < args.len() {
         match string_arg(&args[i], "flag")?.as_str() {
@@ -320,8 +347,15 @@ fn cmd_expose_edit(args: &[OsString], action: &str) -> Result<(), CliError> {
             "--module" => module = Some(parse_string_flag(args, &mut i, "--module")?),
             "--tool" => tool = Some(parse_string_flag(args, &mut i, "--tool")?),
             "--operation" => operation = Some(parse_string_flag(args, &mut i, "--operation")?),
+            "--share" => {
+                share = true;
+                i += 1;
+            }
             other => return Err(unexpected_argument(other)),
         }
+    }
+    if share && (tool.is_some() || operation.is_none()) {
+        return Err(CliError::usage("--share requires --operation, not --tool"));
     }
     if tool.is_some() == operation.is_some() {
         return Err(CliError::usage(
@@ -334,25 +368,23 @@ fn cmd_expose_edit(args: &[OsString], action: &str) -> Result<(), CliError> {
         ("tool", tool)
     } else {
         (
-            "operation",
+            if share {
+                "share-sheet operation"
+            } else {
+                "operation"
+            },
             operation.as_deref().expect("validated exposure axis"),
         )
     };
-    let reply = trust_ops(
-        crate::trust_management::EXPOSE_EDIT,
-        serde_json::json!({
-            "add": action == "add", "group": group, "module": module,
-            "tool": tool, "operation": operation,
-        }),
-    )?;
-    write_expose_edit_result(
-        action,
-        &group,
-        &module,
-        entry,
-        &reply,
-        &mut std::io::stdout().lock(),
-    )
+    let mut params = serde_json::json!({
+        "add": action == "add", "group": group, "module": module,
+        "tool": tool, "operation": operation,
+    });
+    if share {
+        params["share"] = Value::Bool(true);
+    }
+    let reply = edit(crate::trust_management::EXPOSE_EDIT, params)?;
+    write_expose_edit_result(action, &group, &module, entry, &reply, output)
 }
 
 fn write_expose_edit_result(
@@ -363,6 +395,9 @@ fn write_expose_edit_result(
     reply: &Value,
     mut output: impl Write,
 ) -> Result<(), CliError> {
+    if reply["changed"].as_bool() == Some(false) {
+        return writeln!(output, "Nothing changed.").map_err(device_store_error);
+    }
     if action == "add" {
         writeln!(output, "Added {axis} {module}/{entry} to profile {group}.")
     } else {

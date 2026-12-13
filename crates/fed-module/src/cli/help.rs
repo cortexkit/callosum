@@ -172,19 +172,22 @@ name, public key or fingerprint.
         ("peer", _) => ("peer", " <command>\n\n  access        Show what one paired device can use.\n  set-profile   Change a paired device's access profile."),
         ("expose", "show") => ("expose show", " [--store <store-path>]
 
-Show which tools and operations paired devices can access.
+Show which tools and operations paired devices can access, and which
+operations permission groups allow from the share sheet.
 
   --store <store-path>    Use this store instead of the default."),
         ("expose", "add" | "remove") => (
             if action == "add" { "expose add" } else { "expose remove" },
-            " --profile <name> --module <module> (--tool <tool> | --operation <operation>)
+            " --profile <name> --module <module> (--tool <tool> | --operation <operation> [--share])
 
 Widening a paired device's access requires approval through the local daemon.
 
   --profile <name>           Choose the access profile to edit.
   --module <module>          Choose the module that provides the tool or operation.
   --tool <tool>              Change access to this tool.
-  --operation <operation>    Change access to this operation.",
+  --operation <operation>    Change access to this operation.
+  --share                    Edit the share-sheet list instead (requires --operation).
+                             Add the operation to regular exposure first.",
         ),
         ("expose", _) => ("expose", " <command>
 

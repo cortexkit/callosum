@@ -167,6 +167,102 @@ fn expose_edit_prints_the_edit_even_when_no_device_uses_the_group() {
     }
 }
 
+#[test]
+fn expose_share_edits_send_the_operation_and_report_daemon_noops() {
+    let args = [
+        "--share",
+        "--profile",
+        "mobile",
+        "--module",
+        "occipital",
+        "--operation",
+        "upload.place",
+    ]
+    .map(OsString::from);
+    for (action, changed, expected) in [
+        (
+            "add",
+            true,
+            "Added share-sheet operation occipital/upload.place to profile mobile.\n",
+        ),
+        (
+            "remove",
+            true,
+            "Removed share-sheet operation occipital/upload.place from profile mobile.\n",
+        ),
+        ("add", false, "Nothing changed.\n"),
+        ("remove", false, "Nothing changed.\n"),
+    ] {
+        let mut output = Vec::new();
+        expose_edit_with(
+            &args,
+            action,
+            |method, params| {
+                assert_eq!(method, crate::trust_management::EXPOSE_EDIT);
+                assert_eq!(
+                    params,
+                    serde_json::json!({
+                        "add": action == "add", "group": "mobile", "module": "occipital",
+                        "tool": null, "operation": "upload.place", "share": true
+                    })
+                );
+                Ok(serde_json::json!({"changed": changed, "devices": []}))
+            },
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(output, expected.as_bytes());
+    }
+}
+
+#[test]
+fn expose_share_edits_reject_a_tool_or_missing_operation() {
+    for action in ["add", "remove"] {
+        for axis in [&["--tool", "upload"][..], &[]] {
+            let args: Vec<_> = ["--profile", "mobile", "--module", "occipital", "--share"]
+                .into_iter()
+                .chain(axis.iter().copied())
+                .map(OsString::from)
+                .collect();
+            let error = expose_edit_with(
+                &args,
+                action,
+                |_, _| panic!("invalid args reached daemon"),
+                Vec::new(),
+            )
+            .unwrap_err();
+            assert_eq!(error.message, "--share requires --operation, not --tool");
+        }
+    }
+}
+
+#[test]
+fn expose_show_appends_share_operations_by_group_even_without_a_device() {
+    let identity = DeviceKeypair::generate().unwrap();
+    let peer = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a";
+    let profile = Profile::parse(&serde_json::json!({
+        "expose_profiles": {
+            "mobile": {
+                "expose": [{"module": "occipital", "operation": "upload.place"}],
+                "share_operations": [{"module": "occipital", "operation": "upload.place"}]
+            },
+            "unused": {
+                "expose": [{"module": "notes", "operation": "read"}],
+                "share_operations": [{"module": "notes", "operation": "read"}]
+            }
+        },
+        "peers": [{"name": "phone", "public_key_hex": peer, "expose_profile": "mobile", "bind_identity": {"session": "mobile"}}]
+    }).to_string(), identity.public()).unwrap();
+    assert_eq!(
+        render_exposures(&profile),
+        format!(
+            "phone {peer}\n  occipital operation upload.place\n\
+         Share-sheet operations for profile mobile:\n  occipital operation upload.place\n\
+         Share-sheet operations for profile unused:\n  notes operation read\n"
+        )
+    );
+}
+
 /// Replacing a daemon-owned token and pin must not remove stored revocations.
 /// Legacy join and acknowledgement lists are discarded during the startup copy.
 #[test]

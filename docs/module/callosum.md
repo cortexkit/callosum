@@ -189,6 +189,9 @@ To change a permission group, edit it with
 (or `--operation <operation>`), and assign a group to a device with
 `ck callosum peer set-profile --peer <name> --profile <group>`.
 The daemon asks you before either command adds access for a paired device.
+Use `--share` with `ck callosum expose add|remove ... --operation <operation>` to
+edit the group's share-sheet list (`expose show` lists it by group); add the
+operation to regular exposure first.
 
 ### Choose the message hub
 
