@@ -2662,6 +2662,13 @@ it.
 | `fed.effect_status` | Any local caller (local effect-status consumers; a send-log miss proves non-execution only for change requests, because pure-call effect ids are never logged, fed-wire §8.8) | Never federated |
 | `callosum.identity_read` | Any local caller | Never federated |
 | `callosum.computers_read` | reserved:cingulate or direct caller | Never federated |
+| `callosum.fleet_keybook_read` | nonce-verified `fleet-guard/v1` module | Never federated |
+| `callosum.fleet_keybook_watch` | nonce-verified `fleet-guard/v1` module | Never federated |
+| `callosum.fleet_result_report` | nonce-verified `fleet-guard/v1` module; issuer only | Never federated |
+| `callosum.fleet_revoke_sign` | nonce-verified `fleet-guard/v1` module; issuer only | Never federated |
+| `callosum.fleet_resync` | nonce-verified `fleet-guard/v1` module | Never federated |
+| `callosum.fleet_record_status` | reserved:cingulate or direct caller | Never federated |
+| `callosum.fleet_record_status_watch` | reserved:cingulate or direct caller | Never federated |
 | `callosum.account_read` | Any local caller (including the local management client) | Never federated |
 | `callosum.account_pin_read` | `reserved:ckbus` only | Never federated |
 | `callosum.hub_read` | `reserved:ckbus` only | Never federated |
@@ -3217,6 +3224,94 @@ An outage leaves the row intact, logs once, and retries with delays of 1 s,
 doubling to 60 s. Bus failures never block a store write, a local call or
 startup, and do not fail health. Retries reuse the same message id; consumers
 must deduplicate because broker deduplication has a bounded window.
+
+## Fleet permission records: guard contract
+
+Declare `{"fleet-guard/v1":{"kinds":[...]}}` in your manifest's `role_declarations`.
+Use the signed kind names `fleet-grant/v1`, `fleet-revoke/v1` and `fleet-setting/v1`
+for the kinds you handle. Connected Devices uses the live, nonce-verified module
+registration. Your module id must match the record's `issuer`.
+
+Verify each container with `cortexkit-fleet-records` 0.2.0. Connected Devices
+pre-filters for delivery but does not decide which permissions to apply. Check
+that `issuer` and a setting's `subject.guard` name your module. Persist the
+effect, exact container bytes, whether the record has been applied before, and
+the obligation to report in one transaction. Keep enforcement history,
+including removals and replacements, in your own store.
+
+### Operations your guard serves
+
+Admit only `reserved:callosum` on your local management surface:
+
+| Operation and parameters | Result |
+| --- | --- |
+| `fleet.record_deliver {container_b64url}` | `{}`. Delivery is at least once. Report the answer separately and return the same answer on redelivery of the same record id and digest. |
+| `fleet.records_held {cursor?}` | `{containers_b64url: [...], next_cursor?}`. Page through grants still in their delivery window and all held revokes, preserving the original container bytes. |
+| `fleet.records_caught_up {through}` | `{}`. `through` is the record bucket's cut revision. Act on it only after processing all earlier deliveries. Connected Devices waits for the cut's addressed revokes and settings to be answered and for held revokes addressed here to clear. If the bucket is unreachable, keep restored fleet grants suspended. |
+
+### Operations your guard calls
+
+- `callosum.fleet_keybook_read {}` returns `{devices, computers}`.
+  The device rows are `{fingerprint, public_key_b64url, registered_at_ms, removed_after?}`;
+  the computer rows are `{box_id, public_keys_b64url: [...]}`. A retained removed device
+  without an active registration has `registered_at_ms: 0` and `removed_after` set.
+  Give both timestamps to the crate: removed device keys still verify revokes,
+  but do not authorize new grants or settings. Computer keys are the paired
+  computers' announced fleet-record keys and this computer's own vault-backed
+  announcement, when available. The process also keeps earlier versions it
+  has seen for this computer and for each peer's unchanged pairing and machine
+  id. `callosum.fleet_keybook_watch {}`
+  sends a complete initial book and the complete book on changes. The vault
+  keeps its own key book.
+- `callosum.fleet_result_report {record_id, record_digest, seq, state, reason?, superseded_by?}`
+  replies `{queued: true}` after recording the answer and its outbox entry.
+  Only the issuer may report, for an exact id and digest delivered to it or
+  held locally (a record returned by its `fleet.records_held`, or a local revoke
+  already queued). Increase `seq` per record in your store; a report at or below
+  the last accepted `seq` is acknowledged without replacing the accepted answer.
+  Use the crate's result states and field rules. `waiting` requires
+  `signer_unknown` or `guard_unavailable`; `refused` can carry a reason;
+  `superseded` can carry `generation_conflict` and/or the winning setting id.
+  Other states omit both optional fields. `queued` does not mean published.
+- `callosum.fleet_revoke_sign {record}` takes only the canonical revoke record
+  object, not a container or a signer field. Connected Devices supplies the
+  signer `{key: "computer", box_id: <this machine id>}` when signing. The record
+  must decode as `fleet-revoke/v1`, name the caller as `issuer`, name the current
+  fleet, and scope `computers` to `"fleet"` or exactly this machine in a list.
+  `issued_at_ms` can be up to five minutes ahead; there is no lower bound.
+  `{queued: true, record_id}` means the record is durable, not signed or published.
+  Persist the person's confirmed intent with the local removal and retry the
+  exact same record after a lost reply. If fleet identity is unavailable, the
+  call refuses with retryable `fed_not_ready`.
+- `callosum.fleet_resync {}` replies `{}` and requests full redelivery, including
+  grants already answered. Use it after a store restore or loss. Connected
+  Devices accepts `seq` from the start again. Published result revisions still
+  build on the last known revision so readers do not prefer a stale result to
+  the guard's new answer. Connected Devices runs the caught-up barrier for the
+  new cut.
+
+### Status for clients
+
+`callosum.fleet_record_status {records: [{id, digest}]}` accepts up to 64 records
+and returns `{records: [...]}`. An unseen record is `{id, digest, known: false}`.
+A known record also has `kind`, `targets_complete` and `targets`. For a fleet-wide
+record without the authenticated member list, `targets_complete` is false;
+the list contains this machine and computers with verified results, not every
+paired computer. Each target has `machine_id`, `state` and, when applicable,
+`reason`, `superseded_by`, `result_at_ms` and `revision`.
+
+| State | Meaning |
+| --- | --- |
+| `queued` | The local revoke or answer is durable but not yet published. |
+| `pending` | There is no local guard answer yet. |
+| `waiting` | A prerequisite is missing: `signer_unknown` or `guard_unavailable`. |
+| `unconfirmed` | The other computer's key is known, but there is no valid result for this record in its slot. |
+| `unverifiable` | No authenticated key is available for that computer (`reason: "not_paired"`). |
+| `applied`, `applied_overridden`, `refused`, `expired`, `removed`, `superseded` | The guard's answer. A remote answer shows its signed time and revision, not an assertion that it is current. |
+
+`callosum.fleet_record_status_watch` takes the same parameters and sends the
+full status response initially and on change. Both status operations are local
+and admit only `reserved:cingulate` or the direct caller.
 
 ## Local producer operation: `callosum.push_submit`
 

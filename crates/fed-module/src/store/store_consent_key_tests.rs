@@ -247,6 +247,10 @@ fn consent_key_voucher_permission_is_live_and_withdrawal_and_restart_are_atomic(
     assert!(vouch(first).is_some());
     let initial = fleet().fleet_since_ms.unwrap();
     assert!(fleet().fleet_records);
+    assert_eq!(
+        store.fleet_device_keys().unwrap()[&fingerprint].registered_at_ms,
+        initial
+    );
     let registration = registrations(&store, app);
 
     assert!(vouch(second).is_some());
@@ -284,9 +288,17 @@ fn consent_key_voucher_permission_is_live_and_withdrawal_and_restart_are_atomic(
         .unwrap();
     assert!(!fleet().fleet_records);
     assert_eq!(fleet().fleet_since_ms, None);
+    let book = store.fleet_device_keys().unwrap();
+    assert_eq!(book[&fingerprint].registered_at_ms, 0);
+    assert_eq!(book[&fingerprint].removed_after, Some(removed));
+    assert_eq!(book[&fingerprint].public_key, key.as_bytes());
     assert!(permission(second, true).unwrap());
     assert!(fleet().fleet_records);
     assert!(fleet().fleet_since_ms.unwrap() > removed);
+    assert_eq!(
+        store.fleet_device_keys().unwrap()[&fingerprint].registered_at_ms,
+        fleet().fleet_since_ms.unwrap()
+    );
     assert_eq!(
         store.approval_key_removed_after(&fingerprint).unwrap(),
         Some(removed)
@@ -626,7 +638,7 @@ fn trust_export_and_import_keep_removals_but_not_active_keys() {
     assert_eq!(
         document["tables"]["approval_key_removals"],
         serde_json::json!([
-            {"fingerprint":{"type":"text","value":key_fingerprint(1)}, "removed_ms":{"type":"integer","value":20}}
+            {"fingerprint":{"type":"text","value":key_fingerprint(1)}, "removed_ms":{"type":"integer","value":20}, "public_key":{"type":"blob","value":hex::encode(key(1))}}
         ])
     );
 
@@ -647,6 +659,10 @@ fn trust_export_and_import_keep_removals_but_not_active_keys() {
     import_trust_document(&artifact.bytes, &target, None).unwrap();
     let imported = FedStore::open(&descriptor(&target)).unwrap();
     assert!(imported.consent_key_owners().unwrap().is_empty());
+    let keys = imported.fleet_device_keys().unwrap();
+    assert_eq!(keys[&key_fingerprint(1)].public_key, key(1));
+    assert_eq!(keys[&key_fingerprint(1)].registered_at_ms, 0);
+    assert!(!keys.contains_key(&key_fingerprint(2)));
     assert_eq!(
         imported
             .approval_key_removed_after(&key_fingerprint(1))
@@ -668,6 +684,86 @@ fn trust_export_and_import_keep_removals_but_not_active_keys() {
     drop(imported);
     std::fs::remove_dir_all(source).unwrap();
     std::fs::remove_dir_all(target).unwrap();
+}
+
+#[test]
+fn consent_key_fleet_book_allows_unpaired_phones_revokes_but_not_earlier_grants() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use cortexkit_fleet_records::{self as records, Context, DeviceKey, KeyBook, Kind, Refusal};
+    struct Book(std::collections::BTreeMap<String, DeviceKey>);
+    impl KeyBook for Book {
+        fn device(&self, id: &str) -> Option<DeviceKey> {
+            self.0.get(id).cloned()
+        }
+        fn computer(&self, _: &str) -> Vec<[u8; 32]> {
+            vec![]
+        }
+    }
+    let dir = temp_dir("fleet-phone-removal");
+    drop(FedStore::open(&descriptor(&dir)).unwrap());
+    let phone = DeviceKeypair::generate().unwrap().public();
+    pair_phone(&dir.join("store.db"), phone);
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    let vectors: serde_json::Value = serde_json::from_str(records::vectors::VECTORS_JSON).unwrap();
+    let id = "d12fb2a6953f71ca1db2bb3853709e1afa1835b83c0dd113b64eeadeddeb4913";
+    let key: [u8; 65] = URL_SAFE_NO_PAD
+        .decode(vectors["keys"]["devices"][id].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    store
+        .consent_key_register(phone, current_counter(&store, phone), &key, || 1_000_000)
+        .unwrap();
+    let check = |name, book: &Book| {
+        let case = vectors["wire"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == name)
+            .unwrap();
+        records::verify(
+            case["container"].as_str().unwrap().as_bytes(),
+            &Context {
+                expected_kinds: &[Kind::Grant, Kind::Revoke],
+                fleet_id: vectors["fleet_id"].as_str().unwrap(),
+                machine_id: vectors["machine_id"].as_str().unwrap(),
+                now_ms: 1_000_000,
+                keys: book,
+                first_apply: false,
+            },
+        )
+    };
+    assert!(
+        check("grant_p256", &Book(store.fleet_device_keys().unwrap())).is_ok(),
+        "first registration may follow signing"
+    );
+    store.roster_delete(phone).unwrap();
+    let book = Book(store.fleet_device_keys().unwrap());
+    assert_eq!(book.0[id].registered_at_ms, 0);
+    assert_eq!(check("grant_p256", &book), Err(Refusal::SignerRemoved));
+    assert!(check("revoke_device", &book).is_ok());
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn consent_key_fleet_book_does_not_retain_a_never_counted_vouch() {
+    let dir = temp_dir("fleet-never-counted");
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    let peer = DeviceKeypair::generate().unwrap().public();
+    store.store.with_conn(|conn| conn.execute(
+        "INSERT INTO consent_keys (peer_pubkey_hex, pairing_id, public_key, registered_ms, source, fleet_since_ms)
+         VALUES (?1, 'old:1', ?2, 1, 'vouched', 1)", rusqlite::params![peer.to_hex(), key(1).as_slice()],
+    )).unwrap();
+    assert!(store.fleet_device_keys().unwrap().is_empty());
+    store.roster_delete(peer).unwrap();
+    assert!(store
+        .approval_key_removed_after(&key_fingerprint(1))
+        .unwrap()
+        .is_some());
+    assert!(store.fleet_device_keys().unwrap().is_empty());
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn turn_off_operation(store: &FedStore, phone: PublicKey) -> DeviceAccessChoices {

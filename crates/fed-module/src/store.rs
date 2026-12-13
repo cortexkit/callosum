@@ -115,6 +115,7 @@ const DECLARED_OPERATION_OFF_SCHEMA: u32 = 79;
 const DEVICE_ACCESS_SCHEMA: u32 = 81;
 const PAIRED_DEVICE_SCHEMA: u32 = 82;
 const APPROVAL_KEY_REMOVALS_SCHEMA: u32 = 96;
+const FLEET_CARRIER_SCHEMA: u32 = 97;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 
 const RDV_TOMBSTONE_SUMMARY_BACKFILL_MARKER: &str = "rdv_tombstone_summary_v21";
@@ -238,11 +239,11 @@ const TRUST_TABLES: &[TrustTableSpec] = &[
         columns: &["peer_key_hex"],
         order_by: "peer_key_hex",
     },
-    // Approval keys themselves are not restored, but their removals are: a
-    // restore must not let a record signed before a removal apply again.
+    // Restore the removal history, including keys known before removal so
+    // their revokes still verify. Active registrations are not restored.
     TrustTableSpec {
         name: "approval_key_removals",
-        columns: &["fingerprint", "removed_ms"],
+        columns: &["fingerprint", "removed_ms", "public_key"],
         order_by: "fingerprint",
     },
     // Switch approvals are local trust, not session state. Restoring them must
@@ -491,6 +492,9 @@ const EPHEMERAL_TABLES: &[&str] = &[
     // A phone's config-approval key belongs to one pairing on this store.
     // An import replaces the pairings, so phones register their keys again.
     "consent_keys",
+    "fleet_containers_seen",
+    "fleet_answers",
+    "fleet_outbox",
     "device_access_replays",
     // Written fresh by the import itself after this table set is cleared.
     "trust_restore_unconfirmed",
@@ -2240,13 +2244,13 @@ mod n1_ceremony_binding_tests;
 mod n1_session_facts_tests;
 
 #[cfg(test)]
-struct TestDir {
+pub(crate) struct TestDir {
     path: std::path::PathBuf,
 }
 
 #[cfg(test)]
 impl TestDir {
-    fn new(label: &str) -> Self {
+    pub(crate) fn new(label: &str) -> Self {
         let path = std::env::temp_dir().join(format!("{label}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&path).unwrap();
         Self { path }
@@ -2309,6 +2313,8 @@ mod send_log;
 #[cfg(test)]
 use send_log::*;
 
+mod fleet_carrier;
+pub(crate) use fleet_carrier::{FleetReportWrite, SeenFleetContainer};
 mod trust;
 #[cfg(test)]
 pub(crate) use trust::arm_pairing_before_commit_fault;
@@ -2345,6 +2351,7 @@ source_files!(
         "store/audit.rs",
         "store/authority.rs",
         "store/consent_key.rs",
+        "store/fleet_carrier.rs",
         "store/core.rs",
         "store/cpair.rs",
         "store/ledger.rs",

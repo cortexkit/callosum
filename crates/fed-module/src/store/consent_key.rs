@@ -257,7 +257,12 @@ fn write_key(
             return Ok(ConsentKeyRegistration::AlreadyRegistered);
         }
         if old.bytes != public_key {
-            record_removal(tx, &old.bytes, now_ms)?;
+            record_removal(
+                tx,
+                &old.bytes,
+                now_ms,
+                fleet_records_conn(tx, peer_hex, old)?,
+            )?;
         }
     }
     tx.execute(
@@ -275,11 +280,26 @@ fn write_key(
     })
 }
 
-fn record_removal(tx: &rusqlite::Transaction<'_>, key: &[u8], now_ms: i64) -> rusqlite::Result<()> {
+fn record_removal(
+    tx: &rusqlite::Transaction<'_>,
+    key: &[u8],
+    now_ms: i64,
+    eligible: bool,
+) -> rusqlite::Result<()> {
+    let fingerprint = crate::approval_public_key::key_fingerprint(key);
+    if removal_key_column(tx)? {
+        tx.execute(
+            "INSERT INTO approval_key_removals (fingerprint, removed_ms, public_key) VALUES (?1, ?2, ?3)
+             ON CONFLICT(fingerprint) DO UPDATE SET removed_ms = MAX(removed_ms, excluded.removed_ms),
+                 public_key = COALESCE(public_key, excluded.public_key)",
+            rusqlite::params![fingerprint, now_ms, eligible.then_some(key)],
+        )?;
+        return Ok(());
+    }
     tx.execute(
         "INSERT INTO approval_key_removals (fingerprint, removed_ms) VALUES (?1, ?2)
          ON CONFLICT(fingerprint) DO UPDATE SET removed_ms = MAX(removed_ms, excluded.removed_ms)",
-        rusqlite::params![crate::approval_public_key::key_fingerprint(key), now_ms],
+        rusqlite::params![fingerprint, now_ms],
     )?;
     Ok(())
 }
@@ -300,6 +320,13 @@ fn fleet_restart_ms(conn: &rusqlite::Connection, key: &[u8], now_ms: i64) -> rus
             .map(|next| now_ms.max(next))
             .ok_or_else(|| rusqlite::Error::IntegralValueOutOfRange(0, removed))
     })
+}
+
+fn removal_key_column(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('approval_key_removals') WHERE name = 'public_key')",
+        [], |row| row.get(0),
+    )
 }
 
 /// Capture the old eligibility before a voucher's roster, tombstones, or
@@ -343,7 +370,7 @@ pub(super) fn voucher_after(
             tx.execute("UPDATE consent_keys SET fleet_since_ms = ?3 WHERE vouched_by = ?1 AND public_key = ?2",
                 rusqlite::params![hex, key, since])?;
         } else {
-            record_removal(tx, &key, now)?;
+            record_removal(tx, &key, now, true)?;
         }
     }
     Ok(())
@@ -395,13 +422,17 @@ fn remove_key(
     pairing: &str,
     now_ms: i64,
 ) -> rusqlite::Result<bool> {
+    let eligible = read_registration(tx, peer_hex, pairing)?
+        .map(|row| fleet_records_conn(tx, peer_hex, &row))
+        .transpose()?
+        .unwrap_or(false);
     let removed: Option<Vec<u8>> = tx.query_row(
         "DELETE FROM consent_keys WHERE peer_pubkey_hex = ?1 AND pairing_id = ?2 RETURNING public_key",
         rusqlite::params![peer_hex, pairing],
         |row| row.get(0),
     ).optional()?;
     if let Some(key) = removed {
-        record_removal(tx, &key, now_ms)?;
+        record_removal(tx, &key, now_ms, eligible)?;
         Ok(true)
     } else {
         Ok(false)
@@ -416,6 +447,36 @@ pub(super) fn delete_peer_keys(
     keep_pairing: Option<&str>,
     now_ms: i64,
 ) -> rusqlite::Result<()> {
+    let eligible = eligible_keys_before_removal(tx, peer_hex)?;
+    delete_peer_keys_with_eligibility(tx, peer_hex, keep_pairing, now_ms, &eligible)
+}
+
+pub(super) fn eligible_keys_before_removal(
+    conn: &rusqlite::Connection,
+    peer_hex: &str,
+) -> rusqlite::Result<std::collections::BTreeSet<Vec<u8>>> {
+    let mut keys = std::collections::BTreeSet::new();
+    if removal_key_column(conn)? {
+        let mut query =
+            conn.prepare("SELECT pairing_id FROM consent_keys WHERE peer_pubkey_hex = ?1")?;
+        for pairing in query.query_map([peer_hex], |row| row.get::<_, String>(0))? {
+            if let Some(row) = read_registration(conn, peer_hex, &pairing?)? {
+                if fleet_records_conn(conn, peer_hex, &row)? {
+                    keys.insert(row.bytes);
+                }
+            }
+        }
+    }
+    Ok(keys)
+}
+
+pub(super) fn delete_peer_keys_with_eligibility(
+    tx: &rusqlite::Transaction<'_>,
+    peer_hex: &str,
+    keep_pairing: Option<&str>,
+    now_ms: i64,
+    eligible: &std::collections::BTreeSet<Vec<u8>>,
+) -> rusqlite::Result<()> {
     if !table_exists(tx, "consent_keys")? {
         return Ok(());
     }
@@ -429,13 +490,56 @@ pub(super) fn delete_peer_keys(
     };
     if !keys.is_empty() && table_exists(tx, "approval_key_removals")? {
         for key in keys {
-            record_removal(tx, &key, now_ms)?;
+            record_removal(tx, &key, now_ms, eligible.contains(&key))?;
         }
     }
     Ok(())
 }
 
 impl FedStore {
+    pub(crate) fn fleet_device_keys(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, cortexkit_fleet_records::DeviceKey>, StoreError>
+    {
+        use cortexkit_fleet_records::{fingerprint, DeviceKey};
+        self.store.with_conn(|conn| {
+            let snapshot = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
+            let conn = &snapshot;
+            let mut keys = std::collections::BTreeMap::new();
+            let mut removals = conn.prepare("SELECT public_key, fingerprint, removed_ms FROM approval_key_removals")?;
+            let mut rows = removals.query([])?;
+            let mut removed_at = std::collections::BTreeMap::new();
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(1)?;
+                let removed_after = nonnegative_i64(row.get(2)?, "removed_ms")?;
+                if let Some(public_key) = row.get::<_, Option<Vec<u8>>>(0)? {
+                    // A trust import must not bind bytes to a different fingerprint.
+                    if fingerprint(&public_key) == id && ApprovalKey::parse(&public_key).is_some() {
+                        keys.insert(id.clone(), DeviceKey { public_key, registered_at_ms: 0, removed_after: Some(removed_after) });
+                    }
+                }
+                removed_at.insert(id, removed_after);
+            }
+            let mut registrations = conn.prepare("SELECT peer_pubkey_hex, pairing_id FROM consent_keys ORDER BY peer_pubkey_hex, pairing_id")?;
+            let mut rows = registrations.query([])?;
+            while let Some(row) = rows.next()? {
+                let peer: String = row.get(0)?;
+                let pairing: String = row.get(1)?;
+                if let Some(row) = read_key_identity(conn, &peer, &pairing)? {
+                    if let Some(registered_at_ms) = row.fleet.fleet_since_ms {
+                        let public_key = row.key.as_bytes().to_vec();
+                        let fingerprint = fingerprint(&public_key);
+                        if keys.get(&fingerprint).is_none_or(|key| key.registered_at_ms <= registered_at_ms) {
+                            let removed_after = removed_at.get(&fingerprint).copied();
+                            keys.insert(fingerprint, DeviceKey { public_key, registered_at_ms, removed_after });
+                        }
+                    }
+                }
+            }
+            Ok(keys)
+        })
+    }
+
     /// The most recent explicit removal of this approval key, even if it
     /// has since registered again. Restoring a store is not a removal.
     pub fn approval_key_removed_after(&self, fingerprint: &str) -> Result<Option<u64>, StoreError> {

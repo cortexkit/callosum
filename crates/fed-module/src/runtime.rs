@@ -517,6 +517,7 @@ pub struct VaultOwnKeyRecord {
 #[derive(Default)]
 pub(crate) struct OwnRecordSessions {
     state: StdMutex<OwnRecordSessionsState>,
+    key_changes: watch::Sender<u64>,
 }
 
 #[derive(Default)]
@@ -2645,6 +2646,12 @@ macro_rules! source_files {
 #[cfg(test)]
 source_files!(
     production: [
+        "fleet_carrier.rs",
+        "fleet_carrier/delivery.rs",
+        "fleet_carrier/keybook.rs",
+        "fleet_carrier/management.rs",
+        "fleet_carrier/protocol.rs",
+        "fleet_carrier/status.rs",
         "runtime/admission.rs",
         "runtime/audit_retention.rs",
         "runtime/authority.rs",
@@ -2687,6 +2694,7 @@ source_files!(
         "runtime/subscriptions.rs",
     ],
     tests: [
+        "fleet_carrier/tests.rs",
         "runtime/remote_pair/tests.rs",
         "runtime/remote_pair/approval_key_tests.rs",
         "runtime/remote_pair/batch_tests.rs",

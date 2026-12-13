@@ -65,6 +65,34 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
             "reserved:cingulate or direct caller",
         ),
         ("callosum.account_read", "any local caller"),
+        (
+            "callosum.fleet_keybook_read",
+            "nonce-verified `fleet-guard/v1` module",
+        ),
+        (
+            "callosum.fleet_keybook_watch",
+            "nonce-verified `fleet-guard/v1` module",
+        ),
+        (
+            "callosum.fleet_result_report",
+            "nonce-verified `fleet-guard/v1` module",
+        ),
+        (
+            "callosum.fleet_revoke_sign",
+            "nonce-verified `fleet-guard/v1` module",
+        ),
+        (
+            "callosum.fleet_resync",
+            "nonce-verified `fleet-guard/v1` module",
+        ),
+        (
+            "callosum.fleet_record_status",
+            "reserved:cingulate or direct caller",
+        ),
+        (
+            "callosum.fleet_record_status_watch",
+            "reserved:cingulate or direct caller",
+        ),
         ("callosum.account_pin_read", "reserved:ckbus"),
         ("callosum.hub_read", "reserved:ckbus"),
         ("callosum.hub_watch", "reserved:ckbus"),
@@ -243,6 +271,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("remote_pair_runtime::handle_approval_key_confirm(")
                 || body.contains("local_approval_key::handle(")
                 || body.contains("computers_read::handle_value(")
+                || body.contains("fleet_carrier::handle(")
                 || body.contains("push_targets::handle_value(")
                 || body.contains("push_submit::handle_value(")
                 || body.contains("secret_ops::handle(")
@@ -265,6 +294,13 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "\"fed.effect_status\"" => "fed.effect_status",
                 "IDENTITY_READ_OPERATION" => "callosum.identity_read",
                 "fed_module::computers_read::OPERATION" => "callosum.computers_read",
+                "fleet_carrier::KEYBOOK_READ" => "callosum.fleet_keybook_read",
+                "fleet_carrier::KEYBOOK_WATCH" => "callosum.fleet_keybook_watch",
+                "fleet_carrier::REPORT" => "callosum.fleet_result_report",
+                "fleet_carrier::REVOKE_SIGN" => "callosum.fleet_revoke_sign",
+                "fleet_carrier::RESYNC" => "callosum.fleet_resync",
+                "fleet_carrier::STATUS" => "callosum.fleet_record_status",
+                "fleet_carrier::STATUS_WATCH" => "callosum.fleet_record_status_watch",
                 "ACCOUNT_READ_OPERATION" => "callosum.account_read",
                 "ACCOUNT_PIN_READ_OPERATION" => "callosum.account_pin_read",
                 "HUB_READ_OPERATION" => "callosum.hub_read",

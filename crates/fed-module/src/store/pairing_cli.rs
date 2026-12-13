@@ -649,6 +649,9 @@ fn retire_roster_entry(
             } else {
                 let before = super::consent_key::voucher_before(&transaction, peer_pubkey_hex)
                     .map_err(store_error)?;
+                delete_peer_projections_conn(&transaction, peer_pubkey_hex).map_err(|error| {
+                    StoreError::Backend(format!("delete retired projections: {error}"))
+                })?;
                 transaction
                     .execute(
                         "DELETE FROM roster WHERE peer_pubkey_hex = ?1",
@@ -701,9 +704,6 @@ fn retire_roster_entry(
                         })?;
                 }
 
-                delete_peer_projections_conn(&transaction, peer_pubkey_hex).map_err(|error| {
-                    StoreError::Backend(format!("delete retired projections: {error}"))
-                })?;
                 super::consent_key::voucher_after(&transaction, peer_pubkey_hex, before)
                     .map_err(store_error)?;
 
@@ -850,6 +850,10 @@ pub(super) fn roster_cli_compare_and_grant_tx(
         .is_some();
     let before = super::consent_key::voucher_before(transaction, peer_pubkey_hex)
         .map_err(|error| StoreError::Backend(format!("read old voucher permission: {error}")))?;
+    let eligible_keys =
+        super::consent_key::eligible_keys_before_removal(transaction, peer_pubkey_hex).map_err(
+            |error| StoreError::Backend(format!("read old fleet key eligibility: {error}")),
+        )?;
     // Only a grant that can actually write draws from the sequence. A draw
     // whose conditional update then matches nothing just leaves a gap, which
     // is harmless: the fence needs values that never repeat, not dense ones.
@@ -1006,11 +1010,12 @@ pub(super) fn roster_cli_compare_and_grant_tx(
             .map_err(|error| StoreError::Backend(format!("clear re-paired peer facts: {error}")))?;
         // The previous pairing's approval key must register again under the
         // new pairing. Record the removal so earlier approvals stay cancelled.
-        super::consent_key::delete_peer_keys(
+        super::consent_key::delete_peer_keys_with_eligibility(
             transaction,
             peer_pubkey_hex,
             None,
             decimal_sql_value(now_unix_ms(), "approval key removal time")?,
+            &eligible_keys,
         )
         .map_err(|error| StoreError::Backend(format!("clear re-paired consent keys: {error}")))?;
         super::consent_key::voucher_after(transaction, peer_pubkey_hex, before).map_err(

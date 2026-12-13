@@ -1,0 +1,312 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+use cortexkit_fleet_records::{
+    self as records, fingerprint,
+    result::{self, ResultContext, ResultRecord},
+    Computers, KeyBook, Record,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use super::{
+    keybook::FleetKeyBook,
+    management::{validate_lookup, Error},
+    protocol::{decode_any, Meta},
+    BucketEntry, FleetCarrier, FleetLease,
+};
+use crate::blocking::run_blocking;
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Lookup {
+    pub id: String,
+    pub digest: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StatusRequest {
+    records: Vec<Lookup>,
+}
+
+impl StatusRequest {
+    pub(super) fn validate(self) -> Result<Vec<Lookup>, Error> {
+        if self.records.len() > 64
+            || self
+                .records
+                .iter()
+                .any(|row| !validate_lookup(&row.id, &row.digest))
+        {
+            return Err(Error::bad("expected up to 64 fleet record ids and digests"));
+        }
+        Ok(self.records)
+    }
+}
+
+type ResultBinding = (String, String, String, String);
+
+#[derive(Default)]
+pub(super) struct Results {
+    pub fleet: String,
+    raw: BTreeMap<String, Vec<u8>>,
+    confirmed: BTreeMap<ResultBinding, (ResultRecord, String, Vec<u8>)>,
+}
+
+impl Results {
+    pub(super) fn observe(&mut self, lease: &FleetLease, keys: &FleetKeyBook, entry: BucketEntry) {
+        let Some(bytes) = entry.bytes else {
+            self.raw.remove(&entry.key);
+            return;
+        };
+        self.remember(lease, keys, &entry.key, &bytes);
+        self.raw.insert(entry.key, bytes);
+    }
+
+    pub(super) fn recheck(&mut self, lease: &FleetLease, keys: &FleetKeyBook) {
+        let raw = std::mem::take(&mut self.raw);
+        for (slot, bytes) in &raw {
+            self.remember(lease, keys, slot, bytes);
+        }
+        self.raw = raw;
+    }
+
+    fn remember(&mut self, lease: &FleetLease, keys: &FleetKeyBook, slot: &str, bytes: &[u8]) {
+        let Some(Record::Result(claim)) = decode_any(bytes) else {
+            return;
+        };
+        let Some((id, machine)) = slot.split_once('.') else {
+            return;
+        };
+        let context = ResultContext {
+            fleet_id: &lease.id,
+            machine_id: machine,
+            expected_guard: &claim.guard,
+            now_ms: fed_core::time::now_ms(),
+            keys,
+            record_id: id,
+            record_digest: &claim.record_digest,
+        };
+        let Some(signed) = verify_slot(slot, bytes, &context) else {
+            return;
+        };
+        let Some(canonical) = Record::Result(signed.clone()).canonical_bytes().ok() else {
+            return;
+        };
+        let hash = fingerprint(&canonical);
+        let binding = (
+            signed.record_id.clone(),
+            signed.record_digest.clone(),
+            signed.guard.clone(),
+            signed.machine_id.clone(),
+        );
+        if self
+            .confirmed
+            .get(&binding)
+            .is_none_or(|(old, old_hash, _)| (signed.revision, &hash) > (old.revision, old_hash))
+        {
+            self.confirmed
+                .insert(binding, (signed, hash, bytes.to_vec()));
+        }
+    }
+
+    fn verified(
+        &self,
+        lease: &FleetLease,
+        keys: &FleetKeyBook,
+        lookup: &Lookup,
+        issuer: &str,
+    ) -> BTreeMap<String, ResultRecord> {
+        let prefix = (lookup.id.clone(), lookup.digest.clone(), issuer.to_owned());
+        let start = (
+            prefix.0.clone(),
+            prefix.1.clone(),
+            prefix.2.clone(),
+            String::new(),
+        );
+        self.confirmed
+            .range(start..)
+            .take_while(|((id, digest, guard, _), _)| {
+                id == &prefix.0 && digest == &prefix.1 && guard == &prefix.2
+            })
+            .filter_map(|((id, digest, guard, machine), (_, _, bytes))| {
+                let context = ResultContext {
+                    fleet_id: &lease.id,
+                    machine_id: machine,
+                    expected_guard: guard,
+                    now_ms: fed_core::time::now_ms(),
+                    keys,
+                    record_id: id,
+                    record_digest: digest,
+                };
+                let slot = records::result_key(id, machine).ok()?;
+                verify_slot(&slot, bytes, &context).map(|result| (machine.clone(), result))
+            })
+            .collect()
+    }
+}
+
+pub(super) fn verify_slot(
+    slot: &str,
+    bytes: &[u8],
+    context: &ResultContext<'_>,
+) -> Option<ResultRecord> {
+    if records::result_key(context.record_id, context.machine_id)
+        .ok()?
+        .as_str()
+        != slot
+    {
+        return None;
+    }
+    result::verify(bytes, context).ok()
+}
+
+impl FleetCarrier {
+    pub(super) async fn status(self: &Arc<Self>, records: Vec<Lookup>) -> Result<Value, Error> {
+        if let Some(lease) = self.active() {
+            let carrier = self.clone();
+            let lookup = records.clone();
+            let snapshot = run_blocking("fleet records status", move || {
+                let keys = carrier.book().map_err(Error::backend)?;
+                let results = carrier.results.lock().unwrap_or_else(|p| p.into_inner());
+                let guards = carrier.guards.borrow().clone();
+                let statuses = lookup
+                    .iter()
+                    .map(|record| carrier.status_row(&lease, record, &keys, &results, &guards))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok::<_, Error>((lease, statuses))
+            })
+            .await
+            .map_err(Error::backend)??;
+            if !snapshot.0.cancelled.is_cancelled() {
+                return Ok(json!({"records":snapshot.1}));
+            }
+        }
+        Ok(json!({"records":records.iter().map(unknown).collect::<Vec<_>>()}))
+    }
+
+    pub(super) fn status_row(
+        &self,
+        lease: &FleetLease,
+        lookup: &Lookup,
+        keys: &FleetKeyBook,
+        results: &Results,
+        guards: &super::Guards,
+    ) -> Result<Value, Error> {
+        let (id, digest) = (&lookup.id, &lookup.digest);
+        let answer = self
+            .store
+            .fleet_answer(&lease.id, id, digest)
+            .map_err(Error::backend)?;
+        let local = self
+            .store
+            .fleet_local_revoke(&lease.id, id, digest)
+            .map_err(Error::backend)?;
+        let seen = self
+            .store
+            .fleet_record_from_bucket(&lease.id, id, digest)
+            .map_err(Error::backend)?;
+        let Some(bytes) = answer
+            .as_ref()
+            .map(|answer| &answer.record)
+            .or(local.as_ref())
+            .or(seen.as_ref().map(|(record, _)| record))
+        else {
+            return Ok(unknown(lookup));
+        };
+        let record = Record::decode(bytes).map_err(Error::backend)?;
+        let Some(meta) = Meta::from_record(&record) else {
+            return Ok(unknown(lookup));
+        };
+        let verified = if results.fleet == lease.id {
+            results.verified(lease, keys, lookup, meta.issuer)
+        } else {
+            BTreeMap::new()
+        };
+        let (targets, complete) = match meta.computers {
+            Some(Computers::Listed(targets)) => {
+                (targets.iter().cloned().collect::<BTreeSet<_>>(), true)
+            }
+            _ => match self.members.members(&lease.id) {
+                Some(targets) => (
+                    targets.into_iter().chain([self.machine.clone()]).collect(),
+                    true,
+                ),
+                None => (
+                    verified
+                        .keys()
+                        .cloned()
+                        .chain([self.machine.clone()])
+                        .collect(),
+                    false,
+                ),
+            },
+        };
+
+        let mut rows = Vec::new();
+        for machine in targets {
+            let row = if machine == self.machine {
+                if let Some(answer) = &answer {
+                    if answer.queued {
+                        json!({"machine_id":machine,"state":"queued"})
+                    } else if let Record::Result(answer) =
+                        Record::decode(&answer.answer).map_err(Error::backend)?
+                    {
+                        answer_row(&answer, false)
+                    } else {
+                        json!({"machine_id":machine,"state":"pending"})
+                    }
+                } else if local.is_some() {
+                    json!({"machine_id":machine,"state":"queued"})
+                } else if let Some(reason) =
+                    match seen.as_ref().map(|(_, outcome)| outcome.as_str()) {
+                        Some("signer_unknown") => Some("signer_unknown"),
+                        Some("deliver")
+                            if !guards.get(meta.issuer).is_some_and(|guard| {
+                                guard.ready && guard.kinds.contains(&record.kind())
+                            }) =>
+                        {
+                            Some("guard_unavailable")
+                        }
+                        _ => None,
+                    }
+                {
+                    json!({"machine_id":machine,"state":"waiting","reason":reason})
+                } else {
+                    json!({"machine_id":machine,"state":"pending"})
+                }
+            } else if let Some(answer) = verified.get(&machine) {
+                answer_row(answer, true)
+            } else if keys.computer(&machine).is_empty() {
+                json!({"machine_id":machine,"state":"unverifiable","reason":"not_paired"})
+            } else {
+                json!({"machine_id":machine,"state":"unconfirmed"})
+            };
+            rows.push(row);
+        }
+        Ok(
+            json!({"id":id,"digest":digest,"known":true,"kind":meta.kind,"targets_complete":complete,"targets":rows}),
+        )
+    }
+}
+
+fn unknown(lookup: &Lookup) -> Value {
+    json!({"id":lookup.id,"digest":lookup.digest,"known":false})
+}
+
+fn answer_row(answer: &ResultRecord, signed_revision: bool) -> Value {
+    let mut row =
+        json!({"machine_id":answer.machine_id,"state":answer.state,"result_at_ms":answer.at_ms});
+    if let Some(reason) = &answer.reason {
+        row["reason"] = json!(reason);
+    }
+    if let Some(id) = &answer.superseded_by {
+        row["superseded_by"] = json!(id);
+    }
+    if signed_revision {
+        row["revision"] = json!(answer.revision);
+    }
+    row
+}

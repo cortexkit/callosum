@@ -26,6 +26,7 @@ use fed_core::identity::DeviceKeypair;
 use fed_core::rdv::LocalTombstoneRecord;
 use fed_module::blocking::run_blocking;
 use fed_module::devices_watch;
+use fed_module::fleet_carrier;
 use fed_module::forwarder::{LEDGERED_IN_FLIGHT_GAUGE, PEER_KEYS_READ_OPERATION};
 use fed_module::management_watch::blocking_management_read;
 use fed_module::peer_keys::{self, local_peer_keys_read};
@@ -430,6 +431,13 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     description: Some("Reads machine ids, fingerprints and display names of this computer and its paired computers.".into()),
                     kind: ManagementOperationKind::Query,
                 },
+                fleet_operation(fleet_carrier::KEYBOOK_READ, "Read the local fleet record key book.", ManagementOperationKind::Query),
+                fleet_operation(fleet_carrier::KEYBOOK_WATCH, "Watch the local fleet record key book.", ManagementOperationKind::Query),
+                fleet_operation(fleet_carrier::REPORT, "Queue the issuing guard's answer for a fleet record.", ManagementOperationKind::Mutate),
+                fleet_operation(fleet_carrier::REVOKE_SIGN, "Queue the issuing guard's local fleet revoke.", ManagementOperationKind::Mutate),
+                fleet_operation(fleet_carrier::RESYNC, "Request full fleet record redelivery to the caller.", ManagementOperationKind::Mutate),
+                fleet_operation(fleet_carrier::STATUS, "Read fleet record status.", ManagementOperationKind::Query),
+                fleet_operation(fleet_carrier::STATUS_WATCH, "Watch fleet record status.", ManagementOperationKind::Query),
                 ManagementOperation {
                     name: ACCOUNT_READ_OPERATION.to_string(),
                     description: Some("Returns the CortexKit account id in this device's local rendezvous credential; local only.".to_string()),
@@ -679,6 +687,8 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
     .build();
     for watch in [
         HUB_WATCH_OPERATION,
+        fleet_carrier::KEYBOOK_WATCH,
+        fleet_carrier::STATUS_WATCH,
         PAIRING_QR_WATCH_OPERATION,
         DEVICES_WATCH_OPERATION,
         PAIRING_CANDIDATES_WATCH_OPERATION,
@@ -697,6 +707,18 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         );
     }
     manifest
+}
+
+fn fleet_operation(
+    name: &str,
+    description: &str,
+    kind: ManagementOperationKind,
+) -> ManagementOperation {
+    ManagementOperation {
+        name: name.into(),
+        description: Some(description.into()),
+        kind,
+    }
 }
 
 /// The supervised module: HELLO under the daemon-supplied id, then run
@@ -842,6 +864,7 @@ async fn run_module(
         candidate_updates: std::sync::OnceLock::new(),
         device_keypair: std::sync::Mutex::new(None),
         peer_keys: std::sync::Mutex::new(None),
+        fleet_carrier: std::sync::OnceLock::new(),
         listen_addr: std::sync::OnceLock::new(),
         pairing_qr: std::sync::OnceLock::new(),
         device_approvals: std::sync::OnceLock::new(),
@@ -1210,6 +1233,17 @@ async fn run_module(
         .peer_keys
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&rendezvous_runtime));
+    if let Some(machine_id) = handle.machine_id() {
+        let carrier = fleet_carrier::FleetCarrier::disconnected(
+            store.clone(),
+            machine_id.as_str().into(),
+            rendezvous_runtime.clone(),
+            shared.catalog.fleet_guards(),
+            shared.dispatch.clone(),
+        );
+        let _ = handler_state.fleet_carrier.set(carrier.clone());
+        tokio::spawn(carrier.run(shutdown.clone()));
+    }
     let listener = replay_roster_then_bind(
         &store,
         &rendezvous_runtime,
@@ -1643,6 +1677,7 @@ struct FedModuleHandlerState {
     /// The runtime that owns the one accessor for peer names and keys, set
     /// once the peer runtimes are built.
     peer_keys: std::sync::Mutex<Option<Arc<RendezvousRuntime>>>,
+    fleet_carrier: std::sync::OnceLock<Arc<fleet_carrier::FleetCarrier>>,
     listen_addr: std::sync::OnceLock<std::net::SocketAddr>,
     pairing_qr: std::sync::OnceLock<Arc<fed_module::pairing_qr::PairingQr>>,
     device_approvals: std::sync::OnceLock<device_approvals::Cloud>,
@@ -2029,6 +2064,22 @@ impl ModuleHandler for FedModuleHandler {
                     keypair.as_deref(),
                     caller.as_ref(),
                     &request.value,
+                )
+                .await
+            }
+            fleet_carrier::KEYBOOK_READ
+            | fleet_carrier::KEYBOOK_WATCH
+            | fleet_carrier::REPORT
+            | fleet_carrier::REVOKE_SIGN
+            | fleet_carrier::RESYNC
+            | fleet_carrier::STATUS
+            | fleet_carrier::STATUS_WATCH => {
+                fleet_carrier::handle(
+                    self.state.fleet_carrier.get(),
+                    caller.as_ref(),
+                    &operation,
+                    &body,
+                    &ctx,
                 )
                 .await
             }
@@ -2603,6 +2654,9 @@ impl ModuleHandler for FedModuleHandler {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let (mut status, mut summary, mut metrics) = self.state.health.report_async().await;
+        if let Some(carrier) = self.state.fleet_carrier.get() {
+            metrics["fleet_containers_dropped"] = serde_json::json!(carrier.dropped_containers());
+        }
         if let Some((stage, message)) = stage {
             metrics["startup_stage"] = serde_json::json!(stage);
             // The daemon delays opening new routes until the module is ready.
@@ -4163,6 +4217,7 @@ mod tests {
             candidate_updates: std::sync::OnceLock::new(),
             device_keypair: std::sync::Mutex::new(None),
             peer_keys: std::sync::Mutex::new(None),
+            fleet_carrier: std::sync::OnceLock::new(),
             listen_addr: std::sync::OnceLock::new(),
             pairing_qr: std::sync::OnceLock::new(),
             device_approvals: std::sync::OnceLock::new(),
@@ -4518,6 +4573,7 @@ mod tests {
                 candidate_updates: std::sync::OnceLock::new(),
                 device_keypair: std::sync::Mutex::new(None),
                 peer_keys: std::sync::Mutex::new(None),
+                fleet_carrier: std::sync::OnceLock::new(),
                 listen_addr: std::sync::OnceLock::new(),
                 pairing_qr: std::sync::OnceLock::new(),
                 device_approvals: std::sync::OnceLock::new(),

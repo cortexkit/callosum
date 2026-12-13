@@ -1,0 +1,313 @@
+//! Local carriage of signed fleet records. Only guards decide permission effects.
+
+mod delivery;
+mod keybook;
+mod management;
+mod protocol;
+mod status;
+
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use cortexkit_fleet_records::{Kind, Signer};
+use futures_util::stream::BoxStream;
+use serde_json::{json, Value};
+use subc_control::{CatalogEntry, CatalogState, RouteTargetPin};
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    runtime::RendezvousRuntime,
+    store::FedStore,
+    subc::{ConsumerDispatchShared, LocalManagementCall},
+};
+
+pub use management::{
+    handle, KEYBOOK_READ, KEYBOOK_WATCH, REPORT, RESYNC, REVOKE_SIGN, STATUS, STATUS_WATCH,
+};
+
+const ROLE: &str = "fleet-guard/v1";
+const GRANT: &str = "fleet-grant/v1";
+const REVOKE: &str = "fleet-revoke/v1";
+const SETTING: &str = "fleet-setting/v1";
+const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Guard {
+    pub module: String,
+    pub pin: RouteTargetPin,
+    kinds: Vec<Kind>,
+    ready: bool,
+}
+
+impl Guard {
+    fn token(&self) -> String {
+        format!("{}:{}", self.pin.incarnation, self.pin.spawn)
+    }
+}
+
+pub type Guards = BTreeMap<String, Guard>;
+
+pub(crate) fn guard_registry(entries: &[CatalogEntry]) -> Guards {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            if !entry.nonce_verified
+                || !matches!(entry.state, None | Some(CatalogState::Running))
+                || !fed_core::profile::valid_identifier(&entry.module_id)
+            {
+                return None;
+            }
+            let declaration = entry.role_declarations.get(ROLE)?;
+            let names = declaration
+                .get("kinds")?
+                .as_array()?
+                .iter()
+                .map(Value::as_str)
+                .collect::<Option<Vec<_>>>()?;
+            let kinds = names
+                .into_iter()
+                .filter_map(|kind| match kind {
+                    GRANT => Some(Kind::Grant),
+                    REVOKE => Some(Kind::Revoke),
+                    SETTING => Some(Kind::Setting),
+                    _ => None,
+                })
+                .collect();
+            let module = entry.module_id.clone();
+            Some((
+                module.clone(),
+                Guard {
+                    module,
+                    kinds,
+                    ready: entry.ready,
+                    pin: RouteTargetPin {
+                        incarnation: entry.incarnation.clone()?,
+                        spawn: entry.spawn?,
+                    },
+                },
+            ))
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Bucket {
+    Records,
+    Results,
+}
+
+#[derive(Clone, Debug)]
+pub struct BucketEntry {
+    pub key: String,
+    pub revision: u64,
+    /// A delete marker has no bytes. It is not a permission revocation.
+    pub bytes: Option<Vec<u8>>,
+}
+
+pub struct BucketCut {
+    pub through: u64,
+    pub entries: Vec<BucketEntry>,
+    pub changes: BoxStream<'static, Result<BucketEntry, String>>,
+}
+
+#[async_trait::async_trait]
+pub trait FleetBucket: Send + Sync {
+    async fn get(
+        &self,
+        fleet: &str,
+        bucket: Bucket,
+        key: &str,
+    ) -> Result<Option<BucketEntry>, String>;
+    async fn create_or_same(
+        &self,
+        fleet: &str,
+        bucket: Bucket,
+        key: &str,
+        bytes: Vec<u8>,
+    ) -> Result<(), String>;
+    async fn update(
+        &self,
+        fleet: &str,
+        bucket: Bucket,
+        key: &str,
+        bytes: Vec<u8>,
+        expected_revision: u64,
+    ) -> Result<(), String>;
+    /// The initial entries and stream start at the same cut, without a gap.
+    async fn watch(&self, fleet: &str, bucket: Bucket, prefix: &str) -> Result<BucketCut, String>;
+}
+
+pub struct FleetSignature {
+    pub signer: Signer,
+    pub signature: Vec<u8>,
+}
+
+#[async_trait::async_trait]
+pub trait FleetSigner: Send + Sync {
+    async fn sign(&self, canonical_record: &[u8]) -> Result<FleetSignature, String>;
+}
+
+#[async_trait::async_trait]
+pub trait GuardCaller: Send + Sync {
+    async fn call(&self, guard: &Guard, method: &str, params: Value) -> Result<Value, String>;
+}
+
+#[async_trait::async_trait]
+pub trait FleetIdentity: Send + Sync {
+    async fn current(&self) -> Result<Option<String>, String>;
+}
+
+/// Authenticated membership, independent of the paired-computer roster.
+pub trait FleetMembers: Send + Sync {
+    fn members(&self, fleet: &str) -> Option<Vec<String>>;
+}
+
+struct AwaitingIdentityLog;
+impl FleetMembers for AwaitingIdentityLog {
+    fn members(&self, _fleet: &str) -> Option<Vec<String>> {
+        None
+    }
+}
+
+#[async_trait::async_trait]
+impl FleetIdentity for ConsumerDispatchShared {
+    async fn current(&self) -> Result<Option<String>, String> {
+        let bytes = self
+            .call_management(
+                crate::subc::VAULT_MODULE_ID,
+                json!({"method":"fleet.list","params":{}})
+                    .to_string()
+                    .into_bytes(),
+                CALL_TIMEOUT,
+            )
+            .await?;
+        let reply: Value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+        let result = &reply["result"];
+        if !result["fleets"].is_array()
+            || !result.as_object().is_some_and(|fields| {
+                fields.contains_key("current") && !fields.contains_key("error")
+            })
+        {
+            return Err("fleet.list did not return a fleet snapshot".into());
+        }
+        match &result["current"] {
+            Value::Null => Ok(None),
+            Value::String(id) if !id.is_empty() => Ok(Some(id.clone())),
+            _ => Err("fleet.list returned an invalid current fleet".into()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl GuardCaller for ConsumerDispatchShared {
+    async fn call(&self, guard: &Guard, method: &str, params: Value) -> Result<Value, String> {
+        let body = json!({"method":method,"params":params})
+            .to_string()
+            .into_bytes();
+        let response = self
+            .call_fleet_guard(&guard.module, guard.pin.clone(), body, CALL_TIMEOUT)
+            .await?;
+        let response: Value =
+            serde_json::from_slice(&response).map_err(|error| error.to_string())?;
+        response
+            .get("result")
+            .filter(|result| result.is_object() && result.get("error").is_none())
+            .cloned()
+            .ok_or_else(|| "fleet guard did not return a result".into())
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FleetLease {
+    id: String,
+    generation: u64,
+    cancelled: CancellationToken,
+}
+
+#[derive(Default)]
+struct Fence {
+    active: Option<FleetLease>,
+    generation: u64,
+}
+
+pub struct FleetCarrier {
+    store: Arc<FedStore>,
+    machine: String,
+    runtime: Option<Arc<RendezvousRuntime>>,
+    guards: watch::Receiver<Guards>,
+    caller: Arc<dyn GuardCaller>,
+    identity: Arc<dyn FleetIdentity>,
+    members: Arc<dyn FleetMembers>,
+    bucket: Option<Arc<dyn FleetBucket>>,
+    fence: Mutex<Fence>,
+    keybook: Mutex<keybook::ComputerHistory>,
+    results: Mutex<status::Results>,
+    delivering: Mutex<Option<delivery::InFlight>>,
+    changed: watch::Sender<u64>,
+    cut_requested: watch::Sender<u64>,
+    refresh_requested: tokio::sync::Notify,
+    dropped: std::sync::atomic::AtomicU64,
+}
+
+impl FleetCarrier {
+    pub fn disconnected(
+        store: Arc<FedStore>,
+        machine: String,
+        runtime: Arc<RendezvousRuntime>,
+        guards: watch::Receiver<Guards>,
+        dispatch: Arc<ConsumerDispatchShared>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            machine,
+            runtime: Some(runtime),
+            guards,
+            caller: dispatch.clone(),
+            identity: dispatch,
+            members: Arc::new(AwaitingIdentityLog),
+            bucket: None,
+            fence: Mutex::default(),
+            keybook: Mutex::default(),
+            results: Mutex::default(),
+            delivering: Mutex::default(),
+            changed: watch::Sender::new(0),
+            cut_requested: watch::Sender::new(0),
+            refresh_requested: tokio::sync::Notify::new(),
+            dropped: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    /// Called by the transport once the authenticated hub reconnects.
+    pub fn hub_reconnected(&self) {
+        self.refresh_requested.notify_one();
+    }
+
+    pub fn dropped_containers(&self) -> u64 {
+        self.dropped.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn active(&self) -> Option<FleetLease> {
+        self.fence
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .active
+            .clone()
+    }
+
+    fn signal(&self) {
+        self.changed.send_modify(|rev| *rev = rev.wrapping_add(1));
+    }
+
+    fn recut(&self) {
+        self.cut_requested
+            .send_modify(|rev| *rev = rev.wrapping_add(1));
+    }
+}
+
+#[cfg(test)]
+#[path = "fleet_carrier/tests.rs"]
+mod tests;
