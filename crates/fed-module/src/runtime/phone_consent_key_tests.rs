@@ -579,7 +579,7 @@ async fn read_inventory_row(
     inventory_row(&bytes, peer.harness.peer_public)
 }
 
-async fn phone_removal_samples() -> serde_json::Value {
+pub(crate) async fn phone_removal_samples() -> serde_json::Value {
     use serde_json::json;
 
     let mut peer = removal_sample_peer(DeviceClass::Phone, 0x45).await;
@@ -598,7 +598,7 @@ async fn phone_removal_samples() -> serde_json::Value {
     json!({"remove": removed, "status": status})
 }
 
-async fn app_removal_samples() -> serde_json::Value {
+pub(crate) async fn app_removal_samples() -> serde_json::Value {
     use crate::approval_public_key::{fixture as rsa, ApprovalKey};
     use serde_json::{json, Value};
 

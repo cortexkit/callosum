@@ -2689,6 +2689,7 @@ source_files!(
     tests: [
         "runtime/remote_pair/tests.rs",
         "runtime/remote_pair/approval_key_tests.rs",
+        "runtime/remote_pair/desktop_approver_revouch_tests.rs",
         "runtime/remote_pair/batch_tests.rs",
         "runtime/away_tests.rs",
         "runtime/remote_providers_tests.rs",

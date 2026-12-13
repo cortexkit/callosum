@@ -5,6 +5,8 @@ use super::*;
 
 #[path = "approval_key_tests.rs"]
 mod approval_key_tests;
+#[path = "desktop_approver_revouch_tests.rs"]
+mod desktop_approver_revouch_tests;
 use crate::runtime::qr_pairing_tests::Fixture;
 use fed_core::{
     frame::FedHeader,
