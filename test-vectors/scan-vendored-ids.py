@@ -1653,6 +1653,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated config-consent-v6 vectors)",
         "source_path": "crates/fed-module/src/consent_key_tests.rs",
     },
+    "test-vectors/config-consent-v6.1/README.md": {
+        "sha256": "ece02519fa2c147b633853093a72ffd5c7019ad8753950baf19927385e8779fd",
+        "source_repo": "callosum (production-generated config-consent-v6.1 vectors)",
+        "source_path": "test-vectors/config-consent-v6.1/README.md",
+    },
+    "test-vectors/config-consent-v6.1/SHA256SUMS": {
+        "sha256": "9a77cbd5684d8ecc5e8463a8ad18efb3952b6a3a551d7e159094f360c88d460d",
+        "source_repo": "callosum (production-generated config-consent-v6.1 vectors)",
+        "source_path": "crates/fed-module/src/consent_key_tests.rs",
+    },
+    "test-vectors/config-consent-v6.1/key-operations.json": {
+        "sha256": "a5342e57f9956c93fe8a50b39e71bba39ff203048fe4db09904888d959f31a08",
+        "source_repo": "callosum (production-generated config-consent-v6.1 vectors)",
+        "source_path": "crates/fed-module/src/consent_key_tests.rs",
+    },
     "test-vectors/computers-read-v1/README.md": {
         "sha256": "4042a914a09b6251f6fbb5e7094a6a7c3092e65036a7dc0acaed2f4e32d3095b",
         "source_repo": "callosum (production-generated computers-read-v1 vectors)",
@@ -1681,6 +1696,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     "test-vectors/local-approval-key-v1/cases.json": {
         "sha256": "652bdf8f7467e650703279e32177192ca48bdad326e7029e542e5f8b59042557",
         "source_repo": "callosum (production-generated local-approval-key-v1 vectors)",
+        "source_path": "crates/fed-module/src/local_approval_key_tests.rs",
+    },
+    "test-vectors/local-approval-key-v1.1/README.md": {
+        "sha256": "98fff01d904f71a956b14234a7276c5d3966d4aa1b07583f386c3f66ab6495b0",
+        "source_repo": "callosum (production-generated local-approval-key-v1.1 vectors)",
+        "source_path": "test-vectors/local-approval-key-v1.1/README.md",
+    },
+    "test-vectors/local-approval-key-v1.1/SHA256SUMS": {
+        "sha256": "f5af62a4c21148ebb088869ba4bdee8556de39b27dafdd9caae09d6555c90375",
+        "source_repo": "callosum (production-generated local-approval-key-v1.1 vectors)",
+        "source_path": "crates/fed-module/src/local_approval_key_tests.rs",
+    },
+    "test-vectors/local-approval-key-v1.1/cases.json": {
+        "sha256": "6eb967256495278d4280fbf69282e8656183ee9ecadfa5dd456be57938d6fbd2",
+        "source_repo": "callosum (production-generated local-approval-key-v1.1 vectors)",
         "source_path": "crates/fed-module/src/local_approval_key_tests.rs",
     },
     "test-vectors/desktop-approver-v1/README.md": {
