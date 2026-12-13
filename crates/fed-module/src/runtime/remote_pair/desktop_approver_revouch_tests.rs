@@ -1,5 +1,4 @@
 use super::approval_key_tests::{allow_app, pair_app, request, sample_rig};
-use super::*;
 use crate::runtime::tests::phone_consent_key_tests::{app_removal_samples, phone_removal_samples};
 use fed_core::approval_key::{Frame as KeyFrame, FEATURE};
 use serde_json::{json, Value};
@@ -72,7 +71,7 @@ async fn desktop_approver_revouch_vectors_match_production() {
         }
         (vouch_header, result_header)
     };
-    let (first_reply, (_first_vouch, first_result)) = tokio::join!(
+    let (first_reply, (_first_vouch, mut first_result)) = tokio::join!(
         crate::remote_pair_runtime::approval_key::confirm(
             Some(&rig.hub),
             Some(route_token.clone()),
