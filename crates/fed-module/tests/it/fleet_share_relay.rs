@@ -13,7 +13,10 @@ use crate::common::{
     start_daemon_in, unique_temp_dir, wait_for_callosum_listener, DaemonRig, TempDir,
 };
 use fed_core::identity::{DeviceKeypair, PublicKey};
-use fed_module::sharing::{automatic_share, operation_digest, Approval};
+use fed_module::{
+    sharing::{automatic_share, operation_digest, Approval},
+    REMOTE_PROVIDERS_READ_OPERATION,
+};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -150,8 +153,8 @@ impl Rig {
         seed_approval(&serving_store, a_key);
         seed_roster_class(&serving_store, phone, Some("phone"), None);
         seed_roster_class(&serving_store, app, Some("app"), None);
-        // The probe is not part of the share. It keeps a management re-export
-        // reachable when the switch is Off, so a call can observe B's refusal.
+        // The independent probe keeps the management surface reachable even
+        // after A applies the catalog without the share's operations.
         let peer = |name, key: PublicKey| {
             json!({
                 "name":name, "public_key_hex":key.to_hex(), "expose_profile":"probe",
@@ -264,6 +267,65 @@ impl Rig {
             }})).unwrap(), Default::default()).await.expect("turn the coordination share Off");
     }
 
+    async fn wait_for_share_off(&self, caller: &mut Caller) {
+        let fingerprint = self.b_key.fingerprint();
+        let request = json!({"method": REMOTE_PROVIDERS_READ_OPERATION, "params": {}}).to_string();
+        timeout(WAIT, async {
+            let mut control = connect_consumer(&self.origin.connection_file).await;
+            for corr in 1.. {
+                let modules = catalog_modules(&mut control, corr, WAIT).await;
+                let probe_only = modules.iter().any(|entry| {
+                    entry["module_id"] == caller.target
+                        && entry["roles"].as_array().is_some_and(|roles| {
+                            roles
+                                .iter()
+                                .filter_map(|role| role["operations"].as_array())
+                                .flatten()
+                                .map(|op| op["name"].as_str())
+                                .eq([Some(FLEET_PROBE)])
+                        })
+                });
+                if !probe_only {
+                    continue;
+                }
+
+                // SUBC lists the replacement before Callosum activates it.
+                // The old generation has drained, so the inventory must list
+                // Prefrontal again before it is safe to send the sampled call.
+                let observed = caller.invoke_on(Some("callosum"), &request).await;
+                let bytes: Vec<u8> = serde_json::from_value(observed["response_bytes"].clone())
+                    .unwrap_or_else(|_| {
+                        panic!("A's remote-provider inventory read failed: {observed}")
+                    });
+                let inventory: Value = serde_json::from_slice(&bytes).unwrap();
+                if inventory["computers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|peer| {
+                        peer["fingerprint"] == fingerprint
+                            && peer["reachable"] == true
+                            && peer["away_since_ms"].is_null()
+                            && peer["modules"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .any(|id| id == FLEET)
+                    })
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "A did not activate a probe-only re-export of {}",
+                caller.target
+            )
+        });
+    }
+
     async fn away(&mut self, request: &str, caller: &mut Caller) -> Value {
         self.serving.child.start_kill().unwrap();
         let store = rusqlite::Connection::open_with_flags(
@@ -344,6 +406,10 @@ struct Caller {
 
 impl Caller {
     async fn invoke(&mut self, body: &str) -> Value {
+        self.invoke_on(None, body).await
+    }
+
+    async fn invoke_on(&mut self, target: Option<&str>, body: &str) -> Value {
         self.corr += 1;
         let request = Frame::build(
             FrameType::Request,
@@ -352,7 +418,7 @@ impl Caller {
             self.route.1,
             self.corr,
             serde_json::to_vec(
-                &json!({"name":FLEET_PROBE,"arguments":{"target":self.target,"body":body}}),
+                &json!({"name":FLEET_PROBE,"arguments":{"target":target.unwrap_or(&self.target),"body":body}}),
             )
             .unwrap(),
         )
@@ -487,6 +553,7 @@ async fn fleet_share_relay_vectors() {
 
     let request = PAYLOADS[0].1;
     rig.switch_off().await;
+    rig.wait_for_share_off(&mut caller).await;
     let off = caller.error(request, "fed_not_exposed").await;
     assert!(
         rig.records.try_recv().is_err(),
