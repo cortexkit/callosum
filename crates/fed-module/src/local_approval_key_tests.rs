@@ -280,6 +280,7 @@ async fn local_approval_key_decline_or_route_end_does_not_replace_a_key() {
         assert_eq!(row.registered_ms, 10);
     }
 }
+#[tokio::test]
 async fn local_approval_key_confirmation_vectors_match_production() {
     let fixture = Fixture::new();
     let register_new = registration(&p256());

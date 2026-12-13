@@ -578,6 +578,7 @@ fn only_the_fixed_list_skips_exposure_in_the_forwarder() {
     );
     assert_eq!(production.matches("batch_offer").count(), 14);
 }
+#[tokio::test]
 async fn desktop_app_status_vectors_match_production() {
     let fixture = Fixture::new("desktop-vectors");
     let notices = Notices::default();
