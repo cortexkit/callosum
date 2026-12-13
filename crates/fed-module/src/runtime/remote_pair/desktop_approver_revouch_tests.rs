@@ -267,7 +267,7 @@ async fn desktop_approver_revouch_vectors_match_production() {
     fixed_pairing(&mut typed_retry_reply);
     fixed_pairing(&mut typed_result);
     let fixed_token = "00".repeat(16);
-    let mut typed_challenge_request =
+    let typed_challenge_request =
         json!({"method": crate::APPROVAL_KEY_CONFIRM_OPERATION, "params": params});
     let typed_challenge_reply = json!({"code": crate::trust_confirmation::TYPED_REQUIRED, "message": "this platform requires typed operator confirmation", "detail": {"summary": "Let Alfonso Desktop on this computer answer approvals from \"Test VM\"?", "confirm": fixed_token.clone()}});
     let mut typed_retry_request =
