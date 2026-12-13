@@ -24,7 +24,7 @@ impl crate::config_consent::ModuleService for NoopNotices {
 
 fn fixed_pairing(value: &mut Value) {
     if let Some(pairing) = value["pairing_id"].as_str() {
-        let suffix = pairing.split(':').last().unwrap_or("1");
+        let suffix = pairing.split(':').next_back().unwrap_or("1");
         value["pairing_id"] = json!(format!("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:{suffix}"));
     }
 }

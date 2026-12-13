@@ -72,7 +72,7 @@ async fn signed_registry_rename_supplies_the_confirmer_name_on_an_existing_sessi
     assert_eq!(binding.confirmer_name.as_str(), "Studio Mac");
 }
 
-struct Rig {
+pub(crate) struct Rig {
     fixture: Fixture,
     hub: Arc<RemotePairHub>,
     confirmer: DeviceKeypair,
