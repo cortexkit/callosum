@@ -2696,6 +2696,7 @@ source_files!(
     ],
     tests: [
         "fleet_carrier/membership_tests.rs",
+        "fleet_carrier/status_vectors_tests.rs",
         "fleet_carrier/tests.rs",
         "runtime/remote_pair/tests.rs",
         "runtime/remote_pair/approval_key_tests.rs",

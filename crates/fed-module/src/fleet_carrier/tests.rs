@@ -21,6 +21,8 @@ use tokio::sync::{broadcast, mpsc};
 
 #[path = "membership_tests.rs"]
 mod membership_tests;
+#[path = "status_vectors_tests.rs"]
+mod status_vectors_tests;
 
 fn vectors() -> Value {
     serde_json::from_str(records::vectors::VECTORS_JSON).unwrap()
@@ -970,5 +972,66 @@ fn fleet_carrier_status_binds_machine_slot_and_guard_and_distinguishes_unverifia
     assert_eq!(
         row["targets"][1],
         json!({"machine_id":OTHER,"state":"removed","result_at_ms":10,"revision":8})
+    );
+}
+
+fn status_of_remote_without_result(paired: bool, key: Option<[u8; 32]>) -> Value {
+    let fixture = Fixture::new();
+    let carrier = &fixture.carrier;
+    let (_, mut record, _) = record_vector("revoke_ed25519");
+    let Record::Revoke(revoke) = &mut record else {
+        panic!("expected a revoke vector");
+    };
+    revoke.computers = records::Computers::Listed(vec![SELF.into(), OTHER.into()]);
+    let bytes = record.canonical_bytes().unwrap();
+    let lookup = Lookup {
+        id: Meta::from_record(&record).unwrap().id.into(),
+        digest: fingerprint(&bytes),
+    };
+    carrier
+        .store
+        .fleet_queue_revoke(FLEET, &lookup.id, &lookup.digest, ISSUER, &bytes)
+        .unwrap();
+    let mut keys = FleetKeyBook::default();
+    if paired {
+        keys.paired_computers.insert(OTHER.into());
+    }
+    if let Some(key) = key {
+        keys.computers.insert(OTHER.into(), BTreeSet::from([key]));
+    }
+    let row = carrier
+        .status_row(
+            &carrier.active().unwrap(),
+            &lookup,
+            &keys,
+            &Results::default(),
+            &fixture.guards.borrow(),
+        )
+        .unwrap();
+    row["targets"][1].clone()
+}
+
+#[test]
+fn fleet_carrier_status_without_result_with_known_key_is_unconfirmed() {
+    let key = SigningKey::from_bytes(&[33; 32]).verifying_key().to_bytes();
+    assert_eq!(
+        status_of_remote_without_result(true, Some(key)),
+        json!({"machine_id":OTHER,"state":"unconfirmed"})
+    );
+}
+
+#[test]
+fn fleet_carrier_status_without_result_for_keyless_paired_computer_is_key_unknown() {
+    assert_eq!(
+        status_of_remote_without_result(true, None),
+        json!({"machine_id":OTHER,"state":"unverifiable","reason":"key_unknown"})
+    );
+}
+
+#[test]
+fn fleet_carrier_status_without_result_for_unpaired_computer_is_not_paired() {
+    assert_eq!(
+        status_of_remote_without_result(false, None),
+        json!({"machine_id":OTHER,"state":"unverifiable","reason":"not_paired"})
     );
 }

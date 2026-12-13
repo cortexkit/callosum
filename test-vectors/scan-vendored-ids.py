@@ -201,6 +201,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (daemon-recorded provider-route-binds-v1 vectors)",
         "source_path": "crates/fed-module/tests/it/provider_route_binds.rs",
     },
+    "test-vectors/fleet-record-status-v1/README.md": {
+        "sha256": "ec9d33fbfedd33d9e17373ad9493a233f3de7367ba10ec8a527738f46eade460",
+        "source_repo": "callosum (fleet-record-status-v1 vectors)",
+        "source_path": "test-vectors/fleet-record-status-v1/README.md",
+    },
+    "test-vectors/fleet-record-status-v1/SHA256SUMS": {
+        "sha256": "0767056b1a6df819560d7deb4fa9f4e930d575ea9f219e13ad9f79c669184d6a",
+        "source_repo": "callosum (fleet-record-status-v1 vectors)",
+        "source_path": "test-vectors/fleet-record-status-v1/SHA256SUMS",
+    },
+    "test-vectors/fleet-record-status-v1/cases.json": {
+        "sha256": "6ac1028547d2ab1c79d2075d3961b1773296f8c793659064955ca008251e0c99",
+        "source_repo": "callosum (production-generated fleet-record-status-v1 vectors)",
+        "source_path": "crates/fed-module/src/fleet_carrier/status_vectors_tests.rs",
+    },
     "test-vectors/fleet-share-relay-v1/README.md": {
         "sha256": "b79b69203fff14bc6e7c02fb894f27925ddad3dfca6ade18a3677458b1ff9c07",
         "source_repo": "callosum (fleet-share-relay-v1 vectors)",

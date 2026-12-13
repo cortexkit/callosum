@@ -308,7 +308,7 @@ fn fleet_status_shows_nonremoved_members_including_unpaired_and_marks_stale_inco
             {"machine_id":SELF,"state":"queued"},
             {"machine_id":OTHER,"state":"unconfirmed"},
             {"machine_id":THIRD,"state":"unverifiable","reason":"not_paired"},
-            {"machine_id":NO_KEY,"state":"unconfirmed"},
+            {"machine_id":NO_KEY,"state":"unverifiable","reason":"key_unknown"},
         ])
     );
     let stale = row(Some(reply(Some(HUB_SPKI), true, rows())));

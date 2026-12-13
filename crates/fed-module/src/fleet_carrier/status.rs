@@ -284,11 +284,13 @@ impl FleetCarrier {
                 } else {
                     json!({"machine_id":machine,"state":"pending"})
                 }
-            } else if match members {
-                Some(_) => !keys.paired_computers.contains(&machine),
-                None => keys.computer(&machine).is_empty(),
-            } {
-                json!({"machine_id":machine,"state":"unverifiable","reason":"not_paired"})
+            } else if keys.computer(&machine).is_empty() {
+                let reason = if keys.paired_computers.contains(&machine) {
+                    "key_unknown"
+                } else {
+                    "not_paired"
+                };
+                json!({"machine_id":machine,"state":"unverifiable","reason":reason})
             } else if let Some(answer) = verified.get(&machine) {
                 answer_row(answer, true)
             } else {

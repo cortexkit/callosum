@@ -3315,7 +3315,7 @@ paired computer. Each target has `machine_id`, `state` and, when applicable,
 | `pending` | There is no local guard answer yet. |
 | `waiting` | A prerequisite is missing: `signer_unknown` or `guard_unavailable`. |
 | `unconfirmed` | The other computer's key is known, but there is no valid result for this record in its slot. |
-| `unverifiable` | No authenticated key is available for that computer (`reason: "not_paired"`). |
+| `unverifiable` | No authenticated fleet-record key is available: `reason: "not_paired"` for an unpaired computer, or `"key_unknown"` for a paired computer that has not announced a key. |
 | `applied`, `applied_overridden`, `refused`, `expired`, `removed`, `superseded` | The guard's answer. A remote answer shows its signed time and revision, not an assertion that it is current. |
 
 `callosum.fleet_record_status_watch` takes the same parameters and sends the

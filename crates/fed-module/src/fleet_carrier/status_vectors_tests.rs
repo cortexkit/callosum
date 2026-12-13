@@ -1,0 +1,632 @@
+use std::{convert::Infallible, path::PathBuf};
+
+use fed_core::{
+    frame::{HelloAnnouncement, HubPin, KeyRecord, VersionedKey},
+    identity::{DeviceKeypair, PublicKey},
+    profile::Profile,
+};
+use subc_client_rs::{
+    test_support::ModuleHarness, HandlerOutcome, ModuleHandler, RequestCtx, RouteBindRequest,
+    RouteHandle,
+};
+use subc_protocol::{BindIdentity, FrameType, MachineId, Principal, RouteTarget};
+use tokio::time::timeout;
+
+use super::*;
+use crate::{
+    approval_public_key::ApprovalKey,
+    runtime::{build_runtimes_with_control, Shared, FLEET_RECORD_KIND},
+    store::{
+        rdv_cli_begin_pairing_ceremony_for_machine, rdv_cli_confirm_pairing_ceremony_for_device,
+        RdvPairingConfirmationOutcome,
+    },
+};
+use records::{Cancel, Computers, Grant, Revoke, Setting, SettingSubject};
+
+const KEYLESS: &str = "0000000000000000000000000000000d";
+const TIME: u64 = 1_700_000_000_000;
+const RESULT_TIME: u64 = TIME + 12;
+const HANG_GUARD: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct Members(Mutex<Option<membership::HubMembers>>);
+
+#[async_trait::async_trait]
+impl membership::HubMembersSource for Members {
+    async fn read_hub_members(&self) -> Result<membership::HubMembers, String> {
+        self.0
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| "unavailable".into())
+    }
+}
+
+fn configure_carrier(fixture: &mut Fixture, peer_key: [u8; 32], members: Arc<Members>) -> String {
+    let path = fixture._dir.join("store.db");
+    let store = &fixture.carrier.store;
+    let mut secret = [0x21; 65];
+    secret[0] = 1;
+    let local = Arc::new(DeviceKeypair::from_secret_bytes(&secret).unwrap());
+    store.record_public_key(local.public(), None).unwrap();
+    let peers = [(OTHER, 2), (KEYLESS, 3)].map(|(id, byte)| {
+        let peer = PublicKey::try_from_bytes([byte; 32]).unwrap();
+        let machine = MachineId::parse(id).unwrap();
+        rdv_cli_begin_pairing_ceremony_for_machine(&path, peer, i64::MAX as u64, Some(&machine))
+            .unwrap();
+        assert_eq!(
+            rdv_cli_confirm_pairing_ceremony_for_device(&path, peer, Some(&machine), "computer")
+                .unwrap(),
+            RdvPairingConfirmationOutcome::Granted
+        );
+        if id == OTHER {
+            let key_record = KeyRecord::new([(
+                FLEET_RECORD_KIND.into(),
+                VersionedKey::new(hex::encode(peer_key), 1),
+            )])
+            .unwrap();
+            store
+                .record_session_facts(
+                    peer,
+                    store.roster_ceremony_counter(peer).unwrap().unwrap(),
+                    &HelloAnnouncement {
+                        key_record: Some(key_record),
+                        ..Default::default()
+                    },
+                    TIME,
+                )
+                .unwrap();
+        }
+        json!({"name": id, "public_key_hex": peer.to_hex(),
+            "bind_identity": {"project_root": ".", "session": "fleet-record-status"}})
+    });
+    let profile = Profile::parse(
+        &json!({"device_key_path": "unused", "peers": peers}).to_string(),
+        local.public(),
+    )
+    .unwrap();
+    let fingerprint = local.public().fingerprint();
+    let spki = "ab".repeat(32);
+    assert!(store
+        .hub_set(Some(&fingerprint), &fingerprint, None)
+        .unwrap());
+    assert!(store
+        .hub_update_local_pin(
+            &fingerprint,
+            Some(HubPin {
+                spki_sha256: spki.clone(),
+                leaf_port: 9000
+            }),
+        )
+        .unwrap());
+    let shared = Shared::for_test(local, profile, store.clone(), &fixture._dir);
+    let (_, _, runtime) = build_runtimes_with_control(Arc::new(shared));
+    let carrier = Arc::get_mut(&mut fixture.carrier).unwrap();
+    carrier.runtime = Some(runtime);
+    carrier.membership = membership::Membership::new(members, watch::channel(None).1);
+    spki
+}
+
+fn list(ids: &[&str]) -> Computers {
+    Computers::Listed(ids.iter().map(|id| (*id).into()).collect())
+}
+
+fn lookup(record: &Record) -> Value {
+    json!({"id": Meta::from_record(record).unwrap().id,
+        "digest": fingerprint(&record.canonical_bytes().unwrap())})
+}
+
+fn request(method: &str, records: Vec<Value>) -> Value {
+    json!({"method": method, "params": {"records": records}})
+}
+
+const PAYLOAD: &[u8] = br#"{"fixture":true}"#;
+
+fn grant(id: u8, ids: &[&str], issuer: &str) -> Record {
+    Record::Grant(Grant {
+        id: format!("{id:032x}"),
+        fleet_id: FLEET.into(),
+        issuer: issuer.into(),
+        computers: list(ids),
+        payload_digest: fingerprint(PAYLOAD),
+        issued_at_ms: TIME,
+        deliver_until_ms: TIME + 60_000,
+    })
+}
+
+fn revoke(id: u8, scope: Computers, grant_id: &str) -> Record {
+    Record::Revoke(Revoke {
+        id: format!("{id:032x}"),
+        fleet_id: FLEET.into(),
+        issuer: ISSUER.into(),
+        computers: scope,
+        cancels: vec![Cancel::Grant {
+            grant_id: grant_id.into(),
+            row_key: None,
+            action_id: None,
+        }],
+        issued_at_ms: TIME,
+    })
+}
+
+fn stage_record(fixture: &Fixture, record: &Record, key: &p256::ecdsa::SigningKey) {
+    let point = key.verifying_key().to_encoded_point(false);
+    let signer = Signer::Device {
+        fingerprint: fingerprint(point.as_bytes()),
+    };
+    let digest_input = records::signing_input(record, &signer);
+    let signature: p256::ecdsa::Signature = key.sign(&digest_input);
+    let payload = matches!(record, Record::Grant(_) | Record::Setting(_)).then_some(PAYLOAD);
+    let bytes =
+        records::encode_container(record, &signer, signature.to_der().as_bytes(), payload).unwrap();
+    fixture
+        .bucket
+        .write(
+            FLEET,
+            Bucket::Records,
+            &records::bucket_key(record).unwrap(),
+            bytes,
+            None,
+        )
+        .unwrap();
+}
+
+fn stage_result(
+    fixture: &Fixture,
+    key: &SigningKey,
+    record: &Record,
+    state: State,
+    extra: Option<&str>,
+) {
+    let meta = Meta::from_record(record).unwrap();
+    let answer = ResultRecord {
+        fleet_id: FLEET.into(),
+        record_id: meta.id.into(),
+        record_digest: fingerprint(&record.canonical_bytes().unwrap()),
+        machine_id: OTHER.into(),
+        guard: meta.issuer.into(),
+        state,
+        reason: extra.filter(|_| state == State::Refused).map(str::to_owned),
+        superseded_by: extra
+            .filter(|_| state == State::Superseded)
+            .map(str::to_owned),
+        revision: 7,
+        at_ms: RESULT_TIME,
+    };
+    let bytes = answer
+        .sign_with(|input| Ok::<_, Infallible>(key.sign(input).to_bytes()))
+        .unwrap();
+    fixture
+        .bucket
+        .write(
+            FLEET,
+            Bucket::Results,
+            &records::result_key(meta.id, OTHER).unwrap(),
+            bytes,
+            None,
+        )
+        .unwrap();
+}
+
+struct ManagementHandler(Arc<FleetCarrier>, Principal);
+
+#[async_trait::async_trait]
+impl ModuleHandler for ManagementHandler {
+    async fn handle(&self, ctx: RequestCtx, bytes: Vec<u8>) -> HandlerOutcome {
+        let request: Value = serde_json::from_slice(&bytes).unwrap();
+        let method = request["method"].as_str().unwrap();
+        super::handle(Some(&self.0), Some(&self.1), method, &bytes, &ctx).await
+    }
+}
+
+struct Client {
+    module: ModuleHarness,
+    route: RouteHandle,
+    caller: &'static str,
+}
+
+impl Client {
+    async fn new(fixture: &Fixture, caller: &'static str) -> Self {
+        let principal = match caller.strip_prefix("reserved:") {
+            Some(id) => Principal::Reserved {
+                module_id: id.into(),
+            },
+            None => {
+                assert_eq!(caller, "direct");
+                Principal::Direct
+            }
+        };
+        let mut module = ModuleHarness::start(
+            |_| ManagementHandler(fixture.carrier.clone(), principal),
+            Vec::new(),
+        )
+        .await;
+        let route = module
+            .bind_route(RouteBindRequest::new(
+                RouteHandle::detached(7, 3),
+                RouteTarget::ManagementSurface {
+                    module_id: "callosum".into(),
+                },
+                BindIdentity::new("test", "fleet-record-status"),
+            ))
+            .await;
+        Self {
+            module,
+            route,
+            caller,
+        }
+    }
+
+    async fn send(&mut self, request: &Value) -> u64 {
+        self.module
+            .send_request(self.route, serde_json::to_vec(request).unwrap())
+            .await
+    }
+
+    async fn reply(&mut self, request: &Value, ty: FrameType) -> Value {
+        let corr = self.send(request).await;
+        let frame = timeout(HANG_GUARD, self.module.read_reply(self.route, corr))
+            .await
+            .unwrap();
+        assert_eq!(frame.header.ty, ty, "request {request}");
+        serde_json::from_slice(&frame.body).unwrap()
+    }
+
+    async fn notice(&mut self, corr: u64) -> Value {
+        let frame = timeout(HANG_GUARD, async {
+            loop {
+                let frame = self.module.next_frame().await.unwrap();
+                if frame.header.channel == self.route.channel && frame.header.corr == corr {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(frame.header.ty, FrameType::StreamData);
+        serde_json::from_slice(&frame.body).unwrap()
+    }
+
+    async fn status_case(&mut self, name: &str, record: &Record) -> Value {
+        let request = request(STATUS, vec![lookup(record)]);
+        let reply = self.reply(&request, FrameType::Response).await;
+        json!({"name":name,"caller":self.caller,"request":request,"reply":reply})
+    }
+
+    async fn refusal(&mut self, name: &str, request: Value, code: &str) -> Value {
+        let error = self.reply(&request, FrameType::Error).await;
+        assert_eq!(error["code"], code);
+        json!({"name":name,"caller":self.caller,"request":request,"error":error})
+    }
+}
+
+fn assert_target(case: &Value, index: usize, machine: &str, state: &str, reason: Option<&str>) {
+    let target = &case["reply"]["records"][0]["targets"][index];
+    assert_eq!(target["machine_id"], machine, "{}", case["name"]);
+    assert_eq!(target["state"], state, "{}", case["name"]);
+    assert_eq!(
+        target.get("reason").map(|r| r.as_str().unwrap()),
+        reason,
+        "{}",
+        case["name"]
+    );
+}
+
+async fn fleet_record_status_samples() -> Value {
+    let mut fixture = Fixture::new();
+    let members = Arc::new(Members::default());
+    let peer = SigningKey::from_bytes(&[33; 32]);
+    let peer_key = peer.verifying_key().to_bytes();
+    let spki = configure_carrier(&mut fixture, peer_key, members.clone());
+    let device = p256::ecdsa::SigningKey::from_slice(&[42; 32]).unwrap();
+    let unknown_signer = p256::ecdsa::SigningKey::from_slice(&[43; 32]).unwrap();
+    let point = device.verifying_key().to_encoded_point(false);
+    fixture
+        .carrier
+        .store
+        .local_approval_key_register(
+            None,
+            ApprovalKey::parse(point.as_bytes()).unwrap(),
+            || TIME - 1,
+            || true,
+        )
+        .unwrap()
+        .unwrap();
+
+    let delivered = grant(1, &[SELF], ISSUER);
+    let applied = grant(2, &[SELF, OTHER], ISSUER);
+    let unconfirmed = grant(3, &[SELF, OTHER], ISSUER);
+    let unpaired = grant(4, &[SELF, THIRD], ISSUER);
+    let key_unknown = grant(5, &[SELF, KEYLESS], ISSUER);
+    let signer_unknown = grant(6, &[SELF], ISSUER);
+    let guard_unavailable = grant(7, &[SELF], "unavailable-guard");
+    let refused = grant(8, &[SELF, OTHER], ISSUER);
+    let superseded = Record::Setting(Setting {
+        id: format!("{:032x}", 9),
+        fleet_id: FLEET.into(),
+        issuer: ISSUER.into(),
+        subject: SettingSubject {
+            guard: ISSUER.into(),
+            key: "fixture-setting".into(),
+        },
+        value_digest: fingerprint(PAYLOAD),
+        supersedes: None,
+        generation: 1,
+        issued_at_ms: TIME,
+    });
+    let grant_id = Meta::from_record(&delivered).unwrap().id;
+    let removed = revoke(10, list(&[SELF, OTHER]), grant_id);
+    let fleet = revoke(11, Computers::Fleet, grant_id);
+    let queued_revoke = revoke(12, list(&[SELF]), grant_id);
+    for record in [
+        &delivered,
+        &applied,
+        &unconfirmed,
+        &unpaired,
+        &key_unknown,
+        &guard_unavailable,
+        &refused,
+        &superseded,
+        &removed,
+    ] {
+        stage_record(&fixture, record, &device);
+    }
+    stage_record(&fixture, &signer_unknown, &unknown_signer);
+    let winning_setting = format!("{:032x}", 13);
+    stage_result(&fixture, &peer, &applied, State::Applied, None);
+    stage_result(
+        &fixture,
+        &peer,
+        &refused,
+        State::Refused,
+        Some("policy_denied"),
+    );
+    stage_result(
+        &fixture,
+        &peer,
+        &superseded,
+        State::Superseded,
+        Some(&winning_setting),
+    );
+    stage_result(&fixture, &peer, &removed, State::Removed, None);
+
+    let carrier = &fixture.carrier;
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(carrier.clone().run(stop.clone()));
+    let mut cingulate = Client::new(&fixture, "reserved:cingulate").await;
+    let mut direct = Client::new(&fixture, "direct").await;
+    let mut guard = Client::new(&fixture, "reserved:test-guard").await;
+    let mut changes = carrier.changed.subscribe();
+    let guard_token = fixture.guards.borrow()[ISSUER].token();
+    let delivered_lookup = lookup(&delivered);
+    let delivered_digest = delivered_lookup["digest"].as_str().unwrap();
+    let applied_request = request(STATUS, vec![lookup(&applied)]);
+    // Wait until the guard has received the grant and the carrier has verified
+    // the peer's answer, so neither bucket read can race the first sample.
+    timeout(HANG_GUARD, async {
+        loop {
+            changes.borrow_and_update();
+            let stamped = carrier
+                .store
+                .fleet_record_for_report(FLEET, grant_id, delivered_digest, ISSUER, &guard_token)
+                .unwrap()
+                .is_some();
+            if stamped
+                && cingulate.reply(&applied_request, FrameType::Response).await["records"][0]
+                    ["targets"][1]["state"]
+                    == "applied"
+            {
+                break;
+            }
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("initial fleet records and results were not processed");
+
+    let unknown_lookup = json!({"id":"ef".repeat(16),"digest":"ef".repeat(32)});
+    let unknown = request(STATUS, vec![unknown_lookup.clone()]);
+    let reply = cingulate.reply(&unknown, FrameType::Response).await;
+    assert_eq!(reply["records"][0]["known"], false);
+    let mut cases =
+        vec![json!({"name":"unknown","caller":cingulate.caller,"request":unknown,"reply":reply})];
+
+    let pending = cingulate.status_case("pending", &delivered).await;
+    assert_target(&pending, 0, SELF, "pending", None);
+    let watch_request = request(STATUS_WATCH, vec![delivered_lookup.clone()]);
+    let corr = direct.send(&watch_request).await;
+    let initial = direct.notice(corr).await;
+    assert_eq!(initial, pending["reply"]);
+    cases.push(pending);
+
+    let report_request = json!({"method": REPORT, "params": {
+        "record_id": grant_id, "record_digest": delivered_digest, "seq": 1, "state": "applied",
+    }});
+    assert_eq!(
+        guard.reply(&report_request, FrameType::Response).await["queued"],
+        true
+    );
+    let changed = direct.notice(corr).await;
+    let queued = cingulate.status_case("queued_answer", &delivered).await;
+    assert_target(&queued, 0, SELF, "queued", None);
+    assert_eq!(changed, queued["reply"]);
+    direct.module.cancel_request(direct.route, corr).await;
+    cases.push(queued);
+
+    for (name, record, index, machine, state, reason) in [
+        ("verified_applied", &applied, 1, OTHER, "applied", None),
+        ("unconfirmed", &unconfirmed, 1, OTHER, "unconfirmed", None),
+        (
+            "unverifiable_not_paired",
+            &unpaired,
+            1,
+            THIRD,
+            "unverifiable",
+            Some("not_paired"),
+        ),
+        (
+            "unverifiable_key_unknown",
+            &key_unknown,
+            1,
+            KEYLESS,
+            "unverifiable",
+            Some("key_unknown"),
+        ),
+        (
+            "waiting_signer_unknown",
+            &signer_unknown,
+            0,
+            SELF,
+            "waiting",
+            Some("signer_unknown"),
+        ),
+        (
+            "waiting_guard_unavailable",
+            &guard_unavailable,
+            0,
+            SELF,
+            "waiting",
+            Some("guard_unavailable"),
+        ),
+        (
+            "verified_refused",
+            &refused,
+            1,
+            OTHER,
+            "refused",
+            Some("policy_denied"),
+        ),
+        (
+            "verified_superseded",
+            &superseded,
+            1,
+            OTHER,
+            "superseded",
+            None,
+        ),
+        ("verified_removed", &removed, 1, OTHER, "removed", None),
+    ] {
+        let case = cingulate.status_case(name, record).await;
+        assert_target(&case, index, machine, state, reason);
+        let target = &case["reply"]["records"][0]["targets"][index];
+        if name.starts_with("verified_") {
+            assert_eq!(target["revision"], 7);
+            assert_eq!(target["result_at_ms"], RESULT_TIME);
+        }
+        if name == "verified_superseded" {
+            assert_eq!(target["superseded_by"], winning_setting);
+        }
+        cases.push(case);
+    }
+
+    for record in [&fleet, &queued_revoke] {
+        let request = json!({"method": REVOKE_SIGN, "params": {"record": record}});
+        assert_eq!(
+            guard.reply(&request, FrameType::Response).await["queued"],
+            true
+        );
+    }
+    let incomplete = cingulate.status_case("fleet_no_member_view", &fleet).await;
+    assert_eq!(incomplete["reply"]["records"][0]["targets_complete"], false);
+    assert_eq!(
+        incomplete["reply"]["records"][0]["targets"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    cases.push(incomplete);
+    let members_reply = json!({"result": {
+        "installed_hub_id":spki,"stale":false,"members":[
+            {"machine_id":SELF,"removed":false,"key":{"history":[]}},
+            {"machine_id":OTHER,"removed":false,"key":{"pub":hex::encode(peer_key),"history":[]}},
+            {"machine_id":THIRD,"removed":false,"key":{"history":[]}},
+            {"machine_id":KEYLESS,"removed":false,"key":{"history":[]}},
+        ],
+    }});
+    *members.0.lock().unwrap() =
+        Some(membership::HubMembers::decode(&serde_json::to_vec(&members_reply).unwrap()).unwrap());
+    carrier.membership.refresh().await;
+    let complete = cingulate
+        .status_case("fleet_fresh_member_view", &fleet)
+        .await;
+    assert_eq!(complete["reply"]["records"][0]["targets_complete"], true);
+    assert_target(&complete, 1, OTHER, "unconfirmed", None);
+    assert_target(&complete, 2, THIRD, "unverifiable", Some("not_paired"));
+    assert_target(&complete, 3, KEYLESS, "unverifiable", Some("key_unknown"));
+    cases.push(complete);
+    let revoke = cingulate.status_case("queued_revoke", &queued_revoke).await;
+    assert_target(&revoke, 0, SELF, "queued", None);
+    cases.push(revoke);
+
+    // Keep the full oversized request, using distinct otherwise valid IDs.
+    let oversized = (1..=65)
+        .map(|id| json!({"id":format!("{id:032x}"),"digest":unknown_lookup["digest"]}))
+        .collect();
+    cases.push(
+        cingulate
+            .refusal(
+                "too_many_records",
+                request(STATUS, oversized),
+                "fed_bad_request",
+            )
+            .await,
+    );
+    cases.push(
+        cingulate
+            .refusal(
+                "bad_id",
+                request(
+                    STATUS,
+                    vec![json!({"id":"not-hex","digest":unknown_lookup["digest"]})],
+                ),
+                "fed_bad_request",
+            )
+            .await,
+    );
+    cases.push(
+        cingulate
+            .refusal(
+                "bad_digest",
+                request(
+                    STATUS,
+                    vec![json!({"id":unknown_lookup["id"],"digest":"EF".repeat(32)})],
+                ),
+                "fed_bad_request",
+            )
+            .await,
+    );
+    cases.push(
+        guard
+            .refusal(
+                "unauthorized_caller",
+                request(STATUS, vec![unknown_lookup]),
+                "fed_not_authorized",
+            )
+            .await,
+    );
+
+    cingulate.module.shutdown().await;
+    direct.module.shutdown().await;
+    guard.module.shutdown().await;
+    stop.cancel();
+    timeout(HANG_GUARD, task).await.unwrap().unwrap();
+    json!({"version":"fleet-record-status-v1","cases":cases,"watch":{
+        "caller":direct.caller,"request":watch_request,"notices":[initial,changed],
+    }})
+}
+
+#[tokio::test]
+async fn fleet_record_status_vectors_match_production() {
+    let samples = fleet_record_status_samples().await;
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&samples).unwrap());
+    if let Some(output) = std::env::var_os("FLEET_RECORD_STATUS_VECTOR_OUTPUT") {
+        let directory = PathBuf::from(output);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("cases.json"), &bytes).unwrap();
+    } else {
+        let published = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/fleet-record-status-v1/cases.json");
+        assert_eq!(std::fs::read(published).unwrap(), bytes.as_bytes());
+    }
+}
