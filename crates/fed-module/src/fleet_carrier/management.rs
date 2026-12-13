@@ -42,7 +42,7 @@ impl Error {
         Self("fed_bad_request", message.into())
     }
     pub(super) fn backend(error: impl std::fmt::Display) -> Self {
-        tracing::warn!(target: "fleet-carrier", %error, "fleet records lookup or write failed");
+        tracing::warn!(target: "runtime", %error, "fleet records lookup or write failed");
         Self(
             "fed_not_ready",
             "fleet records are temporarily unavailable".into(),

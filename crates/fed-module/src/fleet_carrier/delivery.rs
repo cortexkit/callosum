@@ -72,7 +72,7 @@ impl FleetCarrier {
                     }
                 }
                 Err(error) => {
-                    tracing::warn!(target: "fleet-carrier", %error, "could not fence the old fleet's outbox")
+                    tracing::warn!(target: "runtime", %error, "could not fence the old fleet's outbox")
                 }
             }
         }
@@ -131,7 +131,7 @@ impl FleetCarrier {
                     _ = requested.changed() => continue,
                     _ = guards.changed() => continue,
                     () = lease.cancelled.cancelled() => continue,
-                    result = run => if let Err(error) = result { tracing::debug!(target: "fleet-carrier", %error, "fleet records watch lost its cut"); },
+                    result = run => if let Err(error) = result { tracing::debug!(target: "runtime", %error, "fleet records watch lost its cut"); },
                 }
             }
             tokio::select! { _ = requested.changed() => {}, _ = guards.changed() => {}, () = tokio::time::sleep(REOPEN) => {} }
@@ -157,7 +157,7 @@ impl FleetCarrier {
                     biased;
                     _ = requested.changed() => continue,
                     () = lease.cancelled.cancelled() => continue,
-                    result = run => if let Err(error) = result { tracing::debug!(target: "fleet-carrier", %error, "fleet results watch interrupted"); },
+                    result = run => if let Err(error) = result { tracing::debug!(target: "runtime", %error, "fleet results watch interrupted"); },
                 }
             }
             tokio::select! { _ = requested.changed() => {}, () = tokio::time::sleep(REOPEN) => {} }
@@ -253,7 +253,7 @@ impl FleetCarrier {
                 {
                     self.stamp_delivery(lease, &delivery).await?;
                 } else {
-                    tracing::debug!(target: "fleet-carrier", issuer = %delivery.guard.module, "fleet record delivery awaits retry");
+                    tracing::debug!(target: "runtime", issuer = %delivery.guard.module, "fleet record delivery awaits retry");
                 }
                 changed_status = true;
             }
