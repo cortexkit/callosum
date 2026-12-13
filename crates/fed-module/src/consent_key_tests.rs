@@ -655,7 +655,15 @@ async fn desktop_app_status_vectors_match_production() {
     let approval_bytes = public_key(0x77);
     let approval_key = crate::approval_public_key::ApprovalKey::parse(&approval_bytes).unwrap();
     let fingerprint = key_fingerprint(&approval_bytes);
-    let app_pairing = format!("{INCARNATION}:1");
+    let app_counter_value: u64 = fixture
+        .store
+        .roster_ceremony_counter(app)
+        .unwrap()
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert_eq!(app_counter_value, 3, "app pairs after the phone repair");
+    let app_pairing = format!("{INCARNATION}:3");
     let mut desktop = Vec::new();
     let (ok, reply) = fixture.app_call(app, &notices).await;
     assert!(ok, "desktop_status_none: {reply}");
