@@ -224,31 +224,79 @@ async fn desktop_approver_revouch_vectors_match_production() {
     };
     let mut typed_params = params.clone();
     typed_params["confirm"] = json!(token.clone());
-    let typed_retry = crate::remote_pair_runtime::approval_key::confirm(
-        Some(&rig.hub),
-        Some(tokio_util::sync::CancellationToken::new()),
-        &typed_params,
-        (7, 4),
-        |_| -> std::future::Ready<Result<(), subc_client_rs::OperatorConfirmError>> {
-            panic!("typed retry never prompts")
-        },
-        pending(),
-    )
-    .await;
-    let _ = typed_retry;
+    let typed_relay = async {
+        let fed_core::frame::FedHeader::ApprovalKey(vouch @ KeyFrame::Vouch { .. }) =
+            link.next().await
+        else {
+            panic!("typed retry did not send a vouch");
+        };
+        let mut vouch_header = vouch.header();
+        assert!(rig.hub.approval_key_frame(&link.control, vouch).await);
+        let fed_core::frame::FedHeader::ApprovalKey(result @ KeyFrame::Result { .. }) =
+            link.next().await
+        else {
+            panic!("expected a typed retry result");
+        };
+        let mut result_header = result.header();
+        assert!(rig.hub.approval_key_frame(&link.control, result).await);
+        for header in [&mut vouch_header, &mut result_header] {
+            header["request_id"] = json!(hex::encode([7; 16]));
+        }
+        (vouch_header, result_header)
+    };
+    let (typed_retry_outcome, (_typed_vouch, mut typed_result)) = tokio::join!(
+        crate::remote_pair_runtime::approval_key::confirm(
+            Some(&rig.hub),
+            Some(tokio_util::sync::CancellationToken::new()),
+            &typed_params,
+            (7, 4),
+            |_| -> std::future::Ready<Result<(), subc_client_rs::OperatorConfirmError>> {
+                panic!("typed retry never prompts")
+            },
+            pending(),
+        ),
+        typed_relay,
+    );
+    let mut typed_retry_reply = match typed_retry_outcome {
+        subc_client_rs::HandlerOutcome::Response(body) => {
+            serde_json::from_slice::<Value>(&body).unwrap()
+        }
+        other => panic!("typed retry unexpected: {other:?}"),
+    };
+    assert_eq!(typed_retry_reply["state"], json!("already_registered"));
+    fixed_pairing(&mut typed_retry_reply);
+    fixed_pairing(&mut typed_result);
+    let fixed_token = "00".repeat(16);
+    let mut typed_challenge_request =
+        json!({"method": crate::APPROVAL_KEY_CONFIRM_OPERATION, "params": params});
+    let typed_challenge_reply = json!({"code": crate::trust_confirmation::TYPED_REQUIRED, "message": "this platform requires typed operator confirmation", "detail": {"summary": "Let Alfonso Desktop on this computer answer approvals from \"Test VM\"?", "confirm": fixed_token.clone()}});
+    let mut typed_retry_request =
+        json!({"method": crate::APPROVAL_KEY_CONFIRM_OPERATION, "params": typed_params.clone()});
+    typed_retry_request["params"]["confirm"] = json!(fixed_token.clone());
     let samples = json!({
         "tag": "desktop-approver-v2.3",
         "app": v22["app"],
         "phone": v22["phone"],
         "revouch": {
             "confirm_same_key": {
-                "request": params.to_string(),
+                "request": serde_json::to_string(&json!({"method": crate::APPROVAL_KEY_CONFIRM_OPERATION, "params": params})).unwrap(),
                 "reply": serde_json::to_string(&second_reply).unwrap(),
                 "prompted": true,
             },
             "vouch_result": second_result,
             "status_before": status_before,
             "status_after": status_after,
+            "typed": {
+                "challenge": {
+                    "request": serde_json::to_string(&typed_challenge_request).unwrap(),
+                    "reply": serde_json::to_string(&typed_challenge_reply).unwrap(),
+                },
+                "retry": {
+                    "request": serde_json::to_string(&typed_retry_request).unwrap(),
+                    "reply": serde_json::to_string(&typed_retry_reply).unwrap(),
+                    "prompted": false,
+                },
+            },
         },
     });
     let mut generated = serde_json::to_vec_pretty(&samples).unwrap();
