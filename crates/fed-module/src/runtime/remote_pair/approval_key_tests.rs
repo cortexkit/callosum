@@ -18,12 +18,12 @@ fn device_key(seed: u8) -> DeviceKeypair {
     DeviceKeypair::from_secret_bytes(&secret).unwrap()
 }
 
-fn approval_key(seed: u8) -> String {
+pub(crate) fn approval_key(seed: u8) -> String {
     let key = SigningKey::from_slice(&[seed; 32]).unwrap();
     STANDARD.encode(key.verifying_key().to_encoded_point(false).as_bytes())
 }
 
-fn sample_rig() -> Rig {
+pub(crate) fn sample_rig() -> Rig {
     let rig = Rig::with_keys(device_key(3), device_key(4));
     rig.db()
         .execute(
@@ -34,11 +34,11 @@ fn sample_rig() -> Rig {
     rig
 }
 
-fn pair_app(rig: &Rig) {
+pub(crate) fn pair_app(rig: &Rig) {
     rig.db().execute("INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch, device_class, ceremony_counter) VALUES (?1, 'local_verified', 1, '0', 'app', 1)", [rig.device.public().to_hex()]).unwrap();
 }
 
-fn allow_app(rig: &Rig) {
+pub(crate) fn allow_app(rig: &Rig) {
     let (generation, expected) = rig
         .hub
         .store
@@ -60,7 +60,7 @@ fn allow_app(rig: &Rig) {
         .unwrap());
 }
 
-fn request(rig: &Rig) -> Value {
+pub(crate) fn request(rig: &Rig) -> Value {
     json!({"computer": rig.confirmer.public().fingerprint(), "device_key": rig.device.public().to_hex(), "approval_key": approval_key(5)})
 }
 

@@ -2392,7 +2392,7 @@ pub(crate) use tests::{
 };
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     include!("runtime/tests_01_tests.rs");
     include!("runtime/tests_02_tests.rs");
     include!("runtime/tests_03_tests.rs");
@@ -2431,7 +2431,7 @@ mod tests {
     }
     pub(crate) use phone_vault_tests::{desktop_held_vault_exchanges, held_vault_dispatch_case};
 
-    mod phone_consent_key_tests {
+    pub(crate) mod phone_consent_key_tests {
         include!("runtime/phone_consent_key_tests.rs");
     }
     pub(crate) use phone_consent_key_tests::desktop_peer_exchanges;
@@ -2697,6 +2697,7 @@ source_files!(
         "fleet_carrier/tests.rs",
         "runtime/remote_pair/tests.rs",
         "runtime/remote_pair/approval_key_tests.rs",
+        "runtime/remote_pair/desktop_approver_revouch_tests.rs",
         "runtime/remote_pair/batch_tests.rs",
         "runtime/away_tests.rs",
         "runtime/remote_providers_tests.rs",

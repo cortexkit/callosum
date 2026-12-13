@@ -4,7 +4,9 @@
 use super::*;
 
 #[path = "approval_key_tests.rs"]
-mod approval_key_tests;
+pub(crate) mod approval_key_tests;
+#[path = "desktop_approver_revouch_tests.rs"]
+pub(crate) mod desktop_approver_revouch_tests;
 use crate::runtime::qr_pairing_tests::Fixture;
 use fed_core::{
     frame::FedHeader,
@@ -70,7 +72,7 @@ async fn signed_registry_rename_supplies_the_confirmer_name_on_an_existing_sessi
     assert_eq!(binding.confirmer_name.as_str(), "Studio Mac");
 }
 
-struct Rig {
+pub(crate) struct Rig {
     fixture: Fixture,
     hub: Arc<RemotePairHub>,
     confirmer: DeviceKeypair,
