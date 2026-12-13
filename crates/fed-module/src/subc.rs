@@ -3057,7 +3057,9 @@ impl ConsumerDispatchShared {
                 RouteTarget::ManagementSurface {
                     module_id: module.into(),
                 },
-                BindIdentity::new("callosum-self", "callosum-fleet-guard"),
+                // Not the vault-key harness: calls to fleet guards must never
+                // carry the grants that harness holds for this computer's keys.
+                BindIdentity::new("callosum-fleet", "callosum-fleet-guard"),
                 pin,
                 body,
                 CallOptions {
