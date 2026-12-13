@@ -29,12 +29,19 @@ pub(crate) const CLASS: &str = wire::CLASS;
 pub(crate) const LEAF: &str = wire::LEAF;
 pub(crate) const MODEFLIP: &str = wire::MODEFLIP;
 pub(crate) const ROUTE_RECORDER: &str = wire::ROUTE_RECORDER;
+pub(crate) const FLEET: &str = wire::FLEET;
+pub(crate) const FLEET_ORIGIN_ENV: &str = wire::FLEET_ORIGIN_ENV;
+pub(crate) const FLEET_PROBE: &str = wire::FLEET_PROBE;
+
+pub(crate) type FleetRecorder = Box<dyn Fn(Frame) -> Reply + Send + Sync>;
+pub(crate) type ProviderReply = wire::Reply;
 
 pub(crate) enum Driver {
     Class(mpsc::UnboundedSender<String>),
     Leaf(Arc<LeafProbe>),
     ModeFlip(Arc<super::modeflip::Journal>),
     RouteRecorder(mpsc::UnboundedSender<Frame>),
+    FleetRecorder(FleetRecorder),
 }
 
 #[derive(Default)]
@@ -75,6 +82,11 @@ impl Driver {
                 let body = bytes.split_off(HEADER_LEN);
                 let header = decode_header(&bytes).unwrap();
                 requests.send(Frame::from_wire(header, body)).unwrap();
+            }
+            (Self::FleetRecorder(record), Event::RecordedRequest(mut bytes)) => {
+                let body = bytes.split_off(HEADER_LEN);
+                let header = decode_header(&bytes).unwrap();
+                return record(Frame::from_wire(header, body));
             }
             (_, event) => panic!("unexpected supervised provider event: {event:?}"),
         }

@@ -6,13 +6,13 @@ mod forwarded_provider_wire;
 use std::{collections::HashMap, net::SocketAddr, path::Path, sync::Mutex, time::Duration};
 
 use forwarded_provider_wire::{
-    Event, Reply, Request, CLASS, CONTROL_ENV, LEAF, MODEFLIP, MODULE_ENV, ROUTE_RECORDER,
-    TOKEN_ENV,
+    Event, Reply, Request, CLASS, CONTROL_ENV, FLEET, FLEET_OPS, FLEET_ORIGIN_ENV, FLEET_PROBE,
+    LEAF, MODEFLIP, MODULE_ENV, ROUTE_RECORDER, TOKEN_ENV,
 };
 use serde_json::{json, Value};
 use subc_client_rs::{
-    serve_with_handle, BindDecision, HandlerOutcome, ModuleHandler, RequestCtx, RouteBindRequest,
-    RouteHandle,
+    serve_with_handle, BindDecision, CallError, ConsumerOptions, HandlerOutcome, ModuleHandler,
+    RequestCtx, RouteBindRequest, RouteHandle, SubcConsumer,
 };
 use subc_protocol::{
     manifest::{
@@ -23,7 +23,8 @@ use subc_protocol::{
     peer::PEER_BUILD_CAPABILITY,
     scope::SCOPE_FEDERATED_CAPABILITY,
     session::{ModuleControlRequest, ModuleControlResponse},
-    Flags, Frame, FrameType, ModuleHelloBody, Priority, PROTOCOL_VERSION,
+    BindIdentity, Flags, Frame, FrameType, ModuleHelloBody, Priority, RouteTarget,
+    PROTOCOL_VERSION,
 };
 use subc_transport::{authenticate_client, connection_file, read_frame, write_frame};
 use tokio::net::TcpStream;
@@ -70,6 +71,7 @@ enum Provider {
     Class(Mutex<HashMap<RouteHandle, String>>),
     Leaf,
     ModeFlip { response: Vec<u8> },
+    FleetOrigin(SubcConsumer),
 }
 
 struct Handler {
@@ -103,6 +105,31 @@ impl ModuleHandler for Handler {
                 HandlerOutcome::Response(b"observed".to_vec())
             }
             Provider::Leaf => self.leaf(ctx, body).await,
+            Provider::FleetOrigin(consumer) => {
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let arguments = &request["arguments"];
+                let result = consumer
+                    .call(
+                        RouteTarget::ManagementSurface {
+                            module_id: arguments["target"].as_str().unwrap().into(),
+                        },
+                        BindIdentity::new("fleet-sample", "fleet-sample"),
+                        arguments["body"].as_str().unwrap().as_bytes().to_vec(),
+                        Default::default(),
+                    )
+                    .await;
+                // Return the observed call result to the rig without changing its
+                // successful JSON body or discarding an error's detail.
+                let observed = match result {
+                    Ok(bytes) => json!({"response_bytes":bytes}),
+                    Err(CallError::Module(error)) => json!({"error":error}),
+                    Err(error) => match error.route_open_refusal() {
+                        Some(refusal) => json!({"route_open_error":refusal}),
+                        None => panic!("the federated route did not return a terminal: {error:?}"),
+                    },
+                };
+                HandlerOutcome::Response(serde_json::to_vec(&observed).unwrap())
+            }
             Provider::ModeFlip { response } => {
                 self.control.notify(Event::ModeFlipEntered).await;
                 self.control.notify(Event::ModeFlipCompleted).await;
@@ -190,8 +217,8 @@ fn leaf_manifest() -> ModuleManifest {
 async fn record_routes(
     connection: &Path,
     control: Control,
+    mut manifest: ModuleManifest,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut manifest = tool_manifest(ROUTE_RECORDER, "stamp", ExecutionMode::Pure);
     manifest.capabilities = Some(CapabilityDeclarations {
         provides: vec![
             SCOPE_FEDERATED_CAPABILITY.into(),
@@ -234,7 +261,7 @@ async fn record_routes(
 
     while let Some(frame) = read_frame(&mut stream).await? {
         let header = frame.header;
-        let (flags, body) = match (header.ty, header.channel) {
+        let (flags, mut body) = match (header.ty, header.channel) {
             (FrameType::Request, 0) => {
                 assert!(matches!(
                     serde_json::from_slice(&frame.body)?,
@@ -255,7 +282,11 @@ async fn record_routes(
         };
         let mut bytes = header.encode().to_vec();
         bytes.extend(frame.body);
-        control.notify(Event::RecordedRequest(bytes)).await;
+        match control.request(Event::RecordedRequest(bytes)).await {
+            Reply::Ack => {}
+            Reply::FleetResponse(response) if header.channel != 0 => body = response,
+            unexpected => panic!("unexpected route recorder reply: {unexpected:?}"),
+        }
         let reply = Frame::build_with_version(
             header.ver,
             FrameType::Response,
@@ -268,6 +299,37 @@ async fn record_routes(
         write_frame(&mut stream, &reply).await?;
     }
     Ok(())
+}
+
+fn fleet_manifest() -> ModuleManifest {
+    ModuleManifest::builder(FLEET, "1.0.0")
+        .protocol_ver(PROTOCOL_VERSION)
+        .provides(vec![ProviderRole::ManagementSurface {
+            operations: FLEET_OPS
+                .into_iter()
+                .chain([FLEET_PROBE])
+                .map(|name| ManagementOperation {
+                    name: name.into(),
+                    description: None,
+                    kind: ManagementOperationKind::Query,
+                })
+                .collect(),
+            config_schema: json!({"type":"object"}),
+            observability: vec![],
+            identity_scope: vec![],
+            concurrency: Concurrency::ModuleManaged,
+        }])
+        .role_declarations(std::collections::BTreeMap::from([(
+            "peer-sharing/v1".into(),
+            json!({"shares":[{
+                "id":"alfonso-coordination", "label":"Read Alfonso coordination",
+                "operations":FLEET_OPS, "peer_classes":["computer","phone"]
+            }]})
+            .as_object()
+            .unwrap()
+            .clone(),
+        )]))
+        .build()
 }
 
 #[tokio::main]
@@ -288,7 +350,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Provider::Class(Mutex::new(HashMap::new())),
         ),
         LEAF => (leaf_manifest(), Provider::Leaf),
-        ROUTE_RECORDER => return record_routes(connection, control).await,
+        ROUTE_RECORDER => {
+            return record_routes(
+                connection,
+                control,
+                tool_manifest(ROUTE_RECORDER, "stamp", ExecutionMode::Pure),
+            )
+            .await;
+        }
+        FLEET if std::env::var_os(FLEET_ORIGIN_ENV).is_some() => {
+            let _ = subc_client_rs::launch_nonce();
+            (
+                tool_manifest(FLEET, FLEET_PROBE, ExecutionMode::Pure),
+                Provider::FleetOrigin(
+                    SubcConsumer::connect(connection, ConsumerOptions::default()).await?,
+                ),
+            )
+        }
+        FLEET => return record_routes(connection, control, fleet_manifest()).await,
         MODEFLIP => {
             let Reply::ModeFlipConfig {
                 mutating,

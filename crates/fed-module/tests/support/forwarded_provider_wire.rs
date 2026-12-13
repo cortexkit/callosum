@@ -13,6 +13,15 @@ pub(crate) const CLASS: &str = "class-probe";
 pub(crate) const LEAF: &str = "leaf-probe";
 pub(crate) const MODEFLIP: &str = "modeflip";
 pub(crate) const ROUTE_RECORDER: &str = "route-sample-probe";
+pub(crate) const FLEET: &str = "prefrontal";
+pub(crate) const FLEET_ORIGIN_ENV: &str = "CALLOSUM_TEST_PROVIDER_FLEET_ORIGIN";
+pub(crate) const FLEET_OPS: [&str; 4] = [
+    "fleet.board_item",
+    "fleet.waits_on",
+    "fleet.workspace_read",
+    "fleet.extra_query",
+];
+pub(crate) const FLEET_PROBE: &str = "relay.probe";
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Request {
@@ -36,6 +45,7 @@ pub(crate) enum Event {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Reply {
     Ack,
+    FleetResponse(Vec<u8>),
     ModeFlipConfig {
         mutating: bool,
         response_bytes: Option<usize>,

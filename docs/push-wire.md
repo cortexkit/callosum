@@ -1623,6 +1623,8 @@ The fixed automatic set for `prefrontal/alfonso-coordination` is the read-only
 `fleet.board_item`, `fleet.waits_on` and `fleet.workspace_read`. They let the
 agents (Alfonsos) that prefrontal runs on a paired computer read board items,
 waits and workspace information here, to coordinate work without changing it.
+See [fleet-share relay samples](../test-vectors/fleet-share-relay-v1/README.md)
+for the caller stamp, relayed bodies, refusals and catalog filtering.
 The switches appear with their modules' `peer-sharing/v1` labels. An undeclared
 switch is not listed. Until prefrontal publishes its declaration the approval
 stays dormant without an error. Operations in the fixed set become effective
