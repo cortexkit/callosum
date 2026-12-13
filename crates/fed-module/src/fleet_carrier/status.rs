@@ -112,7 +112,7 @@ impl Results {
         }
     }
 
-    fn verified(
+    fn verify_result(
         &self,
         lease: &FleetLease,
         keys: &FleetKeyBook,
@@ -221,7 +221,7 @@ impl FleetCarrier {
             return Ok(unknown(lookup));
         };
         let verified = if results.fleet == lease.id {
-            results.verified(lease, keys, lookup, meta.issuer)
+            results.verify_result(lease, keys, lookup, meta.issuer)
         } else {
             BTreeMap::new()
         };
