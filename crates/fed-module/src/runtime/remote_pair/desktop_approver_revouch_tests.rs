@@ -1,6 +1,6 @@
-use super::approval_key_tests::{allow_app, approval_key, pair_app, request, sample_rig};
+use super::approval_key_tests::{allow_app, pair_app, request, sample_rig};
 use super::*;
-use crate::runtime::phone_consent_key_tests::{app_removal_samples, phone_removal_samples};
+use crate::runtime::tests::phone_consent_key_tests::{app_removal_samples, phone_removal_samples};
 use fed_core::approval_key::{Frame as KeyFrame, FEATURE};
 use serde_json::{json, Value};
 use std::future::pending;

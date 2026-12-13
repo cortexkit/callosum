@@ -2391,7 +2391,7 @@ pub(crate) use tests::{
 };
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     include!("runtime/tests_01_tests.rs");
     include!("runtime/tests_02_tests.rs");
     include!("runtime/tests_03_tests.rs");
@@ -2430,7 +2430,7 @@ mod tests {
     }
     pub(crate) use phone_vault_tests::{desktop_held_vault_exchanges, held_vault_dispatch_case};
 
-    mod phone_consent_key_tests {
+    pub(crate) mod phone_consent_key_tests {
         include!("runtime/phone_consent_key_tests.rs");
     }
     pub(crate) use phone_consent_key_tests::desktop_peer_exchanges;
