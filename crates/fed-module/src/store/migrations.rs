@@ -1917,4 +1917,25 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                 VALUES ('peer_sharing_alfonso_coordination_default_v1', 0);
         ",
     },
+    Migration {
+        version: APPROVAL_KEY_REMOVALS_SCHEMA,
+        statements: "
+            ALTER TABLE consent_keys ADD COLUMN source TEXT NOT NULL DEFAULT 'self'
+                CHECK (source IN ('self', 'vouched'));
+            ALTER TABLE consent_keys ADD COLUMN vouched_by TEXT
+                CHECK (vouched_by IS NULL OR (source = 'vouched' AND length(vouched_by) = 64
+                    AND vouched_by NOT GLOB '*[^0-9a-f]*'));
+            ALTER TABLE consent_keys ADD COLUMN fleet_since_ms INTEGER CHECK (fleet_since_ms >= 0);
+            UPDATE consent_keys SET source = 'vouched' WHERE peer_pubkey_hex IN (
+                SELECT peer_pubkey_hex FROM roster WHERE device_class = 'app'
+            );
+            UPDATE consent_keys SET fleet_since_ms = registered_ms;
+            CREATE INDEX consent_keys_vouched_by ON consent_keys(vouched_by) WHERE vouched_by IS NOT NULL;
+            CREATE TABLE approval_key_removals (
+                fingerprint TEXT NOT NULL PRIMARY KEY
+                    CHECK (length(fingerprint) = 64 AND fingerprint NOT GLOB '*[^0-9a-f]*'),
+                removed_ms INTEGER NOT NULL CHECK (typeof(removed_ms) = 'integer' AND removed_ms >= 0)
+            );
+        ",
+    },
 ];

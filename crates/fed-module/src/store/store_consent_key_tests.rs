@@ -38,7 +38,8 @@ fn consent_key_migration_preserves_schema_and_accepts_both_lengths() {
     };
     let p256 = key(1);
     insert("phone", &p256).unwrap();
-    sqlite.migrate("fed", MIGRATIONS).unwrap();
+    let rsa_schema = &MIGRATIONS[..=legacy + 1];
+    sqlite.migrate("fed", rsa_schema).unwrap();
     let rsa = include_bytes!("../../tests/fixtures/approval-rsa/test-only-rsa-primary.spki.der");
     insert("app", rsa).expect("the migrated table must accept an RSA key");
     let mut after = schema();
@@ -77,7 +78,7 @@ fn consent_key_migration_preserves_schema_and_accepts_both_lengths() {
     }
     let rollback = sqlite.migrate("fed", &MIGRATIONS[..=legacy]).unwrap();
     assert!(rollback.store_ahead());
-    assert_eq!((rollback.recorded, rollback.chain_max), (95, 93));
+    assert_eq!((rollback.recorded, rollback.chain_max), (94, 93));
     drop(sqlite);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -90,6 +91,274 @@ fn key(byte: u8) -> [u8; 65] {
         .as_bytes()
         .try_into()
         .unwrap()
+}
+
+#[test]
+fn consent_key_source_migration_classifies_phone_and_app_without_changing_keys_or_times() {
+    let dir = temp_dir("consent-key-source");
+    let sqlite = store_at_schema(&dir, APPROVAL_KEY_REMOVALS_SCHEMA - 1);
+    let phone = DeviceKeypair::generate().unwrap().public();
+    let app = DeviceKeypair::generate().unwrap().public();
+    let p256 = key(1);
+    let rsa = crate::approval_public_key::fixture::SPKI;
+    sqlite.with_conn(|conn| {
+        for (peer, class, key, time) in [(phone, "phone", p256.as_slice(), 41), (app, "app", rsa, 42)] {
+            conn.execute(
+                "INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch, device_class)
+                 VALUES (?1, 'local_verified', 1, '0', ?2)",
+                rusqlite::params![peer.to_hex(), class],
+            )?;
+            conn.execute(
+                "INSERT INTO consent_keys VALUES (?1, 'pairing:1', ?2, ?3)",
+                rusqlite::params![peer.to_hex(), key, time],
+            )?;
+        }
+        Ok(())
+    }).unwrap();
+    sqlite.migrate("fed", MIGRATIONS).unwrap();
+    sqlite.with_conn(|conn| {
+        for (peer, key, time, source) in [(phone, p256.as_slice(), 41, "self"), (app, rsa, 42, "vouched")] {
+            let actual: (Vec<u8>, i64, String) = conn.query_row(
+                "SELECT public_key, registered_ms, source FROM consent_keys WHERE peer_pubkey_hex = ?1",
+                [peer.to_hex()], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!(actual, (key.to_vec(), time, source.to_string()));
+        }
+        assert!(conn.execute("UPDATE consent_keys SET source = 'other'", []).is_err());
+        Ok(())
+    }).unwrap();
+    drop(sqlite);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn key_fingerprint(byte: u8) -> String {
+    crate::approval_public_key::key_fingerprint(&key(byte))
+}
+
+#[test]
+fn consent_key_voucher_backfill_uses_the_latest_allowed_audit_for_each_device() {
+    let dir = temp_dir("consent-key-voucher-backfill");
+    let sqlite = store_at_schema(&dir, APPROVAL_KEY_REMOVALS_SCHEMA - 1);
+    let [app, no_audit, unknown_voucher, first, second, unknown] =
+        std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+    sqlite.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        for (peer, class) in [(app, "app"), (no_audit, "app"), (unknown_voucher, "app"), (first, "computer"), (second, "computer")] {
+            tx.execute("INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch, device_class)
+                        VALUES (?1, 'local_verified', 1, '0', ?2)", rusqlite::params![peer.to_hex(), class])?;
+            if class == "app" {
+                tx.execute("INSERT INTO consent_keys VALUES (?1, 'pairing:1', ?2, 10)", rusqlite::params![peer.to_hex(), key(1).as_slice()])?;
+            }
+        }
+        for (device, voucher, decision) in [(app, first, "allowed"), (app, second, "allowed"),
+            (app, first, "refused"), (unknown_voucher, first, "allowed"), (unknown_voucher, unknown, "allowed")] {
+            super::super::audit::append_audit_rows_tx(&tx, &[AuditEvent {
+                ts_unix_ms: 10, peer_fingerprint: voucher.fingerprint(), incarnation: String::new(),
+                seq: 0, module: "callosum".into(), tool: fed_core::approval_key::VOUCH.into(),
+                decision: decision.into(), outcome: None, duration_ms: None,
+                detail: Some(serde_json::json!({"device_key":device.to_hex()}).to_string()),
+            }])?;
+        }
+        tx.commit()
+    }).unwrap();
+    drop(sqlite);
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    store
+        .store
+        .with_conn(|conn| {
+            for (device, expected) in [
+                (app, Some(second.to_hex())),
+                (no_audit, None),
+                (unknown_voucher, None),
+            ] {
+                let actual: Option<String> = conn.query_row(
+                    "SELECT vouched_by FROM consent_keys WHERE peer_pubkey_hex = ?1",
+                    [device.to_hex()],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(actual, expected);
+                let status = super::super::consent_key::read_key_identity(
+                    conn,
+                    &device.to_hex(),
+                    "pairing:1",
+                )?
+                .unwrap();
+                assert!(
+                    !status.fleet.fleet_records,
+                    "a roster key alone is not permission to vouch"
+                );
+                assert_eq!(status.fleet.fleet_since_ms, None);
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn consent_key_voucher_permission_is_live_and_withdrawal_and_restart_are_atomic() {
+    let dir = temp_dir("consent-key-voucher-permission");
+    drop(FedStore::open(&descriptor(&dir)).unwrap());
+    let path = dir.join("store.db");
+    let [app, first, second] = std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+    for (peer, class) in [(app, "app"), (first, "computer"), (second, "computer")] {
+        rdv_cli_begin_pairing_ceremony_for_machine(&path, peer, now_unix_ms() + 30_000, None)
+            .unwrap();
+        assert_eq!(
+            rdv_cli_confirm_pairing_ceremony_for_device(&path, peer, None, class).unwrap(),
+            RdvPairingConfirmationOutcome::Granted
+        );
+    }
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    let permission = |peer, app| {
+        let (generation, expected) = store.remote_pair_permission(peer).unwrap().unwrap();
+        store.remote_pair_permission_set(
+            peer,
+            generation,
+            expected,
+            RemotePairPermission { phone: false, app },
+        )
+    };
+    let key = crate::approval_public_key::ApprovalKey::parse(&key(1)).unwrap();
+    let fingerprint = crate::approval_public_key::key_fingerprint(key.as_bytes());
+    let vouch = |peer| {
+        store
+            .approval_key_vouch(
+                peer,
+                current_counter(&store, peer),
+                [1; 16],
+                *app.as_bytes(),
+                Some(&key),
+                || true,
+            )
+            .unwrap()
+    };
+    let fleet = || {
+        store
+            .consent_key_status_with_fleet(app, current_counter(&store, app))
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .fleet
+    };
+    assert!(permission(first, true).unwrap());
+    assert!(permission(second, true).unwrap());
+    assert!(vouch(first).is_some());
+    let initial = fleet().fleet_since_ms.unwrap();
+    assert!(fleet().fleet_records);
+    let registration = registrations(&store, app);
+
+    assert!(vouch(second).is_some());
+    assert_eq!(
+        fleet().fleet_since_ms,
+        Some(initial),
+        "a continuous change of voucher keeps its start"
+    );
+    assert_eq!(registrations(&store, app), registration);
+    assert!(permission(first, false).unwrap());
+    assert_eq!(
+        store.approval_key_removed_after(&fingerprint).unwrap(),
+        None
+    );
+    assert!(fleet().fleet_records, "the latest voucher is authoritative");
+
+    store.store.with_conn(|conn| conn.execute_batch("CREATE TRIGGER reject_test_removal BEFORE INSERT ON approval_key_removals BEGIN SELECT RAISE(FAIL, 'test removal write failed'); END;")).unwrap();
+    assert!(permission(second, false).is_err());
+    assert!(
+        fleet().fleet_records,
+        "permission withdrawal rolled back with its removal"
+    );
+    assert_eq!(
+        store.approval_key_removed_after(&fingerprint).unwrap(),
+        None
+    );
+    store
+        .store
+        .with_conn(|conn| conn.execute_batch("DROP TRIGGER reject_test_removal;"))
+        .unwrap();
+    assert!(permission(second, false).unwrap());
+    let removed = store
+        .approval_key_removed_after(&fingerprint)
+        .unwrap()
+        .unwrap();
+    assert!(!fleet().fleet_records);
+    assert_eq!(fleet().fleet_since_ms, None);
+    assert!(permission(second, true).unwrap());
+    assert!(fleet().fleet_records);
+    assert!(fleet().fleet_since_ms.unwrap() > removed);
+    assert_eq!(
+        store.approval_key_removed_after(&fingerprint).unwrap(),
+        Some(removed)
+    );
+    assert_eq!(registrations(&store, app), registration);
+
+    assert!(permission(second, false).unwrap());
+    let removed = store
+        .approval_key_removed_after(&fingerprint)
+        .unwrap()
+        .unwrap();
+    assert!(permission(first, true).unwrap());
+    assert!(!fleet().fleet_records);
+    assert!(vouch(first).is_some());
+    assert!(fleet().fleet_records);
+    assert!(fleet().fleet_since_ms.unwrap() > removed);
+    assert_eq!(registrations(&store, app), registration);
+
+    let distinct_key = crate::approval_public_key::ApprovalKey::parse(&self::key(2)).unwrap();
+    let distinct_fingerprint = key_fingerprint(2);
+    assert!(store
+        .approval_key_vouch(
+            first,
+            current_counter(&store, first),
+            [2; 16],
+            *app.as_bytes(),
+            Some(&distinct_key),
+            || true
+        )
+        .unwrap()
+        .is_some());
+    assert!(fleet().fleet_records);
+    store
+        .rdv_append_tombstone(&supersession_tombstone(first, 1, None, "old-voucher"))
+        .unwrap();
+    assert!(!fleet().fleet_records);
+    assert!(store
+        .approval_key_removed_after(&distinct_fingerprint)
+        .unwrap()
+        .is_some());
+
+    let retired_key = crate::approval_public_key::ApprovalKey::parse(&self::key(3)).unwrap();
+    assert!(permission(second, true).unwrap());
+    assert!(store
+        .approval_key_vouch(
+            second,
+            current_counter(&store, second),
+            [3; 16],
+            *app.as_bytes(),
+            Some(&retired_key),
+            || true
+        )
+        .unwrap()
+        .is_some());
+    assert!(fleet().fleet_records);
+    assert_eq!(
+        rdv_cli_retire_roster_entry(
+            &path,
+            &second.to_hex(),
+            store.roster_entry(second).unwrap().unwrap().roster_version,
+            false
+        )
+        .unwrap(),
+        RosterRetirementOutcome::Retired
+    );
+    assert!(!fleet().fleet_records);
+    assert!(store
+        .approval_key_removed_after(&key_fingerprint(3))
+        .unwrap()
+        .is_some());
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn pair_phone(path: &Path, phone: PublicKey) {
@@ -113,6 +382,19 @@ fn current_counter(store: &FedStore, phone: PublicKey) -> u64 {
         .ceremony_counter
 }
 
+fn registrations(store: &FedStore, peer: PublicKey) -> Vec<(String, i64)> {
+    store
+        .store
+        .with_conn(|conn| {
+            let mut query = conn.prepare(
+                "SELECT pairing_id, registered_ms FROM consent_keys WHERE peer_pubkey_hex = ?1",
+            )?;
+            let rows = query.query_map([peer.to_hex()], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect()
+        })
+        .unwrap()
+}
+
 #[test]
 fn registration_is_per_pairing_and_reports_what_changed() {
     let dir = temp_dir("consent-key-register");
@@ -125,22 +407,36 @@ fn registration_is_per_pairing_and_reports_what_changed() {
     let pairing = current_pairing(&store, phone);
 
     let counter = current_counter(&store, phone);
-    let register = |byte| {
+    let register = |byte, now_ms| {
         store
-            .consent_key_register(phone, counter, &key(byte), 1)
+            .consent_key_register(phone, counter, &key(byte), || now_ms)
             .unwrap()
     };
     assert_eq!(
-        register(1),
+        register(1, 10),
         Some((ConsentKeyRegistration::Registered, pairing.clone()))
     );
     assert_eq!(
-        register(1),
+        register(1, 20),
         Some((ConsentKeyRegistration::AlreadyRegistered, pairing.clone()))
     );
+    assert_eq!(registrations(&store, phone), vec![(pairing.clone(), 10)]);
     assert_eq!(
-        register(2),
+        store
+            .approval_key_removed_after(&key_fingerprint(1))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        register(2, 30),
         Some((ConsentKeyRegistration::Replaced, pairing.clone()))
+    );
+    assert_eq!(registrations(&store, phone), vec![(pairing.clone(), 30)]);
+    assert_eq!(
+        store
+            .approval_key_removed_after(&key_fingerprint(1))
+            .unwrap(),
+        Some(30)
     );
     assert_eq!(
         store.consent_key(phone, &pairing).unwrap(),
@@ -153,7 +449,7 @@ fn registration_is_per_pairing_and_reports_what_changed() {
     );
     assert_eq!(
         store
-            .consent_key_register(stranger, counter, &key(3), 1)
+            .consent_key_register(stranger, counter, &key(3), || 1)
             .unwrap(),
         None,
         "a peer with no roster row has no pairing to register under"
@@ -172,7 +468,7 @@ fn re_pairing_unpairing_and_roster_deletion_drop_the_key() {
     let store = FedStore::open(&descriptor(&dir)).unwrap();
     let first = current_pairing(&store, phone);
     store
-        .consent_key_register(phone, current_counter(&store, phone), &key(1), 1)
+        .consent_key_register(phone, current_counter(&store, phone), &key(1), || 1)
         .unwrap();
     drop(store);
 
@@ -183,11 +479,29 @@ fn re_pairing_unpairing_and_roster_deletion_drop_the_key() {
     assert_ne!(first, second);
     assert_eq!(store.consent_key(phone, &first).unwrap(), None);
     assert!(store.consent_key_owners().unwrap().is_empty());
+    assert!(store
+        .approval_key_removed_after(&key_fingerprint(1))
+        .unwrap()
+        .is_some());
+
+    assert_eq!(
+        store
+            .consent_key_register(phone, current_counter(&store, phone), &key(1), || 2)
+            .unwrap(),
+        Some((ConsentKeyRegistration::Registered, second.clone()))
+    );
+    assert_eq!(registrations(&store, phone), vec![(second, 2)]);
 
     // Unpair retires the roster row through this path.
     store
-        .consent_key_register(phone, current_counter(&store, phone), &key(2), 1)
+        .consent_key_register(phone, current_counter(&store, phone), &key(2), || 3)
         .unwrap();
+    assert_eq!(
+        store
+            .approval_key_removed_after(&key_fingerprint(2))
+            .unwrap(),
+        None
+    );
     let version = store.roster_entry(phone).unwrap().unwrap().roster_version;
     drop(store);
     assert_eq!(
@@ -196,35 +510,125 @@ fn re_pairing_unpairing_and_roster_deletion_drop_the_key() {
     );
     let store = FedStore::open(&descriptor(&dir)).unwrap();
     assert!(store.consent_key_owners().unwrap().is_empty());
+    assert!(store
+        .approval_key_removed_after(&key_fingerprint(2))
+        .unwrap()
+        .is_some());
     drop(store);
 
     // The runtime's roster deletion drops it too.
     pair_phone(&path, phone);
     let store = FedStore::open(&descriptor(&dir)).unwrap();
     store
-        .consent_key_register(phone, current_counter(&store, phone), &key(3), 1)
+        .consent_key_register(phone, current_counter(&store, phone), &key(3), || 1)
         .unwrap();
     store.roster_delete(phone).unwrap();
     assert!(store.consent_key_owners().unwrap().is_empty());
+    assert!(store
+        .approval_key_removed_after(&key_fingerprint(3))
+        .unwrap()
+        .is_some());
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
-fn trust_export_never_carries_keys_and_import_clears_them() {
+fn consent_key_source_change_restarts_registration_and_only_latest_explicit_removal_is_kept() {
+    let dir = temp_dir("consent-key-source-replacement");
+    drop(FedStore::open(&descriptor(&dir)).unwrap());
+    let phone = DeviceKeypair::generate().unwrap().public();
+    pair_phone(&dir.join("store.db"), phone);
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    let counter = current_counter(&store, phone);
+    let pairing = current_pairing(&store, phone);
+    let register = |byte, ms| {
+        store
+            .consent_key_register(phone, counter, &key(byte), || ms)
+            .unwrap()
+    };
+    register(1, 10);
+    // Seed the same bytes from a former vouch to exercise a change of source
+    // independently of an approval key replacement.
+    store
+        .store
+        .with_conn(|conn| conn.execute("UPDATE consent_keys SET source = 'vouched'", []))
+        .unwrap();
+    assert_eq!(
+        register(1, 20),
+        Some((ConsentKeyRegistration::Replaced, pairing.clone()))
+    );
+    assert_eq!(registrations(&store, phone), vec![(pairing, 20)]);
+    assert_eq!(
+        store
+            .store
+            .with_conn(|conn| conn
+                .query_row("SELECT source FROM consent_keys", [], |row| row
+                    .get::<_, String>(0)))
+            .unwrap(),
+        "self"
+    );
+    let removed = |byte| {
+        store
+            .approval_key_removed_after(&key_fingerprint(byte))
+            .unwrap()
+    };
+    assert_eq!(removed(1), None);
+
+    register(2, 50);
+    assert_eq!(removed(1), Some(50));
+    register(1, 51);
+    assert_eq!(
+        removed(1),
+        Some(50),
+        "registering again does not erase removal history"
+    );
+    register(2, 49);
+    assert_eq!(
+        removed(1),
+        Some(50),
+        "a clock step back cannot erase a later removal"
+    );
+    register(3, 60);
+    assert_eq!(removed(2), Some(60));
+    assert_eq!(removed(3), None);
+    assert_eq!(
+        store.consent_key_remove(phone, counter).unwrap(),
+        Some(true)
+    );
+    let when = removed(3).unwrap();
+    assert_eq!(
+        store.consent_key_remove(phone, counter).unwrap(),
+        Some(false)
+    );
+    assert_eq!(removed(3), Some(when));
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn trust_export_and_import_keep_removals_but_not_active_keys() {
     let source = temp_dir("consent-key-export");
     drop(FedStore::open(&descriptor(&source)).unwrap());
     let phone = DeviceKeypair::generate().unwrap().public();
     pair_phone(&source.join("store.db"), phone);
     let store = FedStore::open(&descriptor(&source)).unwrap();
     store
-        .consent_key_register(phone, current_counter(&store, phone), &key(1), 1)
+        .consent_key_register(phone, current_counter(&store, phone), &key(1), || 1)
+        .unwrap();
+    store
+        .consent_key_register(phone, current_counter(&store, phone), &key(2), || 20)
         .unwrap();
     drop(store);
     let artifact = export_trust_document(&source.join("store.db")).unwrap();
     let document: serde_json::Value = serde_json::from_slice(&artifact.bytes).unwrap();
     assert!(document["tables"].get("roster").is_some());
     assert!(document["tables"].get("consent_keys").is_none());
+    assert_eq!(
+        document["tables"]["approval_key_removals"],
+        serde_json::json!([
+            {"fingerprint":{"type":"text","value":key_fingerprint(1)}, "removed_ms":{"type":"integer","value":20}}
+        ])
+    );
 
     // A target holding a stale key row (and no trust) loses it on import.
     let target = temp_dir("consent-key-import");
@@ -243,6 +647,24 @@ fn trust_export_never_carries_keys_and_import_clears_them() {
     import_trust_document(&artifact.bytes, &target, None).unwrap();
     let imported = FedStore::open(&descriptor(&target)).unwrap();
     assert!(imported.consent_key_owners().unwrap().is_empty());
+    assert_eq!(
+        imported
+            .approval_key_removed_after(&key_fingerprint(1))
+            .unwrap(),
+        Some(20)
+    );
+    assert_eq!(
+        imported
+            .approval_key_removed_after(&key_fingerprint(2))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        imported
+            .approval_key_removed_after(&key_fingerprint(9))
+            .unwrap(),
+        None
+    );
     drop(imported);
     std::fs::remove_dir_all(source).unwrap();
     std::fs::remove_dir_all(target).unwrap();

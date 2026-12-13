@@ -569,15 +569,19 @@ async fn remote_cases() -> Value {
                 .execute("UPDATE consent_keys SET registered_ms = 1", [])
                 .unwrap();
         }
-        if state == State::AlreadyRegistered {
+        if matches!(state, State::AlreadyRegistered | State::Replaced) {
             let registered_ms: i64 = rig
                 .db()
                 .query_row("SELECT registered_ms FROM consent_keys", [], |row| {
                     row.get(0)
                 })
                 .unwrap();
-            assert_eq!(registered_ms, 1, "repeat did not rewrite registration");
-            assert!(notices.try_recv().is_err());
+            if state == State::AlreadyRegistered {
+                assert_eq!(registered_ms, 1, "repeat did not rewrite registration");
+                assert!(notices.try_recv().is_err());
+            } else {
+                assert!(registered_ms > 1, "replacement began a new registration");
+            }
         }
     }
     let notice = tokio::time::timeout(Duration::from_secs(30), notices.recv())
@@ -613,6 +617,9 @@ async fn remote_cases() -> Value {
     let mut status: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(status["state"], "registered");
     assert_eq!(status["fingerprint"], frames.last().unwrap()["fingerprint"]);
+    assert_eq!(status["fleet_records"], true);
+    assert!(status["fleet_since_ms"].is_u64());
+    crate::consent_key::strip_fleet_for_legacy_vector(&mut status);
     status["pairing_id"] = json!("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1");
     json!({"frames": frames, "status": status})
 }

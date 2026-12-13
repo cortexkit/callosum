@@ -1601,6 +1601,66 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated paired-devices-v3 vectors)",
         "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
     },
+    "test-vectors/paired-devices-v4/README.md": {
+        "sha256": "6532994dbee70299056d57300fb6fedec14662714c86544afd01a5b8fd31a2b5",
+        "source_repo": "callosum (production-generated paired-devices-v4 vectors)",
+        "source_path": "test-vectors/paired-devices-v4/README.md",
+    },
+    "test-vectors/paired-devices-v4/SHA256SUMS": {
+        "sha256": "6c1f793de42b5bd51e3c9df8aeff94e187d7b13eb920445f5e09449b111d0a5f",
+        "source_repo": "callosum (production-generated paired-devices-v4 vectors)",
+        "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
+    },
+    "test-vectors/paired-devices-v4/cases.json": {
+        "sha256": "446220b79f6989bf0e6fc802de0e98626a01d4ca7078804ac36dc1c00147d770",
+        "source_repo": "callosum (production-generated paired-devices-v4 vectors)",
+        "source_path": "crates/fed-module/src/paired_devices_read/tests.rs",
+    },
+    "test-vectors/config-consent-v6/README.md": {
+        "sha256": "5676baac83279a3b4ee6e9465b3fc22115d6cb05021daa41d05de854e8e8525f",
+        "source_repo": "callosum (production-generated config-consent-v6 vectors)",
+        "source_path": "test-vectors/config-consent-v6/README.md",
+    },
+    "test-vectors/config-consent-v6/SHA256SUMS": {
+        "sha256": "0422459c4a39c00ed5addd1df20cb6dbd2a8a24175ed66a3b3ad59f25cd52b72",
+        "source_repo": "callosum (production-generated config-consent-v6 vectors)",
+        "source_path": "crates/fed-module/src/consent_key_tests.rs",
+    },
+    "test-vectors/config-consent-v6/key-operations.json": {
+        "sha256": "fc982dbc4bbe180c750f4c7d01b5ca7199ab12f027a2a1c8a4e33d00b9f13f0c",
+        "source_repo": "callosum (production-generated config-consent-v6 vectors)",
+        "source_path": "crates/fed-module/src/consent_key_tests.rs",
+    },
+    "test-vectors/computers-read-v1/README.md": {
+        "sha256": "4042a914a09b6251f6fbb5e7094a6a7c3092e65036a7dc0acaed2f4e32d3095b",
+        "source_repo": "callosum (production-generated computers-read-v1 vectors)",
+        "source_path": "test-vectors/computers-read-v1/README.md",
+    },
+    "test-vectors/computers-read-v1/SHA256SUMS": {
+        "sha256": "16cf8149b58c4e1556ace9cbeede9d40ba3b876e7c005818e2bec4875b4f018c",
+        "source_repo": "callosum (production-generated computers-read-v1 vectors)",
+        "source_path": "crates/fed-module/src/computers_read_tests.rs",
+    },
+    "test-vectors/computers-read-v1/cases.json": {
+        "sha256": "093e3538e40437af194ebb0ca98e10e14001ad49a4f83dac9e9df3ba886485af",
+        "source_repo": "callosum (production-generated computers-read-v1 vectors)",
+        "source_path": "crates/fed-module/src/computers_read_tests.rs",
+    },
+    "test-vectors/local-approval-key-v1/README.md": {
+        "sha256": "f301851851e600367093c61f853960bf716fa770076364a27f9f55645fde410c",
+        "source_repo": "callosum (production-generated local-approval-key-v1 vectors)",
+        "source_path": "test-vectors/local-approval-key-v1/README.md",
+    },
+    "test-vectors/local-approval-key-v1/SHA256SUMS": {
+        "sha256": "812fb482d5ae45418e55c0ef45fab85a3876692f929b66c72e058951b5b65a33",
+        "source_repo": "callosum (production-generated local-approval-key-v1 vectors)",
+        "source_path": "crates/fed-module/src/local_approval_key_tests.rs",
+    },
+    "test-vectors/local-approval-key-v1/cases.json": {
+        "sha256": "652bdf8f7467e650703279e32177192ca48bdad326e7029e542e5f8b59042557",
+        "source_repo": "callosum (production-generated local-approval-key-v1 vectors)",
+        "source_path": "crates/fed-module/src/local_approval_key_tests.rs",
+    },
     "test-vectors/desktop-approver-v1/README.md": {
         "sha256": "c39801f7a3af0f5b81ad29a27192675c43e794d1840edad16010896a1a9386e2",
         "source_repo": "callosum (production-generated desktop-approver-v1 vectors)",

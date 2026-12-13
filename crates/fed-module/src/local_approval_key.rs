@@ -1,0 +1,251 @@
+//! The trusted desktop's own approval key, distinct from a paired peer key.
+
+use std::{future::Future, sync::Arc};
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use subc_client_rs::{HandlerOutcome, ModuleHandle, OperatorConfirmError, RequestCtx};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    approval_public_key::{key_fingerprint, ApprovalKey, RSA_SPKI_LEN},
+    blocking::run_blocking,
+    sharing::error,
+    store::{FedStore, LocalApprovalKey},
+    trust_confirmation,
+};
+
+pub const REGISTER: &str = "callosum.local_approval_key_register";
+pub const STATUS: &str = "callosum.local_approval_key_status";
+pub const REMOVE: &str = "callosum.local_approval_key_remove";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Registration {
+    public_key_b64url: String,
+    confirm: Option<String>,
+}
+
+#[derive(Clone)]
+struct DesktopRoute {
+    id: (u16, u32),
+    app: CancellationToken,
+    request: CancellationToken,
+}
+
+impl DesktopRoute {
+    fn is_live(&self) -> bool {
+        !self.app.is_cancelled() && !self.request.is_cancelled()
+    }
+}
+
+pub async fn handle(
+    store: Arc<FedStore>,
+    app_route: Option<CancellationToken>,
+    value: &Value,
+    handle: Option<&ModuleHandle>,
+    ctx: &RequestCtx,
+) -> HandlerOutcome {
+    let route = ctx.route_handle();
+    serve(
+        store,
+        app_route,
+        (route.channel, route.epoch),
+        ctx.cancellation_token(),
+        value,
+        |summary| async move {
+            let Some(handle) = handle else {
+                return Err(OperatorConfirmError::OperationInvalid);
+            };
+            handle.confirm_enrollment(&summary, &route).await
+        },
+        fed_core::time::now_ms,
+    )
+    .await
+}
+
+async fn serve<F, Fut>(
+    store: Arc<FedStore>,
+    app_route: Option<CancellationToken>,
+    id: (u16, u32),
+    request: CancellationToken,
+    value: &Value,
+    prompt: F,
+    now_ms: impl FnOnce() -> u64 + Send + 'static,
+) -> HandlerOutcome
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = Result<(), OperatorConfirmError>>,
+{
+    let app = match trust_confirmation::trusted_desktop_route(app_route) {
+        Ok(route) => route,
+        Err(refusal) => return refusal,
+    };
+    let route = DesktopRoute { id, app, request };
+    let params = &value["params"];
+    let empty = params.as_object().is_some_and(|params| params.is_empty());
+    match value["method"].as_str() {
+        Some(REGISTER) => register(store, &route, params, prompt, now_ms).await,
+        Some(STATUS) if empty => {
+            match run_blocking("local approval key status", move || {
+                store.local_approval_key()
+            })
+            .await
+            {
+                Ok(Ok(row)) if route.is_live() => response(status(row.as_ref())),
+                Ok(Ok(_)) => cancelled(),
+                _ => unavailable(),
+            }
+        }
+        Some(REMOVE) if empty => {
+            match run_blocking("local approval key remove", move || {
+                store.local_approval_key_remove(|| route.is_live())
+            })
+            .await
+            {
+                Ok(Ok(Some(removed))) => response(json!({"removed": removed})),
+                Ok(Ok(None)) => cancelled(),
+                _ => unavailable(),
+            }
+        }
+        _ => bad_request(),
+    }
+}
+
+async fn register<F, Fut>(
+    store: Arc<FedStore>,
+    route: &DesktopRoute,
+    params: &Value,
+    prompt: F,
+    now_ms: impl FnOnce() -> u64 + Send + 'static,
+) -> HandlerOutcome
+where
+    F: FnOnce(String) -> Fut,
+    Fut: Future<Output = Result<(), OperatorConfirmError>>,
+{
+    if params
+        .get("confirm")
+        .is_some_and(|ticket| !ticket.is_string())
+    {
+        return bad_request();
+    }
+    let Ok(params) = serde_json::from_value::<Registration>(params.clone()) else {
+        return bad_request();
+    };
+    let encoded = &params.public_key_b64url;
+    if encoded.len() > RSA_SPKI_LEN * 4 / 3 {
+        return bad_key();
+    }
+    let Some(key) = URL_SAFE_NO_PAD
+        .decode(encoded)
+        .ok()
+        .and_then(|bytes| ApprovalKey::parse(&bytes))
+    else {
+        return bad_key();
+    };
+    let reader = Arc::clone(&store);
+    let Ok(Ok(current)) = run_blocking("local approval key lookup", move || {
+        reader.local_approval_key()
+    })
+    .await
+    else {
+        return unavailable();
+    };
+    if !route.is_live() {
+        return cancelled();
+    }
+    let typed = match params
+        .confirm
+        .as_deref()
+        .map(trust_confirmation::claim)
+        .transpose()
+    {
+        Ok(typed) => typed,
+        Err(refusal) => return refusal,
+    };
+    if typed.is_none() && current.as_ref().is_some_and(|current| current.key == key) {
+        return response(status(current.as_ref()));
+    }
+    let binding = json!([
+        REGISTER,
+        route.id,
+        key_fingerprint(key.as_bytes()),
+        status(current.as_ref())
+    ])
+    .to_string();
+    let summary = if current.is_some() {
+        "Replace the approval key Alfonso Desktop uses to approve requests from this computer?"
+    } else {
+        "Let Alfonso Desktop use this key to approve requests from this computer?"
+    };
+    let answer = if typed.is_some() {
+        Ok(())
+    } else {
+        tokio::select! { biased;
+            () = route.app.cancelled() => return cancelled(),
+            () = route.request.cancelled() => return cancelled(),
+            result = prompt(summary.into()) => result,
+        }
+    };
+    if let Err(refusal) = trust_confirmation::authorize(answer, summary, binding, typed.as_ref()) {
+        return refusal;
+    }
+    let live = route.clone();
+    match run_blocking("local approval key register", move || {
+        store.local_approval_key_register(current, key, now_ms, || live.is_live())
+    })
+    .await
+    {
+        Ok(Ok(Some(row))) => response(status(Some(&row))),
+        Ok(Ok(None)) if !route.is_live() => cancelled(),
+        Ok(Ok(None)) => trust_confirmation::stale(),
+        _ => unavailable(),
+    }
+}
+
+fn status(row: Option<&LocalApprovalKey>) -> Value {
+    match row {
+        Some(row) => json!({
+            "registered": true,
+            "fingerprint": key_fingerprint(row.key.as_bytes()),
+            "registered_at_ms": row.registered_ms,
+        }),
+        None => json!({"registered": false}),
+    }
+}
+
+fn response(value: Value) -> HandlerOutcome {
+    HandlerOutcome::Response(
+        serde_json::to_vec(&value).expect("serialize local approval key reply"),
+    )
+}
+
+fn unavailable() -> HandlerOutcome {
+    error(
+        "fed_target_unavailable",
+        "could not access the local approval key",
+    )
+}
+
+fn bad_request() -> HandlerOutcome {
+    error("fed_bad_request", "invalid local approval key parameters")
+}
+
+fn bad_key() -> HandlerOutcome {
+    error(
+        "fed_bad_request",
+        "expected an uncompressed P-256 or canonical RSA-2048 approval key in unpadded base64url",
+    )
+}
+
+fn cancelled() -> HandlerOutcome {
+    error(
+        "fed_operator_confirmation_refused",
+        "the trusted desktop route or request closed",
+    )
+}
+
+#[cfg(test)]
+#[path = "local_approval_key_tests.rs"]
+mod tests;

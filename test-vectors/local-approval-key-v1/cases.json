@@ -1,0 +1,117 @@
+{
+  "cases": [
+    {
+      "caller": "trusted desktop route",
+      "name": "register",
+      "prompt": "Let Alfonso Desktop use this key to approve requests from this computer?",
+      "reply": {
+        "fingerprint": "550baec2e009d8c4ba938306605e9c55657d613e13ee25e208736c90567b6d88",
+        "registered": true,
+        "registered_at_ms": 100
+      },
+      "request": {
+        "method": "callosum.local_approval_key_register",
+        "params": {
+          "public_key_b64url": "BAyQHUI8gxyoXifHPCY7oTJyG7nXqExPA4CypnVv1gEzHIhwI03sh4UEwXQUT6SxS2amUWkWBtgXPlW9N-OBVp4"
+        }
+      }
+    },
+    {
+      "caller": "trusted desktop route",
+      "name": "register_same",
+      "prompt": null,
+      "reply": {
+        "fingerprint": "550baec2e009d8c4ba938306605e9c55657d613e13ee25e208736c90567b6d88",
+        "registered": true,
+        "registered_at_ms": 100
+      },
+      "request": {
+        "method": "callosum.local_approval_key_register",
+        "params": {
+          "public_key_b64url": "BAyQHUI8gxyoXifHPCY7oTJyG7nXqExPA4CypnVv1gEzHIhwI03sh4UEwXQUT6SxS2amUWkWBtgXPlW9N-OBVp4"
+        }
+      }
+    },
+    {
+      "caller": "trusted desktop route",
+      "name": "replace",
+      "prompt": "Replace the approval key Alfonso Desktop uses to approve requests from this computer?",
+      "reply": {
+        "fingerprint": "67261d9a3a5483bbbe22eee2d6b3561dc31d8eb45615b0585e34f10344e246e3",
+        "registered": true,
+        "registered_at_ms": 300
+      },
+      "request": {
+        "method": "callosum.local_approval_key_register",
+        "params": {
+          "public_key_b64url": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqZbyxTbhvfI9R_cRstzwb0HVZZIzBdvTdrC79oDMLY-3qPaLVuVLiYJtQ1KcxbdAZTG5bwjWFuJdCTCe62LV_Ynwmi-A4uc8ZQgv3ERyHL9325YEY3AWkTjgbP-QTbTw5v-uWsG4KZeA56MicL5yPmYIMLbJGRKqXu_ao2M7nwt9m17LjkmqqRCP0bRwrGppBoH8VpyIZN7HC9fKe616BIggk91wGr1LS3_G8FFQJY0-jPFRtzP_EoUtK_2asSLX53T88XXLkh-e31XM6hCFV4Bb5cB4bdxyPkwwPdJyU6Qv_TN9YmBbuSqyy7GaihPcQHCbH33ALGYYp9BRxC2I5wIDAQAB"
+        }
+      }
+    },
+    {
+      "caller": "trusted desktop route",
+      "name": "status",
+      "prompt": null,
+      "reply": {
+        "fingerprint": "67261d9a3a5483bbbe22eee2d6b3561dc31d8eb45615b0585e34f10344e246e3",
+        "registered": true,
+        "registered_at_ms": 300
+      },
+      "request": {
+        "method": "callosum.local_approval_key_status",
+        "params": {}
+      }
+    },
+    {
+      "caller": "trusted desktop route",
+      "name": "remove",
+      "prompt": null,
+      "reply": {
+        "removed": true
+      },
+      "request": {
+        "method": "callosum.local_approval_key_remove",
+        "params": {}
+      }
+    },
+    {
+      "caller": "trusted desktop route",
+      "name": "remove_absent",
+      "prompt": null,
+      "reply": {
+        "removed": false
+      },
+      "request": {
+        "method": "callosum.local_approval_key_remove",
+        "params": {}
+      }
+    },
+    {
+      "caller": "trusted desktop route",
+      "name": "status_absent",
+      "prompt": null,
+      "reply": {
+        "registered": false
+      },
+      "request": {
+        "method": "callosum.local_approval_key_status",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct without desktop stamp",
+      "name": "unstamped_direct",
+      "reply": {
+        "code": "fed_operator_app_only",
+        "message": "This computer's safety level allows this change only from the Alfonso app."
+      },
+      "request": {
+        "method": "callosum.local_approval_key_register",
+        "params": {
+          "public_key_b64url": "BAyQHUI8gxyoXifHPCY7oTJyG7nXqExPA4CypnVv1gEzHIhwI03sh4UEwXQUT6SxS2amUWkWBtgXPlW9N-OBVp4"
+        }
+      }
+    }
+  ],
+  "version": 1
+}

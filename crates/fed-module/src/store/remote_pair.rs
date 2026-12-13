@@ -170,16 +170,22 @@ impl FedStore {
             {
                 return Ok(false);
             }
+            let hex = peer.to_hex();
+            let before = super::consent_key::voucher_before(tx, &hex)?;
             tx.execute(
                 "INSERT INTO remote_pair_permissions (peer_pubkey_hex, pairing_generation, phone, app)
                  VALUES (?1, ?2, ?3, ?4) ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
                  pairing_generation = excluded.pairing_generation, phone = excluded.phone, app = excluded.app",
-                rusqlite::params![peer.to_hex(), sql_integer(generation)?, permission.phone, permission.app],
+                rusqlite::params![hex, sql_integer(generation)?, permission.phone, permission.app],
             )?;
+            super::consent_key::voucher_after(tx, &hex, before)?;
             Ok(true)
         })?;
         if saved {
             self.management_signals.remote_pairing_changed();
+            if expected.app != permission.app {
+                self.management_signals.pairing_changed();
+            }
         }
         Ok(saved)
     }

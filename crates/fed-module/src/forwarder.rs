@@ -112,6 +112,7 @@ pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::runtime::device_access::RESET,
     "fed.effect_status",
     crate::IDENTITY_READ_OPERATION,
+    crate::computers_read::OPERATION,
     crate::ACCOUNT_READ_OPERATION,
     crate::PUSH_DEVICE_READ_OPERATION,
     crate::PUSH_TARGETS_READ_OPERATION,
@@ -142,6 +143,9 @@ pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::PAIRING_COMPUTER_CONFIRM_OPERATION,
     crate::REMOTE_PAIRING_OPEN_OPERATION,
     crate::APPROVAL_KEY_CONFIRM_OPERATION,
+    crate::local_approval_key::REGISTER,
+    crate::local_approval_key::STATUS,
+    crate::local_approval_key::REMOVE,
     crate::remote_pairing_batch::BATCH_OPEN,
     crate::remote_pairing_batch::BATCH_WATCH,
     crate::remote_pairing_batch::BATCH_CANCEL,
@@ -11201,6 +11205,10 @@ mod tests {
             crate::device_approvals::ANSWER,
             crate::DEVICES_READ_OPERATION,
             crate::DEVICES_WATCH_OPERATION,
+            crate::computers_read::OPERATION,
+            crate::local_approval_key::REGISTER,
+            crate::local_approval_key::STATUS,
+            crate::local_approval_key::REMOVE,
         ] {
             let profile = profile_with_expose(&format!(
                 r#"{{ "module": "callosum", "operation": "{op}" }}"#

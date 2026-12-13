@@ -35,6 +35,7 @@ fn migration_app_attest_defaults_constraints_and_legacy_export() {
              ALTER TABLE qr_pairing_windows DROP COLUMN attest_target_pubkey;
              DROP TABLE cpair_windows;
              DROP TABLE consent_keys;
+             DROP TABLE IF EXISTS approval_key_removals;
              DROP TABLE peer_sharing;
              ALTER TABLE send_log DROP COLUMN outcome_code;
              ALTER TABLE send_log DROP COLUMN outcome_binary;
@@ -163,6 +164,7 @@ fn app_attest_trust_import_roundtrip_and_omitted_legacy_columns() {
 
     let mut document: TrustDocument = serde_json::from_slice(&artifact.bytes).unwrap();
     document.schema_version = 52;
+    document.tables.remove("approval_key_removals");
     remove_paired_device_tables(&mut document);
     document.tables.remove("device_access_choices");
     document.tables.remove("device_access_revisions");

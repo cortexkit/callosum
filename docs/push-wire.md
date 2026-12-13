@@ -1115,6 +1115,28 @@ reply is `fed_not_ready`, and an identity without its Ed25519 key returns
 legitimate remote caller, so it is never federated, even when an expose list
 names it.
 
+## Local computer names: `callosum.computers_read`
+
+This local-only query accepts the daemon-stamped `reserved:cingulate` or direct
+caller. Other callers receive `fed_not_authorized`. The request params are `{}`
+or `{"machine_ids":[...]}` with no more than 64 machine id strings. Other shapes
+return `fed_bad_request`.
+
+The reply is `{"self":{"machine_id":"…","fingerprint":"…","name":"…"},
+"computers":[{"machine_id":"…","fingerprint":"…","name":"…"}]}`. `self` is
+always present and uses the local daemon machine id recorded by Connected Devices,
+the serving computer fingerprint and the same optional name as
+`identity_read.account_name`. If there is no recorded local identity or machine
+id yet, the read returns `fed_not_ready`.
+
+`computers` contains effectively verified, paired computers with a machine id
+bound at pairing. Tombstoned pairings and computers with no bound id are omitted.
+Names are filtered for display and omitted when unknown, never replaced with a
+fingerprint. When `machine_ids` is supplied, the array contains only matching
+paired computers; unknown ids are absent. An empty filter still returns `self`
+and an empty `computers` array. There is no watch. See
+`test-vectors/computers-read-v1/` for samples.
+
 ## Local enrollment and credential operations
 
 `callosum.enroll`, `callosum.login`, `callosum.device_remove`,
@@ -2477,6 +2499,34 @@ within 30 seconds, A returns `fed_outcome_unknown`; read
 in `test-vectors/desktop-approver-v1/` (P-256) and
 `test-vectors/desktop-approver-v2/` (RSA).
 
+### This computer's desktop approval key
+
+These operations are local only and require the current daemon-stamped
+`operator_app: alfonso-desktop` route. An unstamped route, even a direct caller,
+receives `fed_operator_app_only`.
+
+- `callosum.local_approval_key_register {public_key_b64url}` accepts the same
+  65-byte uncompressed P-256 or 294-byte canonical RSA-2048 form as the desktop
+  vouch, encoded here as unpadded base64url. A first key or replacement uses the
+  computer's `operator.confirm` with kind `enrollment`. Decline or cancellation
+  leaves the key unchanged. An identical key returns success without prompting
+  or changing the registration time. Replacing the key records a removal for
+  the old fingerprint. Success is the registered status below.
+- `callosum.local_approval_key_status {}` returns `{"registered":false}` or
+  `{"registered":true,"fingerprint":"<64 lowercase hex>","registered_at_ms":<Unix ms>}`.
+  The fingerprint is SHA-256 of the decoded key bytes. No prompt runs.
+- `callosum.local_approval_key_remove {}` returns `{"removed":true}` if it deleted
+  the key and recorded its removal, or `{"removed":false}` if it was absent.
+  No prompt runs.
+
+On platforms without an operator prompt, registration uses the same typed
+confirmation as the desktop vouch. After showing `detail.summary` to the person
+and getting their approval, retry with the same `public_key_b64url` and
+`detail.confirm` as the `confirm` parameter. The token is single use and expires
+after two minutes. It binds the stamped route, the requested key and the
+registration being changed. A stale confirmation does not change the key.
+See `test-vectors/local-approval-key-v1/` for samples.
+
 ### Local batch management on C
 
 These three operations are local only, never federated. They use the closed
@@ -2611,6 +2661,7 @@ it.
 | --- | --- | --- |
 | `fed.effect_status` | Any local caller (local effect-status consumers; a send-log miss proves non-execution only for change requests, because pure-call effect ids are never logged, fed-wire §8.8) | Never federated |
 | `callosum.identity_read` | Any local caller | Never federated |
+| `callosum.computers_read` | reserved:cingulate or direct caller | Never federated |
 | `callosum.account_read` | Any local caller (including the local management client) | Never federated |
 | `callosum.account_pin_read` | `reserved:ckbus` only | Never federated |
 | `callosum.hub_read` | `reserved:ckbus` only | Never federated |
@@ -2666,6 +2717,9 @@ it.
 | `callosum.remote_pairing_candidates_read` | Direct caller | Never federated |
 | `callosum.remote_pairing_permission_set` | Direct caller | Never federated |
 | `callosum.approval_key_confirm` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
+| `callosum.local_approval_key_register` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
+| `callosum.local_approval_key_status` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
+| `callosum.local_approval_key_remove` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
 | `callosum.vault_hold_clear` | Direct caller | Never federated |
 | `callosum.pairing_cancel` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.push_device_read` | `reserved:prefrontal` | Never federated |
@@ -3007,7 +3061,7 @@ The vault's reply is `{"self":{"static_public_key_hex":"<64 lowercase hex>"},
 with `devices` and `tombstones` sorted by fingerprint. Both arrays are always
 present, including when empty (`[]`).
 For ck-bus each device contains only `fingerprint` and `class`, never
-`pairing_id` or `shares`. Its `self` and `tombstones` fields are identical to
+`pairing_id` or `shares`. Its `self`, `self_app` and `tombstones` fields are identical to
 the vault's. This view does not wait for ck-bus sharing declarations to load.
 `self.static_public_key_hex` is the X25519 Noise static public key served by
 this computer and pinned by peers at pairing. Its computer fingerprint is the
@@ -3070,7 +3124,24 @@ A `reserved:claustrum` `app` row with a registered approval key also has
 (uncompressed SEC1 for P-256 or canonical SPKI DER for RSA), as 64 lowercase
 hex. Otherwise the member is absent. The key and pairing id are read
 from the same snapshot. The `reserved:ckbus` membership view never carries the
-fingerprint. The same rules apply to complete watch notices.
+fingerprint on paired device rows. Every row that carries a key fingerprint
+also carries `approval_key_source`, with value `"self"` for a key the device
+registered itself or `"vouched"` for a key a trusted computer registered for
+the device. `fleet_records` says whether the key qualifies for fleet-wide
+approvals here. A self-registered phone or local desktop key qualifies. A
+vouched key qualifies only while its confirming computer is still verified
+and allowed to approve desktop apps here. `fleet_since_ms` is the Unix time
+in milliseconds when this period of eligibility began, or `null` when it is
+not eligible. A registered `callosum.consent_key_status` reply carries these
+same two fleet fields, without changing its existing fingerprint or pairing id.
+The phone status samples are in `test-vectors/config-consent-v6/`.
+
+Both callers receive the optional top-level
+`self_app` when this computer's own desktop has registered a key. Its fields
+are `approval_key_fingerprint`, `approval_key_source: "self"`,
+`fleet_records: true`, and `fleet_since_ms`. This is not a paired device or
+a route; it never appears in `devices`. The same rules apply to complete watch
+notices.
 
 Trust import deliberately leaves ceremony counters at their existing non-NULL
 default `0`, and the imported sequence may later repeat an exporting store's
@@ -3080,9 +3151,9 @@ a recorded ceremony stamp likewise use their store incarnation with counter
 `0`. Consumers compare a recorded `pairing_id` with the device's current id by
 equality. **Any change**—a re-pair or a trust restore—means a new
 pairing identity. Generated request, response and refusal vectors live
-in `test-vectors/paired-devices-v3/cases.json`, including the ck-bus view.
-The earlier samples in `test-vectors/paired-devices/` and
-`test-vectors/paired-devices-v2/` remain unchanged.
+in `test-vectors/paired-devices-v4/cases.json`, including the ck-bus view and
+local desktop registration, replacement and removal notices. Earlier versions
+remain unchanged.
 
 ### Watching pairing identities: `callosum.paired_devices_watch`
 
@@ -3097,9 +3168,10 @@ always receives `fed_not_exposed`.
 The first notice is the complete `paired_devices_read` reply at once. A fresh
 full snapshot follows when a device is added or removed, its `pairing_id` or
 class changes, its caller-scoped `shares` change, or the current account tombstone
-set changes (including a new removal or its supersession). A serving identity change
-also produces a snapshot. The inventory is re-read off the async workers when
-a roster, tombstone, registry, sharing-switch or catalog change is reported,
+set changes (including a new removal or its supersession). A serving identity or
+local desktop approval key change also produces a snapshot. The inventory is
+re-read off the async workers when a roster, tombstone, registry, sharing-switch
+or catalog change is reported,
 and at least every 30 seconds while the watch is open, for changes made by
 another process; notices are at
 least one second apart, changes coalesce, and identical snapshots are suppressed.

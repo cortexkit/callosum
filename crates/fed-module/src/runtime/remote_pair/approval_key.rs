@@ -120,8 +120,9 @@ where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<(), OperatorConfirmError>>,
 {
-    let Some(app_route) = app_route.filter(|route| !route.is_cancelled()) else {
-        return crate::sharing::app_only();
+    let app_route = match trust_confirmation::trusted_desktop_route(app_route) {
+        Ok(route) => route,
+        Err(refusal) => return refusal,
     };
     if params
         .get("confirm")

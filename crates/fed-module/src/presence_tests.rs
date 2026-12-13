@@ -75,7 +75,7 @@ impl Fixture {
         let point = key.verifying_key().to_encoded_point(false);
         self.registry
             .store
-            .consent_key_register(self.phone, 1, point.as_bytes().try_into().unwrap(), 1)
+            .consent_key_register(self.phone, 1, point.as_bytes().try_into().unwrap(), || 1)
             .unwrap()
             .expect("register approval key");
     }

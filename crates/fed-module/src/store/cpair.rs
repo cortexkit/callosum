@@ -789,11 +789,13 @@ impl FedStore {
                 )?;
             }
             if allow_remote_pairing {
+                let before = super::consent_key::voucher_before(tx, &hex)?;
                 tx.execute(
                     "INSERT INTO remote_pair_permissions (peer_pubkey_hex, pairing_generation, phone, app)
                      SELECT peer_pubkey_hex, ceremony_counter, 1, 1 FROM roster WHERE peer_pubkey_hex = ?1",
                     [&hex],
                 )?;
+                super::consent_key::voucher_after(tx, &hex, before)?;
             }
             // Replacing the local grant also replaces its evidence. A result
             // from an older session must never confirm a later pairing.

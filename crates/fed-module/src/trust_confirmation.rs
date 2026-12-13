@@ -6,6 +6,7 @@ use std::{
 
 use serde_json::json;
 use subc_client_rs::{HandlerOutcome, OperatorConfirmError};
+use tokio_util::sync::CancellationToken;
 
 use crate::{cpair_runtime::presence_unavailable_is_platform_absence, sharing::error};
 
@@ -15,6 +16,15 @@ const MAX_PENDING: usize = 128;
 /// The daemon refuses an operator prompt longer than this, in Unicode
 /// scalars.
 pub(crate) const MAX_PROMPT_CHARS: usize = 200;
+
+/// A daemon-stamped desktop route is trusted only until that route ends.
+pub(crate) fn trusted_desktop_route(
+    app_route: Option<CancellationToken>,
+) -> Result<CancellationToken, HandlerOutcome> {
+    app_route
+        .filter(|route| !route.is_cancelled())
+        .ok_or_else(crate::sharing::app_only)
+}
 
 /// A prompt that names things the operator chose or the account supplied,
 /// made to fit [`MAX_PROMPT_CHARS`]. `render` builds the text from the names,

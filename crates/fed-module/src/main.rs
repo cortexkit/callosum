@@ -426,6 +426,11 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     kind: ManagementOperationKind::Query,
                 },
                 ManagementOperation {
+                    name: fed_module::computers_read::OPERATION.into(),
+                    description: Some("Reads machine ids, fingerprints and display names of this computer and its paired computers.".into()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
                     name: ACCOUNT_READ_OPERATION.to_string(),
                     description: Some("Returns the CortexKit account id in this device's local rendezvous credential; local only.".to_string()),
                     kind: ManagementOperationKind::Query,
@@ -633,6 +638,21 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                 ManagementOperation {
                     name: fed_module::APPROVAL_KEY_CONFIRM_OPERATION.into(),
                     description: Some("Confirms this desktop's approval key for a paired computer; trusted desktop only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: fed_module::local_approval_key::REGISTER.into(),
+                    description: Some("Registers the trusted desktop's approval key on this computer after operator confirmation.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: fed_module::local_approval_key::STATUS.into(),
+                    description: Some("Reads the trusted desktop's local approval-key status.".into()),
+                    kind: ManagementOperationKind::Query,
+                },
+                ManagementOperation {
+                    name: fed_module::local_approval_key::REMOVE.into(),
+                    description: Some("Removes the trusted desktop's local approval key.".into()),
                     kind: ManagementOperationKind::Mutate,
                 },
             ].into_iter().chain(fed_module::remote_pairing::OPERATIONS.iter().chain(fed_module::remote_pairing_batch::OPERATIONS).map(|&(name, description, mutate)| ManagementOperation {
@@ -1997,6 +2017,21 @@ impl ModuleHandler for FedModuleHandler {
                     .clone();
                 devices_read::handle_identity_read(keypair.as_deref(), Some(store)).await
             }
+            fed_module::computers_read::OPERATION => {
+                let keypair = self
+                    .state
+                    .device_keypair
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                fed_module::computers_read::handle_value(
+                    store,
+                    keypair.as_deref(),
+                    caller.as_ref(),
+                    &request.value,
+                )
+                .await
+            }
             ACCOUNT_READ_OPERATION => {
                 let path = self
                     .state
@@ -2250,6 +2285,18 @@ impl ModuleHandler for FedModuleHandler {
                     hub.as_ref(),
                     app_route,
                     &request.value["params"],
+                    self.state.module_handle.get(),
+                    &ctx,
+                )
+                .await
+            }
+            fed_module::local_approval_key::REGISTER
+            | fed_module::local_approval_key::STATUS
+            | fed_module::local_approval_key::REMOVE => {
+                fed_module::local_approval_key::handle(
+                    store,
+                    app_route,
+                    &request.value,
                     self.state.module_handle.get(),
                     &ctx,
                 )
@@ -4325,6 +4372,31 @@ mod tests {
             ),
             (UNPAIR_OPERATION, "direct", "fed_not_ready"),
         ]);
+        for method in [
+            fed_module::local_approval_key::REGISTER,
+            fed_module::local_approval_key::STATUS,
+            fed_module::local_approval_key::REMOVE,
+        ] {
+            calls.push((direct, body(method, json!({})), "fed_operator_app_only"));
+            expected.push((method, "direct", "fed_operator_app_only"));
+        }
+        for method in [
+            fed_module::local_approval_key::STATUS,
+            fed_module::local_approval_key::REMOVE,
+        ] {
+            calls.push((app, body(method, json!({})), "response"));
+            expected.push((method, "direct", "response"));
+        }
+        calls.push((
+            prefrontal,
+            body(fed_module::computers_read::OPERATION, json!({})),
+            "fed_not_authorized",
+        ));
+        expected.push((
+            fed_module::computers_read::OPERATION,
+            "reserved:prefrontal",
+            "fed_not_authorized",
+        ));
         for (index, (route, body, outcome)) in calls.into_iter().enumerate() {
             if index == apply_app_only {
                 use subc_client_rs::config::{ConfigStatus, ConfigView};

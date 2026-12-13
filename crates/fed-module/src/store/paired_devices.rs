@@ -7,7 +7,9 @@ pub(in crate::store) fn undo_paired_device_schema_fixture(
     // Both legacy fixtures begin with the current schema, then rewind the
     // migration log. Remove its later namespace and scheduling metadata too.
     conn.execute_batch(
-        "ALTER TABLE fed_identity DROP COLUMN effect_incarnation;
+        "DROP TABLE approval_key_removals;
+        DELETE FROM fed_migration_markers WHERE name = 'consent_keys_voucher_from_audit';
+        ALTER TABLE fed_identity DROP COLUMN effect_incarnation;
         DROP TRIGGER fed_roster_revision_roster_insert;
         DROP TRIGGER fed_roster_revision_roster_update;
         DROP TRIGGER fed_roster_revision_roster_delete;
@@ -350,15 +352,21 @@ pub(super) fn follow_computer_name(
 
 impl FedStore {
     pub(crate) fn paired_device_name(&self, peer: PublicKey) -> Result<Option<String>, StoreError> {
-        self.store.with_conn(|conn| {
-            conn.query_row(
-                "SELECT name FROM paired_devices WHERE public_key_hex = ?1",
-                [peer.to_hex()],
-                |row| row.get(0),
-            )
-            .optional()
-        })
+        self.store
+            .with_conn(|conn| paired_device_name_conn(conn, peer))
     }
+}
+
+pub(super) fn paired_device_name_conn(
+    conn: &rusqlite::Connection,
+    peer: PublicKey,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT name FROM paired_devices WHERE public_key_hex = ?1",
+        [peer.to_hex()],
+        |row| row.get(0),
+    )
+    .optional()
 }
 
 pub(super) fn bump_revision(conn: &rusqlite::Connection) -> rusqlite::Result<()> {

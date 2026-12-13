@@ -219,6 +219,7 @@ fn hub_default_pre71_trust_import_and_current_opt_out_roundtrip() {
     let artifact = export_trust_document(&source.join("store.db")).unwrap();
     let mut document: TrustDocument = serde_json::from_slice(&artifact.bytes).unwrap();
     document.schema_version = 70;
+    document.tables.remove("approval_key_removals");
     remove_paired_device_tables(&mut document);
     document.tables.remove("device_access_choices");
     document.tables.remove("device_access_revisions");
@@ -344,6 +345,7 @@ fn vault_default_pre67_trust_import_enables_verified_computers_once() {
     let artifact = export_trust_document(&source.join("store.db")).unwrap();
     let mut document: TrustDocument = serde_json::from_slice(&artifact.bytes).unwrap();
     document.schema_version = 66;
+    document.tables.remove("approval_key_removals");
     remove_paired_device_tables(&mut document);
     document.tables.remove("device_access_choices");
     document.tables.remove("device_access_revisions");

@@ -309,6 +309,8 @@ impl FedStore {
             // per-kind key rows first, then the facts row they hang from.
             let transaction =
                 rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let hex = peer.to_hex();
+            let before = super::consent_key::voucher_before(&transaction, &hex)?;
             transaction.execute(
                 "DELETE FROM peer_keys WHERE peer_pubkey_hex = ?1",
                 rusqlite::params![peer.to_hex()],
@@ -321,7 +323,8 @@ impl FedStore {
                 "DELETE FROM roster WHERE peer_pubkey_hex = ?1",
                 rusqlite::params![peer.to_hex()],
             )?;
-            delete_peer_projections_conn(&transaction, &peer.to_hex())?;
+            delete_peer_projections_conn(&transaction, &hex)?;
+            super::consent_key::voucher_after(&transaction, &hex, before)?;
             transaction.commit()
         })?;
         self.management_signals.pairing_changed();
@@ -353,6 +356,34 @@ impl FedStore {
         })
     }
 
+    pub(crate) fn paired_computers(
+        &self,
+        includes: impl Fn(&str) -> bool,
+    ) -> Result<Vec<PairedComputer>, StoreError> {
+        self.store.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let mut computers = Vec::new();
+            for device in paired_devices_snapshot_conn(&tx)? {
+                if device.tombstoned
+                    || !device.entry.effective_verified()
+                    || device.entry.device_class != Some(DeviceClass::Computer)
+                {
+                    continue;
+                }
+                let Some(machine_id) = device.machine_id.filter(|id| includes(id)) else {
+                    continue;
+                };
+                computers.push(PairedComputer {
+                    key: device.key,
+                    machine_id,
+                    name: super::paired_devices::paired_device_name_conn(&tx, device.key)?,
+                });
+            }
+            tx.commit()?;
+            Ok(computers)
+        })
+    }
+
     /// Keep removals, pairing eligibility, ceremony counters and approvals on
     /// one store snapshot. A re-pair resets the approvals with the counter.
     pub(crate) fn paired_devices_account_snapshot(
@@ -372,30 +403,30 @@ impl FedStore {
                     } else {
                         SharingApprovals::new()
                     };
-                    let approval_key_fingerprint = if include_approvals
+                    let approval_key = if include_approvals
                         && device.entry.effective_verified()
                         && !device.tombstoned
                         && device.entry.device_class == Some(crate::roster::DeviceClass::App)
                     {
                         let pairing = pairing_id(self.incarnation(), device.ceremony_counter);
-                        super::consent_key::read_key(&tx, &device.key.to_hex(), &pairing)?
-                            .and_then(|key| crate::approval_public_key::ApprovalKey::parse(&key))
-                            .map(|key| crate::approval_public_key::key_fingerprint(key.as_bytes()))
+                        super::consent_key::read_key_identity(&tx, &device.key.to_hex(), &pairing)?
                     } else {
                         None
                     };
                     Ok(PairedDeviceAccountState {
                         device,
                         approvals,
-                        approval_key_fingerprint,
+                        approval_key,
                     })
                 })
                 .collect::<rusqlite::Result<_>>()?;
             let tombstones = rendezvous::current_account_tombstones_conn(&tx)?;
+            let local_approval_key = super::consent_key::local_approval_key_identity(&tx)?;
             tx.commit()?;
             Ok(PairedDevicesSnapshot {
                 devices,
                 tombstones,
+                local_approval_key,
             })
         })
     }
@@ -884,6 +915,7 @@ impl FedStore {
                 .checked_add(1)
                 .ok_or_else(|| domain_error(StoreDomain::Roster, "roster_version overflow"))?;
             entry.roster_version = entry.roster_version.max(next);
+            let before = super::consent_key::voucher_before(tx, &peer_hex)?;
             tx.execute(
                 "INSERT INTO roster
                     (peer_pubkey_hex, provenance, roster_version, device_epoch,
@@ -938,6 +970,7 @@ impl FedStore {
                     i64::from(entry.resync_required),
                 ],
             )?;
+            super::consent_key::voucher_after(tx, &peer_hex, before)?;
             Ok(entry.clone())
         })?;
         Ok(result)
@@ -1455,7 +1488,7 @@ pub(super) fn roster_entries_conn(
 }
 
 pub(super) fn delete_peer_projections_conn(
-    conn: &rusqlite::Connection,
+    conn: &rusqlite::Transaction<'_>,
     peer_hex: &str,
 ) -> rusqlite::Result<()> {
     for table in [
@@ -1464,9 +1497,6 @@ pub(super) fn delete_peer_projections_conn(
         "cpair_peer_evidence",
         "rdv_registry_platform",
         "rdv_registry_approval_keys",
-        // A phone's config-approval key goes with the pairing it was
-        // registered under.
-        "consent_keys",
     ]
     .into_iter()
     .chain(super::device_access::PAIRING_TABLES.iter().copied())
@@ -1478,7 +1508,7 @@ pub(super) fn delete_peer_projections_conn(
             )?;
         }
     }
-    Ok(())
+    super::consent_key::delete_peer_keys(conn, peer_hex, None, sql_integer(now_unix_ms())?)
 }
 
 pub(super) fn roster_entry_conn(
@@ -1532,7 +1562,7 @@ fn row_to_roster_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<RosterEntry>
 /// returned value and the row agree. The destructuring below lists every
 /// field so that a new `RosterEntry` field cannot be silently left out.
 fn write_roster_entry_conn(
-    conn: &rusqlite::Connection,
+    conn: &rusqlite::Transaction<'_>,
     peer_hex: &str,
     entry: &RosterEntry,
 ) -> rusqlite::Result<()> {
@@ -1549,6 +1579,7 @@ fn write_roster_entry_conn(
         resync_required,
         device_class: _,
     } = entry;
+    let before = super::consent_key::voucher_before(conn, peer_hex)?;
     conn.prepare_cached(
         "INSERT INTO roster
             (peer_pubkey_hex, provenance, roster_version, device_epoch,
@@ -1601,7 +1632,7 @@ fn write_roster_entry_conn(
         reenrollment_enrollment_id,
         i64::from(*resync_required),
     ])?;
-    Ok(())
+    super::consent_key::voucher_after(conn, peer_hex, before)
 }
 
 pub(super) fn exposure_record_conn(

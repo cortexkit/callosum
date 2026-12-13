@@ -214,9 +214,12 @@ async fn vectors_match_production() {
         ("status_registered", status()),
         ("register_replacement", register(&public_key(0x33))),
     ] {
-        let (ok, reply) = fixture.call(request.clone(), &notices).await;
+        let (ok, mut reply) = fixture.call(request.clone(), &notices).await;
         assert!(ok, "{name}: {reply}");
         assert_eq!(reply["pairing_id"], json!(format!("{INCARNATION}:1")));
+        if name == "status_registered" {
+            normalize_fleet_time(&mut reply, 100);
+        }
         cases.push(json!({"name": name, "request": request, "reply": reply}));
     }
     fixture.pair();
@@ -229,12 +232,19 @@ async fn vectors_match_production() {
         ),
         ("status_reregistered", status(), "registered"),
     ] {
-        let (ok, reply) = fixture.call(request.clone(), &notices).await;
+        let (ok, mut reply) = fixture.call(request.clone(), &notices).await;
         assert!(ok, "{name}: {reply}");
         assert_eq!(reply["state"], json!(state));
         assert_eq!(reply["pairing_id"], json!(format!("{INCARNATION}:2")));
         assert_eq!(reply.get("fingerprint").is_none(), state == "none");
+        if name == "status_reregistered" {
+            normalize_fleet_time(&mut reply, 200);
+        }
         cases.push(json!({"name": name, "request": request, "reply": reply}));
+    }
+    let mut legacy_cases = cases.clone();
+    for case in &mut legacy_cases {
+        strip_fleet_for_legacy_vector(&mut case["reply"]);
     }
     let generated = format!(
         "{}\n",
@@ -242,7 +252,7 @@ async fn vectors_match_production() {
             "version": 3,
             "computer": COMPUTER_HEX,
             "phone_static_key_hex": fixture.phone.to_hex(),
-            "cases": cases,
+            "cases": legacy_cases,
         }))
         .unwrap()
     );
@@ -260,6 +270,30 @@ async fn vectors_match_production() {
         std::fs::read_to_string(dir.join("key-operations.json")).unwrap(),
         generated
     );
+
+    let generated = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&json!({
+            "version": 6,
+            "computer": COMPUTER_HEX,
+            "phone_static_key_hex": fixture.phone.to_hex(),
+            "cases": cases,
+        }))
+        .unwrap()
+    );
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/config-consent-v6/key-operations.json");
+    if let Some(output) = std::env::var_os("WRITE_CONSENT_KEY_V6_VECTORS") {
+        std::fs::write(output, generated).unwrap();
+    } else {
+        assert_eq!(std::fs::read(path).unwrap(), generated.as_bytes());
+    }
+}
+
+fn normalize_fleet_time(reply: &mut Value, synthetic_ms: u64) {
+    assert_eq!(reply["fleet_records"], true);
+    assert!(reply["fleet_since_ms"].is_u64());
+    reply["fleet_since_ms"] = json!(synthetic_ms);
 }
 
 #[tokio::test]
@@ -286,11 +320,14 @@ async fn register_then_status_reports_the_fingerprint() {
             fixture.reply(json!({"state": "already_registered", "fingerprint": fingerprint}))
         )
     );
+    let (ok, mut registered) = fixture.call(status(), &notices).await;
+    normalize_fleet_time(&mut registered, 100);
     assert_eq!(
-        fixture.call(status(), &notices).await,
+        (ok, registered),
         (
             true,
-            fixture.reply(json!({"state": "registered", "fingerprint": fingerprint}))
+            fixture.reply(json!({"state": "registered", "fingerprint": fingerprint,
+                "fleet_records": true, "fleet_since_ms": 100}))
         )
     );
     assert!(
@@ -338,12 +375,15 @@ async fn a_failed_notice_never_undoes_the_replacement() {
     let replacement = public_key(2);
     assert!(fixture.call(register(&replacement), &notices).await.0);
     assert_eq!(notices.posted.lock().unwrap().len(), 1);
+    let (ok, mut reply) = fixture.call(status(), &notices).await;
+    normalize_fleet_time(&mut reply, 100);
     assert_eq!(
-        fixture.call(status(), &notices).await,
+        (ok, reply),
         (
             true,
             fixture.reply(
-                json!({"state": "registered", "fingerprint": key_fingerprint(&replacement)})
+                json!({"state": "registered", "fingerprint": key_fingerprint(&replacement),
+                    "fleet_records":true,"fleet_since_ms":100})
             )
         )
     );

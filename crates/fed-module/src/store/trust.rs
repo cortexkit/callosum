@@ -386,6 +386,9 @@ fn trust_tables_at(schema: u32) -> impl Iterator<Item = TrustTableSpec> {
                     "device_access_choices" | "device_access_revisions"
                 )
         })
+        .filter(move |spec| {
+            schema >= APPROVAL_KEY_REMOVALS_SCHEMA || spec.name != "approval_key_removals"
+        })
         .chain((schema < DEVICE_ACCESS_SCHEMA).then_some(LEGACY_OFF_TABLE))
 }
 
@@ -1807,6 +1810,19 @@ pub(super) fn import_trust_document_with_clock(
     omit_local_enrollment_workflow(&mut document.tables);
     upgrade_legacy_trust(&mut document);
     upgrade_legacy_device_access(&mut document)?;
+    // Import clears the active keys, so there is no voucher backfill to run
+    // against this document. Keep the target's completion marker in the plan.
+    let markers = document
+        .tables
+        .get_mut("fed_migration_markers")
+        .expect("validated trust markers");
+    let name = TrustSqlValue::Text(APPROVAL_KEY_VOUCHER_BACKFILL.into());
+    if !markers.iter().any(|row| row.get("name") == Some(&name)) {
+        markers.push(TrustRow::from([
+            ("name".into(), name),
+            ("applied_ms".into(), TrustSqlValue::Integer(0)),
+        ]));
+    }
     let prepared = prepared_trust_rows(&document)?;
     fs::create_dir_all(store_directory).map_err(|error| {
         trust_error(format!(

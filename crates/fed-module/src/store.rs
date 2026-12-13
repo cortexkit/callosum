@@ -78,7 +78,9 @@ mod hub;
 
 #[path = "store/consent_key.rs"]
 mod consent_key;
-pub(crate) use consent_key::{pairing_id, ConsentKeyRegistration};
+pub(crate) use consent_key::{
+    pairing_id, ApprovalKeyFleet, ApprovalKeyIdentity, ConsentKeyRegistration, LocalApprovalKey,
+};
 
 #[path = "store/enrollment.rs"]
 mod enrollment;
@@ -112,6 +114,8 @@ const HUB_JOINED_SCHEMA: u32 = 76;
 const DECLARED_OPERATION_OFF_SCHEMA: u32 = 79;
 const DEVICE_ACCESS_SCHEMA: u32 = 81;
 const PAIRED_DEVICE_SCHEMA: u32 = 82;
+const APPROVAL_KEY_REMOVALS_SCHEMA: u32 = 96;
+const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 
 const RDV_TOMBSTONE_SUMMARY_BACKFILL_MARKER: &str = "rdv_tombstone_summary_v21";
 const LEGACY_AUTHORITY_MIGRATION_MARKER: &str = "legacy_orggrant_to_authority_v1";
@@ -195,6 +199,11 @@ struct TrustTableSpec {
 // A trust export carries only the tables listed here. The backend's
 // cortexkit_owner row belongs to the local database, not to the restored trust.
 const TRUST_TABLES: &[TrustTableSpec] = &[
+    TrustTableSpec {
+        name: "approval_key_removals",
+        columns: &["fingerprint", "removed_ms"],
+        order_by: "fingerprint",
+    },
     // The account's public signing pin authenticates roster updates, so its
     // account binding must travel with it. Tombstones use rdv_tombstones below.
     // Legacy join/ack lists are already superseded
@@ -1639,12 +1648,19 @@ pub(crate) struct PairedDeviceState {
 pub(crate) struct PairedDevicesSnapshot {
     pub devices: Vec<PairedDeviceAccountState>,
     pub tombstones: Vec<(PublicKey, LocalTombstoneRecord)>,
+    pub local_approval_key: Option<ApprovalKeyIdentity>,
+}
+
+pub(crate) struct PairedComputer {
+    pub key: PublicKey,
+    pub machine_id: String,
+    pub name: Option<String>,
 }
 
 pub(crate) struct PairedDeviceAccountState {
     pub device: PairedDeviceState,
     pub approvals: SharingApprovals,
-    pub approval_key_fingerprint: Option<String>,
+    pub approval_key: Option<ApprovalKeyIdentity>,
 }
 
 /// In-memory face of a block-reserved counter.

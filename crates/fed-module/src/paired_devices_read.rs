@@ -16,8 +16,8 @@ pub(crate) struct PairedDevice {
     class: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pairing_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    approval_key_fingerprint: Option<String>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    approval_key: Option<PairedApprovalKey>,
     #[serde(skip_serializing_if = "Option::is_none")]
     shares: Option<Vec<PairedShare>>,
 }
@@ -32,6 +32,28 @@ pub(crate) struct PairedShare {
 pub(crate) struct PairedDevices {
     devices: Vec<PairedDevice>,
     tombstones: Vec<PairedTombstone>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    self_app: Option<PairedApprovalKey>,
+}
+
+#[derive(Debug, Serialize)]
+struct PairedApprovalKey {
+    approval_key_fingerprint: String,
+    approval_key_source: String,
+    #[serde(flatten)]
+    fleet: crate::store::ApprovalKeyFleet,
+}
+
+impl From<crate::store::ApprovalKeyIdentity> for PairedApprovalKey {
+    fn from(identity: crate::store::ApprovalKeyIdentity) -> Self {
+        Self {
+            approval_key_fingerprint: crate::approval_public_key::key_fingerprint(
+                identity.key.as_bytes(),
+            ),
+            approval_key_source: identity.source,
+            fleet: identity.fleet,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -166,11 +188,14 @@ async fn read_reply(
         code: "fed_target_unavailable".into(),
         message: "could not read paired devices".into(),
     })?;
-    let reply = serde_json::json!({
+    let mut reply = serde_json::json!({
         "devices": snapshot.devices,
         "tombstones": snapshot.tombstones,
         "self": {"static_public_key_hex": keypair.public().to_hex()},
     });
+    if let Some(self_app) = snapshot.self_app {
+        reply["self_app"] = serde_json::json!(self_app);
+    }
     if let Err(reason) = validate_reply(&reply, module_id) {
         tracing::warn!(target: "callosum", reason, "paired device snapshot violates reply contract");
         return Err(HandlerOutcome::Error {
@@ -193,6 +218,17 @@ fn validate_reply(reply: &Value, module_id: &str) -> Result<(), &'static str> {
     let tombstones = reply["tombstones"].as_array().ok_or("tombstones_shape")?;
     if !lowercase_hex(self_key, 64) {
         return Err("self_key_hex");
+    }
+    if let Some(app) = reply.get("self_app") {
+        if !app["approval_key_fingerprint"]
+            .as_str()
+            .is_some_and(|text| lowercase_hex(text, 64))
+            || app["approval_key_source"] != "self"
+            || app["fleet_records"] != true
+            || !app["fleet_since_ms"].is_u64()
+        {
+            return Err("self_app_approval_key_fingerprint");
+        }
     }
 
     let mut device_fingerprints = HashSet::with_capacity(devices.len());
@@ -230,12 +266,22 @@ fn validate_reply(reply: &Value, module_id: &str) -> Result<(), &'static str> {
         {
             return Err("device_pairing_id");
         }
-        if let Some(key) = device.get("approval_key_fingerprint") {
-            if device.get("class").and_then(Value::as_str) != Some("app")
-                || !key.as_str().is_some_and(|text| lowercase_hex(text, 64))
-            {
-                return Err("device_approval_key_fingerprint");
-            }
+        match (
+            device.get("approval_key_fingerprint"),
+            device.get("approval_key_source"),
+            device.get("fleet_records"),
+            device.get("fleet_since_ms"),
+        ) {
+            (None, None, None, None) => {}
+            (Some(key), Some(source), Some(fleet), Some(since))
+                if device.get("class").and_then(Value::as_str) == Some("app")
+                    && key.as_str().is_some_and(|text| lowercase_hex(text, 64))
+                    && matches!(source.as_str(), Some("self" | "vouched"))
+                    && matches!(
+                        (fleet.as_bool(), since.is_u64(), since.is_null()),
+                        (Some(true), true, false) | (Some(false), false, true)
+                    ) => {}
+            _ => return Err("device_approval_key_fingerprint_or_source"),
         }
         let shares = device
             .get("shares")
@@ -299,8 +345,8 @@ pub async fn handle_watch_value(
     .await
 }
 
-/// The watch re-reads when an input can have changed: a roster, tombstone or
-/// registry write (the pairing signal), a sharing switch (the device
+/// The watch re-reads when an input can have changed: a roster, tombstone,
+/// registry or approval key write (the pairing signal), a sharing switch (the device
 /// configuration signal), or a catalog change that alters a module's sharing
 /// declarations. `backstop` covers writes by another process.
 #[allow(clippy::too_many_arguments)]
@@ -362,7 +408,7 @@ pub(crate) fn read_devices(
             class,
             pairing_id: include_sharing
                 .then(|| format!("{}:{}", store.incarnation(), state.ceremony_counter)),
-            approval_key_fingerprint: row.approval_key_fingerprint,
+            approval_key: row.approval_key.map(Into::into),
             shares: if include_sharing {
                 let Some(shares) =
                     sharing.module_switches(&row.approvals, state.entry.device_class, module_id)
@@ -385,6 +431,7 @@ pub(crate) fn read_devices(
     Ok(Some(PairedDevices {
         devices,
         tombstones,
+        self_app: snapshot.local_approval_key.map(Into::into),
     }))
 }
 

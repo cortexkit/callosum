@@ -380,10 +380,14 @@ pub(crate) async fn desktop_peer_exchanges() -> serde_json::Value {
         1,
         signing.verifying_key().to_encoded_point(false).as_bytes(),
     );
-    let registered = peer.call(status(), CallFrameKind::Response).await;
-    let body = exchange_reply(&registered);
+    let mut registered = peer.call(status(), CallFrameKind::Response).await;
+    let mut body = exchange_reply(&registered);
     assert_eq!(body["state"], "registered");
     assert!(body["fingerprint"].is_string());
+    assert_eq!(body["fleet_records"], true);
+    assert!(body["fleet_since_ms"].is_u64());
+    crate::consent_key::strip_fleet_for_legacy_vector(&mut body);
+    registered["reply"] = json!(serde_json::to_string(&body).unwrap());
 
     let header = fed_core::frame::subscription_header(&FedHeader::Subscribe {
         id: 1,
@@ -617,7 +621,7 @@ async fn app_removal_samples() -> serde_json::Value {
     let point = signing.verifying_key().to_encoded_point(false);
     peer.harness
         .store
-        .consent_key_register(other, 1, point.as_bytes().try_into().unwrap(), 1)
+        .consent_key_register(other, 1, point.as_bytes().try_into().unwrap(), || 1)
         .unwrap()
         .unwrap();
     let runtime = paired_devices_runtime(&peer);
@@ -678,7 +682,7 @@ async fn app_removal_samples() -> serde_json::Value {
                 .unwrap(),
             Some(fed_core::approval_key::Outcome::Stored { .. })
         ));
-        let before = next_row(&mut received, app).await;
+        let mut before = next_row(&mut received, app).await;
         assert_eq!(before["approval_key_fingerprint"], fingerprint);
         assert_eq!(before, read_inventory_row(&runtime, &peer).await);
 
@@ -687,6 +691,12 @@ async fn app_removal_samples() -> serde_json::Value {
         let after = next_row(&mut received, app).await;
         assert_eq!(after, initial);
         assert_eq!(after, read_inventory_row(&runtime, &peer).await);
+        assert_eq!(before["fleet_records"], true);
+        crate::consent_key::strip_fleet_for_legacy_vector(&mut before);
+        before
+            .as_object_mut()
+            .unwrap()
+            .remove("approval_key_source");
         cases.insert(
             name.to_owned(),
             json!({"remove": removed, "paired_devices": {"before": before, "after": after}}),
@@ -1057,7 +1067,11 @@ async fn an_attested_phone_accepts_p256_but_not_an_rsa_approval_key() {
         body(&peer.call(2, rsa).await)["code"],
         "consent_key_invalid"
     );
-    assert_eq!(body(&peer.call(3, status()).await), registered);
+    let mut status = body(&peer.call(3, status()).await);
+    assert_eq!(status["fleet_records"], true);
+    assert!(status["fleet_since_ms"].is_u64());
+    crate::consent_key::strip_fleet_for_legacy_vector(&mut status);
+    assert_eq!(status, registered);
     peer.cleanup();
 }
 
@@ -1091,7 +1105,12 @@ async fn consent_key_calls_cannot_cross_the_sessions_pairing_boundary() {
     assert!(peer
         .harness
         .store
-        .consent_key_register(device, new_counter, bytes.as_bytes().try_into().unwrap(), 1)
+        .consent_key_register(
+            device,
+            new_counter,
+            bytes.as_bytes().try_into().unwrap(),
+            || 1
+        )
         .unwrap()
         .is_some());
     assert_eq!(

@@ -60,6 +60,10 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
     const OPERATION_POLICY: &[(&str, &str)] = &[
         ("fed.effect_status", "any local caller"),
         ("callosum.identity_read", "any local caller"),
+        (
+            "callosum.computers_read",
+            "reserved:cingulate or direct caller",
+        ),
         ("callosum.account_read", "any local caller"),
         ("callosum.account_pin_read", "reserved:ckbus"),
         ("callosum.hub_read", "reserved:ckbus"),
@@ -108,6 +112,18 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.pairing_cancel", "direct caller"),
         ("callosum.remote_pairing_open", "direct caller"),
         ("callosum.approval_key_confirm", "trusted desktop route"),
+        (
+            "callosum.local_approval_key_register",
+            "trusted desktop route",
+        ),
+        (
+            "callosum.local_approval_key_status",
+            "trusted desktop route",
+        ),
+        (
+            "callosum.local_approval_key_remove",
+            "trusted desktop route",
+        ),
         (
             "callosum.remote_pairing_batch_open",
             "direct caller or stamped trusted app",
@@ -196,7 +212,8 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         } else {
             let names_shared_caller = body.contains("caller.as_ref()")
                 || body.contains("caller.clone()")
-                || (pattern == "fed_module::APPROVAL_KEY_CONFIRM_OPERATION"
+                || ((pattern == "fed_module::APPROVAL_KEY_CONFIRM_OPERATION"
+                    || pattern.starts_with("fed_module::local_approval_key::REGISTER|"))
                     && body.contains("app_route,"));
             let delegates_to_policy = body.contains("device_approvals::read(")
                 || body.contains("device_approvals::authorize(")
@@ -224,6 +241,8 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("remote_pairing::handle(")
                 || body.contains("remote_pairing_batch::handle(")
                 || body.contains("remote_pair_runtime::handle_approval_key_confirm(")
+                || body.contains("local_approval_key::handle(")
+                || body.contains("computers_read::handle_value(")
                 || body.contains("push_targets::handle_value(")
                 || body.contains("push_submit::handle_value(")
                 || body.contains("secret_ops::handle(")
@@ -245,6 +264,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
             let operation = match part {
                 "\"fed.effect_status\"" => "fed.effect_status",
                 "IDENTITY_READ_OPERATION" => "callosum.identity_read",
+                "fed_module::computers_read::OPERATION" => "callosum.computers_read",
                 "ACCOUNT_READ_OPERATION" => "callosum.account_read",
                 "ACCOUNT_PIN_READ_OPERATION" => "callosum.account_pin_read",
                 "HUB_READ_OPERATION" => "callosum.hub_read",
@@ -291,6 +311,11 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 "PAIRING_CANCEL_OPERATION" => "callosum.pairing_cancel",
                 "REMOTE_PAIRING_OPEN_OPERATION" => "callosum.remote_pairing_open",
                 "fed_module::APPROVAL_KEY_CONFIRM_OPERATION" => "callosum.approval_key_confirm",
+                "fed_module::local_approval_key::REGISTER" => {
+                    "callosum.local_approval_key_register"
+                }
+                "fed_module::local_approval_key::STATUS" => "callosum.local_approval_key_status",
+                "fed_module::local_approval_key::REMOVE" => "callosum.local_approval_key_remove",
                 "fed_module::remote_pairing_batch::BATCH_OPEN" => {
                     "callosum.remote_pairing_batch_open"
                 }

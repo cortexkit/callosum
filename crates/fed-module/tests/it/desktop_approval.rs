@@ -1,11 +1,16 @@
 use std::{path::PathBuf, time::Duration};
 
-use base64::{engine::general_purpose::STANDARD, Engine};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine,
+};
 use fed_core::{
     frame::{CallFrameKind, CallSurface, FedHeader},
     identity::DeviceKeypair,
 };
-use fed_module::{APPROVAL_KEY_CONFIRM_OPERATION, REMOTE_PAIRING_PERMISSION_SET_OPERATION};
+use fed_module::{
+    local_approval_key, APPROVAL_KEY_CONFIRM_OPERATION, REMOTE_PAIRING_PERMISSION_SET_OPERATION,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use subc_client_rs::{CallError, CallOptions, ConsumerOptions, SubcConsumer};
@@ -36,6 +41,101 @@ async fn desktop_approval_confirms_on_one_daemon_and_registers_on_the_other() {
 async fn desktop_approval_confirms_rsa_on_one_daemon_and_registers_on_the_other() {
     let key = include_bytes!("../fixtures/approval-rsa/test-only-rsa-primary.spki.der");
     confirm_desktop_approval_key(key).await;
+}
+
+#[tokio::test]
+#[ignore = "requires CALLOSUM_OPERATOR_TEST_DAEMON built with subc-core/test-support"]
+async fn desktop_approval_local_key_requires_the_stamp_and_a_real_operator_answer() {
+    let binary = ckdev_binary(PathBuf::from(
+        std::env::var_os("CALLOSUM_OPERATOR_TEST_DAEMON")
+            .expect("set CALLOSUM_OPERATOR_TEST_DAEMON"),
+    ));
+    let device = DeviceKeypair::generate().unwrap();
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let (daemon, _, _) = start_computer(
+        &binary,
+        &device,
+        peer,
+        None,
+        "approve\napprove\ndecline\n",
+        |_| {},
+    )
+    .await;
+    let client = SubcConsumer::connect(&daemon.connection_file, ConsumerOptions::default())
+        .await
+        .unwrap();
+    async fn desktop(
+        client: &SubcConsumer,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, CallError> {
+        let body = serde_json::to_vec(&json!({"method":method,"params":params})).unwrap();
+        let bytes = client
+            .call(
+                RouteTarget::ManagementSurface {
+                    module_id: "callosum".into(),
+                },
+                BindIdentity::new(DESKTOP_APPROVAL_HARNESS, "operator"),
+                body,
+                CallOptions {
+                    timeout: WAIT,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        Ok(serde_json::from_slice(&bytes).unwrap())
+    }
+    let params = |byte| {
+        let key = p256::ecdsa::SigningKey::from_slice(&[byte; 32]).unwrap();
+        let point = key.verifying_key().to_encoded_point(false);
+        json!({"public_key_b64url":URL_SAFE_NO_PAD.encode(point.as_bytes())})
+    };
+    for (method, body) in [
+        (local_approval_key::REGISTER, params(1)),
+        (local_approval_key::STATUS, json!({})),
+        (local_approval_key::REMOVE, json!({})),
+    ] {
+        assert!(matches!(call(&client, method, body).await,
+            Err(CallError::Module(error)) if error.code == "fed_operator_app_only"));
+    }
+    let first = desktop(&client, local_approval_key::REGISTER, params(1))
+        .await
+        .unwrap();
+    assert_eq!(first["registered"], true);
+    assert_eq!(
+        desktop(&client, local_approval_key::REGISTER, params(1))
+            .await
+            .unwrap(),
+        first
+    );
+    let second = desktop(&client, local_approval_key::REGISTER, params(2))
+        .await
+        .unwrap();
+    assert_ne!(second["fingerprint"], first["fingerprint"]);
+    // The third change gets the scripted decline. An identical registration
+    // must not consume an answer, and a change must not bypass the script.
+    assert!(
+        matches!(desktop(&client, local_approval_key::REGISTER, params(3)).await,
+        Err(CallError::Module(error)) if error.code == "fed_operator_confirmation_refused")
+    );
+    assert_eq!(
+        desktop(&client, local_approval_key::STATUS, json!({}))
+            .await
+            .unwrap(),
+        second
+    );
+    assert_eq!(
+        desktop(&client, local_approval_key::REMOVE, json!({}))
+            .await
+            .unwrap(),
+        json!({"removed":true})
+    );
+    assert_eq!(
+        desktop(&client, local_approval_key::STATUS, json!({}))
+            .await
+            .unwrap(),
+        json!({"registered":false})
+    );
 }
 
 async fn confirm_desktop_approval_key(key: &[u8]) {
@@ -175,8 +275,14 @@ async fn confirm_desktop_approval_key(key: &[u8]) {
     })
     .await
     .unwrap();
+    assert_eq!(status["fleet_records"], true);
+    assert!(status["fleet_since_ms"].is_u64());
+    let mut legacy_status = status;
+    let fields = legacy_status.as_object_mut().unwrap();
+    fields.remove("fleet_records");
+    fields.remove("fleet_since_ms");
     assert_eq!(
-        status, confirmed,
+        legacy_status, confirmed,
         "B serves the registered key under the app's live pairing"
     );
 

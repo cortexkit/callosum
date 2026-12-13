@@ -33,11 +33,17 @@ async fn desktop_approval_paired_device_key_is_optional_and_only_visible_to_vaul
 pub(crate) async fn desktop_app_paired_devices_cases() -> Value {
     let key = p256::ecdsa::SigningKey::from_slice(&[0x5a; 32]).unwrap();
     let point = key.verifying_key().to_encoded_point(false);
-    desktop_app_paired_devices_cases_for_key(
+    let mut cases = desktop_app_paired_devices_cases_for_key(
         point.as_bytes(),
         &crate::consent_statement::key_fingerprint(point.as_bytes()),
     )
-    .await
+    .await;
+    strip_source_for_legacy_vector(&mut cases["with_key"]);
+    cases
+        .as_object_mut()
+        .unwrap()
+        .remove("without_fleet_permission");
+    cases
 }
 
 #[tokio::test]
@@ -47,7 +53,17 @@ async fn desktop_approval_paired_device_row_fingerprints_rsa_spki_bytes() {
 
 pub(crate) async fn desktop_rsa_paired_devices_case() -> Value {
     use crate::approval_public_key::fixture as rsa;
-    desktop_app_paired_devices_cases_for_key(rsa::SPKI, rsa::FINGERPRINT).await["with_key"].take()
+    let mut row = desktop_app_paired_devices_cases_for_key(rsa::SPKI, rsa::FINGERPRINT).await
+        ["with_key"]
+        .take();
+    strip_source_for_legacy_vector(&mut row);
+    row
+}
+
+fn strip_source_for_legacy_vector(row: &mut Value) {
+    // Older desktop vectors predate the additive approval key fields.
+    crate::consent_key::strip_fleet_for_legacy_vector(row);
+    row.as_object_mut().unwrap().remove("approval_key_source");
 }
 
 async fn desktop_app_paired_devices_cases_for_key(
@@ -76,6 +92,7 @@ async fn desktop_app_paired_devices_cases_for_key(
     };
     let without = read(caller()).await;
     assert!(without.get("approval_key_fingerprint").is_none());
+    assert!(without.get("approval_key_source").is_none());
 
     let (generation, expected) = fixture
         .store
@@ -109,8 +126,18 @@ async fn desktop_app_paired_devices_cases_for_key(
             .unwrap(),
         Some(fed_core::approval_key::Outcome::Stored { .. })
     ));
+    rusqlite::Connection::open(fixture.root.join("store.db"))
+        .unwrap()
+        .execute(
+            "UPDATE consent_keys SET fleet_since_ms = 100 WHERE peer_pubkey_hex = ?1",
+            [app.to_hex()],
+        )
+        .unwrap();
     let with = read(caller()).await;
     assert_eq!(with["approval_key_fingerprint"], expected_fingerprint);
+    assert_eq!(with["approval_key_source"], "vouched");
+    assert_eq!(with["fleet_records"], true);
+    assert_eq!(with["fleet_since_ms"], 100);
     let ckbus = read(Principal::Reserved {
         module_id: "ckbus".into(),
     })
@@ -119,7 +146,20 @@ async fn desktop_app_paired_devices_cases_for_key(
         ckbus,
         json!({"class":"app","fingerprint":app.fingerprint()})
     );
-    json!({"without_key": without, "with_key": with})
+    let (_, current) = fixture
+        .store
+        .remote_pair_permission(computer)
+        .unwrap()
+        .unwrap();
+    assert!(fixture
+        .store
+        .remote_pair_permission_set(computer, generation, current, Default::default())
+        .unwrap());
+    let no_fleet = read(caller()).await;
+    assert_eq!(no_fleet["approval_key_fingerprint"], expected_fingerprint);
+    assert_eq!(no_fleet["fleet_records"], false);
+    assert_eq!(no_fleet["fleet_since_ms"], Value::Null);
+    json!({"without_key": without, "with_key": with, "without_fleet_permission": no_fleet})
 }
 
 struct Fixture {
@@ -1731,6 +1771,134 @@ async fn vectors_match_production() {
     }
     assert_eq!(std::fs::read_to_string(&path).unwrap(), generated,
         "regenerate with UPDATE_PAIRED_DEVICES_VECTORS=1 cargo test -p fed-module --lib paired_devices_read::tests::vectors_match_production -- --exact --nocapture");
+
+    cases.extend(local_approval_key_cases().await);
+    let paired_app = desktop_app_paired_devices_cases_for_key(
+        crate::approval_public_key::fixture::SPKI,
+        crate::approval_public_key::fixture::FINGERPRINT,
+    )
+    .await;
+    cases.push(
+        json!({"name":"paired_desktop_approval_key", "request":request(),
+        "device_before":paired_app["without_key"], "device_after":paired_app["with_key"],
+        "device_after_permission_removed":paired_app["without_fleet_permission"]}),
+    );
+    let generated = format!(
+        "{}\n",
+        serde_json::to_string_pretty(
+            &json!({"version":4, "caller":"reserved:claustrum", "cases":cases})
+        )
+        .unwrap()
+    );
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/paired-devices-v4/cases.json");
+    if let Some(output) = std::env::var_os("WRITE_PAIRED_DEVICES_V4_VECTORS") {
+        std::fs::write(output, generated).unwrap();
+    } else {
+        assert_eq!(std::fs::read(path).unwrap(), generated.as_bytes());
+    }
+}
+
+async fn local_approval_key_cases() -> Vec<Value> {
+    use crate::approval_public_key::{
+        fixture::FINGERPRINT, fixture::SPKI, key_fingerprint, ApprovalKey,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    let fixture = Fixture::new();
+    let runtime = fixture.runtime();
+    let serving = Arc::clone(&runtime);
+    let keypair = Arc::clone(&fixture.keypair);
+    let (send, mut received) = tokio::sync::mpsc::channel(8);
+    let ended = CancellationToken::new();
+    let cancel = ended.clone();
+    let task = tokio::spawn(async move {
+        serve_watch(
+            Some(&serving),
+            Some(&keypair),
+            Some(&caller()),
+            &watch_request(),
+            |bytes| {
+                std::future::ready(
+                    send.try_send(serde_json::from_slice::<Value>(&bytes).unwrap())
+                        .is_ok(),
+                )
+            },
+            cancel.cancelled(),
+            Duration::from_millis(25),
+            crate::devices_watch::SIGNALLED_BACKSTOP,
+        )
+        .await
+    });
+    async fn next(receiver: &mut tokio::sync::mpsc::Receiver<Value>) -> Value {
+        tokio::time::timeout(Duration::from_secs(30), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+    let initial = next(&mut received).await;
+    assert!(initial.get("self_app").is_none());
+    fixture
+        .store
+        .local_approval_key_register(None, ApprovalKey::parse(SPKI).unwrap(), || 10, || true)
+        .unwrap()
+        .unwrap();
+    let registered = next(&mut received).await;
+    assert_eq!(
+        registered["self_app"],
+        json!({"approval_key_fingerprint":FINGERPRINT,"approval_key_source":"self","fleet_records":true,"fleet_since_ms":10})
+    );
+    assert_eq!(registered["devices"], json!([]));
+    assert_eq!(registered["tombstones"], json!([]));
+    let read = response(
+        handle_value(
+            Some(&runtime),
+            Some(&fixture.keypair),
+            Some(&caller()),
+            &request(),
+        )
+        .await,
+    );
+    assert_eq!(registered, read);
+    let ckbus = Principal::Reserved {
+        module_id: "ckbus".into(),
+    };
+    let ckbus_registered =
+        watch_once(&fixture, Some(&runtime), Some(&ckbus), &watch_request()).await;
+    assert_eq!(ckbus_registered["notices"], json!([registered]));
+
+    let signer = p256::ecdsa::SigningKey::from_slice(&[42; 32]).unwrap();
+    let point = signer.verifying_key().to_encoded_point(false);
+    let old = fixture.store.local_approval_key().unwrap();
+    fixture
+        .store
+        .local_approval_key_register(
+            old,
+            ApprovalKey::parse(point.as_bytes()).unwrap(),
+            || 20,
+            || true,
+        )
+        .unwrap()
+        .unwrap();
+    let replaced = next(&mut received).await;
+    assert_eq!(
+        replaced["self_app"]["approval_key_fingerprint"],
+        key_fingerprint(point.as_bytes())
+    );
+    assert_eq!(replaced["devices"], initial["devices"]);
+    assert_eq!(
+        fixture.store.local_approval_key_remove(|| true).unwrap(),
+        Some(true)
+    );
+    let removed = next(&mut received).await;
+    assert_eq!(removed, initial);
+    ended.cancel();
+    assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
+    vec![
+        json!({"name":"local_approval_key_read", "request":request(), "reply":read}),
+        json!({"name":"local_approval_key_ckbus_watch", "caller":"reserved:ckbus", "request":watch_request(), "reply":ckbus_registered}),
+        json!({"name":"local_approval_key_watch", "request":watch_request(), "notices":[initial, registered, replaced, removed]}),
+    ]
 }
 
 #[test]

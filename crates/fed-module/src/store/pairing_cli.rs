@@ -647,6 +647,8 @@ fn retire_roster_entry(
             } else if still_configured {
                 RosterRetirementOutcome::StillConfigured
             } else {
+                let before = super::consent_key::voucher_before(&transaction, peer_pubkey_hex)
+                    .map_err(store_error)?;
                 transaction
                     .execute(
                         "DELETE FROM roster WHERE peer_pubkey_hex = ?1",
@@ -702,6 +704,8 @@ fn retire_roster_entry(
                 delete_peer_projections_conn(&transaction, peer_pubkey_hex).map_err(|error| {
                     StoreError::Backend(format!("delete retired projections: {error}"))
                 })?;
+                super::consent_key::voucher_after(&transaction, peer_pubkey_hex, before)
+                    .map_err(store_error)?;
 
                 append_locked_roster_retirement_journal(
                     &mut journal,
@@ -844,6 +848,8 @@ pub(super) fn roster_cli_compare_and_grant_tx(
         .optional()
         .map_err(|error| StoreError::Backend(format!("read conditional roster grant: {error}")))?
         .is_some();
+    let before = super::consent_key::voucher_before(transaction, peer_pubkey_hex)
+        .map_err(|error| StoreError::Backend(format!("read old voucher permission: {error}")))?;
     // Only a grant that can actually write draws from the sequence. A draw
     // whose conditional update then matches nothing just leaves a gap, which
     // is harmless: the fence needs values that never repeat, not dense ones.
@@ -998,21 +1004,18 @@ pub(super) fn roster_cli_compare_and_grant_tx(
                 rusqlite::params![peer_pubkey_hex],
             )
             .map_err(|error| StoreError::Backend(format!("clear re-paired peer facts: {error}")))?;
-        // A phone's config-approval key belongs to the pairing this grant
-        // replaces; the phone registers again under the new one. A store
-        // migrated before the table existed has nothing to clear.
-        if table_exists(transaction, "consent_keys")
-            .map_err(|error| StoreError::Backend(format!("inspect consent keys table: {error}")))?
-        {
-            transaction
-                .execute(
-                    "DELETE FROM consent_keys WHERE peer_pubkey_hex = ?1",
-                    rusqlite::params![peer_pubkey_hex],
-                )
-                .map_err(|error| {
-                    StoreError::Backend(format!("clear re-paired consent keys: {error}"))
-                })?;
-        }
+        // The previous pairing's approval key must register again under the
+        // new pairing. Record the removal so earlier approvals stay cancelled.
+        super::consent_key::delete_peer_keys(
+            transaction,
+            peer_pubkey_hex,
+            None,
+            decimal_sql_value(now_unix_ms(), "approval key removal time")?,
+        )
+        .map_err(|error| StoreError::Backend(format!("clear re-paired consent keys: {error}")))?;
+        super::consent_key::voucher_after(transaction, peer_pubkey_hex, before).map_err(
+            |error| StoreError::Backend(format!("retire old voucher permission: {error}")),
+        )?;
     }
     Ok(changed == 1)
 }

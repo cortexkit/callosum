@@ -1542,6 +1542,7 @@ impl FedStore {
         if let Some(outcome) = stored_tombstone_outcome(tx, record)? {
             return Ok(((outcome, false), false));
         }
+        let before = super::consent_key::voucher_before(tx, &record.x25519_pubkey_hex)?;
         let known_computer: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM roster WHERE peer_pubkey_hex = ?1 AND device_class = 'computer')",
             [&record.x25519_pubkey_hex],
@@ -1574,6 +1575,7 @@ impl FedStore {
         self.fault_hooks
             .check(FaultPoint::AfterRdvTombstoneBeforeSummary);
         update_tombstone_summary_tx(tx, record, supersession_generation)?;
+        super::consent_key::voucher_after(tx, &record.x25519_pubkey_hex, before)?;
         // A durably tombstoned key's serving ledger goes in this same write;
         // see `retire_serving_ledger_conn`. Only a tombstone that applies to
         // the key's current enrollment retires it: superseded history (a late
@@ -2874,6 +2876,7 @@ fn upsert_supersession_tx(
             }
         }
     }
+    let before = super::consent_key::voucher_before(tx, pubkey_hex)?;
     let changed = tx.execute(
         "INSERT INTO rdv_supersession
              (peer_pubkey_hex, superseded_through_generation,
@@ -2885,6 +2888,7 @@ fn upsert_supersession_tx(
              authoritative_server_seq = excluded.authoritative_server_seq",
         rusqlite::params![pubkey_hex, generation_sql, enrollment_id, server_seq_sql],
     )?;
+    super::consent_key::voucher_after(tx, pubkey_hex, before)?;
     Ok(changed == 1)
 }
 

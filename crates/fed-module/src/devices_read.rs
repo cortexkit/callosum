@@ -66,7 +66,7 @@ pub async fn handle_identity_read(
 
 /// Read the optional `account_name` off the async runtime. A failed blocking
 /// task omits the member with one warning, exactly like a failed store read.
-async fn resolve_account_name(
+pub(crate) async fn resolve_account_name(
     store: Option<Arc<FedStore>>,
     own: fed_core::identity::PublicKey,
 ) -> Option<String> {

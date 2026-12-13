@@ -205,9 +205,8 @@ impl ConsentKeys {
             );
         };
         let store = Arc::clone(&self.store);
-        let now_ms = fed_core::time::now_ms();
         let registered = crate::blocking::run_blocking("consent key register", move || {
-            store.consent_key_register(peer, pairing_counter, &key, now_ms)
+            store.consent_key_register(peer, pairing_counter, &key, fed_core::time::now_ms)
         })
         .await;
         let (outcome, pairing) = match registered {
@@ -251,7 +250,7 @@ impl ConsentKeys {
         let store = Arc::clone(&self.store);
         let pairing = crate::store::pairing_id(store.incarnation(), pairing_counter);
         let read = crate::blocking::run_blocking("consent key status", move || {
-            store.consent_key_status(peer, pairing_counter)
+            store.consent_key_status_with_fleet(peer, pairing_counter)
         })
         .await;
         match read {
@@ -263,7 +262,9 @@ impl ConsentKeys {
                     "pairing_id": pairing,
                 });
                 if let Some(key) = key {
-                    reply["fingerprint"] = json!(key_fingerprint(key.as_bytes()));
+                    reply["fingerprint"] = json!(key_fingerprint(key.key.as_bytes()));
+                    reply["fleet_records"] = json!(key.fleet.fleet_records);
+                    reply["fleet_since_ms"] = json!(key.fleet.fleet_since_ms);
                 }
                 respond(reply)
             }
@@ -275,6 +276,15 @@ impl ConsentKeys {
             Err(_) => unavailable("the approval key could not be read"),
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn strip_fleet_for_legacy_vector(row: &mut Value) {
+    let row = row
+        .as_object_mut()
+        .expect("approval key vector reply object");
+    row.remove("fleet_records");
+    row.remove("fleet_since_ms");
 }
 
 async fn remove(

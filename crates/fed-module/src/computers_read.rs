@@ -1,0 +1,143 @@
+//! Names and durable machine bindings for local fleet cards.
+
+use std::{collections::HashSet, sync::Arc};
+
+use fed_core::identity::{DeviceKeypair, PublicKey};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use subc_client_rs::HandlerOutcome;
+use subc_protocol::Principal;
+
+use crate::{
+    blocking::run_blocking, devices_read::resolve_account_name, sharing::error, store::FedStore,
+};
+
+pub const OPERATION: &str = "callosum.computers_read";
+const MAX_MACHINE_IDS: usize = 64;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Params {
+    machine_ids: Option<Vec<String>>,
+}
+
+#[derive(Serialize)]
+struct Computer {
+    machine_id: String,
+    fingerprint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Reply {
+    #[serde(rename = "self")]
+    own: Computer,
+    computers: Vec<Computer>,
+}
+
+pub async fn handle_value(
+    store: Arc<FedStore>,
+    keypair: Option<&DeviceKeypair>,
+    caller: Option<&Principal>,
+    value: &Value,
+) -> HandlerOutcome {
+    match caller {
+        Some(Principal::Direct) => (),
+        Some(Principal::Reserved { module_id }) if module_id == "cingulate" => (),
+        _ => {
+            return error(
+                "fed_not_authorized",
+                "callosum.computers_read requires reserved:cingulate or a direct caller",
+            )
+        }
+    }
+    let params = &value["params"];
+    if value["method"] != OPERATION || params.get("machine_ids").is_some_and(|ids| !ids.is_array())
+    {
+        return bad_request();
+    }
+    let Ok(params) = serde_json::from_value::<Params>(params.clone()) else {
+        return bad_request();
+    };
+    if params
+        .machine_ids
+        .as_ref()
+        .is_some_and(|ids| ids.len() > MAX_MACHINE_IDS)
+    {
+        return bad_request();
+    }
+    let Some(own_key) = keypair.map(DeviceKeypair::public) else {
+        return not_ready();
+    };
+    let ids = params
+        .machine_ids
+        .map(|ids| ids.into_iter().collect::<HashSet<_>>());
+    let reader = Arc::clone(&store);
+    let result = run_blocking("computers read", move || {
+        read_computers(&reader, own_key, ids.as_ref())
+    })
+    .await;
+    let (own_id, computers) = match result {
+        Ok(Ok(Some(snapshot))) => snapshot,
+        Ok(Ok(None)) => return not_ready(),
+        _ => return error("fed_target_unavailable", "could not read paired computers"),
+    };
+    let reply = Reply {
+        own: Computer {
+            machine_id: own_id,
+            fingerprint: own_key.fingerprint(),
+            name: resolve_account_name(Some(store), own_key).await,
+        },
+        computers,
+    };
+    HandlerOutcome::Response(serde_json::to_vec(&reply).expect("serialize computers reply"))
+}
+
+fn read_computers(
+    store: &FedStore,
+    own_key: PublicKey,
+    ids: Option<&HashSet<String>>,
+) -> Result<Option<(String, Vec<Computer>)>, cortexkit_store::StoreError> {
+    let Some(own_id) = store.machine_id()? else {
+        return Ok(None);
+    };
+    let own_id = own_id.to_string();
+    let mut computers: Vec<_> = store
+        .paired_computers(|id| id != own_id && ids.is_none_or(|ids| ids.contains(id)))?
+        .into_iter()
+        .filter(|peer| peer.key != own_key)
+        .map(|peer| {
+            let fingerprint = peer.key.fingerprint();
+            let name = peer
+                .name
+                .map(|name| fed_core::pairing::display_safe(&name))
+                .filter(|name| !name.trim().is_empty() && *name != fingerprint);
+            Computer {
+                machine_id: peer.machine_id,
+                fingerprint,
+                name,
+            }
+        })
+        .collect();
+    computers.sort_by(|a, b| (&a.machine_id, &a.fingerprint).cmp(&(&b.machine_id, &b.fingerprint)));
+    Ok(Some((own_id, computers)))
+}
+
+fn bad_request() -> HandlerOutcome {
+    error(
+        "fed_bad_request",
+        "computers_read accepts an optional array of up to 64 machine ids",
+    )
+}
+
+fn not_ready() -> HandlerOutcome {
+    error(
+        "fed_not_ready",
+        "the local computer identity is not available",
+    )
+}
+
+#[cfg(test)]
+#[path = "computers_read_tests.rs"]
+mod tests;
