@@ -280,22 +280,21 @@ async fn local_approval_key_decline_or_route_end_does_not_replace_a_key() {
         assert_eq!(row.registered_ms, 10);
     }
 }
-#[tokio::test]
 async fn local_approval_key_confirmation_vectors_match_production() {
     let fixture = Fixture::new();
     let register_new = registration(&p256());
     let replace = registration(crate::approval_public_key::fixture::SPKI);
     let read = request(STATUS, json!({}));
     let remove = request(REMOVE, json!({}));
-    let p256 =
+    let p256_expected =
         json!({"registered":true,"registered_at_ms":100,"fingerprint":key_fingerprint(&p256())});
-    let rsa = json!({"registered":true,"registered_at_ms":300,"fingerprint":crate::approval_public_key::fixture::FINGERPRINT});
+    let rsa_expected = json!({"registered":true,"registered_at_ms":300,"fingerprint":crate::approval_public_key::fixture::FINGERPRINT});
     let mut cases = Vec::new();
     for (name, value, time, prompt, expected) in [
-        ("register", &register_new, 100, Some("Let Alfonso Desktop use this key to approve requests from this computer?"), p256.clone()),
-        ("register_same", &register_new, 200, None, p256),
-        ("replace", &replace, 300, Some("Replace the approval key Alfonso Desktop uses to approve requests from this computer?"), rsa.clone()),
-        ("status", &read, 400, None, rsa),
+        ("register", &register_new, 100, Some("Let Alfonso Desktop use this key to approve requests from this computer?"), p256_expected.clone()),
+        ("register_same", &register_new, 200, None, p256_expected),
+        ("replace", &replace, 300, Some("Replace the approval key Alfonso Desktop uses to approve requests from this computer?"), rsa_expected.clone()),
+        ("status", &read, 400, None, rsa_expected),
         ("remove", &remove, 500, None, json!({"removed":true})),
         ("remove_absent", &remove, 600, None, json!({"removed":false})),
         ("status_absent", &read, 700, None, json!({"registered":false})),

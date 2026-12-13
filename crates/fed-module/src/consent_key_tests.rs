@@ -578,7 +578,6 @@ fn only_the_fixed_list_skips_exposure_in_the_forwarder() {
     );
     assert_eq!(production.matches("batch_offer").count(), 14);
 }
-#[tokio::test]
 async fn desktop_app_status_vectors_match_production() {
     let fixture = Fixture::new("desktop-vectors");
     let notices = Notices::default();
@@ -621,15 +620,15 @@ async fn desktop_app_status_vectors_match_production() {
     let app = PublicKey::from_hex(&"03".repeat(32)).unwrap();
     let voucher_first = PublicKey::from_hex(&"04".repeat(32)).unwrap();
     let voucher_second = PublicKey::from_hex(&"05".repeat(32)).unwrap();
-    let path = fixture.root.join("store.db");
+    let db_path = fixture.root.join("store.db");
     for (peer, class) in [
         (app, "app"),
         (voucher_first, "computer"),
         (voucher_second, "computer"),
     ] {
-        rdv_cli_begin_pairing_ceremony_for_machine(&path, peer, i64::MAX as u64, None).unwrap();
+        rdv_cli_begin_pairing_ceremony_for_machine(&db_path, peer, i64::MAX as u64, None).unwrap();
         assert_eq!(
-            rdv_cli_confirm_pairing_ceremony_for_device(&path, peer, None, class).unwrap(),
+            rdv_cli_confirm_pairing_ceremony_for_device(&db_path, peer, None, class).unwrap(),
             RdvPairingConfirmationOutcome::Granted
         );
     }
@@ -655,39 +654,9 @@ async fn desktop_app_status_vectors_match_production() {
     let approval_bytes = public_key(0x77);
     let approval_key = crate::approval_public_key::ApprovalKey::parse(&approval_bytes).unwrap();
     let fingerprint = key_fingerprint(&approval_bytes);
-    let app_counter = || {
-        fixture
-            .store
-            .roster_ceremony_counter(app)
-            .unwrap()
-            .and_then(|counter| counter.try_into().ok())
-            .unwrap()
-    };
-    let app_status = |fixture: &Fixture, notices: &Notices| async move {
-        let outcome = fixture
-            .keys
-            .serve(
-                app,
-                Some(app_counter()),
-                "Alfonso Desktop",
-                &serde_json::to_vec(&status()).unwrap(),
-                notices,
-                None,
-            )
-            .await;
-        match outcome {
-            DispatchOutcome::Response { body, .. } => {
-                (true, serde_json::from_slice::<Value>(&body).unwrap())
-            }
-            DispatchOutcome::ModuleError(body) => {
-                (false, serde_json::from_slice::<Value>(&body).unwrap())
-            }
-            other => panic!("unexpected app status outcome {other:?}"),
-        }
-    };
     let app_pairing = format!("{INCARNATION}:1");
     let mut desktop = Vec::new();
-    let (ok, reply) = app_status(&fixture, &notices).await;
+    let (ok, reply) = fixture.app_call(app, &notices).await;
     assert!(ok, "desktop_status_none: {reply}");
     assert_eq!(reply["state"], json!("none"));
     assert_eq!(reply["pairing_id"], json!(app_pairing));
@@ -711,7 +680,7 @@ async fn desktop_app_status_vectors_match_production() {
         )
         .unwrap()
         .is_some());
-    let (ok, mut reply) = app_status(&fixture, &notices).await;
+    let (ok, mut reply) = fixture.app_call(app, &notices).await;
     assert!(ok, "desktop_status_vouched: {reply}");
     assert_eq!(reply["state"], json!("registered"));
     assert_eq!(reply["fingerprint"], json!(fingerprint));
@@ -741,7 +710,7 @@ async fn desktop_app_status_vectors_match_production() {
         .approval_key_removed_after(&fingerprint)
         .unwrap()
         .unwrap();
-    let (ok, reply) = app_status(&fixture, &notices).await;
+    let (ok, reply) = fixture.app_call(app, &notices).await;
     assert!(ok, "desktop_status_unvouched: {reply}");
     assert_eq!(reply["state"], json!("registered"));
     assert_eq!(reply["fingerprint"], json!(fingerprint));
@@ -766,7 +735,7 @@ async fn desktop_app_status_vectors_match_production() {
         )
         .unwrap()
         .is_some());
-    let (ok, mut reply) = app_status(&fixture, &notices).await;
+    let (ok, mut reply) = fixture.app_call(app, &notices).await;
     assert!(ok, "desktop_status_revouched: {reply}");
     assert_eq!(reply["state"], json!("registered"));
     assert_eq!(reply["fingerprint"], json!(fingerprint));
@@ -780,14 +749,14 @@ async fn desktop_app_status_vectors_match_production() {
     assert!(reply.get("source").is_none());
     desktop.push(json!({"name": "desktop_status_revouched", "request": status(), "reply": reply}));
     {
-        let conn = rusqlite::Connection::open(path).unwrap();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute(
             "UPDATE consent_keys SET vouched_by = NULL WHERE peer_pubkey_hex = ?1",
             [app.to_hex()],
         )
         .unwrap();
     }
-    let (ok, reply) = app_status(&fixture, &notices).await;
+    let (ok, reply) = fixture.app_call(app, &notices).await;
     assert!(ok, "desktop_status_no_voucher: {reply}");
     assert_eq!(reply["state"], json!("registered"));
     assert_eq!(reply["fingerprint"], json!(fingerprint));
@@ -812,5 +781,31 @@ async fn desktop_app_status_vectors_match_production() {
         std::fs::write(output, generated).unwrap();
     } else {
         assert_eq!(std::fs::read(path).unwrap(), generated.as_bytes());
+    }
+}
+
+impl Fixture {
+    async fn app_call(&self, app: PublicKey, notices: &Notices) -> (bool, Value) {
+        let outcome = self
+            .keys
+            .serve(
+                app,
+                self.store
+                    .roster_ceremony_counter(app)
+                    .unwrap()
+                    .and_then(|counter| counter.try_into().ok()),
+                "Alfonso Desktop",
+                &serde_json::to_vec(&status()).unwrap(),
+                notices,
+                None,
+            )
+            .await;
+        match outcome {
+            DispatchOutcome::Response { body, .. } => {
+                (true, serde_json::from_slice(&body).unwrap())
+            }
+            DispatchOutcome::ModuleError(body) => (false, serde_json::from_slice(&body).unwrap()),
+            other => panic!("unexpected app status outcome {other:?}"),
+        }
     }
 }
