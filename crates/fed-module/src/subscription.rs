@@ -1604,6 +1604,18 @@ impl SubscriptionRelay {
         let declared = snapshot
             .declaration_fence(module, crate::forwarder::CallSurfaceKind::Management, op)
             .is_some();
+        let restart_refusal = || {
+            snapshot.restart_offer_refusal(&self.peer, CallSurfaceKind::Management, module, op)
+                && self.catalog.borrow().as_ref().is_some_and(|result| {
+                    result.as_ref().ok().is_some_and(|catalog| {
+                        catalog.modules.iter().any(|local| {
+                            local.module_id == module
+                                && local.is_watch_operation(op)
+                                && local.management_concurrency != WireConcurrency::Serial
+                        })
+                    })
+                })
+        };
         if !builtin_watch
             && !declared
             && !NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&op)
@@ -1632,7 +1644,11 @@ impl SubscriptionRelay {
                 .configured_module(module, static_expose, org_grant)
             && !self.peer.configured_module(module, static_expose, None)
         {
-            return Err(FED_UNKNOWN_MODULE);
+            return Err(if restart_refusal() {
+                FED_TARGET_UNAVAILABLE
+            } else {
+                FED_UNKNOWN_MODULE
+            });
         }
         let pin_required = !builtin_watch && self.routes.supports_target_pins();
         let (concurrency, is_watch, target_pin) = if builtin_watch {
@@ -1674,7 +1690,11 @@ impl SubscriptionRelay {
                 && !declared
                 && !snapshot.profile_grants(&self.peer, CallSurfaceKind::Management, module, op))
         {
-            return Err(FED_NOT_EXPOSED);
+            return Err(if restart_refusal() {
+                FED_TARGET_UNAVAILABLE
+            } else {
+                FED_NOT_EXPOSED
+            });
         }
         if !is_watch {
             return Err(FED_NOT_EXPOSED);
@@ -2397,7 +2417,13 @@ impl SubscriptionRelay {
                     let reason = if snapshot.module_unavailable(&served.module)
                         || (served.declaration_fence.is_some()
                             && snapshot.declaration_unread(&served.module))
-                    {
+                        || (!exposed
+                            && snapshot.restart_offer_refusal(
+                                &self.peer,
+                                CallSurfaceKind::Management,
+                                &served.module,
+                                &served.op,
+                            )) {
                         END_MODULE_RESTARTED
                     } else {
                         END_NOT_EXPOSED
@@ -2865,6 +2891,7 @@ pub(crate) mod test_support {
         seen: watch::Sender<usize>,
         refuse: AtomicBool,
         target_pins: AtomicBool,
+        declaration_fence: StdMutex<Option<crate::runtime::DeclarationFence>>,
         hold: StdMutex<Option<Arc<Semaphore>>>,
         watches: StdMutex<Vec<Arc<WatchProbe>>>,
         closed: StdMutex<Vec<String>>,
@@ -2878,6 +2905,7 @@ pub(crate) mod test_support {
                 seen: watch::channel(0).0,
                 refuse: AtomicBool::new(false),
                 target_pins: AtomicBool::new(false),
+                declaration_fence: Default::default(),
                 hold: StdMutex::new(None),
                 watches: StdMutex::new(Vec::new()),
                 closed: StdMutex::new(Vec::new()),
@@ -2887,6 +2915,10 @@ pub(crate) mod test_support {
 
         pub(crate) fn require_target_pins(&self) {
             self.target_pins.store(true, Ordering::SeqCst);
+        }
+
+        pub(crate) fn expect_declaration_fence(&self, fence: crate::runtime::DeclarationFence) {
+            *self.declaration_fence.lock().unwrap() = Some(fence);
         }
 
         /// Refuse every later subscribe.
@@ -2949,6 +2981,26 @@ pub(crate) mod test_support {
 
         fn permits_module(&self, _module: &str) -> bool {
             true
+        }
+
+        async fn subscribe_timed(
+            &self,
+            module: &str,
+            op: &str,
+            request: Vec<u8>,
+            device_class: Option<&'static str>,
+            fence: Option<&crate::runtime::DeclarationFence>,
+            _target_pin: Option<subc_control::RouteTargetPin>,
+            cancelled: &CancellationToken,
+            _timings: &mut crate::subc::PeerDispatchTimings,
+        ) -> Result<(Box<dyn ModuleWatch>, Option<&'static str>), String> {
+            if fence.is_some() && self.declaration_fence.lock().unwrap().as_ref() != fence {
+                return Err(FED_TARGET_UNAVAILABLE.to_string());
+            }
+            if cancelled.is_cancelled() {
+                return Err(FED_CANCELLED.to_string());
+            }
+            self.subscribe(module, op, request, device_class).await
         }
         async fn subscribe(
             &self,
@@ -3025,6 +3077,7 @@ pub(crate) mod test_support {
                     exposure_provenance: crate::store::ExposureProvenance::Local,
                     exposure_generation: 0,
                     unavailable_modules: Default::default(),
+                    restart_offers: None,
                     declared_grants: None,
                     device_access_pending: false,
                     device_enabled: None,
@@ -3345,6 +3398,7 @@ mod tests {
             sharing: Default::default(),
             phone_declarations: Default::default(),
             operation_metadata: Default::default(),
+            drain_offers: None,
             generation: 1,
             modules,
         })))

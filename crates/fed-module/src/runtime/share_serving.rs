@@ -202,6 +202,7 @@ impl PeerAdmission {
             exposure_generation: state.exposure_generation,
             // Share connections do not use named sharing switches.
             unavailable_modules: Default::default(),
+            restart_offers: None,
             declared_grants: None,
             device_access_pending: false,
             device_enabled,

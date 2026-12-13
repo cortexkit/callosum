@@ -185,14 +185,34 @@ pub struct LocalCatalog {
     /// Assigned by the hub, independently of the daemon registry generation.
     pub outbound_projection_revision: Option<u64>,
     pub modules: Vec<LocalModule>,
+    /// Sharing declarations from the live entries, without restart carryover.
     pub sharing: crate::sharing::Declarations,
-    /// Effective declarations paired with the registration they authorize.
+    /// Live effective declarations paired with the registration they authorize.
     pub phone_declarations: Arc<BTreeMap<String, ModulePhoneDeclaration>>,
     /// Catalog metadata used by local device access, not by the peer wire catalog.
     pub(crate) operation_metadata: BTreeMap<String, CatalogOperationMetadata>,
+    /// Only for presentation and for explaining a refusal, never for a route bind.
+    pub(crate) drain_offers: Option<CatalogDrainOffers>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CatalogDrainOffers {
+    pub(crate) sharing: crate::sharing::Declarations,
+    pub(crate) phone_declarations: Arc<BTreeMap<String, ModulePhoneDeclaration>>,
+    pub(crate) modules: Arc<BTreeSet<String>>,
 }
 
 impl LocalCatalog {
+    pub(crate) fn offered_phone_declarations(
+        &self,
+    ) -> &Arc<BTreeMap<String, ModulePhoneDeclaration>> {
+        self.drain_offers
+            .as_ref()
+            .map_or(&self.phone_declarations, |offers| {
+                &offers.phone_declarations
+            })
+    }
+
     /// Registration from the daemon entry that supplied the module's operation
     /// kinds, even when that entry published no phone declarations.
     pub(crate) fn target_pin(&self, module: &str) -> Option<RouteTargetPin> {
@@ -299,8 +319,110 @@ struct PhoneDeclarationCache {
     provider: String,
     generation: Option<u64>,
     modules: BTreeMap<String, CachedPhoneDeclaration>,
+    running_offers: BTreeMap<String, RunningCatalogOffer>,
     #[cfg(test)]
     validations: usize,
+}
+
+#[derive(Clone)]
+struct RunningCatalogOffer {
+    entry: CatalogEntry,
+    phone: ModulePhoneDeclaration,
+}
+
+impl PhoneDeclarationCache {
+    fn project_offers(
+        &mut self,
+        modules: &[CatalogEntry],
+        live_phone: &BTreeMap<String, ModulePhoneDeclaration>,
+    ) -> Option<CatalogDrainOffers> {
+        let mut unique = BTreeMap::new();
+        for entry in modules {
+            unique
+                .entry(entry.module_id.as_str())
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(entry));
+        }
+        self.running_offers.retain(|id, _| {
+            unique
+                .get(id.as_str())
+                .copied()
+                .flatten()
+                .is_some_and(is_catalog_drain)
+        });
+        for (id, entry) in unique {
+            if let Some((entry, phone)) = entry
+                .filter(|entry| matches!(entry.state, None | Some(CatalogState::Running)))
+                .zip(live_phone.get(id))
+            {
+                self.running_offers.insert(
+                    id.to_owned(),
+                    RunningCatalogOffer {
+                        entry: entry.clone(),
+                        phone: phone.clone(),
+                    },
+                );
+            }
+        }
+        let draining: BTreeSet<_> = modules
+            .iter()
+            .filter(|entry| is_catalog_drain(entry))
+            .map(|entry| entry.module_id.clone())
+            .collect();
+        if draining.is_empty() {
+            return None;
+        }
+        // The daemon carries manifest surfaces through a drain, but omits
+        // registration identity, trust flags, and digests. Restore them only
+        // in the presentation view.
+        let mut phone = live_phone.clone();
+        let offer_entries: Vec<_> = modules
+            .iter()
+            .map(|entry| {
+                if !is_catalog_drain(entry) {
+                    return entry.clone();
+                }
+                let running = self.running_offers.get(&entry.module_id);
+                let offer = with_offer_marks(entry.clone(), running.map(|last| &last.entry));
+                if let Some(declaration) = phone.get_mut(&entry.module_id) {
+                    *declaration = running.map_or_else(
+                        || ModulePhoneDeclaration::for_entry(&offer, PhoneOperations::new()),
+                        |last| last.phone.clone(),
+                    );
+                }
+                offer
+            })
+            .collect();
+        Some(CatalogDrainOffers {
+            sharing: crate::sharing::Declarations::from_catalog(&offer_entries),
+            phone_declarations: Arc::new(phone),
+            modules: Arc::new(draining),
+        })
+    }
+}
+
+fn is_catalog_drain(entry: &CatalogEntry) -> bool {
+    matches!(
+        entry.state,
+        Some(CatalogState::Starting | CatalogState::Restarting)
+    )
+}
+
+fn with_offer_marks(mut entry: CatalogEntry, running: Option<&CatalogEntry>) -> CatalogEntry {
+    entry.nonce_verified = running.is_some_and(|entry| entry.nonce_verified);
+    entry.first_party = running.and_then(|entry| entry.first_party);
+    entry.origin = running.and_then(|entry| entry.origin);
+    entry.incarnation = running.and_then(|entry| entry.incarnation.clone());
+    entry.spawn = running.and_then(|entry| entry.spawn);
+    entry.requested_declarations_digest =
+        running.and_then(|entry| entry.requested_declarations_digest.clone());
+    entry.approved_declarations_digest =
+        running.and_then(|entry| entry.approved_declarations_digest.clone());
+    entry.effective_declarations_digest =
+        running.and_then(|entry| entry.effective_declarations_digest.clone());
+    entry.role_declarations =
+        running.map_or_else(Default::default, |entry| entry.role_declarations.clone());
+    entry
 }
 
 #[derive(Clone)]
@@ -597,8 +719,22 @@ impl CatalogClient {
         // All changed-module reads share one budget, not one timeout per module.
         let deadline = tokio::time::Instant::now() + control_timeout;
         let mut cache = self.phone_declarations.lock().await;
-        let (generation, modules) = self.catalog_read(None, control_timeout).await?;
-        let mut next = if cache.provider == provider {
+        let (generation, modules, reconnected) =
+            match self.catalog_read(None, control_timeout).await {
+                Ok(result) => result,
+                Err(error) => {
+                    if self.stream.lock().await.is_none() {
+                        *cache = PhoneDeclarationCache::default();
+                    }
+                    return Err(error);
+                }
+            };
+        let mut next = if cache.provider == provider
+            && !reconnected
+            && cache
+                .generation
+                .is_none_or(|previous| previous <= generation)
+        {
             cache.clone()
         } else {
             PhoneDeclarationCache {
@@ -635,7 +771,7 @@ impl CatalogClient {
                     continue;
                 };
                 let filtered = match self.catalog_read(Some(&entry.module_id), remaining).await {
-                    Ok((_, filtered)) => filtered,
+                    Ok((_, filtered, _)) => filtered,
                     Err(error) => {
                         tracing::debug!(target: "subc", module = %entry.module_id, %error,
                             "declaration read failed; retrying next poll");
@@ -696,7 +832,7 @@ impl CatalogClient {
                 },
             );
         }
-        let phone_declarations = modules
+        let phone_declarations: Arc<BTreeMap<_, _>> = modules
             .iter()
             .filter(|entry| fed_core::profile::valid_identifier(&entry.module_id))
             .map(|entry| {
@@ -717,6 +853,12 @@ impl CatalogClient {
             })
             .collect::<BTreeMap<_, _>>()
             .into();
+        let drain_offers = if self.stream.lock().await.is_some() {
+            next.project_offers(&modules, &phone_declarations)
+        } else {
+            next.running_offers.clear();
+            None
+        };
         next.generation = Some(generation);
         // Keep the last successful read for retry bookkeeping, but publish no
         // grants for an unread digest. Registration tracking still uses the
@@ -758,6 +900,7 @@ impl CatalogClient {
             sharing,
             phone_declarations,
             operation_metadata,
+            drain_offers,
         })
     }
 
@@ -770,8 +913,14 @@ impl CatalogClient {
         &self,
         module_id: Option<&str>,
         control_timeout: Duration,
-    ) -> Result<(u64, Vec<CatalogEntry>), CatalogClientError> {
+    ) -> Result<(u64, Vec<CatalogEntry>, bool), CatalogClientError> {
         let mut guard = self.stream.lock().await;
+        let reconnected = guard.is_none();
+        // A filtered read belongs to the full snapshot's connection. If that
+        // connection ended, the next full read must establish the new baseline.
+        if reconnected && module_id.is_some() {
+            return Err(CatalogClientError::ConnectionClosed);
+        }
         let corr = next_nonzero_corr(&self.next_corr);
         let body = serde_json::to_vec(&ClientControlRequest::CatalogList {
             module_id: module_id.map(str::to_owned),
@@ -851,7 +1000,7 @@ impl CatalogClient {
                 )
             )
         });
-        Ok((generation, modules))
+        Ok((generation, modules, reconnected))
     }
 
     async fn connect(&self) -> Result<TcpStream, CatalogClientError> {
@@ -6455,6 +6604,222 @@ pub(crate) mod tests {
             ("callosum".into(), phone_declaration(json!({"version": 9}))),
         ]));
         entry
+    }
+
+    pub(crate) fn restart_sample_entries() -> [(u64, CatalogEntry); 4] {
+        macro_rules! sample {
+            ($phase:literal) => {
+                include_bytes!(concat!(
+                    "../../../test-vectors/catalog-state-v1/catalog-list.",
+                    $phase,
+                    ".reply.json"
+                ))
+            };
+        }
+        let samples: [&[u8]; 4] = [
+            sample!("running"),
+            sample!("accepting"),
+            sample!("warming"),
+            sample!("replaced"),
+        ];
+        samples.map(|body| {
+            let ClientControlResponse::CatalogList {
+                generation,
+                mut modules,
+                ..
+            } = decode_catalog_response(body).unwrap()
+            else {
+                panic!("expected a catalog.list reply");
+            };
+            assert_eq!(modules.len(), 1);
+            (generation, modules.pop().unwrap())
+        })
+    }
+
+    #[tokio::test]
+    async fn catalog_restart_samples_keep_declared_operations_only_in_offers() {
+        let [(first_gen, mut first), (accepting_gen, accepting), (warming_gen, warming), (last_gen, mut last)] =
+            restart_sample_entries();
+        first.spawn = Some(7);
+        first.effective_declarations_digest = Some("old-effective".into());
+        last.spawn = Some(8);
+        last.incarnation = Some("replacement-daemon-incarnation".into());
+        last.effective_declarations_digest = Some("new-effective".into());
+        const MODULE: &str = "sample-reader";
+        let filtered = |entry| {
+            let mut entry = phone_catalog_filtered(entry);
+            entry.effective_declarations.as_mut().unwrap().insert(
+                "custom-callosum".into(),
+                phone_declaration(json!({"version": 1, "phone_operations": [
+                    {"surface": "tool", "name": "read", "audience": ["phone", "app"]}
+                ]})),
+            );
+            entry
+        };
+        let (client, server, reads) = phone_catalog_script(vec![
+            (None, first_gen, first.clone()),
+            (Some(MODULE), first_gen, filtered(first)),
+            (None, accepting_gen, accepting),
+            (None, warming_gen, warming),
+            (None, last_gen, last.clone()),
+            (Some(MODULE), last_gen, filtered(last)),
+        ])
+        .await;
+        for (generation, drain, spawn) in [
+            (first_gen, false, 7),
+            (accepting_gen, true, 7),
+            (warming_gen, true, 7),
+            (last_gen, false, 8),
+        ] {
+            let catalog = client.list_for_provider("custom-callosum").await.unwrap();
+            assert_eq!(catalog.generation, generation);
+            assert_eq!(
+                catalog.target_pin(MODULE).map(|pin| pin.spawn),
+                (!drain).then_some(spawn)
+            );
+            assert_eq!(
+                catalog.phone_declarations[MODULE].operations.is_empty(),
+                drain
+            );
+            let offer = &catalog.offered_phone_declarations()[MODULE];
+            assert_eq!(
+                offer.spawn,
+                Some(spawn),
+                "offer registration at generation {generation}"
+            );
+            assert_eq!(
+                offer.incarnation.as_deref(),
+                Some(if spawn == 7 {
+                    "catalog-state-fixture"
+                } else {
+                    "replacement-daemon-incarnation"
+                })
+            );
+            assert_eq!(
+                offer.operations[&(PhoneOperationSurface::Tool, "read".into())].audiences,
+                BTreeSet::from([PhoneAudience::Phone, PhoneAudience::App])
+            );
+        }
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 2);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn catalog_restart_samples_restore_offer_marks_but_not_raw_principal() {
+        let [(_, mut running), (_, accepting), (_, warming), (_, replaced)] =
+            restart_sample_entries();
+        let provider = |mut entry: CatalogEntry| {
+            entry
+                .capabilities
+                .as_mut()
+                .unwrap()
+                .provides
+                .push(subc_protocol::scope::SCOPE_FEDERATED_CAPABILITY.into());
+            entry
+        };
+        running.nonce_verified = true;
+        running.first_party = Some(true);
+        running.effective_declarations_digest = Some("effective".into());
+        let running = provider(running);
+        for drain in [provider(accepting), provider(warming)] {
+            assert!(is_catalog_drain(&drain));
+            assert_eq!(
+                federated_provider_registrations(std::slice::from_ref(&drain))["sample-reader"]
+                    .principal,
+                None
+            );
+            let offer = with_offer_marks(drain.clone(), Some(&running));
+            assert_eq!(offer.first_party, Some(true));
+            assert_eq!(offer.origin, running.origin);
+            assert_eq!(offer.incarnation, running.incarnation);
+            assert_eq!(
+                offer.requested_declarations_digest,
+                running.requested_declarations_digest
+            );
+            assert_eq!(
+                offer.approved_declarations_digest,
+                running.approved_declarations_digest
+            );
+            assert_eq!(
+                offer.effective_declarations_digest,
+                running.effective_declarations_digest
+            );
+            assert_eq!(
+                federated_provider_registrations(&[offer])["sample-reader"].principal,
+                Some(subc_protocol::Principal::Reserved {
+                    module_id: "sample-reader".into()
+                })
+            );
+            let unknown = with_offer_marks(drain, None);
+            assert!(!unknown.nonce_verified);
+            assert!(unknown.incarnation.is_none());
+            assert!(unknown.effective_declarations_digest.is_none());
+        }
+        assert_eq!(
+            federated_provider_registrations(&[provider(replaced)])["sample-reader"].principal,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn catalog_restart_samples_clear_offers_on_loss_and_reconnect() {
+        let [(_, mut running), (_, accepting), (_, warming), _] = restart_sample_entries();
+        running.nonce_verified = true;
+        let mut starting = accepting.clone();
+        starting.state = Some(CatalogState::Starting);
+        const MODULE: &str = "sample-reader";
+        let mut responses = vec![(None, 1, vec![accepting], Duration::ZERO)];
+        for (index, terminal) in [
+            Some(CatalogState::Stopped),
+            Some(CatalogState::Failed),
+            None,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let generation = 2 + 3 * index as u64;
+            responses.push((None, generation, vec![running.clone()], Duration::ZERO));
+            responses.push((
+                None,
+                generation + 1,
+                terminal
+                    .map(|state| {
+                        let mut entry = warming.clone();
+                        entry.state = Some(state);
+                        entry
+                    })
+                    .into_iter()
+                    .collect(),
+                Duration::ZERO,
+            ));
+            responses.push((None, generation + 2, vec![starting.clone()], Duration::ZERO));
+        }
+        responses.push((None, 11, vec![running], Duration::ZERO));
+        let (client, server, _, _) = phone_catalog_script_modules(responses).await;
+        for generation in 1..=11 {
+            let catalog = client.list().await.unwrap();
+            assert_eq!(catalog.generation, generation);
+            if [1, 4, 7, 10].contains(&generation) {
+                let offers = catalog.drain_offers.unwrap();
+                assert!(!offers.sharing.modules.contains(MODULE));
+                assert!(offers.phone_declarations[MODULE].incarnation.is_none());
+                assert!(offers.phone_declarations[MODULE].operations.is_empty());
+            }
+        }
+        server.await.unwrap();
+        assert!(client.list().await.is_err(), "disconnected catalog stream");
+        assert!(client
+            .phone_declarations
+            .lock()
+            .await
+            .running_offers
+            .is_empty());
+        let (reconnected, server, _) = phone_catalog_script(vec![(None, 11, warming)]).await;
+        *client.stream.lock().await = reconnected.stream.lock().await.take();
+        let offers = client.list().await.unwrap().drain_offers.unwrap();
+        assert!(!offers.sharing.modules.contains(MODULE));
+        assert!(offers.phone_declarations[MODULE].incarnation.is_none());
+        server.await.unwrap();
     }
 
     #[tokio::test]

@@ -273,6 +273,7 @@
             outbound_projection_revision: None,
             phone_declarations: Default::default(),
             operation_metadata: Default::default(),
+            drain_offers: None,
             sharing: Default::default(),
             generation,
             modules,

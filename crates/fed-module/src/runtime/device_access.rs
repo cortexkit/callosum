@@ -31,7 +31,14 @@ pub(super) struct AccessCatalog {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct AccessInput {
     pub catalog: Arc<AccessCatalog>,
+    pub offered_catalog: Option<Arc<AccessCatalog>>,
     pub choices: Vec<model::Choice>,
+}
+
+impl AccessInput {
+    pub(super) fn offered(&self) -> &AccessCatalog {
+        self.offered_catalog.as_deref().unwrap_or(&self.catalog)
+    }
 }
 
 pub(super) fn layered(class: Option<DeviceClass>) -> bool {
@@ -40,8 +47,19 @@ pub(super) fn layered(class: Option<DeviceClass>) -> bool {
 
 /// Adapt catalog.list before applying any device's profile or declarations.
 pub(super) fn catalog_facts(local: &LocalCatalog) -> model::Catalog {
+    catalog_facts_with(local, &local.phone_declarations)
+}
+
+pub(super) fn offered_catalog_facts(local: &LocalCatalog) -> model::Catalog {
+    catalog_facts_with(local, local.offered_phone_declarations())
+}
+
+fn catalog_facts_with(
+    local: &LocalCatalog,
+    declarations: &declared_operations::DeclarationCatalog,
+) -> model::Catalog {
     let mut facts = model::Catalog::new();
-    for (module, declaration) in local.phone_declarations.iter() {
+    for (module, declaration) in declarations.iter() {
         facts.insert(
             module.clone(),
             ModuleFacts {
@@ -58,7 +76,7 @@ pub(super) fn catalog_facts(local: &LocalCatalog) -> model::Catalog {
                 display_name: module.module_id.clone(),
                 ..ModuleFacts::default()
             });
-        let declaration = local.phone_declarations.get(&module.module_id);
+        let declaration = declarations.get(&module.module_id);
         for tool in &module.tools {
             entry.operations.insert(
                 (Surface::Tool, tool.name.clone()),

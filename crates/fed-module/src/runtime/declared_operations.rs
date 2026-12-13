@@ -47,6 +47,60 @@ pub(crate) struct DeclarationGrants {
     unread: BTreeSet<String>,
 }
 
+/// Kept offers can explain why a refusal is temporary; they cannot admit a route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RestartOffers {
+    pub(super) draining_modules: Arc<BTreeSet<String>>,
+    pub(super) static_expose: Arc<[ExposeEntry]>,
+    pub(super) org_exposure: Option<Arc<[ExposeEntry]>>,
+    pub(super) enabled: Option<Arc<BTreeSet<Operation>>>,
+    pub(super) declarations: Option<Arc<DeclarationGrants>>,
+}
+
+impl RestartOffers {
+    pub(super) fn contains(
+        &self,
+        peer: &Peer,
+        surface: CallSurfaceKind,
+        module: &str,
+        name: &str,
+    ) -> bool {
+        if !self.draining_modules.contains(module)
+            || (surface == CallSurfaceKind::Management
+                && crate::forwarder::NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&name))
+            || self.enabled.as_ref().is_some_and(|enabled| {
+                !enabled.contains(&Operation::for_call(surface, module, name))
+            })
+        {
+            return false;
+        }
+        if self
+            .declarations
+            .as_ref()
+            .and_then(|grants| grants.modules.get(module))
+            .is_some_and(|grant| grant.permits(surface, name))
+        {
+            return true;
+        }
+        match surface {
+            CallSurfaceKind::Management => peer.exposes_operation(
+                module,
+                name,
+                true,
+                &self.static_expose,
+                self.org_exposure.as_deref(),
+            ),
+            CallSurfaceKind::Tool => peer.exposes_tool(
+                module,
+                name,
+                true,
+                &self.static_expose,
+                self.org_exposure.as_deref(),
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DeclarationTarget {
     incarnation: String,
@@ -107,7 +161,11 @@ impl DeclarationFence {
     }
 
     pub(crate) fn matches_catalog(&self, catalog: &LocalCatalog, module: &str) -> bool {
-        catalog.phone_declarations.get(module).is_some_and(|entry| {
+        self.matches_registration(catalog.phone_declarations.get(module))
+    }
+
+    fn matches_registration(&self, registration: Option<&ModulePhoneDeclaration>) -> bool {
+        registration.is_some_and(|entry| {
             entry.incarnation.as_ref() == Some(&self.target.incarnation)
                 && entry.spawn == Some(self.target.spawn)
                 && entry.effective_digest.as_ref() == Some(&self.target.digest)
@@ -218,6 +276,18 @@ pub(crate) fn grants_without_overrides(catalog: &LocalCatalog) -> DeclarationGra
 }
 
 impl DispatchAuthoritySnapshot {
+    pub(crate) fn restart_offer_refusal(
+        &self,
+        peer: &Peer,
+        surface: CallSurfaceKind,
+        module: &str,
+        name: &str,
+    ) -> bool {
+        self.restart_offers
+            .as_ref()
+            .is_some_and(|offers| offers.contains(peer, surface, module, name))
+    }
+
     pub(crate) fn declaration_unread(&self, module: &str) -> bool {
         self.effective_verified
             && !self.exposure_indeterminate
@@ -298,7 +368,11 @@ impl DispatchAuthoritySnapshot {
         self.declared_grants
             .iter()
             .flat_map(|grants| grants.modules.iter())
-            .filter(|(module, grant)| grant.fence.matches_catalog(catalog, module))
+            .filter(|(module, grant)| {
+                grant
+                    .fence
+                    .matches_registration(catalog.offered_phone_declarations().get(module.as_str()))
+            })
             .flat_map(|(module, grant)| {
                 grant
                     .operations

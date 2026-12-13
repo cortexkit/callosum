@@ -1406,6 +1406,7 @@ pub(crate) struct DispatchAuthoritySnapshot {
     /// known yet (see `SharingRegistry`). Their operations are never
     /// dispatched; refusals for them say "try again", not "not shared".
     pub unavailable_modules: Arc<BTreeSet<String>>,
+    pub(crate) restart_offers: Option<declared_operations::RestartOffers>,
     pub declared_grants: Option<Arc<DeclarationGrants>>,
     /// Choices could not be loaded yet. An empty loaded choice set is ready.
     pub(crate) device_access_pending: bool,
@@ -1447,6 +1448,8 @@ struct PeerAdmissionState {
     org_grant_exposure: Option<Arc<[ExposeEntry]>>,
     static_expose: Arc<[ExposeEntry]>,
     named_shares: Vec<crate::sharing::Grant>,
+    offered_named_shares: Vec<crate::sharing::Grant>,
+    draining_offer_modules: Arc<BTreeSet<String>>,
     device_access: Option<device_access::AccessInput>,
     access_projections: [Option<AccessProjection>; 2],
     /// Published with `named_shares`; see
@@ -1466,6 +1469,7 @@ struct PeerAdmissionState {
     /// marking a call running rejects captured dispatch authority from before
     /// an exposure edit, including withdrawal followed by re-exposure.
     capability_generation: u64,
+    offer_capability_generation: u64,
     /// Durable generation of the last installed exposure record. Reconciliation
     /// uses it as the compare-and-swap base to avoid overwriting newer authority.
     exposure_generation: u64,

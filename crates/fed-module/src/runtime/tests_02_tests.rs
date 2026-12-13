@@ -496,6 +496,7 @@ fn local_catalog(generation: u64) -> LocalCatalog {
         outbound_projection_revision: None,
         phone_declarations: Default::default(),
         operation_metadata: Default::default(),
+        drain_offers: None,
         sharing: Default::default(),
         generation,
         modules: Vec::new(),

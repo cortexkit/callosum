@@ -110,7 +110,8 @@ pub(super) async fn publish_catalog_if_changed(
     });
     let catalog_changed = !matches!(
         &*shared.catalog_tx.borrow(),
-        Some(Ok(current)) if current.generation == local.generation
+            Some(Ok(current)) if current.generation == local.generation
+                && current.sharing == local.sharing && current.drain_offers == local.drain_offers
     );
     let changed = catalog_changed
         || !matches!(
@@ -128,12 +129,9 @@ pub(super) async fn publish_catalog_if_changed(
         }
         // A failed read of a module's declarations can succeed on retry
         // without changing the catalog generation.
-        if catalog_changed {
-            sharing.catalog(&store, &local.sharing);
-        }
         // Install the access catalog before any peer sees this catalog.
         if changed {
-            sharing.install_access_catalog(&local);
+            sharing.install_catalog(&store, &local, catalog_changed);
         }
         sharing.retry_pending_access(&store);
         if changed {

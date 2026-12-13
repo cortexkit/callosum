@@ -65,7 +65,7 @@ fn context_for_module(
     };
     context.shared.catalog_tx.send_replace(Some(Ok(Arc::new(LocalCatalog {
         outbound_projection_revision: None,
-        sharing: Default::default(), phone_declarations: Default::default(), operation_metadata: Default::default(), generation: 1, modules: Vec::new(),
+        sharing: Default::default(), phone_declarations: Default::default(), operation_metadata: Default::default(), drain_offers: None, generation: 1, modules: Vec::new(),
     }))));
     (context, session, events, dispatch)
 }
@@ -1282,7 +1282,7 @@ async fn audit_app_dormant_partition_must_not_close_share_session() {
     let context = manager.preparation_context();
     context.shared.catalog_tx.send_replace(Some(Ok(Arc::new(LocalCatalog {
         outbound_projection_revision: None,
-        sharing: Default::default(), phone_declarations: Default::default(), operation_metadata: Default::default(), generation: 1, modules: Vec::new(),
+        sharing: Default::default(), phone_declarations: Default::default(), operation_metadata: Default::default(), drain_offers: None, generation: 1, modules: Vec::new(),
     }))));
     let mut phone = Phone::open(&context, &peer_key, false, Some("share")).await;
     phone.ready().await;
@@ -1528,7 +1528,7 @@ async fn share_close_path_settles_admitted_call(path: ShareClosePath, expected: 
     let context = manager.preparation_context();
     context.shared.catalog_tx.send_replace(Some(Ok(Arc::new(LocalCatalog {
         outbound_projection_revision: None,
-        sharing: Default::default(), phone_declarations: Default::default(), operation_metadata: Default::default(), generation: 1, modules: Vec::new(),
+        sharing: Default::default(), phone_declarations: Default::default(), operation_metadata: Default::default(), drain_offers: None, generation: 1, modules: Vec::new(),
     }))));
     let mut phone = Phone::open(&context, &peer_key, false, Some("share")).await;
     phone.ready().await;
@@ -1923,7 +1923,7 @@ async fn share_static_peer_snapshot_loss_is_not_peer_removal() {
     let context = manager.preparation_context();
     context.shared.catalog_tx.send_replace(Some(Ok(Arc::new(LocalCatalog {
         outbound_projection_revision: None,
-        sharing: Default::default(), phone_declarations: Default::default(), operation_metadata: Default::default(), generation: 1, modules: Vec::new(),
+        sharing: Default::default(), phone_declarations: Default::default(), operation_metadata: Default::default(), drain_offers: None, generation: 1, modules: Vec::new(),
     }))));
     let mut phone = Phone::open(&context, &peer_key, false, Some("share")).await;
     phone.ready().await;
@@ -1953,7 +1953,7 @@ fn share_v2_catalog(context: &SessionPreparation, limit: Option<u64>) {
 fn share_v2_catalog_for_module(context: &SessionPreparation, module: &str, limit: Option<u64>) {
     context.shared.catalog_tx.send_replace(Some(Ok(Arc::new(LocalCatalog {
         outbound_projection_revision: None,
-        sharing: Default::default(), phone_declarations: Default::default(), operation_metadata: Default::default(), generation: 2,
+        sharing: Default::default(), phone_declarations: Default::default(), operation_metadata: Default::default(), drain_offers: None, generation: 2,
         modules: vec![fed_core::catalog::LocalModule {
             module_id: module.into(), module_version: "1.0.0".into(),
             management_concurrency: fed_core::catalog::WireConcurrency::Serial,

@@ -960,6 +960,7 @@ mod tests {
                 exposure_provenance: crate::store::ExposureProvenance::Local,
                 exposure_generation: 0,
                 unavailable_modules: Default::default(),
+                restart_offers: None,
                 declared_grants: None,
                 device_access_pending: false,
                 device_enabled: None,

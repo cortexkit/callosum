@@ -224,6 +224,8 @@ impl PeerAdmission {
                 org_grant_exposure: None,
                 static_expose: Arc::from([]),
                 named_shares: Vec::new(),
+                offered_named_shares: Vec::new(),
+                draining_offer_modules: Arc::default(),
                 device_access: None,
                 access_projections: [None, None],
                 unavailable_modules: Arc::default(),
@@ -233,6 +235,7 @@ impl PeerAdmission {
                 exposure_provenance: ExposureProvenance::Local,
                 authority_generation: 0,
                 capability_generation: 0,
+                offer_capability_generation: 0,
                 exposure_generation: 0,
                 latch_owner: None,
                 pending_exposure_retry: None,
@@ -544,31 +547,49 @@ impl PeerAdmission {
     }
 
     pub(crate) fn authority_snapshot(&self) -> DispatchAuthoritySnapshot {
-        self.snapshot_with_builtin_vault(true)
+        self.snapshot_with_builtin_vault(true, false)
+    }
+
+    /// An offer is not authority to start a route; admission uses the live snapshot.
+    pub(super) fn offer_snapshot(&self) -> DispatchAuthoritySnapshot {
+        self.snapshot_with_builtin_vault(true, true)
     }
 
     pub(super) fn authority_snapshot_for_device_access(&self) -> DispatchAuthoritySnapshot {
         // The device-access screen lists the built-in vault operations as
         // declared. Giving it dispatch exposure would also list them as part
         // of the permission group, even when there is no group.
-        self.snapshot_with_builtin_vault(false)
+        self.snapshot_with_builtin_vault(false, false)
     }
 
-    fn snapshot_with_builtin_vault(&self, include_builtin: bool) -> DispatchAuthoritySnapshot {
+    fn snapshot_with_builtin_vault(
+        &self,
+        include_builtin: bool,
+        offers: bool,
+    ) -> DispatchAuthoritySnapshot {
         #[cfg(test)]
         self.authority_snapshot_attempts
             .fetch_add(1, Ordering::Relaxed);
         let _local_barrier = self.local_membership.admission_barrier();
         let local = self.local_membership.gate();
         let mut state = self.lock_state();
-        let (mut static_expose, org_grant_exposure) = Self::sharing_exposure_locked(&state);
+        let (mut static_expose, org_grant_exposure) = if offers {
+            Self::offered_sharing_exposure_locked(&state)
+        } else {
+            Self::sharing_exposure_locked(&state)
+        };
         let device_class = state
             .roster_entry
             .as_ref()
             .and_then(|entry| entry.device_class);
         let release_phone = Self::release_phone_locked(&state);
-        let (device_enabled, declared_grants) =
-            Self::access_projection_locked(&mut state, release_phone).map_or_else(
+        let offer_projection = offers
+            .then(|| Self::draining_access_projection(&state, release_phone))
+            .flatten();
+        let (device_enabled, declared_grants) = offer_projection
+            .as_ref()
+            .or_else(|| Self::access_projection_locked(&mut state, release_phone))
+            .map_or_else(
                 || {
                     (
                         device_access::layered(device_class).then(Arc::default),
@@ -599,15 +620,59 @@ impl PeerAdmission {
                 .as_ref()
                 .map_or(state.session_generation, |session| session.generation),
             authority_generation: state.authority_generation,
-            capability_generation: state.capability_generation,
+            capability_generation: if offers {
+                state.offer_capability_generation
+            } else {
+                state.capability_generation
+            },
             local_membership_generation: local.generation,
             exposure_provenance: state.exposure_provenance,
             exposure_generation: state.exposure_generation,
             unavailable_modules: Arc::clone(&state.unavailable_modules),
+            restart_offers: (!offers)
+                .then(|| Self::restart_offers_locked(&state))
+                .flatten(),
             declared_grants,
             device_access_pending: Self::device_access_pending_locked(&state),
             device_enabled,
         }
+    }
+
+    fn restart_offers_locked(
+        state: &PeerAdmissionState,
+    ) -> Option<declared_operations::RestartOffers> {
+        if state.draining_offer_modules.is_empty()
+            || state.exposure_indeterminate
+            || !Self::effective_verified_locked(state)
+        {
+            return None;
+        }
+        let (static_expose, org_exposure) = Self::offered_sharing_exposure_locked(state);
+        let class = state.roster_entry.as_ref()?.device_class;
+        let (enabled, declarations) =
+            if let Some(class) = class.filter(|class| device_access::layered(Some(*class))) {
+                let input = state.device_access.as_ref()?;
+                let projection = Self::project_access(
+                    input.offered(),
+                    &input.choices,
+                    class,
+                    Self::release_phone_locked(state),
+                    state
+                        .org_grant_exposure
+                        .as_ref()
+                        .unwrap_or(&state.static_expose),
+                );
+                (Some(projection.enabled), projection.declared_grants)
+            } else {
+                (None, None)
+            };
+        Some(declared_operations::RestartOffers {
+            draining_modules: Arc::clone(&state.draining_offer_modules),
+            static_expose,
+            org_exposure,
+            enabled,
+            declarations,
+        })
     }
 
     fn add_builtin_vault(
@@ -682,27 +747,63 @@ impl PeerAdmission {
             .as_ref()
             .is_some_and(|projection| projection.matches_context(Some(class), exposure))
         {
-            let universe = input.catalog.universe(class, release_phone, exposure);
-            let enabled =
-                Arc::new(crate::device_access::evaluate(&universe, &input.choices).enabled);
-            let declared_grants =
-                declared_operations::eligible_audience(Some(class), release_phone).map(
-                    |audience| {
-                        Arc::new(declared_operations::project_grants(
-                            &input.catalog.declarations,
-                            audience,
-                            &enabled,
-                        ))
-                    },
-                );
-            *cached = Some(AccessProjection {
+            *cached = Some(Self::project_access(
+                &input.catalog,
+                &input.choices,
                 class,
-                exposure: Arc::clone(exposure),
-                enabled,
-                declared_grants,
-            });
+                release_phone,
+                exposure,
+            ));
         }
         cached.as_ref()
+    }
+
+    fn draining_access_projection(
+        state: &PeerAdmissionState,
+        release_phone: bool,
+    ) -> Option<AccessProjection> {
+        let class = state.roster_entry.as_ref()?.device_class?;
+        let input = state.device_access.as_ref()?;
+        let offered = input.offered_catalog.as_ref()?;
+        if state.exposure_indeterminate || !device_access::layered(Some(class)) {
+            return None;
+        }
+        let exposure = state
+            .org_grant_exposure
+            .as_ref()
+            .unwrap_or(&state.static_expose);
+        Some(Self::project_access(
+            offered,
+            &input.choices,
+            class,
+            release_phone,
+            exposure,
+        ))
+    }
+
+    fn project_access(
+        catalog: &device_access::AccessCatalog,
+        choices: &[crate::device_access::Choice],
+        class: DeviceClass,
+        release_phone: bool,
+        exposure: &Arc<[ExposeEntry]>,
+    ) -> AccessProjection {
+        let universe = catalog.universe(class, release_phone, exposure);
+        let enabled = Arc::new(crate::device_access::evaluate(&universe, choices).enabled);
+        let declared_grants = declared_operations::eligible_audience(Some(class), release_phone)
+            .map(|audience| {
+                Arc::new(declared_operations::project_grants(
+                    &catalog.declarations,
+                    audience,
+                    &enabled,
+                ))
+            });
+        AccessProjection {
+            class,
+            exposure: Arc::clone(exposure),
+            enabled,
+            declared_grants,
+        }
     }
 
     pub(super) fn refresh_access_input_locked(
@@ -715,7 +816,13 @@ impl PeerAdmission {
         let (changed, discard) = match (&state.device_access, &input) {
             (Some(old), Some(next)) if old.choices == next.choices => {
                 let release = Self::release_phone_locked(state);
-                let changed = Self::access_catalog_changed_locked(state, old, next, release);
+                let changed = Self::access_catalog_changed_locked(
+                    state,
+                    &old.catalog,
+                    &next.catalog,
+                    &next.choices,
+                    release,
+                );
                 let unread_changed = !old
                     .catalog
                     .declarations
@@ -745,8 +852,13 @@ impl PeerAdmission {
                 discard[usize::from(release)] |= changed;
                 let other = usize::from(!release);
                 if state.access_projections[other].is_some() && !discard[other] {
-                    discard[other] =
-                        Self::access_catalog_changed_locked(state, old, next, !release);
+                    discard[other] = Self::access_catalog_changed_locked(
+                        state,
+                        &old.catalog,
+                        &next.catalog,
+                        &next.choices,
+                        !release,
+                    );
                 }
                 (changed, discard)
             }
@@ -763,10 +875,11 @@ impl PeerAdmission {
         changed
     }
 
-    fn access_catalog_changed_locked(
+    pub(super) fn access_catalog_changed_locked(
         state: &PeerAdmissionState,
-        old: &device_access::AccessInput,
-        next: &device_access::AccessInput,
+        old: &device_access::AccessCatalog,
+        next: &device_access::AccessCatalog,
+        choices: &[crate::device_access::Choice],
         release_phone: bool,
     ) -> bool {
         let Some(class) = state
@@ -781,8 +894,8 @@ impl PeerAdmission {
             state.org_grant_exposure.as_deref(),
             &state.static_expose,
         );
-        let universe = old.catalog.universe(class, release_phone, profile);
-        if !universe.same_facts(&next.catalog.universe(class, release_phone, profile)) {
+        let universe = old.universe(class, release_phone, profile);
+        if !universe.same_facts(&next.universe(class, release_phone, profile)) {
             return true;
         }
         if state.exposure_indeterminate
@@ -796,18 +909,16 @@ impl PeerAdmission {
         let target_changed = |operation: &crate::device_access::Operation| {
             universe.members[operation].source != crate::device_access::Source::Profile
                 && old
-                    .catalog
                     .declarations
                     .get(&operation.module)
                     .and_then(declared_operations::fence)
                     != next
-                        .catalog
                         .declarations
                         .get(&operation.module)
                         .and_then(declared_operations::fence)
         };
         universe.members.keys().any(target_changed)
-            && crate::device_access::evaluate(&universe, &next.choices)
+            && crate::device_access::evaluate(&universe, choices)
                 .enabled
                 .iter()
                 .any(target_changed)
@@ -2061,6 +2172,12 @@ impl PeerAdmission {
         if (!batch_offer && snapshot.exposure_indeterminate)
             || state.capability_generation != snapshot.capability_generation
         {
+            if !batch_offer
+                && Self::restart_offers_locked(&state)
+                    .is_some_and(|offers| offers.contains(peer, surface, module, name))
+            {
+                return Err("fed_not_ready");
+            }
             return Err("fed_admission_fenced");
         }
         let (mut static_expose, org_grant_exposure) = Self::sharing_exposure_locked(&state);
@@ -2121,6 +2238,11 @@ impl PeerAdmission {
                 }
         };
         if !exposed && !declaration_only {
+            if Self::restart_offers_locked(&state)
+                .is_some_and(|offers| offers.contains(peer, surface, module, name))
+            {
+                return Err("fed_not_ready");
+            }
             return Err("fed_admission_fenced");
         }
         if check_rename && state.scope_rename_pending {
@@ -3087,6 +3209,7 @@ impl PeerAdmission {
             exposure_provenance: state.exposure_provenance,
             exposure_generation: state.exposure_generation,
             unavailable_modules: Arc::clone(&state.unavailable_modules),
+            restart_offers: None,
             declared_grants: None,
             device_access_pending: false,
             device_enabled: None,
