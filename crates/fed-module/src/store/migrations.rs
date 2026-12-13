@@ -1938,4 +1938,47 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             );
         ",
     },
+    Migration {
+        version: FLEET_CARRIER_SCHEMA,
+        statements: "
+            ALTER TABLE approval_key_removals ADD COLUMN public_key BLOB
+                CHECK (public_key IS NULL OR (typeof(public_key) = 'blob' AND length(public_key) IN (65, 294)));
+            CREATE TABLE fleet_containers_seen (
+                fleet_id TEXT NOT NULL,
+                container_hash TEXT NOT NULL,
+                record_id TEXT,
+                record_digest TEXT,
+                issuer TEXT,
+                record BLOB,
+                bucket_key TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                delivered_at_ms INTEGER,
+                delivered_to TEXT,
+                PRIMARY KEY (fleet_id, container_hash)
+            ) WITHOUT ROWID;
+            CREATE INDEX fleet_seen_record ON fleet_containers_seen (fleet_id, record_id, record_digest);
+            CREATE TABLE fleet_answers (
+                fleet_id TEXT NOT NULL,
+                record_id TEXT NOT NULL,
+                record_digest TEXT NOT NULL,
+                issuer TEXT NOT NULL,
+                seq BLOB,
+                answered_by TEXT NOT NULL,
+                answer BLOB NOT NULL,
+                record BLOB NOT NULL,
+                revision_floor INTEGER NOT NULL DEFAULT 0,
+                published_version INTEGER,
+                PRIMARY KEY (fleet_id, record_id, record_digest)
+            ) WITHOUT ROWID;
+            CREATE TABLE fleet_outbox (
+                fleet_id TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK (kind IN ('answer', 'revoke')),
+                record_id TEXT NOT NULL,
+                record_digest TEXT NOT NULL,
+                issuer TEXT NOT NULL,
+                value BLOB NOT NULL,
+                PRIMARY KEY (fleet_id, kind, record_id, record_digest)
+            ) WITHOUT ROWID;
+        ",
+    },
 ];

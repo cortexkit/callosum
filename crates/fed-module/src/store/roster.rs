@@ -311,6 +311,7 @@ impl FedStore {
                 rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             let hex = peer.to_hex();
             let before = super::consent_key::voucher_before(&transaction, &hex)?;
+            delete_peer_projections_conn(&transaction, &hex)?;
             transaction.execute(
                 "DELETE FROM peer_keys WHERE peer_pubkey_hex = ?1",
                 rusqlite::params![peer.to_hex()],
@@ -323,7 +324,6 @@ impl FedStore {
                 "DELETE FROM roster WHERE peer_pubkey_hex = ?1",
                 rusqlite::params![peer.to_hex()],
             )?;
-            delete_peer_projections_conn(&transaction, &hex)?;
             super::consent_key::voucher_after(&transaction, &hex, before)?;
             transaction.commit()
         })?;

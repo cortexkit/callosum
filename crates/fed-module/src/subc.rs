@@ -155,6 +155,7 @@ pub struct CatalogClient {
     daemon_version: std::sync::RwLock<Option<String>>,
     phone_declarations: Mutex<PhoneDeclarationCache>,
     phone_declarations_incomplete: std::sync::atomic::AtomicBool,
+    fleet_guards: tokio::sync::watch::Sender<crate::fleet_carrier::Guards>,
     #[cfg(test)]
     scripted: Option<ScriptedCatalog>,
 }
@@ -572,6 +573,7 @@ impl CatalogClient {
             daemon_version: Default::default(),
             phone_declarations: Default::default(),
             phone_declarations_incomplete: Default::default(),
+            fleet_guards: Default::default(),
             #[cfg(test)]
             scripted: None,
         }
@@ -589,6 +591,7 @@ impl CatalogClient {
             daemon_version: Default::default(),
             phone_declarations: Default::default(),
             phone_declarations_incomplete: Default::default(),
+            fleet_guards: Default::default(),
             scripted: Some(ScriptedCatalog {
                 results: std::sync::Mutex::new(results.into()),
                 poll_count: std::sync::atomic::AtomicUsize::new(0),
@@ -723,12 +726,14 @@ impl CatalogClient {
             match self.catalog_read(None, control_timeout).await {
                 Ok(result) => result,
                 Err(error) => {
+                    self.publish_fleet_guards(Default::default());
                     if self.stream.lock().await.is_none() {
                         *cache = PhoneDeclarationCache::default();
                     }
                     return Err(error);
                 }
             };
+        self.publish_fleet_guards(crate::fleet_carrier::guard_registry(&modules));
         let mut next = if cache.provider == provider
             && !reconnected
             && cache
@@ -902,6 +907,20 @@ impl CatalogClient {
             operation_metadata,
             drain_offers,
         })
+    }
+
+    pub fn fleet_guards(&self) -> tokio::sync::watch::Receiver<crate::fleet_carrier::Guards> {
+        self.fleet_guards.subscribe()
+    }
+
+    fn publish_fleet_guards(&self, next: crate::fleet_carrier::Guards) {
+        self.fleet_guards.send_if_modified(|previous| {
+            if *previous == next {
+                return false;
+            }
+            *previous = next;
+            true
+        });
     }
 
     pub(crate) fn phone_declarations_incomplete(&self) -> bool {
@@ -3025,6 +3044,35 @@ fn module_watch_end(closed: Result<(), CallError>) -> crate::subscription::Modul
 }
 
 impl ConsumerDispatchShared {
+    pub(crate) async fn call_fleet_guard(
+        &self,
+        module: &str,
+        pin: RouteTargetPin,
+        body: Vec<u8>,
+        deadline: Duration,
+    ) -> Result<Vec<u8>, String> {
+        let consumer = self.consumer().ok_or(CONSUMER_NOT_CONNECTED)?;
+        consumer
+            .call_with_target_pin(
+                RouteTarget::ManagementSurface {
+                    module_id: module.into(),
+                },
+                BindIdentity::new("callosum-self", "callosum-fleet-guard"),
+                pin,
+                body,
+                CallOptions {
+                    timeout: deadline,
+                    route_retry_deadline: deadline,
+                    ..CallOptions::default()
+                },
+            )
+            .await
+            .map_err(|error| {
+                self.observe_target_pin_refusal(&error);
+                error.to_string()
+            })
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn open_forward_route(
         &self,

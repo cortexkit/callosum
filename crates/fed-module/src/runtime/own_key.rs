@@ -1,5 +1,19 @@
 use super::*;
 
+impl RendezvousRuntime {
+    pub(crate) fn announced_own_keys(&self) -> Option<KeyRecord> {
+        self.shared.health.own_key_record()
+    }
+
+    pub(crate) fn announced_own_key_changes(&self) -> watch::Receiver<u64> {
+        self.shared
+            .health
+            .own_record_sessions()
+            .key_changes
+            .subscribe()
+    }
+}
+
 impl OwnKeyRecordSource for NoOwnKeyRecord {
     fn current(&self) -> Option<KeyRecord> {
         None
@@ -146,6 +160,9 @@ impl VaultOwnKeyRecord {
             }
         }
         self.sessions.keys_refreshed(record, recovered, new);
+        self.sessions
+            .key_changes
+            .send_modify(|rev| *rev = rev.wrapping_add(1));
     }
 
     /// A vault key as a record entry: `Ok(None)` when the vault has not

@@ -1,0 +1,444 @@
+use std::{collections::BTreeSet, sync::Arc};
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use cortexkit_fleet_records::{
+    fingerprint,
+    result::{ResultRecord, State},
+    Record,
+};
+use serde::{de::DeserializeOwned, Deserialize};
+use serde_json::{json, value::RawValue, Value};
+use subc_client_rs::{HandlerOutcome, RequestCtx};
+use subc_protocol::Principal;
+
+use super::{
+    protocol::{check_revoke, decode_record, id_hex, Meta},
+    status::StatusRequest,
+    FleetCarrier, FleetLease, Guard, CALL_TIMEOUT,
+};
+use crate::{blocking::run_blocking, store::FleetReportWrite};
+
+pub const KEYBOOK_READ: &str = "callosum.fleet_keybook_read";
+pub const KEYBOOK_WATCH: &str = "callosum.fleet_keybook_watch";
+pub const REPORT: &str = "callosum.fleet_result_report";
+pub const REVOKE_SIGN: &str = "callosum.fleet_revoke_sign";
+pub const RESYNC: &str = "callosum.fleet_resync";
+pub const STATUS: &str = "callosum.fleet_record_status";
+pub const STATUS_WATCH: &str = "callosum.fleet_record_status_watch";
+
+#[derive(Debug)]
+pub(super) struct Error(&'static str, pub String);
+impl Error {
+    pub(super) fn not_ready() -> Self {
+        Self("fed_not_ready", "the current fleet is unavailable".into())
+    }
+    pub(super) fn denied() -> Self {
+        Self(
+            "fed_not_authorized",
+            "the caller is not authorized for this fleet operation".into(),
+        )
+    }
+    pub(super) fn bad(message: impl Into<String>) -> Self {
+        Self("fed_bad_request", message.into())
+    }
+    pub(super) fn backend(error: impl std::fmt::Display) -> Self {
+        tracing::warn!(target: "fleet_carrier", %error, "fleet records lookup or write failed");
+        Self(
+            "fed_not_ready",
+            "fleet records are temporarily unavailable".into(),
+        )
+    }
+    fn outcome(self) -> HandlerOutcome {
+        HandlerOutcome::Error {
+            code: self.0.into(),
+            message: self.1,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeRequest {
+    record: Box<RawValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReportRequest {
+    pub record_id: String,
+    pub record_digest: String,
+    pub seq: u64,
+    pub state: State,
+    #[serde(default, deserialize_with = "non_null")]
+    pub reason: Option<String>,
+    #[serde(default, deserialize_with = "non_null")]
+    pub superseded_by: Option<String>,
+}
+
+fn non_null<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
+}
+
+fn params<T: DeserializeOwned>(body: &[u8]) -> Result<T, Error> {
+    #[derive(Deserialize)]
+    struct Request<T> {
+        params: T,
+    }
+    serde_json::from_slice::<Request<T>>(body)
+        .map(|request| request.params)
+        .map_err(|error| Error::bad(error.to_string()))
+}
+
+fn body(value: &Value) -> Vec<u8> {
+    serde_json::to_vec(value).expect("JSON values serialize")
+}
+
+pub async fn handle(
+    carrier: Option<&Arc<FleetCarrier>>,
+    caller: Option<&Principal>,
+    method: &str,
+    request: &[u8],
+    ctx: &RequestCtx,
+) -> HandlerOutcome {
+    let result = handle_request(carrier, caller, method, request, ctx).await;
+    match result {
+        Ok(Some(reply)) => HandlerOutcome::Response(body(&reply)),
+        Ok(None) => HandlerOutcome::Streamed,
+        Err(error) => error.outcome(),
+    }
+}
+
+async fn handle_request(
+    carrier: Option<&Arc<FleetCarrier>>,
+    caller: Option<&Principal>,
+    method: &str,
+    request: &[u8],
+    ctx: &RequestCtx,
+) -> Result<Option<Value>, Error> {
+    if matches!(method, STATUS | STATUS_WATCH) {
+        if !matches!(caller, Some(Principal::Direct))
+            && !matches!(caller, Some(Principal::Reserved { module_id }) if module_id == "cingulate")
+        {
+            return Err(Error::denied());
+        }
+        let carrier = carrier.ok_or_else(Error::not_ready)?;
+        let records = params::<StatusRequest>(request)?.validate()?;
+        return if method == STATUS {
+            carrier.status(records).await.map(Some)
+        } else {
+            watch(carrier, ctx, None, Some(records))
+                .await
+                .map(|()| None)
+        };
+    }
+
+    let Some(Principal::Reserved { module_id }) = caller else {
+        return Err(Error::denied());
+    };
+    let carrier = carrier.ok_or_else(Error::not_ready)?;
+    let guard = carrier
+        .guards
+        .borrow()
+        .get(module_id)
+        .cloned()
+        .ok_or_else(Error::denied)?;
+    if matches!(method, KEYBOOK_READ | KEYBOOK_WATCH) {
+        let _: Empty = params(request)?;
+        return if method == KEYBOOK_READ {
+            let carrier = carrier.clone();
+            run_blocking("fleet key book", move || {
+                let guards = carrier.guards.borrow();
+                if guards.get(&guard.module) != Some(&guard) {
+                    return Err(Error::denied());
+                }
+                carrier
+                    .book()
+                    .map(|book| book.wire())
+                    .map_err(Error::backend)
+            })
+            .await
+            .map_err(Error::backend)?
+            .map(Some)
+        } else {
+            watch(carrier, ctx, Some(guard), None).await.map(|()| None)
+        };
+    }
+
+    let lease = carrier.active().ok_or_else(Error::not_ready)?;
+    match method {
+        REPORT => {
+            carrier.report(&lease, &guard, params(request)?).await?;
+            Ok(Some(json!({"queued":true})))
+        }
+        REVOKE_SIGN => {
+            let RevokeRequest { record: raw } = params(request)?;
+            let (record, id) = check_revoke(
+                &raw,
+                &guard.module,
+                &carrier.machine,
+                &lease.id,
+                fed_core::time::now_ms(),
+            )
+            .map_err(Error::bad)?;
+            let bytes = record
+                .canonical_bytes()
+                .map_err(|error| Error::bad(error.code()))?;
+            let key = id.clone();
+            let worker = carrier.clone();
+            run_blocking("queue fleet revoke", move || {
+                worker.with_live(&lease, &guard, || {
+                    worker
+                        .store
+                        .fleet_queue_revoke(
+                            &lease.id,
+                            &key,
+                            &fingerprint(&bytes),
+                            &guard.module,
+                            &bytes,
+                        )
+                        .map_err(Error::backend)
+                })
+            })
+            .await
+            .map_err(Error::backend)??;
+            carrier.signal();
+            Ok(Some(json!({"queued":true,"record_id":id})))
+        }
+        RESYNC => {
+            let _: Empty = params(request)?;
+            let carrier = carrier.clone();
+            run_blocking("resync fleet guard", move || {
+                carrier.with_live(&lease, &guard, || {
+                    carrier
+                        .store
+                        .fleet_resync_guard(&lease.id, &guard.module)
+                        .map_err(Error::backend)?;
+                    carrier.recut();
+                    carrier.signal();
+                    Ok(())
+                })
+            })
+            .await
+            .map_err(Error::backend)??;
+            Ok(Some(json!({})))
+        }
+        _ => Err(Error::bad("unknown fleet operation")),
+    }
+}
+
+impl FleetCarrier {
+    fn with_live<T>(
+        &self,
+        lease: &FleetLease,
+        guard: &Guard,
+        action: impl FnOnce() -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let fence = self.fence.lock().unwrap_or_else(|p| p.into_inner());
+        if !fence
+            .active
+            .as_ref()
+            .is_some_and(|active| active.generation == lease.generation)
+        {
+            return Err(Error::not_ready());
+        }
+        let guards = self.guards.borrow();
+        if guards.get(&guard.module) != Some(guard) {
+            return Err(Error::denied());
+        }
+        action()
+    }
+
+    pub(super) async fn report(
+        self: &Arc<Self>,
+        lease: &FleetLease,
+        guard: &Guard,
+        request: ReportRequest,
+    ) -> Result<(), Error> {
+        let ReportRequest {
+            record_id,
+            record_digest,
+            seq,
+            state,
+            reason,
+            superseded_by,
+        } = request;
+        let answer = ResultRecord {
+            fleet_id: lease.id.clone(),
+            record_id,
+            record_digest,
+            machine_id: self.machine.clone(),
+            guard: guard.module.clone(),
+            state,
+            reason,
+            superseded_by,
+            revision: 0,
+            at_ms: fed_core::time::now_ms(),
+        };
+        let answer_bytes = Record::Result(answer.clone())
+            .canonical_bytes()
+            .map_err(|error| Error::bad(error.code()))?;
+        let incarnation = guard.token();
+        let carrier = self.clone();
+        let fleet = lease.id.clone();
+        let id = answer.record_id.clone();
+        let digest = answer.record_digest.clone();
+        let issuer = guard.module.clone();
+        let token = incarnation.clone();
+        let local = run_blocking("fleet report receipt", move || {
+            carrier
+                .store
+                .fleet_record_for_report(&fleet, &id, &digest, &issuer, &token)
+        })
+        .await
+        .map_err(Error::backend)?
+        .map_err(Error::backend)?;
+        let record = if let Some(record) = local.or_else(|| {
+            self.in_flight_record(lease, guard, &answer.record_id, &answer.record_digest)
+        }) {
+            record
+        } else {
+            let found = tokio::select! {
+                biased;
+                () = lease.cancelled.cancelled() => return Err(Error::not_ready()),
+                result = tokio::time::timeout(CALL_TIMEOUT, self.held_record(lease, guard, &answer)) => result.ok().flatten(),
+            };
+            found.ok_or_else(Error::denied)?
+        };
+        let carrier = self.clone();
+        let lease = lease.clone();
+        let guard = guard.clone();
+        run_blocking("fleet report commit", move || {
+            carrier.with_live(&lease, &guard, || {
+                carrier
+                    .store
+                    .fleet_write_report(FleetReportWrite {
+                        answer: &answer,
+                        answer_bytes: &answer_bytes,
+                        record: &record,
+                        seq,
+                        incarnation: &incarnation,
+                    })
+                    .map_err(Error::backend)
+            })
+        })
+        .await
+        .map_err(Error::backend)??;
+        self.signal();
+        Ok(())
+    }
+
+    async fn held_record(
+        &self,
+        lease: &FleetLease,
+        guard: &Guard,
+        answer: &ResultRecord,
+    ) -> Option<Vec<u8>> {
+        let mut params = json!({});
+        let mut cursors = BTreeSet::new();
+        loop {
+            let reply = self
+                .caller
+                .call(guard, "fleet.records_held", params)
+                .await
+                .ok()?;
+            for entry in reply["containers_b64url"].as_array()? {
+                let Some(encoded) = entry.as_str().filter(|s| s.len() <= 139_720) else {
+                    continue;
+                };
+                let Ok(bytes) = URL_SAFE_NO_PAD.decode(encoded) else {
+                    continue;
+                };
+                let Some(record) = decode_record(&bytes) else {
+                    continue;
+                };
+                let Some(meta) = Meta::from_record(&record) else {
+                    continue;
+                };
+                if meta.fleet == lease.id
+                    && meta.issuer == guard.module
+                    && meta.id == answer.record_id
+                    && meta.addressed_to(&self.machine)
+                {
+                    let canonical = record.canonical_bytes().ok()?;
+                    if fingerprint(&canonical) == answer.record_digest {
+                        return Some(canonical);
+                    }
+                }
+            }
+            let cursor = reply["next_cursor"].as_str()?;
+            if !cursors.insert(cursor.to_owned()) {
+                return None;
+            }
+            params = json!({"cursor":cursor});
+        }
+    }
+}
+
+async fn watch(
+    carrier: &Arc<FleetCarrier>,
+    ctx: &RequestCtx,
+    guard: Option<Guard>,
+    records: Option<Vec<super::status::Lookup>>,
+) -> Result<(), Error> {
+    let mut pairing = carrier.store.management_signals.subscribe_pairing();
+    let mut guards = carrier.guards.clone();
+    let mut changes = carrier.changed.subscribe();
+    let ended = crate::devices_watch::until_ended(carrier.runtime.as_ref(), ctx);
+    tokio::pin!(ended);
+    let mut last = None;
+    loop {
+        if guard
+            .as_ref()
+            .is_some_and(|guard| !same_spawn(&guards.borrow(), guard))
+        {
+            return Err(Error::denied());
+        }
+        let read = async {
+            if let Some(records) = &records {
+                return carrier.status(records.clone()).await;
+            }
+            let carrier = carrier.clone();
+            run_blocking("fleet key book watch", move || {
+                carrier
+                    .book()
+                    .map(|book| book.wire())
+                    .map_err(Error::backend)
+            })
+            .await
+            .map_err(Error::backend)?
+        };
+        let value =
+            tokio::select! { biased; () = &mut ended => return Ok(()), result = read => result? };
+        if guard
+            .as_ref()
+            .is_some_and(|guard| !same_spawn(&guards.borrow(), guard))
+        {
+            return Err(Error::denied());
+        }
+        if last.as_ref() != Some(&value) {
+            tokio::select! { biased; () = &mut ended => return Ok(()), sent = ctx.emit(body(&value)) => if sent.is_err() { return Ok(()); } }
+            last = Some(value);
+        }
+        tokio::select! {
+            biased;
+            () = &mut ended => return Ok(()),
+            _ = pairing.changed() => {},
+            result = guards.changed() => if result.is_err() { return Ok(()); },
+            _ = changes.changed() => {},
+        }
+    }
+}
+
+fn same_spawn(guards: &super::Guards, guard: &Guard) -> bool {
+    guards
+        .get(&guard.module)
+        .is_some_and(|live| live.pin == guard.pin)
+}
+
+pub(super) fn validate_lookup(id: &str, digest: &str) -> bool {
+    id_hex(id, 32) && id_hex(digest, 64)
+}

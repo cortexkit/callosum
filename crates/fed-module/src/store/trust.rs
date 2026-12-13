@@ -361,6 +361,12 @@ const LEGACY_OFF_TABLE: TrustTableSpec = TrustTableSpec {
     order_by: "peer_pubkey_hex, module, surface, name",
 };
 
+const LEGACY_APPROVAL_KEY_REMOVALS: TrustTableSpec = TrustTableSpec {
+    name: "approval_key_removals",
+    columns: &["fingerprint", "removed_ms"],
+    order_by: "fingerprint",
+};
+
 #[cfg(test)]
 pub(super) fn remove_paired_device_tables(document: &mut TrustDocument) {
     for table in ["permission_groups", "paired_devices", "remote_pair_groups"] {
@@ -386,9 +392,12 @@ fn trust_tables_at(schema: u32) -> impl Iterator<Item = TrustTableSpec> {
                     "device_access_choices" | "device_access_revisions"
                 )
         })
-        .filter(move |spec| {
-            schema >= APPROVAL_KEY_REMOVALS_SCHEMA || spec.name != "approval_key_removals"
-        })
+        .filter(move |spec| schema >= FLEET_CARRIER_SCHEMA || spec.name != "approval_key_removals")
+        .chain(
+            (APPROVAL_KEY_REMOVALS_SCHEMA..FLEET_CARRIER_SCHEMA)
+                .contains(&schema)
+                .then_some(LEGACY_APPROVAL_KEY_REMOVALS),
+        )
         .chain((schema < DEVICE_ACCESS_SCHEMA).then_some(LEGACY_OFF_TABLE))
 }
 

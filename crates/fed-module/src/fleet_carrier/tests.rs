@@ -1,0 +1,959 @@
+use std::collections::BTreeSet;
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use cortexkit_fleet_records::{self as records, fingerprint, Context, DeviceKey, Record};
+
+use super::{
+    keybook::FleetKeyBook,
+    protocol::{prefilter, Decision, PERMISSIONS},
+    *,
+};
+use super::{
+    management::ReportRequest,
+    protocol::Meta,
+    status::{Lookup, Results},
+};
+use crate::store::TestDir;
+use cortexkit_fleet_records::result::{ResultRecord, State};
+use cortexkit_store_types::{StorageBackend, StorageDescriptor};
+use ed25519_dalek::{Signer as _, SigningKey};
+use tokio::sync::{broadcast, mpsc};
+
+fn vectors() -> Value {
+    serde_json::from_str(records::vectors::VECTORS_JSON).unwrap()
+}
+
+fn vector_book(vectors: &Value, context: &Value) -> FleetKeyBook {
+    let devices = if context["hide_device_keys"].as_bool() == Some(true) {
+        BTreeMap::new()
+    } else {
+        vectors["keys"]["devices"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(id, key)| {
+                let key = DeviceKey {
+                    public_key: URL_SAFE_NO_PAD.decode(key.as_str().unwrap()).unwrap(),
+                    registered_at_ms: context["registered_at_ms"]
+                        .as_u64()
+                        .unwrap_or(vectors["registered_at_ms"].as_u64().unwrap()),
+                    removed_after: context["removed_after"].as_u64(),
+                };
+                (id.clone(), key)
+            })
+            .collect()
+    };
+    let computers = vectors["keys"]["computers"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(id, keys)| {
+            (
+                id.clone(),
+                keys.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|key| {
+                        URL_SAFE_NO_PAD
+                            .decode(key.as_str().unwrap())
+                            .unwrap()
+                            .try_into()
+                            .unwrap()
+                    })
+                    .collect::<BTreeSet<_>>(),
+            )
+        })
+        .collect();
+    FleetKeyBook { devices, computers }
+}
+
+fn vector(vectors: &Value, name: &str) -> Value {
+    vectors["wire"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["name"] == name)
+        .unwrap()
+        .clone()
+}
+
+#[test]
+fn fleet_carrier_guard_registry_uses_live_nonce_verified_spawns() {
+    let make = |module, verified, state, spawn| {
+        let declaration = json!({"kinds":[REVOKE]});
+        let mut entry = CatalogEntry::new(module, vec![], vec![])
+            .with_nonce_verified(verified)
+            .with_role_declarations(BTreeMap::from([(
+                ROLE.into(),
+                declaration.as_object().unwrap().clone(),
+            )]));
+        entry.state = Some(state);
+        entry.incarnation = Some("daemon".into());
+        entry.spawn = Some(spawn);
+        entry
+    };
+    let guards = guard_registry(&[
+        make("running", true, CatalogState::Running, 2),
+        make("unverified", false, CatalogState::Running, 1),
+        make("restarting", true, CatalogState::Restarting, 1),
+        CatalogEntry::new("no-role", vec![], vec![]).with_nonce_verified(true),
+    ]);
+    assert_eq!(
+        guards.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["running"]
+    );
+    assert_eq!(guards["running"].pin.spawn, 2);
+    assert_eq!(guards["running"].kinds, vec![Kind::Revoke]);
+}
+
+#[test]
+fn fleet_carrier_prefilter_matches_published_vectors_without_first_apply() {
+    let vectors = vectors();
+    let mut count = 0;
+    for case in vectors["wire"].as_array().unwrap() {
+        if case["kind"] == "fleet-record-result/v1" && case["common_verifier"] != true {
+            continue;
+        }
+        let context = &case["context"];
+        let keys = vector_book(&vectors, context);
+        let override_kind = context["expected_kind"].as_str().map(|kind| match kind {
+            GRANT => records::Kind::Grant,
+            SETTING => records::Kind::Setting,
+            REVOKE => records::Kind::Revoke,
+            _ => records::Kind::Result,
+        });
+        let ctx = Context {
+            fleet_id: context["fleet_id"]
+                .as_str()
+                .unwrap_or(vectors["fleet_id"].as_str().unwrap()),
+            machine_id: context["machine_id"]
+                .as_str()
+                .unwrap_or(vectors["machine_id"].as_str().unwrap()),
+            expected_kinds: override_kind
+                .as_ref()
+                .map_or(PERMISSIONS, std::slice::from_ref),
+            now_ms: context["now_ms"]
+                .as_u64()
+                .unwrap_or(vectors["now_ms"].as_u64().unwrap()),
+            keys: &keys,
+            first_apply: true,
+        };
+        let decision = prefilter(case["container"].as_str().unwrap().as_bytes(), ctx);
+        let (action, reason) = match decision {
+            Decision::Deliver(_) => ("deliver", "verified"),
+            Decision::Ignore(e) => ("ignore", e.code()),
+            Decision::Hold(e) => ("hold", e.code()),
+            Decision::Drop(e) => ("drop", e.code()),
+        };
+        let expected = case["expected"].as_str().unwrap();
+        // The published expiry-order case also omits its payload. Without
+        // first-apply expiry, the missing payload is the next refusal.
+        let expected = if case["name"] == "expired_precedes_payload" {
+            "payload_missing"
+        } else {
+            expected
+        };
+        let expected_action = match expected {
+            "verified" => "deliver",
+            "fleet_mismatch" | "not_addressed" => "ignore",
+            "signer_unknown" | "issued_in_future" => "hold",
+            _ => "drop",
+        };
+        assert_eq!(
+            (action, reason),
+            (expected_action, expected),
+            "{}",
+            case["name"]
+        );
+        count += 1;
+    }
+    assert!(count >= 40);
+    let grant = vector(&vectors, "grant_p256");
+    let keys = vector_book(&vectors, &json!({}));
+    let context = Context {
+        fleet_id: vectors["fleet_id"].as_str().unwrap(),
+        machine_id: vectors["machine_id"].as_str().unwrap(),
+        expected_kinds: PERMISSIONS,
+        now_ms: 9_000_000,
+        keys: &keys,
+        first_apply: true,
+    };
+    assert!(matches!(
+        prefilter(grant["container"].as_str().unwrap().as_bytes(), context),
+        Decision::Deliver(_)
+    ));
+}
+
+#[test]
+fn fleet_carrier_revoke_sign_requires_local_fleet_issuer_and_scope_but_accepts_old_time() {
+    use super::protocol::check_revoke;
+    let vectors = vectors();
+    let case = vector(&vectors, "revoke_ed25519");
+    let raw = case["canonical_record"].as_str().unwrap();
+    let raw: Box<serde_json::value::RawValue> = serde_json::from_str(raw).unwrap();
+    let machine = vectors["machine_id"].as_str().unwrap();
+    let fleet = vectors["fleet_id"].as_str().unwrap();
+    assert!(check_revoke(&raw, "test-guard", machine, fleet, 30_000_000_000).is_ok());
+    assert_eq!(
+        check_revoke(&raw, "wrong-guard", machine, fleet, 30_000_000_000).unwrap_err(),
+        "issuer_mismatch"
+    );
+    assert_eq!(
+        check_revoke(&raw, "test-guard", machine, "wrong-fleet", 30_000_000_000).unwrap_err(),
+        "fleet_mismatch"
+    );
+    assert_eq!(
+        check_revoke(&raw, "test-guard", machine, fleet, 0).unwrap_err(),
+        "issued_in_future"
+    );
+    let mut wrong: Value = serde_json::from_str(raw.get()).unwrap();
+    wrong["computers"] = json!(["0000000000000000000000000000000b"]);
+    let raw = serde_json::value::to_raw_value(&wrong).unwrap();
+    assert_eq!(
+        check_revoke(&raw, "test-guard", machine, fleet, 30_000_000_000).unwrap_err(),
+        "not_addressed"
+    );
+    wrong["signer"] = json!({"key":"computer","box_id":machine});
+    let raw = serde_json::value::to_raw_value(&wrong).unwrap();
+    assert_eq!(
+        check_revoke(&raw, "test-guard", machine, fleet, 30_000_000_000).unwrap_err(),
+        "record_invalid"
+    );
+    let grant = vector(&vectors, "grant_p256");
+    let raw: &serde_json::value::RawValue =
+        serde_json::from_str(grant["canonical_record"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        check_revoke(raw, "test-guard", machine, fleet, 30_000_000_000).unwrap_err(),
+        "kind_unexpected"
+    );
+}
+
+const SELF: &str = "0000000000000000000000000000000a";
+const OTHER: &str = "0000000000000000000000000000000b";
+const THIRD: &str = "0000000000000000000000000000000c";
+const FLEET: &str = "fixture-fleet";
+const ISSUER: &str = "test-guard";
+
+#[tokio::test]
+async fn fleet_carrier_management_replies_and_watch_notices_are_bare_objects() {
+    use subc_client_rs::{
+        test_support::ModuleHarness, HandlerOutcome, ModuleHandler, RequestCtx, RouteBindRequest,
+        RouteHandle,
+    };
+    use subc_protocol::{BindIdentity, FrameType, Principal, RouteTarget};
+
+    struct ManagementHandler(Arc<FleetCarrier>);
+
+    #[async_trait::async_trait]
+    impl ModuleHandler for ManagementHandler {
+        async fn handle(&self, ctx: RequestCtx, request: Vec<u8>) -> HandlerOutcome {
+            let request_value: Value = serde_json::from_slice(&request).unwrap();
+            let method = request_value["method"].as_str().unwrap();
+            let caller = if matches!(method, STATUS | STATUS_WATCH) {
+                Principal::Direct
+            } else {
+                Principal::Reserved {
+                    module_id: ISSUER.into(),
+                }
+            };
+            super::handle(Some(&self.0), Some(&caller), method, &request, &ctx).await
+        }
+    }
+
+    let fixture = Fixture::new();
+    let mut module =
+        ModuleHarness::start(|_| ManagementHandler(fixture.carrier.clone()), Vec::new()).await;
+    let route = module
+        .bind_route(RouteBindRequest::new(
+            RouteHandle::detached(7, 3),
+            RouteTarget::ManagementSurface {
+                module_id: "callosum".into(),
+            },
+            BindIdentity::new("test", "fleet-carrier"),
+        ))
+        .await;
+    let (_, revoke, canonical) = record_vector("revoke_ed25519");
+    let id = Meta::from_record(&revoke).unwrap().id;
+    let book = json!({"devices":[],"computers":[]});
+    let status = json!({"records":[]});
+    for (method, params, expected) in [
+        (KEYBOOK_READ, json!({}), book.clone()),
+        (
+            REVOKE_SIGN,
+            json!({"record":revoke}),
+            json!({"queued":true,"record_id":id}),
+        ),
+        (
+            REPORT,
+            json!({"record_id":id,"record_digest":fingerprint(&canonical),"seq":1,"state":"removed"}),
+            json!({"queued":true}),
+        ),
+        (STATUS, json!({"records":[]}), status.clone()),
+        (RESYNC, json!({}), json!({})),
+    ] {
+        let corr = module
+            .send_request(
+                route,
+                json!({"method":method,"params":params})
+                    .to_string()
+                    .into_bytes(),
+            )
+            .await;
+        let frame = tokio::time::timeout(Duration::from_secs(30), module.read_reply(route, corr))
+            .await
+            .unwrap();
+        assert_eq!(frame.header.ty, FrameType::Response, "{method}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&frame.body).unwrap(),
+            expected,
+            "{method}"
+        );
+    }
+    for (method, params, expected) in [
+        (KEYBOOK_WATCH, json!({}), book),
+        (STATUS_WATCH, json!({"records":[]}), status),
+    ] {
+        let corr = module
+            .send_request(
+                route,
+                json!({"method":method,"params":params})
+                    .to_string()
+                    .into_bytes(),
+            )
+            .await;
+        let frame = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let frame = module.next_frame().await.unwrap();
+                if frame.header.channel == route.channel && frame.header.corr == corr {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(frame.header.ty, FrameType::StreamData, "{method}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&frame.body).unwrap(),
+            expected,
+            "{method}"
+        );
+        module.cancel_request(route, corr).await;
+    }
+    module.shutdown().await;
+}
+
+struct Fixture {
+    carrier: Arc<FleetCarrier>,
+    bucket: Arc<MemoryBucket>,
+    guards: watch::Sender<Guards>,
+    calls: mpsc::UnboundedReceiver<(String, Value)>,
+    _dir: TestDir,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = TestDir::new("fleet-carrier");
+        let store = Arc::new(
+            FedStore::open(&StorageDescriptor {
+                module_id: "callosum".into(),
+                storage_namespace: "default".into(),
+                isolation: cortexkit_store::Isolation::Module,
+                backend: StorageBackend::Sqlite {
+                    path: dir.join("store.db").to_string_lossy().into_owned(),
+                },
+            })
+            .unwrap(),
+        );
+        let (sender, calls) = mpsc::unbounded_channel();
+        let guard = Guard {
+            module: ISSUER.into(),
+            pin: RouteTargetPin {
+                incarnation: "1".into(),
+                spawn: 1,
+            },
+            kinds: PERMISSIONS.to_vec(),
+            ready: true,
+        };
+        let (guards, receiver) = watch::channel(BTreeMap::from([(ISSUER.to_owned(), guard)]));
+        let bucket = Arc::new(MemoryBucket::new());
+        let carrier = Arc::new(FleetCarrier {
+            store,
+            machine: SELF.into(),
+            runtime: None,
+            guards: receiver,
+            caller: Arc::new(FakeGuard(sender)),
+            identity: Arc::new(FakeIdentity),
+            bucket: Some(bucket.clone()),
+            members: Arc::new(AwaitingIdentityLog),
+            fence: Mutex::default(),
+            keybook: Mutex::default(),
+            results: Mutex::default(),
+            delivering: Mutex::default(),
+            changed: watch::Sender::new(0),
+            cut_requested: watch::Sender::new(0),
+            refresh_requested: tokio::sync::Notify::new(),
+            dropped: std::sync::atomic::AtomicU64::new(0),
+        });
+        carrier.set_fleet(Ok(Some(FLEET.into())));
+        Self {
+            carrier,
+            bucket,
+            guards,
+            calls,
+            _dir: dir,
+        }
+    }
+
+    fn register_vector_device(&self) {
+        let vectors = vectors();
+        let devices = vector_book(&vectors, &json!({})).devices;
+        let bytes =
+            &devices["d12fb2a6953f71ca1db2bb3853709e1afa1835b83c0dd113b64eeadeddeb4913"].public_key;
+        let key = crate::approval_public_key::ApprovalKey::parse(bytes).unwrap();
+        self.carrier
+            .store
+            .local_approval_key_register(None, key, || 500_000, || true)
+            .unwrap()
+            .unwrap();
+    }
+
+    async fn next_call(&mut self, method: &str) -> Value {
+        let (called, params) = tokio::time::timeout(Duration::from_secs(30), self.calls.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(called, method);
+        params
+    }
+}
+
+struct FakeGuard(mpsc::UnboundedSender<(String, Value)>);
+#[async_trait::async_trait]
+impl GuardCaller for FakeGuard {
+    async fn call(&self, _guard: &Guard, method: &str, params: Value) -> Result<Value, String> {
+        self.0
+            .send((method.into(), params))
+            .map_err(|error| error.to_string())?;
+        Ok(json!({}))
+    }
+}
+
+struct FakeIdentity;
+#[async_trait::async_trait]
+impl FleetIdentity for FakeIdentity {
+    async fn current(&self) -> Result<Option<String>, String> {
+        Ok(Some(FLEET.into()))
+    }
+}
+
+struct MemorySigner(SigningKey);
+#[async_trait::async_trait]
+impl FleetSigner for MemorySigner {
+    async fn sign(&self, record: &[u8]) -> Result<FleetSignature, String> {
+        let signer = Signer::Computer {
+            box_id: SELF.into(),
+        };
+        let input = match Record::decode(record).map_err(|error| error.to_string())? {
+            parsed @ Record::Revoke(_) => records::signing_input(&parsed, &signer),
+            Record::Result(_) => record.to_vec(),
+            _ => return Err("not a computer-signed record".into()),
+        };
+        Ok(FleetSignature {
+            signer,
+            signature: self.0.sign(&input).to_bytes().to_vec(),
+        })
+    }
+}
+
+type BucketKey = (String, Bucket, String);
+struct MemoryBucket {
+    entries: Mutex<BTreeMap<BucketKey, BucketEntry>>,
+    updates: broadcast::Sender<(BucketKey, BucketEntry)>,
+}
+
+impl MemoryBucket {
+    fn new() -> Self {
+        Self {
+            entries: Mutex::default(),
+            updates: broadcast::channel(32).0,
+        }
+    }
+
+    fn write(
+        &self,
+        fleet: &str,
+        bucket: Bucket,
+        key: &str,
+        bytes: Vec<u8>,
+        expected: Option<u64>,
+    ) -> Result<(), String> {
+        let key = (fleet.into(), bucket, key.into());
+        let mut entries = self.entries.lock().unwrap();
+        match (expected, entries.get(&key)) {
+            (None, Some(old)) if old.bytes.as_ref() == Some(&bytes) => return Ok(()),
+            (None, None) => {}
+            (Some(expected), old) if expected == old.map_or(0, |row| row.revision) => {}
+            _ => return Err("revision conflict".into()),
+        }
+        let revision = entries
+            .values()
+            .map(|entry| entry.revision)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let entry = BucketEntry {
+            key: key.2.clone(),
+            revision,
+            bytes: Some(bytes),
+        };
+        entries.insert(key.clone(), entry.clone());
+        let _ = self.updates.send((key, entry));
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl FleetBucket for MemoryBucket {
+    async fn get(
+        &self,
+        fleet: &str,
+        bucket: Bucket,
+        key: &str,
+    ) -> Result<Option<BucketEntry>, String> {
+        Ok(self
+            .entries
+            .lock()
+            .unwrap()
+            .get(&(fleet.into(), bucket, key.into()))
+            .cloned())
+    }
+    async fn create_or_same(
+        &self,
+        fleet: &str,
+        bucket: Bucket,
+        key: &str,
+        bytes: Vec<u8>,
+    ) -> Result<(), String> {
+        self.write(fleet, bucket, key, bytes, None)
+    }
+    async fn update(
+        &self,
+        fleet: &str,
+        bucket: Bucket,
+        key: &str,
+        bytes: Vec<u8>,
+        expected: u64,
+    ) -> Result<(), String> {
+        self.write(fleet, bucket, key, bytes, Some(expected))
+    }
+    async fn watch(&self, fleet: &str, bucket: Bucket, prefix: &str) -> Result<BucketCut, String> {
+        let all = self.entries.lock().unwrap();
+        let entries = all
+            .iter()
+            .filter(|((id, kind, key), _)| {
+                id == fleet && *kind == bucket && key.starts_with(prefix)
+            })
+            .map(|(_, entry)| entry.clone())
+            .collect();
+        let through = all.values().map(|entry| entry.revision).max().unwrap_or(0);
+        let changes = futures_util::stream::unfold(
+            (
+                self.updates.subscribe(),
+                fleet.to_owned(),
+                prefix.to_owned(),
+            ),
+            move |(mut rx, fleet, prefix)| async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(((id, kind, key), entry))
+                            if id == fleet && kind == bucket && key.starts_with(&prefix) =>
+                        {
+                            return Some((Ok(entry), (rx, fleet, prefix)))
+                        }
+                        Ok(_) => {}
+                        Err(error) => return Some((Err(error.to_string()), (rx, fleet, prefix))),
+                    }
+                }
+            },
+        );
+        Ok(BucketCut {
+            through,
+            entries,
+            changes: Box::pin(changes),
+        })
+    }
+}
+
+fn record_vector(name: &str) -> (BucketEntry, Record, Vec<u8>) {
+    let vector = vector(&vectors(), name);
+    let canonical = vector["canonical_record"]
+        .as_str()
+        .unwrap()
+        .as_bytes()
+        .to_vec();
+    let record = Record::decode(&canonical).unwrap();
+    let entry = BucketEntry {
+        key: records::bucket_key(&record).unwrap(),
+        revision: 1,
+        bytes: Some(vector["container"].as_str().unwrap().as_bytes().to_vec()),
+    };
+    (entry, record, canonical)
+}
+
+fn report(record: &Record, seq: u64, state: State) -> ReportRequest {
+    ReportRequest {
+        record_id: Meta::from_record(record).unwrap().id.into(),
+        record_digest: fingerprint(&record.canonical_bytes().unwrap()),
+        seq,
+        state,
+        reason: None,
+        superseded_by: None,
+    }
+}
+
+#[test]
+fn fleet_carrier_broken_copy_never_shadows_genuine_container() {
+    let fixture = Fixture::new();
+    fixture.register_vector_device();
+    let carrier = &fixture.carrier;
+    let lease = carrier.active().unwrap();
+    let (valid, record, canonical) = record_vector("grant_p256");
+    let mut broken = valid.clone();
+    let mut container: Value = serde_json::from_slice(broken.bytes.as_ref().unwrap()).unwrap();
+    container["signature"] = json!("AAAA");
+    broken.bytes = Some(container.to_string().into_bytes());
+    // Keep the embedded record canonical so the failure is the signature.
+    let raw = String::from_utf8(canonical).unwrap();
+    assert!(std::str::from_utf8(broken.bytes.as_ref().unwrap())
+        .unwrap()
+        .contains(&raw));
+    let guards = fixture.guards.borrow().clone();
+    let sweep = carrier
+        .scan(&lease, &guards, &[broken, valid.clone()], &[])
+        .unwrap();
+    assert_eq!(carrier.dropped_containers(), 1);
+    assert_eq!(sweep.deliveries.len(), 1);
+    assert_eq!(sweep.deliveries[0].hash, fingerprint(&valid.bytes.unwrap()));
+    let id = Meta::from_record(&record).unwrap().id;
+    let digest = fingerprint(&record.canonical_bytes().unwrap());
+    assert!(carrier
+        .store
+        .fleet_answer(FLEET, id, &digest)
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn fleet_carrier_reports_deduplicate_within_a_spawn_and_reset_on_resync() {
+    let fixture = Fixture::new();
+    let carrier = &fixture.carrier;
+    let (_, record, canonical) = record_vector("revoke_ed25519");
+    let guard = fixture.guards.borrow()[ISSUER].clone();
+    let lease = carrier.active().unwrap();
+    let meta = Meta::from_record(&record).unwrap();
+    let digest = fingerprint(&canonical);
+    assert!(
+        carrier
+            .report(&lease, &guard, report(&record, 1, State::Removed))
+            .await
+            .is_err(),
+        "record was neither delivered nor held"
+    );
+    carrier
+        .store
+        .fleet_queue_revoke(FLEET, meta.id, &digest, ISSUER, &canonical)
+        .unwrap();
+    let signer = MemorySigner(SigningKey::from_bytes(&[40; 32]));
+    let signed = signer.sign(&canonical).await.unwrap();
+    let mut book = FleetKeyBook::default();
+    book.computers.insert(
+        SELF.into(),
+        BTreeSet::from([signer.0.verifying_key().to_bytes()]),
+    );
+    let container =
+        records::encode_container(&record, &signed.signer, &signed.signature, None).unwrap();
+    assert!(matches!(
+        prefilter(
+            &container,
+            Context {
+                expected_kinds: PERMISSIONS,
+                fleet_id: FLEET,
+                machine_id: SELF,
+                now_ms: fed_core::time::now_ms(),
+                keys: &book,
+                first_apply: false
+            }
+        ),
+        Decision::Deliver(_)
+    ));
+    for (seq, state) in [
+        (u64::MAX - 1, State::Removed),
+        (u64::MAX - 1, State::Expired),
+        (4, State::Expired),
+    ] {
+        carrier
+            .report(&lease, &guard, report(&record, seq, state))
+            .await
+            .unwrap();
+    }
+    let answer = carrier
+        .store
+        .fleet_answer(FLEET, meta.id, &digest)
+        .unwrap()
+        .unwrap();
+    assert!(answer.queued);
+    assert!(
+        matches!(Record::decode(&answer.answer).unwrap(), Record::Result(r) if r.state == State::Removed)
+    );
+    carrier.store.fleet_resync_guard(FLEET, ISSUER).unwrap();
+    carrier
+        .report(&lease, &guard, report(&record, 4, State::Expired))
+        .await
+        .unwrap();
+    let answer = carrier
+        .store
+        .fleet_answer(FLEET, meta.id, &digest)
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(Record::decode(&answer.answer).unwrap(), Record::Result(r) if r.state == State::Expired)
+    );
+    let mut invalid = report(&record, 5, State::Applied);
+    invalid.reason = Some("not permitted on applied".into());
+    assert!(carrier.report(&lease, &guard, invalid).await.is_err());
+}
+
+#[tokio::test]
+async fn fleet_carrier_reports_restart_sequence_on_new_spawn_and_fence_old_spawn() {
+    let fixture = Fixture::new();
+    let carrier = &fixture.carrier;
+    let (_, record, canonical) = record_vector("revoke_ed25519");
+    let lease = carrier.active().unwrap();
+    let id = Meta::from_record(&record).unwrap().id;
+    let digest = fingerprint(&canonical);
+    carrier
+        .store
+        .fleet_queue_revoke(FLEET, id, &digest, ISSUER, &canonical)
+        .unwrap();
+    let stored_answer = || {
+        carrier
+            .store
+            .fleet_answer(FLEET, id, &digest)
+            .unwrap()
+            .unwrap()
+    };
+    let old = fixture.guards.borrow()[ISSUER].clone();
+    carrier
+        .report(&lease, &old, report(&record, 100, State::Removed))
+        .await
+        .unwrap();
+
+    fixture
+        .guards
+        .send_modify(|guards| guards.get_mut(ISSUER).unwrap().pin.spawn += 1);
+    let current = fixture.guards.borrow()[ISSUER].clone();
+    carrier
+        .report(&lease, &current, report(&record, 2, State::Refused))
+        .await
+        .unwrap();
+    let accepted = stored_answer();
+    assert_eq!(
+        accepted.incarnation,
+        current.token(),
+        "the new spawn starts its own counter"
+    );
+    assert!(
+        matches!(Record::decode(&accepted.answer).unwrap(), Record::Result(r) if r.state == State::Refused)
+    );
+    assert!(accepted.queued);
+
+    carrier
+        .report(&lease, &current, report(&record, 1, State::Expired))
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_answer().answer,
+        accepted.answer,
+        "lower reports within the same spawn are duplicates"
+    );
+
+    assert!(
+        carrier
+            .report(&lease, &old, report(&record, 101, State::Removed))
+            .await
+            .is_err(),
+        "reports from the old spawn are refused even with a higher counter"
+    );
+    let final_answer = stored_answer();
+    assert_eq!(final_answer.incarnation, current.token());
+    assert_eq!(final_answer.answer, accepted.answer);
+}
+
+#[tokio::test]
+async fn fleet_carrier_barrier_waits_for_held_revoke_and_current_guard_report() {
+    let mut fixture = Fixture::new();
+    let (entry, revoke, _) = record_vector("revoke_device");
+    let carrier = fixture.carrier.clone();
+    let lease = carrier.active().unwrap();
+    let guards = fixture.guards.borrow().clone();
+    let held = carrier
+        .scan(&lease, &guards, std::slice::from_ref(&entry), &[])
+        .unwrap();
+    assert!(held.held_revoke);
+    assert!(held.deliveries.is_empty());
+    fixture
+        .bucket
+        .create_or_same(FLEET, Bucket::Records, &entry.key, entry.bytes.unwrap())
+        .await
+        .unwrap();
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(carrier.clone().run(stop.clone()));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), fixture.calls.recv())
+            .await
+            .is_err(),
+        "barrier passed a held revoke"
+    );
+    fixture.register_vector_device();
+    fixture.next_call("fleet.record_deliver").await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), fixture.calls.recv())
+            .await
+            .is_err(),
+        "barrier passed a missing report"
+    );
+    carrier
+        .report(&lease, &guards[ISSUER], report(&revoke, 1, State::Removed))
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.next_call("fleet.records_caught_up").await,
+        json!({"through":1})
+    );
+
+    fixture
+        .guards
+        .send_modify(|guards| guards.get_mut(ISSUER).unwrap().pin.spawn += 1);
+    fixture.next_call("fleet.record_deliver").await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), fixture.calls.recv())
+            .await
+            .is_err(),
+        "old guard spawn's report cleared the new spawn"
+    );
+    let new_guard = fixture.guards.borrow()[ISSUER].clone();
+    carrier
+        .report(&lease, &new_guard, report(&revoke, 1, State::Removed))
+        .await
+        .unwrap();
+    fixture.next_call("fleet.records_caught_up").await;
+    stop.cancel();
+    task.await.unwrap();
+}
+
+#[test]
+fn fleet_carrier_switch_fences_old_work_but_read_failure_keeps_the_outbox() {
+    let fixture = Fixture::new();
+    let carrier = &fixture.carrier;
+    let (entry, revoke, bytes) = record_vector("revoke_device");
+    let old = carrier.active().unwrap();
+    let id = Meta::from_record(&revoke).unwrap().id;
+    let digest = fingerprint(&bytes);
+    carrier
+        .store
+        .fleet_queue_revoke(FLEET, id, &digest, ISSUER, &bytes)
+        .unwrap();
+    carrier.set_fleet(Err("vault refused the read".into()));
+    assert!(carrier.active().is_none());
+    assert!(old.cancelled.is_cancelled());
+    assert!(carrier
+        .store
+        .fleet_local_revoke(FLEET, id, &digest)
+        .unwrap()
+        .is_some());
+    carrier.set_fleet(Ok(Some("new-fleet".into())));
+    assert_ne!(carrier.active().unwrap().generation, old.generation);
+    assert!(carrier
+        .scan(&old, &fixture.guards.borrow(), &[entry], &[])
+        .is_err());
+    assert!(carrier
+        .store
+        .fleet_local_revoke(FLEET, id, &digest)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn fleet_carrier_status_binds_machine_slot_and_guard_and_distinguishes_unverifiable() {
+    let fixture = Fixture::new();
+    let carrier = &fixture.carrier;
+    let lease = carrier.active().unwrap();
+    let (_, _, bytes) = record_vector("revoke_ed25519");
+    let mut fields: Value = serde_json::from_slice(&bytes).unwrap();
+    fields["computers"] = json!([SELF, OTHER, THIRD]);
+    let bytes = serde_jcs::to_vec(&fields).unwrap();
+    let lookup = Lookup {
+        id: fields["id"].as_str().unwrap().into(),
+        digest: fingerprint(&bytes),
+    };
+    carrier
+        .store
+        .fleet_queue_revoke(FLEET, &lookup.id, &lookup.digest, ISSUER, &bytes)
+        .unwrap();
+    let signer = SigningKey::from_bytes(&[33; 32]);
+    let mut keys = FleetKeyBook::default();
+    keys.computers.insert(
+        OTHER.into(),
+        BTreeSet::from([signer.verifying_key().to_bytes()]),
+    );
+    let mut results = Results::default();
+    results.fleet = FLEET.into();
+    let mut answer = ResultRecord {
+        fleet_id: FLEET.into(),
+        record_id: lookup.id.clone(),
+        record_digest: lookup.digest.clone(),
+        machine_id: OTHER.into(),
+        guard: ISSUER.into(),
+        state: State::Removed,
+        reason: None,
+        superseded_by: None,
+        revision: 1,
+        at_ms: 10,
+    };
+    let entry = |machine, answer: &ResultRecord| BucketEntry {
+        key: records::result_key(&lookup.id, machine).unwrap(),
+        revision: answer.revision,
+        bytes: Some(
+            answer
+                .sign_with(|input| Ok::<_, std::convert::Infallible>(signer.sign(input).to_bytes()))
+                .unwrap(),
+        ),
+    };
+    let guards = fixture.guards.borrow().clone();
+    results.observe(&lease, &keys, entry(THIRD, &answer));
+    answer.guard = "different-guard".into();
+    results.observe(&lease, &keys, entry(OTHER, &answer));
+    let row = carrier
+        .status_row(&lease, &lookup, &keys, &results, &guards)
+        .unwrap();
+    assert_eq!(
+        row["targets"],
+        json!([
+            {"machine_id":SELF,"state":"queued"},
+            {"machine_id":OTHER,"state":"unconfirmed"},
+            {"machine_id":THIRD,"state":"unverifiable","reason":"not_paired"},
+        ])
+    );
+    answer.guard = ISSUER.into();
+    answer.revision = 8;
+    results.observe(&lease, &keys, entry(OTHER, &answer));
+    answer.revision = 7;
+    results.observe(&lease, &keys, entry(OTHER, &answer));
+    let row = carrier
+        .status_row(&lease, &lookup, &keys, &results, &guards)
+        .unwrap();
+    assert_eq!(
+        row["targets"][1],
+        json!({"machine_id":OTHER,"state":"removed","result_at_ms":10,"revision":8})
+    );
+}
