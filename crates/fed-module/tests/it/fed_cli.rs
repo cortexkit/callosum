@@ -1018,6 +1018,14 @@ fn seed_full_trust_store(path: &Path) -> TrustFixture {
             [],
         )
         .unwrap();
+    // A restore must not forget that a key was removed, or a record the key
+    // signed before its removal could apply after the restore.
+    transaction
+        .execute(
+            "INSERT INTO approval_key_removals (fingerprint, removed_ms) VALUES (?1, 17_000)",
+            ["ab".repeat(32)],
+        )
+        .unwrap();
     transaction.commit().unwrap();
     fixture
 }
@@ -1280,6 +1288,7 @@ fn trust_round_trip_restores_every_trust_and_peer_memory_table() {
         "remote_pair_permissions",
         "remote_pair_grants",
         "hub_joined",
+        "approval_key_removals",
     ];
     assert_eq!(
         source_document["tables"].as_object().unwrap().len(),

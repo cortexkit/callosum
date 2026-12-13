@@ -320,7 +320,8 @@ pub(super) fn voucher_before(
     voucher_can_confirm(conn, hex).map(Some)
 }
 
-/// Record the edge using the same snapshot as the mutation, before commit.
+/// Record any change in the voucher's eligibility using the same snapshot as
+/// the mutation, before commit.
 pub(super) fn voucher_after(
     tx: &rusqlite::Transaction<'_>,
     hex: &str,

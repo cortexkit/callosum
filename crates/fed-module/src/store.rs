@@ -199,11 +199,6 @@ struct TrustTableSpec {
 // A trust export carries only the tables listed here. The backend's
 // cortexkit_owner row belongs to the local database, not to the restored trust.
 const TRUST_TABLES: &[TrustTableSpec] = &[
-    TrustTableSpec {
-        name: "approval_key_removals",
-        columns: &["fingerprint", "removed_ms"],
-        order_by: "fingerprint",
-    },
     // The account's public signing pin authenticates roster updates, so its
     // account binding must travel with it. Tombstones use rdv_tombstones below.
     // Legacy join/ack lists are already superseded
@@ -242,6 +237,13 @@ const TRUST_TABLES: &[TrustTableSpec] = &[
         name: "hub_joined",
         columns: &["peer_key_hex"],
         order_by: "peer_key_hex",
+    },
+    // Approval keys themselves are not restored, but their removals are: a
+    // restore must not let a record signed before a removal apply again.
+    TrustTableSpec {
+        name: "approval_key_removals",
+        columns: &["fingerprint", "removed_ms"],
+        order_by: "fingerprint",
     },
     // Switch approvals are local trust, not session state. Restoring them must
     // preserve snapshot approvals, all-declared vault approvals and explicit off.
