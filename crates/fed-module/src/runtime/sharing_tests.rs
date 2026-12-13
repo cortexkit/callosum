@@ -812,6 +812,256 @@ async fn catalog_lifecycle_stopped_module_withdraws_offer_and_ends_watch_as_rest
 }
 
 #[tokio::test]
+async fn catalog_restart_samples_keep_named_share_offered_but_refuse_routes() {
+    check_restart_share("sample-reader", "vault", "usage.watch", "usage.get").await;
+}
+
+#[tokio::test]
+async fn catalog_restart_samples_automatic_shares_are_retryable_without_unavailable_flag() {
+    check_restart_share(
+        "prefrontal",
+        "alfonso-coordination",
+        "fleet.waits_on",
+        "fleet.board_item",
+    )
+    .await;
+    check_restart_share("entorhinal", "hub-move", "usage.watch", "hub.move_status").await;
+}
+
+async fn check_restart_share(module: &str, share_id: &str, watch: &str, query: &str) {
+    use crate::{
+        subc::tests::{phone_catalog_script_modules, restart_sample_entries},
+        subscription::test_support::ScriptedRoutes,
+    };
+    use subc_control::CatalogState;
+    use subc_protocol::manifest::{
+        Concurrency, ManagementOperationKind, OperationDelivery, ProviderRole,
+    };
+
+    let names = &[watch, query];
+    let mut declaration = declaration(names);
+    declaration["shares"][0]["id"] = share_id.into();
+    let mut share = entry(module, names, Some(declaration), true);
+    let ProviderRole::ManagementSurface {
+        operations,
+        concurrency,
+        ..
+    } = &mut share.roles[0]
+    else {
+        panic!("expected a management surface");
+    };
+    for operation in operations {
+        operation.kind = ManagementOperationKind::Query;
+    }
+    *concurrency = Concurrency::ModuleManaged;
+    let samples = restart_sample_entries().map(|(generation, mut sample)| {
+        sample.module_id = module.into();
+        sample.roles.extend(share.roles.clone());
+        sample
+            .role_declarations
+            .clone_from(&share.role_declarations);
+        sample
+            .operation_delivery
+            .insert(watch.into(), OperationDelivery::Watch);
+        let draining = sample.state == Some(CatalogState::Restarting);
+        if !draining {
+            sample.nonce_verified = true;
+            sample.spawn = Some(generation);
+        }
+        (generation, draining, sample)
+    });
+    let phases = samples
+        .each_ref()
+        .map(|(generation, draining, _)| (*generation, *draining));
+    let mut again = samples[1].2.clone();
+    again
+        .module_version
+        .clone_from(&samples[3].2.module_version);
+    let (catalog, server, _, _) = phone_catalog_script_modules(
+        samples
+            .into_iter()
+            .map(|(generation, _, sample)| (None, generation, vec![sample], Duration::ZERO))
+            .chain(std::iter::once((
+                None,
+                phases[3].0 + 1,
+                vec![again],
+                Duration::ZERO,
+            )))
+            .collect(),
+    )
+    .await;
+    let mut harness =
+        Harness::new(&[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1]).await;
+    let peer = harness.peer_public;
+    let mut roster = RosterEntry::local(LocalTrust::Verified, 1);
+    roster.device_class = Some(DeviceClass::Computer);
+    let roster = harness.commit_access_fixture_roster(roster);
+    assert!(harness.admission.publish_roster_entry(roster));
+    assert!(harness
+        .store
+        .sharing_set(
+            peer,
+            module,
+            share_id,
+            Some(&BTreeSet::from([watch.into(), query.into()]))
+        )
+        .unwrap());
+    let approvals = harness.store.sharing_approvals(peer).unwrap();
+    let (mut session, events, dispatch, _) =
+        harness.peer_session_with_catalog_and_exposure(None, None, &[], catalog);
+    let shared = Arc::clone(&session.shared);
+    shared
+        .sharing
+        .register(&harness.store, peer, &harness.admission)
+        .unwrap();
+    let routes = ScriptedRoutes::new();
+    session.subscriptions = session_subscription_relay_with_routes(
+        &shared,
+        &session.peer,
+        &session.negotiated,
+        &session.handle,
+        &harness.admission,
+        session.admission_generation,
+        routes.clone(),
+    );
+    let mut last_sent = None;
+    let mut open_watch = None;
+    for (generation, draining) in phases {
+        seed_catalog_hub(&shared).await.unwrap();
+        let local = shared
+            .catalog_tx
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .clone();
+        assert_eq!(local.generation, generation);
+        let switches = shared
+            .sharing
+            .module_switches(&approvals, Some(DeviceClass::Computer), module)
+            .unwrap();
+        assert!(switches[0].enabled);
+        let builds = session.snapshot_build_attempts.load(Ordering::Relaxed);
+        let sends = session.snapshot_send_attempts.load(Ordering::Relaxed);
+        session.send_snapshot(&local, &mut last_sent).await;
+        if draining {
+            assert_eq!(
+                session.snapshot_build_attempts.load(Ordering::Relaxed),
+                builds
+            );
+            assert_eq!(
+                session.snapshot_send_attempts.load(Ordering::Relaxed),
+                sends
+            );
+            let live = harness.admission.authority_snapshot();
+            assert_eq!(live.module_unavailable(module), module == "sample-reader");
+            assert!(!live.profile_grants(
+                session.peer(),
+                CallSurfaceKind::Management,
+                module,
+                watch
+            ));
+            assert!(matches!(
+                harness.admission.final_start_checked(
+                    session.peer(),
+                    CallSurfaceKind::Management,
+                    module,
+                    query,
+                    &live
+                ),
+                Err("fed_not_ready")
+            ));
+            if let Some(id) = open_watch.take() {
+                session.subscriptions.reevaluate().await;
+                assert_eq!(
+                    harness.next_peer_catalog_frame().await.header,
+                    FedHeader::End {
+                        id,
+                        reason: "module_restarted".into()
+                    }
+                );
+                assert!(routes.watch(0).unsubscribed());
+            }
+            session
+                .subscriptions
+                .on_subscribe(generation, module.into(), watch.into(), b"{}".to_vec())
+                .await;
+            assert_eq!(
+                harness.next_peer_catalog_frame().await.header,
+                FedHeader::SubscriptionRefused {
+                    id: generation,
+                    code: "fed_target_unavailable".into()
+                }
+            );
+        } else {
+            let (_, body) = catalog_frame(harness.next_peer_catalog_frame().await);
+            assert_eq!(body["modules"][0]["module_id"], module);
+            let operations = body["modules"][0]["management"]["operations"]
+                .as_array()
+                .unwrap();
+            for name in names {
+                assert!(operations.iter().any(|entry| entry["name"] == *name));
+            }
+            session
+                .subscriptions
+                .on_subscribe(generation, module.into(), watch.into(), b"{}".to_vec())
+                .await;
+            assert_eq!(
+                harness.next_peer_catalog_frame().await.header,
+                FedHeader::Open { id: generation }
+            );
+            open_watch = Some(generation);
+        }
+    }
+    seed_catalog_hub(&shared).await.unwrap();
+    session.subscriptions.reevaluate().await;
+    assert!(
+        matches!(harness.next_peer_catalog_frame().await.header, FedHeader::End { reason, .. } if reason == "module_restarted")
+    );
+    let task = harness.spawn_production_session(session, events);
+    let header = call_header(
+        INC_B,
+        1,
+        module,
+        Some(&CallSurface::Management),
+        Some(false),
+        None,
+        30_000,
+    );
+    let body = serde_json::to_vec(&serde_json::json!({"method":query,"params":{}})).unwrap();
+    let frame = encode_frame(&header, &body).unwrap();
+    harness
+        .peer_noise
+        .send_all(&mut harness.peer_stream, &frame)
+        .await
+        .unwrap();
+    let answer = loop {
+        let frame = harness.next_peer_catalog_frame().await;
+        if !matches!(frame.header, FedHeader::Catalog { .. }) {
+            break frame;
+        }
+    };
+    assert!(matches!(
+        answer.header,
+        FedHeader::CallFrame {
+            kind: CallFrameKind::Error,
+            ..
+        }
+    ));
+    let refusal: serde_json::Value = serde_json::from_slice(&answer.body).unwrap();
+    assert_eq!(refusal["code"], "fed_not_ready");
+    assert_eq!(dispatch.dispatched_calls(), 0);
+    harness.handle.fence();
+    timeout(Duration::from_secs(30), task)
+        .await
+        .unwrap()
+        .unwrap();
+    server.await.unwrap();
+    harness.cleanup();
+}
+
+#[tokio::test]
 async fn named_sharing_live_catalog_dispatch_review_removal_and_off_preserve_the_session() {
     let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
     let peer = harness.peer_public;

@@ -963,7 +963,8 @@ impl RendezvousRuntime {
                 blocked.push(name.clone());
             } else if !exposure_entries_equal(&state.static_expose, target)
                 && state.org_grant_exposure.is_none()
-                && state.capability_generation == u64::MAX
+                && (state.capability_generation == u64::MAX
+                    || state.offer_capability_generation == u64::MAX)
             {
                 blocked.push(name.clone());
                 exhausted.push(name.clone());
@@ -998,6 +999,7 @@ impl RendezvousRuntime {
             state.static_expose = target.clone().into();
             if bumped {
                 state.capability_generation += 1; // Exhaustion was checked for every peer above.
+                state.offer_capability_generation += 1;
             }
             notify.push(Arc::clone(admission.as_ref().unwrap()));
             tracing::info!(target: "runtime", peer = %name, old_count, new_count = target.len(), bumped, "applied peer exposure");

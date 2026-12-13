@@ -1242,6 +1242,7 @@ fn test_constructor_catalog() -> crate::subc::LocalCatalog {
         sharing: Default::default(),
         phone_declarations: Default::default(),
         operation_metadata: Default::default(),
+        drain_offers: None,
         generation: 1,
         modules: vec![
             module("stub", &["stub_echo"], &["usage.get", "private_op"]),
@@ -2344,6 +2345,29 @@ impl<D: LocalDispatch> Forwarder<D> {
                 call.authority_snapshot.org_grant_exposure.as_deref(),
             )
         };
+        let restart_refusal = || {
+            (call.authority_snapshot.restart_offer_refusal(
+                peer,
+                surface_kind,
+                &call.module,
+                &canonical.name,
+            ) && local.is_some_and(|module| match surface_kind {
+                CallSurfaceKind::Tool => {
+                    module.tools.iter().any(|tool| tool.name == canonical.name)
+                }
+                CallSurfaceKind::Management => {
+                    !module.is_watch_operation(&canonical.name)
+                        && module
+                            .management
+                            .iter()
+                            .flat_map(|surface| &surface.operations)
+                            .any(|op| op.name == canonical.name)
+                }
+            }))
+            .then(|| {
+                PreAdmissionRefusal::new(&canonical.name, FED_NOT_READY, MODULE_NOT_READY_MESSAGE)
+            })
+        };
         if !approval_call
             && !own_declared_operation_call
             && !batch_offer
@@ -2380,6 +2404,9 @@ impl<D: LocalDispatch> Forwarder<D> {
                 call.authority_snapshot.org_grant_exposure.as_deref(),
             )
         {
+            if let Some(refusal) = restart_refusal() {
+                return Err(refusal);
+            }
             return Err(PreAdmissionRefusal::new(
                 &canonical.name,
                 "fed_unknown_module",
@@ -2405,6 +2432,9 @@ impl<D: LocalDispatch> Forwarder<D> {
             && !declared
             && !profile_exposed()
         {
+            if let Some(refusal) = restart_refusal() {
+                return Err(refusal);
+            }
             return Err(PreAdmissionRefusal::new(
                 &canonical.name,
                 "fed_not_exposed",
@@ -2423,6 +2453,9 @@ impl<D: LocalDispatch> Forwarder<D> {
                 .authority_snapshot
                 .device_selects(surface_kind, &call.module, &canonical.name)
         {
+            if let Some(refusal) = restart_refusal() {
+                return Err(refusal);
+            }
             return Err(PreAdmissionRefusal::new(
                 &canonical.name,
                 "fed_not_exposed",
@@ -5881,6 +5914,7 @@ mod tests {
             exposure_provenance: crate::store::ExposureProvenance::Local,
             exposure_generation: 0,
             unavailable_modules: Default::default(),
+            restart_offers: None,
             declared_grants: None,
             device_access_pending: false,
             device_enabled: None,
@@ -5893,6 +5927,7 @@ mod tests {
             sharing: Default::default(),
             phone_declarations: Default::default(),
             operation_metadata: Default::default(),
+            drain_offers: None,
             generation,
             modules: vec![LocalModule {
                 module_id: "stub".to_string(),
@@ -5919,6 +5954,7 @@ mod tests {
             sharing: Default::default(),
             phone_declarations: Default::default(),
             operation_metadata: Default::default(),
+            drain_offers: None,
             generation,
             modules: vec![LocalModule {
                 module_id: "quota".to_string(),

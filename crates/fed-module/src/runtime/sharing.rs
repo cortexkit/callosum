@@ -7,11 +7,43 @@ use crate::store::{DeviceAccessEdit, DeviceAccessWrite};
 type Approvals = BTreeMap<(String, String), Approval>;
 type AccessProfiles = HashMap<PublicKey, (String, Option<String>)>;
 
+struct NamedShareInput {
+    live: Vec<Grant>,
+    unavailable: BTreeSet<String>,
+    offered: Vec<Grant>,
+    draining: Arc<BTreeSet<String>>,
+}
+
+struct AccessViews {
+    live: Arc<AccessCatalog>,
+    offered: Option<Arc<AccessCatalog>>,
+}
+
+impl AccessViews {
+    fn new(local: &LocalCatalog, facts: model::Catalog) -> Self {
+        let live = Arc::new(AccessCatalog {
+            facts: Arc::new(facts),
+            declarations: Arc::clone(&local.phone_declarations),
+        });
+        let declarations = local.offered_phone_declarations();
+        let offered = (declarations != &live.declarations).then(|| {
+            Arc::new(AccessCatalog {
+                facts: Arc::new(device_access::offered_catalog_facts(local)),
+                declarations: Arc::clone(declarations),
+            })
+        });
+        Self { live, offered }
+    }
+}
+
 #[derive(Default)]
 struct RegistryState {
     declarations: BTreeMap<(String, String), Share>,
+    offered_sharing: Option<Declarations>,
+    draining_offer_modules: Arc<BTreeSet<String>>,
     peers: HashMap<PublicKey, (Weak<PeerAdmission>, Approvals)>,
     access_catalog: Arc<AccessCatalog>,
+    offered_access_catalog: Option<Arc<AccessCatalog>>,
     device_choices: HashMap<PublicKey, Vec<Choice>>,
     access_retries: BTreeSet<PublicKey>,
     access_profiles: Option<AccessProfiles>,
@@ -128,39 +160,27 @@ impl SharingRegistry {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn install_access_catalog(&self, local: &LocalCatalog) {
         self.install_access_catalog_with_facts(local, device_access::catalog_facts(local));
     }
 
+    #[cfg(test)]
     pub(super) fn install_access_catalog_with_facts(
         &self,
         local: &LocalCatalog,
         facts: model::Catalog,
     ) {
-        let next = AccessCatalog {
-            facts: Arc::new(facts),
-            declarations: Arc::clone(&local.phone_declarations),
-        };
-        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if *state.access_catalog == next {
-            return;
-        }
-        state.access_catalog = Arc::new(next);
-        for (key, (admission, _)) in &state.peers {
-            if let Some(admission) = admission.upgrade() {
-                admission.set_access_input(state.access_input(*key));
-            }
-        }
-        self.notify_device_access_change();
+        self.publish_catalog_inputs(None, Some(AccessViews::new(local, facts)));
     }
 
     pub(super) fn access_catalog(&self) -> Arc<AccessCatalog> {
+        let state = self.0.lock().unwrap_or_else(|p| p.into_inner());
         Arc::clone(
-            &self
-                .0
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .access_catalog,
+            state
+                .offered_access_catalog
+                .as_ref()
+                .unwrap_or(&state.access_catalog),
         )
     }
 
@@ -209,7 +229,9 @@ impl SharingRegistry {
         let Some(choices) = store.device_access_choices(peer)? else {
             return Ok(Vec::new());
         };
-        let universe = state.access_catalog.universe(class, release_phone, profile);
+        let universe = state
+            .offered_access()
+            .universe(class, release_phone, profile);
         Ok(model::evaluate(&universe, &choices.choices).modules())
     }
 
@@ -252,23 +274,80 @@ impl SharingRegistry {
         Ok(result)
     }
 
+    #[cfg(test)]
     pub(crate) fn catalog(&self, store: &FedStore, declarations: &Declarations) {
+        self.publish_catalog_inputs(Some((store, declarations, None)), None);
+    }
+
+    pub(super) fn install_catalog(
+        &self,
+        store: &FedStore,
+        local: &LocalCatalog,
+        sharing_changed: bool,
+    ) {
+        self.publish_catalog_inputs(
+            sharing_changed.then_some((store, &local.sharing, local.drain_offers.as_ref())),
+            Some(AccessViews::new(local, device_access::catalog_facts(local))),
+        );
+    }
+
+    fn publish_catalog_inputs(
+        &self,
+        sharing: Option<(
+            &FedStore,
+            &Declarations,
+            Option<&crate::subc::CatalogDrainOffers>,
+        )>,
+        access: Option<AccessViews>,
+    ) {
         #[cfg(test)]
-        self.run_work_hook("catalog");
+        if sharing.is_some() {
+            self.run_work_hook("catalog");
+        }
         let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        state.declarations = declarations.shares.clone();
-        state.catalog_modules = Some(declarations.modules.clone());
-        state.declared_modules = declarations.declared.clone();
-        let state = &*state;
-        for (admission, approvals) in state.peers.values() {
-            if let Some(admission) = admission.upgrade() {
-                let (grants, unavailable) = projection(state, approvals);
-                admission.set_named_shares(grants, unavailable);
+        if let Some((_, declarations, offers)) = sharing {
+            state.declarations = declarations.shares.clone();
+            state.catalog_modules = Some(declarations.modules.clone());
+            state.declared_modules = declarations.declared.clone();
+            state.offered_sharing = offers.map(|offers| offers.sharing.clone());
+            state.draining_offer_modules =
+                offers.map_or_else(Arc::default, |offers| Arc::clone(&offers.modules));
+        }
+        let mut access_changed = false;
+        let mut display_changed = false;
+        if let Some(AccessViews { live, offered }) = access {
+            access_changed =
+                state.access_catalog != live || state.offered_access_catalog != offered;
+            display_changed = state.offered_access() != offered.as_deref().unwrap_or(&live);
+            if access_changed {
+                state.access_catalog = live;
+                state.offered_access_catalog = offered;
             }
         }
-        store
-            .management_signals
-            .set_automatic_shares(declarations.automatic_share_display());
+        if sharing.is_some() || access_changed {
+            for (key, (admission, approvals)) in &state.peers {
+                if let Some(admission) = admission.upgrade() {
+                    // A reevaluation must not observe the raw declaration being
+                    // withdrawn before it can recognize that the module is draining.
+                    admission.set_catalog_inputs(
+                        sharing
+                            .is_some()
+                            .then(|| state.named_share_input(approvals)),
+                        access_changed.then(|| state.access_input(*key)),
+                    );
+                }
+            }
+        }
+        if let Some((store, declarations, offers)) = sharing {
+            store.management_signals.set_automatic_shares(
+                offers
+                    .map_or(declarations, |offers| &offers.sharing)
+                    .automatic_share_display(),
+            );
+        }
+        if display_changed {
+            self.notify_device_access_change();
+        }
     }
 
     pub(super) fn register(
@@ -285,8 +364,6 @@ impl SharingRegistry {
         // A re-pair may have replaced every switch. A failed reload must not
         // retain authority from the previous pairing while trust is published.
         let loaded = approvals.as_ref().cloned().unwrap_or_default();
-        let (grants, unavailable) = projection(&state, &loaded);
-        admission.set_named_shares(grants, unavailable);
         match choices.as_ref() {
             Ok(Some(choices)) => {
                 state.device_choices.insert(peer, choices.choices.clone());
@@ -309,7 +386,10 @@ impl SharingRegistry {
                 }
             }
         }
-        admission.set_access_input(state.access_input(peer));
+        admission.set_catalog_inputs(
+            Some(state.named_share_input(&loaded)),
+            Some(state.access_input(peer)),
+        );
         state
             .peers
             .insert(peer, (Arc::downgrade(admission), loaded));
@@ -398,7 +478,7 @@ impl SharingRegistry {
             .0
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .declarations
+            .offered_shares()
             .clone();
         let eligible: Vec<_> = peers
             .filter(|(_, class)| {
@@ -431,15 +511,16 @@ impl SharingRegistry {
         caller_module: &str,
     ) -> Option<Vec<crate::paired_devices_read::PairedShare>> {
         let state = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if !state
-            .catalog_modules
+        let offered_modules = state
+            .offered_sharing
             .as_ref()
-            .is_some_and(|modules| modules.contains(caller_module))
-        {
+            .map(|offers| &offers.modules)
+            .or(state.catalog_modules.as_ref());
+        if !offered_modules.is_some_and(|modules| modules.contains(caller_module)) {
             return None;
         }
         Some(Self::project(
-            &state.declarations,
+            state.offered_shares(),
             approvals,
             class,
             |module, id, share, approved| {
@@ -474,9 +555,36 @@ impl SharingRegistry {
 }
 
 impl RegistryState {
+    fn offered_access(&self) -> &AccessCatalog {
+        self.offered_access_catalog
+            .as_deref()
+            .unwrap_or(&self.access_catalog)
+    }
+
+    fn offered_shares(&self) -> &BTreeMap<(String, String), Share> {
+        self.offered_sharing
+            .as_ref()
+            .map_or(&self.declarations, |offers| &offers.shares)
+    }
+
+    fn named_share_input(&self, approvals: &Approvals) -> NamedShareInput {
+        let (live, unavailable) = projection(self, approvals);
+        let offered = self
+            .offered_sharing
+            .as_ref()
+            .map_or_else(|| live.clone(), |offers| grants(&offers.shares, approvals));
+        NamedShareInput {
+            live,
+            unavailable,
+            offered,
+            draining: Arc::clone(&self.draining_offer_modules),
+        }
+    }
+
     fn access_input(&self, key: PublicKey) -> Option<AccessInput> {
         Some(AccessInput {
             catalog: Arc::clone(&self.access_catalog),
+            offered_catalog: self.offered_access_catalog.clone(),
             choices: self.device_choices.get(&key)?.clone(),
         })
     }
@@ -484,44 +592,100 @@ impl RegistryState {
 
 impl PeerAdmission {
     fn set_access_input(&self, input: Option<AccessInput>) {
-        let mut state = self.lock_state();
-        if !Self::refresh_access_input_locked(&mut state, input) {
-            return;
-        }
-        if let Some(next) =
-            Self::checked_generation_increment(state.capability_generation, "capability_generation")
-        {
-            state.capability_generation = next;
-        } else {
-            Self::close_locked(&mut state, "capability generation exhausted");
-        }
-        drop(state);
-        self.publish_authority_change();
+        self.set_catalog_inputs(None, Some(input));
     }
 
-    /// Publish a peer's grants together with its unavailable modules, under
-    /// one capability generation, so every check that reads one reads the
-    /// other from the same publication.
-    fn set_named_shares(&self, grants: Vec<Grant>, unavailable: BTreeSet<String>) {
-        let mut state = self.lock_state();
-        if state.named_shares == grants && *state.unavailable_modules == unavailable {
-            return;
+    fn replace_access_input_locked(
+        state: &mut PeerAdmissionState,
+        input: Option<AccessInput>,
+    ) -> (bool, bool) {
+        if state.device_access == input {
+            return (false, false);
         }
-        state.named_shares = grants;
-        state.unavailable_modules = Arc::new(unavailable);
-        if let Some(next) =
-            Self::checked_generation_increment(state.capability_generation, "capability_generation")
-        {
-            state.capability_generation = next;
+        let offers_changed = match (&state.device_access, &input) {
+            (Some(old), Some(next)) if old.choices == next.choices => {
+                Self::access_catalog_changed_locked(
+                    state,
+                    old.offered(),
+                    next.offered(),
+                    &next.choices,
+                    Self::release_phone_locked(state),
+                )
+            }
+            _ => true,
+        };
+        (
+            Self::refresh_access_input_locked(state, input),
+            offers_changed,
+        )
+    }
+
+    fn advance_catalog_authority_locked(state: &mut PeerAdmissionState, live: bool, offers: bool) {
+        let live = if live {
+            state.capability_generation.checked_add(1)
         } else {
-            Self::close_locked(&mut state, "capability generation exhausted");
+            Some(state.capability_generation)
+        };
+        let offers = if offers {
+            state.offer_capability_generation.checked_add(1)
+        } else {
+            Some(state.offer_capability_generation)
+        };
+        if let (Some(live), Some(offers)) = (live, offers) {
+            state.capability_generation = live;
+            state.offer_capability_generation = offers;
+        } else {
+            Self::close_locked(state, "capability generation exhausted");
         }
-        drop(state);
-        self.publish_authority_change();
+    }
+
+    fn set_catalog_inputs(
+        &self,
+        shares: Option<NamedShareInput>,
+        access: Option<Option<AccessInput>>,
+    ) {
+        let mut state = self.lock_state();
+        let (mut live_changed, mut offers_changed) = access.map_or((false, false), |input| {
+            Self::replace_access_input_locked(&mut state, input)
+        });
+        let mut drain_changed = false;
+        if let Some(NamedShareInput {
+            live,
+            unavailable,
+            offered,
+            draining,
+        }) = shares
+        {
+            live_changed |= state.named_shares != live || *state.unavailable_modules != unavailable;
+            offers_changed |= state.offered_named_shares != offered;
+            drain_changed = state.draining_offer_modules != draining;
+            state.named_shares = live;
+            state.unavailable_modules = Arc::new(unavailable);
+            state.offered_named_shares = offered;
+            state.draining_offer_modules = draining;
+        }
+        if live_changed || offers_changed || drain_changed {
+            Self::advance_catalog_authority_locked(&mut state, live_changed, offers_changed);
+            drop(state);
+            self.publish_authority_change();
+        }
     }
 
     pub(super) fn sharing_exposure_locked(
         state: &PeerAdmissionState,
+    ) -> (Arc<[ExposeEntry]>, Option<Arc<[ExposeEntry]>>) {
+        Self::sharing_exposure_for(state, &state.named_shares)
+    }
+
+    pub(super) fn offered_sharing_exposure_locked(
+        state: &PeerAdmissionState,
+    ) -> (Arc<[ExposeEntry]>, Option<Arc<[ExposeEntry]>>) {
+        Self::sharing_exposure_for(state, &state.offered_named_shares)
+    }
+
+    fn sharing_exposure_for(
+        state: &PeerAdmissionState,
+        shares: &[Grant],
     ) -> (Arc<[ExposeEntry]>, Option<Arc<[ExposeEntry]>>) {
         let class = state
             .roster_entry
@@ -530,7 +694,7 @@ impl PeerAdmission {
         let added = if device_access::layered(class) {
             Vec::new()
         } else {
-            crate::sharing::exposure(&state.named_shares, class)
+            crate::sharing::exposure(shares, class)
         };
         if added.is_empty() {
             return (
@@ -714,8 +878,7 @@ impl RendezvousRuntime {
             let admission = admission.upgrade();
             let approvals = approvals.clone();
             if let Some(admission) = admission {
-                let (grants, unavailable) = projection(&state, &approvals);
-                admission.set_named_shares(grants, unavailable);
+                admission.set_catalog_inputs(Some(state.named_share_input(&approvals)), None);
             }
         }
         Ok(())

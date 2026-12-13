@@ -167,7 +167,7 @@ pub(crate) struct AutomaticShareDisplay {
     description: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Declarations {
     pub shares: BTreeMap<(String, String), Share>,
     /// Every module this catalog lists unambiguously and verified, declaring or

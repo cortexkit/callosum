@@ -712,6 +712,7 @@ pub(crate) mod fixture {
                 sharing: Default::default(),
                 phone_declarations: Default::default(),
                 operation_metadata: Default::default(),
+                drain_offers: None,
                 generation: 1,
                 modules: vec![LocalModule {
                     module_id: "inventory".into(),

@@ -317,6 +317,187 @@ async fn unread_declaration_is_retryable_but_loaded_empty_declaration_is_not() {
 }
 
 #[tokio::test]
+async fn catalog_restart_samples_refuse_declared_routes_as_retryable() {
+    check_restart_declared_routes(DeviceClass::Phone).await;
+    check_restart_declared_routes(DeviceClass::App).await;
+}
+
+async fn check_restart_declared_routes(class: DeviceClass) {
+    use crate::{
+        subc::tests::{phone_catalog_entry, phone_catalog_script_modules, restart_sample_entries},
+        subscription::test_support::ScriptedRoutes,
+    };
+    use serde_json::json;
+    use subc_protocol::manifest::{Concurrency, OperationDelivery, ProviderRole};
+
+    const MODULE: &str = "sample-reader";
+    const WATCH: &str = "usage.get";
+    let [(first_gen, mut first), (accepting_gen, mut accepting), _, _] = restart_sample_entries();
+    let mut role = phone_catalog_entry("unused")
+        .roles
+        .into_iter()
+        .find(|role| matches!(role, ProviderRole::ManagementSurface { .. }))
+        .unwrap();
+    let ProviderRole::ManagementSurface { concurrency, .. } = &mut role else {
+        unreachable!()
+    };
+    *concurrency = Concurrency::ModuleManaged;
+    for entry in [&mut first, &mut accepting] {
+        entry.roles.push(role.clone());
+        entry
+            .operation_delivery
+            .insert(WATCH.into(), OperationDelivery::Watch);
+    }
+    first.spawn = Some(7);
+    first.effective_declarations_digest = Some("effective".into());
+    let mut filtered = first.clone();
+    filtered.effective_declarations = Some(
+        serde_json::from_value(json!({"fed-test": {"version":1,"phone_operations":[
+            {"surface":"tool", "name":"read", "audience":["phone","app"]},
+            {"surface":"management", "name":WATCH, "audience":["phone","app"]}
+        ]}}))
+        .unwrap(),
+    );
+    let (catalog, server, _, _) = phone_catalog_script_modules(vec![
+        (None, first_gen, vec![first], Duration::ZERO),
+        (Some(MODULE), first_gen, vec![filtered], Duration::ZERO),
+        (None, accepting_gen, vec![accepting], Duration::ZERO),
+    ])
+    .await;
+    let mut harness =
+        Harness::new(&[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1]).await;
+    let mut roster = RosterEntry::local(LocalTrust::Verified, 1);
+    roster.device_class = Some(class);
+    let roster = harness.commit_access_fixture_roster(roster);
+    assert!(harness.admission.publish_roster_entry(roster));
+    let (mut session, events, dispatch, _) =
+        harness.peer_session_with_catalog_and_exposure(None, None, &[], catalog);
+    session.release_build = harness
+        .admission
+        .session_release_build(session.admission_generation);
+    session
+        .release_build
+        .store(class == DeviceClass::Phone, Ordering::Release);
+    let shared = Arc::clone(&session.shared);
+    shared
+        .sharing
+        .register(&harness.store, harness.peer_public, &harness.admission)
+        .unwrap();
+    let routes = ScriptedRoutes::new();
+    session.subscriptions = session_subscription_relay_with_routes(
+        &shared,
+        &session.peer,
+        &session.negotiated,
+        &session.handle,
+        &harness.admission,
+        session.admission_generation,
+        routes.clone(),
+    );
+    let mut last_sent = None;
+    seed_catalog_hub(&shared).await.unwrap();
+    let running = shared
+        .catalog_tx
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .clone();
+    session.send_snapshot(&running, &mut last_sent).await;
+    let (_, body) = catalog_frame(harness.next_peer_catalog_frame().await);
+    let offered = body["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["module_id"] == MODULE)
+        .unwrap();
+    assert_eq!(offered["tools"][0]["name"], "read");
+    assert_eq!(offered["management"]["operations"][0]["name"], WATCH);
+    routes.expect_declaration_fence(
+        harness
+            .admission
+            .authority_snapshot()
+            .declaration_fence(MODULE, CallSurfaceKind::Management, WATCH)
+            .unwrap()
+            .clone(),
+    );
+    session
+        .subscriptions
+        .on_subscribe(1, MODULE.into(), WATCH.into(), b"{}".to_vec())
+        .await;
+    assert_eq!(
+        harness.next_peer_catalog_frame().await.header,
+        FedHeader::Open { id: 1 }
+    );
+
+    seed_catalog_hub(&shared).await.unwrap();
+    let drain = shared
+        .catalog_tx
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .clone();
+    let attempts = session.snapshot_build_attempts.load(Ordering::Relaxed);
+    session.send_snapshot(&drain, &mut last_sent).await;
+    assert_eq!(
+        session.snapshot_build_attempts.load(Ordering::Relaxed),
+        attempts,
+        "raw declaration loss is not a peer catalog change"
+    );
+    assert!(drain.target_pin(MODULE).is_none());
+    session.subscriptions.reevaluate().await;
+    assert_eq!(
+        harness.next_peer_catalog_frame().await.header,
+        FedHeader::End {
+            id: 1,
+            reason: "module_restarted".into()
+        }
+    );
+    assert!(routes.watch(0).unsubscribed());
+    session
+        .subscriptions
+        .on_subscribe(2, MODULE.into(), WATCH.into(), b"{}".to_vec())
+        .await;
+    assert_eq!(
+        harness.next_peer_catalog_frame().await.header,
+        FedHeader::SubscriptionRefused {
+            id: 2,
+            code: "fed_target_unavailable".into()
+        }
+    );
+
+    let task = harness.spawn_production_session(session, events);
+    harness
+        .send_call_to_module(3, MODULE, br#"{"name":"read","arguments":{}}"#.to_vec())
+        .await;
+    let frame = loop {
+        let frame = harness.next_peer_catalog_frame().await;
+        if !matches!(frame.header, FedHeader::Catalog { .. }) {
+            break frame;
+        }
+    };
+    assert!(matches!(
+        frame.header,
+        FedHeader::CallFrame {
+            kind: CallFrameKind::Error,
+            ..
+        }
+    ));
+    let refusal: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(refusal["code"], "fed_not_ready");
+    assert_eq!(dispatch.dispatched_calls(), 0);
+    harness.handle.fence();
+    timeout(Duration::from_secs(30), task)
+        .await
+        .unwrap()
+        .unwrap();
+    server.await.unwrap();
+    harness.cleanup();
+}
+
+#[tokio::test]
 async fn phone_declaration_catalog_is_release_phone_only_and_narrows_live() {
     use crate::subc::{
         ModulePhoneDeclaration, PhoneAudience, PhoneOperation, PhoneOperationSurface,
@@ -525,8 +706,15 @@ fn assert_management_schema(body: &serde_json::Value, class: Option<DeviceClass>
         ])),
         _ => None,
     };
-    assert_eq!(modules.len(), 1 + usize::from(builtin_operations.is_some()), "{class:?}");
-    assert_eq!(modules[0]["module_id"], "quota", "schema omission must not hide the module");
+    assert_eq!(
+        modules.len(),
+        1 + usize::from(builtin_operations.is_some()),
+        "{class:?}"
+    );
+    assert_eq!(
+        modules[0]["module_id"], "quota",
+        "schema omission must not hide the module"
+    );
     let management = &modules[0]["management"];
     assert_eq!(
         management["operations"],

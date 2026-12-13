@@ -1910,7 +1910,7 @@ impl PeerSession {
         local: &LocalCatalog,
         last_sent_catalog: &mut Option<SentCatalog>,
     ) -> bool {
-        let authority = self.link.admission.authority_snapshot();
+        let authority = self.link.admission.offer_snapshot();
         let revision = local
             .outbound_projection_revision
             .unwrap_or(local.generation);
@@ -2115,7 +2115,7 @@ impl PeerSession {
                 && last.suppressed == suppressed
         }) {
             if self
-                .sent_catalog_key(&self.link.admission.authority_snapshot(), revision)
+                .sent_catalog_key(&self.link.admission.offer_snapshot(), revision)
                 .await
                 != catalog_key
             {
@@ -2148,7 +2148,7 @@ impl PeerSession {
         // exposure changes. Rebuild before publishing a body captured under the
         // older authority; its notification may arrive while this task is busy.
         if self
-            .sent_catalog_key(&self.link.admission.authority_snapshot(), revision)
+            .sent_catalog_key(&self.link.admission.offer_snapshot(), revision)
             .await
             != catalog_key
         {
@@ -2163,7 +2163,7 @@ impl PeerSession {
         {
             *last_sent_catalog = Some(sent);
         }
-        self.sent_catalog_key(&self.link.admission.authority_snapshot(), revision)
+        self.sent_catalog_key(&self.link.admission.offer_snapshot(), revision)
             .await
             != catalog_key
     }

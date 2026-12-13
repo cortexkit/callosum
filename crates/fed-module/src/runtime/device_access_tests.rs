@@ -56,6 +56,7 @@ impl Fixture {
             sharing: Default::default(),
             phone_declarations: Default::default(),
             operation_metadata: Default::default(),
+            drain_offers: None,
             modules: vec![LocalModule {
                 module_id: "remote".into(),
                 module_version: "1".into(),

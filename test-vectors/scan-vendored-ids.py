@@ -116,6 +116,8 @@ SYNTHETIC_SCENARIO_IDS = {
     # Cingulate's config-plan-v1 samples (vendored); their README states
     # every module and project name in them is invented.
     "example-module",
+    # Invented module in SUBC's catalog restart samples.
+    "sample-reader",
 }
 
 # Ids known to have been retired. Used ONLY by the self-test, to prove each
@@ -149,6 +151,26 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # The renewal vectors and device name exchanges are copied from cortexkit-cloud,
 # which serves the device-token renewal and device name routes.
 VENDORED_FILES: dict[str, dict[str, str]] = {
+    "test-vectors/catalog-state-v1/catalog-list.running.reply.json": {
+        "sha256": "5d671e615e3b9a41074e4ac65db06b728f317f0318f62ea6cfbdba45a8597f01",
+        "source_repo": "subconscious (cbb95ed5)",
+        "source_path": "vectors/catalog-state-v1/catalog-list.running.reply.json",
+    },
+    "test-vectors/catalog-state-v1/catalog-list.accepting.reply.json": {
+        "sha256": "e26660e4aaf4a76e9d8fd79bd49b11f6a5c285d27e1d03038c2f8278ecedef92",
+        "source_repo": "subconscious (cbb95ed5)",
+        "source_path": "vectors/catalog-state-v1/catalog-list.accepting.reply.json",
+    },
+    "test-vectors/catalog-state-v1/catalog-list.warming.reply.json": {
+        "sha256": "eae3f6cf353846b02d6f024d8ece16222ad0f2d4f4f0e050406548a388f8fec1",
+        "source_repo": "subconscious (cbb95ed5)",
+        "source_path": "vectors/catalog-state-v1/catalog-list.warming.reply.json",
+    },
+    "test-vectors/catalog-state-v1/catalog-list.replaced.reply.json": {
+        "sha256": "0bec9d58690695a324c9e3000d66d0904ebd4181ca5850687abfef17ca7b740b",
+        "source_repo": "subconscious (cbb95ed5)",
+        "source_path": "vectors/catalog-state-v1/catalog-list.replaced.reply.json",
+    },
     "test-vectors/local-caller-outcomes-v1/README.md": {
         "sha256": "143020d423d13e51a33a6b7b022f4e3c13ee1182c5f97351ba0ad46dc4d7e448",
         "source_repo": "callosum (local-caller-outcomes-v1 vectors)",
