@@ -253,6 +253,7 @@ fn prepare(
                 .iter()
                 .map(|d| json!({"name": name(d), "verified": verified(d.public_key)}))
                 .collect();
+            let created = p.add && !state.groups.contains_key(&p.group);
             let group = if p.add {
                 Some(state.groups.entry(p.group.clone()).or_default())
             } else {
@@ -288,7 +289,7 @@ fn prepare(
                     "group does not expose the requested operation"
                 }));
             }
-            edit.reply = json!({"changed": changed, "devices": devices});
+            edit.reply = json!({"changed": changed, "created": created, "devices": devices});
             if p.add && changed && !affected.is_empty() {
                 let group = display_safe(&p.group);
                 let grant = if p.share {

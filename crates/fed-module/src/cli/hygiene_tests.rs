@@ -150,7 +150,10 @@ fn tombstone() -> LocalTombstoneRecord {
 #[test]
 fn expose_edit_prints_the_edit_even_when_no_device_uses_the_group() {
     for (action, expected) in [
-        ("add", "Added tool stub/echo to profile unused."),
+        (
+            "add",
+            "Added tool stub/echo to profile unused.\nNo paired device uses profile unused.",
+        ),
         ("remove", "Removed tool stub/echo from profile unused."),
     ] {
         let mut output = Vec::new();
@@ -164,6 +167,21 @@ fn expose_edit_prints_the_edit_even_when_no_device_uses_the_group() {
         )
         .unwrap();
         assert_eq!(String::from_utf8(output).unwrap().trim_end(), expected);
+    }
+}
+
+#[test]
+fn expose_add_reports_profile_creation_and_device_use() {
+    for (created, devices, expected) in [
+        (true, serde_json::json!([]), "Added tool stub/echo to profile mobile.\nCreated new profile mobile; no paired device uses it yet.\n"),
+        (false, serde_json::json!([]), "Added tool stub/echo to profile mobile.\nNo paired device uses profile mobile.\n"),
+        (true, serde_json::json!([{"name":"Phone","verified":false}]), "Added tool stub/echo to profile mobile.\nPhone verified=false\n"),
+        (false, serde_json::json!([{"name":"Phone","verified":true}]), "Added tool stub/echo to profile mobile.\nPhone verified=true\n"),
+    ] {
+        let mut output = Vec::new();
+        write_expose_edit_result("add", "mobile", "stub", ("tool", "echo"),
+            &serde_json::json!({"changed":true,"created":created,"devices":devices}), &mut output).unwrap();
+        assert_eq!(String::from_utf8(output).unwrap(), expected);
     }
 }
 
@@ -183,14 +201,14 @@ fn expose_share_edits_send_the_operation_and_report_daemon_noops() {
         (
             "add",
             true,
-            "Added share-sheet operation occipital/upload.place to profile mobile.\n",
+            "Added share-sheet operation occipital/upload.place to profile mobile.\nNo paired device uses profile mobile.\n",
         ),
         (
             "remove",
             true,
             "Removed share-sheet operation occipital/upload.place from profile mobile.\n",
         ),
-        ("add", false, "Nothing changed.\n"),
+        ("add", false, "Nothing changed.\nNo paired device uses profile mobile.\n"),
         ("remove", false, "Nothing changed.\n"),
     ] {
         let mut output = Vec::new();

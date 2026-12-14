@@ -272,6 +272,30 @@ async fn trust_management_refuses_non_direct_callers() {
 }
 
 #[tokio::test]
+async fn expose_edit_reports_creation_and_configured_devices() {
+    let f = fixture();
+    for (group, tool, created, device_count) in [
+        ("unused", "read", true, 0),
+        ("unused", "write", false, 0),
+        ("basic", "read", false, 1),
+    ] {
+        let request = json!({"method":EXPOSE_EDIT,"params":{
+            "add":true,"group":group,"module":"notes","tool":tool
+        }});
+        let outcome = call(&f, &request, |_| ready(Ok(()))).await;
+        let HandlerOutcome::Response(body) = outcome else {
+            panic!("expected a response");
+        };
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["created"], created);
+        assert_eq!(reply["devices"].as_array().unwrap().len(), device_count);
+        if device_count == 1 {
+            assert_eq!(reply["devices"][0]["name"], "My device");
+        }
+    }
+}
+
+#[tokio::test]
 async fn trust_management_no_prompt_for_narrowing_or_preparing_an_unpaired_device() {
     let f = fixture();
     f.store

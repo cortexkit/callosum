@@ -396,9 +396,8 @@ fn write_expose_edit_result(
     mut output: impl Write,
 ) -> Result<(), CliError> {
     if reply["changed"].as_bool() == Some(false) {
-        return writeln!(output, "Nothing changed.").map_err(device_store_error);
-    }
-    if action == "add" {
+        writeln!(output, "Nothing changed.")
+    } else if action == "add" {
         writeln!(output, "Added {axis} {module}/{entry} to profile {group}.")
     } else {
         writeln!(
@@ -407,6 +406,20 @@ fn write_expose_edit_result(
         )
     }
     .map_err(device_store_error)?;
+    if action == "add" && reply["devices"].as_array().is_some_and(Vec::is_empty) {
+        if reply["created"].as_bool() == Some(true) {
+            writeln!(
+                output,
+                "Created new profile {group}; no paired device uses it yet."
+            )
+        } else {
+            writeln!(output, "No paired device uses profile {group}.")
+        }
+        .map_err(device_store_error)?;
+    }
+    if reply["changed"].as_bool() == Some(false) {
+        return Ok(());
+    }
     for status in reply["devices"].as_array().into_iter().flatten() {
         if let (Some(name), Some(verified)) =
             (status["name"].as_str(), status["verified"].as_bool())
@@ -558,13 +571,6 @@ pub(crate) fn render_peer_access(reply: &Value) -> Result<String, CliError> {
     for module in modules {
         let id = module["module"].as_str().ok_or_else(invalid)?;
         let display = module["display_name"].as_str().unwrap_or(id);
-        let state = module["state"].as_str().unwrap_or("unknown");
-        let view_only = module["view_only"].as_bool().unwrap_or(false);
-        if view_only {
-            writeln!(output, "{id} ({display}) {state} view-only:").expect("string write");
-        } else {
-            writeln!(output, "{id} ({display}) {state}:").expect("string write");
-        }
         let groups = module["groups"].as_array().ok_or_else(invalid)?;
         let top = module["operations"].as_array().ok_or_else(invalid)?;
         let mut rows = Vec::new();
@@ -574,6 +580,17 @@ pub(crate) fn render_peer_access(reply: &Value) -> Result<String, CliError> {
             }
         }
         rows.extend(top);
+        let state = if !rows.is_empty() && rows.iter().all(|row| row["state"] == "unavailable") {
+            "unavailable"
+        } else {
+            module["state"].as_str().unwrap_or("unknown")
+        };
+        let view_only = module["view_only"].as_bool().unwrap_or(false);
+        if view_only {
+            writeln!(output, "{id} ({display}) {state} view-only:").expect("string write");
+        } else {
+            writeln!(output, "{id} ({display}) {state}:").expect("string write");
+        }
         for operation in rows {
             let name = operation["name"].as_str().ok_or_else(invalid)?;
             let surface = operation["surface"].as_str().ok_or_else(invalid)?;
@@ -2307,6 +2324,28 @@ mod tests {
         both["modules"][1]["operations"][0]["source"] = serde_json::json!("both");
         let text = render_peer_access(&both).unwrap();
         assert!(text.contains("(both)"), "{text}");
+    }
+
+    #[test]
+    fn peer_access_module_state_reflects_unavailable_rows_only() {
+        let mut reply = access_read("0123456789abcdef");
+        reply["modules"] = serde_json::json!([
+            {"module":"all", "display_name":"All", "state":"off", "view_only":true,
+             "groups":[{"operations":[{"name":"one","surface":"tool","state":"unavailable","source":"declared"}]}],
+             "operations":[{"name":"two","surface":"tool","state":"unavailable","source":"declared"}]},
+            {"module":"mixed", "display_name":"Mixed", "state":"off", "groups":[],
+             "operations":[{"name":"one","surface":"tool","state":"unavailable","source":"declared"},
+                           {"name":"two","surface":"tool","state":"off","source":"declared"}]},
+            {"module":"empty", "display_name":"Empty", "state":"off", "groups":[], "operations":[]}
+        ]);
+        let text = render_peer_access(&reply).unwrap();
+        assert!(text.contains("all (All) unavailable view-only:"), "{text}");
+        assert!(text.contains("mixed (Mixed) off:"), "{text}");
+        assert!(text.contains("empty (Empty) off:"), "{text}");
+        assert!(
+            text.contains("0 on, 1 off, 3 unavailable (4 operations in 3 modules)"),
+            "{text}"
+        );
     }
 
     struct AccessOps {
