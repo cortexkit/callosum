@@ -409,7 +409,25 @@ async fn settled_call(
 ) -> EffectRef {
     let route = route_open(consumer, &fixture.module_id, corr, READ_TIMEOUT).await;
     fixture.peer.script_call(answer());
-    let terminal = tool_call(consumer, route, corr + 1, "write", READ_TIMEOUT).await;
+    // After a restart that keeps the store, the peer's saved catalog is
+    // re-exported before the new session is installed, so the module is
+    // visible while calls to it still answer `fed_peer_away`. That refusal
+    // comes before admission (no effect id, no send-log row), so asking again
+    // until the session is installed changes nothing the test checks.
+    let ready_by = Instant::now() + SETUP_TIMEOUT;
+    let mut attempt = corr + 1;
+    let terminal = loop {
+        let terminal = tool_call(consumer, route, attempt, "write", READ_TIMEOUT).await;
+        if terminal.header.ty == FrameType::Error
+            && error_code(&terminal) == "fed_peer_away"
+            && Instant::now() < ready_by
+        {
+            attempt += 10_000;
+            tokio::time::sleep(T).await;
+            continue;
+        }
+        break terminal;
+    };
     assert_eq!(
         terminal.header.ty,
         FrameType::Response,
