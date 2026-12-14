@@ -42,14 +42,19 @@ impl membership::HubMembersSource for Members {
     }
 }
 
-fn configure_carrier(fixture: &mut Fixture, peer_key: [u8; 32], members: Arc<Members>) -> String {
+fn configure_carrier(
+    fixture: &mut Fixture,
+    paired: &str,
+    peer_key: [u8; 32],
+    members: Arc<Members>,
+) -> String {
     let path = fixture._dir.join("store.db");
     let store = &fixture.carrier.store;
     let mut secret = [0x21; 65];
     secret[0] = 1;
     let local = Arc::new(DeviceKeypair::from_secret_bytes(&secret).unwrap());
     store.record_public_key(local.public(), None).unwrap();
-    let peers = [(OTHER, 2), (KEYLESS, 3)].map(|(id, byte)| {
+    let peers = [(paired, 2), (KEYLESS, 3)].map(|(id, byte)| {
         let peer = PublicKey::try_from_bytes([byte; 32]).unwrap();
         let machine = MachineId::parse(id).unwrap();
         rdv_cli_begin_pairing_ceremony_for_machine(&path, peer, i64::MAX as u64, Some(&machine))
@@ -59,7 +64,7 @@ fn configure_carrier(fixture: &mut Fixture, peer_key: [u8; 32], members: Arc<Mem
                 .unwrap(),
             RdvPairingConfirmationOutcome::Granted
         );
-        if id == OTHER {
+        if id == paired {
             let key_record = KeyRecord::new([(
                 FLEET_RECORD_KIND.into(),
                 VersionedKey::new(hex::encode(peer_key), 1),
@@ -312,12 +317,13 @@ fn assert_target(case: &Value, index: usize, machine: &str, state: &str, reason:
     );
 }
 
-async fn fleet_record_status_samples() -> Value {
+async fn fleet_record_status_samples(with_publications: bool) -> Value {
     let mut fixture = Fixture::new();
     let members = Arc::new(Members::default());
     let peer = SigningKey::from_bytes(&[33; 32]);
     let peer_key = peer.verifying_key().to_bytes();
-    let spki = configure_carrier(&mut fixture, peer_key, members.clone());
+    let spki = configure_carrier(&mut fixture, OTHER, peer_key, members.clone());
+    Arc::get_mut(&mut fixture.carrier).unwrap().report_time = || RESULT_TIME;
     let device = p256::ecdsa::SigningKey::from_slice(&[42; 32]).unwrap();
     let unknown_signer = p256::ecdsa::SigningKey::from_slice(&[43; 32]).unwrap();
     let point = device.verifying_key().to_encoded_point(false);
@@ -559,6 +565,76 @@ async fn fleet_record_status_samples() -> Value {
     assert_target(&revoke, 0, SELF, "queued", None);
     cases.push(revoke);
 
+    if with_publications {
+        let signer = MemorySigner(SigningKey::from_bytes(&[40; 32]));
+        install_self_key(carrier, &signer.0);
+        publish_queued(&fixture, &signer, &delivered, "answer").await;
+        let published = cingulate
+            .status_case("local_applied_revision_1", &delivered)
+            .await;
+        assert_published(&published, "applied", 1, None);
+        cases.push(published);
+
+        let update = json!({"method": REPORT, "params": {
+            "record_id": grant_id, "record_digest": delivered_digest, "seq": 2,
+            "state": "refused", "reason": "policy_denied",
+        }});
+        assert_eq!(
+            guard.reply(&update, FrameType::Response).await["queued"],
+            true
+        );
+        publish_queued(&fixture, &signer, &delivered, "answer").await;
+        let published = cingulate
+            .status_case("local_refused_replaces_applied", &delivered)
+            .await;
+        assert_published(&published, "refused", 2, Some("policy_denied"));
+        cases.push(published);
+
+        publish_queued(&fixture, &signer, &queued_revoke, "revoke").await;
+        let pending = cingulate
+            .status_case("local_revoke_pending_after_publication", &queued_revoke)
+            .await;
+        assert_target(&pending, 0, SELF, "pending", None);
+        cases.push(pending);
+        let lookup = lookup(&queued_revoke);
+        let id = lookup["id"].as_str().unwrap();
+        let digest = lookup["digest"].as_str().unwrap();
+        timeout(HANG_GUARD, async {
+            loop {
+                changes.borrow_and_update();
+                if carrier
+                    .store
+                    .fleet_record_for_report(FLEET, id, digest, ISSUER, &guard_token)
+                    .unwrap()
+                    .is_some()
+                {
+                    break;
+                }
+                changes.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("published revoke was not delivered");
+        let report = json!({"method": REPORT, "params": {
+            "record_id": id, "record_digest": digest, "seq": 1, "state": "removed",
+        }});
+        assert_eq!(
+            guard.reply(&report, FrameType::Response).await["queued"],
+            true
+        );
+        let queued = cingulate
+            .status_case("local_revoke_answer_queued", &queued_revoke)
+            .await;
+        assert_target(&queued, 0, SELF, "queued", None);
+        cases.push(queued);
+        publish_queued(&fixture, &signer, &queued_revoke, "answer").await;
+        let published = cingulate
+            .status_case("local_revoke_removed_revision_1", &queued_revoke)
+            .await;
+        assert_published(&published, "removed", 1, None);
+        cases.push(published);
+    }
+
     // Keep the full oversized request, using distinct otherwise valid IDs.
     let oversized = (1..=65)
         .map(|id| json!({"id":format!("{id:032x}"),"digest":unknown_lookup["digest"]}))
@@ -611,22 +687,181 @@ async fn fleet_record_status_samples() -> Value {
     guard.module.shutdown().await;
     stop.cancel();
     timeout(HANG_GUARD, task).await.unwrap().unwrap();
-    json!({"version":"fleet-record-status-v1","cases":cases,"watch":{
+    let version = if with_publications {
+        "fleet-record-status-v1.1"
+    } else {
+        "fleet-record-status-v1"
+    };
+    json!({"version":version,"cases":cases,"watch":{
         "caller":direct.caller,"request":watch_request,"notices":[initial,changed],
     }})
 }
 
 #[tokio::test]
 async fn fleet_record_status_vectors_match_production() {
-    let samples = fleet_record_status_samples().await;
+    check_samples(false, "FLEET_RECORD_STATUS_VECTOR_OUTPUT").await;
+}
+
+#[tokio::test]
+async fn fleet_carrier_status_vectors_v1_1_match_production() {
+    check_samples(true, "FLEET_RECORD_STATUS_V1_1_VECTOR_OUTPUT").await;
+}
+
+async fn check_samples(with_publications: bool, output_env: &str) {
+    let samples = fleet_record_status_samples(with_publications).await;
     let bytes = format!("{}\n", serde_json::to_string_pretty(&samples).unwrap());
-    if let Some(output) = std::env::var_os("FLEET_RECORD_STATUS_VECTOR_OUTPUT") {
+    if let Some(output) = std::env::var_os(output_env) {
         let directory = PathBuf::from(output);
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(directory.join("cases.json"), &bytes).unwrap();
     } else {
         let published = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/fleet-record-status-v1/cases.json");
+            .join("../../test-vectors")
+            .join(samples["version"].as_str().unwrap())
+            .join("cases.json");
         assert_eq!(std::fs::read(published).unwrap(), bytes.as_bytes());
     }
+}
+
+fn assert_published(case: &Value, state: &str, revision: u64, reason: Option<&str>) {
+    assert_target(case, 0, SELF, state, reason);
+    let target = &case["reply"]["records"][0]["targets"][0];
+    assert_eq!(target["revision"], revision);
+    assert_eq!(target["result_at_ms"], RESULT_TIME);
+}
+
+async fn publish_queued(fixture: &Fixture, signer: &MemorySigner, record: &Record, kind: &str) {
+    let carrier = &fixture.carrier;
+    let id = Meta::from_record(record).unwrap().id;
+    let pending = carrier
+        .store
+        .fleet_publications(FLEET)
+        .unwrap()
+        .into_iter()
+        .find(|pending| pending.kind == kind && pending.id == id)
+        .unwrap();
+    carrier
+        .publish_one(
+            &carrier.active().unwrap(),
+            fixture.bucket.as_ref(),
+            signer,
+            &pending,
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn fleet_carrier_guard_report_publishes_to_the_result_slot_seen_by_a_second_carrier() {
+    let mut writer = Fixture::new();
+    let signer = Arc::new(MemorySigner(SigningKey::from_bytes(&[40; 32])));
+    install_self_key(&writer.carrier, &signer.0);
+    {
+        let carrier = Arc::get_mut(&mut writer.carrier).unwrap();
+        carrier.signer = Some(signer.clone());
+        carrier.report_time = || RESULT_TIME;
+    }
+    let mut reader = Fixture::new();
+    configure_carrier(
+        &mut reader,
+        SELF,
+        signer.0.verifying_key().to_bytes(),
+        Arc::new(Members::default()),
+    );
+    {
+        let carrier = Arc::get_mut(&mut reader.carrier).unwrap();
+        carrier.machine = OTHER.into();
+        carrier.bucket = Some(writer.bucket.clone());
+    }
+    let device = p256::ecdsa::SigningKey::from_slice(&[42; 32]).unwrap();
+    let point = device.verifying_key().to_encoded_point(false);
+    writer
+        .carrier
+        .store
+        .local_approval_key_register(
+            None,
+            ApprovalKey::parse(point.as_bytes()).unwrap(),
+            || TIME - 1,
+            || true,
+        )
+        .unwrap()
+        .unwrap();
+    let record = grant(21, &[SELF, OTHER], ISSUER);
+    stage_record(&writer, &record, &device);
+    let stop = CancellationToken::new();
+    let write_task = tokio::spawn(writer.carrier.clone().run(stop.clone()));
+    let read_task = tokio::spawn(reader.carrier.clone().run(stop.clone()));
+    let mut guard = Client::new(&writer, "reserved:test-guard").await;
+    let mut status = Client::new(&reader, "reserved:cingulate").await;
+    let lookup = lookup(&record);
+    let id = lookup["id"].as_str().unwrap();
+    let digest = lookup["digest"].as_str().unwrap();
+    let guard_token = writer.guards.borrow()[ISSUER].token();
+    let mut changed = writer.carrier.changed.subscribe();
+    timeout(HANG_GUARD, async {
+        loop {
+            changed.borrow_and_update();
+            if writer
+                .carrier
+                .store
+                .fleet_record_for_report(FLEET, id, digest, ISSUER, &guard_token)
+                .unwrap()
+                .is_some()
+            {
+                break;
+            }
+            changed.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("writer did not deliver the grant");
+    let report = json!({"method": REPORT, "params": {
+        "record_id": id, "record_digest": digest, "seq": 1, "state": "applied",
+    }});
+    assert_eq!(
+        guard.reply(&report, FrameType::Response).await["queued"],
+        true
+    );
+    let mut changed = reader.carrier.changed.subscribe();
+    let case = timeout(HANG_GUARD, async {
+        loop {
+            changed.borrow_and_update();
+            let case = status.status_case("paired_answer", &record).await;
+            if case["reply"]["records"][0]["targets"][0]["state"] == "applied" {
+                break case;
+            }
+            changed.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("reader did not verify the writer's signed slot");
+    assert_published(&case, "applied", 1, None);
+    let slot = records::result_key(id, SELF).unwrap();
+    let entry = writer
+        .bucket
+        .get(FLEET, Bucket::Results, &slot)
+        .await
+        .unwrap()
+        .unwrap();
+    let bytes = entry.bytes.unwrap();
+    let keys = reader.carrier.book().unwrap();
+    let verified = records::result::verify(
+        &bytes,
+        &records::result::ResultContext {
+            fleet_id: FLEET,
+            machine_id: SELF,
+            expected_guard: ISSUER,
+            record_id: id,
+            record_digest: digest,
+            now_ms: RESULT_TIME,
+            keys: &keys,
+        },
+    )
+    .unwrap();
+    assert_eq!(verified.state, State::Applied);
+    guard.module.shutdown().await;
+    status.module.shutdown().await;
+    stop.cancel();
+    write_task.await.unwrap();
+    read_task.await.unwrap();
 }

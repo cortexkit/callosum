@@ -21,6 +21,8 @@ use tokio::sync::{broadcast, mpsc};
 
 #[path = "membership_tests.rs"]
 mod membership_tests;
+#[path = "publish_tests.rs"]
+mod publish_tests;
 #[path = "status_vectors_tests.rs"]
 mod status_vectors_tests;
 
@@ -388,11 +390,15 @@ impl Fixture {
         let carrier = Arc::new(FleetCarrier {
             store,
             machine: SELF.into(),
+            report_time: fed_core::time::now_ms,
             runtime: None,
             guards: receiver,
             caller: Arc::new(FakeGuard(sender)),
             identity: Arc::new(FakeIdentity),
             bucket: Some(bucket.clone()),
+            signer: None,
+            hub: None,
+            identity_read: tokio::sync::Mutex::new(()),
             membership: membership::Membership::new(Arc::new(NoHubMembers), watch::channel(None).1),
             fence: Mutex::default(),
             keybook: Mutex::default(),
@@ -400,7 +406,6 @@ impl Fixture {
             delivering: Mutex::default(),
             changed: watch::Sender::new(0),
             cut_requested: watch::Sender::new(0),
-            refresh_requested: tokio::sync::Notify::new(),
             dropped: std::sync::atomic::AtomicU64::new(0),
         });
         carrier.set_fleet(Ok(Some(FLEET.into())));
@@ -464,17 +469,27 @@ impl membership::HubMembersSource for NoHubMembers {
 }
 
 struct MemorySigner(SigningKey);
+
+fn install_self_key(carrier: &FleetCarrier, key: &SigningKey) {
+    carrier.keybook.lock().unwrap().build(
+        &carrier.machine,
+        vec![],
+        Some(key.verifying_key().to_bytes()),
+        None,
+    );
+}
 #[async_trait::async_trait]
 impl FleetSigner for MemorySigner {
-    async fn sign(&self, record: &[u8]) -> Result<FleetSignature, String> {
+    async fn sign(&self, record: &[u8]) -> Result<FleetSignature, SignError> {
         let signer = Signer::Computer {
             box_id: SELF.into(),
         };
-        let input = match Record::decode(record).map_err(|error| error.to_string())? {
-            parsed @ Record::Revoke(_) => records::signing_input(&parsed, &signer),
-            Record::Result(_) => record.to_vec(),
-            _ => return Err("not a computer-signed record".into()),
-        };
+        let input =
+            match Record::decode(record).map_err(|error| SignError::Refused(error.to_string()))? {
+                parsed @ Record::Revoke(_) => records::signing_input(&parsed, &signer),
+                Record::Result(_) => record.to_vec(),
+                _ => return Err(SignError::Refused("not a computer-signed record".into())),
+            };
         Ok(FleetSignature {
             signer,
             signature: self.0.sign(&input).to_bytes().to_vec(),
@@ -486,6 +501,8 @@ type BucketKey = (String, Bucket, String);
 struct MemoryBucket {
     entries: Mutex<BTreeMap<BucketKey, BucketEntry>>,
     updates: broadcast::Sender<(BucketKey, BucketEntry)>,
+    down: std::sync::atomic::AtomicBool,
+    race: Mutex<Option<Vec<u8>>>,
 }
 
 impl MemoryBucket {
@@ -493,6 +510,8 @@ impl MemoryBucket {
         Self {
             entries: Mutex::default(),
             updates: broadcast::channel(32).0,
+            down: std::sync::atomic::AtomicBool::new(false),
+            race: Mutex::default(),
         }
     }
 
@@ -503,14 +522,16 @@ impl MemoryBucket {
         key: &str,
         bytes: Vec<u8>,
         expected: Option<u64>,
-    ) -> Result<(), String> {
+    ) -> Result<(), BucketWriteError> {
         let key = (fleet.into(), bucket, key.into());
         let mut entries = self.entries.lock().unwrap();
         match (expected, entries.get(&key)) {
             (None, Some(old)) if old.bytes.as_ref() == Some(&bytes) => return Ok(()),
+            (None, Some(old)) if old.bytes.is_none() => {}
+            (None, Some(_)) => return Err(BucketWriteError::DifferentBytes),
             (None, None) => {}
             (Some(expected), old) if expected == old.map_or(0, |row| row.revision) => {}
-            _ => return Err("revision conflict".into()),
+            _ => return Err(BucketWriteError::Race),
         }
         let revision = entries
             .values()
@@ -537,6 +558,9 @@ impl FleetBucket for MemoryBucket {
         bucket: Bucket,
         key: &str,
     ) -> Result<Option<BucketEntry>, String> {
+        if self.down.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("hub unavailable".into());
+        }
         Ok(self
             .entries
             .lock()
@@ -550,8 +574,17 @@ impl FleetBucket for MemoryBucket {
         bucket: Bucket,
         key: &str,
         bytes: Vec<u8>,
-    ) -> Result<(), String> {
+    ) -> Result<(), BucketWriteError> {
         self.write(fleet, bucket, key, bytes, None)
+    }
+    async fn create(
+        &self,
+        fleet: &str,
+        bucket: Bucket,
+        key: &str,
+        bytes: Vec<u8>,
+    ) -> Result<(), BucketWriteError> {
+        self.write(fleet, bucket, key, bytes, Some(0))
     }
     async fn update(
         &self,
@@ -560,10 +593,16 @@ impl FleetBucket for MemoryBucket {
         key: &str,
         bytes: Vec<u8>,
         expected: u64,
-    ) -> Result<(), String> {
+    ) -> Result<(), BucketWriteError> {
+        if let Some(winner) = self.race.lock().unwrap().take() {
+            self.write(fleet, bucket, key, winner, Some(expected))?;
+        }
         self.write(fleet, bucket, key, bytes, Some(expected))
     }
     async fn watch(&self, fleet: &str, bucket: Bucket, prefix: &str) -> Result<BucketCut, String> {
+        if self.down.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("hub unavailable".into());
+        }
         let all = self.entries.lock().unwrap();
         let entries = all
             .iter()

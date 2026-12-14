@@ -2314,7 +2314,7 @@ mod send_log;
 use send_log::*;
 
 mod fleet_carrier;
-pub(crate) use fleet_carrier::{FleetReportWrite, SeenFleetContainer};
+pub(crate) use fleet_carrier::{FleetPublication, FleetReportWrite, SeenFleetContainer};
 mod trust;
 #[cfg(test)]
 pub(crate) use trust::arm_pairing_before_commit_fault;

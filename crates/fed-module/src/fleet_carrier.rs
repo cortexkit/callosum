@@ -1,10 +1,12 @@
 //! Local carriage of signed fleet records. Only guards decide permission effects.
 
 mod delivery;
+mod hub;
 mod keybook;
 mod management;
 mod membership;
 mod protocol;
+mod publish;
 mod status;
 
 use std::{
@@ -116,6 +118,23 @@ pub struct BucketCut {
     pub changes: BoxStream<'static, Result<BucketEntry, String>>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum BucketWriteError {
+    Unavailable(String),
+    Race,
+    DifferentBytes,
+}
+
+impl std::fmt::Display for BucketWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(reason) => write!(f, "hub unavailable: {reason}"),
+            Self::Race => f.write_str("the slot revision changed"),
+            Self::DifferentBytes => f.write_str("the key already holds different bytes"),
+        }
+    }
+}
+
 #[async_trait::async_trait]
 pub trait FleetBucket: Send + Sync {
     async fn get(
@@ -130,7 +149,14 @@ pub trait FleetBucket: Send + Sync {
         bucket: Bucket,
         key: &str,
         bytes: Vec<u8>,
-    ) -> Result<(), String>;
+    ) -> Result<(), BucketWriteError>;
+    async fn create(
+        &self,
+        fleet: &str,
+        bucket: Bucket,
+        key: &str,
+        bytes: Vec<u8>,
+    ) -> Result<(), BucketWriteError>;
     async fn update(
         &self,
         fleet: &str,
@@ -138,7 +164,7 @@ pub trait FleetBucket: Send + Sync {
         key: &str,
         bytes: Vec<u8>,
         expected_revision: u64,
-    ) -> Result<(), String>;
+    ) -> Result<(), BucketWriteError>;
     /// The initial entries and stream start at the same cut, without a gap.
     async fn watch(&self, fleet: &str, bucket: Bucket, prefix: &str) -> Result<BucketCut, String>;
 }
@@ -148,9 +174,15 @@ pub struct FleetSignature {
     pub signature: Vec<u8>,
 }
 
+#[derive(Debug)]
+pub enum SignError {
+    Transient(String),
+    Refused(String),
+}
+
 #[async_trait::async_trait]
 pub trait FleetSigner: Send + Sync {
-    async fn sign(&self, canonical_record: &[u8]) -> Result<FleetSignature, String>;
+    async fn sign(&self, canonical_record: &[u8]) -> Result<FleetSignature, SignError>;
 }
 
 #[async_trait::async_trait]
@@ -227,24 +259,27 @@ struct Fence {
 pub struct FleetCarrier {
     store: Arc<FedStore>,
     machine: String,
+    report_time: fn() -> u64,
     runtime: Option<Arc<RendezvousRuntime>>,
     guards: watch::Receiver<Guards>,
     caller: Arc<dyn GuardCaller>,
     identity: Arc<dyn FleetIdentity>,
     membership: membership::Membership,
     bucket: Option<Arc<dyn FleetBucket>>,
+    hub: Option<Arc<hub::FleetHub>>,
+    signer: Option<Arc<dyn FleetSigner>>,
+    identity_read: tokio::sync::Mutex<()>,
     fence: Mutex<Fence>,
     keybook: Mutex<keybook::ComputerHistory>,
     results: Mutex<status::Results>,
     delivering: Mutex<Option<delivery::InFlight>>,
     changed: watch::Sender<u64>,
     cut_requested: watch::Sender<u64>,
-    refresh_requested: tokio::sync::Notify,
     dropped: std::sync::atomic::AtomicU64,
 }
 
 impl FleetCarrier {
-    pub fn disconnected(
+    pub fn connected(
         store: Arc<FedStore>,
         machine: String,
         runtime: Arc<RendezvousRuntime>,
@@ -252,29 +287,31 @@ impl FleetCarrier {
         dispatch: Arc<ConsumerDispatchShared>,
         entorhinal_catalog: watch::Receiver<Option<Value>>,
     ) -> Arc<Self> {
+        let hub = dispatch
+            .bus_consumer()
+            .map(hub::FleetHub::new)
+            .map(Arc::new);
         Arc::new(Self {
             store,
             machine,
+            report_time: fed_core::time::now_ms,
             runtime: Some(runtime),
             guards,
             caller: dispatch.clone(),
             identity: dispatch.clone(),
+            signer: Some(dispatch.clone()),
             membership: membership::Membership::new(dispatch, entorhinal_catalog),
-            bucket: None,
+            bucket: hub.clone().map(|hub| hub as Arc<dyn FleetBucket>),
+            hub,
+            identity_read: tokio::sync::Mutex::new(()),
             fence: Mutex::default(),
             keybook: Mutex::default(),
             results: Mutex::default(),
             delivering: Mutex::default(),
             changed: watch::Sender::new(0),
             cut_requested: watch::Sender::new(0),
-            refresh_requested: tokio::sync::Notify::new(),
             dropped: std::sync::atomic::AtomicU64::new(0),
         })
-    }
-
-    /// Called by the transport once the authenticated hub reconnects.
-    pub fn hub_reconnected(&self) {
-        self.refresh_requested.notify_one();
     }
 
     pub fn dropped_containers(&self) -> u64 {

@@ -276,7 +276,7 @@ impl FleetCarrier {
             reason,
             superseded_by,
             revision: 0,
-            at_ms: fed_core::time::now_ms(),
+            at_ms: (self.report_time)(),
         };
         let answer_bytes = Record::Result(answer.clone())
             .canonical_bytes()

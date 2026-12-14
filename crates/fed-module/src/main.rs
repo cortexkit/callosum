@@ -1234,7 +1234,7 @@ async fn run_module(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::clone(&rendezvous_runtime));
     if let Some(machine_id) = handle.machine_id() {
-        let carrier = fleet_carrier::FleetCarrier::disconnected(
+        let carrier = fleet_carrier::FleetCarrier::connected(
             store.clone(),
             machine_id.as_str().into(),
             rendezvous_runtime.clone(),

@@ -2648,10 +2648,12 @@ source_files!(
     production: [
         "fleet_carrier.rs",
         "fleet_carrier/delivery.rs",
+        "fleet_carrier/hub.rs",
         "fleet_carrier/keybook.rs",
         "fleet_carrier/management.rs",
         "fleet_carrier/membership.rs",
         "fleet_carrier/protocol.rs",
+        "fleet_carrier/publish.rs",
         "fleet_carrier/status.rs",
         "runtime/admission.rs",
         "runtime/audit_retention.rs",
@@ -2697,6 +2699,7 @@ source_files!(
     tests: [
         "fleet_carrier/membership_tests.rs",
         "fleet_carrier/status_vectors_tests.rs",
+        "fleet_carrier/publish_tests.rs",
         "fleet_carrier/tests.rs",
         "runtime/remote_pair/tests.rs",
         "runtime/remote_pair/approval_key_tests.rs",

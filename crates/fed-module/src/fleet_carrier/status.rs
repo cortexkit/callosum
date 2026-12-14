@@ -261,7 +261,7 @@ impl FleetCarrier {
                     } else if let Record::Result(answer) =
                         Record::decode(&answer.answer).map_err(Error::backend)?
                     {
-                        answer_row(&answer, false)
+                        answer_row(&answer)
                     } else {
                         json!({"machine_id":machine,"state":"pending"})
                     }
@@ -292,7 +292,7 @@ impl FleetCarrier {
                 };
                 json!({"machine_id":machine,"state":"unverifiable","reason":reason})
             } else if let Some(answer) = verified.get(&machine) {
-                answer_row(answer, true)
+                answer_row(answer)
             } else {
                 json!({"machine_id":machine,"state":"unconfirmed"})
             };
@@ -308,17 +308,14 @@ fn unknown(lookup: &Lookup) -> Value {
     json!({"id":lookup.id,"digest":lookup.digest,"known":false})
 }
 
-fn answer_row(answer: &ResultRecord, signed_revision: bool) -> Value {
-    let mut row =
-        json!({"machine_id":answer.machine_id,"state":answer.state,"result_at_ms":answer.at_ms});
+fn answer_row(answer: &ResultRecord) -> Value {
+    let mut row = json!({"machine_id":answer.machine_id,"state":answer.state,
+        "result_at_ms":answer.at_ms,"revision":answer.revision});
     if let Some(reason) = &answer.reason {
         row["reason"] = json!(reason);
     }
     if let Some(id) = &answer.superseded_by {
         row["superseded_by"] = json!(id);
-    }
-    if signed_revision {
-        row["revision"] = json!(answer.revision);
     }
     row
 }

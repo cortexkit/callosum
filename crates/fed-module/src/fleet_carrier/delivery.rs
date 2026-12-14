@@ -32,6 +32,9 @@ impl FleetCarrier {
                     self.refresh_identity(),
                     self.drive_records(),
                     self.drive_results(),
+                    self.drive_hub(),
+                    self.drive_outbox(),
+                    self.drive_republish(),
                     self.track_keys(),
                     self.membership.run(),
                 );
@@ -40,23 +43,25 @@ impl FleetCarrier {
         if let Some(lease) = self.active() {
             lease.cancelled.cancel();
         }
+        if let Some(hub) = &self.hub {
+            hub.close();
+        }
     }
 
     async fn refresh_identity(self: &Arc<Self>) {
         let mut hourly = tokio::time::interval(FLEET_REFRESH);
         hourly.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            let reconnect = tokio::select! {
-                _ = hourly.tick() => false,
-                () = self.refresh_requested.notified() => true,
-            };
-            let current = self.identity.current().await;
-            let carrier = self.clone();
-            let _ = run_blocking("fleet identity fence", move || carrier.set_fleet(current)).await;
-            if reconnect {
-                self.recut();
-            }
+            hourly.tick().await;
+            self.refresh_fleet().await;
         }
+    }
+
+    pub(super) async fn refresh_fleet(self: &Arc<Self>) {
+        let _read = self.identity_read.lock().await;
+        let current = self.identity.current().await;
+        let carrier = self.clone();
+        let _ = run_blocking("fleet identity fence", move || carrier.set_fleet(current)).await;
     }
 
     pub(super) fn set_fleet(&self, current: Result<Option<String>, String>) {
@@ -222,11 +227,20 @@ impl FleetCarrier {
         let mut sent = BTreeSet::new();
         let mut attempts = BTreeMap::<String, Instant>::new();
         let mut changed = self.changed.subscribe();
+        for entry in initial.iter() {
+            self.republish_deleted(lease, guards, entry).await?;
+        }
         loop {
             changed.borrow_and_update();
             // An error queued behind the initial snapshot invalidates its barrier.
             while let Some(next) = futures_util::FutureExt::now_or_never(changes.next()) {
-                apply_update(&mut inventory, next.ok_or("fleet records watch ended")??);
+                self.apply_update(
+                    lease,
+                    guards,
+                    &mut inventory,
+                    next.ok_or("fleet records watch ended")??,
+                )
+                .await?;
             }
             let sweep = {
                 let carrier = self.clone();
@@ -275,7 +289,13 @@ impl FleetCarrier {
             // A watch can end while the guard is handling a delivery. Check
             // it again before announcing that this cut is safe to act on.
             if let Some(next) = futures_util::FutureExt::now_or_never(changes.next()) {
-                apply_update(&mut inventory, next.ok_or("fleet records watch ended")??);
+                self.apply_update(
+                    lease,
+                    guards,
+                    &mut inventory,
+                    next.ok_or("fleet records watch ended")??,
+                )
+                .await?;
                 continue;
             }
             if !sweep.held_revoke {
@@ -289,6 +309,10 @@ impl FleetCarrier {
                     if lease.cancelled.is_cancelled() {
                         return Ok(());
                     }
+                    // A watch can wait silently for a lost bucket to return.
+                    // Require a live read before telling a guard its records are caught up.
+                    let bucket = self.bucket.as_ref().ok_or("hub unavailable")?;
+                    bucket.get(&lease.id, Bucket::Records, "revoke").await?;
                     if self
                         .caller
                         .call(guard, "fleet.records_caught_up", json!({"through":through}))
@@ -302,11 +326,26 @@ impl FleetCarrier {
             let retry_at = Instant::now() + sweep.next_check;
             tokio::select! {
                 biased;
-                next = changes.next() => apply_update(&mut inventory, next.ok_or("fleet records watch ended")??),
+                next = changes.next() => self.apply_update(lease, guards, &mut inventory, next.ok_or("fleet records watch ended")??).await?,
                 _ = changed.changed() => {},
                 () = tokio::time::sleep_until(retry_at) => {},
             }
         }
+    }
+
+    async fn apply_update(
+        self: &Arc<Self>,
+        lease: &FleetLease,
+        guards: &Guards,
+        inventory: &mut BTreeMap<String, BucketEntry>,
+        entry: BucketEntry,
+    ) -> Result<(), String> {
+        if entry.bytes.is_none() {
+            self.republish_deleted(lease, guards, &entry).await?;
+        } else {
+            inventory.insert(entry.key.clone(), entry);
+        }
+        Ok(())
     }
 
     fn begin_delivery(&self, lease: &FleetLease, delivery: &Delivery) -> Receipt<'_> {
@@ -528,10 +567,6 @@ impl FleetCarrier {
         }
         Ok(())
     }
-}
-
-fn apply_update(inventory: &mut BTreeMap<String, BucketEntry>, entry: BucketEntry) {
-    inventory.insert(entry.key.clone(), entry);
 }
 
 #[derive(Default)]

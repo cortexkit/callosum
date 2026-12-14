@@ -22,6 +22,18 @@ pub(crate) struct FleetAnswer {
     pub queued: bool,
 }
 
+#[derive(Clone)]
+pub(crate) struct FleetPublication {
+    pub kind: String,
+    pub id: String,
+    pub digest: String,
+    pub issuer: String,
+    pub value: Vec<u8>,
+    pub floor: u64,
+    pub seq: Option<Vec<u8>>,
+    pub incarnation: Option<String>,
+}
+
 impl FedStore {
     pub(crate) fn fleet_seen(
         &self,
@@ -104,7 +116,7 @@ impl FedStore {
         self.store.with_conn(|conn| {
             conn.query_row(
                 "SELECT record, outcome FROM fleet_containers_seen
-                 WHERE fleet_id = ?1 AND record_id = ?2 AND record_digest = ?3 AND (delivered_at_ms IS NOT NULL OR outcome IN ('deliver', 'signer_unknown', 'issued_in_future', 'not_addressed'))
+                 WHERE fleet_id = ?1 AND record_id = ?2 AND record_digest = ?3 AND (delivered_at_ms IS NOT NULL OR outcome IN ('deliver', 'signer_unknown', 'issued_in_future', 'not_addressed', 'published_local'))
                  ORDER BY (delivered_at_ms IS NOT NULL) DESC, (outcome = 'deliver') DESC, container_hash LIMIT 1",
                 rusqlite::params![fleet, id, digest], |row| Ok((row.get(0)?, row.get(1)?)),
             ).optional()
@@ -187,6 +199,107 @@ impl FedStore {
                  ) FROM fleet_answers WHERE fleet_id = ?1 AND record_id = ?2 AND record_digest = ?3",
                 rusqlite::params![fleet, id, digest], |row| Ok(FleetAnswer { answer: row.get(0)?, record: row.get(1)?, incarnation: row.get(2)?, queued: row.get(3)? }),
             ).optional()
+        })
+    }
+
+    pub(crate) fn fleet_publications(
+        &self,
+        fleet: &str,
+    ) -> Result<Vec<FleetPublication>, StoreError> {
+        self.store.with_conn(|conn| {
+            let mut query = conn.prepare(
+                "SELECT o.kind, o.record_id, o.record_digest, o.issuer, o.value,
+                        COALESCE(a.revision_floor, 0), a.seq, a.answered_by
+                 FROM fleet_outbox o LEFT JOIN fleet_answers a
+                    ON o.kind = 'answer' AND a.fleet_id = o.fleet_id
+                       AND a.record_id = o.record_id AND a.record_digest = o.record_digest
+                 WHERE o.fleet_id = ?1 ORDER BY o.kind, o.record_id, o.record_digest",
+            )?;
+            let rows = query.query_map([fleet], |row| {
+                let floor: i64 = row.get(5)?;
+                Ok(FleetPublication {
+                    kind: row.get(0)?,
+                    id: row.get(1)?,
+                    digest: row.get(2)?,
+                    issuer: row.get(3)?,
+                    value: row.get(4)?,
+                    floor: u64::try_from(floor)
+                        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(5, floor))?,
+                    seq: row.get(6)?,
+                    incarnation: row.get(7)?,
+                })
+            })?;
+            rows.collect()
+        })
+    }
+
+    pub(crate) fn fleet_answer_published(
+        &self,
+        fleet: &str,
+        pending: &FleetPublication,
+        revision: u64,
+        canonical: &[u8],
+    ) -> Result<(), StoreError> {
+        self.store.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let revision = sql_integer(revision)?;
+            // A superseded report still advanced the revision in the hub.
+            // Keep that floor without acknowledging the newer guard report.
+            tx.execute(
+                "UPDATE fleet_answers SET revision_floor = MAX(revision_floor, ?4)
+                 WHERE fleet_id = ?1 AND record_id = ?2 AND record_digest = ?3",
+                rusqlite::params![fleet, pending.id, pending.digest, revision],
+            )?;
+            let matched = tx.execute(
+                "UPDATE fleet_answers SET published_version = ?4, answer = ?5
+                 WHERE fleet_id = ?1 AND record_id = ?2 AND record_digest = ?3
+                   AND answer = ?6 AND seq IS ?7 AND answered_by IS ?8",
+                rusqlite::params![
+                    fleet,
+                    pending.id,
+                    pending.digest,
+                    revision,
+                    canonical,
+                    pending.value,
+                    pending.seq,
+                    pending.incarnation
+                ],
+            )?;
+            if matched != 0 {
+                tx.execute(
+                    "DELETE FROM fleet_outbox WHERE fleet_id = ?1 AND kind = 'answer'
+                      AND record_id = ?2 AND record_digest = ?3 AND value = ?4",
+                    rusqlite::params![fleet, pending.id, pending.digest, pending.value],
+                )?;
+            }
+            tx.commit()
+        })
+    }
+
+    pub(crate) fn fleet_revoke_published(
+        &self,
+        fleet: &str,
+        pending: &FleetPublication,
+        key: &str,
+        hash: &str,
+    ) -> Result<(), StoreError> {
+        self.store.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let matched = tx.execute(
+                "DELETE FROM fleet_outbox WHERE fleet_id = ?1 AND kind = 'revoke'
+                   AND record_id = ?2 AND record_digest = ?3 AND value = ?4",
+                rusqlite::params![fleet, pending.id, pending.digest, pending.value],
+            )?;
+            if matched != 0 {
+                // Remember the record for status, without claiming it was delivered.
+                tx.execute(
+                    "INSERT OR IGNORE INTO fleet_containers_seen
+                     (fleet_id, container_hash, record_id, record_digest, issuer, record, bucket_key, outcome)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'published_local')",
+                    rusqlite::params![fleet, hash, pending.id, pending.digest, pending.issuer, pending.value, key],
+                )?;
+            }
+            tx.commit()
         })
     }
 
