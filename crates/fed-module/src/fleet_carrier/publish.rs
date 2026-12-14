@@ -51,6 +51,9 @@ async fn sign_via_vault(
     decode_sign_reply(&reply)
 }
 
+/// Codes that mean the vault could not answer right now (restarting, not yet
+/// serving the operation, or the route dropped), so the answer is retried soon.
+/// Every other code is the vault's decision and is retried hourly.
 fn transient_sign_code(code: &str) -> bool {
     matches!(
         code,
@@ -59,6 +62,10 @@ fn transient_sign_code(code: &str) -> bool {
             | "unknown_operation"
             | "module_reloading"
             | "module_unavailable"
+            | "target_unavailable"
+            | "unknown_module"
+            | "not_ready"
+            | "busy"
             | "deadline"
     ) || code.starts_with("route_")
 }
