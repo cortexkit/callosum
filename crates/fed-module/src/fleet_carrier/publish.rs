@@ -30,15 +30,37 @@ const BACKSTOP: Duration = Duration::from_secs(30);
 #[async_trait::async_trait]
 impl FleetSigner for ConsumerDispatchShared {
     async fn sign(&self, canonical_record: &[u8]) -> Result<FleetSignature, SignError> {
-        let body = json!({"method":"fleet.record_sign", "params":{
-            "record_b64url":URL_SAFE_NO_PAD.encode(canonical_record)
-        }});
-        let reply = self
-            .call_management(VAULT_MODULE_ID, body.to_string().into_bytes(), CALL_TIMEOUT)
-            .await
-            .map_err(SignError::Transient)?;
-        decode_sign_reply(&reply)
+        sign_via_vault(self, canonical_record).await
     }
+}
+
+async fn sign_via_vault(
+    vault: &dyn LocalManagementCall,
+    canonical_record: &[u8],
+) -> Result<FleetSignature, SignError> {
+    let body = json!({"method":"fleet.record_sign", "params":{
+        "record_b64url":URL_SAFE_NO_PAD.encode(canonical_record)
+    }});
+    let reply = vault
+        .call_management_with_error(VAULT_MODULE_ID, body.to_string().into_bytes(), CALL_TIMEOUT)
+        .await
+        .map_err(|error| match error.code {
+            Some(code) if !transient_sign_code(&code) => SignError::Refused(code),
+            _ => SignError::Transient(error.message),
+        })?;
+    decode_sign_reply(&reply)
+}
+
+fn transient_sign_code(code: &str) -> bool {
+    matches!(
+        code,
+        "machine_id_unavailable"
+            | "unknown_method"
+            | "unknown_operation"
+            | "module_reloading"
+            | "module_unavailable"
+            | "deadline"
+    ) || code.starts_with("route_")
 }
 
 fn decode_sign_reply(reply: &[u8]) -> Result<FleetSignature, SignError> {
@@ -46,18 +68,12 @@ fn decode_sign_reply(reply: &[u8]) -> Result<FleetSignature, SignError> {
         serde_json::from_slice(reply).map_err(|error| SignError::Transient(error.to_string()))?;
     let result = &reply["result"];
     if let Some(error) = result.get("error").or_else(|| reply.get("error")) {
-        let code = error["code"].as_str().unwrap_or("unknown_refusal");
-        return Err(
-            if matches!(
-                code,
-                "machine_id_unavailable" | "unknown_method" | "unknown_operation"
-            ) || error["class"] == "transient"
-            {
-                SignError::Transient(code.to_owned())
-            } else {
+        return Err(match error["code"].as_str() {
+            Some(code) if !transient_sign_code(code) && error["class"] != "transient" => {
                 SignError::Refused(code.to_owned())
-            },
-        );
+            }
+            code => SignError::Transient(code.unwrap_or("uncoded vault signing error").to_owned()),
+        });
     }
     let signer = serde_json::from_value(result["signer"].clone())
         .map_err(|_| SignError::Transient("invalid fleet signature signer".into()))?;
@@ -542,6 +558,113 @@ async fn read_back(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::subc::LocalManagementCallError;
+
+    struct VaultRefusal(Option<&'static str>);
+
+    #[async_trait::async_trait]
+    impl LocalManagementCall for VaultRefusal {
+        async fn call_management(
+            &self,
+            _: &str,
+            _: Vec<u8>,
+            _: Duration,
+        ) -> Result<Vec<u8>, String> {
+            Err("vault did not sign".into())
+        }
+
+        async fn call_management_with_error(
+            &self,
+            module_id: &str,
+            body: Vec<u8>,
+            deadline: Duration,
+        ) -> Result<Vec<u8>, LocalManagementCallError> {
+            assert_eq!(module_id, VAULT_MODULE_ID);
+            assert_eq!(deadline, CALL_TIMEOUT);
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["method"], "fleet.record_sign");
+            assert_eq!(body["params"]["record_b64url"], "cmVjb3Jk");
+            Err(LocalManagementCallError {
+                code: self.0.map(str::to_owned),
+                message: "vault did not sign".into(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn fleet_carrier_typed_vault_refusals_retry_hourly_and_warn_only_for_unexpected_reasons()
+    {
+        let Err(revoke) =
+            sign_via_vault(&VaultRefusal(Some("revoke_not_requested")), b"record").await
+        else {
+            panic!("expected a revoke refusal");
+        };
+        let Err(answer) = sign_via_vault(&VaultRefusal(Some("answer_mismatch")), b"record").await
+        else {
+            panic!("expected an answer refusal");
+        };
+
+        #[derive(Clone, Default)]
+        struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Logs {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let logs = Logs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let mut warned = BTreeSet::new();
+            let short = Duration::from_secs(8);
+            assert_eq!(
+                PublishError::Sign(revoke).retry_after(short, "revoke", &mut warned),
+                HOURLY
+            );
+            assert!(warned.is_empty());
+            let answer = PublishError::Sign(answer);
+            for _ in 0..2 {
+                assert_eq!(answer.retry_after(short, "answer", &mut warned), HOURLY);
+            }
+            assert_eq!(warned, BTreeSet::from(["answer_mismatch".into()]));
+        });
+        let bytes = logs.0.lock().unwrap();
+        let log = std::str::from_utf8(&bytes).unwrap();
+        assert_eq!(log.matches("WARN runtime:").count(), 1, "{log}");
+        assert!(log.contains("reason=answer_mismatch"), "{log}");
+        assert!(!log.contains("revoke_not_requested"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn fleet_carrier_typed_vault_availability_failures_use_backoff() {
+        for code in [
+            Some("machine_id_unavailable"),
+            Some("unknown_method"),
+            Some("unknown_operation"),
+            Some("module_reloading"),
+            Some("module_unavailable"),
+            Some("route_busy"),
+            Some("deadline"),
+            None,
+        ] {
+            assert!(
+                matches!(
+                    sign_via_vault(&VaultRefusal(code), b"record").await,
+                    Err(SignError::Transient(_))
+                ),
+                "{code:?}"
+            );
+        }
+    }
 
     #[test]
     fn fleet_carrier_sign_refusals_choose_backoff_or_hourly_retry() {
