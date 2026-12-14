@@ -313,9 +313,13 @@ impl FleetCarrier {
                     // Require a live read before telling a guard its records are caught up.
                     let bucket = self.bucket.as_ref().ok_or("hub unavailable")?;
                     bucket.get(&lease.id, Bucket::Records, "revoke").await?;
+                    // The guard may adopt a new fleet while this call is in
+                    // flight; naming the cut's fleet lets it ignore a
+                    // caught-up that belongs to the old one.
+                    let params = json!({"through":through, "fleet_id":lease.id});
                     if self
                         .caller
-                        .call(guard, "fleet.records_caught_up", json!({"through":through}))
+                        .call(guard, "fleet.records_caught_up", params)
                         .await
                         .is_ok()
                     {

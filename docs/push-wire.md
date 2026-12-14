@@ -3247,7 +3247,7 @@ Admit only `reserved:callosum` on your local management surface:
 | --- | --- |
 | `fleet.record_deliver {container_b64url}` | `{}`. Delivery is at least once. Report the answer separately and return the same answer on redelivery of the same record id and digest. |
 | `fleet.records_held {cursor?}` | `{containers_b64url: [...], next_cursor?}`. Page through grants still in their delivery window and all held revokes, preserving the original container bytes. |
-| `fleet.records_caught_up {through}` | `{}`. `through` is the record bucket's cut revision. Act on it only after processing all earlier deliveries. Connected Devices waits for the cut's addressed revokes and settings to be answered and for held revokes addressed here to clear. If the bucket is unreachable, keep restored fleet grants suspended. |
+| `fleet.records_caught_up {through, fleet_id}` | `{}`. `through` is the record bucket's cut revision, and `fleet_id` is the fleet that cut belongs to. Act on it only after processing all earlier deliveries, and only when `fleet_id` is your current fleet: a fleet change can race a caught-up already in flight, and a caught-up for another fleet ends nothing. Ignore a caught-up without `fleet_id`. Connected Devices waits for the cut's addressed revokes and settings to be answered and for held revokes addressed here to clear. If the bucket is unreachable, keep restored fleet grants suspended. |
 
 ### Operations your guard calls
 

@@ -884,7 +884,7 @@ async fn fleet_carrier_barrier_waits_for_held_revoke_and_current_guard_report() 
         .unwrap();
     assert_eq!(
         fixture.next_call("fleet.records_caught_up").await,
-        json!({"through":1})
+        json!({"through":1, "fleet_id":lease.id})
     );
 
     fixture
@@ -902,7 +902,10 @@ async fn fleet_carrier_barrier_waits_for_held_revoke_and_current_guard_report() 
         .report(&lease, &new_guard, report(&revoke, 1, State::Removed))
         .await
         .unwrap();
-    fixture.next_call("fleet.records_caught_up").await;
+    assert_eq!(
+        fixture.next_call("fleet.records_caught_up").await,
+        json!({"through":1, "fleet_id":lease.id})
+    );
     stop.cancel();
     task.await.unwrap();
 }
