@@ -865,3 +865,174 @@ async fn fleet_carrier_guard_report_publishes_to_the_result_slot_seen_by_a_secon
     write_task.await.unwrap();
     read_task.await.unwrap();
 }
+
+const REVOKE_SIGN_GUARD: &str = "plexus";
+const REVOKE_SIGN_FUTURE_MS: u64 = 4_000_000_000_000;
+const REVOKE_SIGN_OLD_MS: u64 = 1_000_000_000_000;
+const REVOKE_SIGN_GRANT_ID: &str = "00000000000000000000000000000010";
+
+fn revoke_sign_record(id: u8, issuer: &str, scope: Computers, issued_at_ms: u64) -> Record {
+    Record::Revoke(Revoke {
+        id: format!("{id:032x}"),
+        fleet_id: FLEET.into(),
+        issuer: issuer.into(),
+        computers: scope,
+        cancels: vec![Cancel::Grant {
+            grant_id: REVOKE_SIGN_GRANT_ID.into(),
+            row_key: None,
+            action_id: None,
+        }],
+        issued_at_ms,
+    })
+}
+
+fn revoke_sign_grant(id: u8) -> Record {
+    Record::Grant(Grant {
+        id: format!("{id:032x}"),
+        fleet_id: FLEET.into(),
+        issuer: REVOKE_SIGN_GUARD.into(),
+        computers: list(&[SELF]),
+        payload_digest: fingerprint(PAYLOAD),
+        issued_at_ms: TIME,
+        deliver_until_ms: TIME + 60_000,
+    })
+}
+
+async fn revoke_sign_success(client: &mut Client, name: &str, record: &Record) -> Value {
+    let request = json!({"method": REVOKE_SIGN, "params": {"record": record}});
+    let reply = client.reply(&request, FrameType::Response).await;
+    assert_eq!(reply["queued"], true, "{name}");
+    let id = Meta::from_record(record).unwrap().id;
+    assert_eq!(reply["record_id"], id, "{name}");
+    json!({"name": name, "caller": client.caller, "request": request, "reply": reply})
+}
+
+async fn revoke_sign_refusal(
+    client: &mut Client,
+    name: &str,
+    request: Value,
+    code: &str,
+    message: &str,
+) -> Value {
+    let error = client.reply(&request, FrameType::Error).await;
+    assert_eq!(error["code"], code, "{name}");
+    assert_eq!(error["message"], message, "{name}");
+    json!({"name": name, "caller": client.caller, "request": request, "error": error})
+}
+
+async fn fleet_revoke_sign_samples() -> Value {
+    let fixture = Fixture::new();
+    fixture.guards.send_modify(|guards| {
+        guards.insert(
+            REVOKE_SIGN_GUARD.into(),
+            Guard {
+                module: REVOKE_SIGN_GUARD.into(),
+                pin: subc_control::RouteTargetPin {
+                    incarnation: "1".into(),
+                    spawn: 1,
+                },
+                kinds: PERMISSIONS.to_vec(),
+                ready: true,
+            },
+        );
+    });
+    let mut guard = Client::new(&fixture, "reserved:plexus").await;
+    let mut status = Client::new(&fixture, "reserved:cingulate").await;
+    let mut outsider = Client::new(&fixture, "reserved:unknown-module").await;
+
+    let fleet = revoke_sign_record(1, REVOKE_SIGN_GUARD, Computers::Fleet, TIME);
+    let scoped = revoke_sign_record(2, REVOKE_SIGN_GUARD, list(&[SELF]), TIME);
+    let wrong_issuer = revoke_sign_record(3, "other-guard", Computers::Fleet, TIME);
+    let wrong_scope = revoke_sign_record(4, REVOKE_SIGN_GUARD, list(&[OTHER]), TIME);
+    let future = revoke_sign_record(
+        5,
+        REVOKE_SIGN_GUARD,
+        Computers::Fleet,
+        REVOKE_SIGN_FUTURE_MS,
+    );
+    let old = revoke_sign_record(6, REVOKE_SIGN_GUARD, Computers::Fleet, REVOKE_SIGN_OLD_MS);
+    let wrong_kind = revoke_sign_grant(7);
+    let valid_for_outsider = revoke_sign_record(8, REVOKE_SIGN_GUARD, Computers::Fleet, TIME);
+
+    let mut cases = Vec::new();
+    cases.push(revoke_sign_success(&mut guard, "fleet_accepted", &fleet).await);
+    cases.push(revoke_sign_success(&mut guard, "self_accepted", &scoped).await);
+    cases.push(revoke_sign_success(&mut guard, "replay_same", &fleet).await);
+    cases.push(
+        revoke_sign_refusal(
+            &mut guard,
+            "wrong_issuer",
+            json!({"method": REVOKE_SIGN, "params": {"record": wrong_issuer}}),
+            "fed_bad_request",
+            "issuer_mismatch",
+        )
+        .await,
+    );
+    cases.push(
+        revoke_sign_refusal(
+            &mut guard,
+            "wrong_scope",
+            json!({"method": REVOKE_SIGN, "params": {"record": wrong_scope}}),
+            "fed_bad_request",
+            "not_addressed",
+        )
+        .await,
+    );
+    cases.push(
+        revoke_sign_refusal(
+            &mut guard,
+            "future_time",
+            json!({"method": REVOKE_SIGN, "params": {"record": future}}),
+            "fed_bad_request",
+            "issued_in_future",
+        )
+        .await,
+    );
+    cases.push(revoke_sign_success(&mut guard, "old_time_accepted", &old).await);
+    cases.push(
+        revoke_sign_refusal(
+            &mut guard,
+            "wrong_kind",
+            json!({"method": REVOKE_SIGN, "params": {"record": wrong_kind}}),
+            "fed_bad_request",
+            "kind_unexpected",
+        )
+        .await,
+    );
+    cases.push(
+        revoke_sign_refusal(
+            &mut outsider,
+            "unknown_caller",
+            json!({"method": REVOKE_SIGN, "params": {"record": valid_for_outsider}}),
+            "fed_not_authorized",
+            "the caller is not authorized for this fleet operation",
+        )
+        .await,
+    );
+
+    let queued = status.status_case("status_queued", &fleet).await;
+    assert_target(&queued, 0, SELF, "queued", None);
+    cases.push(queued);
+
+    guard.module.shutdown().await;
+    status.module.shutdown().await;
+    outsider.module.shutdown().await;
+    json!({"version": "fleet-revoke-sign-v1", "cases": cases})
+}
+
+#[tokio::test]
+async fn fleet_revoke_sign_vectors_match_production() {
+    let samples = fleet_revoke_sign_samples().await;
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&samples).unwrap());
+    if let Some(output) = std::env::var_os("FLEET_REVOKE_SIGN_VECTOR_OUTPUT") {
+        let directory = PathBuf::from(output);
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("cases.json"), &bytes).unwrap();
+    } else {
+        let published = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors")
+            .join(samples["version"].as_str().unwrap())
+            .join("cases.json");
+        assert_eq!(std::fs::read(published).unwrap(), bytes.as_bytes());
+    }
+}

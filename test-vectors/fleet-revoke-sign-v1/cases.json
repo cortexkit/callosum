@@ -1,0 +1,274 @@
+{
+  "cases": [
+    {
+      "caller": "reserved:plexus",
+      "name": "fleet_accepted",
+      "reply": {
+        "queued": true,
+        "record_id": "00000000000000000000000000000001"
+      },
+      "request": {
+        "method": "callosum.fleet_revoke_sign",
+        "params": {
+          "record": {
+            "cancels": [
+              {
+                "grant_id": "00000000000000000000000000000010"
+              }
+            ],
+            "computers": "fleet",
+            "fleet_id": "fixture-fleet",
+            "id": "00000000000000000000000000000001",
+            "issued_at_ms": 1700000000000,
+            "issuer": "plexus",
+            "kind": "fleet-revoke/v1"
+          }
+        }
+      }
+    },
+    {
+      "caller": "reserved:plexus",
+      "name": "self_accepted",
+      "reply": {
+        "queued": true,
+        "record_id": "00000000000000000000000000000002"
+      },
+      "request": {
+        "method": "callosum.fleet_revoke_sign",
+        "params": {
+          "record": {
+            "cancels": [
+              {
+                "grant_id": "00000000000000000000000000000010"
+              }
+            ],
+            "computers": [
+              "0000000000000000000000000000000a"
+            ],
+            "fleet_id": "fixture-fleet",
+            "id": "00000000000000000000000000000002",
+            "issued_at_ms": 1700000000000,
+            "issuer": "plexus",
+            "kind": "fleet-revoke/v1"
+          }
+        }
+      }
+    },
+    {
+      "caller": "reserved:plexus",
+      "name": "replay_same",
+      "reply": {
+        "queued": true,
+        "record_id": "00000000000000000000000000000001"
+      },
+      "request": {
+        "method": "callosum.fleet_revoke_sign",
+        "params": {
+          "record": {
+            "cancels": [
+              {
+                "grant_id": "00000000000000000000000000000010"
+              }
+            ],
+            "computers": "fleet",
+            "fleet_id": "fixture-fleet",
+            "id": "00000000000000000000000000000001",
+            "issued_at_ms": 1700000000000,
+            "issuer": "plexus",
+            "kind": "fleet-revoke/v1"
+          }
+        }
+      }
+    },
+    {
+      "caller": "reserved:plexus",
+      "error": {
+        "code": "fed_bad_request",
+        "message": "issuer_mismatch"
+      },
+      "name": "wrong_issuer",
+      "request": {
+        "method": "callosum.fleet_revoke_sign",
+        "params": {
+          "record": {
+            "cancels": [
+              {
+                "grant_id": "00000000000000000000000000000010"
+              }
+            ],
+            "computers": "fleet",
+            "fleet_id": "fixture-fleet",
+            "id": "00000000000000000000000000000003",
+            "issued_at_ms": 1700000000000,
+            "issuer": "other-guard",
+            "kind": "fleet-revoke/v1"
+          }
+        }
+      }
+    },
+    {
+      "caller": "reserved:plexus",
+      "error": {
+        "code": "fed_bad_request",
+        "message": "not_addressed"
+      },
+      "name": "wrong_scope",
+      "request": {
+        "method": "callosum.fleet_revoke_sign",
+        "params": {
+          "record": {
+            "cancels": [
+              {
+                "grant_id": "00000000000000000000000000000010"
+              }
+            ],
+            "computers": [
+              "0000000000000000000000000000000b"
+            ],
+            "fleet_id": "fixture-fleet",
+            "id": "00000000000000000000000000000004",
+            "issued_at_ms": 1700000000000,
+            "issuer": "plexus",
+            "kind": "fleet-revoke/v1"
+          }
+        }
+      }
+    },
+    {
+      "caller": "reserved:plexus",
+      "error": {
+        "code": "fed_bad_request",
+        "message": "issued_in_future"
+      },
+      "name": "future_time",
+      "request": {
+        "method": "callosum.fleet_revoke_sign",
+        "params": {
+          "record": {
+            "cancels": [
+              {
+                "grant_id": "00000000000000000000000000000010"
+              }
+            ],
+            "computers": "fleet",
+            "fleet_id": "fixture-fleet",
+            "id": "00000000000000000000000000000005",
+            "issued_at_ms": 4000000000000,
+            "issuer": "plexus",
+            "kind": "fleet-revoke/v1"
+          }
+        }
+      }
+    },
+    {
+      "caller": "reserved:plexus",
+      "name": "old_time_accepted",
+      "reply": {
+        "queued": true,
+        "record_id": "00000000000000000000000000000006"
+      },
+      "request": {
+        "method": "callosum.fleet_revoke_sign",
+        "params": {
+          "record": {
+            "cancels": [
+              {
+                "grant_id": "00000000000000000000000000000010"
+              }
+            ],
+            "computers": "fleet",
+            "fleet_id": "fixture-fleet",
+            "id": "00000000000000000000000000000006",
+            "issued_at_ms": 1000000000000,
+            "issuer": "plexus",
+            "kind": "fleet-revoke/v1"
+          }
+        }
+      }
+    },
+    {
+      "caller": "reserved:plexus",
+      "error": {
+        "code": "fed_bad_request",
+        "message": "kind_unexpected"
+      },
+      "name": "wrong_kind",
+      "request": {
+        "method": "callosum.fleet_revoke_sign",
+        "params": {
+          "record": {
+            "computers": [
+              "0000000000000000000000000000000a"
+            ],
+            "deliver_until_ms": 1700000060000,
+            "fleet_id": "fixture-fleet",
+            "id": "00000000000000000000000000000007",
+            "issued_at_ms": 1700000000000,
+            "issuer": "plexus",
+            "kind": "fleet-grant/v1",
+            "payload_digest": "ffbc2dfc402782325da71132100e74ff511d1585dd80e4ea196ed4bcace3fef2"
+          }
+        }
+      }
+    },
+    {
+      "caller": "reserved:unknown-module",
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "the caller is not authorized for this fleet operation"
+      },
+      "name": "unknown_caller",
+      "request": {
+        "method": "callosum.fleet_revoke_sign",
+        "params": {
+          "record": {
+            "cancels": [
+              {
+                "grant_id": "00000000000000000000000000000010"
+              }
+            ],
+            "computers": "fleet",
+            "fleet_id": "fixture-fleet",
+            "id": "00000000000000000000000000000008",
+            "issued_at_ms": 1700000000000,
+            "issuer": "plexus",
+            "kind": "fleet-revoke/v1"
+          }
+        }
+      }
+    },
+    {
+      "caller": "reserved:cingulate",
+      "name": "status_queued",
+      "reply": {
+        "records": [
+          {
+            "digest": "46cfa8516b1fb0064644549c4804c5dda90cc4700bbcfbe4e13a883fb986c793",
+            "id": "00000000000000000000000000000001",
+            "kind": "fleet-revoke/v1",
+            "known": true,
+            "targets": [
+              {
+                "machine_id": "0000000000000000000000000000000a",
+                "state": "queued"
+              }
+            ],
+            "targets_complete": false
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.fleet_record_status",
+        "params": {
+          "records": [
+            {
+              "digest": "46cfa8516b1fb0064644549c4804c5dda90cc4700bbcfbe4e13a883fb986c793",
+              "id": "00000000000000000000000000000001"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "version": "fleet-revoke-sign-v1"
+}
