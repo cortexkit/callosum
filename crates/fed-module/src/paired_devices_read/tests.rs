@@ -91,6 +91,7 @@ fn assert_no_approval_key(row: &Value) {
         "approval_key_source",
         "fleet_records",
         "fleet_since_ms",
+        "approval_public_key_b64url",
     ] {
         assert!(row.get(member).is_none(), "unexpected {member}: {row}");
     }
@@ -98,6 +99,7 @@ fn assert_no_approval_key(row: &Value) {
 
 #[tokio::test]
 async fn phone_approval_key_projects_current_registration() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     use sha2::{Digest, Sha256};
 
     let fixture = Fixture::new();
@@ -124,6 +126,18 @@ async fn phone_approval_key_projects_current_registration() {
     assert_eq!(row["approval_key_source"], "self");
     assert_eq!(row["fleet_records"], true);
     assert_eq!(row["fleet_since_ms"], 100);
+    let bytes = URL_SAFE_NO_PAD
+        .decode(
+            row["approval_public_key_b64url"]
+                .as_str()
+                .expect("phone approval key bytes"),
+        )
+        .unwrap();
+    assert_eq!(bytes, public_key);
+    assert_eq!(
+        row["approval_key_fingerprint"],
+        hex::encode(Sha256::digest(bytes))
+    );
 
     let ckbus = Principal::Reserved {
         module_id: "ckbus".into(),
@@ -502,14 +516,23 @@ fn contract_reply() -> Value {
 
 #[test]
 fn phone_approval_key_contract_requires_all_four_members_and_self_source() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use sha2::{Digest, Sha256};
+
     let mut reply = contract_reply();
     let row = reply["devices"][0].as_object_mut().unwrap();
+    let public_key = phone_approval_key(42);
+    let encoded = URL_SAFE_NO_PAD.encode(public_key);
     row.extend([
         ("class".into(), json!("phone")),
-        ("approval_key_fingerprint".into(), json!("ab".repeat(32))),
+        (
+            "approval_key_fingerprint".into(),
+            json!(hex::encode(Sha256::digest(public_key))),
+        ),
         ("approval_key_source".into(), json!("self")),
         ("fleet_records".into(), json!(true)),
         ("fleet_since_ms".into(), json!(100)),
+        ("approval_public_key_b64url".into(), json!(encoded)),
     ]);
     assert_eq!(validate_reply(&reply, "claustrum"), Ok(()));
 
@@ -523,12 +546,18 @@ fn phone_approval_key_contract_requires_all_four_members_and_self_source() {
     set("approval_key_source", json!("vouched"));
     set("fleet_records", json!(false));
     set("fleet_since_ms", Value::Null);
+    set("approval_public_key_b64url", json!(format!("{encoded}=")));
+    set(
+        "approval_public_key_b64url",
+        json!(URL_SAFE_NO_PAD.encode([4; 65])),
+    );
 
     for member in [
         "approval_key_fingerprint",
         "approval_key_source",
         "fleet_records",
         "fleet_since_ms",
+        "approval_public_key_b64url",
     ] {
         let mut partial = reply.clone();
         partial["devices"][0]
@@ -540,6 +569,38 @@ fn phone_approval_key_contract_requires_all_four_members_and_self_source() {
     reply["devices"][0]["fleet_records"] = json!(false);
     reply["devices"][0]["fleet_since_ms"] = Value::Null;
     assert_eq!(validate_reply(&reply, "claustrum"), Ok(()));
+}
+
+#[test]
+fn approval_public_key_bytes_are_refused_outside_a_keyed_phone_row() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+    let mut reply = contract_reply();
+    reply["self_app"] = json!({
+        "approval_key_fingerprint": "ab".repeat(32),
+        "approval_key_source": "self",
+        "fleet_records": true,
+        "fleet_since_ms": 100,
+    });
+    let app = reply["self_app"].as_object().unwrap().clone();
+    let row = reply["devices"][0].as_object_mut().unwrap();
+    row.insert("class".into(), json!("app"));
+    row.extend(app);
+    assert_eq!(validate_reply(&reply, "claustrum"), Ok(()));
+
+    let encoded = json!(URL_SAFE_NO_PAD.encode(phone_approval_key(42)));
+    let mut with_app_bytes = reply.clone();
+    with_app_bytes["devices"][0]["approval_public_key_b64url"] = encoded.clone();
+    assert!(validate_reply(&with_app_bytes, "claustrum").is_err());
+
+    let mut with_self_app_bytes = reply;
+    with_self_app_bytes["self_app"]["approval_public_key_b64url"] = encoded.clone();
+    assert!(validate_reply(&with_self_app_bytes, "claustrum").is_err());
+
+    let mut with_only_phone_bytes = contract_reply();
+    with_only_phone_bytes["devices"][0]["class"] = json!("phone");
+    with_only_phone_bytes["devices"][0]["approval_public_key_b64url"] = encoded;
+    assert!(validate_reply(&with_only_phone_bytes, "claustrum").is_err());
 }
 
 #[test]
@@ -2046,7 +2107,23 @@ async fn vectors_match_production() {
         .join("../../test-vectors/paired-devices-v4/cases.json");
     if let Some(output) = std::env::var_os("WRITE_PAIRED_DEVICES_V4_VECTORS") {
         std::fs::write(output, generated).unwrap();
+        return;
+    }
+    assert_eq!(std::fs::read(path).unwrap(), generated.as_bytes());
+
+    cases.extend(phone_approval_key_cases().await);
+    let generated = format!(
+        "{}\n",
+        serde_json::to_string_pretty(
+            &json!({"version":5, "caller":"reserved:claustrum", "cases":cases})
+        )
+        .unwrap()
+    );
+    if let Some(output) = std::env::var_os("WRITE_PAIRED_DEVICES_V5_VECTORS") {
+        std::fs::write(output, generated).unwrap();
     } else {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/paired-devices-v5/cases.json");
         assert_eq!(std::fs::read(path).unwrap(), generated.as_bytes());
     }
 }

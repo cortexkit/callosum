@@ -3157,6 +3157,12 @@ not eligible. A registered `callosum.consent_key_status` reply carries these
 same two fleet fields, without changing its existing fingerprint or pairing id.
 The phone status samples are in `test-vectors/config-consent-v6/`.
 
+A phone row with these four members also carries `approval_public_key_b64url`,
+the 65-byte uncompressed SEC1 P-256 public key as unpadded base64url. The vault
+checks that the SHA-256 of the decoded bytes matches `approval_key_fingerprint`,
+then uses the key to verify fleet records signed by that phone. The bytes are
+never present on an `app` row, on `self_app`, or in the ck-bus projection.
+
 Both callers receive the optional top-level
 `self_app` when this computer's own desktop has registered a key. Its fields
 are `approval_key_fingerprint`, `approval_key_source: "self"`,
@@ -3172,9 +3178,9 @@ a recorded ceremony stamp likewise use their store incarnation with counter
 `0`. Consumers compare a recorded `pairing_id` with the device's current id by
 equality. **Any change**—a re-pair or a trust restore—means a new
 pairing identity. Generated request, response and refusal vectors live
-in `test-vectors/paired-devices-v4/cases.json`, including the ck-bus view and
-local desktop registration, replacement and removal notices. Earlier versions
-remain unchanged.
+in `test-vectors/paired-devices-v5/cases.json`, including the ck-bus view and
+approval key registration, replacement and removal notices for the local
+desktop and a paired phone. Earlier versions remain unchanged.
 
 ### Watching pairing identities: `callosum.paired_devices_watch`
 
@@ -3189,10 +3195,10 @@ always receives `fed_not_exposed`.
 The first notice is the complete `paired_devices_read` reply at once. A fresh
 full snapshot follows when a device is added or removed, its `pairing_id` or
 class changes, its caller-scoped `shares` change, or the current account tombstone
-set changes (including a new removal or its supersession). A serving identity or
-local desktop approval key change also produces a snapshot. The inventory is
-re-read off the async workers when a roster, tombstone, registry, sharing-switch
-or catalog change is reported,
+set changes (including a new removal or its supersession). A serving identity
+change or a change to the approval keys visible to the caller also produces a
+snapshot. The inventory is re-read off the async workers when a roster, tombstone,
+registry, approval-key, sharing-switch or catalog change is reported,
 and at least every 30 seconds while the watch is open, for changes made by
 another process; notices are at
 least one second apart, changes coalesce, and identical snapshots are suppressed.
