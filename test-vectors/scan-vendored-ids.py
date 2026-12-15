@@ -1428,6 +1428,18 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "subconscious (presence-request-v1-v1)",
         "source_path": "vectors/presence-request-v1/verified.json",
     },
+    **{
+        f"crates/fed-module/tests/data/claustrum-fleet-revoke-v1/{name}": {
+            "sha256": digest,
+            "source_repo": "claustrum (fleet-revoke-v1)",
+            "source_path": f".cortexkit/internal-docs/contract-ref/claustrum-fleet-revoke-v1/{name}",
+        }
+        for name, digest in {
+            "README.md": "0484ad9bde4208ce870a969d91ad83b4cecca519a2c547d38d6f1c6bf3f6da57",
+            "SHA256SUMS": "5e04cd962de7381f99fd6ca534a1d4b7cade5ebeb0a12db7d9ac743c55cd50be",
+            "cases.json": "8bd1160a0768ccfce20b7f90f11a1d198fa1bf5e91def066c02ab230591a5658",
+        }.items()
+    },
     "test-vectors/fed-pairing-v1/README.md": {
         "sha256": "7ddef7289b1940c7929b3c1b6b5c3490a4399a048374502e50ebcbdd53820726",
         "source_repo": "subconscious@a71aae3996241b0ad1912f4902990b31da6fb64d (fed-pairing-v1.2)",

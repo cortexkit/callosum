@@ -34,7 +34,7 @@ impl FleetSigner for ConsumerDispatchShared {
     }
 }
 
-async fn sign_via_vault(
+pub(super) async fn sign_via_vault(
     vault: &dyn LocalManagementCall,
     canonical_record: &[u8],
 ) -> Result<FleetSignature, SignError> {

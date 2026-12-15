@@ -363,6 +363,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_ids(FLEET, SELF, ISSUER)
+    }
+
+    fn with_ids(fleet: &str, machine: &str, issuer: &str) -> Self {
         let dir = TestDir::new("fleet-carrier");
         let store = Arc::new(
             FedStore::open(&StorageDescriptor {
@@ -377,7 +381,7 @@ impl Fixture {
         );
         let (sender, calls) = mpsc::unbounded_channel();
         let guard = Guard {
-            module: ISSUER.into(),
+            module: issuer.into(),
             pin: RouteTargetPin {
                 incarnation: "1".into(),
                 spawn: 1,
@@ -385,16 +389,16 @@ impl Fixture {
             kinds: PERMISSIONS.to_vec(),
             ready: true,
         };
-        let (guards, receiver) = watch::channel(BTreeMap::from([(ISSUER.to_owned(), guard)]));
+        let (guards, receiver) = watch::channel(BTreeMap::from([(issuer.to_owned(), guard)]));
         let bucket = Arc::new(MemoryBucket::new());
         let carrier = Arc::new(FleetCarrier {
             store,
-            machine: SELF.into(),
+            machine: machine.into(),
             report_time: fed_core::time::now_ms,
             runtime: None,
             guards: receiver,
             caller: Arc::new(FakeGuard(sender)),
-            identity: Arc::new(FakeIdentity),
+            identity: Arc::new(FakeIdentity(fleet.into())),
             bucket: Some(bucket.clone()),
             signer: None,
             hub: None,
@@ -408,7 +412,7 @@ impl Fixture {
             cut_requested: watch::Sender::new(0),
             dropped: std::sync::atomic::AtomicU64::new(0),
         });
-        carrier.set_fleet(Ok(Some(FLEET.into())));
+        carrier.set_fleet(Ok(Some(fleet.into())));
         Self {
             carrier,
             bucket,
@@ -452,11 +456,11 @@ impl GuardCaller for FakeGuard {
     }
 }
 
-struct FakeIdentity;
+struct FakeIdentity(String);
 #[async_trait::async_trait]
 impl FleetIdentity for FakeIdentity {
     async fn current(&self) -> Result<Option<String>, String> {
-        Ok(Some(FLEET.into()))
+        Ok(Some(self.0.clone()))
     }
 }
 

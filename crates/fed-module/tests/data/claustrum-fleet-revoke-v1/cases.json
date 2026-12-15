@@ -1,0 +1,281 @@
+{
+  "caught_up_current": {
+    "reply": {
+      "result": {}
+    },
+    "reply_frame": "response",
+    "request": {
+      "method": "fleet.records_caught_up",
+      "params": {
+        "fleet_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "through": 43
+      }
+    }
+  },
+  "caught_up_malformed": {
+    "reply": {
+      "code": "invalid_params",
+      "message": "params not decodable: invalid fleet parameters"
+    },
+    "reply_frame": "error",
+    "request": {
+      "method": "fleet.records_caught_up",
+      "params": {
+        "fleet_id": "not-a-fleet-id",
+        "through": 42
+      }
+    }
+  },
+  "caught_up_other_fleet": {
+    "reply": {
+      "result": {}
+    },
+    "reply_frame": "response",
+    "request": {
+      "method": "fleet.records_caught_up",
+      "params": {
+        "fleet_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "through": 41
+      }
+    }
+  },
+  "fleet_mismatch": {
+    "reply": {
+      "result": {
+        "error": {
+          "class": "permanent",
+          "code": "fleet_mismatch"
+        }
+      }
+    },
+    "reply_frame": "response",
+    "request": {
+      "method": "fleet.record_sign",
+      "params": {
+        "record_b64url": "eyJjYW5jZWxzIjpbeyJncmFudF9pZCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAyIiwicm93X2tleSI6ImFnZW50OmFnZW50X2V4YW1wbGVfYXxib3Q6Z2l0aHViX2FwcDoyMDQxOHxyZXBvc2l0b3J5OmdpdGh1YjpleGFtcGxlLW9yZy9kZW1vIn1dLCJjb21wdXRlcnMiOlsiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMGEiXSwiZmxlZXRfaWQiOiJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYiIsImlkIjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDMiLCJpc3N1ZWRfYXRfbXMiOjE3MDAwMDAwMDIwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1yZXZva2UvdjEifQ"
+      }
+    }
+  },
+  "issued_in_future": {
+    "reply": {
+      "result": {
+        "error": {
+          "class": "permanent",
+          "code": "issued_in_future"
+        }
+      }
+    },
+    "reply_frame": "response",
+    "request": {
+      "method": "fleet.record_sign",
+      "params": {
+        "record_b64url": "eyJjYW5jZWxzIjpbeyJncmFudF9pZCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAyIiwicm93X2tleSI6ImFnZW50OmFnZW50X2V4YW1wbGVfYXxib3Q6Z2l0aHViX2FwcDoyMDQxOHxyZXBvc2l0b3J5OmdpdGh1YjpleGFtcGxlLW9yZy9kZW1vIn1dLCJjb21wdXRlcnMiOlsiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMGEiXSwiZmxlZXRfaWQiOiJhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsImlkIjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDMiLCJpc3N1ZWRfYXRfbXMiOjQxMDI0NDQ4MDAwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1yZXZva2UvdjEifQ"
+      }
+    }
+  },
+  "list_applied": {
+    "reply": {
+      "result": {
+        "grants": [
+          {
+            "agent_id": "agent_example_a",
+            "fleet": {
+              "computers": [
+                "0000000000000000000000000000000a"
+              ],
+              "grant_id": "00000000000000000000000000000001",
+              "record_digest": "68528a9e638e3f8eb8012f2ef1890fff61d4b2535c9083ecde9e613ec18700dd",
+              "row_key": "agent:agent_example_a|bot:github_app:20418|repository:github:example-org/demo"
+            },
+            "granted_at_ms": 1700000000000,
+            "holder": {
+              "agent_id": "agent_example_a",
+              "kind": "agent"
+            },
+            "id": "fleet:agent:agent_example_a|bot:github_app:20418|repository:github:example-org/demo",
+            "module": "claustrum",
+            "scope": "fleet-grant",
+            "scope_label": "Read an Actions job log",
+            "subject_label": "example-org/demo"
+          }
+        ]
+      }
+    },
+    "reply_frame": "response",
+    "request": {
+      "method": "permissions.list",
+      "params": {}
+    }
+  },
+  "list_paused": {
+    "reply": {
+      "result": {
+        "grants": [
+          {
+            "agent_id": "agent_example_a",
+            "fleet": {
+              "computers": [
+                "0000000000000000000000000000000a"
+              ],
+              "grant_id": "00000000000000000000000000000001",
+              "record_digest": "68528a9e638e3f8eb8012f2ef1890fff61d4b2535c9083ecde9e613ec18700dd",
+              "row_key": "agent:agent_example_a|bot:github_app:20418|repository:github:example-org/demo"
+            },
+            "granted_at_ms": 1700000000000,
+            "holder": {
+              "agent_id": "agent_example_a",
+              "kind": "agent"
+            },
+            "id": "fleet:agent:agent_example_a|bot:github_app:20418|repository:github:example-org/demo",
+            "module": "claustrum",
+            "scope": "fleet-grant",
+            "scope_label": "Read an Actions job log",
+            "subject_label": "example-org/demo"
+          }
+        ]
+      }
+    },
+    "reply_frame": "response",
+    "request": {
+      "method": "permissions.list",
+      "params": {}
+    }
+  },
+  "list_replaced": {
+    "reply": {
+      "result": {
+        "grants": [
+          {
+            "agent_id": "agent_example_a",
+            "fleet": {
+              "computers": [
+                "0000000000000000000000000000000a"
+              ],
+              "grant_id": "00000000000000000000000000000002",
+              "record_digest": "e658fa7238a3b35700ac1f504e622f100fd58874cbc7b3a3a111f62ac6af8095",
+              "row_key": "agent:agent_example_a|bot:github_app:20418|repository:github:example-org/demo"
+            },
+            "granted_at_ms": 1700000001000,
+            "holder": {
+              "agent_id": "agent_example_a",
+              "kind": "agent"
+            },
+            "id": "fleet:agent:agent_example_a|bot:github_app:20418|repository:github:example-org/demo",
+            "module": "claustrum",
+            "scope": "fleet-grant",
+            "scope_label": "Read an Actions job log",
+            "subject_label": "example-org/demo"
+          }
+        ]
+      }
+    },
+    "reply_frame": "response",
+    "request": {
+      "method": "permissions.list",
+      "params": {}
+    }
+  },
+  "outbound_revoke_sign": {
+    "request": {
+      "method": "callosum.fleet_revoke_sign",
+      "params": {
+        "record": {
+          "cancels": [
+            {
+              "grant_id": "00000000000000000000000000000002",
+              "row_key": "agent:agent_example_a|bot:github_app:20418|repository:github:example-org/demo"
+            }
+          ],
+          "computers": [
+            "0000000000000000000000000000000a"
+          ],
+          "fleet_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "id": "00000000000000000000000000000003",
+          "issued_at_ms": 1700000002000,
+          "issuer": "claustrum",
+          "kind": "fleet-revoke/v1"
+        }
+      }
+    }
+  },
+  "revoke": {
+    "reply": {
+      "result": {
+        "outcome": "revoked"
+      }
+    },
+    "reply_frame": "response",
+    "request": {
+      "method": "permissions.revoke",
+      "params": {
+        "id": "fleet:agent:agent_example_a|bot:github_app:20418|repository:github:example-org/demo"
+      }
+    }
+  },
+  "revoke_not_addressed": {
+    "reply": {
+      "result": {
+        "error": {
+          "class": "permanent",
+          "code": "revoke_not_addressed"
+        }
+      }
+    },
+    "reply_frame": "response",
+    "request": {
+      "method": "fleet.record_sign",
+      "params": {
+        "record_b64url": "eyJjYW5jZWxzIjpbeyJncmFudF9pZCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAyIiwicm93X2tleSI6ImFnZW50OmFnZW50X2V4YW1wbGVfYXxib3Q6Z2l0aHViX2FwcDoyMDQxOHxyZXBvc2l0b3J5OmdpdGh1YjpleGFtcGxlLW9yZy9kZW1vIn1dLCJjb21wdXRlcnMiOlsiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMGIiXSwiZmxlZXRfaWQiOiJhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsImlkIjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDMiLCJpc3N1ZWRfYXRfbXMiOjE3MDAwMDAwMDIwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1yZXZva2UvdjEifQ"
+      }
+    }
+  },
+  "revoke_not_requested": {
+    "reply": {
+      "result": {
+        "error": {
+          "class": "permanent",
+          "code": "revoke_not_requested"
+        }
+      }
+    },
+    "reply_frame": "response",
+    "request": {
+      "method": "fleet.record_sign",
+      "params": {
+        "record_b64url": "eyJjYW5jZWxzIjpbeyJncmFudF9pZCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAyIiwicm93X2tleSI6ImFnZW50OmFnZW50X2V4YW1wbGVfYXxib3Q6Z2l0aHViX2FwcDoyMDQxOHxyZXBvc2l0b3J5OmdpdGh1YjpleGFtcGxlLW9yZy9kZW1vIn1dLCJjb21wdXRlcnMiOlsiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMGEiXSwiZmxlZXRfaWQiOiJhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsImlkIjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDQiLCJpc3N1ZWRfYXRfbXMiOjE3MDAwMDAwMDIwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1yZXZva2UvdjEifQ"
+      }
+    }
+  },
+  "revoke_repeated": {
+    "reply": {
+      "result": {
+        "outcome": "not_found"
+      }
+    },
+    "reply_frame": "response",
+    "request": {
+      "method": "permissions.revoke",
+      "params": {
+        "id": "fleet:agent:agent_example_a|bot:github_app:20418|repository:github:example-org/demo"
+      }
+    }
+  },
+  "sign_revoke": {
+    "reply": {
+      "result": {
+        "signature_b64url": "i_xVOpHQIgHyGovWjOlfQ4hdx0VXA8Ndm6_iXyi6U04DDC5h13jvtO7bC4GzI8yAj1G2czGSb1pnbEOfNBaFDg",
+        "signer": {
+          "box_id": "0000000000000000000000000000000a",
+          "key": "computer"
+        }
+      }
+    },
+    "reply_frame": "response",
+    "request": {
+      "method": "fleet.record_sign",
+      "params": {
+        "record_b64url": "eyJjYW5jZWxzIjpbeyJncmFudF9pZCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAyIiwicm93X2tleSI6ImFnZW50OmFnZW50X2V4YW1wbGVfYXxib3Q6Z2l0aHViX2FwcDoyMDQxOHxyZXBvc2l0b3J5OmdpdGh1YjpleGFtcGxlLW9yZy9kZW1vIn1dLCJjb21wdXRlcnMiOlsiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMGEiXSwiZmxlZXRfaWQiOiJhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYSIsImlkIjoiMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDMiLCJpc3N1ZWRfYXRfbXMiOjE3MDAwMDAwMDIwMDAsImlzc3VlciI6ImNsYXVzdHJ1bSIsImtpbmQiOiJmbGVldC1yZXZva2UvdjEifQ"
+      }
+    }
+  }
+}

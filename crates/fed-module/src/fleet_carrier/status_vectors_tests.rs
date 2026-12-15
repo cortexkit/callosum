@@ -5,6 +5,7 @@ use fed_core::{
     identity::{DeviceKeypair, PublicKey},
     profile::Profile,
 };
+use serde_json::value::RawValue;
 use subc_client_rs::{
     test_support::ModuleHarness, HandlerOutcome, ModuleHandler, RequestCtx, RouteBindRequest,
     RouteHandle,
@@ -20,6 +21,7 @@ use crate::{
         rdv_cli_begin_pairing_ceremony_for_machine, rdv_cli_confirm_pairing_ceremony_for_device,
         RdvPairingConfirmationOutcome,
     },
+    subc::{LocalManagementCall, VAULT_MODULE_ID},
 };
 use records::{Cancel, Computers, Grant, Revoke, Setting, SettingSubject};
 
@@ -273,7 +275,12 @@ impl Client {
         let frame = timeout(HANG_GUARD, self.module.read_reply(self.route, corr))
             .await
             .unwrap();
-        assert_eq!(frame.header.ty, ty, "request {request}");
+        assert_eq!(
+            frame.header.ty,
+            ty,
+            "request {request}, reply: {}",
+            String::from_utf8_lossy(&frame.body)
+        );
         serde_json::from_slice(&frame.body).unwrap()
     }
 
@@ -1034,5 +1041,144 @@ async fn fleet_revoke_sign_vectors_match_production() {
             .join(samples["version"].as_str().unwrap())
             .join("cases.json");
         assert_eq!(std::fs::read(published).unwrap(), bytes.as_bytes());
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ClaustrumRevokeCase {
+    request: Value,
+    reply_frame: Option<String>,
+    reply: Option<Box<RawValue>>,
+}
+
+fn claustrum_revoke_cases() -> BTreeMap<String, ClaustrumRevokeCase> {
+    const MANIFEST: &str = include_str!("../../tests/data/claustrum-fleet-revoke-v1/SHA256SUMS");
+    const CASES: &[u8] = include_bytes!("../../tests/data/claustrum-fleet-revoke-v1/cases.json");
+    assert_eq!(
+        fingerprint(MANIFEST.as_bytes()),
+        "5e04cd962de7381f99fd6ca534a1d4b7cade5ebeb0a12db7d9ac743c55cd50be",
+        "Credential Vault fixture manifest differs from the published SHA256SUMS"
+    );
+    assert_eq!(
+        format!("{}  cases.json\n", fingerprint(CASES)),
+        MANIFEST,
+        "cases.json differs from the published checksum"
+    );
+    // Permission listing, revoke intents, signing refusals, and rejection of
+    // malformed caught-up notices are tested by the vault, which owns them.
+    serde_json::from_slice(CASES).unwrap()
+}
+
+struct ReplayVault<'a>(&'a ClaustrumRevokeCase);
+
+#[async_trait::async_trait]
+impl LocalManagementCall for ReplayVault<'_> {
+    async fn call_management(
+        &self,
+        module: &str,
+        body: Vec<u8>,
+        _: Duration,
+    ) -> Result<Vec<u8>, String> {
+        assert_eq!(module, VAULT_MODULE_ID);
+        let actual: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(actual, self.0.request, "sign_revoke request");
+        assert_eq!(self.0.reply_frame.as_deref(), Some("response"));
+        Ok(self.0.reply.as_ref().unwrap().get().as_bytes().to_vec())
+    }
+}
+
+#[async_trait::async_trait]
+impl FleetSigner for ReplayVault<'_> {
+    async fn sign(&self, canonical: &[u8]) -> Result<FleetSignature, SignError> {
+        publish::sign_via_vault(self, canonical).await
+    }
+}
+
+#[tokio::test]
+async fn fleet_carrier_claustrum_fleet_revoke_v1_signing() {
+    let cases = claustrum_revoke_cases();
+    let request = &cases["outbound_revoke_sign"].request;
+    let record = &request["params"]["record"];
+    let sign = &cases["sign_revoke"];
+    // The sample file indents the whole exchange for readability. The wire
+    // record must be compact, with sorted keys, as in the vault's signing input.
+    assert_eq!(
+        serde_json::to_vec(record).unwrap(),
+        URL_SAFE_NO_PAD
+            .decode(sign.request["params"]["record_b64url"].as_str().unwrap())
+            .unwrap(),
+        "outbound_revoke_sign record bytes differ from sign_revoke signing input"
+    );
+    let fleet = record["fleet_id"].as_str().unwrap();
+    let machine = record["computers"][0].as_str().unwrap();
+    let fixture = Fixture::with_ids(fleet, machine, VAULT_MODULE_ID);
+    let mut client = Client::new(&fixture, "reserved:claustrum").await;
+    let reply = client.reply(request, FrameType::Response).await;
+    assert_eq!(
+        reply,
+        json!({"queued": true, "record_id": record["id"]}),
+        "outbound_revoke_sign reply"
+    );
+    client.module.shutdown().await;
+
+    // Sign the queued bytes, not a reconstruction of the sample's record.
+    let carrier = &fixture.carrier;
+    let pending = carrier.store.fleet_publications(fleet).unwrap();
+    assert_eq!(pending.len(), 1, "outbound_revoke_sign outbox");
+    let pending = &pending[0];
+    carrier
+        .publish_one(
+            &carrier.active().unwrap(),
+            fixture.bucket.as_ref(),
+            &ReplayVault(sign),
+            pending,
+        )
+        .await
+        .expect("sign_revoke reply should be accepted for this computer");
+
+    // Publication checks the signer matches this computer without verifying
+    // against a public key; the sample was signed with the vault's test key.
+    let queued = Record::decode(&pending.value).unwrap();
+    let slot = records::bucket_key(&queued).unwrap();
+    let entry = fixture
+        .bucket
+        .get(fleet, Bucket::Records, &slot)
+        .await
+        .unwrap()
+        .unwrap();
+    let container: Value = serde_json::from_slice(&entry.bytes.unwrap()).unwrap();
+    assert_eq!(
+        container["signer"],
+        json!({"key":"computer","box_id":machine})
+    );
+}
+
+#[tokio::test]
+async fn fleet_carrier_claustrum_fleet_revoke_v1_caught_up() {
+    let cases = claustrum_revoke_cases();
+    let mut fixture = Fixture::with_ids("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SELF, VAULT_MODULE_ID);
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(fixture.carrier.clone().run(stop.clone()));
+    let method = "fleet.records_caught_up";
+    let actual = fixture.next_call(method).await;
+    stop.cancel();
+    timeout(HANG_GUARD, task).await.unwrap().unwrap();
+
+    let check_shape = |params: &Value, name: &str| {
+        assert_eq!(params.as_object().unwrap().len(), 2, "{name}: {params}");
+        assert!(params["through"].is_u64(), "{name}: {params}");
+        assert!(params["fleet_id"].is_string(), "{name}: {params}");
+    };
+    check_shape(&actual, "carrier");
+    for name in ["caught_up_current", "caught_up_other_fleet"] {
+        let request = &cases[name].request;
+        assert_eq!(request["method"], method, "{name}");
+        check_shape(&request["params"], name);
+        if name == "caught_up_current" {
+            // An empty fixture bucket reports a `through` revision of zero.
+            let mut expected = request["params"].clone();
+            expected["through"] = json!(0);
+            assert_eq!(actual, expected, "{name} request");
+        }
     }
 }
