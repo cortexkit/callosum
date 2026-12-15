@@ -2116,7 +2116,7 @@ impl PeerAdmission {
                     .roster_entry
                     .as_ref()
                     .and_then(|entry| entry.device_class)
-                    .is_some_and(DeviceClass::is_vault_approver))
+                    .is_some_and(|class| class.may_call_vault_operation(name)))
             || (fed_core::profile::CONSUMED_SERVICES.contains(&module)
                 && !fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&name)
                 && state

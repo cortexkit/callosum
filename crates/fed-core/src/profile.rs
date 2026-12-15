@@ -60,8 +60,11 @@ pub const CONSUMED_SERVICES: &[&str] = &["claustrum"];
 /// ask a vault which computer holds the account's secrets (`secret.home`), and
 /// post a signed approval when a bot's GitHub App gains a repository
 /// (`manifest.approve`) or when a module asks for access to a vault item
-/// (`access.approve`), and seal the vault's recovery passkey file after the
-/// person approves its card (`recovery.passkey_seal_phone`).
+/// (`access.approve`), seal the vault's recovery passkey file after the
+/// person approves its card (`recovery.passkey_seal_phone`), and, from a
+/// package review, see which connections a computer already has
+/// (`connect.describe`) and add a key typed on the phone (`key.deposit`, which
+/// only adds and never reads, replaces or deletes).
 pub const PHONE_VAULT_OPERATIONS: &[&str] = &[
     "secret.home",
     "secret.phone_keys_register",
@@ -74,7 +77,13 @@ pub const PHONE_VAULT_OPERATIONS: &[&str] = &[
     "manifest.approve",
     "access.approve",
     "recovery.passkey_seal_phone",
+    "connect.describe",
+    "key.deposit",
 ];
+
+/// The part of [`PHONE_VAULT_OPERATIONS`] that phones may call but desktop apps
+/// may not: the package review is a phone flow, and was approved for phones.
+pub const PHONE_ONLY_VAULT_OPERATIONS: &[&str] = &["connect.describe", "key.deposit"];
 
 fn exposable_module(module: &str) -> bool {
     !CONSUMED_SERVICES.contains(&module)
@@ -1946,7 +1955,7 @@ impl Error for ProfileError {}
 #[cfg(test)]
 mod tests {
     #[test]
-    fn phone_vault_operations_are_exactly_the_eleven_management_names() {
+    fn phone_vault_operations_are_exactly_the_thirteen_management_names() {
         assert_eq!(
             PHONE_VAULT_OPERATIONS,
             &[
@@ -1961,12 +1970,14 @@ mod tests {
                 "manifest.approve",
                 "access.approve",
                 "recovery.passkey_seal_phone",
+                "connect.describe",
+                "key.deposit",
             ]
         );
     }
 
     #[test]
-    fn phone_vault_profile_allows_the_eleven_without_computer_authority() {
+    fn phone_vault_profile_allows_the_thirteen_without_computer_authority() {
         let mut doc: serde_json::Value =
             serde_json::from_str(&minimal_profile_json(&peer_key_hex())).unwrap();
         for operation in PHONE_VAULT_OPERATIONS {

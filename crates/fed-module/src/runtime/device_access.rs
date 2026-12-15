@@ -255,7 +255,9 @@ impl AccessCatalog {
             );
         }
         if class.is_vault_approver() {
-            for operation in builtin_approver_vault_operations() {
+            for operation in builtin_approver_vault_operations()
+                .filter(|operation| class.may_call_vault_operation(&operation.name))
+            {
                 let Some(facts) = self.facts.get(&operation.module).and_then(|module| {
                     module
                         .operations
@@ -353,7 +355,7 @@ fn inside_hard_limits(operation: &Operation, class: DeviceClass) -> bool {
                 name,
                 declared_operations::OWN_READ | declared_operations::OWN_WATCH
             )))
-        && (!phone_vault || class.is_vault_approver())
+        && (!phone_vault || class.may_call_vault_operation(name))
         && (!fed_core::profile::CONSUMED_SERVICES.contains(&module) || phone_vault)
 }
 

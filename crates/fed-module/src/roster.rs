@@ -100,6 +100,21 @@ impl DeviceClass {
             .any(|class| class.as_str() == name)
     }
 
+    /// Whether this class may call `operation` from the fixed vault list.
+    /// Desktop apps approve like phones, but the package-review operations
+    /// were approved for phones only.
+    pub(crate) fn may_call_vault_operation(self, operation: &str) -> bool {
+        self == Self::Phone
+            || (self == Self::App
+                && !fed_core::profile::PHONE_ONLY_VAULT_OPERATIONS.contains(&operation))
+    }
+
+    pub(crate) fn may_call_vault_operation_class(name: &str, operation: &str) -> bool {
+        Self::VAULT_APPROVERS
+            .iter()
+            .any(|class| class.as_str() == name && class.may_call_vault_operation(operation))
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Phone => "phone",

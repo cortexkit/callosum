@@ -4338,7 +4338,7 @@ fn peer_route_permits_call(
                 .strip_prefix("fed-")
                 .and_then(|harness| harness.split_once(':'))
                 .is_some_and(|(class, _)| {
-                    crate::roster::DeviceClass::is_vault_approver_class(class)
+                    crate::roster::DeviceClass::may_call_vault_operation_class(class, name)
                 });
         }
     }

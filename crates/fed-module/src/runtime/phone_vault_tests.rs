@@ -217,16 +217,27 @@ async fn assert_fixed_vault_actions(class: DeviceClass) {
     assert!(authority
         .declaration_fence("claustrum", CallSurfaceKind::Management, "secret.home")
         .is_none());
+    // Phones get every fixed vault action; apps get all but the phone-only ones.
+    let allowed: Vec<&str> = fed_core::profile::PHONE_VAULT_OPERATIONS
+        .iter()
+        .copied()
+        .filter(|operation| class.may_call_vault_operation(operation))
+        .collect();
+    let phone_only = fed_core::profile::PHONE_ONLY_VAULT_OPERATIONS.len();
+    let all = fed_core::profile::PHONE_VAULT_OPERATIONS.len();
+    let expected = if class == DeviceClass::Phone { all } else { all - phone_only };
+    assert_eq!(allowed.len(), expected);
     for (seq, operation) in fed_core::profile::PHONE_VAULT_OPERATIONS.iter().enumerate() {
-        assert_eq!(
-            peer.call(seq as u64 + 2, operation).await.body,
-            b"vault reply",
-            "{operation}"
-        );
+        let reply = peer.call(seq as u64 + 2, operation).await;
+        if allowed.contains(operation) {
+            assert_eq!(reply.body, b"vault reply", "{operation}");
+        } else {
+            assert_refused(&reply);
+        }
     }
     // Later calls take sequence numbers after the vault operations above.
-    let vault_operations = fed_core::profile::PHONE_VAULT_OPERATIONS.len() as u64;
-    let next = vault_operations + 2;
+    let vault_operations = allowed.len() as u64;
+    let next = fed_core::profile::PHONE_VAULT_OPERATIONS.len() as u64 + 2;
     assert_refused(&peer.call(next, "secret.read").await);
 
     let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&peer.session.shared));
@@ -273,7 +284,7 @@ async fn assert_fixed_vault_actions(class: DeviceClass) {
     assert_eq!(modules[0]["module"], "claustrum");
     let operations = modules[0]["operations"].as_array().unwrap();
     assert_eq!(operations.len() as u64, vault_operations);
-    for name in fed_core::profile::PHONE_VAULT_OPERATIONS {
+    for name in &allowed {
         let row = operations.iter().find(|row| row["name"] == *name).unwrap();
         assert_eq!(row["surface"], "management");
         assert_eq!(row["source"], "declared");

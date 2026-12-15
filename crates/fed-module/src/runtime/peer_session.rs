@@ -1941,7 +1941,8 @@ impl PeerSession {
                         return false;
                     }
                     if fed_core::profile::PHONE_VAULT_OPERATIONS.contains(&operation.as_str()) {
-                        class.is_some_and(DeviceClass::is_vault_approver) && !hold_vault
+                        class.is_some_and(|class| class.may_call_vault_operation(operation))
+                            && !hold_vault
                     } else {
                         !fed_core::profile::CONSUMED_SERVICES.contains(&module.as_str())
                             || class == Some(DeviceClass::Computer)
