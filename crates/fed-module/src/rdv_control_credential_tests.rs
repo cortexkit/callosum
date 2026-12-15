@@ -251,9 +251,13 @@ async fn pending_enrollment_waits_without_control_or_renewal_and_resumes_after_i
         .expect("credential installation must resume ordinary control dialing")
         .unwrap();
     drop(stream);
+    // A hard abort cannot join an already started spawn_blocking closure,
+    // which can still hold the store open when the folder is removed.
     shared.shutdown.cancel();
-    task.abort();
-    let _ = task.await;
+    timeout(Duration::from_secs(30), task)
+        .await
+        .unwrap()
+        .unwrap();
     drop(shared);
     std::fs::remove_dir_all(root).unwrap();
 }
