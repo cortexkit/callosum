@@ -271,6 +271,12 @@ impl FleetCarrier {
                     match seen.as_ref().map(|(_, outcome)| outcome.as_str()) {
                         Some("signer_unknown") => Some("signer_unknown"),
                         Some("deliver")
+                            if meta.kind == super::SETTING
+                                && meta.issuer == super::settings::GUARD =>
+                        {
+                            (!self.settings_available()).then_some("guard_unavailable")
+                        }
+                        Some("deliver")
                             if !guards.get(meta.issuer).is_some_and(|guard| {
                                 guard.ready && guard.kinds.contains(&record.kind())
                             }) =>

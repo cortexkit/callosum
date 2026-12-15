@@ -15,19 +15,20 @@ pub(super) enum Decision {
     Drop(Refusal),
 }
 
-pub(super) fn prefilter(container: &[u8], context: Context<'_>) -> Decision {
-    match records::verify(
+pub(super) fn prefilter(container: &[u8], context: Context<'_>) -> (Decision, Option<Vec<u8>>) {
+    let decision = match records::verify(
         container,
         &Context {
             first_apply: false,
             ..context
         },
     ) {
-        Ok(verified) => Decision::Deliver(verified.record),
+        Ok(verified) => return (Decision::Deliver(verified.record), verified.payload),
         Err(reason @ (Refusal::FleetMismatch | Refusal::NotAddressed)) => Decision::Ignore(reason),
         Err(reason @ (Refusal::SignerUnknown | Refusal::IssuedInFuture)) => Decision::Hold(reason),
         Err(reason) => Decision::Drop(reason),
-    }
+    };
+    (decision, None)
 }
 
 pub(super) fn decode_record(container: &[u8]) -> Option<Record> {

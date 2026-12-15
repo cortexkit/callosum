@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     keybook::FleetKeyBook,
     protocol::{decode_record, prefilter, Decision, Meta, PERMISSIONS},
+    settings::{self, SettingDelivery, SettingsAttempt, SettingsSweep},
     Bucket, BucketEntry, FleetCarrier, FleetLease, Guard, Guards, REVOKE, SETTING,
 };
 use crate::{blocking::run_blocking, store::SeenFleetContainer};
@@ -131,7 +132,7 @@ impl FleetCarrier {
         }
     }
 
-    async fn drive_records(self: &Arc<Self>) {
+    pub(super) async fn drive_records(self: &Arc<Self>) {
         let Some(bucket) = &self.bucket else { return };
         let mut requested = self.cut_requested.subscribe();
         let mut guards = self.guards.clone();
@@ -226,6 +227,7 @@ impl FleetCarrier {
         let mut inventory = BTreeMap::<String, BucketEntry>::new();
         let mut sent = BTreeSet::new();
         let mut attempts = BTreeMap::<String, Instant>::new();
+        let mut settings_attempt = None::<(SettingsAttempt, bool)>;
         let mut changed = self.changed.subscribe();
         for entry in initial.iter() {
             self.republish_deleted(lease, guards, entry).await?;
@@ -327,6 +329,20 @@ impl FleetCarrier {
                     }
                 }
             }
+            if self.settings_available()
+                && settings_attempt.as_ref().is_none_or(|(last, success)| {
+                    !last.unchanged(&sweep.settings)
+                        || ((!success || !sweep.settings.heads.is_empty())
+                            && last.elapsed() >= DELIVERY_RETRY)
+                })
+            {
+                let attempt = SettingsAttempt::new(&sweep.settings);
+                let result = self.deliver_settings(lease, sweep.settings).await;
+                settings_attempt = Some((attempt, result.is_ok()));
+                if let Err(error) = result {
+                    tracing::debug!(target: "runtime", %error, "fleet settings delivery awaits retry");
+                }
+            }
             let retry_at = Instant::now() + sweep.next_check;
             tokio::select! {
                 biased;
@@ -346,9 +362,11 @@ impl FleetCarrier {
     ) -> Result<(), String> {
         if entry.bytes.is_none() {
             self.republish_deleted(lease, guards, &entry).await?;
-        } else {
-            inventory.insert(entry.key.clone(), entry);
+            if !entry.key.starts_with("setting.") {
+                return Ok(());
+            }
         }
+        inventory.insert(entry.key.clone(), entry);
         Ok(())
     }
 
@@ -430,6 +448,9 @@ impl FleetCarrier {
             next_check: DELIVERY_RETRY,
             ..Sweep::default()
         };
+        if self.settings_daemon.is_some() {
+            sweep.settings.load_devices(&book)?;
+        }
         let mut handled = BTreeSet::new();
         for (in_cut, entry) in initial
             .iter()
@@ -441,9 +462,17 @@ impl FleetCarrier {
             }
             if let Some(bytes) = &entry.bytes {
                 let hash = fingerprint(bytes);
-                if handled.insert((entry.key.as_str(), hash.clone())) {
-                    self.scan_one(lease, guards, &book, now, entry, &hash, &mut sweep, in_cut)?;
+                if !handled.insert((entry.key.as_str(), hash.clone())) {
+                    continue;
                 }
+                if !in_cut {
+                    // A new setting slot value replaces the initial snapshot's
+                    // value, even if the replacement fails the pre-filter.
+                    sweep.settings.heads.remove(&entry.key);
+                }
+                self.scan_one(lease, guards, &book, now, entry, &hash, &mut sweep, in_cut)?;
+            } else if !in_cut {
+                sweep.settings.heads.remove(&entry.key);
             }
         }
         Ok(sweep)
@@ -464,7 +493,7 @@ impl FleetCarrier {
         let Some(bytes) = &entry.bytes else {
             return Ok(());
         };
-        let decision = prefilter(
+        let (decision, payload) = prefilter(
             bytes,
             Context {
                 expected_kinds: PERMISSIONS,
@@ -527,6 +556,25 @@ impl FleetCarrier {
                 .saturating_sub(super::protocol::CLOCK_SKEW_MS);
             sweep.next_check = sweep.next_check.min(Duration::from_millis(delay.max(1)));
         }
+        if meta.kind == SETTING && meta.issuer == settings::GUARD {
+            if outcome == "deliver" {
+                let payload = payload.ok_or("verified fleet setting has no payload")?;
+                sweep.settings.heads.insert(
+                    entry.key.clone(),
+                    SettingDelivery {
+                        id: meta.id.into(),
+                        digest,
+                        hash: hash.into(),
+                        record: canonical.expect("verified record has canonical bytes"),
+                        wire: subc_protocol::fleet_settings::FleetDeliverRecord {
+                            container_b64url: URL_SAFE_NO_PAD.encode(bytes),
+                            payload_b64url: URL_SAFE_NO_PAD.encode(payload),
+                        },
+                    },
+                );
+            }
+            return Ok(());
+        }
         let held = matches!(outcome, "signer_unknown" | "issued_in_future");
         if held && meta.kind == REVOKE {
             sweep.held_revoke = true;
@@ -578,6 +626,7 @@ pub(super) struct Sweep {
     pub held_revoke: bool,
     pub blocked: BTreeSet<String>,
     pub deliveries: Vec<Delivery>,
+    pub settings: SettingsSweep,
     next_check: Duration,
     changed: bool,
 }

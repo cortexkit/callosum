@@ -23,6 +23,8 @@ use tokio::sync::{broadcast, mpsc};
 mod membership_tests;
 #[path = "publish_tests.rs"]
 mod publish_tests;
+#[path = "settings_tests.rs"]
+mod settings_tests;
 #[path = "status_vectors_tests.rs"]
 mod status_vectors_tests;
 
@@ -149,7 +151,7 @@ fn fleet_carrier_prefilter_matches_published_vectors_without_first_apply() {
             keys: &keys,
             first_apply: true,
         };
-        let decision = prefilter(case["container"].as_str().unwrap().as_bytes(), ctx);
+        let (decision, _) = prefilter(case["container"].as_str().unwrap().as_bytes(), ctx);
         let (action, reason) = match decision {
             Decision::Deliver(_) => ("deliver", "verified"),
             Decision::Ignore(e) => ("ignore", e.code()),
@@ -190,7 +192,7 @@ fn fleet_carrier_prefilter_matches_published_vectors_without_first_apply() {
         first_apply: true,
     };
     assert!(matches!(
-        prefilter(grant["container"].as_str().unwrap().as_bytes(), context),
+        prefilter(grant["container"].as_str().unwrap().as_bytes(), context).0,
         Decision::Deliver(_)
     ));
 }
@@ -398,6 +400,7 @@ impl Fixture {
             runtime: None,
             guards: receiver,
             caller: Arc::new(FakeGuard(sender)),
+            settings_daemon: None,
             identity: Arc::new(FakeIdentity(fleet.into())),
             bucket: Some(bucket.clone()),
             signer: None,
@@ -743,7 +746,8 @@ async fn fleet_carrier_reports_deduplicate_within_a_spawn_and_reset_on_resync() 
                 keys: &book,
                 first_apply: false
             }
-        ),
+        )
+        .0,
         Decision::Deliver(_)
     ));
     for (seq, state) in [

@@ -194,6 +194,7 @@ fn rotated_computer_revoke_verifies_with_hub_history_and_is_held_after_removal()
                 first_apply: false,
             },
         )
+        .0
     };
     let result = ResultRecord {
         fleet_id: FLEET.into(),

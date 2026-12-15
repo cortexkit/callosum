@@ -25,7 +25,7 @@ fn queue_answer(fixture: &Fixture, record: &Record, seq: u64) -> FleetPublicatio
             answer: &answer,
             answer_bytes: &Record::Result(answer.clone()).canonical_bytes().unwrap(),
             record: &canonical,
-            seq,
+            seq: Some(seq),
             incarnation: "1:1",
         })
         .unwrap();

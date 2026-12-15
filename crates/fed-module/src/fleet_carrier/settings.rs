@@ -1,0 +1,266 @@
+use std::{collections::BTreeMap, sync::Arc};
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use cortexkit_fleet_records::{result::ResultRecord, result::State, Record};
+use subc_protocol::fleet_settings::{
+    FleetDeliverDevice, FleetDeliverRecord, FleetDeliverRequest, FleetDeliverResponse,
+    FleetDeviceKeyForm, FleetRecordState, FLEET_DELIVER_MAX_RECORDS, FLEET_DELIVER_OP,
+};
+use tokio::time::Instant;
+
+use super::{keybook::FleetKeyBook, Bucket, FleetCarrier, FleetLease, CALL_TIMEOUT};
+use crate::{blocking::run_blocking, store::FleetReportWrite};
+
+pub(super) const GUARD: &str = "subc";
+
+#[async_trait::async_trait]
+pub(super) trait SettingsDaemon: Send + Sync {
+    fn daemon_ops(&self) -> &[String];
+
+    async fn deliver(&self, request: FleetDeliverRequest) -> Result<FleetDeliverResponse, String>;
+}
+
+pub(super) struct SettingDelivery {
+    pub id: String,
+    pub digest: String,
+    pub hash: String,
+    pub record: Vec<u8>,
+    pub wire: FleetDeliverRecord,
+}
+
+#[derive(Default)]
+pub(super) struct SettingsSweep {
+    pub heads: BTreeMap<String, SettingDelivery>,
+    pub devices: Vec<FleetDeliverDevice>,
+}
+
+impl SettingsSweep {
+    pub fn load_devices(&mut self, book: &FleetKeyBook) -> Result<(), String> {
+        self.devices = book
+            .devices
+            .iter()
+            .map(|(fingerprint, key)| {
+                let form = match key.public_key.len() {
+                    65 => FleetDeviceKeyForm::P256,
+                    294 => FleetDeviceKeyForm::Rsa,
+                    _ => return Err("unrecognized fleet device key form".into()),
+                };
+                Ok(FleetDeliverDevice {
+                    fingerprint: fingerprint.clone(),
+                    form,
+                    key_b64url: URL_SAFE_NO_PAD.encode(&key.public_key),
+                    registered_at_ms: key.registered_at_ms,
+                    removed_after_ms: key.removed_after,
+                })
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(())
+    }
+}
+
+pub(super) struct SettingsAttempt {
+    heads: Vec<String>,
+    devices: Vec<FleetDeliverDevice>,
+    at: Instant,
+}
+
+struct SettingAnswer {
+    record: Vec<u8>,
+    answer: ResultRecord,
+    canonical: Vec<u8>,
+}
+
+impl SettingsAttempt {
+    pub fn new(sweep: &SettingsSweep) -> Self {
+        Self {
+            heads: sweep
+                .heads
+                .values()
+                .map(|delivery| delivery.hash.clone())
+                .collect(),
+            devices: sweep.devices.clone(),
+            at: Instant::now(),
+        }
+    }
+
+    pub fn unchanged(&self, sweep: &SettingsSweep) -> bool {
+        self.devices == sweep.devices
+            && self
+                .heads
+                .iter()
+                .map(String::as_str)
+                .eq(sweep.heads.values().map(|d| d.hash.as_str()))
+    }
+
+    pub fn elapsed(&self) -> std::time::Duration {
+        self.at.elapsed()
+    }
+}
+
+impl FleetCarrier {
+    pub(super) fn settings_available(&self) -> bool {
+        self.settings_daemon
+            .as_ref()
+            .is_some_and(|daemon| advertised(daemon.as_ref()))
+    }
+
+    pub(super) async fn deliver_settings(
+        self: &Arc<Self>,
+        lease: &FleetLease,
+        sweep: SettingsSweep,
+    ) -> Result<(), String> {
+        let Some(daemon) = self
+            .settings_daemon
+            .as_ref()
+            .filter(|daemon| advertised(daemon.as_ref()))
+        else {
+            return Ok(());
+        };
+        let mut ordered: Vec<_> = sweep.heads.into_values().collect();
+        ordered
+            .sort_unstable_by(|a, b| (&a.id, &a.digest, &a.hash).cmp(&(&b.id, &b.digest, &b.hash)));
+        if ordered.is_empty() {
+            // A watch can wait silently across a hub loss. A failed read must
+            // not look like an empty fleet, which could clear older settings.
+            let bucket = self.bucket.as_ref().ok_or("hub unavailable")?;
+            tokio::time::timeout(
+                CALL_TIMEOUT,
+                bucket.get(&lease.id, Bucket::Records, "setting"),
+            )
+            .await
+            .map_err(|_| "fleet settings liveness read timed out")??;
+            return self
+                .deliver_settings_batch(lease, daemon.as_ref(), sweep.devices, vec![])
+                .await;
+        }
+        let mut ordered = ordered.into_iter().peekable();
+        while let Some(first) = ordered.next() {
+            let mut batch = vec![first];
+            while batch.len() < FLEET_DELIVER_MAX_RECORDS
+                && ordered
+                    .peek()
+                    .is_some_and(|next| next.id != batch[batch.len() - 1].id)
+            {
+                batch.push(ordered.next().expect("peeked setting"));
+            }
+            // The reply names only the id and may omit an entry. Separate
+            // identical ids so every answer binds to exactly one digest.
+            self.deliver_settings_batch(lease, daemon.as_ref(), sweep.devices.clone(), batch)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn deliver_settings_batch(
+        self: &Arc<Self>,
+        lease: &FleetLease,
+        daemon: &dyn SettingsDaemon,
+        devices: Vec<FleetDeliverDevice>,
+        batch: Vec<SettingDelivery>,
+    ) -> Result<(), String> {
+        if !advertised(daemon) {
+            return Err("fleet settings control op no longer advertised".into());
+        }
+        let request = FleetDeliverRequest {
+            fleet_id: lease.id.clone(),
+            devices,
+            records: batch.iter().map(|delivery| delivery.wire.clone()).collect(),
+        };
+        let response = tokio::select! {
+            biased;
+            () = lease.cancelled.cancelled() => return Err("fleet changed".into()),
+            result = tokio::time::timeout(CALL_TIMEOUT, daemon.deliver(request)) => {
+                result.map_err(|_| "fleet settings delivery timed out")??
+            }
+        };
+        let answers = self.settings_answers(lease, batch, response)?;
+        if answers.is_empty() {
+            return Ok(());
+        }
+        let carrier = self.clone();
+        let lease = lease.clone();
+        let changed = run_blocking("fleet settings answers", move || {
+            let fence = carrier.fence.lock().unwrap_or_else(|p| p.into_inner());
+            if !fence
+                .active
+                .as_ref()
+                .is_some_and(|active| active.generation == lease.generation)
+            {
+                return Ok(false);
+            }
+            let mut changed = false;
+            for entry in answers {
+                changed |= carrier
+                    .store
+                    .fleet_write_report(FleetReportWrite {
+                        answer: &entry.answer,
+                        answer_bytes: &entry.canonical,
+                        record: &entry.record,
+                        seq: None,
+                        incarnation: GUARD,
+                    })
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok::<_, String>(changed)
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        if changed {
+            self.signal();
+        }
+        Ok(())
+    }
+
+    fn settings_answers(
+        &self,
+        lease: &FleetLease,
+        batch: Vec<SettingDelivery>,
+        response: FleetDeliverResponse,
+    ) -> Result<Vec<SettingAnswer>, String> {
+        let mut delivered = batch.into_iter();
+        response
+            .results
+            .into_iter()
+            .map(|result| {
+                let request = delivered
+                    .find(|entry| entry.id == result.record_id)
+                    .ok_or("unexpected fleet settings reply id")?;
+                let answer = ResultRecord {
+                    fleet_id: lease.id.clone(),
+                    machine_id: self.machine.clone(),
+                    record_id: request.id,
+                    record_digest: request.digest,
+                    guard: GUARD.into(),
+                    state: result_state(result.state)?,
+                    reason: result.reason,
+                    superseded_by: None,
+                    revision: 0,
+                    at_ms: (self.report_time)(),
+                };
+                let canonical = Record::Result(answer.clone())
+                    .canonical_bytes()
+                    .map_err(|error| error.to_string())?;
+                Ok(SettingAnswer {
+                    record: request.record,
+                    answer,
+                    canonical,
+                })
+            })
+            .collect()
+    }
+}
+
+fn advertised(daemon: &dyn SettingsDaemon) -> bool {
+    daemon.daemon_ops().iter().any(|op| op == FLEET_DELIVER_OP)
+}
+
+pub(super) fn result_state(state: FleetRecordState) -> Result<State, String> {
+    match state {
+        FleetRecordState::Applied => Ok(State::Applied),
+        FleetRecordState::AppliedOverridden => Ok(State::AppliedOverridden),
+        FleetRecordState::Waiting => Ok(State::Waiting),
+        FleetRecordState::Refused => Ok(State::Refused),
+        FleetRecordState::Superseded => Ok(State::Superseded),
+        _ => Err("unrecognized fleet settings result state".into()),
+    }
+}

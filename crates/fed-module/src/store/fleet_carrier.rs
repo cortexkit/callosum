@@ -11,7 +11,7 @@ pub(crate) struct FleetReportWrite<'a> {
     pub answer: &'a cortexkit_fleet_records::result::ResultRecord,
     pub answer_bytes: &'a [u8],
     pub record: &'a [u8],
-    pub seq: u64,
+    pub seq: Option<u64>,
     pub incarnation: &'a str,
 }
 
@@ -157,12 +157,29 @@ impl FedStore {
     pub(crate) fn fleet_write_report(
         &self,
         report: FleetReportWrite<'_>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
+        use cortexkit_fleet_records::Record;
+
         self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             let answer = report.answer;
+            if report.seq.is_none() {
+                // The daemon has no sequence number. Compare its verdict, not
+                // the time or revision added by the carrier.
+                let previous: Option<Vec<u8>> = tx.query_row(
+                    "SELECT answer FROM fleet_answers WHERE fleet_id = ?1 AND record_id = ?2 AND record_digest = ?3 AND issuer = ?4",
+                    rusqlite::params![answer.fleet_id, answer.record_id, answer.record_digest, answer.guard],
+                    |row| row.get(0),
+                ).optional()?;
+                if matches!(previous.as_deref().map(Record::decode), Some(Ok(Record::Result(previous)))
+                    if previous.state == answer.state && previous.reason == answer.reason
+                        && previous.superseded_by == answer.superseded_by)
+                {
+                    return Ok(false);
+                }
+            }
             // A big-endian blob preserves the full unsigned counter range and its ordering.
-            let seq = report.seq.to_be_bytes();
+            let seq = report.seq.map(u64::to_be_bytes);
             // A new guard spawn can start with a restored counter. Within one
             // spawn, a replay at or below the last counter changes nothing.
             let changed = tx.execute(
@@ -171,8 +188,8 @@ impl FedStore {
                  ON CONFLICT(fleet_id, record_id, record_digest) DO UPDATE SET
                     seq = excluded.seq, answered_by = excluded.answered_by, answer = excluded.answer
                  WHERE issuer = excluded.issuer
-                   AND (answered_by != excluded.answered_by OR seq IS NULL OR seq < excluded.seq)",
-                rusqlite::params![answer.fleet_id, answer.record_id, answer.record_digest, answer.guard, seq.as_slice(), report.incarnation, report.answer_bytes, report.record],
+                    AND (excluded.seq IS NULL OR answered_by != excluded.answered_by OR seq IS NULL OR seq < excluded.seq)",
+                rusqlite::params![answer.fleet_id, answer.record_id, answer.record_digest, answer.guard, seq.as_ref().map(|seq| seq.as_slice()), report.incarnation, report.answer_bytes, report.record],
             )?;
             if changed != 0 {
                 tx.execute(
@@ -182,7 +199,8 @@ impl FedStore {
                     rusqlite::params![answer.fleet_id, answer.record_id, answer.record_digest, answer.guard, report.answer_bytes],
                 )?;
             }
-            tx.commit()
+            tx.commit()?;
+            Ok(changed != 0)
         })
     }
 

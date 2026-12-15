@@ -1,0 +1,457 @@
+use std::sync::atomic::Ordering;
+
+use cortexkit_fleet_records::{Setting, SettingSubject};
+use subc_protocol::fleet_settings::{
+    FleetDeliverRequest, FleetDeliverResponse, FleetDeliverResult, FleetDeviceKeyForm,
+    FleetRecordState, FLEET_DELIVER_OP,
+};
+
+use super::{super::settings::SettingsDaemon, *};
+
+const PAYLOAD: &[u8] = br#"{"set":9}"#;
+const ISSUER_SUBC: &str = "subc";
+
+type Verdict = (FleetRecordState, Option<String>);
+
+struct Daemon {
+    ops: Vec<String>,
+    calls: Mutex<Vec<FleetDeliverRequest>>,
+    called: tokio::sync::Notify,
+    verdict: Mutex<Verdict>,
+    omit: BTreeSet<String>,
+    before_reply: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    held: Mutex<Option<(String, bool)>>,
+}
+
+impl Daemon {
+    fn new(ops: &[&str]) -> Self {
+        Self {
+            ops: ops.iter().map(|op| (*op).into()).collect(),
+            calls: Mutex::default(),
+            called: tokio::sync::Notify::new(),
+            verdict: Mutex::new((FleetRecordState::Applied, None)),
+            omit: BTreeSet::new(),
+            before_reply: Mutex::default(),
+            held: Mutex::default(),
+        }
+    }
+
+    async fn wait_calls(&self, n: usize) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while self.calls.lock().unwrap().len() < n {
+                self.called.notified().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[async_trait::async_trait]
+impl SettingsDaemon for Daemon {
+    fn daemon_ops(&self) -> &[String] {
+        &self.ops
+    }
+
+    async fn deliver(&self, request: FleetDeliverRequest) -> Result<FleetDeliverResponse, String> {
+        let (state, reason) = self.verdict.lock().unwrap().clone();
+        let results = request
+            .records
+            .iter()
+            .filter_map(|record| {
+                assert_eq!(
+                    URL_SAFE_NO_PAD.decode(&record.payload_b64url).unwrap(),
+                    PAYLOAD
+                );
+                let bytes = URL_SAFE_NO_PAD.decode(&record.container_b64url).unwrap();
+                let Record::Setting(setting) = protocol::decode_record(&bytes).unwrap() else {
+                    panic!("expected a setting")
+                };
+                assert_eq!(setting.issuer, ISSUER_SUBC);
+                (!self.omit.contains(&setting.id))
+                    .then(|| FleetDeliverResult::new(setting.id, state, reason.clone()))
+            })
+            .collect();
+        let mut held = self.held.lock().unwrap();
+        if !request.records.is_empty()
+            || held
+                .as_ref()
+                .is_none_or(|(fleet, _)| fleet != &request.fleet_id)
+        {
+            *held = Some((request.fleet_id.clone(), !request.records.is_empty()));
+        }
+        drop(held);
+        self.calls.lock().unwrap().push(request);
+        self.called.notify_one();
+        if let Some(before_reply) = self.before_reply.lock().unwrap().take() {
+            before_reply();
+        }
+        Ok(FleetDeliverResponse::new(results))
+    }
+}
+
+fn fixture(daemon: Arc<Daemon>) -> (Fixture, p256::ecdsa::SigningKey) {
+    let mut fixture = Fixture::new();
+    Arc::get_mut(&mut fixture.carrier).unwrap().settings_daemon = Some(daemon);
+    let device = p256::ecdsa::SigningKey::from_slice(&[42; 32]).unwrap();
+    let point = device.verifying_key().to_encoded_point(false);
+    fixture
+        .carrier
+        .store
+        .local_approval_key_register(
+            None,
+            crate::approval_public_key::ApprovalKey::parse(point.as_bytes()).unwrap(),
+            || 37,
+            || true,
+        )
+        .unwrap()
+        .unwrap();
+    (fixture, device)
+}
+
+fn setting(device: &p256::ecdsa::SigningKey, id: u32, subject: u32) -> (BucketEntry, Lookup) {
+    let id = format!("{id:032x}");
+    let record = Record::Setting(Setting {
+        id: id.clone(),
+        fleet_id: FLEET.into(),
+        issuer: ISSUER_SUBC.into(),
+        subject: SettingSubject {
+            guard: "fixture-module".into(),
+            key: format!("/setting-{subject}"),
+        },
+        value_digest: fingerprint(PAYLOAD),
+        supersedes: None,
+        generation: 1,
+        issued_at_ms: 100,
+    });
+    let signer = Signer::Device {
+        fingerprint: fingerprint(device.verifying_key().to_encoded_point(false).as_bytes()),
+    };
+    let signature: p256::ecdsa::Signature = device.sign(&records::signing_input(&record, &signer));
+    let bytes = records::encode_container(
+        &record,
+        &signer,
+        signature.to_der().as_bytes(),
+        Some(PAYLOAD),
+    )
+    .unwrap();
+    let lookup = Lookup {
+        id,
+        digest: fingerprint(&record.canonical_bytes().unwrap()),
+    };
+    let entry = BucketEntry {
+        key: records::bucket_key(&record).unwrap(),
+        revision: 1,
+        bytes: Some(bytes),
+    };
+    (entry, lookup)
+}
+
+fn target(carrier: &FleetCarrier, lease: &FleetLease, lookup: &Lookup) -> Value {
+    carrier
+        .status_row(
+            lease,
+            lookup,
+            &carrier.book().unwrap(),
+            &Results::default(),
+            &Guards::default(),
+        )
+        .unwrap()["targets"][0]
+        .clone()
+}
+
+async fn sweep(fixture: &Fixture, entries: &[BucketEntry]) {
+    let lease = fixture.carrier.active().unwrap();
+    let sweep = fixture
+        .carrier
+        .scan(&lease, &Guards::default(), entries, &[])
+        .unwrap();
+    assert!(
+        sweep.deliveries.is_empty(),
+        "daemon settings must not call a module"
+    );
+    assert!(
+        sweep.blocked.is_empty(),
+        "daemon settings must not block module caught-up"
+    );
+    fixture
+        .carrier
+        .deliver_settings(&lease, sweep.settings)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn fleet_carrier_settings_needs_hello_ack_op() {
+    let daemon = Arc::new(Daemon::new(&["config.get"]));
+    let (fixture, device) = fixture(daemon.clone());
+    let (entry, lookup) = setting(&device, 1, 1);
+    sweep(&fixture, &[entry]).await;
+    assert!(daemon.calls.lock().unwrap().is_empty());
+    let lease = fixture.carrier.active().unwrap();
+    assert_eq!(
+        target(&fixture.carrier, &lease, &lookup),
+        json!({
+            "machine_id":SELF, "state":"waiting", "reason":"guard_unavailable"
+        })
+    );
+    assert!(fixture
+        .carrier
+        .store
+        .fleet_publications(FLEET)
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn fleet_carrier_settings_batch_in_id_order_without_shifting_omitted_answers() {
+    let mut daemon = Daemon::new(&[FLEET_DELIVER_OP]);
+    daemon.omit.insert(format!("{:032x}", 3));
+    let daemon = Arc::new(daemon);
+    let (fixture, device) = fixture(daemon.clone());
+    let (entries, lookups): (Vec<_>, Vec<_>) =
+        (1..=130).rev().map(|id| setting(&device, id, id)).unzip();
+    sweep(&fixture, &entries).await;
+    let calls = daemon.calls.lock().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|call| call.records.len())
+            .collect::<Vec<_>>(),
+        [64, 64, 2]
+    );
+    let key = device.verifying_key().to_encoded_point(false);
+    for call in &*calls {
+        assert_eq!(call.fleet_id, FLEET);
+        assert_eq!(call.devices.len(), 1);
+        assert_eq!(call.devices[0].fingerprint, fingerprint(key.as_bytes()));
+        assert_eq!(
+            call.devices[0].key_b64url,
+            URL_SAFE_NO_PAD.encode(key.as_bytes())
+        );
+        assert_eq!(call.devices[0].form, FleetDeviceKeyForm::P256);
+        assert_eq!(call.devices[0].registered_at_ms, 37);
+        assert_eq!(call.devices[0].removed_after_ms, None);
+    }
+    let ids = calls
+        .iter()
+        .flat_map(|call| &call.records)
+        .map(|r| {
+            let bytes = URL_SAFE_NO_PAD.decode(&r.container_b64url).unwrap();
+            Meta::from_record(&protocol::decode_record(&bytes).unwrap())
+                .unwrap()
+                .id
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        lookups
+            .iter()
+            .rev()
+            .map(|lookup| lookup.id.clone())
+            .collect::<Vec<_>>()
+    );
+    let carrier = &fixture.carrier;
+    let lease = carrier.active().unwrap();
+    for lookup in &lookups {
+        let answer = carrier
+            .store
+            .fleet_answer(FLEET, &lookup.id, &lookup.digest)
+            .unwrap();
+        if daemon.omit.contains(&lookup.id) {
+            assert!(answer.is_none());
+            assert_eq!(target(carrier, &lease, lookup)["state"], "pending");
+        } else {
+            let Record::Result(answer) = Record::decode(&answer.unwrap().answer).unwrap() else {
+                panic!("expected an answer")
+            };
+            assert_eq!(answer.guard, ISSUER_SUBC);
+            assert_eq!(answer.record_id, lookup.id);
+            assert_eq!(answer.record_digest, lookup.digest);
+        }
+    }
+}
+
+#[tokio::test]
+async fn fleet_carrier_settings_only_publish_changed_verdicts_at_higher_revisions() {
+    let daemon = Arc::new(Daemon::new(&[FLEET_DELIVER_OP]));
+    let (fixture, device) = fixture(daemon.clone());
+    let (entry, lookup) = setting(&device, 1, 1);
+    let carrier = &fixture.carrier;
+    let lease = carrier.active().unwrap();
+    let key = SigningKey::from_bytes(&[22; 32]);
+    install_self_key(carrier, &key);
+    let signer = MemorySigner(key);
+    let slot = records::result_key(&lookup.id, SELF).unwrap();
+    let cases = [
+        (
+            FleetRecordState::AppliedOverridden,
+            "applied_overridden",
+            None,
+        ),
+        (
+            FleetRecordState::Waiting,
+            "waiting",
+            Some("guard_unavailable"),
+        ),
+        (
+            FleetRecordState::Refused,
+            "refused",
+            Some("new_schema_reason"),
+        ),
+        (
+            FleetRecordState::Refused,
+            "refused",
+            Some("different_schema_reason"),
+        ),
+        (
+            FleetRecordState::Superseded,
+            "superseded",
+            Some("generation_conflict"),
+        ),
+    ];
+    let mut slot_revision = 0;
+    for (n, (verdict, state, reason)) in cases.into_iter().enumerate() {
+        *daemon.verdict.lock().unwrap() = (verdict, reason.map(str::to_owned));
+        sweep(&fixture, std::slice::from_ref(&entry)).await;
+        let outbox = carrier.store.fleet_publications(FLEET).unwrap();
+        assert_eq!(outbox.len(), 1);
+        assert!(outbox[0].seq.is_none());
+        carrier
+            .publish_one(&lease, fixture.bucket.as_ref(), &signer, &outbox[0])
+            .await
+            .unwrap();
+        let published = fixture
+            .bucket
+            .get(FLEET, Bucket::Results, &slot)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(published.revision > slot_revision);
+        slot_revision = published.revision;
+        let signed = published.bytes.unwrap();
+        let Record::Result(result) = protocol::decode_any(&signed).unwrap() else {
+            panic!("expected a result")
+        };
+        assert_eq!(result.revision, n as u64 + 1);
+        assert_eq!(result.guard, ISSUER_SUBC);
+        let status = target(carrier, &lease, &lookup);
+        assert_eq!(status["state"], state);
+        assert_eq!(status.get("reason").and_then(Value::as_str), reason);
+        assert_eq!(status["revision"], result.revision);
+        // The published row now has metadata that was not in the daemon's
+        // reply. Repeating the verdict must not enqueue it again.
+        sweep(&fixture, std::slice::from_ref(&entry)).await;
+        assert!(carrier.store.fleet_publications(FLEET).unwrap().is_empty());
+        let still_published = fixture
+            .bucket
+            .get(FLEET, Bucket::Results, &slot)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(still_published.revision, slot_revision);
+        assert_eq!(still_published.bytes.as_deref(), Some(signed.as_slice()));
+    }
+}
+
+#[tokio::test]
+async fn fleet_carrier_settings_fleet_change_fences_late_reply_and_remaining_batches() {
+    let daemon = Arc::new(Daemon::new(&[FLEET_DELIVER_OP]));
+    let (fixture, device) = fixture(daemon.clone());
+    let lease = fixture.carrier.active().unwrap();
+    let (entries, lookups): (Vec<_>, Vec<_>) = (1..=65).map(|id| setting(&device, id, id)).unzip();
+    let carrier = fixture.carrier.clone();
+    *daemon.before_reply.lock().unwrap() = Some(Box::new(move || {
+        carrier.set_fleet(Ok(Some("new-fleet".into())))
+    }));
+    let carrier = &fixture.carrier;
+    let cut = carrier
+        .scan(&lease, &Guards::default(), &entries, &[])
+        .unwrap();
+    assert!(carrier
+        .deliver_settings(&lease, cut.settings)
+        .await
+        .is_err());
+    assert_eq!(carrier.active().unwrap().id, "new-fleet");
+    assert_eq!(daemon.calls.lock().unwrap().len(), 1);
+    assert!(carrier
+        .store
+        .fleet_publications("new-fleet")
+        .unwrap()
+        .is_empty());
+    assert!(carrier.store.fleet_publications(FLEET).unwrap().is_empty());
+    assert!(carrier
+        .store
+        .fleet_answer(FLEET, &lookups[0].id, &lookups[0].digest)
+        .unwrap()
+        .is_none());
+}
+
+fn write_setting(fixture: &Fixture, entry: BucketEntry, expected: Option<u64>) {
+    fixture
+        .bucket
+        .write(
+            FLEET,
+            Bucket::Records,
+            &entry.key,
+            entry.bytes.unwrap(),
+            expected,
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn fleet_carrier_settings_refresh_heads_on_change_and_new_cut_and_clear_on_empty_fleet() {
+    let daemon = Arc::new(Daemon::new(&[FLEET_DELIVER_OP]));
+    let (fixture, device) = fixture(daemon.clone());
+    fixture.guards.send_replace(Guards::default());
+    let (initial, _) = setting(&device, 1, 1);
+    write_setting(&fixture, initial, None);
+    let carrier = fixture.carrier.clone();
+    let writer = tokio::spawn(async move { carrier.drive_records().await });
+    daemon.wait_calls(1).await;
+    let (next, _) = setting(&device, 2, 1);
+    let next_bytes = URL_SAFE_NO_PAD.encode(next.bytes.as_ref().unwrap());
+    write_setting(&fixture, next, Some(1));
+    daemon.wait_calls(2).await;
+    fixture.carrier.recut();
+    daemon.wait_calls(3).await;
+    fixture.carrier.set_fleet(Ok(Some("empty-fleet".into())));
+    daemon.wait_calls(4).await;
+    writer.abort();
+    assert!(writer.await.unwrap_err().is_cancelled());
+    let calls = daemon.calls.lock().unwrap();
+    assert_eq!(calls.len(), 4);
+    for call in &calls[1..3] {
+        assert_eq!(call.fleet_id, FLEET);
+        assert_eq!(call.records.len(), 1);
+        assert_eq!(call.records[0].container_b64url, next_bytes);
+    }
+    assert_eq!(calls[3].fleet_id, "empty-fleet");
+    assert!(calls[3].records.is_empty());
+    assert_eq!(
+        *daemon.held.lock().unwrap(),
+        Some(("empty-fleet".into(), false))
+    );
+}
+
+#[tokio::test]
+async fn fleet_carrier_settings_failed_hub_read_is_not_an_empty_fleet() {
+    let daemon = Arc::new(Daemon::new(&[FLEET_DELIVER_OP]));
+    let (fixture, _) = fixture(daemon.clone());
+    *daemon.held.lock().unwrap() = Some(("old-fleet".into(), true));
+    let carrier = &fixture.carrier;
+    let lease = carrier.active().unwrap();
+    let empty_cut = carrier.scan(&lease, &Guards::default(), &[], &[]).unwrap();
+    fixture.bucket.down.store(true, Ordering::Relaxed);
+    assert_eq!(
+        carrier.deliver_settings(&lease, empty_cut.settings).await,
+        Err("hub unavailable".into())
+    );
+    assert!(daemon.calls.lock().unwrap().is_empty());
+    assert_eq!(
+        *daemon.held.lock().unwrap(),
+        Some(("old-fleet".into(), true))
+    );
+}

@@ -7,6 +7,7 @@ mod management;
 mod membership;
 mod protocol;
 mod publish;
+mod settings;
 mod status;
 
 use std::{
@@ -263,6 +264,7 @@ pub struct FleetCarrier {
     runtime: Option<Arc<RendezvousRuntime>>,
     guards: watch::Receiver<Guards>,
     caller: Arc<dyn GuardCaller>,
+    settings_daemon: Option<Arc<dyn settings::SettingsDaemon>>,
     identity: Arc<dyn FleetIdentity>,
     membership: membership::Membership,
     bucket: Option<Arc<dyn FleetBucket>>,
@@ -298,6 +300,7 @@ impl FleetCarrier {
             runtime: Some(runtime),
             guards,
             caller: dispatch.clone(),
+            settings_daemon: None,
             identity: dispatch.clone(),
             signer: Some(dispatch.clone()),
             membership: membership::Membership::new(dispatch, entorhinal_catalog),

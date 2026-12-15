@@ -319,7 +319,7 @@ impl FleetCarrier {
                         answer: &answer,
                         answer_bytes: &answer_bytes,
                         record: &record,
-                        seq,
+                        seq: Some(seq),
                         incarnation: &incarnation,
                     })
                     .map_err(Error::backend)
