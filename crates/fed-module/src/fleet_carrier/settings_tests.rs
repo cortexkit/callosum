@@ -18,6 +18,7 @@ struct Daemon {
     calls: Mutex<Vec<FleetDeliverRequest>>,
     called: tokio::sync::Notify,
     verdict: Mutex<Verdict>,
+    reply: Mutex<Option<FleetDeliverResponse>>,
     omit: BTreeSet<String>,
     before_reply: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     held: Mutex<Option<(String, bool)>>,
@@ -30,6 +31,7 @@ impl Daemon {
             calls: Mutex::default(),
             called: tokio::sync::Notify::new(),
             verdict: Mutex::new((FleetRecordState::Applied, None)),
+            reply: Mutex::default(),
             omit: BTreeSet::new(),
             before_reply: Mutex::default(),
             held: Mutex::default(),
@@ -86,7 +88,12 @@ impl SettingsDaemon for Daemon {
         if let Some(before_reply) = self.before_reply.lock().unwrap().take() {
             before_reply();
         }
-        Ok(FleetDeliverResponse::new(results))
+        Ok(self
+            .reply
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(|| FleetDeliverResponse::new(results)))
     }
 }
 
@@ -274,6 +281,63 @@ async fn fleet_carrier_settings_batch_in_id_order_without_shifting_omitted_answe
 }
 
 #[tokio::test]
+async fn fleet_carrier_settings_reject_entire_batch_for_unexpected_or_duplicate_id() {
+    let daemon = Arc::new(Daemon::new(&[FLEET_DELIVER_OP]));
+    let (fixture, device) = fixture(daemon.clone());
+    let (first, first_lookup) = setting(&device, 1, 1);
+    let (second, second_lookup) = setting(&device, 2, 2);
+    let entries = [first, second];
+    let carrier = &fixture.carrier;
+    let lease = carrier.active().unwrap();
+    for bad_id in [&first_lookup.id, "ffffffffffffffffffffffffffffffff"] {
+        *daemon.reply.lock().unwrap() = Some(FleetDeliverResponse::new(vec![
+            FleetDeliverResult::new(&first_lookup.id, FleetRecordState::Applied, None),
+            FleetDeliverResult::new(bad_id, FleetRecordState::Applied, None),
+        ]));
+        let cut = carrier
+            .scan(&lease, &Guards::default(), &entries, &[])
+            .unwrap();
+        assert_eq!(
+            carrier.deliver_settings(&lease, cut.settings).await,
+            Err("unexpected fleet settings reply id".into())
+        );
+        assert!(carrier.store.fleet_publications(FLEET).unwrap().is_empty());
+        for lookup in [&first_lookup, &second_lookup] {
+            assert!(carrier
+                .store
+                .fleet_answer(FLEET, &lookup.id, &lookup.digest)
+                .unwrap()
+                .is_none());
+        }
+    }
+    assert_eq!(daemon.calls.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn fleet_carrier_settings_superseded_rejects_reasons_other_than_generation_conflict() {
+    let daemon = Arc::new(Daemon::new(&[FLEET_DELIVER_OP]));
+    let (fixture, device) = fixture(daemon.clone());
+    let (entry, lookup) = setting(&device, 1, 1);
+    let carrier = &fixture.carrier;
+    let lease = carrier.active().unwrap();
+    *daemon.verdict.lock().unwrap() = (FleetRecordState::Superseded, Some("value_invalid".into()));
+    let cut = carrier
+        .scan(&lease, &Guards::default(), &[entry], &[])
+        .unwrap();
+    assert_eq!(
+        carrier.deliver_settings(&lease, cut.settings).await,
+        Err(records::Refusal::RecordInvalid.to_string())
+    );
+    assert!(carrier.store.fleet_publications(FLEET).unwrap().is_empty());
+    assert!(carrier
+        .store
+        .fleet_answer(FLEET, &lookup.id, &lookup.digest)
+        .unwrap()
+        .is_none());
+    assert_eq!(daemon.calls.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn fleet_carrier_settings_only_publish_changed_verdicts_at_higher_revisions() {
     let daemon = Arc::new(Daemon::new(&[FLEET_DELIVER_OP]));
     let (fixture, device) = fixture(daemon.clone());
@@ -283,6 +347,16 @@ async fn fleet_carrier_settings_only_publish_changed_verdicts_at_higher_revision
     let key = SigningKey::from_bytes(&[22; 32]);
     install_self_key(carrier, &key);
     let signer = MemorySigner(key);
+    let result_keys = carrier.book().unwrap();
+    let result_context = records::result::ResultContext {
+        fleet_id: FLEET,
+        machine_id: SELF,
+        expected_guard: ISSUER_SUBC,
+        now_ms: fed_core::time::now_ms().saturating_add(1000),
+        keys: &result_keys,
+        record_id: &lookup.id,
+        record_digest: &lookup.digest,
+    };
     let slot = records::result_key(&lookup.id, SELF).unwrap();
     let cases = [
         (
@@ -305,6 +379,7 @@ async fn fleet_carrier_settings_only_publish_changed_verdicts_at_higher_revision
             "refused",
             Some("different_schema_reason"),
         ),
+        (FleetRecordState::Superseded, "superseded", None),
         (
             FleetRecordState::Superseded,
             "superseded",
@@ -331,14 +406,14 @@ async fn fleet_carrier_settings_only_publish_changed_verdicts_at_higher_revision
         assert!(published.revision > slot_revision);
         slot_revision = published.revision;
         let signed = published.bytes.unwrap();
-        let Record::Result(result) = protocol::decode_any(&signed).unwrap() else {
-            panic!("expected a result")
-        };
+        let result = records::result::verify(&signed, &result_context).unwrap();
         assert_eq!(result.revision, n as u64 + 1);
         assert_eq!(result.guard, ISSUER_SUBC);
+        assert_eq!(result.superseded_by, None);
         let status = target(carrier, &lease, &lookup);
         assert_eq!(status["state"], state);
         assert_eq!(status.get("reason").and_then(Value::as_str), reason);
+        assert!(!status.as_object().unwrap().contains_key("superseded_by"));
         assert_eq!(status["revision"], result.revision);
         // The published row now has metadata that was not in the daemon's
         // reply. Repeating the verdict must not enqueue it again.

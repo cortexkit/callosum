@@ -217,6 +217,9 @@ impl FleetCarrier {
         batch: Vec<SettingDelivery>,
         response: FleetDeliverResponse,
     ) -> Result<Vec<SettingAnswer>, String> {
+        // The daemon answers in request order and may omit entries. Consume
+        // matching requests in that order; an unknown or repeated id cannot
+        // match. Collect the entire reply before storing any answer.
         let mut delivered = batch.into_iter();
         response
             .results
@@ -237,6 +240,8 @@ impl FleetCarrier {
                     revision: 0,
                     at_ms: (self.report_time)(),
                 };
+                // The record format validates the fields for each state,
+                // including the optional generation_conflict reason.
                 let canonical = Record::Result(answer.clone())
                     .canonical_bytes()
                     .map_err(|error| error.to_string())?;
@@ -261,6 +266,13 @@ pub(super) fn result_state(state: FleetRecordState) -> Result<State, String> {
         FleetRecordState::Waiting => Ok(State::Waiting),
         FleetRecordState::Refused => Ok(State::Refused),
         FleetRecordState::Superseded => Ok(State::Superseded),
-        _ => Err("unrecognized fleet settings result state".into()),
+        other => {
+            static REPORTED: std::sync::Once = std::sync::Once::new();
+            REPORTED.call_once(|| {
+                tracing::warn!(target: "runtime", state = ?other,
+                    "daemon returned an unrecognized fleet settings result state");
+            });
+            Err("unrecognized fleet settings result state".into())
+        }
     }
 }
