@@ -1042,7 +1042,8 @@ async fn phone_approval_key_cases() -> [Value; 2] {
             },
             cancel.cancelled(),
             Duration::ZERO,
-            // A notice must come from the write signal, not the backstop.
+            // A notice must come from the write signal, not the watch's hourly
+            // re-read, which this test sets far beyond the hang guard.
             Duration::from_secs(3600),
         )
         .await
