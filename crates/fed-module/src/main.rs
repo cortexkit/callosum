@@ -360,6 +360,8 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         .expect("the Connected Devices display name is valid")
         .module_name(Some("Callosum".to_owned()))
         .expect("the Callosum module name is valid")
+        .icon("monitor-smartphone")
+        .expect("the Connected Devices icon name is valid")
         .trust_tier(Some(TrustTier::FirstParty))
         .capabilities(Some(subc_protocol::manifest::CapabilityDeclarations {
             provides: provided_capabilities,
@@ -3781,6 +3783,7 @@ mod tests {
         let wire = serde_json::to_value(local_manifest("callosum")).unwrap();
         assert_eq!(wire["display_name"], "Connected Devices");
         assert_eq!(wire["module_name"], "Callosum");
+        assert_eq!(wire["icon"], "monitor-smartphone");
     }
 
     #[test]
