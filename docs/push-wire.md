@@ -2879,9 +2879,12 @@ To decline without a signature,
 send `{"request_id":"<32 hex>","answer":"decline"}` from the same device and
 pairing instead. An unsigned answer cannot approve a request.
 
-Clients should send the answer as a query so it never waits behind the change
-it completes. For older clients, an answer sent as a mutation is still
-accepted and uses the serving ledger.
+Clients should send the answer as a query. The request often comes from
+inside another change the same device sent, such as a `consent.answer` that
+needs presence, and a client that sends its changes one at a time would hold
+the presence answer behind that change until both time out. For older
+clients, an answer sent as a mutation is still accepted and uses the serving
+ledger.
 The first valid answer returns `{}` and ends the request. While the answered
 request remains in the recent ended list, the same device and current pairing
 can retry the same decision and get `{}` again. A signed retry must still

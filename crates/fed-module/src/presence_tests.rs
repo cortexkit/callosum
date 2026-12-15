@@ -704,7 +704,8 @@ async fn presence_vectors_production_matches_published_samples() {
         ended,
         json!({"request_id": initial["request_id"], "ended": "answered"})
     );
-    // The published unknown reply still applies once the ended entry expires.
+    // Once the ended entry expires, a retry gets `fed_presence_unknown` again,
+    // as in the presence-v1 samples.
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(300)).await;
     tokio::time::resume();
