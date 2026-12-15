@@ -2796,7 +2796,7 @@ caller. A local call answers `fed_bad_request`, as an unknown method does.
 | `callosum.consent_key_status` | None | Peers only: a current app pairing, or a phone that may call `callosum.consent_key_register` |
 | `callosum.consent_key_remove` | None | Peers only: the same caller rule as `callosum.consent_key_status`, over the device's own session; never forwarded or re-exported |
 | `callosum.presence_watch` | None | Peers only: the same caller rule as `callosum.consent_key_status`, over `subscribe` |
-| `callosum.presence_answer` | None | Peers only: the same caller rule as `callosum.consent_key_status`, as a query |
+| `callosum.presence_answer` | None | Peers only: the same caller rule as `callosum.consent_key_status`; advertised as a query |
 | `callosum.own_declared_operations_read` | None | Peers only: roster phones and simulators, without an exposure entry; rows only for a release-proven phone |
 | `callosum.own_declared_operations_watch` | None | Peers only: same caller rule as `callosum.own_declared_operations_read`, over `subscribe` |
 
@@ -2879,8 +2879,9 @@ To decline without a signature,
 send `{"request_id":"<32 hex>","answer":"decline"}` from the same device and
 pairing instead. An unsigned answer cannot approve a request.
 
-Send the answer as a query so it never waits behind the change it completes.
-A new call declaring it as a mutation gets `fed_mutability_stale`.
+Clients should send the answer as a query so it never waits behind the change
+it completes. For older clients, an answer sent as a mutation is still
+accepted and uses the serving ledger.
 The first valid answer returns `{}` and ends the request. While the answered
 request remains in the recent ended list, the same device and current pairing
 can retry the same decision and get `{}` again. A signed retry must still

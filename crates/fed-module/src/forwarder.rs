@@ -2563,14 +2563,6 @@ impl<D: LocalDispatch> Forwarder<D> {
         // ledgered surface lacks durable caller intent and must not execute on
         // the pure path.
         let requires_ledger = if approval_call {
-            if canonical.name == crate::presence::ANSWER && call.mutating == Some(true) {
-                // A presence answer must not queue behind the change it completes.
-                return Err(PreAdmissionRefusal::new(
-                    &canonical.name,
-                    FED_MUTABILITY_STALE,
-                    "presence answers must be sent as queries",
-                ));
-            }
             crate::consent_key::approval_operation_is_mutating(&canonical.name)
         } else {
             !own_declared_operation_call

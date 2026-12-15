@@ -232,13 +232,13 @@ fn body(frame: &OutboundCallFrame) -> serde_json::Value {
     serde_json::from_slice(&frame.body).unwrap()
 }
 
-struct DesktopPeerRecorder {
+struct ApprovalPeerRecorder {
     harness: Harness,
     seq: u64,
     notices: VecDeque<String>,
 }
 
-impl DesktopPeerRecorder {
+impl ApprovalPeerRecorder {
     async fn send(&mut self, frame: &[u8]) {
         tokio::time::timeout(
             Duration::from_secs(30),
@@ -257,13 +257,22 @@ impl DesktopPeerRecorder {
         expected: CallFrameKind,
     ) -> serde_json::Value {
         self.seq += 1;
-        let seq = self.seq;
+        self.call_at(self.seq, false, request, expected).await
+    }
+
+    async fn call_at(
+        &mut self,
+        seq: u64,
+        mutating: bool,
+        request: serde_json::Value,
+        expected: CallFrameKind,
+    ) -> serde_json::Value {
         let header = call_header(
             INC_B,
             seq,
             "callosum",
             Some(&CallSurface::Management),
-            Some(false),
+            Some(mutating),
             None,
             30_000,
         );
@@ -378,7 +387,7 @@ async fn record_desktop_peer_exchanges(include_retries: bool) -> serde_json::Val
     };
     let shutdown = session.shared.shutdown.clone();
     let task = harness.spawn_production_session(session, events);
-    let mut peer = DesktopPeerRecorder {
+    let mut peer = ApprovalPeerRecorder {
         harness,
         seq: 0,
         notices: VecDeque::new(),
@@ -546,7 +555,7 @@ async fn desktop_approver_presence_query_vectors_match_production() {
     }
 }
 
-async fn desktop_ended_notice(peer: &mut DesktopPeerRecorder, id: u64, reason: &str) -> String {
+async fn desktop_ended_notice(peer: &mut ApprovalPeerRecorder, id: u64, reason: &str) -> String {
     let notice = peer.notice().await;
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&notice).unwrap(),
@@ -908,19 +917,16 @@ async fn desktop_approval_presence_query_completes_while_a_change_is_in_flight()
     assert_eq!(notice["device_fingerprint"], fingerprint);
     let wrong = SigningKey::from_slice(&[0x5b; 32]).unwrap();
     let approve = presence::signed(&notice, Answer::Approve, &key);
-    for (seq, mutating, params, expected) in [
+    for (seq, params, expected) in [
         (
             2,
-            false,
             presence::signed(&notice, Answer::Approve, &wrong),
             "fed_presence_bad_statement",
         ),
-        (3, true, presence::unsigned(&notice), "fed_mutability_stale"),
-        (4, false, approve.clone(), "response"),
-        (5, false, approve, "response"),
+        (3, approve.clone(), "response"),
+        (4, approve, "response"),
         (
-            6,
-            false,
+            5,
             presence::unsigned(&notice),
             "fed_presence_already_answered",
         ),
@@ -930,7 +936,7 @@ async fn desktop_approval_presence_query_completes_while_a_change_is_in_flight()
             seq,
             "callosum",
             Some(&CallSurface::Management),
-            Some(mutating),
+            Some(false),
             None,
             30_000,
         );
@@ -959,12 +965,6 @@ async fn desktop_approval_presence_query_completes_while_a_change_is_in_flight()
             if seq == 2 {
                 assert_eq!(body["detail"]["reason"], "signature");
             }
-        }
-        if mutating {
-            assert!(
-                !reply.is_finished(),
-                "a stale mutate must not answer the request"
-            );
         }
     }
     assert_eq!(
@@ -998,29 +998,119 @@ async fn desktop_approval_presence_query_completes_while_a_change_is_in_flight()
             .collect::<Vec<_>>(),
         vec![
             (2, Some("fed_presence_bad_statement")),
-            (3, Some("fed_mutability_stale")),
+            (3, Some("response")),
             (4, Some("response")),
-            (5, Some("response")),
-            (6, Some("fed_presence_already_answered")),
+            (5, Some("fed_presence_already_answered")),
         ]
     );
-    assert!(answers[3].ts_unix_ms.abs_diff(answers[2].ts_unix_ms) < 60_000);
+    assert!(answers[2].ts_unix_ms.abs_diff(answers[1].ts_unix_ms) < 60_000);
     for row in answers {
-        if row.seq == 3 {
-            assert_eq!(
-                row.detail,
-                Some(crate::store::AuditEvent::refusal_detail(
-                    "fed_mutability_stale",
-                    None
-                ))
-            );
-        } else {
-            assert_eq!(row.detail, None);
-        }
+        assert_eq!(row.detail, None);
     }
     shutdown.cancel();
     task.await.unwrap();
     harness.cleanup();
+}
+
+#[tokio::test]
+async fn presence_answer_from_a_legacy_phone_is_ledgered_and_replays() {
+    use crate::presence_statement::Answer;
+    use p256::ecdsa::SigningKey;
+    use serde_json::json;
+
+    let ConsentPeer {
+        harness,
+        session,
+        dispatch,
+        events,
+        ..
+    } = ConsentPeer::new(Some(DeviceClass::Phone), true).await;
+    let shutdown = session.shared.shutdown.clone();
+    let task = harness.spawn_production_session(session, events);
+    let mut peer = ApprovalPeerRecorder {
+        harness,
+        seq: 0,
+        notices: VecDeque::new(),
+    };
+    let registered = peer
+        .call_at(1, true, register(), CallFrameKind::Response)
+        .await;
+    assert_eq!(exchange_reply(&registered)["state"], "registered");
+
+    let header = fed_core::frame::subscription_header(&FedHeader::Subscribe {
+        id: 1,
+        module: "callosum".into(),
+        op: presence::WATCH.into(),
+    })
+    .unwrap();
+    peer.send(&encode_frame(&header, b"{}").unwrap()).await;
+    receive(&mut peer.harness, |header| {
+        matches!(header, FedHeader::Open { id: 1 })
+    })
+    .await;
+
+    let registry = Arc::clone(dispatch.presence().unwrap());
+    let req = PresenceRequest::new(
+        "12".repeat(16),
+        peer.harness.peer_public.fingerprint(),
+        "Confirm this action".into(),
+        "example-module".into(),
+        fed_core::time::now_ms() + 30_000,
+    );
+    let reply = tokio::spawn(async move {
+        presence::handle_daemon_request(Some(&registry), req, CancellationToken::new()).await
+    });
+    let notice = serde_json::from_str(&peer.notice().await).unwrap();
+    let key = SigningKey::from_slice(&[0x5a; 32]).unwrap();
+    let answer = presence_answer(presence::signed(&notice, Answer::Approve, &key));
+    let accepted = peer
+        .call_at(2, true, answer.clone(), CallFrameKind::Response)
+        .await;
+    assert_eq!(exchange_reply(&accepted), json!({}));
+    assert_presence_reply(reply, PresenceOutcome::Verified, None).await;
+    assert_eq!(
+        peer.call_at(2, true, answer, CallFrameKind::Response).await,
+        accepted
+    );
+
+    let path = peer.harness.root.join("store.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let recorded: (String, String, Vec<u8>) = db.query_row(
+        "SELECT state, outcome_kind, outcome_body FROM dedup_ledger WHERE incarnation = ?1 AND seq = 2",
+        [INC_B],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).unwrap();
+    assert_eq!(
+        recorded,
+        ("recorded".into(), "response".into(), b"{}".to_vec())
+    );
+    let rows = crate::store::audit_cli_rows(&path).unwrap();
+    let answers: Vec<_> = rows
+        .iter()
+        .filter(|row| row.incarnation == INC_B && row.seq == 2)
+        .collect();
+    assert_eq!(
+        answers
+            .iter()
+            .map(|row| (
+                row.tool.as_str(),
+                row.decision.as_str(),
+                row.outcome.as_deref()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (presence::ANSWER, "allowed", None),
+            (presence::ANSWER, "settled", Some("response")),
+            ("", "replayed", Some("response")),
+        ]
+    );
+    for row in answers {
+        assert_eq!(row.detail, None);
+    }
+
+    shutdown.cancel();
+    task.await.unwrap();
+    peer.harness.cleanup();
 }
 
 #[tokio::test]
