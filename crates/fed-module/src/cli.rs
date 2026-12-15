@@ -2305,7 +2305,7 @@ mod tests {
     #[test]
     fn peer_access_formats_a_fixed_read_reply_with_both_and_off_lines() {
         let vectors: Value = serde_json::from_str(include_str!(
-            "../../../test-vectors/device-access-v1.2/access.json"
+            "../../../test-vectors/device-access-v1.3/access.json"
         ))
         .unwrap();
         let off = vectors["cases"]

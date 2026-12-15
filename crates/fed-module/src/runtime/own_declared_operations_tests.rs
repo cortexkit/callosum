@@ -1127,7 +1127,7 @@ async fn device_access_folder_browse_session_vectors() {
     );
     cases.push(json!({"case":"call_refused_while_off","request":request,"kind":kind,"body":body}));
     assert_eq!(dispatch.dispatched_calls(), 0);
-    let path = "../../test-vectors/device-access-v1.2/session.json";
+    let path = "../../test-vectors/device-access-v1.3/session.json";
     let bytes = serde_json::to_string_pretty(&json!({"cases":cases})).unwrap() + "\n";
     if std::env::var_os("WRITE_DEVICE_ACCESS_VECTORS").is_some() {
         std::fs::write(path, bytes).unwrap();

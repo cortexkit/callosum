@@ -873,7 +873,7 @@ async fn device_access_repair_fences_a_stale_desktop_revision() {
     assert_eq!(row(&f.read("new_pairing").await, "read")["state"], "on");
 }
 
-/// Folder-browse vectors (device-access-v1.2): the prefrontal folders-only
+/// Folder-browse vectors (device-access-v1.3): the prefrontal folders-only
 /// read switch for a paired desktop app device. The declaration lives in the
 /// live catalog through the scripted daemon catalog, with no production
 /// change: module `prefrontal`, management operation `folder.browse` as a
@@ -1039,7 +1039,7 @@ fn any_row<'a>(access: &'a Value, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("missing {name}: {access}"))
 }
 
-/// Byte-compare the v1.2 access samples: desktop read on, save off plus
+/// Byte-compare the v1.3 access samples: desktop read on, save off plus
 /// read off, and a phone read with no folder browse. The session catalogs
 /// and the refused call live in `session.json`, generated from a live peer
 /// session in the own-declared operations tests.
@@ -1120,6 +1120,6 @@ async fn device_access_folder_browse_vectors() {
     );
     let mut cases = std::mem::take(&mut desktop.cases);
     cases.extend(std::mem::take(&mut phone.cases));
-    vector_file("1.2", "access", cases);
+    vector_file("1.3", "access", cases);
     server.await.unwrap();
 }

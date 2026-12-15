@@ -1373,6 +1373,25 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             "session.json": "18bfe5f55567a3838f8e54f1a34b73ef4b697384b1e3200368611220269002f3",
         }.items()
     },
+    **{
+        f"test-vectors/device-access-v1.3/{name}": {
+            "sha256": sha256,
+            "source_repo": "callosum (production-generated device access vectors v1.3)",
+            "source_path": (
+                "crates/fed-module/src/runtime/device_access_tests.rs"
+                if name == "access.json"
+                else "crates/fed-module/src/runtime/own_declared_operations_tests.rs"
+                if name == "session.json"
+                else f"test-vectors/device-access-v1.3/{name}"
+            ),
+        }
+        for name, sha256 in {
+            "README.md": "5bffae60aab7165eae7a929a661066ad4cae7dbc00f673b2f0cd09bfb2c9e9dc",
+            "SHA256SUMS": "5ad160846ba51ec31479d6054018b6df363fdde2d1fecb126c2865323fe1a010",
+            "access.json": "2d46330e757cfaa7eb6ba86c7888fa7b102729f172e5d11cc03ea4a02a5d5ea8",
+            "session.json": "6ec71e3fe3a81afa95d023d24bd940d40095206aff9580c2a4924d1f35a7e0cb",
+        }.items()
+    },
     "test-vectors/device-approval/rendezvous.json": {
         "sha256": "931da5aefc104993d21d66f674caf1b41fa62c0c97c6f7a49bf783c942e2ddf0",
         "source_repo": "callosum (production-generated device-approval vectors v1.1, CLOUD design r3.2 §14)",
@@ -2046,6 +2065,7 @@ SCOPED_SCENARIO_IDS = {
     # The v1.2 access fixture pairs the live prefrontal module with the
     # synthetic `remote` module the default mobile profile exposes.
     "test-vectors/device-access-v1.2/access.json": {"remote"},
+    "test-vectors/device-access-v1.3/access.json": {"remote"},
 }
 
 
