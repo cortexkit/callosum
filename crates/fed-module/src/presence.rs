@@ -29,10 +29,11 @@ pub(crate) const ANSWER: &str = "callosum.presence_answer";
 const MAX_PENDING: usize = 8;
 const UNKNOWN: &str = "fed_presence_unknown";
 const EXPIRED: &str = "fed_presence_expired";
+const ALREADY_ANSWERED: &str = "fed_presence_already_answered";
 const BAD_STATEMENT: &str = "fed_presence_bad_statement";
 
 pub(crate) fn add_to_snapshot(snapshot: &mut Value, version: &str, supports_watches: bool) {
-    let mut operations = vec![json!({"name": ANSWER, "kind": "mutate"})];
+    let mut operations = vec![json!({"name": ANSWER, "kind": "query"})];
     if supports_watches {
         operations.push(json!({"name": WATCH, "kind": "query", "delivery": "watch"}));
     }
@@ -154,6 +155,36 @@ struct Ended {
     phone: CurrentPhone,
     end: End,
     forget_at: Instant,
+    // Keep only the binding needed to reverify a signed retry, not the
+    // original request text, answer, signature, or key.
+    expires_at_ms: u64,
+    summary_sha256: String,
+}
+
+impl Ended {
+    fn answer_again(
+        &self,
+        computer: &str,
+        key: Option<&ApprovalKey>,
+        params: &Value,
+    ) -> Result<(), Refusal> {
+        let End::Answered(previous) = self.end else {
+            return Err(Refusal::ended(self.end));
+        };
+        let binding = Binding {
+            computer,
+            device_fingerprint: &self.phone.peer.fingerprint(),
+            expires_at_ms: self.expires_at_ms,
+            pairing_id: &self.phone.pairing_id,
+            request_id: &self.request_id,
+            summary_sha256: &self.summary_sha256,
+        };
+        if check_answer(params, key, &binding)? == previous {
+            Ok(())
+        } else {
+            Err(Refusal::AlreadyAnswered)
+        }
+    }
 }
 
 type Sender = mpsc::Sender<Vec<u8>>;
@@ -162,9 +193,8 @@ type Sender = mpsc::Sender<Vec<u8>>;
 struct State {
     pending: HashMap<String, Pending>,
     // The daemon supplies unique random IDs. Keep recent terminal IDs for late
-    // answers and duplicate submissions without retaining them forever. Even
-    // after eviction, the signed deadline must match the new pending request
-    // and must still be in the future.
+    // answers and retries without retaining them forever. After eviction, a
+    // signed answer can only match a pending request with a future deadline.
     ended: VecDeque<Ended>,
     watches: Vec<(CurrentPhone, Sender)>,
 }
@@ -203,6 +233,8 @@ impl State {
             phone: pending.phone,
             end,
             forget_at: Instant::now() + Duration::from_secs(300),
+            expires_at_ms: pending.request.expires_at_ms,
+            summary_sha256: pending.summary_sha256,
         });
         let _ = pending.finished.send(end);
     }
@@ -538,15 +570,12 @@ impl PresenceRegistry {
             .get(id)
             .filter(|pending| pending.phone == *phone)
         else {
-            return Err(
-                if state.ended.iter().any(|entry| {
-                    entry.request_id == id && entry.phone == *phone && entry.end == End::Expired
-                }) {
-                    Refusal::Expired
-                } else {
-                    Refusal::Unknown
-                },
-            );
+            return state
+                .ended
+                .iter()
+                .find(|entry| entry.request_id == id && entry.phone == *phone)
+                .ok_or(Refusal::Unknown)?
+                .answer_again(&self.computer, key, params);
         };
         if let Some(end) = pending.due() {
             state.finish(id, end);
@@ -605,6 +634,7 @@ fn check_answer(
 enum Refusal {
     Unknown,
     Expired,
+    AlreadyAnswered,
     Statement(Check),
     Internal,
 }
@@ -633,6 +663,10 @@ impl Refusal {
             Self::Expired => DispatchOutcome::BuiltinError {
                 code: EXPIRED,
                 message: "presence request expired".into(),
+            },
+            Self::AlreadyAnswered => DispatchOutcome::BuiltinError {
+                code: ALREADY_ANSWERED,
+                message: "presence request was already answered".into(),
             },
             Self::Statement(check) => DispatchOutcome::BuiltinErrorDetail {
                 code: BAD_STATEMENT,

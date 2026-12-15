@@ -2796,7 +2796,7 @@ caller. A local call answers `fed_bad_request`, as an unknown method does.
 | `callosum.consent_key_status` | None | Peers only: a current app pairing, or a phone that may call `callosum.consent_key_register` |
 | `callosum.consent_key_remove` | None | Peers only: the same caller rule as `callosum.consent_key_status`, over the device's own session; never forwarded or re-exported |
 | `callosum.presence_watch` | None | Peers only: the same caller rule as `callosum.consent_key_status`, over `subscribe` |
-| `callosum.presence_answer` | None | Peers only: the same caller rule as `callosum.consent_key_status`, as a mutation |
+| `callosum.presence_answer` | None | Peers only: the same caller rule as `callosum.consent_key_status`, as a query |
 | `callosum.own_declared_operations_read` | None | Peers only: roster phones and simulators, without an exposure entry; rows only for a release-proven phone |
 | `callosum.own_declared_operations_watch` | None | Peers only: same caller rule as `callosum.own_declared_operations_read`, over `subscribe` |
 
@@ -2879,8 +2879,16 @@ To decline without a signature,
 send `{"request_id":"<32 hex>","answer":"decline"}` from the same device and
 pairing instead. An unsigned answer cannot approve a request.
 
-The first valid answer returns `{}` and ends the request. An answer to a
-missing or already answered request, or one for another device or pairing, gets
+Send the answer as a query so it never waits behind the change it completes.
+A new call declaring it as a mutation gets `fed_mutability_stale`.
+The first valid answer returns `{}` and ends the request. While the answered
+request remains in the recent ended list, the same device and current pairing
+can retry the same decision and get `{}` again. A signed retry must still
+verify for that request with the current approval key. A valid answer with a
+different decision gets `fed_presence_already_answered`. Each answer is audited
+separately, without recording the statement or signature.
+
+A missing request, or one for another device or pairing, gets
 `fed_presence_unknown`. A recent expired request gets `fed_presence_expired`
 only on the request's device and current pairing. `fed_presence_bad_statement`
 has `detail.reason`: `members` for the wrong shape or member types, `value`
@@ -2890,7 +2898,7 @@ and a signed or unsigned decline means `declined`. If it cannot be shown, the
 result is `unavailable` with `not_release_proven`, `no_key`, `not_connected`,
 `bad_request`, or `busy` (eight requests are already pending for the device).
 Expiry returns `unavailable` with `timed_out`. See `test-vectors/presence-v1/`
-for production-generated examples.
+and `test-vectors/desktop-approver-v2.4/` for production-generated examples.
 
 Each successful hosted push-device reply is streamed with a 64 KiB maximum body,
 the same reply cap as `callosum.push_submit`. Oversized replies are refused before

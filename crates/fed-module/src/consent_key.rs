@@ -55,7 +55,7 @@ pub fn is_mutating(name: &str) -> bool {
 }
 
 pub(crate) fn approval_operation_is_mutating(name: &str) -> bool {
-    is_mutating(name) || name == crate::presence::ANSWER
+    is_mutating(name)
 }
 
 /// The caller rule, read from the bind identity callosum stamps for the peer's

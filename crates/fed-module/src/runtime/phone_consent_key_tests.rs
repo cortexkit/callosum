@@ -28,11 +28,20 @@ impl ConsentPeer {
         Self::with_harness(harness, class, release_build)
     }
 
-    fn with_harness(mut harness: Harness, class: Option<DeviceClass>, release_build: bool) -> Self {
-        let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
+    fn with_harness(harness: Harness, class: Option<DeviceClass>, release_build: bool) -> Self {
         // No exposure at all: the operations must be reachable without it.
+        Self::with_exposure(harness, class, release_build, &[])
+    }
+
+    fn with_exposure(
+        mut harness: Harness,
+        class: Option<DeviceClass>,
+        release_build: bool,
+        exposure: &[ExposeEntry],
+    ) -> Self {
+        let catalog = CatalogClient::new(&harness.root.join("missing-connection.json"));
         let (mut session, events, dispatch, _link) =
-            harness.peer_session_with_catalog_and_exposure(None, None, &[], catalog);
+            harness.peer_session_with_catalog_and_exposure(None, None, exposure, catalog);
         let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
         entry.device_class = class;
         harness.admission.lock_state().roster_entry = Some(entry.clone());
@@ -254,7 +263,7 @@ impl DesktopPeerRecorder {
             seq,
             "callosum",
             Some(&CallSurface::Management),
-            Some(request["method"] == presence::ANSWER),
+            Some(false),
             None,
             30_000,
         );
@@ -310,6 +319,10 @@ fn presence_answer(params: serde_json::Value) -> serde_json::Value {
 }
 
 pub(crate) async fn desktop_peer_exchanges() -> serde_json::Value {
+    record_desktop_peer_exchanges(false).await
+}
+
+async fn record_desktop_peer_exchanges(include_retries: bool) -> serde_json::Value {
     use crate::{approval_public_key::fixture as rsa, presence_statement::Answer};
     use base64::{engine::general_purpose::STANDARD, Engine};
     use p256::ecdsa::SigningKey;
@@ -430,15 +443,27 @@ pub(crate) async fn desktop_peer_exchanges() -> serde_json::Value {
     let error = exchange_reply(&refused);
     assert_eq!(error["code"], "fed_presence_bad_statement");
     assert_eq!(error["detail"]["reason"], "signature");
-    let p256 = peer
-        .call(
-            presence_answer(presence::signed(&notice, Answer::Approve, &signing)),
-            CallFrameKind::Response,
-        )
-        .await;
+    let approval = presence_answer(presence::signed(&notice, Answer::Approve, &signing));
+    let p256 = peer.call(approval.clone(), CallFrameKind::Response).await;
     assert_eq!(p256["reply"], "{}");
     assert_presence_reply(active, PresenceOutcome::Verified, None).await;
     let answered = desktop_ended_notice(&mut peer, 12, "answered").await;
+    let mut retries = None;
+    if include_retries {
+        let repeated = peer.call(approval, CallFrameKind::Response).await;
+        assert_eq!(repeated, p256);
+        let different = peer
+            .call(
+                presence_answer(presence::unsigned(&notice)),
+                CallFrameKind::Error,
+            )
+            .await;
+        assert_eq!(
+            exchange_reply(&different)["code"],
+            "fed_presence_already_answered"
+        );
+        retries = Some((repeated, different));
+    }
 
     vouch(2, rsa::SPKI);
     let active = open(13, EXPIRES, CancellationToken::new());
@@ -483,12 +508,42 @@ pub(crate) async fn desktop_peer_exchanges() -> serde_json::Value {
         .unwrap()
         .unwrap();
     peer.harness.cleanup();
-    json!({
+    let mut samples = json!({
         "consent_key_status": {"none": none, "registered": registered},
         "presence_watch": {"subscribe_frame_hex": hex::encode(opener), "opened": opened,
             "rsa_opened": rsa_opened, "ended": {"answered": answered, "expired": expired, "withdrawn": withdrawn}},
         "presence_answer": {"p256": p256, "rsa": rsa, "unsigned_decline": decline, "bad_statement": refused},
-    })
+    });
+    if let Some((repeated, different)) = retries {
+        samples["presence_answer"]["repeated_approval"] = repeated;
+        samples["presence_answer"]["different_decision"] = different;
+    }
+    samples
+}
+
+#[tokio::test]
+async fn desktop_approver_presence_query_vectors_match_production() {
+    use serde_json::json;
+
+    let mut cases = record_desktop_peer_exchanges(true).await;
+    cases["tag"] = json!("desktop-approver-v2.4");
+    let catalog = snapshot_for(Some(DeviceClass::App), false, true).await;
+    let operations = callosum_operations(&catalog).unwrap();
+    assert!(operations
+        .as_array()
+        .unwrap()
+        .contains(&json!({"name": presence::ANSWER, "kind": "query"})));
+    cases["catalog"] = json!({"module_id": "callosum", "management": {"operations": operations}});
+
+    let mut generated = serde_json::to_vec_pretty(&cases).unwrap();
+    generated.push(b'\n');
+    if let Some(output) = std::env::var_os("WRITE_DESKTOP_APPROVER_PRESENCE_QUERY_VECTORS") {
+        std::fs::write(output, generated).unwrap();
+    } else {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/desktop-approver-v2.4/cases.json");
+        assert_eq!(std::fs::read(path).unwrap(), generated);
+    }
 }
 
 async fn desktop_ended_notice(peer: &mut DesktopPeerRecorder, id: u64, reason: &str) -> String {
@@ -746,19 +801,32 @@ async fn desktop_approver_remove_vectors_match_production() {
 }
 
 #[tokio::test]
-async fn desktop_approval_daemon_request_crosses_the_app_session_and_verifies_its_signature() {
-    use crate::presence_statement::{Answer, Binding};
-    use base64::Engine;
-    use p256::ecdsa::{signature::Signer, Signature, SigningKey};
+async fn desktop_approval_presence_query_completes_while_a_change_is_in_flight() {
+    use crate::presence_statement::Answer;
+    use p256::ecdsa::SigningKey;
     use serde_json::{json, Value};
 
+    let harness = Harness::new(&[
+        FEATURE_MGMT_V1,
+        FEATURE_EFFECTS_V1,
+        fed_core::session::FEATURE_SUBSCRIBE_V1,
+    ])
+    .await;
     let ConsentPeer {
         mut harness,
         session,
         dispatch,
         events,
         ..
-    } = ConsentPeer::new(Some(DeviceClass::App), false).await;
+    } = ConsentPeer::with_exposure(
+        harness,
+        Some(DeviceClass::App),
+        false,
+        &[ExposeEntry::Tool {
+            module: "remote".into(),
+            tool: "mutate".into(),
+        }],
+    );
     let device = harness.peer_public;
     let fingerprint = device.fingerprint();
     let confirmer = PublicKey::from_hex(&"03".repeat(32)).unwrap();
@@ -782,6 +850,15 @@ async fn desktop_approval_daemon_request_crosses_the_app_session_and_verifies_it
             .unwrap(),
         Some(fed_core::approval_key::Outcome::Stored { .. })
     ));
+    let mut module = sender_local_module("remote".into(), vec!["mutate".into()], vec![]);
+    module.tools[0].execution_mode = WireExecutionMode::Mutating;
+    let local = sender_local_catalog(1, vec![module]);
+    harness.register_access_catalog(&session, &local);
+    session
+        .shared
+        .catalog_tx
+        .send_replace(Some(Ok(Arc::new(local))));
+    let gate = dispatch.gate_dispatches();
     let shutdown = session.shared.shutdown.clone();
     let task = harness.spawn_production_session(session, events);
 
@@ -804,6 +881,14 @@ async fn desktop_approval_daemon_request_crosses_the_app_session_and_verifies_it
     })
     .await;
 
+    // Keep a real ledgered change in dispatch while the daemon asks for presence.
+    let change = EffectRef {
+        incarnation: INC_B.into(),
+        seq: 1,
+    };
+    harness.send_mutating_call(&change).await;
+    wait_for_dispatched_calls(&dispatch, 1, "change never entered dispatch").await;
+
     let registry = Arc::clone(dispatch.presence().unwrap());
     let req = PresenceRequest::new(
         "12".repeat(16),
@@ -821,31 +906,35 @@ async fn desktop_approval_daemon_request_crosses_the_app_session_and_verifies_it
     .await;
     let notice: Value = serde_json::from_slice(&notice.body).unwrap();
     assert_eq!(notice["device_fingerprint"], fingerprint);
-    let binding = Binding {
-        computer: notice["computer"].as_str().unwrap(),
-        device_fingerprint: notice["device_fingerprint"].as_str().unwrap(),
-        expires_at_ms: notice["expires_at_ms"].as_u64().unwrap(),
-        pairing_id: notice["pairing_id"].as_str().unwrap(),
-        request_id: notice["request_id"].as_str().unwrap(),
-        summary_sha256: notice["summary_sha256"].as_str().unwrap(),
-    };
-    let statement = binding.canonical_statement(Answer::Approve);
     let wrong = SigningKey::from_slice(&[0x5b; 32]).unwrap();
-    for (seq, signing) in [(1, &wrong), (2, &key)] {
-        let signature: Signature = signing.sign(statement.as_bytes());
-        let params = json!({"request_id": binding.request_id, "statement": statement,
-            "signature": base64::engine::general_purpose::STANDARD.encode(signature.to_der())});
+    let approve = presence::signed(&notice, Answer::Approve, &key);
+    for (seq, mutating, params, expected) in [
+        (
+            2,
+            false,
+            presence::signed(&notice, Answer::Approve, &wrong),
+            "fed_presence_bad_statement",
+        ),
+        (3, true, presence::unsigned(&notice), "fed_mutability_stale"),
+        (4, false, approve.clone(), "response"),
+        (5, false, approve, "response"),
+        (
+            6,
+            false,
+            presence::unsigned(&notice),
+            "fed_presence_already_answered",
+        ),
+    ] {
         let header = call_header(
             INC_B,
             seq,
             "callosum",
             Some(&CallSurface::Management),
-            Some(true),
+            Some(mutating),
             None,
             30_000,
         );
-        let body =
-            serde_json::to_vec(&json!({"method": presence::ANSWER, "params": params})).unwrap();
+        let body = serde_json::to_vec(&presence_answer(params)).unwrap();
         harness
             .peer_noise
             .send_all(
@@ -854,13 +943,28 @@ async fn desktop_approval_daemon_request_crosses_the_app_session_and_verifies_it
             )
             .await
             .unwrap();
-        let terminal = receive(&mut harness, |header| matches!(header, FedHeader::CallFrame { effect, last: true, .. } if effect.seq == seq)).await;
+        let terminal = receive(&mut harness, |header| {
+            matches!(header, FedHeader::CallFrame { last: true, .. })
+        })
+        .await;
+        let FedHeader::CallFrame { effect, .. } = terminal.header else {
+            unreachable!()
+        };
+        assert_eq!(effect.seq, seq, "the held change must not complete yet");
         let body: Value = serde_json::from_slice(&terminal.body).unwrap();
-        if seq == 1 {
-            assert_eq!(body["code"], "fed_presence_bad_statement");
-            assert_eq!(body["detail"]["reason"], "signature");
-        } else {
+        if expected == "response" {
             assert_eq!(body, json!({}));
+        } else {
+            assert_eq!(body["code"], expected, "presence answer {seq}: {body}");
+            if seq == 2 {
+                assert_eq!(body["detail"]["reason"], "signature");
+            }
+        }
+        if mutating {
+            assert!(
+                !reply.is_finished(),
+                "a stale mutate must not answer the request"
+            );
         }
     }
     assert_eq!(
@@ -871,6 +975,49 @@ async fn desktop_approval_daemon_request_crosses_the_app_session_and_verifies_it
             .outcome,
         PresenceOutcome::Verified
     );
+    gate.add_permits(1);
+    let terminal = receive(&mut harness, |header| matches!(header, FedHeader::CallFrame { effect, last: true, .. } if *effect == change)).await;
+    assert_eq!(terminal.body, b"forwarded to the daemon");
+    harness.store.flush_read_summaries().await;
+
+    let path = harness.root.join("store.db");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let count = |sql| db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("SELECT count(*) FROM dedup_ledger WHERE seq = 1"), 1);
+    assert_eq!(count("SELECT count(*) FROM dedup_ledger WHERE seq <> 1"), 0);
+    assert_eq!(count("SELECT count(*) FROM send_log"), 0);
+    let rows = crate::store::audit_cli_rows(&path).unwrap();
+    let answers: Vec<_> = rows
+        .iter()
+        .filter(|row| row.module == "callosum" && row.tool == presence::ANSWER)
+        .collect();
+    assert_eq!(
+        answers
+            .iter()
+            .map(|row| (row.seq, row.outcome.as_deref()))
+            .collect::<Vec<_>>(),
+        vec![
+            (2, Some("fed_presence_bad_statement")),
+            (3, Some("fed_mutability_stale")),
+            (4, Some("response")),
+            (5, Some("response")),
+            (6, Some("fed_presence_already_answered")),
+        ]
+    );
+    assert!(answers[3].ts_unix_ms.abs_diff(answers[2].ts_unix_ms) < 60_000);
+    for row in answers {
+        if row.seq == 3 {
+            assert_eq!(
+                row.detail,
+                Some(crate::store::AuditEvent::refusal_detail(
+                    "fed_mutability_stale",
+                    None
+                ))
+            );
+        } else {
+            assert_eq!(row.detail, None);
+        }
+    }
     shutdown.cancel();
     task.await.unwrap();
     harness.cleanup();
@@ -1256,7 +1403,7 @@ async fn consent_key_catalog_keeps_phone_proof_and_omits_registration_for_apps()
             {"name": REGISTER_OPERATION, "kind": "mutate"},
             {"name": STATUS_OPERATION, "kind": "query"},
             {"name": REMOVE_OPERATION, "kind": "mutate"},
-            {"name": presence::ANSWER, "kind": "mutate"},
+            {"name": presence::ANSWER, "kind": "query"},
             {"name": "callosum.own_declared_operations_read", "kind": "query"},
         ]))
     );
@@ -1266,7 +1413,7 @@ async fn consent_key_catalog_keeps_phone_proof_and_omits_registration_for_apps()
         Some(serde_json::json!([
             {"name": STATUS_OPERATION, "kind": "query"},
             {"name": REMOVE_OPERATION, "kind": "mutate"},
-            {"name": presence::ANSWER, "kind": "mutate"},
+            {"name": presence::ANSWER, "kind": "query"},
             {"name": presence::WATCH, "kind": "query", "delivery": "watch"},
         ]))
     );

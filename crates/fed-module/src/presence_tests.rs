@@ -335,7 +335,7 @@ async fn presence_request_replies_match_published_samples() {
 }
 
 #[tokio::test]
-async fn presence_answer_is_single_use() {
+async fn presence_answer_approval_retries_but_completes_only_once() {
     let f = Fixture::new();
     f.register(&f.key);
     let mut watch = f.watch().await;
@@ -343,11 +343,9 @@ async fn presence_answer_is_single_use() {
     let initial = notice(&mut *watch).await;
     let answer = signed(&initial, Answer::Approve, &f.key);
 
-    // Both calls have a valid signature. Only one can consume the pending ID.
     let (a, b) = tokio::join!(f.answer(answer.clone()), f.answer(answer));
-    let (accepted, rejected) = if a == json!({}) { (a, b) } else { (b, a) };
-    assert_eq!(accepted, json!({}));
-    assert_eq!(rejected["code"], "fed_presence_unknown");
+    assert_eq!(a, json!({}));
+    assert_eq!(b, json!({}));
     assert_eq!(
         notice(&mut *watch).await,
         json!({"request_id": initial["request_id"], "ended": "answered"})
@@ -355,6 +353,22 @@ async fn presence_answer_is_single_use() {
     assert_eq!(
         reply(task).await,
         PresenceReply::new(PresenceOutcome::Verified, None)
+    );
+    assert_eq!(
+        f.answer(unsigned(&initial)).await,
+        json!({"code": "fed_presence_already_answered", "message": "presence request was already answered"})
+    );
+    let mut invalid = signed(&initial, Answer::Approve, &f.key);
+    invalid["signature"] = json!("");
+    assert_eq!(
+        f.answer(invalid).await["code"],
+        "fed_presence_bad_statement"
+    );
+    let other = PublicKey::from_hex(&"03".repeat(32)).unwrap();
+    f.pair(other);
+    assert_eq!(
+        f.answer_as(other, Some(1), unsigned(&initial)).await["code"],
+        "fed_presence_unknown"
     );
     let rows = audit_cli_rows(&f.root.join("store.db")).unwrap();
     let rows: Vec<_> = rows
@@ -424,9 +438,14 @@ async fn presence_declines_signed_and_unsigned() {
         } else {
             unsigned(&initial)
         };
-        assert_eq!(f.answer(answer).await, json!({}));
+        assert_eq!(f.answer(answer.clone()).await, json!({}));
         assert_eq!(reply(task).await.outcome, PresenceOutcome::Declined);
         assert_eq!(notice(&mut *watch).await["ended"], "answered");
+        assert_eq!(f.answer(answer).await, json!({}));
+        assert_eq!(
+            f.answer(signed(&initial, Answer::Approve, &f.key)).await["code"],
+            "fed_presence_already_answered"
+        );
     }
 }
 
@@ -685,6 +704,10 @@ async fn presence_vectors_production_matches_published_samples() {
         ended,
         json!({"request_id": initial["request_id"], "ended": "answered"})
     );
+    // The published unknown reply still applies once the ended entry expires.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(300)).await;
+    tokio::time::resume();
     let reused = f.answer(approve.clone()).await;
     assert_eq!(reused["code"], "fed_presence_unknown");
     refusals.insert(

@@ -2563,6 +2563,14 @@ impl<D: LocalDispatch> Forwarder<D> {
         // ledgered surface lacks durable caller intent and must not execute on
         // the pure path.
         let requires_ledger = if approval_call {
+            if canonical.name == crate::presence::ANSWER && call.mutating == Some(true) {
+                // A presence answer must not queue behind the change it completes.
+                return Err(PreAdmissionRefusal::new(
+                    &canonical.name,
+                    FED_MUTABILITY_STALE,
+                    "presence answers must be sent as queries",
+                ));
+            }
             crate::consent_key::approval_operation_is_mutating(&canonical.name)
         } else {
             !own_declared_operation_call
@@ -3461,8 +3469,6 @@ impl<D: LocalDispatch> Forwarder<D> {
             reservation.release();
         }
 
-        // Successful pure responses only touch the bounded in-memory summary
-        // queue. Errors and ambiguous outcomes keep their individual audit row.
         let audit_event = AuditEvent {
             ts_unix_ms: now_unix_ms(),
             peer_fingerprint,
@@ -3475,14 +3481,13 @@ impl<D: LocalDispatch> Forwarder<D> {
             duration_ms: Some(started.elapsed().as_millis() as u64),
             detail: payload_audit_detail(payload_len, detail),
         };
-        // A framed call keeps its own row, with its payload length, even when
-        // it succeeds: the per-minute read summary has no place for a length,
-        // and an upload is not a read. Any other outcome than a response
-        // keeps its row too. Those rows go through the session's audit queue,
-        // which writes them, grouped with any other queued rows, before the
-        // frame is sent.
-        let own_row = payload_len.is_some() || audit_event.outcome.as_deref() != Some("response");
-        if payload_len.is_none() {
+        // Uploads and presence answers are not reads. Keep their individual
+        // audit rows even on success, without folding them into read summaries.
+        let summarize = payload_len.is_none()
+            && !(audit_event.module == crate::consent_key::MODULE
+                && audit_event.tool == crate::presence::ANSWER);
+        let own_row = !summarize || audit_event.outcome.as_deref() != Some("response");
+        if summarize {
             if own_row {
                 store.record_pure_summary(audit_event.clone()).await;
             } else {
