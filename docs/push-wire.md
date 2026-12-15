@@ -3138,15 +3138,17 @@ the device's class, records a fresh ceremony counter in the pairing transaction.
 Re-pairing, even after forgetting the peer, changes the id; a daemon restart
 preserves it.
 
-A `reserved:claustrum` `app` row with a registered approval key also has
-`approval_key_fingerprint`: the SHA-256 of that pairing's raw key bytes
-(uncompressed SEC1 for P-256 or canonical SPKI DER for RSA), as 64 lowercase
-hex. Otherwise the member is absent. The key and pairing id are read
-from the same snapshot. The `reserved:ckbus` membership view never carries the
-fingerprint on paired device rows. Every row that carries a key fingerprint
-also carries `approval_key_source`, with value `"self"` for a key the device
-registered itself or `"vouched"` for a key a trusted computer registered for
-the device. `fleet_records` says whether the key qualifies for fleet-wide
+A `reserved:claustrum` `phone` or `app` row with a registered approval key
+carries four members together: `approval_key_fingerprint`, `approval_key_source`,
+`fleet_records`, and `fleet_since_ms`. All four are absent when there is no key
+for the current pairing, on other classes (including `sim`), and on all paired
+device rows in the `reserved:ckbus` membership view. The key and pairing id are
+read from the same snapshot. `approval_key_fingerprint` is the SHA-256 of that
+pairing's raw key bytes (uncompressed SEC1 for P-256 or canonical SPKI DER for
+RSA), as 64 lowercase hex. A phone row carries the phone's own registered
+approval key, with `approval_key_source: "self"`. Only an `app` row can have
+source `"vouched"`, for a key a trusted computer registered for the device.
+`fleet_records` says whether the key qualifies for fleet-wide
 approvals here. A self-registered phone or local desktop key qualifies. A
 vouched key qualifies only while its confirming computer is still verified
 and allowed to approve desktop apps here. `fleet_since_ms` is the Unix time

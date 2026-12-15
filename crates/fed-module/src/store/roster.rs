@@ -406,8 +406,12 @@ impl FedStore {
                     let approval_key = if include_approvals
                         && device.entry.effective_verified()
                         && !device.tombstoned
-                        && device.entry.device_class == Some(crate::roster::DeviceClass::App)
-                    {
+                        && matches!(
+                            device.entry.device_class,
+                            Some(
+                                crate::roster::DeviceClass::App | crate::roster::DeviceClass::Phone
+                            )
+                        ) {
                         let pairing = pairing_id(self.incarnation(), device.ceremony_counter);
                         super::consent_key::read_key_identity(&tx, &device.key.to_hex(), &pairing)?
                     } else {

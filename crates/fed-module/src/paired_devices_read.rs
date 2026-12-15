@@ -244,8 +244,9 @@ fn validate_reply(reply: &Value, module_id: &str) -> Result<(), &'static str> {
         if !device_fingerprints.insert(fingerprint) {
             return Err("duplicate_device");
         }
+        let class = device.get("class").and_then(Value::as_str);
         if !matches!(
-            device.get("class").and_then(Value::as_str),
+            class,
             Some("phone" | "sim" | "app" | "computer" | "unknown")
         ) {
             return Err("device_class");
@@ -274,9 +275,10 @@ fn validate_reply(reply: &Value, module_id: &str) -> Result<(), &'static str> {
         ) {
             (None, None, None, None) => {}
             (Some(key), Some(source), Some(fleet), Some(since))
-                if device.get("class").and_then(Value::as_str) == Some("app")
-                    && key.as_str().is_some_and(|text| lowercase_hex(text, 64))
-                    && matches!(source.as_str(), Some("self" | "vouched"))
+                if matches!(
+                    (class, source.as_str()),
+                    (Some("app"), Some("self" | "vouched")) | (Some("phone"), Some("self"))
+                ) && key.as_str().is_some_and(|text| lowercase_hex(text, 64))
                     && matches!(
                         (fleet.as_bool(), since.is_u64(), since.is_null()),
                         (Some(true), true, false) | (Some(false), false, true)

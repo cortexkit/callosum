@@ -647,16 +647,23 @@ pub(crate) async fn phone_removal_samples() -> serde_json::Value {
     use serde_json::json;
 
     let mut peer = removal_sample_peer(DeviceClass::Phone, 0x45).await;
-    assert_eq!(body(&peer.call(1, register()).await)["state"], "registered");
     let runtime = paired_devices_runtime(&peer);
-    let before = read_inventory_row(&runtime, &peer).await;
-    assert!(before.get("approval_key_fingerprint").is_none());
+    let without_key = read_inventory_row(&runtime, &peer).await;
+    assert!(without_key.get("approval_key_fingerprint").is_none());
+    let registered = body(&peer.call(1, register()).await);
+    assert_eq!(registered["state"], "registered");
+    let with_key = read_inventory_row(&runtime, &peer).await;
+    assert_eq!(
+        with_key["approval_key_fingerprint"],
+        registered["fingerprint"]
+    );
+    assert_eq!(with_key["approval_key_source"], "self");
     let removed = peer.exchange(2, remove()).await;
     assert_eq!(exchange_reply(&removed), json!({"state": "removed"}));
     let status = peer.exchange(3, status()).await;
     assert_eq!(exchange_reply(&status)["state"], "none");
     assert!(exchange_reply(&status).get("fingerprint").is_none());
-    assert_eq!(read_inventory_row(&runtime, &peer).await, before);
+    assert_eq!(read_inventory_row(&runtime, &peer).await, without_key);
     drop(runtime);
     peer.cleanup();
     json!({"remove": removed, "status": status})
