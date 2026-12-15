@@ -1431,8 +1431,8 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     **{
         f"crates/fed-module/tests/data/claustrum-fleet-revoke-v1/{name}": {
             "sha256": digest,
-            "source_repo": "claustrum (fleet-revoke-v1)",
-            "source_path": f".cortexkit/internal-docs/contract-ref/claustrum-fleet-revoke-v1/{name}",
+            "source_repo": "claustrum@d5ac28ea (fleet-revoke-v1)",
+            "source_path": f"crates/credentials-module/tests/fixtures/fleet-revoke-v1/{name}",
         }
         for name, digest in {
             "README.md": "0484ad9bde4208ce870a969d91ad83b4cecca519a2c547d38d6f1c6bf3f6da57",
