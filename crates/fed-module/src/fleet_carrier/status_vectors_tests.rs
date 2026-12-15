@@ -1052,8 +1052,10 @@ struct ClaustrumRevokeCase {
 }
 
 fn claustrum_revoke_cases() -> BTreeMap<String, ClaustrumRevokeCase> {
-    const MANIFEST: &str = include_str!("../../tests/data/claustrum-fleet-revoke-v1/SHA256SUMS");
-    const CASES: &[u8] = include_bytes!("../../tests/data/claustrum-fleet-revoke-v1/cases.json");
+    const MANIFEST: &str =
+        include_str!("../../tests/fixtures/claustrum-fleet-revoke-v1/SHA256SUMS");
+    const CASES: &[u8] =
+        include_bytes!("../../tests/fixtures/claustrum-fleet-revoke-v1/cases.json");
     assert_eq!(
         fingerprint(MANIFEST.as_bytes()),
         "5e04cd962de7381f99fd6ca534a1d4b7cade5ebeb0a12db7d9ac743c55cd50be",

@@ -1429,7 +1429,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "vectors/presence-request-v1/verified.json",
     },
     **{
-        f"crates/fed-module/tests/data/claustrum-fleet-revoke-v1/{name}": {
+        f"crates/fed-module/tests/fixtures/claustrum-fleet-revoke-v1/{name}": {
             "sha256": digest,
             "source_repo": "claustrum@d5ac28ea (fleet-revoke-v1)",
             "source_path": f"crates/credentials-module/tests/fixtures/fleet-revoke-v1/{name}",
