@@ -1,10 +1,17 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex, OnceLock},
+    time::Duration,
+};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cortexkit_fleet_records::{result::ResultRecord, result::State, Record};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use subc_client_rs::config::{ConfigFleetDeliverError, FleetDeliverRequest, FleetDeliverResponse};
 use subc_protocol::fleet_settings::{
-    FleetDeliverDevice, FleetDeliverRecord, FleetDeliverRequest, FleetDeliverResponse,
-    FleetDeviceKeyForm, FleetRecordState, FLEET_DELIVER_MAX_RECORDS, FLEET_DELIVER_OP,
+    FleetDeliverDevice, FleetDeliverRecord, FleetDeviceKeyForm, FleetRecordState,
+    FLEET_DELIVER_MAX_RECORDS, FLEET_DELIVER_OP,
 };
 use tokio::time::Instant;
 
@@ -12,12 +19,39 @@ use super::{keybook::FleetKeyBook, Bucket, FleetCarrier, FleetLease, CALL_TIMEOU
 use crate::{blocking::run_blocking, store::FleetReportWrite};
 
 pub(super) const GUARD: &str = "subc";
+const BUSY_BACKOFF: Duration = Duration::from_secs(5);
 
 #[async_trait::async_trait]
 pub(super) trait SettingsDaemon: Send + Sync {
     fn daemon_ops(&self) -> &[String];
 
-    async fn deliver(&self, request: FleetDeliverRequest) -> Result<FleetDeliverResponse, String>;
+    async fn deliver(
+        &self,
+        request: FleetDeliverRequest,
+    ) -> Result<FleetDeliverResponse, ConfigFleetDeliverError>;
+}
+
+#[async_trait::async_trait]
+impl SettingsDaemon for subc_client_rs::ModuleHandle {
+    fn daemon_ops(&self) -> &[String] {
+        subc_client_rs::ModuleHandle::daemon_ops(self)
+    }
+
+    async fn deliver(
+        &self,
+        request: FleetDeliverRequest,
+    ) -> Result<FleetDeliverResponse, ConfigFleetDeliverError> {
+        self.config_fleet_deliver(request).await
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum DeliveryError {
+    NotAdvertised,
+    Busy,
+    Refused,
+    UnknownOutcome(String),
+    Local(String),
 }
 
 pub(super) struct SettingDelivery {
@@ -26,6 +60,30 @@ pub(super) struct SettingDelivery {
     pub hash: String,
     pub record: Vec<u8>,
     pub wire: FleetDeliverRecord,
+}
+
+pub(super) fn detach_verified(
+    container: &[u8],
+    payload: &[u8],
+) -> Result<FleetDeliverRecord, String> {
+    // Keep the signed record and signature verbatim while removing the inline
+    // copy of the value. The daemon caps the container separately from its payload.
+    #[derive(Deserialize, Serialize)]
+    struct Detached<'a> {
+        #[serde(borrow)]
+        record: &'a RawValue,
+        #[serde(borrow)]
+        signer: &'a RawValue,
+        #[serde(borrow)]
+        signature: &'a RawValue,
+    }
+    let detached: Detached<'_> =
+        serde_json::from_slice(container).map_err(|error| error.to_string())?;
+    let bytes = serde_json::to_vec(&detached).map_err(|error| error.to_string())?;
+    Ok(FleetDeliverRecord {
+        container_b64url: URL_SAFE_NO_PAD.encode(bytes),
+        payload_b64url: URL_SAFE_NO_PAD.encode(payload),
+    })
 }
 
 #[derive(Default)]
@@ -61,7 +119,14 @@ impl SettingsSweep {
 pub(super) struct SettingsAttempt {
     heads: Vec<String>,
     devices: Vec<FleetDeliverDevice>,
-    at: Instant,
+    retry: RetrySettings,
+}
+
+enum RetrySettings {
+    Cut,
+    Keys,
+    At(Instant),
+    ChangeOr(Option<Instant>),
 }
 
 struct SettingAnswer {
@@ -79,11 +144,11 @@ impl SettingsAttempt {
                 .map(|delivery| delivery.hash.clone())
                 .collect(),
             devices: sweep.devices.clone(),
-            at: Instant::now(),
+            retry: RetrySettings::Cut,
         }
     }
 
-    pub fn unchanged(&self, sweep: &SettingsSweep) -> bool {
+    fn unchanged(&self, sweep: &SettingsSweep) -> bool {
         self.devices == sweep.devices
             && self
                 .heads
@@ -92,8 +157,36 @@ impl SettingsAttempt {
                 .eq(sweep.heads.values().map(|d| d.hash.as_str()))
     }
 
-    pub fn elapsed(&self) -> std::time::Duration {
-        self.at.elapsed()
+    pub fn finished(&mut self, result: &Result<(), DeliveryError>, backstop: Duration) {
+        let now = Instant::now();
+        self.retry = match result {
+            Ok(()) => RetrySettings::ChangeOr((!self.heads.is_empty()).then_some(now + backstop)),
+            Err(DeliveryError::Busy) => RetrySettings::At(now + BUSY_BACKOFF),
+            Err(DeliveryError::Refused) => RetrySettings::Keys,
+            Err(DeliveryError::Local(_)) => RetrySettings::ChangeOr(Some(now + backstop)),
+            Err(DeliveryError::NotAdvertised | DeliveryError::UnknownOutcome(_)) => {
+                RetrySettings::Cut
+            }
+        };
+    }
+
+    pub fn due(&self, sweep: &SettingsSweep) -> bool {
+        match self.retry {
+            RetrySettings::Cut => false,
+            RetrySettings::Keys => self.devices != sweep.devices,
+            RetrySettings::At(at) => Instant::now() >= at,
+            RetrySettings::ChangeOr(at) => {
+                !self.unchanged(sweep) || at.is_some_and(|at| Instant::now() >= at)
+            }
+        }
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        match self.retry {
+            RetrySettings::At(at) => Some(at),
+            RetrySettings::ChangeOr(at) => at,
+            _ => None,
+        }
     }
 }
 
@@ -108,13 +201,13 @@ impl FleetCarrier {
         self: &Arc<Self>,
         lease: &FleetLease,
         sweep: SettingsSweep,
-    ) -> Result<(), String> {
+    ) -> Result<(), DeliveryError> {
         let Some(daemon) = self
             .settings_daemon
             .as_ref()
             .filter(|daemon| advertised(daemon.as_ref()))
         else {
-            return Ok(());
+            return Err(DeliveryError::NotAdvertised);
         };
         let mut ordered: Vec<_> = sweep.heads.into_values().collect();
         ordered
@@ -122,13 +215,17 @@ impl FleetCarrier {
         if ordered.is_empty() {
             // A watch can wait silently across a hub loss. A failed read must
             // not look like an empty fleet, which could clear older settings.
-            let bucket = self.bucket.as_ref().ok_or("hub unavailable")?;
+            let bucket = self
+                .bucket
+                .as_ref()
+                .ok_or_else(|| DeliveryError::Local("hub unavailable".into()))?;
             tokio::time::timeout(
                 CALL_TIMEOUT,
                 bucket.get(&lease.id, Bucket::Records, "setting"),
             )
             .await
-            .map_err(|_| "fleet settings liveness read timed out")??;
+            .map_err(|_| DeliveryError::Local("fleet settings liveness read timed out".into()))?
+            .map_err(DeliveryError::Local)?;
             return self
                 .deliver_settings_batch(lease, daemon.as_ref(), sweep.devices, vec![])
                 .await;
@@ -157,9 +254,9 @@ impl FleetCarrier {
         daemon: &dyn SettingsDaemon,
         devices: Vec<FleetDeliverDevice>,
         batch: Vec<SettingDelivery>,
-    ) -> Result<(), String> {
+    ) -> Result<(), DeliveryError> {
         if !advertised(daemon) {
-            return Err("fleet settings control op no longer advertised".into());
+            return Err(DeliveryError::NotAdvertised);
         }
         let request = FleetDeliverRequest {
             fleet_id: lease.id.clone(),
@@ -168,12 +265,14 @@ impl FleetCarrier {
         };
         let response = tokio::select! {
             biased;
-            () = lease.cancelled.cancelled() => return Err("fleet changed".into()),
+            () = lease.cancelled.cancelled() => return Err(DeliveryError::UnknownOutcome("fleet changed".into())),
             result = tokio::time::timeout(CALL_TIMEOUT, daemon.deliver(request)) => {
-                result.map_err(|_| "fleet settings delivery timed out")??
+                result.unwrap_or(Err(ConfigFleetDeliverError::ConnectionLost)).map_err(delivery_error)?
             }
         };
-        let answers = self.settings_answers(lease, batch, response)?;
+        let answers = self
+            .settings_answers(lease, batch, response)
+            .map_err(DeliveryError::UnknownOutcome)?;
         if answers.is_empty() {
             return Ok(());
         }
@@ -204,7 +303,8 @@ impl FleetCarrier {
             Ok::<_, String>(changed)
         })
         .await
-        .map_err(|error| error.to_string())??;
+        .map_err(|error| DeliveryError::Local(error.to_string()))?
+        .map_err(DeliveryError::Local)?;
         if changed {
             self.signal();
         }
@@ -253,6 +353,37 @@ impl FleetCarrier {
             })
             .collect()
     }
+}
+
+fn delivery_error(error: ConfigFleetDeliverError) -> DeliveryError {
+    static REFUSALS: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+    static PROTOCOL_ERRORS: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+    match error {
+        ConfigFleetDeliverError::NotAdvertised => DeliveryError::NotAdvertised,
+        ConfigFleetDeliverError::Refused(body) if body.code == "config_busy" => DeliveryError::Busy,
+        ConfigFleetDeliverError::Refused(body) => {
+            if first_notice(&REFUSALS, &body.code) {
+                tracing::warn!(target: "runtime", code = %body.code, "daemon refused fleet settings delivery");
+            }
+            DeliveryError::Refused
+        }
+        ConfigFleetDeliverError::Protocol(detail) => {
+            // The SDK exposes the deserializer diagnostic, including the wire
+            // string when it rejects an unknown state, but not the raw reply.
+            if first_notice(&PROTOCOL_ERRORS, &detail) {
+                tracing::warn!(target: "runtime", %detail, "fleet settings control protocol error; delivery outcome unknown");
+            }
+            DeliveryError::UnknownOutcome("invalid fleet settings reply".into())
+        }
+        other => DeliveryError::UnknownOutcome(other.to_string()),
+    }
+}
+
+fn first_notice(seen: &OnceLock<Mutex<BTreeSet<String>>>, value: &str) -> bool {
+    seen.get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(value.into())
 }
 
 fn advertised(daemon: &dyn SettingsDaemon) -> bool {

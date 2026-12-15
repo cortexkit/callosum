@@ -23,6 +23,8 @@ use tokio::sync::{broadcast, mpsc};
 mod membership_tests;
 #[path = "publish_tests.rs"]
 mod publish_tests;
+#[path = "settings_samples_tests.rs"]
+mod settings_samples_tests;
 #[path = "settings_tests.rs"]
 mod settings_tests;
 #[path = "status_vectors_tests.rs"]

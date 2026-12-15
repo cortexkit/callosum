@@ -288,6 +288,7 @@ impl FleetCarrier {
         guards: watch::Receiver<Guards>,
         dispatch: Arc<ConsumerDispatchShared>,
         entorhinal_catalog: watch::Receiver<Option<Value>>,
+        daemon: subc_client_rs::ModuleHandle,
     ) -> Arc<Self> {
         let hub = dispatch
             .bus_consumer()
@@ -300,7 +301,7 @@ impl FleetCarrier {
             runtime: Some(runtime),
             guards,
             caller: dispatch.clone(),
-            settings_daemon: None,
+            settings_daemon: Some(Arc::new(daemon)),
             identity: dispatch.clone(),
             signer: Some(dispatch.clone()),
             membership: membership::Membership::new(dispatch, entorhinal_catalog),
@@ -319,6 +320,11 @@ impl FleetCarrier {
 
     pub fn dropped_containers(&self) -> u64 {
         self.dropped.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn daemon_reconnected(&self) {
+        self.recut();
+        self.signal();
     }
 
     fn active(&self) -> Option<FleetLease> {

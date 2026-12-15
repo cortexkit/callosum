@@ -1243,6 +1243,7 @@ async fn run_module(
             shared.catalog.fleet_guards(),
             shared.dispatch.clone(),
             shared.catalog.entorhinal_registration(),
+            handle.clone(),
         );
         let _ = handler_state.fleet_carrier.set(carrier.clone());
         tokio::spawn(carrier.run(shutdown.clone()));
@@ -2606,6 +2607,16 @@ impl ModuleHandler for FedModuleHandler {
             .take()
         {
             let _ = tx.send(ack.storage.clone());
+        }
+    }
+
+    async fn on_reconnected(
+        &self,
+        _handle: &subc_client_rs::ModuleHandle,
+        _scope_sync: Option<Result<subc_client_rs::ScopeSyncReply, subc_client_rs::ScopeCallError>>,
+    ) {
+        if let Some(carrier) = self.state.fleet_carrier.get() {
+            carrier.daemon_reconnected();
         }
     }
 

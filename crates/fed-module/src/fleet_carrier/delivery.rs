@@ -227,7 +227,7 @@ impl FleetCarrier {
         let mut inventory = BTreeMap::<String, BucketEntry>::new();
         let mut sent = BTreeSet::new();
         let mut attempts = BTreeMap::<String, Instant>::new();
-        let mut settings_attempt = None::<(SettingsAttempt, bool)>;
+        let mut settings_attempt = None::<SettingsAttempt>;
         let mut changed = self.changed.subscribe();
         for entry in initial.iter() {
             self.republish_deleted(lease, guards, entry).await?;
@@ -329,21 +329,29 @@ impl FleetCarrier {
                     }
                 }
             }
-            if self.settings_available()
-                && settings_attempt.as_ref().is_none_or(|(last, success)| {
-                    !last.unchanged(&sweep.settings)
-                        || ((!success || !sweep.settings.heads.is_empty())
-                            && last.elapsed() >= DELIVERY_RETRY)
-                })
+            let settings_available = self.settings_available();
+            if settings_available
+                && settings_attempt
+                    .as_ref()
+                    .is_none_or(|last| last.due(&sweep.settings))
             {
-                let attempt = SettingsAttempt::new(&sweep.settings);
+                let mut attempt = SettingsAttempt::new(&sweep.settings);
                 let result = self.deliver_settings(lease, sweep.settings).await;
-                settings_attempt = Some((attempt, result.is_ok()));
+                attempt.finished(&result, DELIVERY_RETRY);
+                settings_attempt = Some(attempt);
                 if let Err(error) = result {
-                    tracing::debug!(target: "runtime", %error, "fleet settings delivery awaits retry");
+                    tracing::debug!(target: "runtime", ?error, "fleet settings delivery did not get a usable reply");
                 }
             }
-            let retry_at = Instant::now() + sweep.next_check;
+            let mut retry_at = Instant::now() + sweep.next_check;
+            if settings_available {
+                if let Some(deadline) = settings_attempt
+                    .as_ref()
+                    .and_then(SettingsAttempt::deadline)
+                {
+                    retry_at = retry_at.min(deadline);
+                }
+            }
             tokio::select! {
                 biased;
                 next = changes.next() => self.apply_update(lease, guards, &mut inventory, next.ok_or("fleet records watch ended")??).await?,
@@ -440,6 +448,17 @@ impl FleetCarrier {
         updated: &[BucketEntry],
     ) -> Result<Sweep, String> {
         let book = self.book()?;
+        self.scan_with_book(lease, guards, initial, updated, &book)
+    }
+
+    pub(super) fn scan_with_book(
+        &self,
+        lease: &FleetLease,
+        guards: &Guards,
+        initial: &[BucketEntry],
+        updated: &[BucketEntry],
+        book: &FleetKeyBook,
+    ) -> Result<Sweep, String> {
         if lease.cancelled.is_cancelled() {
             return Err("fleet changed".into());
         }
@@ -449,7 +468,7 @@ impl FleetCarrier {
             ..Sweep::default()
         };
         if self.settings_daemon.is_some() {
-            sweep.settings.load_devices(&book)?;
+            sweep.settings.load_devices(book)?;
         }
         let mut handled = BTreeSet::new();
         for (in_cut, entry) in initial
@@ -470,7 +489,7 @@ impl FleetCarrier {
                     // value, even if the replacement fails the pre-filter.
                     sweep.settings.heads.remove(&entry.key);
                 }
-                self.scan_one(lease, guards, &book, now, entry, &hash, &mut sweep, in_cut)?;
+                self.scan_one(lease, guards, book, now, entry, &hash, &mut sweep, in_cut)?;
             } else if !in_cut {
                 sweep.settings.heads.remove(&entry.key);
             }
@@ -566,10 +585,7 @@ impl FleetCarrier {
                         digest,
                         hash: hash.into(),
                         record: canonical.expect("verified record has canonical bytes"),
-                        wire: subc_protocol::fleet_settings::FleetDeliverRecord {
-                            container_b64url: URL_SAFE_NO_PAD.encode(bytes),
-                            payload_b64url: URL_SAFE_NO_PAD.encode(payload),
-                        },
+                        wire: settings::detach_verified(bytes, &payload)?,
                     },
                 );
             }

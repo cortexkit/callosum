@@ -714,8 +714,92 @@ async fn fleet_carrier_status_vectors_v1_1_match_production() {
     check_samples(true, "FLEET_RECORD_STATUS_V1_1_VECTOR_OUTPUT").await;
 }
 
+#[tokio::test]
+async fn fleet_carrier_status_vectors_v1_2_match_production() {
+    let mut samples = fleet_record_status_samples(true).await;
+    samples["version"] = json!("fleet-record-status-v1.2");
+    samples["cases"]
+        .as_array_mut()
+        .unwrap()
+        .extend(daemon_setting_status_samples().await);
+    check_status_vector_bytes(samples, "FLEET_RECORD_STATUS_V1_2_VECTOR_OUTPUT");
+}
+
+async fn daemon_setting_status_samples() -> Vec<Value> {
+    use super::settings_tests::{self, Daemon};
+    use subc_protocol::fleet_settings::{FleetRecordState, FLEET_DELIVER_OP};
+
+    let daemon = Arc::new(Daemon::new(&[FLEET_DELIVER_OP]));
+    let (mut fixture, device) = settings_tests::fixture(daemon.clone());
+    Arc::get_mut(&mut fixture.carrier).unwrap().report_time = || RESULT_TIME;
+    let mut client = Client::new(&fixture, "reserved:cingulate").await;
+    let signer = MemorySigner(SigningKey::from_bytes(&[40; 32]));
+    install_self_key(&fixture.carrier, &signer.0);
+    let mut cases = Vec::new();
+    for (i, (name, state, rendered, reason)) in [
+        (
+            "setting_applied",
+            FleetRecordState::Applied,
+            "applied",
+            None,
+        ),
+        (
+            "setting_applied_overridden",
+            FleetRecordState::AppliedOverridden,
+            "applied_overridden",
+            None,
+        ),
+        (
+            "setting_waiting",
+            FleetRecordState::Waiting,
+            "waiting",
+            Some("guard_unavailable"),
+        ),
+        (
+            "setting_refused",
+            FleetRecordState::Refused,
+            "refused",
+            Some("value_invalid"),
+        ),
+        (
+            "setting_superseded",
+            FleetRecordState::Superseded,
+            "superseded",
+            None,
+        ),
+        (
+            "setting_generation_conflict",
+            FleetRecordState::Superseded,
+            "superseded",
+            Some("generation_conflict"),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = 21 + i as u32;
+        let (entry, _) = settings_tests::setting(&device, id, id);
+        let record = protocol::decode_record(entry.bytes.as_deref().unwrap()).unwrap();
+        daemon.verdict(state, reason);
+        settings_tests::sweep(&fixture, &[entry]).await;
+        publish_queued(&fixture, &signer, &record, "answer").await;
+        let case = client.status_case(name, &record).await;
+        assert_published(&case, rendered, 1, reason);
+        assert!(case["reply"]["records"][0]["targets"][0]
+            .get("superseded_by")
+            .is_none());
+        cases.push(case);
+    }
+    client.module.shutdown().await;
+    cases
+}
+
 async fn check_samples(with_publications: bool, output_env: &str) {
     let samples = fleet_record_status_samples(with_publications).await;
+    check_status_vector_bytes(samples, output_env);
+}
+
+fn check_status_vector_bytes(samples: Value, output_env: &str) {
     let bytes = format!("{}\n", serde_json::to_string_pretty(&samples).unwrap());
     if let Some(output) = std::env::var_os(output_env) {
         let directory = PathBuf::from(output);

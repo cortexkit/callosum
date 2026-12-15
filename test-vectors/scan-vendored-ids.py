@@ -231,6 +231,40 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated fleet-record-status-v1.1 vectors)",
         "source_path": "crates/fed-module/src/fleet_carrier/status_vectors_tests.rs",
     },
+    "test-vectors/fleet-record-status-v1.2/README.md": {
+        "sha256": "54aa629da9d8718583a2737b4c2ad3fcf45d7ac7b5afd8eb698a02876f5834cc",
+        "source_repo": "callosum (fleet-record-status-v1.2 vectors)",
+        "source_path": "test-vectors/fleet-record-status-v1.2/README.md",
+    },
+    "test-vectors/fleet-record-status-v1.2/SHA256SUMS": {
+        "sha256": "47a82632930604ab553afde1043eb2fd04d0eca6dddf43246e17514cb7f0f9e3",
+        "source_repo": "callosum (fleet-record-status-v1.2 vectors)",
+        "source_path": "test-vectors/fleet-record-status-v1.2/SHA256SUMS",
+    },
+    "test-vectors/fleet-record-status-v1.2/cases.json": {
+        "sha256": "5d5b7dbd34a95e3f7ff4eb2b903b88f473cbafc110cbb1334d8c3243e1b5d305",
+        "source_repo": "callosum (production-generated fleet-record-status-v1.2 vectors)",
+        "source_path": "crates/fed-module/src/fleet_carrier/status_vectors_tests.rs",
+    },
+    **{
+        f"test-vectors/config-settings-v1-v1.30/{name}.json": {
+            "sha256": digest,
+            "source_repo": "subconscious (config-settings-v1-v1.30)",
+            "source_path": f"vectors/config-settings-v1/{name}.json",
+        }
+        for name, digest in (
+            ("fleet-bound-h-fleet-lower-plan", "f4869c7ab5b17a1638edd796399d2f9377268a9d420febc04647a5d8c48a983c"),
+            ("fleet-bound-i-fleet-raise-plan", "b125f05cae6809dde69e857d2147a68db554aeda8ad4b68e62b77cf4093a79e3"),
+            ("fleet-deliver-applied", "a1e9f7db401cb455893bd5e5cbcbabd09e0dd275866981d2e32146e91b2efc8d"),
+            ("fleet-deliver-clear", "c771d11f144e40f8b4930a516df830416f86ff26364b8692851bbad900128e30"),
+            ("fleet-deliver-module-missing", "bfa68863da272ac9be867a209731edb05af8becf6cb13f8fe0336b5c1dacb87d"),
+            ("fleet-deliver-overridden", "0bbb1aeb080ff8f58c1a99582e6d08662fff36827e1bba3dfce79f3687c6c792"),
+            ("fleet-deliver-removed-signer", "40d71292abfce30e3e7fa2b0d0af8d2739dd25a1fc83ba5cc12af60be7d17727"),
+            ("fleet-deliver-stale-generation", "c1418f1bded874ae7c13751ecf8d36d8f8d8c7239ff3c02f7bcc3c00850a82e8"),
+            ("fleet-deliver-unmarked-subject", "eadda5f0939c483cbb53938a858aba4db734b9bb0b9e5ad88b8fd52301248acb"),
+            ("fleet-plan", "c6ed781a4945329627557777bc75e9ffd503ec2da77cd71c890d87ea58960ce0"),
+        )
+    },
     "test-vectors/fleet-revoke-sign-v1/README.md": {
         "sha256": "da7228c85a97f67953a2294b480e538e379a49d238eabbd6a824f47378606472",
         "source_repo": "callosum (fleet-revoke-sign-v1 vectors)",
@@ -2066,6 +2100,10 @@ SCOPED_SCENARIO_IDS = {
     # synthetic `remote` module the default mobile profile exposes.
     "test-vectors/device-access-v1.2/access.json": {"remote"},
     "test-vectors/device-access-v1.3/access.json": {"remote"},
+    # The daemon's fleet plan harness declares example modules for these schemas.
+    "test-vectors/config-settings-v1-v1.30/fleet-plan.json": {"spend"},
+    "test-vectors/config-settings-v1-v1.30/fleet-bound-h-fleet-lower-plan.json": {"demo"},
+    "test-vectors/config-settings-v1-v1.30/fleet-bound-i-fleet-raise-plan.json": {"demo"},
 }
 
 

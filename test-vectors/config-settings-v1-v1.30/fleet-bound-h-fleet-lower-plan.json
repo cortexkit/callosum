@@ -1,0 +1,36 @@
+{
+  "reply": {
+    "op": "config.plan",
+    "payload_b64url": "eyJzZXQiOjc1fQ",
+    "record": {
+      "fleet_id": "fleet-test",
+      "generation": 2,
+      "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "issued_at_ms": 1700000000000,
+      "issuer": "subc",
+      "kind": "fleet-setting/v1",
+      "subject": {
+        "guard": "demo",
+        "key": "/spend_limits/overall/day_usd"
+      },
+      "supersedes": "11111111111111111111111111111111",
+      "value_digest": "44fa703af4464d17493a2ad472727d68f1e3255b14748aee4dadb27ab9aa1766"
+    },
+    "record_b64url": "eyJmbGVldF9pZCI6ImZsZWV0LXRlc3QiLCJnZW5lcmF0aW9uIjoyLCJpZCI6ImJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiIiwiaXNzdWVkX2F0X21zIjoxNzAwMDAwMDAwMDAwLCJpc3N1ZXIiOiJzdWJjIiwia2luZCI6ImZsZWV0LXNldHRpbmcvdjEiLCJzdWJqZWN0Ijp7Imd1YXJkIjoiZGVtbyIsImtleSI6Ii9zcGVuZF9saW1pdHMvb3ZlcmFsbC9kYXlfdXNkIn0sInN1cGVyc2VkZXMiOiIxMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSIsInZhbHVlX2RpZ2VzdCI6IjQ0ZmE3MDNhZjQ0NjRkMTc0OTNhMmFkNDcyNzI3ZDY4ZjFlMzI1NWIxNDc0OGFlZTRkYWRiMjdhYjlhYTE3NjYifQ",
+    "subject_key": "062c55452cfa280465d7220dded1784d"
+  },
+  "request": {
+    "base_generations": {
+      "demo": 2
+    },
+    "edits": [
+      {
+        "layer": "fleet",
+        "module_id": "demo",
+        "path": "/spend_limits/overall/day_usd",
+        "set": 75
+      }
+    ],
+    "op": "config.plan"
+  }
+}
