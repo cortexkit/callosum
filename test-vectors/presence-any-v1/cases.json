@@ -1,4 +1,69 @@
 {
+  "bad_statement_then_decline": {
+    "bad_answer": {
+      "error": {
+        "code": "fed_presence_bad_statement",
+        "detail": {
+          "reason": "signature"
+        },
+        "message": "invalid presence statement"
+      },
+      "request": {
+        "method": "callosum.presence_answer",
+        "params": {
+          "request_id": "00000000000000000000000000000030",
+          "signature": "MEUCIQCT039c7eiEZKgr6zV1b9ySib2ZcCcfv/zV1vZEZ79HswIgMOdG8eM+A8EkBdKrYOakMfzU9NmGhu3eL5QBQ/GulTY=",
+          "statement": "{\"answer\":\"approve\",\"computer\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"device_fingerprint\":\"75877bb41d393b5fb8455ce60ecd8dda\",\"expires_at_ms\":\"4102444800000\",\"pairing_id\":\"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1\",\"request_id\":\"00000000000000000000000000000030\",\"summary_sha256\":\"sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf\",\"v\":\"cortexkit-operator-presence-any-v1\"}"
+        }
+      }
+    },
+    "decline": {
+      "reply": {},
+      "request": {
+        "method": "callosum.presence_answer",
+        "params": {
+          "answer": "decline",
+          "request_id": "00000000000000000000000000000030"
+        }
+      }
+    },
+    "desktop_notices": [
+      {
+        "any_device": true,
+        "asked_by": "example-module",
+        "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+        "computer_name": "Hosted Computer",
+        "device_fingerprint": "9f4fb68f3e1dac82202f9aa581ce0bbf",
+        "expires_at_ms": 4102444800000,
+        "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:2",
+        "request_id": "00000000000000000000000000000030",
+        "summary": "Confirm this action ✓",
+        "summary_sha256": "sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf"
+      },
+      {
+        "ended": "withdrawn",
+        "request_id": "00000000000000000000000000000030"
+      }
+    ],
+    "phone_notices": [
+      {
+        "any_device": true,
+        "asked_by": "example-module",
+        "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+        "computer_name": "Hosted Computer",
+        "device_fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+        "expires_at_ms": 4102444800000,
+        "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+        "request_id": "00000000000000000000000000000030",
+        "summary": "Confirm this action ✓",
+        "summary_sha256": "sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf"
+      },
+      {
+        "ended": "answered",
+        "request_id": "00000000000000000000000000000030"
+      }
+    ]
+  },
   "cancel_and_reconnect": {
     "desktop_notices": [
       {

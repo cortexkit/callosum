@@ -9,6 +9,7 @@ The examples are not complete federation frames.
 | --- | --- |
 | `opt_in_and_approve` | An opted-in phone and desktop see the same request ID, each bound to its own device fingerprint and pairing. A `{}` watch on the same phone sees nothing. The phone signs and gets `{}`; the phone sees `answered`, the desktop sees `withdrawn`, and the desktop's late signed answer is refused. |
 | `decline` | The desktop sends an explicit unsigned decline and gets `{}`. Its notice ends as `answered`; the phone's ends as `withdrawn`. Closing the prompt is not a decline. |
+| `bad_statement_then_decline` | The phone submits a statement signed with the wrong key. The server refuses that answer but leaves the group open. The same phone sends an unsigned decline and gets `{}`; its notice ends as `answered`, and the desktop's ends as `withdrawn`. |
 | `cancel_and_reconnect` | Reopening an opted-in watch replays only the open group, not the earlier answered groups. A daemon CANCEL withdraws both devices' notices. |
 | `expiry` | Both notices end as `expired`; an answer to the expired request is refused. |
 | `purpose_mismatch` | A device-route request and unrelated group are both pending for the desktop. Each supplied signature is correct for its displayed binding except that it uses the other request type's purpose. Both are refused with `detail.reason: "value"`. |
@@ -24,7 +25,7 @@ computer. Ordinary device-route notices retain `cortexkit-operator-presence-v1`.
 | `fed_presence_already_answered` | Final: close this prompt; never reopen it. |
 | `fed_presence_expired` | Final: close this prompt; never reopen it. |
 | `fed_presence_unknown` | Final: close this prompt; never reopen it. |
-| `fed_presence_bad_statement` | Final: close this prompt; never reopen it. |
+| `fed_presence_bad_statement` | The server rejects that one answer and keeps the request open. While it is still open, the device may decline or build and sign a fresh statement once. Do not resend the same bytes. |
 | `fed_busy` | Retryable only while the request is still open on the watch. |
 | `fed_not_ready` | Retryable only while the request is still open on the watch. |
 | Dropped connection | Reopen the watch and rebuild the prompt list from its notices. Retry only if the request is still open on the new watch. |

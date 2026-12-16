@@ -2911,13 +2911,16 @@ and `test-vectors/desktop-approver-v2.4/` for production-generated examples.
 For a confirmation raised on a computer rather than a device route, the
 daemon can ask every eligible paired device with one any-device request.
 Only `callosum.presence_watch {"any_device":true}` opts in. This watch also
-gets normal device-route notices; `{}` gets only those notices. Other watch
-parameters are refused with `fed_bad_request`.
+gets normal device-route notices. A watch with empty bytes, `{}`, or any
+other valid JSON parameters opens as a plain watch and gets only device-route
+notices.
 
 An any-device notice has all the members above, with that watch owner's
 `device_fingerprint` and `pairing_id`, plus `any_device: true` and
 `computer_name`. `computer_name` is the computer's display name, with hidden
-characters stripped and at most 80 characters. `computer` remains the
+characters stripped and at most 80 characters. If no name remains, Connected
+Devices returns `unavailable` with `bad_request` before sending any notices.
+`computer` remains the
 computer's paired static public key. An opted-in watch receives the request
 only for a current app pairing, or a phone that proved its production build
 on the connection. Either device needs a key for that pairing. The daemon
@@ -2942,7 +2945,9 @@ A daemon cancellation sends `withdrawn` to every participant; expiry sends
 but does not settle the request on the other devices. A lost watch, closing a
 prompt, cancelling an OS prompt, or failing to unlock is not an answer.
 Clients close the prompt permanently for `fed_presence_already_answered`,
-`fed_presence_expired`, `fed_presence_unknown`, and `fed_presence_bad_statement`.
+`fed_presence_expired`, and `fed_presence_unknown`. A `fed_presence_bad_statement`
+rejects only that answer. While the request is still open, the device may
+decline or build and sign a fresh statement once. Do not resend the same bytes.
 For `fed_busy`, `fed_not_ready`, or a dropped connection, retry only while
 the watch still shows the request as open. See `test-vectors/presence-any-v1/`.
 

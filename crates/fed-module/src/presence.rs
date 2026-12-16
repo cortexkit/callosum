@@ -33,13 +33,10 @@ const EXPIRED: &str = "fed_presence_expired";
 const ALREADY_ANSWERED: &str = "fed_presence_already_answered";
 const BAD_STATEMENT: &str = "fed_presence_bad_statement";
 
-pub(crate) fn watch_params(params: &Value) -> Result<bool, &'static str> {
-    let fields = params.as_object().ok_or("fed_bad_request")?;
-    match fields.len() {
-        0 => Ok(false),
-        1 if fields.get("any_device") == Some(&Value::Bool(true)) => Ok(true),
-        _ => Err("fed_bad_request"),
-    }
+pub(crate) fn watch_params(params: &Value) -> bool {
+    params.as_object().is_some_and(|fields| {
+        fields.len() == 1 && fields.get("any_device") == Some(&Value::Bool(true))
+    })
 }
 
 pub(crate) fn add_to_snapshot(snapshot: &mut Value, version: &str, supports_watches: bool) {
@@ -64,6 +61,10 @@ struct AnyDeviceRequest {
 
 enum Request {
     Device(PresenceRequest),
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the pinned SDK has no any-device hook")
+    )]
     AnyDevice(AnyDeviceRequest),
 }
 
@@ -557,6 +558,7 @@ impl PresenceRegistry {
         let fields = req.fields();
         if !is_id(fields.id)
             || matches!(req.as_ref(), Request::Device(req) if !is_id(&req.device))
+            || matches!(req.as_ref(), Request::AnyDevice(req) if req.computer_name.is_empty())
             || fields.summary.is_empty()
             || fields.summary.chars().count() > 200
         {

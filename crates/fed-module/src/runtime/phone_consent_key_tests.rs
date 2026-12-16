@@ -1544,7 +1544,7 @@ async fn consent_key_catalog_keeps_phone_proof_and_omits_registration_for_apps()
 }
 
 #[tokio::test]
-async fn presence_any_watch_opt_in_uses_existing_caller_admission() {
+async fn presence_any_watch_tolerates_non_opt_in_params_and_keeps_caller_admission() {
     let mut proven = ConsentPeer::new(Some(DeviceClass::Phone), true).await;
     for (id, params) in [
         (1, br#"{"any_device":false}"#.as_slice()),
@@ -1552,6 +1552,10 @@ async fn presence_any_watch_opt_in_uses_existing_caller_admission() {
         (3, br#"{"any_device":true,"extra":true}"#),
         (4, br#"{"extra":true}"#),
         (5, b"null"),
+        (6, b"[]"),
+        (7, b"{}"),
+        (8, b""),
+        (9, br#"{"any_device":true}"#),
     ] {
         proven
             .session
@@ -1568,31 +1572,17 @@ async fn presence_any_watch_opt_in_uses_existing_caller_admission() {
             .next_peer_frame(Duration::from_secs(30))
             .await;
         assert!(
-            matches!(frame.header, FedHeader::SubscriptionRefused { id: refused, ref code }
-            if refused == id && code == "fed_bad_request"),
-            "{:?}",
+            matches!(frame.header, FedHeader::Open { id: opened } if opened == id),
+            "{params:?}: {:?}",
             frame.header
         );
+        proven.session.subscriptions.on_unsubscribe(id).await;
+        let ended = proven
+            .harness
+            .next_peer_frame(Duration::from_secs(30))
+            .await;
+        assert!(matches!(ended.header, FedHeader::End { id: ended, .. } if ended == id));
     }
-    proven
-        .session
-        .subscriptions
-        .on_subscribe(
-            6,
-            "callosum".into(),
-            presence::WATCH.into(),
-            br#"{"any_device":true}"#.to_vec(),
-        )
-        .await;
-    let frame = proven
-        .harness
-        .next_peer_frame(Duration::from_secs(30))
-        .await;
-    assert!(
-        matches!(frame.header, FedHeader::Open { id: 6 }),
-        "{:?}",
-        frame.header
-    );
     proven.cleanup();
 
     for (class, release) in [(DeviceClass::Sim, true), (DeviceClass::Phone, false)] {

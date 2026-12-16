@@ -785,7 +785,7 @@ impl WatchRoutes for PeerWatchRoutes {
             };
             let call: serde_json::Value =
                 serde_json::from_slice(&request).map_err(|_| FED_BAD_CALL)?;
-            let any_device = crate::presence::watch_params(&call["params"])?;
+            let any_device = crate::presence::watch_params(&call["params"]);
             return presence
                 .watch_opts(peer, self.pairing_counter, any_device)
                 .await
@@ -1715,12 +1715,10 @@ impl SubscriptionRelay {
         if batch_watch {
             crate::remote_pairing_batch::PeerOffers::watch_params(&request)?;
         }
-        if own_watch || presence_watch {
+        if own_watch {
             let request: serde_json::Value =
                 serde_json::from_slice(&request).map_err(|_| FED_BAD_CALL)?;
-            if presence_watch {
-                crate::presence::watch_params(&request["params"])?;
-            } else if !declared_operations::empty_params(&request["params"]) {
+            if !declared_operations::empty_params(&request["params"]) {
                 return Err("fed_bad_request");
             }
         }

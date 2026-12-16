@@ -337,6 +337,25 @@ async fn presence_request_replies_match_published_samples() {
 
 const ANY_NAME: &str = "Hosted\u{200b} Computer";
 
+#[test]
+fn presence_any_watch_opt_in_is_exact() {
+    for (body, opt_in) in [
+        (b"{}".as_slice(), false),
+        (b"", false),
+        (b"null", false),
+        (b"[]", false),
+        (br#"{"any_device":false}"#, false),
+        (br#"{"any_device":"true"}"#, false),
+        (br#"{"extra":true}"#, false),
+        (br#"{"any_device":true,"extra":true}"#, false),
+        (br#"{"any_device":true}"#, true),
+    ] {
+        let request = crate::subscription::module_request(WATCH, body).unwrap();
+        let call: Value = serde_json::from_slice(&request).unwrap();
+        assert_eq!(watch_params(&call["params"]), opt_in, "{body:?}");
+    }
+}
+
 struct AnyFixture {
     f: Fixture,
     app: PublicKey,
@@ -381,14 +400,24 @@ impl AnyFixture {
     }
 
     fn start(&self, id: u64, cancel: CancellationToken) -> tokio::task::JoinHandle<RequestResult> {
+        self.start_named(id, ANY_NAME, cancel)
+    }
+
+    fn start_named(
+        &self,
+        id: u64,
+        computer_name: &str,
+        cancel: CancellationToken,
+    ) -> tokio::task::JoinHandle<RequestResult> {
         let registry = Arc::clone(&self.f.registry);
         let req = self.f.req(id);
+        let computer_name = computer_name.to_owned();
         tokio::spawn(async move {
             registry
                 .request_inner(
                     Request::AnyDevice(AnyDeviceRequest {
                         request_id: req.request_id,
-                        computer_name: ANY_NAME.into(),
+                        computer_name,
                         summary: req.summary,
                         asked_by: req.asked_by,
                         expires_at_ms: req.expires_at_ms,
@@ -424,6 +453,25 @@ async fn no_presence_notice(watch: &mut dyn ModuleWatch) {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn presence_any_rejects_empty_display_name_before_notifying_devices() {
+    let g = AnyFixture::new();
+    g.vouch_p256();
+    let mut phone = g.watch(g.f.phone, true).await;
+    let mut app = g.watch(g.app, true).await;
+    for (id, name) in [(1, ""), (2, "\u{200b}\u{202e}")] {
+        let task = g.start_named(id, name, CancellationToken::new());
+        let result = tokio::select! {
+            result = any_reply(task) => result,
+            shown = notice(&mut *phone) => panic!("the phone received an unshowable name: {shown}"),
+            shown = notice(&mut *app) => panic!("the desktop received an unshowable name: {shown}"),
+        };
+        assert_eq!(result.reply, unavailable("bad_request"));
+    }
+    no_presence_notice(&mut *phone).await;
+    no_presence_notice(&mut *app).await;
 }
 
 #[tokio::test]
@@ -755,8 +803,32 @@ async fn presence_any_vectors_match_production() {
     assert_eq!(rsa_phone_end["ended"], "withdrawn");
     assert_eq!(rsa_app_end["ended"], "answered");
 
+    let mut invalid_then_decline = g.start(48, CancellationToken::new());
+    let invalid_phone = any_notice(&mut invalid_then_decline, &mut *phone).await;
+    let invalid_app = any_notice(&mut invalid_then_decline, &mut *app).await;
+    let invalid_answer = signed(&invalid_phone, Answer::Approve, &g.app_key);
+    let bad_statement = g.f.answer(invalid_answer.clone()).await;
+    assert_eq!(bad_statement["code"], BAD_STATEMENT);
+    assert_eq!(bad_statement["detail"]["reason"], "signature");
+    let decline_after_bad = unsigned(&invalid_phone);
+    let decline_after_bad_reply = g.f.answer(decline_after_bad.clone()).await;
+    assert_eq!(decline_after_bad_reply, json!({}));
+    assert_any_reply(
+        any_reply(invalid_then_decline).await,
+        PresenceOutcome::Declined,
+        g.f.phone,
+    );
+    let invalid_phone_end = notice(&mut *phone).await;
+    let invalid_app_end = notice(&mut *app).await;
+    assert_eq!(invalid_phone_end["ended"], "answered");
+    assert_eq!(invalid_app_end["ended"], "withdrawn");
+
     let vectors = json!({
         "version": "presence-any-v1",
+        "bad_statement_then_decline": {"phone_notices": [invalid_phone, invalid_phone_end],
+            "desktop_notices": [invalid_app, invalid_app_end],
+            "bad_answer": {"request": {"method": ANSWER, "params": invalid_answer}, "error": bad_statement},
+            "decline": {"request": {"method": ANSWER, "params": decline_after_bad}, "reply": decline_after_bad_reply}},
         "phone_public_key_sec1_hex": hex::encode(g.f.key.verifying_key().to_encoded_point(false).as_bytes()),
         "desktop_public_key_sec1_hex": hex::encode(g.app_key.verifying_key().to_encoded_point(false).as_bytes()),
         "desktop_rsa_public_key_spki_hex": hex::encode(rsa::SPKI),
