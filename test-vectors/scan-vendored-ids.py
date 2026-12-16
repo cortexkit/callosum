@@ -70,6 +70,8 @@ import sys
 # across a rename.
 ALLOWED_MODULE_IDS = {
     "claustrum",
+    # Pairing vectors show the Spending Tracker's automatic switch.
+    "astrocyte",
     # Pairing vectors show the switch for hub sign-up and status reads.
     "ckbus",
     # Pairing vectors show the switch for reading progress when the hub moves.
@@ -2110,6 +2112,11 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     },
     "test-vectors/computer-pairing-ops-v6/cases.json": {
         "sha256": "c62128e4decbd88d45c4723c714d30eafa3be240d56f232f17f4a688835b3b0f",
+        "source_repo": "callosum (production-generated computer-pairing operation vectors)",
+        "source_path": "crates/fed-module/src/computer_pairing_tests.rs",
+    },
+    "test-vectors/computer-pairing-ops-v7/cases.json": {
+        "sha256": "0a8c0dbc05ab9d0ef2b9fa8a1571654cb424f9f9e06ffbb560610d1a87da91b8",
         "source_repo": "callosum (production-generated computer-pairing operation vectors)",
         "source_path": "crates/fed-module/src/computer_pairing_tests.rs",
     },

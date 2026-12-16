@@ -1647,19 +1647,22 @@ agents (Alfonsos) that prefrontal runs on a paired computer read board items,
 waits and workspace information here, to coordinate work without changing it.
 See [fleet-share relay samples](../test-vectors/fleet-share-relay-v1/README.md)
 for the caller stamp, relayed bodies, refusals and catalog filtering.
+The fixed automatic set for `astrocyte/spending-figures` is just the read-only
+`spend.share.read`. It lets Spending Tracker Analytics include figures from
+other paired computers.
 The switches appear with their modules' `peer-sharing/v1` labels. An undeclared
-switch is not listed. Until prefrontal publishes its declaration the approval
-stays dormant without an error. Operations in the fixed set become effective
-when declared and stop when removed; undeclared operations are neither
-advertised nor callable through these shares.
+switch is not listed. The Alfonso coordination and spending figures approvals
+stay dormant without an error until their modules publish the declarations.
+Operations in the fixed set become effective when declared and stop when removed;
+undeclared operations are neither advertised nor callable through these shares.
 
 An enabled fixed share approves its current fixed set, including a newly added
 fixed operation such as `ckbus.hub_status`, without separate review. Other added
 operations are held with `needs_review` until the operator confirms re-approval
 through `callosum.sharing_set`. Such confirmation adds the live operation set to
 the fixed approval. Migration 71 enables `ckbus/hub` once for already-paired
-verified computers; migrations 77 and 95 do the same for `entorhinal/hub-move`
-and `prefrontal/alfonso-coordination`, respectively.
+verified computers; migrations 77, 95 and 98 do the same for `entorhinal/hub-move`,
+`prefrontal/alfonso-coordination` and `astrocyte/spending-figures`, respectively.
 Trust imports from before each rollout apply its one-time default. Rollout
 markers and explicit off rows travel with trust exports. An explicit off
 survives upgrades and restarts; re-pairing turns the switch back on.
@@ -2246,7 +2249,7 @@ without `SUBC_MODULE_ID` or a launch nonce: the test process is a direct client.
 These operations require the daemon-stamped `Principal::Direct`; module,
 unverified and absent principals receive `fed_not_authorized`. They are never
 federated (`fed_not_exposed`), even when explicitly exposed. Request and reply
-bytes are pinned in `test-vectors/computer-pairing-ops-v6/`.
+bytes are pinned in `test-vectors/computer-pairing-ops-v7/`.
 
 `callosum.pairing_candidates_read` (query) takes `{}` and replies
 `{"registry":"synced"|"waiting","devices":[{"fingerprint","name","platform","state"}],"automatic_shares":[{"module","share","label","description"?}]}`.

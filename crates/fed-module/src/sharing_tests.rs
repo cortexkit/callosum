@@ -78,6 +78,7 @@ fn hub_automatic_approval_is_fixed_to_signup_and_status() {
 #[test]
 fn automatic_share_class_ceilings_override_declarations_but_not_other_shares() {
     for (module, id) in [
+        ("astrocyte", "spending-figures"),
         ("claustrum", "vault"),
         ("ckbus", "hub"),
         ("entorhinal", "hub-move"),

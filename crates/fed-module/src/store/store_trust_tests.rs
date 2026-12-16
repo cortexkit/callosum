@@ -137,10 +137,37 @@ fn paired_device_configuration_trust_round_trip_and_cli_commit() {
 
 #[test]
 fn alfonso_coordination_trust_restore_applies_legacy_default_and_keeps_off() {
+    check_fixed_share_trust_restore(
+        94,
+        "prefrontal",
+        "alfonso-coordination",
+        &["fleet.board_item", "fleet.waits_on", "fleet.workspace_read"],
+        "peer_sharing_alfonso_coordination_default_v1",
+    );
+}
+
+#[test]
+fn spending_figures_trust_restore_applies_legacy_default_and_keeps_off() {
+    check_fixed_share_trust_restore(
+        97,
+        "astrocyte",
+        "spending-figures",
+        &["spend.share.read"],
+        "peer_sharing_spending_figures_default_v1",
+    );
+}
+
+fn check_fixed_share_trust_restore(
+    legacy_version: u32,
+    module: &str,
+    share: &str,
+    operations: &[&str],
+    marker: &str,
+) {
     use crate::sharing::Approval;
 
-    let source = temp_dir("alfonso-coordination-legacy-trust");
-    let legacy = store_at_schema(&source, 94);
+    let source = temp_dir("fixed-share-legacy-trust");
+    let legacy = store_at_schema(&source, legacy_version);
     let [computer, off, app] = std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
     legacy.with_conn(|conn| {
         for (peer, class) in [(computer, "computer"), (off, "computer"), (app, "app")] {
@@ -152,19 +179,15 @@ fn alfonso_coordination_trust_restore_applies_legacy_default_and_keeps_off() {
         }
         conn.execute(
             "INSERT INTO peer_sharing (peer_pubkey_hex, module, share, approved_operations, approved_digest, approval_kind)
-             VALUES (?1, 'prefrontal', 'alfonso-coordination', '[]', '', 'off')",
-            [off.to_hex()],
+             VALUES (?1, ?2, ?3, '[]', '', 'off')",
+            rusqlite::params![off.to_hex(), module, share],
         )?;
         Ok(())
     }).unwrap();
     drop(legacy);
 
-    let key = ("prefrontal".into(), "alfonso-coordination".into());
-    let expected = Approval::Snapshot(BTreeSet::from([
-        "fleet.board_item".into(),
-        "fleet.waits_on".into(),
-        "fleet.workspace_read".into(),
-    ]));
+    let key = (module.into(), share.into());
+    let expected = Approval::Snapshot(operations.iter().map(|op| (*op).into()).collect());
     let assert_restored = |root: &Path| {
         let restored = FedStore::open(&descriptor(root)).unwrap();
         assert_eq!(
@@ -179,23 +202,20 @@ fn alfonso_coordination_trust_restore_applies_legacy_default_and_keeps_off() {
     };
 
     let artifact = export_trust_document(&source.join("store.db")).unwrap();
-    let target = temp_dir("alfonso-coordination-legacy-import");
+    let target = temp_dir("fixed-share-legacy-import");
     import_trust_document(&artifact.bytes, &target, None).unwrap();
     assert_restored(&target);
 
     let artifact = export_trust_document(&target.join("store.db")).unwrap();
     let document: TrustDocument = serde_json::from_slice(&artifact.bytes).unwrap();
-    assert!(document.tables["fed_migration_markers"].iter().any(|row| {
-        row.get("name")
-            == Some(&TrustSqlValue::Text(
-                "peer_sharing_alfonso_coordination_default_v1".into(),
-            ))
-    }));
-    let roundtrip = temp_dir("alfonso-coordination-trust-roundtrip");
+    assert!(document.tables["fed_migration_markers"]
+        .iter()
+        .any(|row| row.get("name") == Some(&TrustSqlValue::Text(marker.into()))));
+    let roundtrip = temp_dir("fixed-share-trust-roundtrip");
     import_trust_document(&artifact.bytes, &roundtrip, None).unwrap();
     assert_restored(&roundtrip);
 
-    let backup = temp_dir("alfonso-coordination-backup-restore");
+    let backup = temp_dir("fixed-share-backup-restore");
     std::fs::copy(target.join("store.db"), backup.join("store.db")).unwrap();
     assert_restored(&backup);
 

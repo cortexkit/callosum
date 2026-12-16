@@ -435,6 +435,92 @@ async fn alfonso_coordination_is_dormant_and_only_grants_declared_approved_queri
 }
 
 #[tokio::test]
+async fn spending_figures_stays_dormant_and_holds_added_operations_for_review() {
+    use subc_protocol::manifest::{ManagementOperationKind, ProviderRole};
+
+    let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+    let peer = harness.peer_public;
+    let f = setup(peer);
+    let [read, extra] = ["spend.share.read", "spend.share.extra_query"];
+    let tracker = |declaration| {
+        let mut tracker = entry("astrocyte", &[read, extra], declaration, true);
+        let ProviderRole::ManagementSurface { operations, .. } = &mut tracker.roles[0] else {
+            panic!("expected a management surface");
+        };
+        for operation in operations {
+            operation.kind = ManagementOperationKind::Query;
+        }
+        tracker
+    };
+    install(&f, &[tracker(None)]);
+    pair_automatic(&f, peer, "computer");
+    let catalog_client = CatalogClient::new(&harness.root.join("missing-connection.json"));
+    let (session, _, _, _) =
+        harness.peer_session_with_catalog_and_exposure(None, None, &[], catalog_client);
+    harness
+        .admission
+        .lock_state()
+        .roster_entry
+        .as_mut()
+        .unwrap()
+        .device_class = Some(DeviceClass::Computer);
+    f.shared
+        .sharing
+        .register(&f.shared.store, peer, &harness.admission)
+        .unwrap();
+    let allowed = |op| {
+        harness
+            .admission
+            .final_start(
+                session.peer(),
+                CallSurfaceKind::Management,
+                "astrocyte",
+                op,
+                &harness.admission.authority_snapshot(),
+            )
+            .is_some()
+    };
+    let assert_dormant = || {
+        assert!(!allowed(read));
+        assert!(!harness
+            .admission
+            .authority_snapshot()
+            .module_unavailable("astrocyte"));
+        assert_eq!(
+            f.runtime.devices_read().unwrap()["devices"][0]["shares"],
+            serde_json::json!([])
+        );
+    };
+    assert_dormant();
+
+    let declare = |live: &[&str]| {
+        install(
+            &f,
+            &[tracker(Some(serde_json::json!({"shares":[{
+                "id":"spending-figures", "label":"Read spending figures",
+                "operations":live, "peer_classes":["computer"]
+            }]})))],
+        );
+    };
+    declare(&[read]);
+    assert!(allowed(read));
+    assert_eq!(share(&f)["enabled"], true);
+    assert_eq!(share(&f)["needs_review"], false);
+
+    declare(&[read, extra]);
+    assert!(allowed(read));
+    assert!(!allowed(extra));
+    assert_eq!(share(&f)["needs_review"], true);
+
+    declare(&[extra]);
+    assert!(!allowed(read));
+    assert!(!allowed(extra));
+    install(&f, &[]);
+    assert_dormant();
+    harness.cleanup();
+}
+
+#[tokio::test]
 async fn hub_move_status_extends_enabled_hub_snapshot_without_review() {
     let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
     let peer = harness.peer_public;

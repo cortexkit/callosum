@@ -107,12 +107,14 @@ fn projection(state: &RegistryState, approvals: &Approvals) -> (Vec<Grant>, BTre
     let unavailable = approvals
         .iter()
         .filter(|(_, approval)| approval.enabled())
-        // Older Entorhinal and Prefrontal catalogs can omit these automatic
-        // shares without making the whole module report "not ready".
+        // Older catalogs can omit these automatic shares without making the
+        // whole module report "not ready".
         .filter(|((module, share), _)| {
             !matches!(
                 (module.as_str(), share.as_str()),
-                crate::sharing::HUB_MOVE_SHARE | crate::sharing::ALFONSO_COORDINATION_SHARE
+                crate::sharing::HUB_MOVE_SHARE
+                    | crate::sharing::ALFONSO_COORDINATION_SHARE
+                    | crate::sharing::SPENDING_FIGURES_SHARE
             )
         })
         .map(|((module, _), _)| module)
