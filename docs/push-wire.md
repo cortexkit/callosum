@@ -3142,15 +3142,17 @@ the device's class, records a fresh ceremony counter in the pairing transaction.
 Re-pairing, even after forgetting the peer, changes the id; a daemon restart
 preserves it.
 
-A `reserved:claustrum` `app` row with a registered approval key also has
-`approval_key_fingerprint`: the SHA-256 of that pairing's raw key bytes
-(uncompressed SEC1 for P-256 or canonical SPKI DER for RSA), as 64 lowercase
-hex. Otherwise the member is absent. The key and pairing id are read
-from the same snapshot. The `reserved:ckbus` membership view never carries the
-fingerprint on paired device rows. Every row that carries a key fingerprint
-also carries `approval_key_source`, with value `"self"` for a key the device
-registered itself or `"vouched"` for a key a trusted computer registered for
-the device. `fleet_records` says whether the key qualifies for fleet-wide
+A `reserved:claustrum` `phone` or `app` row with a registered approval key
+carries four members together: `approval_key_fingerprint`, `approval_key_source`,
+`fleet_records`, and `fleet_since_ms`. All four are absent when there is no key
+for the current pairing, on other classes (including `sim`), and on all paired
+device rows in the `reserved:ckbus` membership view. The key and pairing id are
+read from the same snapshot. `approval_key_fingerprint` is the SHA-256 of that
+pairing's raw key bytes (uncompressed SEC1 for P-256 or canonical SPKI DER for
+RSA), as 64 lowercase hex. A phone row carries the phone's own registered
+approval key, with `approval_key_source: "self"`. Only an `app` row can have
+source `"vouched"`, for a key a trusted computer registered for the device.
+`fleet_records` says whether the key qualifies for fleet-wide
 approvals here. A self-registered phone or local desktop key qualifies. A
 vouched key qualifies only while its confirming computer is still verified
 and allowed to approve desktop apps here. `fleet_since_ms` is the Unix time
@@ -3158,6 +3160,12 @@ in milliseconds when this period of eligibility began, or `null` when it is
 not eligible. A registered `callosum.consent_key_status` reply carries these
 same two fleet fields, without changing its existing fingerprint or pairing id.
 The phone status samples are in `test-vectors/config-consent-v6/`.
+
+A phone row with these four members also carries `approval_public_key_b64url`,
+the 65-byte uncompressed SEC1 P-256 public key as unpadded base64url. The vault
+checks that the SHA-256 of the decoded bytes matches `approval_key_fingerprint`,
+then uses the key to verify fleet records signed by that phone. The bytes are
+never present on an `app` row, on `self_app`, or in the ck-bus projection.
 
 Both callers receive the optional top-level
 `self_app` when this computer's own desktop has registered a key. Its fields
@@ -3174,9 +3182,9 @@ a recorded ceremony stamp likewise use their store incarnation with counter
 `0`. Consumers compare a recorded `pairing_id` with the device's current id by
 equality. **Any change**—a re-pair or a trust restore—means a new
 pairing identity. Generated request, response and refusal vectors live
-in `test-vectors/paired-devices-v4/cases.json`, including the ck-bus view and
-local desktop registration, replacement and removal notices. Earlier versions
-remain unchanged.
+in `test-vectors/paired-devices-v5/cases.json`, including the ck-bus view and
+approval key registration, replacement and removal notices for the local
+desktop and a paired phone. Earlier versions remain unchanged.
 
 ### Watching pairing identities: `callosum.paired_devices_watch`
 
@@ -3191,10 +3199,10 @@ always receives `fed_not_exposed`.
 The first notice is the complete `paired_devices_read` reply at once. A fresh
 full snapshot follows when a device is added or removed, its `pairing_id` or
 class changes, its caller-scoped `shares` change, or the current account tombstone
-set changes (including a new removal or its supersession). A serving identity or
-local desktop approval key change also produces a snapshot. The inventory is
-re-read off the async workers when a roster, tombstone, registry, sharing-switch
-or catalog change is reported,
+set changes (including a new removal or its supersession). A serving identity
+change or a change to the approval keys visible to the caller also produces a
+snapshot. The inventory is re-read off the async workers when a roster, tombstone,
+registry, approval-key, sharing-switch or catalog change is reported,
 and at least every 30 seconds while the watch is open, for changes made by
 another process; notices are at
 least one second apart, changes coalesce, and identical snapshots are suppressed.

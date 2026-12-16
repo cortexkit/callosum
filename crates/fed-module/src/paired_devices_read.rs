@@ -2,6 +2,7 @@ use crate::{
     runtime::RendezvousRuntime, store::FedStore, PAIRED_DEVICES_READ_OPERATION,
     PAIRED_DEVICES_WATCH_OPERATION,
 };
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cortexkit_store::StoreError;
 use fed_core::identity::{DeviceKeypair, PublicKey};
 use serde::Serialize;
@@ -18,6 +19,8 @@ pub(crate) struct PairedDevice {
     pairing_id: Option<String>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     approval_key: Option<PairedApprovalKey>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approval_public_key_b64url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     shares: Option<Vec<PairedShare>>,
 }
@@ -220,6 +223,9 @@ fn validate_reply(reply: &Value, module_id: &str) -> Result<(), &'static str> {
         return Err("self_key_hex");
     }
     if let Some(app) = reply.get("self_app") {
+        if app.get("approval_public_key_b64url").is_some() {
+            return Err("self_app_approval_public_key");
+        }
         if !app["approval_key_fingerprint"]
             .as_str()
             .is_some_and(|text| lowercase_hex(text, 64))
@@ -244,8 +250,9 @@ fn validate_reply(reply: &Value, module_id: &str) -> Result<(), &'static str> {
         if !device_fingerprints.insert(fingerprint) {
             return Err("duplicate_device");
         }
+        let class = device.get("class").and_then(Value::as_str);
         if !matches!(
-            device.get("class").and_then(Value::as_str),
+            class,
             Some("phone" | "sim" | "app" | "computer" | "unknown")
         ) {
             return Err("device_class");
@@ -274,14 +281,32 @@ fn validate_reply(reply: &Value, module_id: &str) -> Result<(), &'static str> {
         ) {
             (None, None, None, None) => {}
             (Some(key), Some(source), Some(fleet), Some(since))
-                if device.get("class").and_then(Value::as_str) == Some("app")
-                    && key.as_str().is_some_and(|text| lowercase_hex(text, 64))
-                    && matches!(source.as_str(), Some("self" | "vouched"))
+                if matches!(
+                    (class, source.as_str()),
+                    (Some("app"), Some("self" | "vouched")) | (Some("phone"), Some("self"))
+                ) && key.as_str().is_some_and(|text| lowercase_hex(text, 64))
                     && matches!(
                         (fleet.as_bool(), since.is_u64(), since.is_null()),
                         (Some(true), true, false) | (Some(false), false, true)
                     ) => {}
             _ => return Err("device_approval_key_fingerprint_or_source"),
+        }
+        match (
+            class,
+            device.contains_key("approval_key_fingerprint"),
+            device.get("approval_public_key_b64url"),
+        ) {
+            (Some("phone"), true, Some(key))
+                if key
+                    .as_str()
+                    .and_then(|text| URL_SAFE_NO_PAD.decode(text).ok())
+                    .is_some_and(|bytes| {
+                        crate::approval_public_key::uncompressed_p256_key(&bytes).is_some()
+                    }) => {}
+            (Some("phone"), true, _) | (_, _, Some(_)) => {
+                return Err("device_approval_public_key");
+            }
+            _ => {}
         }
         let shares = device
             .get("shares")
@@ -403,12 +428,18 @@ pub(crate) fn read_devices(
         }
         let (class, fingerprint) =
             crate::runtime::device_class_identity(state.entry.device_class, &state.key);
+        let approval_public_key_b64url = row
+            .approval_key
+            .as_ref()
+            .filter(|_| class == "phone")
+            .map(|identity| URL_SAFE_NO_PAD.encode(identity.key.as_bytes()));
         devices.push(PairedDevice {
             fingerprint,
             class,
             pairing_id: include_sharing
                 .then(|| format!("{}:{}", store.incarnation(), state.ceremony_counter)),
             approval_key: row.approval_key.map(Into::into),
+            approval_public_key_b64url,
             shares: if include_sharing {
                 let Some(shares) =
                     sharing.module_switches(&row.approvals, state.entry.device_class, module_id)

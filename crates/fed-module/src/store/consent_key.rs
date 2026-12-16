@@ -645,7 +645,7 @@ impl FedStore {
     ) -> Result<Option<(ConsentKeyRegistration, String)>, StoreError> {
         let peer_hex = peer.to_hex();
         let incarnation = self.incarnation().to_string();
-        self.store.with_conn(|conn| {
+        let registered = self.store.with_conn(|conn| {
             let transaction =
                 rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             if eligible_pairing_counter(&transaction, &peer_hex, |class| {
@@ -665,7 +665,17 @@ impl FedStore {
             )?;
             transaction.commit()?;
             Ok(Some((outcome, pairing)))
-        })
+        })?;
+        if matches!(
+            registered,
+            Some((
+                ConsentKeyRegistration::Registered | ConsentKeyRegistration::Replaced,
+                _
+            ))
+        ) {
+            self.management_signals.pairing_changed();
+        }
+        Ok(registered)
     }
 
     /// A vouch may only write against the same snapshot that grants permission
