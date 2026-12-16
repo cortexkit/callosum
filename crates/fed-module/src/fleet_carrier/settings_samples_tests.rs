@@ -12,7 +12,7 @@ use super::{settings_tests::Daemon, *};
 
 fn sample(name: &str) -> Value {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/config-settings-v1-v1.30")
+        .join("tests/fixtures/subc-config-settings-v1-v1.30")
         .join(name);
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }

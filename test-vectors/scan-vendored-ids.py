@@ -246,10 +246,20 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated fleet-record-status-v1.2 vectors)",
         "source_path": "crates/fed-module/src/fleet_carrier/status_vectors_tests.rs",
     },
+    "crates/fed-module/tests/fixtures/subc-config-settings-v1-v1.30/README.md": {
+        "sha256": "215c7fbe4bf8ab433ed4ba91673181ee10899fba5e1f47f04b6ad428811a9749",
+        "source_repo": "callosum (fixture provenance)",
+        "source_path": "crates/fed-module/tests/fixtures/subc-config-settings-v1-v1.30/README.md",
+    },
+    "crates/fed-module/tests/fixtures/subc-config-settings-v1-v1.30/SHA256SUMS": {
+        "sha256": "f42cd90bb55ad280e2705c4b48c80879d0dbafd3dc86633657867f670388ac2a",
+        "source_repo": "callosum (fixture checksum subset)",
+        "source_path": "crates/fed-module/tests/fixtures/subc-config-settings-v1-v1.30/SHA256SUMS",
+    },
     **{
-        f"test-vectors/config-settings-v1-v1.30/{name}.json": {
+        f"crates/fed-module/tests/fixtures/subc-config-settings-v1-v1.30/{name}.json": {
             "sha256": digest,
-            "source_repo": "subconscious (config-settings-v1-v1.30)",
+            "source_repo": "subconscious@552c4f92de59097d8b58b7c9055462443844a188 (config-settings-v1-v1.30)",
             "source_path": f"vectors/config-settings-v1/{name}.json",
         }
         for name, digest in (
@@ -2100,10 +2110,6 @@ SCOPED_SCENARIO_IDS = {
     # synthetic `remote` module the default mobile profile exposes.
     "test-vectors/device-access-v1.2/access.json": {"remote"},
     "test-vectors/device-access-v1.3/access.json": {"remote"},
-    # The daemon's fleet plan harness declares example modules for these schemas.
-    "test-vectors/config-settings-v1-v1.30/fleet-plan.json": {"spend"},
-    "test-vectors/config-settings-v1-v1.30/fleet-bound-h-fleet-lower-plan.json": {"demo"},
-    "test-vectors/config-settings-v1-v1.30/fleet-bound-i-fleet-raise-plan.json": {"demo"},
 }
 
 
