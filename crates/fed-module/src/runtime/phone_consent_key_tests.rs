@@ -1155,7 +1155,11 @@ async fn consent_key_remove_ends_open_presence_and_refuses_a_late_answer() {
     assert_eq!(body(&peer.call(1, register()).await)["state"], "registered");
     let registry = Arc::clone(peer.dispatch.presence().unwrap());
     let mut watch = registry
-        .watch(peer.harness.peer_public, peer.session.pairing_counter)
+        .watch_opts(
+            peer.harness.peer_public,
+            peer.session.pairing_counter,
+            false,
+        )
         .await
         .unwrap();
     let request = |id: u64| {
@@ -1532,6 +1536,74 @@ async fn consent_key_catalog_keeps_phone_proof_and_omits_registration_for_apps()
             body["modules"][0]["module_id"], "quota",
             "the rest of the catalog is unchanged"
         );
+    }
+}
+
+#[tokio::test]
+async fn presence_any_watch_tolerates_non_opt_in_params_and_keeps_caller_admission() {
+    let mut proven = ConsentPeer::new(Some(DeviceClass::Phone), true).await;
+    for (id, params) in [
+        (1, br#"{"any_device":false}"#.as_slice()),
+        (2, br#"{"any_device":"true"}"#),
+        (3, br#"{"any_device":true,"extra":true}"#),
+        (4, br#"{"extra":true}"#),
+        (5, b"null"),
+        (6, b"[]"),
+        (7, b"{}"),
+        (8, b""),
+        (9, br#"{"any_device":true}"#),
+    ] {
+        proven
+            .session
+            .subscriptions
+            .on_subscribe(
+                id,
+                "callosum".into(),
+                presence::WATCH.into(),
+                params.to_vec(),
+            )
+            .await;
+        let frame = proven
+            .harness
+            .next_peer_frame(Duration::from_secs(30))
+            .await;
+        assert!(
+            matches!(frame.header, FedHeader::Open { id: opened } if opened == id),
+            "{params:?}: {:?}",
+            frame.header
+        );
+        proven.session.subscriptions.on_unsubscribe(id).await;
+        let ended = proven
+            .harness
+            .next_peer_frame(Duration::from_secs(30))
+            .await;
+        assert!(matches!(ended.header, FedHeader::End { id: ended, .. } if ended == id));
+    }
+    proven.cleanup();
+
+    for (class, release) in [(DeviceClass::Sim, true), (DeviceClass::Phone, false)] {
+        let mut caller = ConsentPeer::new(Some(class), release).await;
+        caller
+            .session
+            .subscriptions
+            .on_subscribe(
+                1,
+                "callosum".into(),
+                presence::WATCH.into(),
+                br#"{"any_device":true}"#.to_vec(),
+            )
+            .await;
+        let frame = caller
+            .harness
+            .next_peer_frame(Duration::from_secs(30))
+            .await;
+        assert!(
+            matches!(frame.header, FedHeader::SubscriptionRefused { id: 1, ref code }
+            if code == "fed_not_exposed"),
+            "{class:?}: {:?}",
+            frame.header
+        );
+        caller.cleanup();
     }
 }
 
