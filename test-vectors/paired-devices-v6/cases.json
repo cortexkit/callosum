@@ -1,0 +1,865 @@
+{
+  "caller": "reserved:claustrum",
+  "cases": [
+    {
+      "name": "empty",
+      "reply": {
+        "devices": [],
+        "self": {
+          "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        },
+        "tombstones": []
+      },
+      "request": {
+        "method": "callosum.paired_devices_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "all_classes",
+      "peers": [
+        {
+          "public_key_hex": "0101010101010101010101010101010101010101010101010101010101010101"
+        },
+        {
+          "public_key_hex": "0202020202020202020202020202020202020202020202020202020202020202"
+        },
+        {
+          "public_key_hex": "0303030303030303030303030303030303030303030303030303030303030303"
+        },
+        {
+          "public_key_hex": "0404040404040404040404040404040404040404040404040404040404040404"
+        }
+      ],
+      "reply": {
+        "devices": [
+          {
+            "class": "computer",
+            "fingerprint": "648aa5c579fb30f38af744d97d6ec840",
+            "pairing_id": "11111111-2222-4333-8444-555555555555:3",
+            "shares": [
+              {
+                "enabled": false,
+                "share": "alpha"
+              },
+              {
+                "enabled": false,
+                "share": "stale"
+              },
+              {
+                "enabled": true,
+                "share": "vault"
+              }
+            ]
+          },
+          {
+            "class": "phone",
+            "fingerprint": "72cd6e8422c407fb6d098690f1130b7d",
+            "pairing_id": "11111111-2222-4333-8444-555555555555:1",
+            "shares": [
+              {
+                "enabled": false,
+                "share": "phone_only"
+              }
+            ]
+          },
+          {
+            "class": "sim",
+            "fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+            "pairing_id": "11111111-2222-4333-8444-555555555555:2",
+            "shares": []
+          },
+          {
+            "class": "unknown",
+            "fingerprint": "9f4fb68f3e1dac82202f9aa581ce0bbf",
+            "pairing_id": "11111111-2222-4333-8444-555555555555:4",
+            "shares": []
+          }
+        ],
+        "self": {
+          "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        },
+        "tombstones": []
+      },
+      "request": {
+        "method": "callosum.paired_devices_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "reserved:occipital",
+      "name": "occipital_caller",
+      "reply": {
+        "code": "fed_not_authorized",
+        "message": "callosum.paired_devices_read requires reserved:claustrum or reserved:ckbus"
+      },
+      "request": {
+        "method": "callosum.paired_devices_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "wrong_caller",
+      "reply": {
+        "code": "fed_not_authorized",
+        "message": "callosum.paired_devices_read requires reserved:claustrum or reserved:ckbus"
+      },
+      "request": {
+        "method": "callosum.paired_devices_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "nonempty_params",
+      "reply": {
+        "code": "fed_bad_request",
+        "message": "callosum.paired_devices_read requires empty object params"
+      },
+      "request": {
+        "method": "callosum.paired_devices_read",
+        "params": {
+          "extra": 1
+        }
+      }
+    },
+    {
+      "name": "missing_params",
+      "reply": {
+        "code": "fed_bad_request",
+        "message": "callosum.paired_devices_read requires empty object params"
+      },
+      "request": {
+        "method": "callosum.paired_devices_read"
+      }
+    },
+    {
+      "caller": "reserved:claustrum",
+      "name": "watch_initial",
+      "reply": {
+        "notices": [
+          {
+            "devices": [
+              {
+                "class": "computer",
+                "fingerprint": "648aa5c579fb30f38af744d97d6ec840",
+                "pairing_id": "11111111-2222-4333-8444-555555555555:3",
+                "shares": [
+                  {
+                    "enabled": false,
+                    "share": "alpha"
+                  },
+                  {
+                    "enabled": false,
+                    "share": "stale"
+                  },
+                  {
+                    "enabled": true,
+                    "share": "vault"
+                  }
+                ]
+              },
+              {
+                "class": "phone",
+                "fingerprint": "72cd6e8422c407fb6d098690f1130b7d",
+                "pairing_id": "11111111-2222-4333-8444-555555555555:1",
+                "shares": [
+                  {
+                    "enabled": false,
+                    "share": "phone_only"
+                  }
+                ]
+              },
+              {
+                "class": "sim",
+                "fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+                "pairing_id": "11111111-2222-4333-8444-555555555555:2",
+                "shares": []
+              },
+              {
+                "class": "unknown",
+                "fingerprint": "9f4fb68f3e1dac82202f9aa581ce0bbf",
+                "pairing_id": "11111111-2222-4333-8444-555555555555:4",
+                "shares": []
+              }
+            ],
+            "self": {
+              "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+            },
+            "tombstones": []
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.paired_devices_watch",
+        "params": {}
+      }
+    },
+    {
+      "caller": "direct",
+      "name": "watch_wrong_caller",
+      "reply": {
+        "code": "fed_not_authorized",
+        "message": "callosum.paired_devices_watch requires reserved:claustrum or reserved:ckbus"
+      },
+      "request": {
+        "method": "callosum.paired_devices_watch",
+        "params": {}
+      }
+    },
+    {
+      "caller": "reserved:occipital",
+      "name": "watch_occipital",
+      "reply": {
+        "code": "fed_not_authorized",
+        "message": "callosum.paired_devices_watch requires reserved:claustrum or reserved:ckbus"
+      },
+      "request": {
+        "method": "callosum.paired_devices_watch",
+        "params": {}
+      }
+    },
+    {
+      "caller": null,
+      "name": "watch_missing_caller",
+      "reply": {
+        "code": "fed_not_authorized",
+        "message": "callosum.paired_devices_watch requires reserved:claustrum or reserved:ckbus"
+      },
+      "request": {
+        "method": "callosum.paired_devices_watch",
+        "params": {}
+      }
+    },
+    {
+      "caller": "reserved:claustrum",
+      "name": "watch_nonempty_params",
+      "reply": {
+        "code": "fed_bad_request",
+        "message": "callosum.paired_devices_watch requires empty object params"
+      },
+      "request": {
+        "method": "callosum.paired_devices_watch",
+        "params": {
+          "extra": 1
+        }
+      }
+    },
+    {
+      "caller": "reserved:claustrum",
+      "name": "watch_missing_params",
+      "reply": {
+        "code": "fed_bad_request",
+        "message": "callosum.paired_devices_watch requires empty object params"
+      },
+      "request": {
+        "method": "callosum.paired_devices_watch"
+      }
+    },
+    {
+      "caller": "direct",
+      "name": "watch_bad_params_before_caller",
+      "reply": {
+        "code": "fed_bad_request",
+        "message": "callosum.paired_devices_watch requires empty object params"
+      },
+      "request": {
+        "method": "callosum.paired_devices_watch",
+        "params": null
+      }
+    },
+    {
+      "name": "watch_not_ready",
+      "reply": {
+        "code": "fed_not_ready",
+        "message": "peer runtimes are not ready yet"
+      },
+      "request": {
+        "method": "callosum.paired_devices_watch",
+        "params": {}
+      }
+    },
+    {
+      "name": "tombstones",
+      "reply": {
+        "devices": [
+          {
+            "class": "computer",
+            "fingerprint": "648aa5c579fb30f38af744d97d6ec840",
+            "pairing_id": "11111111-2222-4333-8444-555555555555:3",
+            "shares": [
+              {
+                "enabled": false,
+                "share": "alpha"
+              },
+              {
+                "enabled": false,
+                "share": "stale"
+              },
+              {
+                "enabled": true,
+                "share": "vault"
+              }
+            ]
+          },
+          {
+            "class": "unknown",
+            "fingerprint": "9f4fb68f3e1dac82202f9aa581ce0bbf",
+            "pairing_id": "11111111-2222-4333-8444-555555555555:4",
+            "shares": []
+          }
+        ],
+        "self": {
+          "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        },
+        "tombstones": [
+          {
+            "fingerprint": "72cd6e8422c407fb6d098690f1130b7d",
+            "removal_id": "1000:permanent:2"
+          },
+          {
+            "fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+            "removal_id": "2000:5:3"
+          },
+          {
+            "fingerprint": "f849d67325facf04177bc663b2dc5440",
+            "removal_id": "3000:7:4"
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.paired_devices_read",
+        "params": {}
+      },
+      "tombstone_records": [
+        {
+          "enrollment_id": "enrollment-2",
+          "generation": "2",
+          "issued_at_ms": "1000",
+          "x25519_pubkey_hex": "0101010101010101010101010101010101010101010101010101010101010101"
+        },
+        {
+          "enrollment_id": "enrollment-3",
+          "generation": "3",
+          "issued_at_ms": "2000",
+          "supersession_generation": "5",
+          "x25519_pubkey_hex": "0202020202020202020202020202020202020202020202020202020202020202"
+        },
+        {
+          "enrollment_id": "enrollment-4",
+          "generation": "4",
+          "issued_at_ms": "3000",
+          "supersession_generation": "7",
+          "x25519_pubkey_hex": "0505050505050505050505050505050505050505050505050505050505050505"
+        }
+      ]
+    },
+    {
+      "name": "watch_tombstones",
+      "reply": {
+        "notices": [
+          {
+            "devices": [
+              {
+                "class": "computer",
+                "fingerprint": "648aa5c579fb30f38af744d97d6ec840",
+                "pairing_id": "11111111-2222-4333-8444-555555555555:3",
+                "shares": [
+                  {
+                    "enabled": false,
+                    "share": "alpha"
+                  },
+                  {
+                    "enabled": false,
+                    "share": "stale"
+                  },
+                  {
+                    "enabled": true,
+                    "share": "vault"
+                  }
+                ]
+              },
+              {
+                "class": "unknown",
+                "fingerprint": "9f4fb68f3e1dac82202f9aa581ce0bbf",
+                "pairing_id": "11111111-2222-4333-8444-555555555555:4",
+                "shares": []
+              }
+            ],
+            "self": {
+              "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+            },
+            "tombstones": [
+              {
+                "fingerprint": "72cd6e8422c407fb6d098690f1130b7d",
+                "removal_id": "1000:permanent:2"
+              },
+              {
+                "fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+                "removal_id": "2000:5:3"
+              },
+              {
+                "fingerprint": "f849d67325facf04177bc663b2dc5440",
+                "removal_id": "3000:7:4"
+              }
+            ]
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.paired_devices_watch",
+        "params": {}
+      }
+    },
+    {
+      "caller": "reserved:ckbus",
+      "name": "ckbus_read",
+      "reply": {
+        "devices": [
+          {
+            "class": "computer",
+            "fingerprint": "648aa5c579fb30f38af744d97d6ec840"
+          },
+          {
+            "class": "unknown",
+            "fingerprint": "9f4fb68f3e1dac82202f9aa581ce0bbf"
+          }
+        ],
+        "self": {
+          "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        },
+        "tombstones": [
+          {
+            "fingerprint": "72cd6e8422c407fb6d098690f1130b7d",
+            "removal_id": "1000:permanent:2"
+          },
+          {
+            "fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+            "removal_id": "2000:5:3"
+          },
+          {
+            "fingerprint": "f849d67325facf04177bc663b2dc5440",
+            "removal_id": "3000:7:4"
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.paired_devices_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "reserved:ckbus",
+      "name": "ckbus_watch",
+      "reply": {
+        "notices": [
+          {
+            "devices": [
+              {
+                "class": "computer",
+                "fingerprint": "648aa5c579fb30f38af744d97d6ec840"
+              },
+              {
+                "class": "unknown",
+                "fingerprint": "9f4fb68f3e1dac82202f9aa581ce0bbf"
+              }
+            ],
+            "self": {
+              "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+            },
+            "tombstones": [
+              {
+                "fingerprint": "72cd6e8422c407fb6d098690f1130b7d",
+                "removal_id": "1000:permanent:2"
+              },
+              {
+                "fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+                "removal_id": "2000:5:3"
+              },
+              {
+                "fingerprint": "f849d67325facf04177bc663b2dc5440",
+                "removal_id": "3000:7:4"
+              }
+            ]
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.paired_devices_watch",
+        "params": {}
+      }
+    },
+    {
+      "name": "local_approval_key_read",
+      "reply": {
+        "devices": [],
+        "self": {
+          "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        },
+        "self_app": {
+          "approval_key_fingerprint": "67261d9a3a5483bbbe22eee2d6b3561dc31d8eb45615b0585e34f10344e246e3",
+          "approval_key_form": "rsa2048_spki",
+          "approval_key_source": "self",
+          "approval_public_key_b64url": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqZbyxTbhvfI9R_cRstzwb0HVZZIzBdvTdrC79oDMLY-3qPaLVuVLiYJtQ1KcxbdAZTG5bwjWFuJdCTCe62LV_Ynwmi-A4uc8ZQgv3ERyHL9325YEY3AWkTjgbP-QTbTw5v-uWsG4KZeA56MicL5yPmYIMLbJGRKqXu_ao2M7nwt9m17LjkmqqRCP0bRwrGppBoH8VpyIZN7HC9fKe616BIggk91wGr1LS3_G8FFQJY0-jPFRtzP_EoUtK_2asSLX53T88XXLkh-e31XM6hCFV4Bb5cB4bdxyPkwwPdJyU6Qv_TN9YmBbuSqyy7GaihPcQHCbH33ALGYYp9BRxC2I5wIDAQAB",
+          "fleet_records": true,
+          "fleet_since_ms": 10
+        },
+        "tombstones": []
+      },
+      "request": {
+        "method": "callosum.paired_devices_read",
+        "params": {}
+      }
+    },
+    {
+      "caller": "reserved:ckbus",
+      "name": "local_approval_key_ckbus_watch",
+      "reply": {
+        "notices": [
+          {
+            "devices": [],
+            "self": {
+              "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+            },
+            "self_app": {
+              "approval_key_fingerprint": "67261d9a3a5483bbbe22eee2d6b3561dc31d8eb45615b0585e34f10344e246e3",
+              "approval_key_source": "self",
+              "fleet_records": true,
+              "fleet_since_ms": 10
+            },
+            "tombstones": []
+          }
+        ]
+      },
+      "request": {
+        "method": "callosum.paired_devices_watch",
+        "params": {}
+      }
+    },
+    {
+      "name": "local_approval_key_watch",
+      "notices": [
+        {
+          "devices": [],
+          "self": {
+            "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+          },
+          "tombstones": []
+        },
+        {
+          "devices": [],
+          "self": {
+            "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+          },
+          "self_app": {
+            "approval_key_fingerprint": "67261d9a3a5483bbbe22eee2d6b3561dc31d8eb45615b0585e34f10344e246e3",
+            "approval_key_form": "rsa2048_spki",
+            "approval_key_source": "self",
+            "approval_public_key_b64url": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqZbyxTbhvfI9R_cRstzwb0HVZZIzBdvTdrC79oDMLY-3qPaLVuVLiYJtQ1KcxbdAZTG5bwjWFuJdCTCe62LV_Ynwmi-A4uc8ZQgv3ERyHL9325YEY3AWkTjgbP-QTbTw5v-uWsG4KZeA56MicL5yPmYIMLbJGRKqXu_ao2M7nwt9m17LjkmqqRCP0bRwrGppBoH8VpyIZN7HC9fKe616BIggk91wGr1LS3_G8FFQJY0-jPFRtzP_EoUtK_2asSLX53T88XXLkh-e31XM6hCFV4Bb5cB4bdxyPkwwPdJyU6Qv_TN9YmBbuSqyy7GaihPcQHCbH33ALGYYp9BRxC2I5wIDAQAB",
+            "fleet_records": true,
+            "fleet_since_ms": 10
+          },
+          "tombstones": []
+        },
+        {
+          "devices": [],
+          "self": {
+            "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+          },
+          "self_app": {
+            "approval_key_fingerprint": "550baec2e009d8c4ba938306605e9c55657d613e13ee25e208736c90567b6d88",
+            "approval_key_form": "p256_sec1",
+            "approval_key_source": "self",
+            "approval_public_key_b64url": "BAyQHUI8gxyoXifHPCY7oTJyG7nXqExPA4CypnVv1gEzHIhwI03sh4UEwXQUT6SxS2amUWkWBtgXPlW9N-OBVp4",
+            "fleet_records": true,
+            "fleet_since_ms": 20
+          },
+          "tombstones": []
+        },
+        {
+          "devices": [],
+          "self": {
+            "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+          },
+          "tombstones": []
+        }
+      ],
+      "request": {
+        "method": "callosum.paired_devices_watch",
+        "params": {}
+      }
+    },
+    {
+      "device_after": {
+        "approval_key_fingerprint": "67261d9a3a5483bbbe22eee2d6b3561dc31d8eb45615b0585e34f10344e246e3",
+        "approval_key_form": "rsa2048_spki",
+        "approval_key_source": "vouched",
+        "approval_public_key_b64url": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqZbyxTbhvfI9R_cRstzwb0HVZZIzBdvTdrC79oDMLY-3qPaLVuVLiYJtQ1KcxbdAZTG5bwjWFuJdCTCe62LV_Ynwmi-A4uc8ZQgv3ERyHL9325YEY3AWkTjgbP-QTbTw5v-uWsG4KZeA56MicL5yPmYIMLbJGRKqXu_ao2M7nwt9m17LjkmqqRCP0bRwrGppBoH8VpyIZN7HC9fKe616BIggk91wGr1LS3_G8FFQJY0-jPFRtzP_EoUtK_2asSLX53T88XXLkh-e31XM6hCFV4Bb5cB4bdxyPkwwPdJyU6Qv_TN9YmBbuSqyy7GaihPcQHCbH33ALGYYp9BRxC2I5wIDAQAB",
+        "class": "app",
+        "fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+        "fleet_records": true,
+        "fleet_since_ms": 100,
+        "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+        "shares": []
+      },
+      "device_after_permission_removed": {
+        "approval_key_fingerprint": "67261d9a3a5483bbbe22eee2d6b3561dc31d8eb45615b0585e34f10344e246e3",
+        "approval_key_form": "rsa2048_spki",
+        "approval_key_source": "vouched",
+        "approval_public_key_b64url": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqZbyxTbhvfI9R_cRstzwb0HVZZIzBdvTdrC79oDMLY-3qPaLVuVLiYJtQ1KcxbdAZTG5bwjWFuJdCTCe62LV_Ynwmi-A4uc8ZQgv3ERyHL9325YEY3AWkTjgbP-QTbTw5v-uWsG4KZeA56MicL5yPmYIMLbJGRKqXu_ao2M7nwt9m17LjkmqqRCP0bRwrGppBoH8VpyIZN7HC9fKe616BIggk91wGr1LS3_G8FFQJY0-jPFRtzP_EoUtK_2asSLX53T88XXLkh-e31XM6hCFV4Bb5cB4bdxyPkwwPdJyU6Qv_TN9YmBbuSqyy7GaihPcQHCbH33ALGYYp9BRxC2I5wIDAQAB",
+        "class": "app",
+        "fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+        "fleet_records": false,
+        "fleet_since_ms": null,
+        "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+        "shares": []
+      },
+      "device_before": {
+        "class": "app",
+        "fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+        "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+        "shares": []
+      },
+      "name": "paired_desktop_approval_key",
+      "request": {
+        "method": "callosum.paired_devices_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "phone_approval_key_read",
+      "reply": {
+        "devices": [
+          {
+            "approval_key_fingerprint": "550baec2e009d8c4ba938306605e9c55657d613e13ee25e208736c90567b6d88",
+            "approval_key_form": "p256_sec1",
+            "approval_key_source": "self",
+            "approval_public_key_b64url": "BAyQHUI8gxyoXifHPCY7oTJyG7nXqExPA4CypnVv1gEzHIhwI03sh4UEwXQUT6SxS2amUWkWBtgXPlW9N-OBVp4",
+            "class": "phone",
+            "fingerprint": "72cd6e8422c407fb6d098690f1130b7d",
+            "fleet_records": true,
+            "fleet_since_ms": 100,
+            "pairing_id": "11111111-2222-4333-8444-555555555555:1",
+            "shares": []
+          },
+          {
+            "class": "phone",
+            "fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+            "pairing_id": "11111111-2222-4333-8444-555555555555:2",
+            "shares": []
+          }
+        ],
+        "self": {
+          "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+        },
+        "tombstones": []
+      },
+      "request": {
+        "method": "callosum.paired_devices_read",
+        "params": {}
+      }
+    },
+    {
+      "name": "phone_approval_key_watch",
+      "notices": [
+        {
+          "devices": [
+            {
+              "class": "phone",
+              "fingerprint": "72cd6e8422c407fb6d098690f1130b7d",
+              "pairing_id": "11111111-2222-4333-8444-555555555555:1",
+              "shares": []
+            },
+            {
+              "class": "phone",
+              "fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+              "pairing_id": "11111111-2222-4333-8444-555555555555:2",
+              "shares": []
+            }
+          ],
+          "self": {
+            "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+          },
+          "tombstones": []
+        },
+        {
+          "devices": [
+            {
+              "approval_key_fingerprint": "550baec2e009d8c4ba938306605e9c55657d613e13ee25e208736c90567b6d88",
+              "approval_key_form": "p256_sec1",
+              "approval_key_source": "self",
+              "approval_public_key_b64url": "BAyQHUI8gxyoXifHPCY7oTJyG7nXqExPA4CypnVv1gEzHIhwI03sh4UEwXQUT6SxS2amUWkWBtgXPlW9N-OBVp4",
+              "class": "phone",
+              "fingerprint": "72cd6e8422c407fb6d098690f1130b7d",
+              "fleet_records": true,
+              "fleet_since_ms": 100,
+              "pairing_id": "11111111-2222-4333-8444-555555555555:1",
+              "shares": []
+            },
+            {
+              "class": "phone",
+              "fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+              "pairing_id": "11111111-2222-4333-8444-555555555555:2",
+              "shares": []
+            }
+          ],
+          "self": {
+            "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+          },
+          "tombstones": []
+        },
+        {
+          "devices": [
+            {
+              "approval_key_fingerprint": "10cf91ff2ecc79d8c26fa9159f721df8baf8d88a31dd12883529471c2d1b0fe0",
+              "approval_key_form": "p256_sec1",
+              "approval_key_source": "self",
+              "approval_public_key_b64url": "BFrLgo0eHo-I6C7TP5YjHaGUjRH39GKbBlZo8h3weDkyZiTOtsrnF52IMGdaoa1_65kpb7TEk8rQrPE_BTn6RRc",
+              "class": "phone",
+              "fingerprint": "72cd6e8422c407fb6d098690f1130b7d",
+              "fleet_records": true,
+              "fleet_since_ms": 200,
+              "pairing_id": "11111111-2222-4333-8444-555555555555:1",
+              "shares": []
+            },
+            {
+              "class": "phone",
+              "fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+              "pairing_id": "11111111-2222-4333-8444-555555555555:2",
+              "shares": []
+            }
+          ],
+          "self": {
+            "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+          },
+          "tombstones": []
+        },
+        {
+          "devices": [
+            {
+              "class": "phone",
+              "fingerprint": "72cd6e8422c407fb6d098690f1130b7d",
+              "pairing_id": "11111111-2222-4333-8444-555555555555:1",
+              "shares": []
+            },
+            {
+              "class": "phone",
+              "fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+              "pairing_id": "11111111-2222-4333-8444-555555555555:2",
+              "shares": []
+            }
+          ],
+          "self": {
+            "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+          },
+          "tombstones": []
+        }
+      ],
+      "request": {
+        "method": "callosum.paired_devices_watch",
+        "params": {}
+      }
+    },
+    {
+      "name": "paired_desktop_approval_key_watch",
+      "notices": [
+        {
+          "devices": [
+            {
+              "class": "app",
+              "fingerprint": "648aa5c579fb30f38af744d97d6ec840",
+              "pairing_id": "11111111-2222-4333-8444-555555555555:1",
+              "shares": []
+            },
+            {
+              "class": "computer",
+              "fingerprint": "9f4fb68f3e1dac82202f9aa581ce0bbf",
+              "pairing_id": "11111111-2222-4333-8444-555555555555:2",
+              "shares": []
+            }
+          ],
+          "self": {
+            "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+          },
+          "tombstones": []
+        },
+        {
+          "devices": [
+            {
+              "approval_key_fingerprint": "10cf91ff2ecc79d8c26fa9159f721df8baf8d88a31dd12883529471c2d1b0fe0",
+              "approval_key_form": "p256_sec1",
+              "approval_key_source": "vouched",
+              "approval_public_key_b64url": "BFrLgo0eHo-I6C7TP5YjHaGUjRH39GKbBlZo8h3weDkyZiTOtsrnF52IMGdaoa1_65kpb7TEk8rQrPE_BTn6RRc",
+              "class": "app",
+              "fingerprint": "648aa5c579fb30f38af744d97d6ec840",
+              "fleet_records": true,
+              "fleet_since_ms": 100,
+              "pairing_id": "11111111-2222-4333-8444-555555555555:1",
+              "shares": []
+            },
+            {
+              "class": "computer",
+              "fingerprint": "9f4fb68f3e1dac82202f9aa581ce0bbf",
+              "pairing_id": "11111111-2222-4333-8444-555555555555:2",
+              "shares": []
+            }
+          ],
+          "self": {
+            "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+          },
+          "tombstones": []
+        },
+        {
+          "devices": [
+            {
+              "approval_key_fingerprint": "67261d9a3a5483bbbe22eee2d6b3561dc31d8eb45615b0585e34f10344e246e3",
+              "approval_key_form": "rsa2048_spki",
+              "approval_key_source": "vouched",
+              "approval_public_key_b64url": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqZbyxTbhvfI9R_cRstzwb0HVZZIzBdvTdrC79oDMLY-3qPaLVuVLiYJtQ1KcxbdAZTG5bwjWFuJdCTCe62LV_Ynwmi-A4uc8ZQgv3ERyHL9325YEY3AWkTjgbP-QTbTw5v-uWsG4KZeA56MicL5yPmYIMLbJGRKqXu_ao2M7nwt9m17LjkmqqRCP0bRwrGppBoH8VpyIZN7HC9fKe616BIggk91wGr1LS3_G8FFQJY0-jPFRtzP_EoUtK_2asSLX53T88XXLkh-e31XM6hCFV4Bb5cB4bdxyPkwwPdJyU6Qv_TN9YmBbuSqyy7GaihPcQHCbH33ALGYYp9BRxC2I5wIDAQAB",
+              "class": "app",
+              "fingerprint": "648aa5c579fb30f38af744d97d6ec840",
+              "fleet_records": true,
+              "fleet_since_ms": 200,
+              "pairing_id": "11111111-2222-4333-8444-555555555555:1",
+              "shares": []
+            },
+            {
+              "class": "computer",
+              "fingerprint": "9f4fb68f3e1dac82202f9aa581ce0bbf",
+              "pairing_id": "11111111-2222-4333-8444-555555555555:2",
+              "shares": []
+            }
+          ],
+          "self": {
+            "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+          },
+          "tombstones": []
+        },
+        {
+          "devices": [
+            {
+              "class": "app",
+              "fingerprint": "648aa5c579fb30f38af744d97d6ec840",
+              "pairing_id": "11111111-2222-4333-8444-555555555555:1",
+              "shares": []
+            },
+            {
+              "class": "computer",
+              "fingerprint": "9f4fb68f3e1dac82202f9aa581ce0bbf",
+              "pairing_id": "11111111-2222-4333-8444-555555555555:2",
+              "shares": []
+            }
+          ],
+          "self": {
+            "static_public_key_hex": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"
+          },
+          "tombstones": []
+        }
+      ],
+      "request": {
+        "method": "callosum.paired_devices_watch",
+        "params": {}
+      }
+    }
+  ],
+  "version": 6
+}
