@@ -2829,19 +2829,31 @@ returns `none` and the app's `approval_key_fingerprint` disappears from the
 The paired-device watch is notified of that change. Phone rows never include
 this field. Production samples are in `test-vectors/desktop-approver-v2.2/`.
 
-For a config-plan approval the phone signs JCS canonical JSON with exactly
-these ten string members: `v: "ck-config-consent/v3"`, `computer`,
+For `consent/v1`, Connected Devices can file a `config_plan` card when a phone
+has a key registered with release-build proof (fed-wire.md §3.6.1), or a paired
+Desktop has a confirmed key. The key must be for the current pairing. If no
+device has such a key, Connected Devices returns `approval_surface_unavailable`
+to the daemon without filing a card.
+
+For a config-plan approval the answering device signs JCS canonical JSON with
+exactly these ten string members: `v: "ck-config-consent/v3"`, `computer`,
 `device_fingerprint`, `pairing_id`, `elicitation_id`, `plan_digest`,
 `base_revision`, `decision`, `issued_at_ms` and `round`. The three identity values come
 from register or status; the card id and plan fields come from the
-card the phone rendered. The signed `round` is the canonical decimal reopen
+card the device rendered. The signed `round` is the canonical decimal reopen
 count: an absent `round` on the initial card is signed as `"0"`; after a reopen,
 sign the decimal form of the integer `round` used as `consent.answer.expectedRound`.
 Callosum checks the id against the card it filed, the plan fields against its
 binding, and the signed round against the answered card. Its private `correlation`
 stays in that binding, not in the statement. V1 and v2 statements are refused at
-`parse` with reason code `signature`. Statement and refusal vectors live
-alongside the key replies.
+`parse` with reason code `signature`. The signer must still have the pairing
+named in the statement. A phone uses its registered P-256 key; a paired
+Desktop uses its confirmed P-256 or RSA-2048 key for that pairing, as for
+presence. In a config-plan answer, `signature_b64url` is unpadded base64url of
+the DER ECDSA signature for P-256 or the raw, exactly 256-byte
+RSASSA-PKCS1-v1_5 signature for RSA-2048, both over the unchanged statement
+bytes with SHA-256. Phone and paired Desktop vectors are in
+`test-vectors/config-consent-v3/` and `test-vectors/config-consent-v7.0/`.
 
 Connected Devices advertises `presence-request/v1`. The daemon sends it a
 `presence.request` to verify the person on the device that opened the route.

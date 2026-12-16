@@ -1,5 +1,5 @@
-//! Serving the daemon's `consent/v1` request: ask a paired production phone to
-//! approve a settings change, through a Cingulate `config_plan` card.
+//! Serving the daemon's `consent/v1` request: ask a paired production phone or
+//! paired Desktop to approve a settings change through a Cingulate `config_plan` card.
 //!
 //! When the daemon's config gate needs a person to approve a plan and this
 //! computer cannot prompt, the daemon sends callosum a `consent/v1` REQUEST on
@@ -11,14 +11,14 @@
 //!
 //! 1. An inconsistent request (its plan does not hash to its digest, or its
 //!    revision or input vector differ from the plan's) is declined.
-//! 2. With no current phone holding a registered consent key, or when
+//! 2. With no current phone or paired Desktop holding an eligible approval key, or when
 //!    Cingulate refuses the filing, the reply is the error
 //!    `approval_surface_unavailable`: the daemon keeps the plan and says no
-//!    phone could be asked, instead of counting it as declined.
+//!    device could be asked, instead of counting it as declined.
 //! 3. Otherwise one `config_plan` card is filed, bound to a fresh 128-bit
 //!    correlation, and callosum waits on it with `consent.await` until it
 //!    settles, expires, or the daemon cancels (which withdraws the card).
-//! 4. A phone's approval is accepted only after every check in
+//! 4. A device's approval is accepted only after every check in
 //!    [`crate::consent_statement::verify`]. A refused approval is reported
 //!    to the card with `consent.report_unverified`, which reopens it so the
 //!    person can try again while time remains. Anything else is declined.
@@ -39,25 +39,25 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::approval_public_key::ApprovalKey;
+use crate::approval_public_key::{ApprovalKey, RSA_SIGNATURE_LEN};
 use crate::consent_statement::{verify, CardBinding, Check, CurrentPhone, PhoneDirectory};
 use crate::roster::DeviceClass;
 use crate::store::FedStore;
 use crate::subc::LocalManagementCall;
 
 /// Whether callosum lists `consent/v1` in its HELLO `control_ops`, which is
-/// what makes the daemon send it phone approvals. A card this handler files
+/// what makes the daemon send it settings approvals. A card this handler files
 /// can reopen as a new round after a refused approval, so it may only be on
 /// while Core's person-notice intake and the phone both read rounds; a reader
 /// that doesn't would treat the reopened card as already settled. Both do:
 /// Core since b2ec0c809e, the phone since TestFlight 408.
 pub const CONSENT_V1_SERVED: bool = true;
 
-/// The error code that tells the daemon no phone could be asked, so it keeps
+/// The error code that tells the daemon no device could be asked, so it keeps
 /// the plan instead of counting the request as declined.
 pub const SURFACE_UNAVAILABLE: &str = "approval_surface_unavailable";
 
-/// The daemon gives a phone approval at most five minutes.
+/// The daemon gives a settings approval at most five minutes.
 pub const MAX_BUDGET: Duration = Duration::from_millis(300_000);
 
 /// Cingulate bounds one `consent.await` call at 120 seconds.
@@ -286,8 +286,8 @@ impl ConsentHandler {
         }
         let Ok(_open) = Arc::clone(&self.open_requests).try_acquire_owned() else {
             tracing::warn!(target: "consent",
-                "too many open phone approval requests; this one cannot be raised");
-            return ConsentReply::unavailable("too many open phone approval requests");
+                "too many open settings approval requests; this one cannot be raised");
+            return ConsentReply::unavailable("too many open settings approval requests");
         };
         let started = Instant::now();
         let budget = budget.min(MAX_BUDGET);
@@ -299,8 +299,8 @@ impl ConsentHandler {
                 .unwrap_or(false);
         if !any_key {
             tracing::info!(target: "consent",
-                "no paired phone has a registered approval key; the request cannot be raised");
-            return ConsentReply::unavailable("no paired phone has registered an approval key");
+                "no paired device has an eligible approval key; the request cannot be raised");
+            return ConsentReply::unavailable("no paired device has an eligible approval key");
         }
         let expires_in_ms = u64::try_from(budget.as_millis())
             .unwrap_or(u64::MAX)
@@ -348,7 +348,7 @@ impl ConsentHandler {
         };
         match settled {
             Settled::Approved if !cancel.is_cancelled() => {
-                tracing::info!(target: "consent", "a paired phone approved the settings change");
+                tracing::info!(target: "consent", "a paired device approved the settings change");
                 ConsentReply::Response(ConsentResponse::new(&request, ConsentDecision::Approved))
             }
             Settled::Declined => ConsentReply::declined(&request),
@@ -427,7 +427,7 @@ impl ConsentHandler {
                         return Settled::Approved;
                     };
                     tracing::warn!(target: "consent", check = check.name(),
-                        "refused a phone approval: the {} check failed", check.name());
+                        "refused a settings approval: the {} check failed", check.name());
                     let Some(seq) = seq else {
                         return Settled::Declined;
                     };
@@ -480,9 +480,6 @@ impl ConsentHandler {
             .as_str()
             .and_then(|text| URL_SAFE_NO_PAD.decode(text).ok())
             .ok_or(Check::Parse)?;
-        let signature = record["signature_b64url"]
-            .as_str()
-            .and_then(|text| URL_SAFE_NO_PAD.decode(text).ok());
         let chosen = record["answered_choice_id"]
             .as_str()
             .unwrap_or("")
@@ -491,16 +488,24 @@ impl ConsentHandler {
         let computer = self.computer_hex.clone();
         let card = card.clone();
         // Cingulate omits the initial round; later rounds carry the same
-        // reopen count the phone sends as expectedRound.
+        // reopen count the approving device sends as expectedRound.
         let mut card = card;
         card.round = match record.get("round") {
             None => 0,
             Some(round) => round.as_u64().ok_or(Check::Round)?,
         };
+        // Bound decoding by the largest supported signature. The verifier
+        // applies the bound for the actual key after the device and key checks.
+        let mut signature_bytes = [0; RSA_SIGNATURE_LEN];
+        let signature_len = record["signature_b64url"].as_str().and_then(|text| {
+            URL_SAFE_NO_PAD
+                .decode_slice(text, &mut signature_bytes)
+                .ok()
+        });
         crate::blocking::run_blocking("consent statement check", move || {
             verify(
                 &statement,
-                signature.as_deref(),
+                signature_len.map(|len| &signature_bytes[..len]),
                 &chosen,
                 &computer,
                 &card,
@@ -531,7 +536,7 @@ impl ConsentHandler {
 
 /// The `consent.request` params for one plan: Cingulate's closed
 /// `config_plan` filing. Unknown content stays visible and Decline-only;
-/// content exceeding the phone's bounds is never filed or truncated.
+/// content exceeding the card's bounds is never filed or truncated.
 pub fn filing_params(
     request: &ConsentRequest,
     correlation: &str,
@@ -988,16 +993,6 @@ impl StoreDirectory {
         let pairing_id = self.current_pairing(peer, class)?;
         Some(CurrentPhone { peer, pairing_id })
     }
-
-    pub(crate) fn approval_key(&self, peer: PublicKey, pairing_id: &str) -> Option<ApprovalKey> {
-        match self.store.consent_key(peer, pairing_id) {
-            Ok(key) => key,
-            Err(error) => {
-                tracing::warn!(target: "consent", "consent key read failed: {error}");
-                None
-            }
-        }
-    }
 }
 
 impl PhoneDirectory for StoreDirectory {
@@ -1009,17 +1004,26 @@ impl PhoneDirectory for StoreDirectory {
         self.current_device(device_fingerprint, DeviceClass::App)
     }
 
-    fn consent_key(&self, peer: PublicKey, pairing_id: &str) -> Option<[u8; 65]> {
-        match self.approval_key(peer, pairing_id)? {
-            ApprovalKey::P256(key) => Some(key),
-            ApprovalKey::Rsa2048(_) => None,
+    fn approval_key(&self, peer: PublicKey, pairing_id: &str) -> Option<ApprovalKey> {
+        match self.store.consent_key(peer, pairing_id) {
+            Ok(key) => key,
+            Err(error) => {
+                tracing::warn!(target: "consent", "consent key read failed: {error}");
+                None
+            }
         }
     }
-
     fn any_current_key(&self) -> bool {
         match self.store.consent_key_owners() {
             Ok(owners) => owners.into_iter().any(|(peer, pairing)| {
-                self.current_pairing(peer, DeviceClass::Phone).as_deref() == Some(&pairing)
+                let is_phone =
+                    self.current_pairing(peer, DeviceClass::Phone).as_deref() == Some(&pairing);
+                let is_app = !is_phone
+                    && self.current_pairing(peer, DeviceClass::App).as_deref() == Some(&pairing);
+                (is_phone || is_app)
+                    && self
+                        .approval_key(peer, &pairing)
+                        .is_some_and(|key| !is_phone || !key.is_rsa())
             }),
             Err(error) => {
                 tracing::warn!(target: "consent", "consent key read failed: {error}");

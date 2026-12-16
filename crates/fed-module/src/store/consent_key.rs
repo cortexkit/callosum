@@ -824,8 +824,8 @@ impl FedStore {
         )
     }
 
-    /// Every paired device with a registered key, for deciding whether any
-    /// phone can be asked at all. The local desktop has no peer route.
+    /// Peer pairings with a registered key, for deciding whether a phone or
+    /// paired Desktop can be asked. The local desktop has no peer route.
     pub(crate) fn consent_key_owners(&self) -> Result<Vec<(PublicKey, String)>, StoreError> {
         let rows: Vec<(String, String)> = self.store.with_conn(|conn| {
             let mut statement = conn.prepare(

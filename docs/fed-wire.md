@@ -1212,13 +1212,15 @@ profile lists them. A session that qualifies finds the admitted operations under
 `callosum` in its catalog snapshot (§7.1); one that verifies its assertion after
 its first snapshot receives a new snapshot listing them.
 
-They hold the phone's config-approval key: a P-256 key held in the phone's hardware
-key store (the Secure Enclave on iOS, Android Keystore/StrongBox on Android) that
-needs a fresh biometric or device-passcode check for every signature, which the phone uses
-to sign its answer to a settings-change card (`ck-config-consent/v3`; vectors in
-`test-vectors/config-consent-v3/`). Callosum keeps one key per pairing of the
-phone; unpairing, re-pairing and roster retirement delete it, and it is never part
-of a trust export.
+These operations manage approval keys. A phone registers a P-256 key held in
+its hardware key store (the Secure Enclave on iOS, Android Keystore/StrongBox on
+Android) that needs a fresh biometric or device-passcode check for every
+signature. A paired Desktop uses the same key as for presence: a P-256 or
+RSA-2048 key confirmed for its app pairing. Callosum keeps one key per pairing;
+unpairing, re-pairing and roster retirement delete it, and it is never part of a
+trust export. Either device can sign the same settings-change statement
+(`ck-config-consent/v3`; see `test-vectors/config-consent-v3/` for phone
+samples and `test-vectors/config-consent-v7.0/` for paired Desktop samples).
 
 - `callosum.consent_key_register {"public_key": "<base64url>"}`: `public_key` is
   the uncompressed SEC1 P-256 public key (65 bytes, `0x04` prefix), unpadded
@@ -1231,7 +1233,7 @@ of a trust export.
   user notice, "<phone name> registered a new approval key". A failed notice is
   logged and never undoes the replacement.
 - `callosum.consent_key_status {}`: `{"state": "registered", "fingerprint": "<64 hex>"}`
-  for the key registered under the phone's current pairing, or `{"state": "none"}`.
+  for the key registered under the calling device's current pairing, or `{"state": "none"}`.
   The phone reads it after connecting and registers when it sees `none` or a
   fingerprint that is not its own key's.
 - `callosum.consent_key_remove {}`: deletes only the approval key of the calling
@@ -1241,17 +1243,18 @@ of a trust export.
 
 Every successful register or status reply also carries `computer` (this
 computer's static public key, 64 lowercase hex), `device_fingerprint` (the
-calling phone's fingerprint, 32 lowercase hex) and `pairing_id` (the calling
-phone's current pairing, `<incarnation>:<ceremony counter>`). These fields are
+calling device's fingerprint, 32 lowercase hex) and `pairing_id` (the calling
+device's current pairing, `<incarnation>:<ceremony counter>`). These fields are
 present even with `state: "none"`; `fingerprint` is absent in that state.
-The phone copies the three identity values verbatim into its signed statement.
+The device copies the three identity values verbatim into its signed statement.
 After re-pairing, status returns the new `pairing_id` with `state: "none"`, so
-the phone registers its key again before approving a card.
+the phone must register its key again or the paired Desktop must have its key
+confirmed again before approving a card.
 
 The signed statement is RFC 8785 (JCS) canonical JSON with exactly ten string
 members: `v: "ck-config-consent/v3"`, `computer`, `device_fingerprint`,
 `pairing_id`, `elicitation_id`, `plan_digest`, `base_revision`, `decision`,
-`issued_at_ms` and `round`. The phone copies `elicitation_id` and the plan fields
+`issued_at_ms` and `round`. The device copies `elicitation_id` and the plan fields
 from the card it rendered; the id must equal the card id `consent.request`
 returned to callosum, and the plan fields must equal that card's binding. The
 signed `round` is the canonical decimal reopen count: an absent `round` on the
@@ -1259,7 +1262,12 @@ initial card is signed as `"0"`; after a reopen it is the decimal form of the
 card's integer `round`, equal to `consent.answer.expectedRound`. Callosum checks
 it against the answered card's round and retains its private `correlation` in
 the binding, not in the statement. V1 and v2 statements are refused at the
-`parse` check with reason code `signature`.
+`parse` check with reason code `signature`. The signer must be a phone with a
+key registered using release-build proof (§3.6.1), or a paired Desktop with a
+confirmed key. The pairing named in the statement must still be current.
+The signature is DER ECDSA for P-256 or a raw 256-byte
+RSASSA-PKCS1-v1_5 signature for RSA-2048, both with SHA-256 over the exact
+statement bytes. Phones only use P-256.
 
 A malformed key or params answers the module error `consent_key_invalid`; a store
 failure, or a phone with no roster row, answers `consent_key_unavailable`. Both

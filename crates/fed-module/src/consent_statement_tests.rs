@@ -92,10 +92,11 @@ impl PhoneDirectory for Directory {
         })
     }
 
-    fn consent_key(&self, peer: PublicKey, pairing_id: &str) -> Option<[u8; 65]> {
+    fn approval_key(&self, peer: PublicKey, pairing_id: &str) -> Option<ApprovalKey> {
         (peer == phone() && pairing_id == self.current_pairing)
             .then_some(self.key)
             .flatten()
+            .map(|key| ApprovalKey::parse(&key).unwrap())
     }
 
     fn any_current_key(&self) -> bool {

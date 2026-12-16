@@ -1,11 +1,10 @@
-//! The phone's signed answer to a settings-change card, and the checks
+//! A device's signed answer to a settings-change card, and the checks
 //! callosum runs on it before it tells the daemon a person approved.
 //!
 //! The daemon's `consent/v1` reply carries only `approved` or `declined`, so
-//! callosum alone vouches that a paired production phone and a fresh user-presence
-//! check (biometric or device passcode) stood behind an approval. Cingulate
-//! carries the phone's statement bytes and signature unchanged and checks
-//! neither; everything is checked here.
+//! callosum alone vouches that the approval came from a paired production phone
+//! or paired Desktop after a fresh user-presence check. Cingulate carries the
+//! device's statement bytes and signature unchanged and checks neither.
 //!
 //! The statement is RFC 8785 (JCS) canonical JSON with exactly these members,
 //! every value a JSON string:
@@ -18,8 +17,9 @@
 //!  "plan_digest":"sha256:<64 hex>","round":"0","v":"ck-config-consent/v3"}
 //! ```
 //!
-//! The signature is DER ECDSA P-256 with SHA-256 over those exact bytes, by
-//! the consent key the phone registered for its current pairing.
+//! The key registered for the device's current pairing determines the signature:
+//! DER ECDSA P-256 or, for a paired Desktop only, 256-byte RSA-2048 PKCS#1 v1.5.
+//! Both sign those exact bytes with SHA-256.
 
 use std::collections::BTreeMap;
 
@@ -27,13 +27,12 @@ use fed_core::identity::PublicKey;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::approval_public_key::p256_signature_verifies;
-pub use crate::approval_public_key::{key_fingerprint, uncompressed_p256_key};
+pub use crate::approval_public_key::{key_fingerprint, uncompressed_p256_key, ApprovalKey};
 
 /// The statement's `v` member.
 pub const STATEMENT_VERSION: &str = "ck-config-consent/v3";
 
-/// Clock skew allowed between the phone and this computer on each side of the
+/// Clock skew allowed between the approving device and this computer on each side of the
 /// card's lifetime.
 pub const CLOCK_SKEW_MS: u64 = 30_000;
 
@@ -83,10 +82,10 @@ pub enum Check {
     Binding,
     /// The signed round equals the answered card's reopen count.
     Round,
-    /// `device_fingerprint` is a currently paired, verified phone and
-    /// `pairing_id` is its current pairing.
+    /// `device_fingerprint` names a currently paired, verified phone or app
+    /// and `pairing_id` is its current pairing.
     Device,
-    /// A consent key is registered for that phone's current pairing.
+    /// A supported approval key is registered for the device's current pairing.
     Key,
     /// The signature verifies under that key.
     Signature,
@@ -157,14 +156,14 @@ pub trait PhoneDirectory: Send + Sync {
     /// The peer whose fingerprint this is, when it is currently paired,
     /// verified, not tombstoned and of class `phone`.
     fn current_phone(&self, device_fingerprint: &str) -> Option<CurrentPhone>;
-    /// Presence can also use an app pairing, but settings cards keep using phones.
+    /// The peer whose fingerprint this is, when it is a current, verified app pairing.
     fn current_app(&self, _device_fingerprint: &str) -> Option<CurrentPhone> {
         None
     }
-    /// The consent key registered for exactly this pairing of the peer.
-    fn consent_key(&self, peer: PublicKey, pairing_id: &str) -> Option<[u8; 65]>;
-    /// Whether any currently paired phone has a key for its current pairing,
-    /// that is, whether a card could be approved at all.
+    /// The approval key registered for exactly this pairing of the peer.
+    fn approval_key(&self, peer: PublicKey, pairing_id: &str) -> Option<ApprovalKey>;
+    /// Whether any currently paired phone or app has a supported key for its
+    /// current pairing, so a card could be approved at all.
     fn any_current_key(&self) -> bool;
 }
 
@@ -192,14 +191,25 @@ pub fn verify(
     if decimal_u64(&parsed.round) != Some(card.round) {
         return Err(Check::Round);
     }
-    let phone = directory
-        .current_phone(&parsed.device_fingerprint)
-        .filter(|phone| phone.pairing_id == parsed.pairing_id)
-        .ok_or(Check::Device)?;
+    let (device, is_phone) =
+        if let Some(phone) = directory.current_phone(&parsed.device_fingerprint) {
+            (phone, true)
+        } else {
+            (
+                directory
+                    .current_app(&parsed.device_fingerprint)
+                    .ok_or(Check::Device)?,
+                false,
+            )
+        };
+    if device.pairing_id != parsed.pairing_id {
+        return Err(Check::Device);
+    }
     let key = directory
-        .consent_key(phone.peer, &phone.pairing_id)
+        .approval_key(device.peer, &device.pairing_id)
+        .filter(|key| !is_phone || !key.is_rsa())
         .ok_or(Check::Key)?;
-    if !p256_signature_verifies(&key, statement, signature) {
+    if !key.verify(statement, signature) {
         return Err(Check::Signature);
     }
     let earliest = card.filed_at_ms.saturating_sub(CLOCK_SKEW_MS);
