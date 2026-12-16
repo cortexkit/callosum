@@ -10,7 +10,9 @@ use fed_core::identity::PublicKey;
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use subc_protocol::session::{PresenceOutcome, PresenceReply, PresenceRequest};
+use subc_protocol::session::{
+    AnyDevicePresenceRequest, PresenceOutcome, PresenceReply, PresenceRequest,
+};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -51,21 +53,9 @@ fn unavailable(reason: &str) -> PresenceReply {
     PresenceReply::new(PresenceOutcome::Unavailable, Some(reason.into()))
 }
 
-struct AnyDeviceRequest {
-    request_id: String,
-    computer_name: String,
-    summary: String,
-    asked_by: String,
-    expires_at_ms: u64,
-}
-
 enum Request {
     Device(PresenceRequest),
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the pinned SDK has no any-device hook")
-    )]
-    AnyDevice(AnyDeviceRequest),
+    AnyDevice(AnyDevicePresenceRequest),
 }
 
 struct RequestFields<'a> {
@@ -127,6 +117,35 @@ pub async fn handle_daemon_request(
         Some(registry) => registry.request(request, cancel).await,
         None => unavailable("not_ready"),
     }
+}
+
+/// Handle the daemon's any-device request without changing device-route replies.
+pub async fn handle_daemon_request_any(
+    registry: Option<&Arc<PresenceRegistry>>,
+    request: AnyDevicePresenceRequest,
+    cancel: CancellationToken,
+) -> PresenceReply {
+    let Some(registry) = registry else {
+        return unavailable(
+            if display_computer_name(&request.computer_name).is_empty() {
+                "bad_request"
+            } else {
+                "not_ready"
+            },
+        );
+    };
+    let mut result = registry
+        .request_inner(Request::AnyDevice(request), cancel)
+        .await;
+    result.reply.device = result.device.map(|peer| peer.fingerprint());
+    result.reply
+}
+
+fn display_computer_name(name: &str) -> String {
+    fed_core::pairing::display_safe(name)
+        .chars()
+        .take(MAX_COMPUTER_NAME_CHARS)
+        .collect()
 }
 
 #[derive(Serialize)]
@@ -532,10 +551,7 @@ impl PresenceRegistry {
         cancel: CancellationToken,
     ) -> RequestResult {
         if let Request::AnyDevice(req) = &mut req {
-            req.computer_name = fed_core::pairing::display_safe(&req.computer_name)
-                .chars()
-                .take(MAX_COMPUTER_NAME_CHARS)
-                .collect();
+            req.computer_name = display_computer_name(&req.computer_name);
         }
         // Keep expiry, withdrawal and audit running if the caller stops awaiting us.
         let registry = Arc::clone(self);

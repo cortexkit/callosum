@@ -78,7 +78,10 @@ use subc_protocol::manifest::{
     GitTreeState, ManagementOperation, ManagementOperationKind, ModuleManifest, ProviderRole,
     SelfSignalDeclaration, SelfSignalEffect, SelfSignalKind, SignalAnchor, TrustTier,
 };
-use subc_protocol::session::{PresenceReply, PresenceRequest, PRESENCE_REQUEST_CAPABILITY};
+use subc_protocol::session::{
+    AnyDevicePresenceRequest, PresenceReply, PresenceRequest, ANY_DEVICE_PRESENCE_CAPABILITY,
+    PRESENCE_REQUEST_CAPABILITY,
+};
 use subc_protocol::MachineId;
 use tokio_util::sync::CancellationToken;
 
@@ -350,6 +353,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         // can say a setting has no effect without it. Never rename it.
         "connected-devices/v1".into(),
         PRESENCE_REQUEST_CAPABILITY.into(),
+        ANY_DEVICE_PRESENCE_CAPABILITY.into(),
     ];
     if fed_module::remote_pairing_batch::LOCAL_APP_ENABLED {
         provided_capabilities.push(subc_protocol::peer::OPERATOR_APP_CAPABILITY.into());
@@ -1821,6 +1825,15 @@ impl ModuleHandler for FedModuleHandler {
         cancel: CancellationToken,
     ) -> PresenceReply {
         fed_module::presence::handle_daemon_request(self.state.presence.get(), request, cancel)
+            .await
+    }
+
+    async fn any_device_presence_request(
+        &self,
+        request: AnyDevicePresenceRequest,
+        cancel: CancellationToken,
+    ) -> PresenceReply {
+        fed_module::presence::handle_daemon_request_any(self.state.presence.get(), request, cancel)
             .await
     }
 
@@ -3830,6 +3843,7 @@ mod tests {
             "scope-workdir/v1",
             "connected-devices/v1",
             "presence-request/v1",
+            "presence-request-any/v1",
         ];
         if fed_module::remote_pairing_batch::LOCAL_APP_ENABLED {
             expected.push(subc_protocol::peer::OPERATOR_APP_CAPABILITY);
@@ -4617,6 +4631,24 @@ mod tests {
         );
         let reply = test_handler()
             .presence_request(request, CancellationToken::new())
+            .await;
+        assert_eq!(
+            serde_json::to_value(reply).unwrap(),
+            json!({"op": "presence.request", "outcome": "unavailable", "reason": "not_ready"})
+        );
+    }
+
+    #[tokio::test]
+    async fn any_device_presence_request_reports_not_ready_before_registry_installation() {
+        let request = AnyDevicePresenceRequest::new(
+            "a".repeat(32),
+            "Hosted Computer".into(),
+            "Confirm this action".into(),
+            "example-module".into(),
+            u64::MAX,
+        );
+        let reply = test_handler()
+            .any_device_presence_request(request, CancellationToken::new())
             .await;
         assert_eq!(
             serde_json::to_value(reply).unwrap(),

@@ -2909,7 +2909,12 @@ Expiry returns `unavailable` with `timed_out`. See `test-vectors/presence-v1/`
 and `test-vectors/desktop-approver-v2.4/` for production-generated examples.
 
 For a confirmation raised on a computer rather than a device route, the
-daemon can ask every eligible paired device with one any-device request.
+daemon can ask every eligible paired device with one any-device request when
+Connected Devices advertises `presence-request-any/v1`. The channel-0
+`presence.request` carries `any_device: true` and `computer_name` instead of
+`device`. A malformed body (including both routing fields, neither routing
+field, or a missing computer name) gets a correlated `ERROR` with code
+`bad_request` before it reaches the request handler.
 Only `callosum.presence_watch {"any_device":true}` opts in. This watch also
 gets normal device-route notices. A watch with empty bytes, `{}`, or any
 other valid JSON parameters opens as a plain watch and gets only device-route

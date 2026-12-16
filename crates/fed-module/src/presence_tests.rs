@@ -410,22 +410,23 @@ impl AnyFixture {
         cancel: CancellationToken,
     ) -> tokio::task::JoinHandle<RequestResult> {
         let registry = Arc::clone(&self.f.registry);
-        let req = self.f.req(id);
-        let computer_name = computer_name.to_owned();
+        let req = self.daemon_request(id, computer_name);
         tokio::spawn(async move {
             registry
-                .request_inner(
-                    Request::AnyDevice(AnyDeviceRequest {
-                        request_id: req.request_id,
-                        computer_name,
-                        summary: req.summary,
-                        asked_by: req.asked_by,
-                        expires_at_ms: req.expires_at_ms,
-                    }),
-                    cancel,
-                )
+                .request_inner(Request::AnyDevice(req), cancel)
                 .await
         })
+    }
+
+    fn daemon_request(&self, id: u64, computer_name: &str) -> AnyDevicePresenceRequest {
+        let req = self.f.req(id);
+        AnyDevicePresenceRequest::new(
+            req.request_id,
+            computer_name.into(),
+            req.summary,
+            req.asked_by,
+            req.expires_at_ms,
+        )
     }
 
     async fn answer_app(&self, params: Value) -> Value {
@@ -453,6 +454,213 @@ async fn no_presence_notice(watch: &mut dyn ModuleWatch) {
             .await
             .is_err()
     );
+}
+
+struct PresenceTestModule(Arc<PresenceRegistry>);
+
+#[async_trait::async_trait]
+impl subc_client_rs::ModuleHandler for PresenceTestModule {
+    async fn handle(
+        &self,
+        _: subc_client_rs::RequestCtx,
+        _: Vec<u8>,
+    ) -> subc_client_rs::HandlerOutcome {
+        panic!("the presence test should send only channel-0 requests")
+    }
+
+    async fn any_device_presence_request(
+        &self,
+        request: AnyDevicePresenceRequest,
+        cancel: CancellationToken,
+    ) -> PresenceReply {
+        handle_daemon_request_any(Some(&self.0), request, cancel).await
+    }
+}
+
+#[tokio::test]
+async fn presence_any_sdk_wire_rejects_malformed_requests_and_dispatches_groups() {
+    use subc_protocol::{
+        ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, Priority, PROTOCOL_VERSION,
+    };
+    use subc_transport::{connection_file as file, read_frame, write_frame};
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn send(stream: &mut TcpStream, ty: FrameType, corr: u64, body: Vec<u8>) {
+        let frame = Frame::build(
+            ty,
+            Flags::new(false, Priority::Passive, false),
+            0,
+            0,
+            corr,
+            body,
+        )
+        .unwrap();
+        write_frame(stream, &frame).await.unwrap();
+    }
+
+    async fn receive(stream: &mut TcpStream, ty: FrameType, corr: u64) -> Vec<u8> {
+        let reply = read_frame(stream).await.unwrap().expect("module reply");
+        assert_eq!(
+            (
+                reply.header.ty,
+                reply.header.channel,
+                reply.header.epoch,
+                reply.header.corr
+            ),
+            (ty, 0, 0, corr)
+        );
+        reply.body
+    }
+
+    let g = AnyFixture::new();
+    g.vouch_p256();
+    let mut phone = g.watch(g.f.phone, true).await;
+    let mut app = g.watch(g.app, true).await;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let key = [7; file::MIN_KEY_LEN];
+    let daemon_id = [0; file::DAEMON_ID_LEN];
+    let path = g.f.root.join("connection.json");
+    file::write_atomic(
+        &path,
+        &file::ConnectionInfo {
+            schema: file::SCHEMA_VERSION,
+            wire_version: Some(PROTOCOL_VERSION),
+            endpoints: vec![file::Endpoint {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+            }],
+            key: key.to_vec(),
+            daemon_id,
+            pid: std::process::id(),
+            daemon_ver: "0.39.0".into(),
+        },
+    )
+    .unwrap();
+    let handler = PresenceTestModule(Arc::clone(&g.f.registry));
+    let manifest = subc_protocol::manifest::ModuleManifest::builder("callosum", "1.0.0")
+        .ready(false)
+        .build();
+    let serve =
+        tokio::spawn(async move { subc_client_rs::serve_with(&path, manifest, handler).await });
+
+    tokio::time::timeout(WAIT, async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        subc_transport::authenticate_server(&mut stream, &key, &daemon_id, "test", WAIT)
+            .await
+            .unwrap();
+        let hello = read_frame(&mut stream).await.unwrap().unwrap();
+        assert_eq!(hello.header.ty, FrameType::Hello);
+        let ack = ModuleHelloAckBody {
+            negotiated_ver: PROTOCOL_VERSION,
+            subc_ops: Vec::new(),
+            subc_capabilities: Vec::new(),
+            storage: None,
+            machine_id: None,
+            resume_token: None,
+        };
+        send(
+            &mut stream,
+            FrameType::HelloAck,
+            hello.header.corr,
+            serde_json::to_vec(&ack).unwrap(),
+        )
+        .await;
+
+        let valid = serde_json::to_value(g.daemon_request(1, ANY_NAME)).unwrap();
+        for (corr, removal) in [
+            (21, None),
+            (22, Some("any_device")),
+            (23, Some("computer_name")),
+        ] {
+            let mut malformed = valid.clone();
+            if let Some(member) = removal {
+                malformed.as_object_mut().unwrap().remove(member);
+            } else {
+                malformed["device"] = g.f.phone.fingerprint().into();
+            }
+            send(
+                &mut stream,
+                FrameType::Request,
+                corr,
+                serde_json::to_vec(&malformed).unwrap(),
+            )
+            .await;
+            let body = receive(&mut stream, FrameType::Error, corr).await;
+            assert_eq!(
+                serde_json::from_slice::<ErrorBody>(&body).unwrap().code,
+                "bad_request"
+            );
+        }
+        let empty = g.daemon_request(2, "\u{200b}");
+        send(
+            &mut stream,
+            FrameType::Request,
+            24,
+            serde_json::to_vec(&empty).unwrap(),
+        )
+        .await;
+        let body = receive(&mut stream, FrameType::Response, 24).await;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"op":"presence.request","outcome":"unavailable","reason":"bad_request"})
+        );
+        no_presence_notice(&mut *phone).await;
+        no_presence_notice(&mut *app).await;
+
+        for (id, corr, outcome, winner) in
+            [(1, 25, "verified", g.f.phone), (3, 26, "declined", g.app)]
+        {
+            let req = g.daemon_request(id, ANY_NAME);
+            send(
+                &mut stream,
+                FrameType::Request,
+                corr,
+                serde_json::to_vec(&req).unwrap(),
+            )
+            .await;
+            let phone_notice = notice(&mut *phone).await;
+            let app_notice = notice(&mut *app).await;
+            assert_eq!(phone_notice["request_id"], req.request_id);
+            assert_eq!(app_notice["request_id"], req.request_id);
+            let reply = if winner == g.f.phone {
+                g.f.answer(signed(&phone_notice, Answer::Approve, &g.f.key))
+                    .await
+            } else {
+                g.answer_app(unsigned(&app_notice)).await
+            };
+            assert_eq!(reply, json!({}));
+            let body = receive(&mut stream, FrameType::Response, corr).await;
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap(),
+                json!({"op":"presence.request","outcome":outcome,"device":winner.fingerprint()})
+            );
+            notice(&mut *phone).await;
+            notice(&mut *app).await;
+        }
+
+        let req = g.daemon_request(4, ANY_NAME);
+        send(
+            &mut stream,
+            FrameType::Request,
+            27,
+            serde_json::to_vec(&req).unwrap(),
+        )
+        .await;
+        assert_eq!(notice(&mut *phone).await["request_id"], req.request_id);
+        assert_eq!(notice(&mut *app).await["request_id"], req.request_id);
+        send(&mut stream, FrameType::Cancel, 27, Vec::new()).await;
+        let withdrawn = json!({"request_id":req.request_id,"ended":"withdrawn"});
+        assert_eq!(notice(&mut *phone).await, withdrawn);
+        assert_eq!(notice(&mut *app).await, withdrawn);
+        send(&mut stream, FrameType::Goodbye, 0, Vec::new()).await;
+        assert!(
+            read_frame(&mut stream).await.unwrap().is_none(),
+            "CANCEL must not produce a reply"
+        );
+        serve.await.unwrap().unwrap();
+    })
+    .await
+    .expect("presence control exchange did not complete");
 }
 
 #[tokio::test]
