@@ -1048,6 +1048,78 @@ async fn desktop_consent_vectors_match_production() {
     }
 }
 
+#[test]
+fn desktop_consent_v71_p256_forms_match_production() {
+    use p256::ecdsa::Signature;
+    use sha2::Digest;
+
+    let published = vector("config-consent-v7.0/statements.json");
+    let mut case = published["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["name"] == "desktop_p256")
+        .unwrap()
+        .clone();
+    let decode = |field: &Value| URL_SAFE_NO_PAD.decode(field.as_str().unwrap()).unwrap();
+    let statement = decode(&case["statement_b64url"]);
+    let high_der = decode(&case["signature_b64url"]);
+    let low = Signature::from_der(&high_der)
+        .unwrap()
+        .normalize_s()
+        .expect("the published v7.0 P-256 signature has high S");
+    assert!(low.normalize_s().is_none());
+    let low_der = low.to_der();
+
+    let fixture = DesktopConsent::new();
+    fixture.vouch(&decode(
+        &case["answering_device"]["registered_key"]["public_key_b64url"],
+    ));
+    let card = desktop_card(&desktop_request());
+    let directory = fixture.directory();
+    for (form, signature) in [
+        ("high S", high_der.as_slice()),
+        ("low S", low_der.as_bytes()),
+    ] {
+        assert_eq!(
+            verify_desktop(&directory, &card, &statement, signature),
+            Ok(()),
+            "{form}"
+        );
+    }
+
+    case["name"] = json!("desktop_p256_low_s");
+    case["signature_b64url"] = json!(URL_SAFE_NO_PAD.encode(low_der.as_bytes()));
+    let document = json!({
+        "version": "7.1",
+        "statement_version": STATEMENT_VERSION,
+        "computer": COMPUTER_HEX,
+        "cases": [case],
+    });
+    let generated = format!("{}\n", serde_json::to_string_pretty(&document).unwrap());
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/config-consent-v7.1");
+    let sums = format!(
+        "{:x}  README.md\n{:x}  statements.json\n",
+        sha2::Sha256::digest(std::fs::read(dir.join("README.md")).unwrap()),
+        sha2::Sha256::digest(generated.as_bytes()),
+    );
+    if let Some(output) = std::env::var_os("CONFIG_CONSENT_VECTOR_OUTPUT_DIR") {
+        let output = std::path::PathBuf::from(output);
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("statements.json"), generated).unwrap();
+        std::fs::write(output.join("SHA256SUMS"), sums).unwrap();
+    } else {
+        assert_eq!(
+            std::fs::read_to_string(dir.join("statements.json")).unwrap(),
+            generated
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap(),
+            sums
+        );
+    }
+}
+
 #[tokio::test]
 async fn an_inconsistent_request_declines_without_a_card() {
     let mut request = request();
