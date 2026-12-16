@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v6";
+const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v7";
 const UPDATE_ENV: &str = "UPDATE_COMPUTER_PAIRING_VECTORS";
 
 /// A fixed, valid X25519 public key whose 32 bytes all equal `byte`.
@@ -134,11 +134,12 @@ fn candidates_request() -> Value {
     json!({"method": PAIRING_CANDIDATES_READ_OPERATION, "params": {}})
 }
 
-fn declare_automatic_shares(f: &Fixture, entorhinal: bool) {
+fn declare_automatic_shares(f: &Fixture, include_hub_move_and_spending: bool) {
     use sharing::tests::entry;
     let vault = "federation.remote_token";
     let hub = "ckbus.hub_status";
     let hub_move = "hub.move_status";
+    let spending = "spend.share.read";
     let mut entries = vec![
         entry(
             "claustrum",
@@ -158,15 +159,22 @@ fn declare_automatic_shares(f: &Fixture, entorhinal: bool) {
             true,
         ),
     ];
-    if entorhinal {
+    if include_hub_move_and_spending {
         entries.push(entry(
             "entorhinal",
             &[hub_move],
             Some(json!({"shares":[{"id":"hub-move","label":"Check this computer during a hub move","operations":[hub_move],"peer_classes":["computer"]}]})),
             true,
         ));
+        entries.push(entry(
+            "astrocyte",
+            &[spending],
+            Some(json!({"shares":[{"id":"spending-figures","label":"Read spending figures","operations":[spending],"peer_classes":["computer"]}]})),
+            true,
+        ));
     } else {
         entries.push(entry("entorhinal", &[hub_move], None, true));
+        entries.push(entry("astrocyte", &[spending], None, true));
     }
     crate::runtime::SharingRegistry::default()
         .catalog(&f.store, &sharing::Declarations::from_catalog(&entries));
@@ -559,6 +567,10 @@ fn cpair_enables_alfonso_coordination_and_the_other_automatic_shares() {
         source.store.sharing_approvals(peer).unwrap(),
         BTreeMap::from([
             (
+                ("astrocyte".into(), "spending-figures".into()),
+                sharing::Approval::Snapshot(BTreeSet::from(["spend.share.read".into()]))
+            ),
+            (
                 ("claustrum".into(), "vault".into()),
                 sharing::Approval::AllDeclared
             ),
@@ -603,11 +615,18 @@ fn cpair_reenables_alfonso_coordination_and_other_fixed_shares_after_off() {
             "alfonso-coordination",
             &["fleet.board_item", "fleet.waits_on", "fleet.workspace_read"][..],
         ),
+        ("astrocyte", "spending-figures", &["spend.share.read"][..]),
     ];
     let before = source.store.sharing_approvals(peer).unwrap();
-    for (module, share, _) in switches {
+    for (module, share, ops) in switches {
         let key = (module.into(), share.into());
-        assert!(before.get(&key).is_some_and(sharing::Approval::enabled));
+        assert_eq!(
+            before.get(&key),
+            Some(&sharing::Approval::Snapshot(
+                ops.iter().map(|op| (*op).into()).collect()
+            )),
+            "automatic share {module}/{share}"
+        );
         assert!(source.store.sharing_set(peer, module, share, None).unwrap());
         assert_eq!(
             source.store.sharing_approvals(peer).unwrap()[&key],
@@ -1431,7 +1450,7 @@ async fn generated_cases() -> String {
     format!(
         "{}\n",
         serde_json::to_string_pretty(&Document {
-            version: "computer-pairing-ops-v6",
+            version: "computer-pairing-ops-v7",
             cases,
         })
         .unwrap()
@@ -1617,6 +1636,7 @@ async fn automatic_candidates_read_lists_module_labels_and_optional_descriptions
     assert_eq!(
         reply["automatic_shares"],
         json!([
+            {"module":"astrocyte","share":"spending-figures","label":"Read spending figures"},
             {"module":"ckbus","share":"hub","label":"Join this message hub","description":"Read its status"},
             {"module":"claustrum","share":"vault","label":"Use sign-ins and secrets saved here"},
             {"module":"entorhinal","share":"hub-move","label":"Check this computer during a hub move"}

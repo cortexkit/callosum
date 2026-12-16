@@ -1981,4 +1981,20 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             ) WITHOUT ROWID;
         ",
     },
+    Migration {
+        version: crate::sharing::SPENDING_FIGURES_SHARING_SCHEMA,
+        statements: "
+            -- Backfill the spending share once without overriding any switch choice.
+            INSERT OR IGNORE INTO peer_sharing
+                (peer_pubkey_hex, module, share, approved_operations, approved_digest, approval_kind)
+                SELECT peer_pubkey_hex, 'astrocyte', 'spending-figures', '[\"spend.share.read\"]',
+                    '693df56d8e506dbd21131654d72fb12ba05b5637039d85fd8efe1376b5ab10e3', 'snapshot'
+                FROM roster WHERE device_class = 'computer' AND provenance NOT IN (
+                    'local_pending', 'local_revoked', 'org_suspended', 'org_dissolved', 'org_tombstoned')
+                AND NOT EXISTS (SELECT 1 FROM fed_migration_markers
+                    WHERE name = 'peer_sharing_spending_figures_default_v1');
+            INSERT OR IGNORE INTO fed_migration_markers (name, applied_ms)
+                VALUES ('peer_sharing_spending_figures_default_v1', 0);
+        ",
+    },
 ];

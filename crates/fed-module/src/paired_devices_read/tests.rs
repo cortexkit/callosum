@@ -1823,10 +1823,14 @@ fn cli_repair_clears_only_that_peers_other_switches_and_enables_automatic_shares
     let approvals = fixture.store.sharing_approvals(peer).unwrap();
     assert_eq!(
         approvals.len(),
-        4,
+        5,
         "other switches must not survive re-pairing"
     );
     assert!(!approvals.contains_key(&("other".into(), "files".into())));
+    assert_eq!(
+        approvals[&("astrocyte".into(), "spending-figures".into())],
+        crate::sharing::Approval::Snapshot(BTreeSet::from(["spend.share.read".into()]))
+    );
     assert_eq!(
         approvals[&("claustrum".into(), "vault".into())],
         crate::sharing::Approval::AllDeclared
@@ -1851,7 +1855,7 @@ fn cli_repair_clears_only_that_peers_other_switches_and_enables_automatic_shares
         ]))
     );
     // The other computer keeps its automatic shares and its own files switch.
-    assert_eq!(fixture.store.sharing_approvals(other).unwrap().len(), 5);
+    assert_eq!(fixture.store.sharing_approvals(other).unwrap().len(), 6);
 }
 
 #[test]

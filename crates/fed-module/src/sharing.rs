@@ -11,6 +11,8 @@ pub(crate) const HUB_MOVE_SHARE: (&str, &str) = ("entorhinal", "hub-move");
 pub(crate) const HUB_MOVE_SHARING_SCHEMA: u32 = 77;
 pub(crate) const ALFONSO_COORDINATION_SHARE: (&str, &str) = ("prefrontal", "alfonso-coordination");
 pub(crate) const ALFONSO_COORDINATION_SHARING_SCHEMA: u32 = 95;
+pub(crate) const SPENDING_FIGURES_SHARE: (&str, &str) = ("astrocyte", "spending-figures");
+pub(crate) const SPENDING_FIGURES_SHARING_SCHEMA: u32 = 98;
 
 pub enum AutomaticOperations {
     AllDeclared,
@@ -57,6 +59,13 @@ pub const AUTOMATIC_SHARES: &[AutomaticShare] = &[
         ]),
         introduced_schema: ALFONSO_COORDINATION_SHARING_SCHEMA,
         rollout_marker: "peer_sharing_alfonso_coordination_default_v1",
+    },
+    AutomaticShare {
+        module: SPENDING_FIGURES_SHARE.0,
+        share: SPENDING_FIGURES_SHARE.1,
+        operations: AutomaticOperations::Fixed(&["spend.share.read"]),
+        introduced_schema: SPENDING_FIGURES_SHARING_SCHEMA,
+        rollout_marker: "peer_sharing_spending_figures_default_v1",
     },
 ];
 

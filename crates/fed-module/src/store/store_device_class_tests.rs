@@ -2,11 +2,25 @@ use super::*;
 
 #[test]
 fn alfonso_coordination_migration_enables_verified_computers_once_and_preserves_off() {
+    check_fixed_share_migration(
+        95,
+        "prefrontal",
+        "alfonso-coordination",
+        &["fleet.board_item", "fleet.waits_on", "fleet.workspace_read"],
+    );
+}
+
+#[test]
+fn spending_figures_migration_enables_verified_computers_once_and_preserves_off() {
+    check_fixed_share_migration(98, "astrocyte", "spending-figures", &["spend.share.read"]);
+}
+
+fn check_fixed_share_migration(version: u32, module: &str, share: &str, operations: &[&str]) {
     use crate::sharing::Approval;
 
-    let dir = temp_dir("alfonso-coordination-upgrade");
-    let legacy = store_at_schema(&dir, 94);
-    let [computer, org, off, pending, phone, sim, app, later] =
+    let dir = temp_dir(share);
+    let legacy = store_at_schema(&dir, version - 1);
+    let [computer, org, off, pending, phone, sim, app, unknown, later] =
         std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
     let insert = |conn: &rusqlite::Connection, peer: PublicKey, class, provenance| {
         conn.execute(
@@ -17,32 +31,29 @@ fn alfonso_coordination_migration_enables_verified_computers_once_and_preserves_
     };
     legacy.with_conn(|conn| {
         for (peer, class, provenance) in [
-            (computer, "computer", "local_verified"),
-            (org, "computer", "org_member"),
-            (off, "computer", "local_verified"),
-            (pending, "computer", "local_pending"),
-            (phone, "phone", "local_verified"),
-            (sim, "sim", "local_verified"),
-            (app, "app", "local_verified"),
+            (computer, Some("computer"), "local_verified"),
+            (org, Some("computer"), "org_member"),
+            (off, Some("computer"), "local_verified"),
+            (pending, Some("computer"), "local_pending"),
+            (phone, Some("phone"), "local_verified"),
+            (sim, Some("sim"), "local_verified"),
+            (app, Some("app"), "local_verified"),
+            (unknown, None, "local_verified"),
         ] {
             insert(conn, peer, class, provenance)?;
         }
         conn.execute(
             "INSERT INTO peer_sharing (peer_pubkey_hex, module, share, approved_operations, approved_digest, approval_kind)
-             VALUES (?1, 'prefrontal', 'alfonso-coordination', '[]', '', 'off')",
-            [off.to_hex()],
+             VALUES (?1, ?2, ?3, '[]', '', 'off')",
+            rusqlite::params![off.to_hex(), module, share],
         )?;
         Ok(())
     }).unwrap();
     drop(legacy);
 
     let store = FedStore::open(&descriptor(&dir)).unwrap();
-    let key = ("prefrontal".into(), "alfonso-coordination".into());
-    let expected = Approval::Snapshot(BTreeSet::from([
-        "fleet.board_item".into(),
-        "fleet.waits_on".into(),
-        "fleet.workspace_read".into(),
-    ]));
+    let key = (module.into(), share.into());
+    let expected = Approval::Snapshot(operations.iter().map(|op| (*op).into()).collect());
     for peer in [computer, org] {
         assert_eq!(
             store.sharing_approvals(peer).unwrap().get(&key),
@@ -53,20 +64,18 @@ fn alfonso_coordination_migration_enables_verified_computers_once_and_preserves_
         store.sharing_approvals(off).unwrap().get(&key),
         Some(&Approval::Off)
     );
-    for peer in [pending, phone, sim, app] {
+    for peer in [pending, phone, sim, app, unknown] {
         assert!(!store.sharing_approvals(peer).unwrap().contains_key(&key));
     }
-    assert!(store
-        .sharing_set(computer, "prefrontal", "alfonso-coordination", None)
-        .unwrap());
+    assert!(store.sharing_set(computer, module, share, None).unwrap());
     store
         .store
         .with_conn(|conn| {
-            insert(conn, later, "computer", "local_verified")?;
+            insert(conn, later, Some("computer"), "local_verified")?;
             conn.execute_batch(
                 MIGRATIONS
                     .iter()
-                    .find(|migration| migration.version == 95)
+                    .find(|migration| migration.version == version)
                     .unwrap()
                     .statements,
             )
@@ -280,7 +289,17 @@ fn automatic_shares_legacy_pair_and_repair_but_not_phone_sim_app_or_reclass() {
         "ckbus.hub_leaf_issue".into(),
         "ckbus.hub_status".into(),
     ]));
+    let spending_figures = ("astrocyte".into(), "spending-figures".into());
+    let expected_spending_figures =
+        crate::sharing::Approval::Snapshot(BTreeSet::from(["spend.share.read".into()]));
     assert_eq!(store.sharing_approvals(computer).unwrap()[&hub], expected);
+    assert_eq!(
+        store
+            .sharing_approvals(computer)
+            .unwrap()
+            .get(&spending_figures),
+        Some(&expected_spending_figures)
+    );
     for peer in [phone, sim, app, unknown] {
         assert!(store.sharing_approvals(peer).unwrap().is_empty());
     }
@@ -288,10 +307,20 @@ fn automatic_shares_legacy_pair_and_repair_but_not_phone_sim_app_or_reclass() {
     roster_cli_set_class(&path, unknown, row.roster_version, None, "computer").unwrap();
     assert!(store.sharing_approvals(unknown).unwrap().is_empty());
     store.sharing_set(computer, "ckbus", "hub", None).unwrap();
+    store
+        .sharing_set(computer, "astrocyte", "spending-figures", None)
+        .unwrap();
     drop(store);
     pair(computer, "computer");
     let store = FedStore::open(&descriptor(&dir)).unwrap();
     assert_eq!(store.sharing_approvals(computer).unwrap()[&hub], expected);
+    assert_eq!(
+        store
+            .sharing_approvals(computer)
+            .unwrap()
+            .get(&spending_figures),
+        Some(&expected_spending_figures)
+    );
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
