@@ -1,6 +1,6 @@
 use crate::{
-    runtime::RendezvousRuntime, store::FedStore, PAIRED_DEVICES_READ_OPERATION,
-    PAIRED_DEVICES_WATCH_OPERATION,
+    approval_public_key::ApprovalKey, runtime::RendezvousRuntime, store::FedStore,
+    PAIRED_DEVICES_READ_OPERATION, PAIRED_DEVICES_WATCH_OPERATION,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cortexkit_store::StoreError;
@@ -19,8 +19,6 @@ pub(crate) struct PairedDevice {
     pairing_id: Option<String>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     approval_key: Option<PairedApprovalKey>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    approval_public_key_b64url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     shares: Option<Vec<PairedShare>>,
 }
@@ -45,18 +43,44 @@ struct PairedApprovalKey {
     approval_key_source: String,
     #[serde(flatten)]
     fleet: crate::store::ApprovalKeyFleet,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    public_key: Option<PairedApprovalPublicKey>,
 }
 
-impl From<crate::store::ApprovalKeyIdentity> for PairedApprovalKey {
-    fn from(identity: crate::store::ApprovalKeyIdentity) -> Self {
+#[derive(Debug, Serialize)]
+struct PairedApprovalPublicKey {
+    approval_key_form: &'static str,
+    approval_public_key_b64url: String,
+}
+
+impl PairedApprovalKey {
+    fn new(identity: crate::store::ApprovalKeyIdentity, include_public_key: bool) -> Self {
+        let bytes = identity.key.as_bytes();
         Self {
-            approval_key_fingerprint: crate::approval_public_key::key_fingerprint(
-                identity.key.as_bytes(),
-            ),
+            approval_key_fingerprint: crate::approval_public_key::key_fingerprint(bytes),
             approval_key_source: identity.source,
             fleet: identity.fleet,
+            public_key: include_public_key.then(|| PairedApprovalPublicKey {
+                approval_key_form: approval_key_form(&identity.key),
+                approval_public_key_b64url: URL_SAFE_NO_PAD.encode(bytes),
+            }),
         }
     }
+}
+
+fn approval_key_form(key: &ApprovalKey) -> &'static str {
+    match key {
+        ApprovalKey::P256(_) => "p256_sec1",
+        ApprovalKey::Rsa2048(_) => "rsa2048_spki",
+    }
+}
+
+fn valid_approval_public_key(form: &Value, encoded: &Value) -> bool {
+    let key = encoded
+        .as_str()
+        .and_then(|text| URL_SAFE_NO_PAD.decode(text).ok())
+        .and_then(|bytes| ApprovalKey::parse(&bytes));
+    key.is_some_and(|key| form == approval_key_form(&key))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -223,9 +247,6 @@ fn validate_reply(reply: &Value, module_id: &str) -> Result<(), &'static str> {
         return Err("self_key_hex");
     }
     if let Some(app) = reply.get("self_app") {
-        if app.get("approval_public_key_b64url").is_some() {
-            return Err("self_app_approval_public_key");
-        }
         if !app["approval_key_fingerprint"]
             .as_str()
             .is_some_and(|text| lowercase_hex(text, 64))
@@ -233,7 +254,17 @@ fn validate_reply(reply: &Value, module_id: &str) -> Result<(), &'static str> {
             || app["fleet_records"] != true
             || !app["fleet_since_ms"].is_u64()
         {
-            return Err("self_app_approval_key_fingerprint");
+            return Err("self_app_approval_key_metadata");
+        }
+        match (
+            module_id,
+            app.get("approval_key_form"),
+            app.get("approval_public_key_b64url"),
+        ) {
+            ("ckbus", None, None) => {}
+            ("claustrum", Some(form), Some(encoded))
+                if valid_approval_public_key(form, encoded) => {}
+            _ => return Err("self_app_approval_public_key"),
         }
     }
 
@@ -278,9 +309,11 @@ fn validate_reply(reply: &Value, module_id: &str) -> Result<(), &'static str> {
             device.get("approval_key_source"),
             device.get("fleet_records"),
             device.get("fleet_since_ms"),
+            device.get("approval_key_form"),
+            device.get("approval_public_key_b64url"),
         ) {
-            (None, None, None, None) => {}
-            (Some(key), Some(source), Some(fleet), Some(since))
+            (None, None, None, None, None, None) => {}
+            (Some(key), Some(source), Some(fleet), Some(since), Some(form), Some(encoded))
                 if matches!(
                     (class, source.as_str()),
                     (Some("app"), Some("self" | "vouched")) | (Some("phone"), Some("self"))
@@ -288,25 +321,10 @@ fn validate_reply(reply: &Value, module_id: &str) -> Result<(), &'static str> {
                     && matches!(
                         (fleet.as_bool(), since.is_u64(), since.is_null()),
                         (Some(true), true, false) | (Some(false), false, true)
-                    ) => {}
-            _ => return Err("device_approval_key_fingerprint_or_source"),
-        }
-        match (
-            class,
-            device.contains_key("approval_key_fingerprint"),
-            device.get("approval_public_key_b64url"),
-        ) {
-            (Some("phone"), true, Some(key))
-                if key
-                    .as_str()
-                    .and_then(|text| URL_SAFE_NO_PAD.decode(text).ok())
-                    .is_some_and(|bytes| {
-                        crate::approval_public_key::uncompressed_p256_key(&bytes).is_some()
-                    }) => {}
-            (Some("phone"), true, _) | (_, _, Some(_)) => {
-                return Err("device_approval_public_key");
-            }
-            _ => {}
+                    )
+                    && (class != Some("phone") || form == "p256_sec1")
+                    && valid_approval_public_key(form, encoded) => {}
+            _ => return Err("device_approval_key"),
         }
         let shares = device
             .get("shares")
@@ -428,18 +446,14 @@ pub(crate) fn read_devices(
         }
         let (class, fingerprint) =
             crate::runtime::device_class_identity(state.entry.device_class, &state.key);
-        let approval_public_key_b64url = row
-            .approval_key
-            .as_ref()
-            .filter(|_| class == "phone")
-            .map(|identity| URL_SAFE_NO_PAD.encode(identity.key.as_bytes()));
         devices.push(PairedDevice {
             fingerprint,
             class,
             pairing_id: include_sharing
                 .then(|| format!("{}:{}", store.incarnation(), state.ceremony_counter)),
-            approval_key: row.approval_key.map(Into::into),
-            approval_public_key_b64url,
+            approval_key: row
+                .approval_key
+                .map(|key| PairedApprovalKey::new(key, true)),
             shares: if include_sharing {
                 let Some(shares) =
                     sharing.module_switches(&row.approvals, state.entry.device_class, module_id)
@@ -462,11 +476,16 @@ pub(crate) fn read_devices(
     Ok(Some(PairedDevices {
         devices,
         tombstones,
-        self_app: snapshot.local_approval_key.map(Into::into),
+        self_app: snapshot
+            .local_approval_key
+            .map(|key| PairedApprovalKey::new(key, include_sharing)),
     }))
 }
 
 #[cfg(test)]
-pub(crate) use tests::{desktop_app_paired_devices_cases, desktop_rsa_paired_devices_case};
+pub(crate) use tests::{
+    desktop_app_paired_devices_cases, desktop_rsa_paired_devices_case,
+    strip_desktop_approval_fields_for_legacy_vector,
+};
 #[cfg(test)]
 mod tests;

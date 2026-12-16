@@ -3080,8 +3080,9 @@ The vault's reply is `{"self":{"static_public_key_hex":"<64 lowercase hex>"},
 with `devices` and `tombstones` sorted by fingerprint. Both arrays are always
 present, including when empty (`[]`).
 For ck-bus each device contains only `fingerprint` and `class`, never
-`pairing_id` or `shares`. Its `self`, `self_app` and `tombstones` fields are identical to
-the vault's. This view does not wait for ck-bus sharing declarations to load.
+`pairing_id` or `shares`. Its `self` and `tombstones` fields are identical to
+the vault's, and its optional `self_app` omits the key form and bytes. This
+view does not wait for ck-bus sharing declarations to load.
 `self.static_public_key_hex` is the X25519 Noise static public key served by
 this computer and pinned by peers at pairing. Its computer fingerprint is the
 first 16 bytes of SHA-256 over the decoded 32-byte key, encoded as 32 lowercase
@@ -3139,15 +3140,16 @@ Re-pairing, even after forgetting the peer, changes the id; a daemon restart
 preserves it.
 
 A `reserved:claustrum` `phone` or `app` row with a registered approval key
-carries four members together: `approval_key_fingerprint`, `approval_key_source`,
-`fleet_records`, and `fleet_since_ms`. All four are absent when there is no key
-for the current pairing, on other classes (including `sim`), and on all paired
-device rows in the `reserved:ckbus` membership view. The key and pairing id are
-read from the same snapshot. `approval_key_fingerprint` is the SHA-256 of that
-pairing's raw key bytes (uncompressed SEC1 for P-256 or canonical SPKI DER for
-RSA), as 64 lowercase hex. A phone row carries the phone's own registered
-approval key, with `approval_key_source: "self"`. Only an `app` row can have
-source `"vouched"`, for a key a trusted computer registered for the device.
+carries six members together: `approval_key_fingerprint`, `approval_key_source`,
+`fleet_records`, `fleet_since_ms`, `approval_key_form`, and
+`approval_public_key_b64url`. All six are absent when there is no key for the
+current pairing, on other classes (including `computer` and `sim`), and on all
+paired device rows in the `reserved:ckbus` membership view. The key and pairing
+id are read from the same snapshot. `approval_key_fingerprint` is the SHA-256
+of the exact stored key bytes, as 64 lowercase hex. A phone row carries the
+phone's own registered approval key, with `approval_key_source: "self"`. Only
+an `app` row can have source `"vouched"`, for a key a trusted computer registered
+for the device.
 `fleet_records` says whether the key qualifies for fleet-wide
 approvals here. A self-registered phone or local desktop key qualifies. A
 vouched key qualifies only while its confirming computer is still verified
@@ -3157,18 +3159,22 @@ not eligible. A registered `callosum.consent_key_status` reply carries these
 same two fleet fields, without changing its existing fingerprint or pairing id.
 The phone status samples are in `test-vectors/config-consent-v6/`.
 
-A phone row with these four members also carries `approval_public_key_b64url`,
-the 65-byte uncompressed SEC1 P-256 public key as unpadded base64url. The vault
-checks that the SHA-256 of the decoded bytes matches `approval_key_fingerprint`,
-then uses the key to verify fleet records signed by that phone. The bytes are
-never present on an `app` row, on `self_app`, or in the ck-bus projection.
+`approval_public_key_b64url` is the exact stored key, encoded as unpadded
+base64url. The decoded bytes must match `approval_key_form`: `"p256_sec1"` is a
+valid 65-byte uncompressed SEC1 P-256 point, and `"rsa2048_spki"` is canonical
+294-byte RSA-2048 SubjectPublicKeyInfo DER with exponent 65537. Only
+`"p256_sec1"` is allowed for phones. Each vault checks the SHA-256 of the decoded
+bytes against `approval_key_fingerprint` and uses the Connected Devices copy
+of the key to verify device-signed fleet records, rather than relying on its
+own key registration.
 
 Both callers receive the optional top-level
-`self_app` when this computer's own desktop has registered a key. Its fields
-are `approval_key_fingerprint`, `approval_key_source: "self"`,
-`fleet_records: true`, and `fleet_since_ms`. This is not a paired device or
-a route; it never appears in `devices`. The same rules apply to complete watch
-notices.
+`self_app` when this computer's own desktop has registered a key. For the
+vault, `self_app` carries the same six members with either key form,
+`approval_key_source: "self"`, and `fleet_records: true`. For ck-bus it retains
+only `approval_key_fingerprint`, `approval_key_source`, `fleet_records`, and
+`fleet_since_ms`. This is not a paired device or a route; it never appears in
+`devices`. The same rules apply to complete watch notices.
 
 Trust import deliberately leaves ceremony counters at their existing non-NULL
 default `0`, and the imported sequence may later repeat an exporting store's
@@ -3178,9 +3184,9 @@ a recorded ceremony stamp likewise use their store incarnation with counter
 `0`. Consumers compare a recorded `pairing_id` with the device's current id by
 equality. **Any change**—a re-pair or a trust restore—means a new
 pairing identity. Generated request, response and refusal vectors live
-in `test-vectors/paired-devices-v5/cases.json`, including the ck-bus view and
-approval key registration, replacement and removal notices for the local
-desktop and a paired phone. Earlier versions remain unchanged.
+in `test-vectors/paired-devices-v6/cases.json`, including the ck-bus view and
+approval key registration, vouch, replacement and removal notices for desktops
+and a paired phone. Earlier versions remain unchanged.
 
 ### Watching pairing identities: `callosum.paired_devices_watch`
 

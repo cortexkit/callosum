@@ -38,7 +38,7 @@ pub(crate) async fn desktop_app_paired_devices_cases() -> Value {
         &crate::consent_statement::key_fingerprint(point.as_bytes()),
     )
     .await;
-    strip_source_for_legacy_vector(&mut cases["with_key"]);
+    strip_desktop_approval_fields_for_legacy_vector(&mut cases["with_key"]);
     cases
         .as_object_mut()
         .unwrap()
@@ -56,14 +56,15 @@ pub(crate) async fn desktop_rsa_paired_devices_case() -> Value {
     let mut row = desktop_app_paired_devices_cases_for_key(rsa::SPKI, rsa::FINGERPRINT).await
         ["with_key"]
         .take();
-    strip_source_for_legacy_vector(&mut row);
+    strip_desktop_approval_fields_for_legacy_vector(&mut row);
     row
 }
 
-fn strip_source_for_legacy_vector(row: &mut Value) {
+pub(crate) fn strip_desktop_approval_fields_for_legacy_vector(row: &mut Value) {
     // Older desktop vectors predate the additive approval key fields.
     crate::consent_key::strip_fleet_for_legacy_vector(row);
     row.as_object_mut().unwrap().remove("approval_key_source");
+    strip_public_key_for_legacy_vector(row);
 }
 
 fn phone_approval_key(secret: u8) -> [u8; 65] {
@@ -86,15 +87,92 @@ fn device_row(snapshot: &Value, peer: PublicKey) -> &Value {
 }
 
 fn assert_no_approval_key(row: &Value) {
-    for member in [
-        "approval_key_fingerprint",
-        "approval_key_source",
-        "fleet_records",
-        "fleet_since_ms",
-        "approval_public_key_b64url",
-    ] {
+    for member in APPROVAL_MEMBERS {
         assert!(row.get(member).is_none(), "unexpected {member}: {row}");
     }
+}
+
+const APPROVAL_MEMBERS: [&str; 6] = [
+    "approval_key_fingerprint",
+    "approval_key_source",
+    "fleet_records",
+    "fleet_since_ms",
+    "approval_key_form",
+    "approval_public_key_b64url",
+];
+
+fn assert_approval_public_key(row: &Value, bytes: &[u8], form: &str) {
+    let encoded = URL_SAFE_NO_PAD.encode(bytes);
+    assert_eq!(
+        (
+            row["approval_key_form"].as_str(),
+            row["approval_public_key_b64url"].as_str()
+        ),
+        (Some(form), Some(encoded.as_str())),
+    );
+}
+
+#[tokio::test]
+async fn app_approval_key_projects_p256_sec1_and_exact_bytes() {
+    assert_app_approval_key(&phone_approval_key(42), "p256_sec1").await;
+}
+
+#[tokio::test]
+async fn app_approval_key_projects_rsa2048_spki_and_exact_bytes() {
+    assert_app_approval_key(crate::approval_public_key::fixture::SPKI, "rsa2048_spki").await;
+}
+
+async fn assert_app_approval_key(bytes: &[u8], form: &str) {
+    let fingerprint = crate::approval_public_key::key_fingerprint(bytes);
+    let cases = desktop_app_paired_devices_cases_for_key(bytes, &fingerprint).await;
+    assert_approval_public_key(&cases["with_key"], bytes, form);
+    assert_approval_public_key(&cases["without_fleet_permission"], bytes, form);
+}
+
+#[tokio::test]
+async fn self_app_approval_key_projects_p256_sec1_and_exact_bytes_only_to_vault() {
+    assert_self_app_approval_key(&phone_approval_key(42), "p256_sec1").await;
+}
+
+#[tokio::test]
+async fn self_app_approval_key_projects_rsa2048_spki_and_exact_bytes_only_to_vault() {
+    assert_self_app_approval_key(crate::approval_public_key::fixture::SPKI, "rsa2048_spki").await;
+}
+
+async fn assert_self_app_approval_key(bytes: &[u8], form: &str) {
+    let fixture = Fixture::new();
+    fixture
+        .store
+        .local_approval_key_register(
+            None,
+            crate::approval_public_key::ApprovalKey::parse(bytes).unwrap(),
+            || 100,
+            || true,
+        )
+        .unwrap()
+        .unwrap();
+    assert_approval_public_key(&fixture.read().await["self_app"], bytes, form);
+    let ckbus = Principal::Reserved {
+        module_id: "ckbus".into(),
+    };
+    let reply = response(
+        handle_value(
+            Some(&fixture.runtime()),
+            Some(&fixture.keypair),
+            Some(&ckbus),
+            &request(),
+        )
+        .await,
+    );
+    assert_eq!(
+        reply["self_app"],
+        json!({
+            "approval_key_fingerprint": crate::approval_public_key::key_fingerprint(bytes),
+            "approval_key_source": "self",
+            "fleet_records": true,
+            "fleet_since_ms": 100,
+        })
+    );
 }
 
 #[tokio::test]
@@ -126,6 +204,7 @@ async fn phone_approval_key_projects_current_registration() {
     assert_eq!(row["approval_key_source"], "self");
     assert_eq!(row["fleet_records"], true);
     assert_eq!(row["fleet_since_ms"], 100);
+    assert_eq!(row["approval_key_form"], "p256_sec1");
     let bytes = URL_SAFE_NO_PAD
         .decode(
             row["approval_public_key_b64url"]
@@ -217,23 +296,7 @@ async fn desktop_app_paired_devices_cases_for_key(
     assert!(without.get("approval_key_fingerprint").is_none());
     assert!(without.get("approval_key_source").is_none());
 
-    let (generation, expected) = fixture
-        .store
-        .remote_pair_permission(computer)
-        .unwrap()
-        .unwrap();
-    assert!(fixture
-        .store
-        .remote_pair_permission_set(
-            computer,
-            generation,
-            expected,
-            crate::store::RemotePairPermission {
-                phone: false,
-                app: true
-            }
-        )
-        .unwrap());
+    let generation = allow_app_vouches(&fixture, computer);
     let key = crate::approval_public_key::ApprovalKey::parse(bytes).unwrap();
     assert!(matches!(
         fixture
@@ -283,6 +346,27 @@ async fn desktop_app_paired_devices_cases_for_key(
     assert_eq!(no_fleet["fleet_records"], false);
     assert_eq!(no_fleet["fleet_since_ms"], Value::Null);
     json!({"without_key": without, "with_key": with, "without_fleet_permission": no_fleet})
+}
+
+fn allow_app_vouches(fixture: &Fixture, computer: PublicKey) -> u64 {
+    let (generation, expected) = fixture
+        .store
+        .remote_pair_permission(computer)
+        .unwrap()
+        .unwrap();
+    assert!(fixture
+        .store
+        .remote_pair_permission_set(
+            computer,
+            generation,
+            expected,
+            crate::store::RemotePairPermission {
+                phone: false,
+                app: true
+            },
+        )
+        .unwrap());
+    generation
 }
 
 struct Fixture {
@@ -515,7 +599,7 @@ fn contract_reply() -> Value {
 }
 
 #[test]
-fn phone_approval_key_contract_requires_all_four_members_and_self_source() {
+fn phone_approval_key_contract_requires_all_six_members_and_self_source() {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     use sha2::{Digest, Sha256};
 
@@ -532,6 +616,7 @@ fn phone_approval_key_contract_requires_all_four_members_and_self_source() {
         ("approval_key_source".into(), json!("self")),
         ("fleet_records".into(), json!(true)),
         ("fleet_since_ms".into(), json!(100)),
+        ("approval_key_form".into(), json!("p256_sec1")),
         ("approval_public_key_b64url".into(), json!(encoded)),
     ]);
     assert_eq!(validate_reply(&reply, "claustrum"), Ok(()));
@@ -546,19 +631,16 @@ fn phone_approval_key_contract_requires_all_four_members_and_self_source() {
     set("approval_key_source", json!("vouched"));
     set("fleet_records", json!(false));
     set("fleet_since_ms", Value::Null);
+    set("approval_key_form", json!("rsa2048_spki"));
+    set("approval_key_form", json!("unknown"));
+    set("approval_key_form", Value::Null);
     set("approval_public_key_b64url", json!(format!("{encoded}=")));
     set(
         "approval_public_key_b64url",
         json!(URL_SAFE_NO_PAD.encode([4; 65])),
     );
 
-    for member in [
-        "approval_key_fingerprint",
-        "approval_key_source",
-        "fleet_records",
-        "fleet_since_ms",
-        "approval_public_key_b64url",
-    ] {
+    for member in APPROVAL_MEMBERS {
         let mut partial = reply.clone();
         partial["devices"][0]
             .as_object_mut()
@@ -571,36 +653,160 @@ fn phone_approval_key_contract_requires_all_four_members_and_self_source() {
     assert_eq!(validate_reply(&reply, "claustrum"), Ok(()));
 }
 
-#[test]
-fn approval_public_key_bytes_are_refused_outside_a_keyed_phone_row() {
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+fn contract_approval_key(bytes: &[u8], form: &str) -> Value {
+    json!({
+        "approval_key_fingerprint": crate::approval_public_key::key_fingerprint(bytes),
+        "approval_key_source": "self",
+        "fleet_records": true,
+        "fleet_since_ms": 100,
+        "approval_key_form": form,
+        "approval_public_key_b64url": URL_SAFE_NO_PAD.encode(bytes),
+    })
+}
 
+fn contract_with_app_key(key: &Value, local: bool) -> Value {
     let mut reply = contract_reply();
+    if local {
+        reply["self_app"] = key.clone();
+    } else {
+        let row = reply["devices"][0].as_object_mut().unwrap();
+        row.insert("class".into(), json!("app"));
+        row.extend(key.as_object().unwrap().clone());
+    }
+    reply
+}
+
+#[test]
+fn app_approval_key_contract_accepts_both_forms_and_requires_all_six_members() {
+    let p256 = phone_approval_key(42);
+    for (bytes, form) in [
+        (p256.as_slice(), "p256_sec1"),
+        (crate::approval_public_key::fixture::SPKI, "rsa2048_spki"),
+    ] {
+        let key = contract_approval_key(bytes, form);
+        for local in [false, true] {
+            let reply = contract_with_app_key(&key, local);
+            assert_eq!(validate_reply(&reply, "claustrum"), Ok(()));
+            for member in APPROVAL_MEMBERS {
+                let mut partial = key.clone();
+                partial.as_object_mut().unwrap().remove(member);
+                let reply = contract_with_app_key(&partial, local);
+                assert!(
+                    validate_reply(&reply, "claustrum").is_err(),
+                    "missing {member}, local={local}"
+                );
+            }
+        }
+
+        let mut vouched = key.clone();
+        vouched["approval_key_source"] = json!("vouched");
+        assert_eq!(
+            validate_reply(&contract_with_app_key(&vouched, false), "claustrum"),
+            Ok(())
+        );
+        assert!(validate_reply(&contract_with_app_key(&vouched, true), "claustrum").is_err());
+    }
+}
+
+#[test]
+fn app_approval_key_contract_rejects_metadata_without_form_and_bytes() {
+    let mut key = contract_approval_key(&phone_approval_key(42), "p256_sec1");
+    let members = key.as_object_mut().unwrap();
+    members.remove("approval_key_form");
+    members.remove("approval_public_key_b64url");
+    let accepted = [false, true].map(|local| {
+        let reply = contract_with_app_key(&key, local);
+        validate_reply(&reply, "claustrum").is_ok()
+    });
+    assert_eq!(
+        accepted,
+        [false, false],
+        "app and self_app without form and bytes"
+    );
+}
+
+#[test]
+fn approval_key_contract_refuses_members_in_isolation_and_on_ineligible_classes() {
+    let key = contract_approval_key(&phone_approval_key(42), "p256_sec1");
+    let mut unexpectedly_accepted = Vec::new();
+    for class in ["phone", "app", "computer", "sim", "unknown"] {
+        for member in APPROVAL_MEMBERS {
+            let mut reply = contract_reply();
+            reply["devices"][0]["class"] = json!(class);
+            reply["devices"][0][member] = key[member].clone();
+            if validate_reply(&reply, "claustrum").is_ok() {
+                unexpectedly_accepted.push((class, member));
+            }
+        }
+    }
+    assert!(
+        unexpectedly_accepted.is_empty(),
+        "unexpectedly accepted: {unexpectedly_accepted:?}"
+    );
+    for class in ["computer", "sim", "unknown"] {
+        let mut reply = contract_with_app_key(&key, false);
+        reply["devices"][0]["class"] = json!(class);
+        assert!(validate_reply(&reply, "claustrum").is_err(), "{class}");
+    }
+}
+
+#[test]
+fn approval_key_contract_requires_the_declared_form_to_match_strictly_parsed_bytes() {
+    let p256 = phone_approval_key(42);
+    let rsa = crate::approval_public_key::fixture::SPKI;
+    let mut wrong_exponent = rsa.to_vec();
+    // The final three bytes encode e=65537. Set e=65539 without changing DER lengths.
+    assert_eq!(&rsa[rsa.len() - 3..], &[0x01, 0x00, 0x01]);
+    *wrong_exponent.last_mut().unwrap() = 0x03;
+    for (bytes, form) in [
+        (p256.as_slice(), "rsa2048_spki"),
+        (rsa, "p256_sec1"),
+        (&[4; 65], "p256_sec1"),
+        (&[0; 294], "rsa2048_spki"),
+        (&wrong_exponent, "rsa2048_spki"),
+    ] {
+        let key = contract_approval_key(bytes, form);
+        for local in [false, true] {
+            let reply = contract_with_app_key(&key, local);
+            assert!(
+                validate_reply(&reply, "claustrum").is_err(),
+                "{key}, local={local}"
+            );
+        }
+    }
+    let mut phone_with_rsa =
+        contract_with_app_key(&contract_approval_key(rsa, "rsa2048_spki"), false);
+    phone_with_rsa["devices"][0]["class"] = json!("phone");
+    assert!(validate_reply(&phone_with_rsa, "claustrum").is_err());
+}
+
+#[test]
+fn ckbus_approval_key_contract_rejects_key_form_and_bytes_even_when_null() {
+    let mut reply = contract_reply();
+    let row = reply["devices"][0].as_object_mut().unwrap();
+    row.remove("pairing_id");
+    row.remove("shares");
     reply["self_app"] = json!({
         "approval_key_fingerprint": "ab".repeat(32),
         "approval_key_source": "self",
         "fleet_records": true,
         "fleet_since_ms": 100,
     });
-    let app = reply["self_app"].as_object().unwrap().clone();
-    let row = reply["devices"][0].as_object_mut().unwrap();
-    row.insert("class".into(), json!("app"));
-    row.extend(app);
-    assert_eq!(validate_reply(&reply, "claustrum"), Ok(()));
-
-    let encoded = json!(URL_SAFE_NO_PAD.encode(phone_approval_key(42)));
-    let mut with_app_bytes = reply.clone();
-    with_app_bytes["devices"][0]["approval_public_key_b64url"] = encoded.clone();
-    assert!(validate_reply(&with_app_bytes, "claustrum").is_err());
-
-    let mut with_self_app_bytes = reply;
-    with_self_app_bytes["self_app"]["approval_public_key_b64url"] = encoded.clone();
-    assert!(validate_reply(&with_self_app_bytes, "claustrum").is_err());
-
-    let mut with_only_phone_bytes = contract_reply();
-    with_only_phone_bytes["devices"][0]["class"] = json!("phone");
-    with_only_phone_bytes["devices"][0]["approval_public_key_b64url"] = encoded;
-    assert!(validate_reply(&with_only_phone_bytes, "claustrum").is_err());
+    assert_eq!(validate_reply(&reply, "ckbus"), Ok(()));
+    for member in ["approval_key_form", "approval_public_key_b64url"] {
+        let mut bad = reply.clone();
+        bad["devices"][0][member] = Value::Null;
+        assert!(
+            validate_reply(&bad, "ckbus").is_err(),
+            "device carried {member}"
+        );
+        let mut bad = reply.clone();
+        bad["self_app"][member] = Value::Null;
+        assert!(
+            validate_reply(&bad, "ckbus").is_err(),
+            "self_app carried {member}"
+        );
+    }
 }
 
 #[test]
@@ -1011,21 +1217,18 @@ async fn watch_observes_phone_approval_key_registration_replacement_and_removal(
     let _ = phone_approval_key_cases().await;
 }
 
-async fn phone_approval_key_cases() -> [Value; 2] {
-    use crate::store::ConsentKeyRegistration;
-    use sha2::{Digest, Sha256};
+fn watch_approval_keys(
+    fixture: &Fixture,
+) -> (
+    tokio::sync::mpsc::Receiver<Value>,
+    tokio_util::sync::CancellationToken,
+    tokio::task::JoinHandle<HandlerOutcome>,
+) {
     use tokio_util::sync::CancellationToken;
 
-    let fixture = Fixture::with_incarnation(Some("11111111-2222-4333-8444-555555555555"));
-    let phone = key(1);
-    let no_key = key(2);
-    for peer in [phone, no_key] {
-        fixture.pair(peer, Some(DeviceClass::Phone));
-    }
-    let counter = fixture.counter(phone);
     let runtime = fixture.runtime();
     let keypair = Arc::clone(&fixture.keypair);
-    let (send, mut received) = tokio::sync::mpsc::channel(8);
+    let (send, received) = tokio::sync::mpsc::channel(8);
     let ended = CancellationToken::new();
     let cancel = ended.clone();
     let task = tokio::spawn(async move {
@@ -1048,13 +1251,29 @@ async fn phone_approval_key_cases() -> [Value; 2] {
         )
         .await
     });
-    async fn next(receiver: &mut tokio::sync::mpsc::Receiver<Value>, change: &str) -> Value {
-        tokio::time::timeout(Duration::from_secs(30), receiver.recv())
-            .await
-            .unwrap_or_else(|_| panic!("no snapshot after {change}"))
-            .unwrap_or_else(|| panic!("watch closed after {change}"))
+    (received, ended, task)
+}
+
+async fn key_notice(receiver: &mut tokio::sync::mpsc::Receiver<Value>, change: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(30), receiver.recv())
+        .await
+        .unwrap_or_else(|_| panic!("no snapshot after {change}"))
+        .unwrap_or_else(|| panic!("watch closed after {change}"))
+}
+
+async fn phone_approval_key_cases() -> [Value; 2] {
+    use crate::store::ConsentKeyRegistration;
+    use sha2::{Digest, Sha256};
+
+    let fixture = Fixture::with_incarnation(Some("11111111-2222-4333-8444-555555555555"));
+    let phone = key(1);
+    let no_key = key(2);
+    for peer in [phone, no_key] {
+        fixture.pair(peer, Some(DeviceClass::Phone));
     }
-    let initial = next(&mut received, "starting the watch").await;
+    let counter = fixture.counter(phone);
+    let (mut received, ended, task) = watch_approval_keys(&fixture);
+    let initial = key_notice(&mut received, "starting the watch").await;
     assert_no_approval_key(device_row(&initial, phone));
     let register = |secret, time, expected| {
         let public_key = phone_approval_key(secret);
@@ -1068,7 +1287,7 @@ async fn phone_approval_key_cases() -> [Value; 2] {
         hex::encode(Sha256::digest(public_key))
     };
     let first = register(42, 100, ConsentKeyRegistration::Registered);
-    let registered = next(&mut received, "registration").await;
+    let registered = key_notice(&mut received, "registration").await;
     assert_eq!(
         device_row(&registered, phone)["approval_key_fingerprint"],
         first
@@ -1078,7 +1297,7 @@ async fn phone_approval_key_cases() -> [Value; 2] {
     assert_eq!(registered, read);
 
     let second = register(43, 200, ConsentKeyRegistration::Replaced);
-    let replaced = next(&mut received, "replacement").await;
+    let replaced = key_notice(&mut received, "replacement").await;
     assert_ne!(first, second);
     assert_eq!(
         device_row(&replaced, phone)["approval_key_fingerprint"],
@@ -1089,7 +1308,7 @@ async fn phone_approval_key_cases() -> [Value; 2] {
         fixture.store.consent_key_remove(phone, counter).unwrap(),
         Some(true)
     );
-    let removed = next(&mut received, "removal").await;
+    let removed = key_notice(&mut received, "removal").await;
     assert_eq!(removed, initial);
     ended.cancel();
     assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
@@ -1097,6 +1316,83 @@ async fn phone_approval_key_cases() -> [Value; 2] {
         json!({"name":"phone_approval_key_read", "request":request(), "reply":read}),
         json!({"name":"phone_approval_key_watch", "request":watch_request(), "notices":[initial, registered, replaced, removed]}),
     ]
+}
+
+#[tokio::test]
+async fn watch_observes_app_approval_key_vouch_replacement_and_removal() {
+    let _ = app_approval_key_watch_case().await;
+}
+
+async fn app_approval_key_watch_case() -> Value {
+    use crate::approval_public_key::{fixture::SPKI, ApprovalKey};
+    use fed_core::approval_key::{Outcome, State};
+
+    let fixture = Fixture::with_incarnation(Some("11111111-2222-4333-8444-555555555555"));
+    let app = key(3);
+    let computer = key(4);
+    fixture.pair(app, Some(DeviceClass::App));
+    fixture.pair(computer, Some(DeviceClass::Computer));
+    let generation = allow_app_vouches(&fixture, computer);
+    let counter = fixture.counter(app);
+    let (mut received, ended, task) = watch_approval_keys(&fixture);
+    let initial = key_notice(&mut received, "starting the watch").await;
+    assert_no_approval_key(device_row(&initial, app));
+    let mut notices = vec![initial.clone()];
+
+    let p256 = phone_approval_key(43);
+    for (bytes, form, state, sequence, change) in [
+        (
+            p256.as_slice(),
+            "p256_sec1",
+            State::Registered,
+            1_u8,
+            "vouching for the app key",
+        ),
+        (
+            SPKI,
+            "rsa2048_spki",
+            State::Replaced,
+            2,
+            "replacing the app key",
+        ),
+    ] {
+        let outcome = fixture
+            .store
+            .approval_key_vouch(
+                computer,
+                generation,
+                [sequence; 16],
+                *app.as_bytes(),
+                ApprovalKey::parse(bytes).as_ref(),
+                || true,
+            )
+            .unwrap();
+        assert!(matches!(outcome, Some(Outcome::Stored { state: actual, .. }) if actual == state));
+        let mut notice = key_notice(&mut received, change).await;
+        let row = device_row(&notice, app);
+        assert_approval_public_key(row, bytes, form);
+        assert_eq!(row["approval_key_source"], "vouched");
+        assert_eq!(row["fleet_records"], true);
+        assert!(row["fleet_since_ms"].is_u64());
+        assert_eq!(notice, fixture.read().await);
+        // Vouching uses wall time. Use fixed times in the recorded examples.
+        for row in notice["devices"].as_array_mut().unwrap() {
+            if row["fingerprint"] == app.fingerprint() {
+                row["fleet_since_ms"] = json!(100 * u64::from(sequence));
+            }
+        }
+        notices.push(notice);
+    }
+    assert_eq!(
+        fixture.store.consent_key_remove(app, counter).unwrap(),
+        Some(true)
+    );
+    let removed = key_notice(&mut received, "removing the app key").await;
+    assert_eq!(removed, initial);
+    notices.push(removed);
+    ended.cancel();
+    assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
+    json!({"name":"paired_desktop_approval_key_watch", "request":watch_request(), "notices":notices})
 }
 
 /// The watch re-reads when its inputs change, not on a timer: with nothing
@@ -2097,86 +2393,88 @@ async fn vectors_match_production() {
         "device_before":paired_app["without_key"], "device_after":paired_app["with_key"],
         "device_after_permission_removed":paired_app["without_fleet_permission"]}),
     );
-    let generated = format!(
-        "{}\n",
-        serde_json::to_string_pretty(
-            &json!({"version":4, "caller":"reserved:claustrum", "cases":cases})
-        )
-        .unwrap()
-    );
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/paired-devices-v4/cases.json");
-    if let Some(output) = std::env::var_os("WRITE_PAIRED_DEVICES_V4_VECTORS") {
-        std::fs::write(output, generated).unwrap();
+    if check_approval_key_vectors(&cases, 4) {
         return;
     }
-    assert_eq!(std::fs::read(path).unwrap(), generated.as_bytes());
 
     cases.extend(phone_approval_key_cases().await);
-    let generated = format!(
-        "{}\n",
-        serde_json::to_string_pretty(
-            &json!({"version":5, "caller":"reserved:claustrum", "cases":cases})
-        )
-        .unwrap()
-    );
-    if let Some(output) = std::env::var_os("WRITE_PAIRED_DEVICES_V5_VECTORS") {
-        std::fs::write(output, generated).unwrap();
-    } else {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/paired-devices-v5/cases.json");
-        assert_eq!(std::fs::read(path).unwrap(), generated.as_bytes());
+    if check_approval_key_vectors(&cases, 5) {
+        return;
     }
+
+    cases.push(app_approval_key_watch_case().await);
+    check_approval_key_vectors(&cases, 6);
+}
+
+fn strip_public_key_for_legacy_vector(value: &mut Value) {
+    match value {
+        Value::Array(values) => values
+            .iter_mut()
+            .for_each(strip_public_key_for_legacy_vector),
+        Value::Object(object) => {
+            // Version 5 already carried public key bytes on phone rows.
+            if object.remove("approval_key_form").is_some()
+                && object.get("class").and_then(Value::as_str) != Some("phone")
+            {
+                object.remove("approval_public_key_b64url");
+            }
+            object
+                .values_mut()
+                .for_each(strip_public_key_for_legacy_vector);
+        }
+        _ => {}
+    }
+}
+
+// Stop at the requested version when recording; otherwise compare every version.
+fn check_approval_key_vectors(cases: &[Value], version: u8) -> bool {
+    let mut vectors = json!({"version":version, "caller":"reserved:claustrum", "cases":cases});
+    if version < 6 {
+        strip_public_key_for_legacy_vector(&mut vectors);
+    }
+    let generated = format!("{}\n", serde_json::to_string_pretty(&vectors).unwrap());
+    if let Some(output) = std::env::var_os(format!("WRITE_PAIRED_DEVICES_V{version}_VECTORS")) {
+        std::fs::write(output, generated).unwrap();
+        true
+    } else {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../test-vectors/paired-devices-v{version}/cases.json"
+        ));
+        assert_eq!(std::fs::read(path).unwrap(), generated.as_bytes());
+        false
+    }
+}
+
+#[tokio::test]
+async fn watch_observes_self_app_approval_key_registration_replacement_and_removal() {
+    let _ = local_approval_key_cases().await;
 }
 
 async fn local_approval_key_cases() -> Vec<Value> {
     use crate::approval_public_key::{
         fixture::FINGERPRINT, fixture::SPKI, key_fingerprint, ApprovalKey,
     };
-    use tokio_util::sync::CancellationToken;
-
     let fixture = Fixture::new();
     let runtime = fixture.runtime();
-    let serving = Arc::clone(&runtime);
-    let keypair = Arc::clone(&fixture.keypair);
-    let (send, mut received) = tokio::sync::mpsc::channel(8);
-    let ended = CancellationToken::new();
-    let cancel = ended.clone();
-    let task = tokio::spawn(async move {
-        serve_watch(
-            Some(&serving),
-            Some(&keypair),
-            Some(&caller()),
-            &watch_request(),
-            |bytes| {
-                std::future::ready(
-                    send.try_send(serde_json::from_slice::<Value>(&bytes).unwrap())
-                        .is_ok(),
-                )
-            },
-            cancel.cancelled(),
-            Duration::from_millis(25),
-            crate::devices_watch::SIGNALLED_BACKSTOP,
-        )
-        .await
-    });
-    async fn next(receiver: &mut tokio::sync::mpsc::Receiver<Value>) -> Value {
-        tokio::time::timeout(Duration::from_secs(30), receiver.recv())
-            .await
-            .unwrap()
-            .unwrap()
-    }
-    let initial = next(&mut received).await;
+    let (mut received, ended, task) = watch_approval_keys(&fixture);
+    let initial = key_notice(&mut received, "starting the watch").await;
     assert!(initial.get("self_app").is_none());
     fixture
         .store
         .local_approval_key_register(None, ApprovalKey::parse(SPKI).unwrap(), || 10, || true)
         .unwrap()
         .unwrap();
-    let registered = next(&mut received).await;
+    let registered = key_notice(&mut received, "registering the local app key").await;
     assert_eq!(
         registered["self_app"],
-        json!({"approval_key_fingerprint":FINGERPRINT,"approval_key_source":"self","fleet_records":true,"fleet_since_ms":10})
+        json!({
+            "approval_key_fingerprint": FINGERPRINT,
+            "approval_key_source": "self",
+            "fleet_records": true,
+            "fleet_since_ms": 10,
+            "approval_key_form": "rsa2048_spki",
+            "approval_public_key_b64url": URL_SAFE_NO_PAD.encode(SPKI),
+        })
     );
     assert_eq!(registered["devices"], json!([]));
     assert_eq!(registered["tombstones"], json!([]));
@@ -2195,7 +2493,9 @@ async fn local_approval_key_cases() -> Vec<Value> {
     };
     let ckbus_registered =
         watch_once(&fixture, Some(&runtime), Some(&ckbus), &watch_request()).await;
-    assert_eq!(ckbus_registered["notices"], json!([registered]));
+    let mut expected_ckbus = registered.clone();
+    strip_public_key_for_legacy_vector(&mut expected_ckbus);
+    assert_eq!(ckbus_registered["notices"], json!([expected_ckbus]));
 
     let signer = p256::ecdsa::SigningKey::from_slice(&[42; 32]).unwrap();
     let point = signer.verifying_key().to_encoded_point(false);
@@ -2210,17 +2510,18 @@ async fn local_approval_key_cases() -> Vec<Value> {
         )
         .unwrap()
         .unwrap();
-    let replaced = next(&mut received).await;
+    let replaced = key_notice(&mut received, "replacing the local app key").await;
     assert_eq!(
         replaced["self_app"]["approval_key_fingerprint"],
         key_fingerprint(point.as_bytes())
     );
+    assert_approval_public_key(&replaced["self_app"], point.as_bytes(), "p256_sec1");
     assert_eq!(replaced["devices"], initial["devices"]);
     assert_eq!(
         fixture.store.local_approval_key_remove(|| true).unwrap(),
         Some(true)
     );
-    let removed = next(&mut received).await;
+    let removed = key_notice(&mut received, "removing the local app key").await;
     assert_eq!(removed, initial);
     ended.cancel();
     assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);

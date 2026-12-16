@@ -763,11 +763,7 @@ pub(crate) async fn app_removal_samples() -> serde_json::Value {
         assert_eq!(after, initial);
         assert_eq!(after, read_inventory_row(&runtime, &peer).await);
         assert_eq!(before["fleet_records"], true);
-        crate::consent_key::strip_fleet_for_legacy_vector(&mut before);
-        before
-            .as_object_mut()
-            .unwrap()
-            .remove("approval_key_source");
+        crate::paired_devices_read::strip_desktop_approval_fields_for_legacy_vector(&mut before);
         cases.insert(
             name.to_owned(),
             json!({"remove": removed, "paired_devices": {"before": before, "after": after}}),
