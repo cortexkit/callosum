@@ -482,6 +482,7 @@ fn parse_phone_operations(
         return (operations, Some("phone_operations is not an array"));
     };
     let mut ignored = false;
+    let mut app_only_display: BTreeMap<_, (Option<String>, Option<String>)> = BTreeMap::new();
     for operation in declared {
         let surface = match operation.get("surface").and_then(serde_json::Value::as_str) {
             Some("management") => PhoneOperationSurface::Management,
@@ -538,22 +539,43 @@ fn parse_phone_operations(
             })
             .collect();
         if !audiences.is_empty() {
-            let parsed = operations.entry((surface, name.to_owned())).or_default();
+            let key = (surface, name.to_owned());
+            let display = |field, limit| {
+                let text = operation.get(field)?.as_str()?;
+                let safe = fed_core::pairing::display_safe(text);
+                (safe == text && !safe.trim().is_empty() && safe.chars().count() <= limit)
+                    .then_some(safe)
+            };
             // Metadata for a phone must come from an entry intended for phones.
             if audiences.contains(&PhoneAudience::Phone) {
-                let display = |field, limit| {
-                    let text = operation.get(field)?.as_str()?;
-                    let safe = fed_core::pairing::display_safe(text);
-                    (safe == text && !safe.trim().is_empty() && safe.chars().count() <= limit)
-                        .then_some(safe)
-                };
+                let parsed = operations.entry(key.clone()).or_default();
                 parsed.title = parsed.title.take().or_else(|| display("title", 60));
                 parsed.description = parsed
                     .description
                     .take()
                     .or_else(|| display("description", 120));
+            } else if audiences.contains(&PhoneAudience::App) {
+                let fallback = app_only_display.entry(key.clone()).or_default();
+                fallback.0 = fallback.0.take().or_else(|| display("title", 60));
+                fallback.1 = fallback.1.take().or_else(|| display("description", 120));
             }
-            parsed.audiences.extend(audiences);
+            operations
+                .entry(key)
+                .or_default()
+                .audiences
+                .extend(audiences);
+        }
+    }
+    // An operation declared only for apps has no phone entry to take its text
+    // from, so its own app entry names it on the desktop's access list. An
+    // operation that reaches phones keeps phone-entry text only.
+    for (key, (title, description)) in app_only_display {
+        if let Some(parsed) = operations
+            .get_mut(&key)
+            .filter(|parsed| !parsed.audiences.contains(&PhoneAudience::Phone))
+        {
+            parsed.title = parsed.title.take().or(title);
+            parsed.description = parsed.description.take().or(description);
         }
     }
     (
@@ -6527,6 +6549,38 @@ pub(crate) mod tests {
                 (PhoneOperationSurface::Tool, "read".into()),
                 operation_for([PhoneAudience::Phone, PhoneAudience::Simulator])
             ),])
+        );
+    }
+
+    #[test]
+    fn app_only_declaration_names_itself_but_phone_text_stays_from_phone_entries() {
+        let declaration = phone_declaration(json!({"version": 1, "phone_operations": [
+            {"surface": "tool", "name": "read", "audience": ["app"],
+             "title": "Read usage", "description": "Shows this computer's usage."},
+            {"surface": "management", "name": "usage.get", "audience": ["app"],
+             "title": "App text"},
+            {"surface": "management", "name": "usage.get", "audience": ["phone"]}
+        ]}));
+        let (operations, warning) =
+            parse_phone_operations(&phone_declaration_entry(), Some(&declaration));
+        assert_eq!(warning, None);
+        assert_eq!(
+            operations,
+            BTreeMap::from([
+                (
+                    (PhoneOperationSurface::Tool, "read".into()),
+                    PhoneOperation {
+                        audiences: [PhoneAudience::App].into(),
+                        title: Some("Read usage".into()),
+                        description: Some("Shows this computer's usage.".into()),
+                    }
+                ),
+                // Reaches phones, so an app entry's text must not name it.
+                (
+                    (PhoneOperationSurface::Management, "usage.get".into()),
+                    operation_for([PhoneAudience::App, PhoneAudience::Phone])
+                ),
+            ])
         );
     }
 
