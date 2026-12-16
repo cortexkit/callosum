@@ -1,6 +1,6 @@
 //! Pending phone and app presence requests and their federation operations.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,17 +20,27 @@ use crate::config_consent::StoreDirectory;
 use crate::consent_statement::{CurrentPhone, PhoneDirectory};
 use crate::forwarder::DispatchOutcome;
 use crate::lock_poison::lock_or_refuse;
-use crate::presence_statement::{self, Answer, Binding, Check};
+use crate::presence_statement::{self, Answer, Binding, Check, Purpose};
 use crate::store::{pairing_id, AuditEvent, FedStore};
 use crate::subscription::{ModuleWatch, ModuleWatchEnd, FED_TARGET_UNAVAILABLE};
 
 pub(crate) const WATCH: &str = "callosum.presence_watch";
 pub(crate) const ANSWER: &str = "callosum.presence_answer";
 const MAX_PENDING: usize = 8;
+const MAX_COMPUTER_NAME_CHARS: usize = 80;
 const UNKNOWN: &str = "fed_presence_unknown";
 const EXPIRED: &str = "fed_presence_expired";
 const ALREADY_ANSWERED: &str = "fed_presence_already_answered";
 const BAD_STATEMENT: &str = "fed_presence_bad_statement";
+
+pub(crate) fn watch_params(params: &Value) -> Result<bool, &'static str> {
+    let fields = params.as_object().ok_or("fed_bad_request")?;
+    match fields.len() {
+        0 => Ok(false),
+        1 if fields.get("any_device") == Some(&Value::Bool(true)) => Ok(true),
+        _ => Err("fed_bad_request"),
+    }
+}
 
 pub(crate) fn add_to_snapshot(snapshot: &mut Value, version: &str, supports_watches: bool) {
     let mut operations = vec![json!({"name": ANSWER, "kind": "query"})];
@@ -42,6 +52,68 @@ pub(crate) fn add_to_snapshot(snapshot: &mut Value, version: &str, supports_watc
 
 fn unavailable(reason: &str) -> PresenceReply {
     PresenceReply::new(PresenceOutcome::Unavailable, Some(reason.into()))
+}
+
+struct AnyDeviceRequest {
+    request_id: String,
+    computer_name: String,
+    summary: String,
+    asked_by: String,
+    expires_at_ms: u64,
+}
+
+enum Request {
+    Device(PresenceRequest),
+    AnyDevice(AnyDeviceRequest),
+}
+
+struct RequestFields<'a> {
+    id: &'a str,
+    asked_by: &'a str,
+    summary: &'a str,
+    expires_at_ms: u64,
+}
+
+impl Request {
+    fn fields(&self) -> RequestFields<'_> {
+        match self {
+            Self::Device(req) => RequestFields {
+                id: &req.request_id,
+                asked_by: &req.asked_by,
+                summary: &req.summary,
+                expires_at_ms: req.expires_at_ms,
+            },
+            Self::AnyDevice(req) => RequestFields {
+                id: &req.request_id,
+                asked_by: &req.asked_by,
+                summary: &req.summary,
+                expires_at_ms: req.expires_at_ms,
+            },
+        }
+    }
+
+    fn purpose(&self) -> Purpose {
+        match self {
+            Self::Device(_) => Purpose::Device,
+            Self::AnyDevice(_) => Purpose::AnyDevice,
+        }
+    }
+}
+
+struct RequestResult {
+    reply: PresenceReply,
+    device: Option<PublicKey>,
+    devices_reached: usize,
+}
+
+impl RequestResult {
+    fn unavailable(reason: &str) -> Self {
+        Self {
+            reply: unavailable(reason),
+            device: None,
+            devices_reached: 0,
+        }
+    }
 }
 
 /// Handle the daemon's presence request, including requests before startup completes.
@@ -66,11 +138,20 @@ struct RequestNotice<'a> {
     computer: &'a str,
     device_fingerprint: &'a str,
     pairing_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    any_device: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    computer_name: Option<&'a str>,
 }
 
 impl RequestNotice<'_> {
     fn binding(&self) -> Binding<'_> {
         Binding {
+            purpose: if self.any_device == Some(true) {
+                Purpose::AnyDevice
+            } else {
+                Purpose::Device
+            },
             computer: self.computer,
             device_fingerprint: self.device_fingerprint,
             expires_at_ms: self.expires_at_ms,
@@ -114,34 +195,85 @@ impl End {
 }
 
 struct Pending {
-    request: Arc<PresenceRequest>,
-    phone: CurrentPhone,
-    device_fingerprint: String,
+    request: Arc<Request>,
+    recipients: Recipients,
     summary_sha256: String,
     deadline: Instant,
     cancel: CancellationToken,
-    finished: oneshot::Sender<End>,
+    finished: oneshot::Sender<RequestResult>,
+}
+
+enum Recipients {
+    Device(CurrentPhone),
+    AnyDevice(Vec<Recipient>),
+}
+
+struct Recipient {
+    owner: CurrentPhone,
+    // Keep devices that saw the notice for audit and late-answer refusals,
+    // even if their watch closes or their key is removed before settlement.
+    active: bool,
+}
+
+impl Recipients {
+    fn active(&self, owner: &CurrentPhone) -> bool {
+        match self {
+            Self::Device(target) => target == owner,
+            Self::AnyDevice(devices) => devices.iter().any(|d| d.owner == *owner && d.active),
+        }
+    }
+
+    fn reach(&mut self, owner: CurrentPhone) {
+        let Self::AnyDevice(devices) = self else {
+            return;
+        };
+        if let Some(device) = devices.iter_mut().find(|d| d.owner == owner) {
+            device.active = true;
+        } else {
+            devices.push(Recipient {
+                owner,
+                active: true,
+            });
+        }
+    }
 }
 
 impl Pending {
-    fn notice<'a>(&'a self, computer: &'a str) -> RequestNotice<'a> {
+    fn notice<'a>(
+        &'a self,
+        computer: &'a str,
+        owner: &'a CurrentPhone,
+        fingerprint: &'a str,
+    ) -> RequestNotice<'a> {
+        let fields = self.request.fields();
+        let computer_name = match self.request.as_ref() {
+            Request::Device(_) => None,
+            Request::AnyDevice(req) => Some(req.computer_name.as_str()),
+        };
         RequestNotice {
-            request_id: &self.request.request_id,
-            asked_by: &self.request.asked_by,
-            summary: &self.request.summary,
+            request_id: fields.id,
+            asked_by: fields.asked_by,
+            summary: fields.summary,
             summary_sha256: &self.summary_sha256,
-            expires_at_ms: self.request.expires_at_ms,
+            expires_at_ms: fields.expires_at_ms,
             computer,
-            device_fingerprint: &self.device_fingerprint,
-            pairing_id: &self.phone.pairing_id,
+            device_fingerprint: fingerprint,
+            pairing_id: &owner.pairing_id,
+            any_device: computer_name.map(|_| true),
+            computer_name,
         }
+    }
+
+    fn notice_bytes(&self, computer: &str, owner: &CurrentPhone) -> Vec<u8> {
+        serde_json::to_vec(&self.notice(computer, owner, &owner.peer.fingerprint()))
+            .expect("serialize presence notice")
     }
 
     fn due(&self) -> Option<End> {
         if self.cancel.is_cancelled() {
             Some(End::Withdrawn)
         } else if Instant::now() >= self.deadline
-            || fed_core::time::now_ms() >= self.request.expires_at_ms
+            || fed_core::time::now_ms() >= self.request.fields().expires_at_ms
         {
             Some(End::Expired)
         } else {
@@ -152,7 +284,9 @@ impl Pending {
 
 struct Ended {
     request_id: String,
-    phone: CurrentPhone,
+    seen_by: Vec<CurrentPhone>,
+    winner: Option<CurrentPhone>,
+    purpose: Purpose,
     end: End,
     forget_at: Instant,
     // Keep only the binding needed to reverify a signed retry, not the
@@ -164,6 +298,7 @@ struct Ended {
 impl Ended {
     fn answer_again(
         &self,
+        owner: &CurrentPhone,
         computer: &str,
         key: Option<&ApprovalKey>,
         params: &Value,
@@ -171,11 +306,15 @@ impl Ended {
         let End::Answered(previous) = self.end else {
             return Err(Refusal::ended(self.end));
         };
+        if self.winner.as_ref() != Some(owner) {
+            return Err(Refusal::AlreadyAnswered);
+        }
         let binding = Binding {
+            purpose: self.purpose,
             computer,
-            device_fingerprint: &self.phone.peer.fingerprint(),
+            device_fingerprint: &owner.peer.fingerprint(),
             expires_at_ms: self.expires_at_ms,
-            pairing_id: &self.phone.pairing_id,
+            pairing_id: &owner.pairing_id,
             request_id: &self.request_id,
             summary_sha256: &self.summary_sha256,
         };
@@ -189,6 +328,18 @@ impl Ended {
 
 type Sender = mpsc::Sender<Vec<u8>>;
 
+struct Watching {
+    owner: CurrentPhone,
+    sender: Sender,
+    any_device: bool,
+}
+
+impl Watching {
+    fn receives(&self, owner: &CurrentPhone, purpose: Purpose) -> bool {
+        self.owner == *owner && (purpose == Purpose::Device || self.any_device)
+    }
+}
+
 #[derive(Default)]
 struct State {
     pending: HashMap<String, Pending>,
@@ -196,7 +347,7 @@ struct State {
     // answers and retries without retaining them forever. After eviction, a
     // signed answer can only match a pending request with a future deadline.
     ended: VecDeque<Ended>,
-    watches: Vec<(CurrentPhone, Sender)>,
+    watches: Vec<Watching>,
 }
 
 impl State {
@@ -211,32 +362,130 @@ impl State {
         }
     }
 
-    fn send(&mut self, phone: &CurrentPhone, bytes: Vec<u8>) {
+    fn send(&mut self, owner: &CurrentPhone, purpose: Purpose, bytes: Vec<u8>) -> bool {
         // A watch that has stopped taking notices must reconnect for a fresh
         // list; it cannot hold up the other watches of the same device.
-        self.watches.retain(|(owner, sender)| {
-            !sender.is_closed() && (owner != phone || sender.try_send(bytes.clone()).is_ok())
+        let mut sent = false;
+        self.watches.retain(|watch| {
+            if watch.sender.is_closed() {
+                return false;
+            }
+            if !watch.receives(owner, purpose) {
+                return true;
+            }
+            let delivered = watch.sender.try_send(bytes.clone()).is_ok();
+            sent |= delivered;
+            delivered
         });
+        sent
     }
 
-    fn finish(&mut self, request_id: &str, end: End) {
+    fn watched(&self, owner: &CurrentPhone, purpose: Purpose) -> bool {
+        self.watches
+            .iter()
+            .any(|watch| watch.receives(owner, purpose) && !watch.sender.is_closed())
+    }
+
+    fn forget_closed_watches(&mut self) {
+        self.watches.retain(|watch| !watch.sender.is_closed());
+        for pending in self.pending.values_mut() {
+            if let Recipients::AnyDevice(devices) = &mut pending.recipients {
+                for device in devices {
+                    device.active &= self
+                        .watches
+                        .iter()
+                        .any(|watch| watch.receives(&device.owner, Purpose::AnyDevice));
+                }
+            }
+        }
+    }
+
+    fn pending_for_peer(&self, peer: PublicKey) -> usize {
+        self.pending
+            .values()
+            .filter(|pending| match &pending.recipients {
+                Recipients::Device(owner) => owner.peer == peer,
+                Recipients::AnyDevice(devices) => devices.iter().any(|d| {
+                    d.owner.peer == peer && d.active && self.watched(&d.owner, Purpose::AnyDevice)
+                }),
+            })
+            .count()
+    }
+
+    fn finish(&mut self, request_id: &str, end: End, winner: Option<CurrentPhone>) {
         let Some(pending) = self.pending.remove(request_id) else {
             return;
         };
-        self.send(&pending.phone, end.notice(request_id));
+        let purpose = pending.request.purpose();
+        let seen_by = match pending.recipients {
+            Recipients::Device(owner) => {
+                self.send(&owner, purpose, end.notice(request_id));
+                vec![owner]
+            }
+            Recipients::AnyDevice(devices) => devices
+                .into_iter()
+                .map(|device| {
+                    if device.active {
+                        let notice_end =
+                            if winner.is_some() && winner.as_ref() != Some(&device.owner) {
+                                End::Withdrawn
+                            } else {
+                                end
+                            };
+                        self.send(&device.owner, purpose, notice_end.notice(request_id));
+                    }
+                    device.owner
+                })
+                .collect(),
+        };
+        let reply = RequestResult {
+            reply: end.reply(),
+            device: winner.as_ref().map(|owner| owner.peer),
+            devices_reached: seen_by
+                .iter()
+                .map(|owner| owner.peer)
+                .collect::<HashSet<_>>()
+                .len(),
+        };
         self.prune_ended();
         if self.ended.len() == 1024 {
             self.ended.pop_front();
         }
         self.ended.push_back(Ended {
             request_id: request_id.to_owned(),
-            phone: pending.phone,
+            seen_by,
+            winner,
+            purpose,
             end,
             forget_at: Instant::now() + Duration::from_secs(300),
-            expires_at_ms: pending.request.expires_at_ms,
+            expires_at_ms: pending.request.fields().expires_at_ms,
             summary_sha256: pending.summary_sha256,
         });
-        let _ = pending.finished.send(end);
+        let _ = pending.finished.send(reply);
+    }
+
+    fn withdraw_key(&mut self, owner: &CurrentPhone) {
+        let mut targeted = Vec::new();
+        let mut groups = Vec::new();
+        for (id, pending) in &mut self.pending {
+            match &mut pending.recipients {
+                Recipients::Device(target) if target == owner => targeted.push(id.clone()),
+                Recipients::AnyDevice(devices) => {
+                    if let Some(device) = devices.iter_mut().find(|d| d.owner == *owner && d.active)
+                    {
+                        device.active = false;
+                        groups.push(id.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        for id in targeted {
+            self.finish(&id, End::KeyRemoved, None);
+        }
+        for id in groups {
+            self.send(owner, Purpose::AnyDevice, End::KeyRemoved.notice(&id));
+        }
     }
 }
 
@@ -273,6 +522,20 @@ impl PresenceRegistry {
         req: PresenceRequest,
         cancel: CancellationToken,
     ) -> PresenceReply {
+        self.request_inner(Request::Device(req), cancel).await.reply
+    }
+
+    async fn request_inner(
+        self: &Arc<Self>,
+        mut req: Request,
+        cancel: CancellationToken,
+    ) -> RequestResult {
+        if let Request::AnyDevice(req) = &mut req {
+            req.computer_name = fed_core::pairing::display_safe(&req.computer_name)
+                .chars()
+                .take(MAX_COMPUTER_NAME_CHARS)
+                .collect();
+        }
         // Keep expiry, withdrawal and audit running if the caller stops awaiting us.
         let registry = Arc::clone(self);
         tokio::spawn(async move {
@@ -288,134 +551,202 @@ impl PresenceRegistry {
 
     async fn run_request(
         self: &Arc<Self>,
-        req: Arc<PresenceRequest>,
+        req: Arc<Request>,
         cancel: CancellationToken,
-    ) -> PresenceReply {
-        if !is_id(&req.request_id)
-            || !is_id(&req.device)
-            || req.summary.is_empty()
-            || req.summary.chars().count() > 200
+    ) -> RequestResult {
+        let fields = req.fields();
+        if !is_id(fields.id)
+            || matches!(req.as_ref(), Request::Device(req) if !is_id(&req.device))
+            || fields.summary.is_empty()
+            || fields.summary.chars().count() > 200
         {
-            return unavailable("bad_request");
+            return RequestResult::unavailable("bad_request");
         }
-        let registry = Arc::clone(self);
-        let device = req.device.to_ascii_lowercase();
-        let device = crate::blocking::run_blocking("presence device lookup", move || {
-            registry
-                .directory
-                .current_phone(&device)
-                .filter(|phone| (registry.release_proven)(phone.peer))
-                .or_else(|| registry.directory.current_app(&device))
-        })
-        .await
-        .ok()
-        .flatten();
-        let Some(device) = device else {
-            return unavailable("not_release_proven");
-        };
         let key_guard = self.key_gate.lock().await;
-        let registry = Arc::clone(self);
-        let owner = device.clone();
-        let has_key = crate::blocking::run_blocking("presence key lookup", move || {
-            registry
-                .directory
-                .approval_key(owner.peer, &owner.pairing_id)
-                .is_some()
-        })
-        .await
-        .unwrap_or(false);
-        if !has_key {
-            return unavailable("no_key");
-        }
-        let remaining =
-            Duration::from_millis(req.expires_at_ms.saturating_sub(fed_core::time::now_ms()));
+        let (recipients, candidates) = match req.as_ref() {
+            Request::Device(req) => match self.target_device(&req.device).await {
+                Ok(owner) => (Recipients::Device(owner), Vec::new()),
+                Err(reason) => return RequestResult::unavailable(reason),
+            },
+            Request::AnyDevice(_) => match self.any_candidates().await {
+                Ok(owners) => (Recipients::AnyDevice(Vec::new()), owners),
+                Err(reason) => return RequestResult::unavailable(reason),
+            },
+        };
+        let remaining = Duration::from_millis(
+            fields
+                .expires_at_ms
+                .saturating_sub(fed_core::time::now_ms()),
+        );
         let Some(deadline) = Instant::now().checked_add(remaining) else {
-            return unavailable("bad_request");
+            return RequestResult::unavailable("bad_request");
         };
         let (finished, mut end) = oneshot::channel();
         let pending = Pending {
             summary_sha256: format!(
                 "sha256:{}",
-                hex::encode(Sha256::digest(req.summary.as_bytes()))
+                hex::encode(Sha256::digest(fields.summary.as_bytes()))
             ),
-            device_fingerprint: device.peer.fingerprint(),
             request: Arc::clone(&req),
-            phone: device,
+            recipients,
             deadline,
             cancel: cancel.clone(),
             finished,
         };
-        if let Err(reason) = self.insert(pending) {
-            return unavailable(reason);
+        if let Err(reason) = self.insert(pending, candidates) {
+            return RequestResult::unavailable(reason);
         }
         drop(key_guard);
         let terminal = tokio::select! {
-            outcome = &mut end => return outcome.map_or_else(|_| unavailable("internal"), End::reply),
+            outcome = &mut end => return outcome.unwrap_or_else(|_| RequestResult::unavailable("internal")),
             () = cancel.cancelled() => End::Withdrawn,
             () = tokio::time::sleep_until(deadline) => End::Expired,
         };
         {
             let Ok(mut state) = lock_or_refuse(&self.state) else {
-                return unavailable("internal");
+                return RequestResult::unavailable("internal");
             };
             if state
                 .pending
-                .get(&req.request_id)
+                .get(fields.id)
                 .is_some_and(|pending| Arc::ptr_eq(&pending.request, &req))
             {
-                state.finish(&req.request_id, terminal);
+                state.finish(fields.id, terminal, None);
             }
         }
         end.await
-            .map_or_else(|_| unavailable("internal"), End::reply)
+            .unwrap_or_else(|_| RequestResult::unavailable("internal"))
     }
 
-    fn insert(&self, pending: Pending) -> Result<(), &'static str> {
+    fn current_device(&self, fingerprint: &str) -> Option<CurrentPhone> {
+        self.directory
+            .current_phone(fingerprint)
+            .filter(|phone| (self.release_proven)(phone.peer))
+            .or_else(|| self.directory.current_app(fingerprint))
+    }
+
+    fn has_key(&self, owner: &CurrentPhone) -> bool {
+        self.directory
+            .approval_key(owner.peer, &owner.pairing_id)
+            .is_some()
+    }
+
+    async fn target_device(self: &Arc<Self>, device: &str) -> Result<CurrentPhone, &'static str> {
+        let registry = Arc::clone(self);
+        let fingerprint = device.to_ascii_lowercase();
+        crate::blocking::run_blocking("presence device lookup", move || {
+            let owner = registry
+                .current_device(&fingerprint)
+                .ok_or("not_release_proven")?;
+            if !registry.has_key(&owner) {
+                return Err("no_key");
+            }
+            Ok(owner)
+        })
+        .await
+        .unwrap_or(Err("not_release_proven"))
+    }
+
+    async fn any_candidates(self: &Arc<Self>) -> Result<Vec<CurrentPhone>, &'static str> {
+        let owners = {
+            let state = lock_or_refuse(&self.state).map_err(|_| "internal")?;
+            let mut owners = Vec::new();
+            for watch in &state.watches {
+                if watch.any_device && !watch.sender.is_closed() && !owners.contains(&watch.owner) {
+                    owners.push(watch.owner.clone());
+                }
+            }
+            owners
+        };
+        let registry = Arc::clone(self);
+        crate::blocking::run_blocking("presence candidates lookup", move || {
+            owners
+                .into_iter()
+                .filter(|owner| {
+                    registry.current_device(&owner.peer.fingerprint()).as_ref() == Some(owner)
+                        && registry.has_key(owner)
+                })
+                .collect()
+        })
+        .await
+        .map_err(|_| "internal")
+    }
+
+    fn insert(
+        &self,
+        mut pending: Pending,
+        candidates: Vec<CurrentPhone>,
+    ) -> Result<(), &'static str> {
         let mut state = lock_or_refuse(&self.state).map_err(|_| "internal")?;
         state.prune_ended();
-        let id = &pending.request.request_id;
-        if state.pending.contains_key(id) || state.ended.iter().any(|entry| entry.request_id == *id)
+        let id = pending.request.fields().id.to_owned();
+        if state.pending.contains_key(&id) || state.ended.iter().any(|entry| entry.request_id == id)
         {
             return Err("bad_request");
         }
-        state.watches.retain(|(_, sender)| !sender.is_closed());
-        if !state
-            .watches
-            .iter()
-            .any(|(phone, _)| *phone == pending.phone)
-        {
-            return Err("not_connected");
+        state.forget_closed_watches();
+        let purpose = pending.request.purpose();
+        match &pending.recipients {
+            Recipients::Device(owner) => {
+                if !state.watched(owner, purpose) {
+                    return Err("not_connected");
+                }
+                if state.pending_for_peer(owner.peer) >= MAX_PENDING {
+                    return Err("busy");
+                }
+                state.send(owner, purpose, pending.notice_bytes(&self.computer, owner));
+            }
+            Recipients::AnyDevice(_) => {
+                let mut busy = false;
+                for owner in candidates {
+                    if !state.watched(&owner, purpose) {
+                        continue;
+                    }
+                    if state.pending_for_peer(owner.peer) >= MAX_PENDING {
+                        busy = true;
+                        continue;
+                    }
+                    if state.send(
+                        &owner,
+                        purpose,
+                        pending.notice_bytes(&self.computer, &owner),
+                    ) {
+                        pending.recipients.reach(owner);
+                    }
+                }
+                if matches!(&pending.recipients, Recipients::AnyDevice(devices) if devices.is_empty())
+                {
+                    return Err(if busy { "busy" } else { "not_connected" });
+                }
+            }
         }
-        if state
-            .pending
-            .values()
-            .filter(|entry| entry.phone.peer == pending.phone.peer)
-            .count()
-            >= MAX_PENDING
-        {
-            return Err("busy");
-        }
-        let bytes =
-            serde_json::to_vec(&pending.notice(&self.computer)).expect("serialize presence notice");
-        state.send(&pending.phone, bytes);
-        state.pending.insert(id.clone(), pending);
+        state.pending.insert(id, pending);
         Ok(())
     }
 
-    async fn audit(&self, req: &PresenceRequest, reply: &PresenceReply, started: Instant) {
+    async fn audit(&self, req: &Request, result: &RequestResult, started: Instant) {
         let store = Arc::clone(&self.store);
-        let outcome = match reply.outcome {
+        let outcome = match result.reply.outcome {
             PresenceOutcome::Verified => "verified",
             PresenceOutcome::Declined => "declined",
             PresenceOutcome::Unavailable => "unavailable",
         };
+        let mut detail = json!({"asked_by": req.fields().asked_by, "reason": result.reply.reason});
+        let peer_fingerprint = match req {
+            Request::Device(req) if is_id(&req.device) => req.device.to_ascii_lowercase(),
+            Request::Device(_) => String::new(),
+            Request::AnyDevice(_) => {
+                detail["any_device"] = true.into();
+                detail["devices_reached"] = result.devices_reached.into();
+                result
+                    .device
+                    .map(|peer| peer.fingerprint())
+                    .unwrap_or_default()
+            }
+        };
         let event = AuditEvent {
             ts_unix_ms: fed_core::time::now_ms(),
-            peer_fingerprint: if is_id(&req.device) {
-                req.device.to_ascii_lowercase()
-            } else {
-                String::new()
-            },
+            peer_fingerprint,
             incarnation: String::new(),
             seq: 0,
             module: "callosum".to_owned(),
@@ -423,7 +754,7 @@ impl PresenceRegistry {
             decision: "allowed".to_owned(),
             outcome: Some(outcome.to_owned()),
             duration_ms: Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
-            detail: Some(json!({"asked_by": req.asked_by, "reason": reply.reason}).to_string()),
+            detail: Some(detail.to_string()),
         };
         match crate::blocking::run_blocking("presence audit", move || store.append_audit(&event))
             .await
@@ -472,20 +803,12 @@ impl PresenceRegistry {
             let _key_guard = key_guard;
             let removed = registry.store.consent_key_remove(peer, counter)?;
             if removed == Some(true) {
-                let pairing = pairing_id(registry.store.incarnation(), counter);
                 let mut state = lock_or_refuse(&registry.state)
                     .map_err(|error| StoreError::Backend(error.to_string()))?;
-                let pending: Vec<_> = state
-                    .pending
-                    .iter()
-                    .filter(|(_, pending)| {
-                        pending.phone.peer == peer && pending.phone.pairing_id == pairing
-                    })
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                for id in pending {
-                    state.finish(&id, End::KeyRemoved);
-                }
+                state.withdraw_key(&CurrentPhone {
+                    peer,
+                    pairing_id: pairing_id(registry.store.incarnation(), counter),
+                });
             }
             Ok(removed)
         })
@@ -493,32 +816,62 @@ impl PresenceRegistry {
         .map_err(|error| StoreError::Backend(error.to_string()))?
     }
 
-    pub(crate) async fn watch(
-        &self,
+    pub(crate) async fn watch_opts(
+        self: &Arc<Self>,
         peer: PublicKey,
         counter: Option<u64>,
+        any_device: bool,
     ) -> Result<Box<dyn ModuleWatch>, &'static str> {
         // Do not replay a pending notice between key deletion and withdrawal.
         let _key_guard = self.key_gate.lock().await;
-        let (phone, _) = self
+        let (owner, key) = self
             .device_session(peer, counter)
             .await
             .ok_or("fed_not_exposed")?;
+        let joins_groups = if any_device && key.is_some() {
+            let registry = Arc::clone(self);
+            let current = crate::blocking::run_blocking("presence watch owner lookup", move || {
+                registry.current_device(&peer.fingerprint())
+            })
+            .await
+            .ok()
+            .flatten();
+            current.as_ref() == Some(&owner)
+        } else {
+            false
+        };
         let mut state = lock_or_refuse(&self.state).map_err(|_| FED_TARGET_UNAVAILABLE)?;
         let (sender, receiver) = mpsc::channel(crate::subscription::RELAY_QUEUE_NOTICES);
+        state.forget_closed_watches();
+        let mut pending_count = state.pending_for_peer(peer);
         for pending in state
             .pending
-            .values()
-            .filter(|entry| entry.phone == phone && entry.due().is_none())
+            .values_mut()
+            .filter(|entry| entry.due().is_none())
         {
-            let bytes = serde_json::to_vec(&pending.notice(&self.computer))
-                .expect("serialize presence notice");
+            let active = pending.recipients.active(&owner);
+            match pending.request.purpose() {
+                Purpose::Device if !active => continue,
+                Purpose::AnyDevice
+                    if !joins_groups || (!active && pending_count >= MAX_PENDING) =>
+                {
+                    continue
+                }
+                Purpose::AnyDevice if !active => {
+                    pending_count += 1;
+                    pending.recipients.reach(owner.clone());
+                }
+                _ => {}
+            }
             sender
-                .try_send(bytes)
+                .try_send(pending.notice_bytes(&self.computer, &owner))
                 .expect("initial notices fit the watch queue");
         }
-        state.watches.retain(|(_, sender)| !sender.is_closed());
-        state.watches.push((phone, sender));
+        state.watches.push(Watching {
+            owner,
+            sender,
+            any_device,
+        });
         Ok(Box::new(Watch(receiver)))
     }
 
@@ -565,28 +918,40 @@ impl PresenceRegistry {
     ) -> Result<(), Refusal> {
         let mut state = lock_or_refuse(&self.state).map_err(|_| Refusal::Internal)?;
         state.prune_ended();
-        let Some(pending) = state
-            .pending
-            .get(id)
-            .filter(|pending| pending.phone == *phone)
-        else {
+        let Some(pending) = state.pending.get(id).filter(|pending| {
+            pending.recipients.active(phone)
+                && (pending.request.purpose() == Purpose::Device
+                    || (key.is_some() && state.watched(phone, Purpose::AnyDevice)))
+        }) else {
             return state
                 .ended
                 .iter()
-                .find(|entry| entry.request_id == id && entry.phone == *phone)
+                .find(|entry| entry.request_id == id && entry.seen_by.contains(phone))
                 .ok_or(Refusal::Unknown)?
-                .answer_again(&self.computer, key, params);
+                .answer_again(phone, &self.computer, key, params);
         };
         if let Some(end) = pending.due() {
-            state.finish(id, end);
+            state.finish(id, end, None);
             return Err(Refusal::ended(end));
         }
-        let answer = check_answer(params, key, &pending.notice(&self.computer).binding())?;
+        let fingerprint = phone.peer.fingerprint();
+        let answer = check_answer(
+            params,
+            key,
+            &pending
+                .notice(&self.computer, phone, &fingerprint)
+                .binding(),
+        )?;
         if let Some(end) = pending.due() {
-            state.finish(id, end);
+            state.finish(id, end, None);
             return Err(Refusal::ended(end));
         }
-        state.finish(id, End::Answered(answer));
+        if pending.request.purpose() == Purpose::AnyDevice
+            && !state.watched(phone, Purpose::AnyDevice)
+        {
+            return Err(Refusal::Unknown);
+        }
+        state.finish(id, End::Answered(answer), Some(phone.clone()));
         Ok(())
     }
 }

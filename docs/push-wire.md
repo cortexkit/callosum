@@ -2908,6 +2908,44 @@ result is `unavailable` with `not_release_proven`, `no_key`, `not_connected`,
 Expiry returns `unavailable` with `timed_out`. See `test-vectors/presence-v1/`
 and `test-vectors/desktop-approver-v2.4/` for production-generated examples.
 
+For a confirmation raised on a computer rather than a device route, the
+daemon can ask every eligible paired device with one any-device request.
+Only `callosum.presence_watch {"any_device":true}` opts in. This watch also
+gets normal device-route notices; `{}` gets only those notices. Other watch
+parameters are refused with `fed_bad_request`.
+
+An any-device notice has all the members above, with that watch owner's
+`device_fingerprint` and `pairing_id`, plus `any_device: true` and
+`computer_name`. `computer_name` is the computer's display name, with hidden
+characters stripped and at most 80 characters. `computer` remains the
+computer's paired static public key. An opted-in watch receives the request
+only for a current app pairing, or a phone that proved its production build
+on the connection. Either device needs a key for that pairing. The daemon
+gets `unavailable` with `not_connected` if there is no eligible watch, or
+`busy` if all eligible watches belong to devices already at the
+eight-pending-request limit.
+An opted-in watch opened while the request is pending can join it. On
+reconnect rebuild the prompt list from the open notices; ended requests
+are not replayed.
+
+Sign the same eight-member statement but set `v` to
+`"cortexkit-operator-presence-any-v1"`. A signature for either purpose cannot
+answer a request for the other purpose. A verified approval or explicit
+decline (signed or unsigned) from any participant settles the whole request.
+The answering device sees `answered`; other participants see `withdrawn`.
+The daemon gets `verified` or `declined` and the answering fingerprint in
+`device`. An equivalent retry by the winning device and pairing still gets
+`{}`. A late answer from another participant gets `fed_presence_already_answered`.
+
+A daemon cancellation sends `withdrawn` to every participant; expiry sends
+`expired`. Removing a pairing's approval key withdraws that pairing's notice
+but does not settle the request on the other devices. A lost watch, closing a
+prompt, cancelling an OS prompt, or failing to unlock is not an answer.
+Clients close the prompt permanently for `fed_presence_already_answered`,
+`fed_presence_expired`, `fed_presence_unknown`, and `fed_presence_bad_statement`.
+For `fed_busy`, `fed_not_ready`, or a dropped connection, retry only while
+the watch still shows the request as open. See `test-vectors/presence-any-v1/`.
+
 Each successful hosted push-device reply is streamed with a 64 KiB maximum body,
 the same reply cap as `callosum.push_submit`. Oversized replies are refused before
 the body is validated; `push_targets_read` reports that lookup as an item error.

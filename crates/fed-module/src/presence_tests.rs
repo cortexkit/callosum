@@ -100,7 +100,10 @@ impl Fixture {
     }
 
     async fn watch(&self) -> Box<dyn ModuleWatch> {
-        self.registry.watch(self.phone, Some(1)).await.unwrap()
+        self.registry
+            .watch_opts(self.phone, Some(1), false)
+            .await
+            .unwrap()
     }
 
     async fn answer(&self, params: Value) -> Value {
@@ -158,6 +161,11 @@ pub(crate) fn unsigned(notice: &Value) -> Value {
 
 pub(crate) fn statement_from_notice(notice: &Value, answer: Answer) -> String {
     let binding = Binding {
+        purpose: if notice["any_device"] == true {
+            Purpose::AnyDevice
+        } else {
+            Purpose::Device
+        },
         computer: notice["computer"].as_str().unwrap(),
         device_fingerprint: notice["device_fingerprint"].as_str().unwrap(),
         expires_at_ms: notice["expires_at_ms"].as_u64().unwrap(),
@@ -186,11 +194,11 @@ pub(crate) async fn desktop_app_presence_cases() -> Value {
     let request = |id| f.start(f.req(id), CancellationToken::new());
     assert_eq!(reply(request(10)).await, unavailable("not_release_proven"));
 
-    let confirmer = prepare_app(&f);
+    let confirmer = prepare_app(&f, f.phone);
     let mut watch = f.watch().await;
     assert_eq!(reply(request(11)).await, unavailable("no_key"));
     let point = f.key.verifying_key().to_encoded_point(false);
-    vouch_app(&f, confirmer, point.as_bytes());
+    vouch_app(&f, f.phone, confirmer, point.as_bytes());
     let active = request(12);
     let shown = notice(&mut *watch).await;
     assert_eq!(shown["device_fingerprint"], app.fingerprint());
@@ -204,8 +212,8 @@ pub(crate) async fn desktop_app_presence_cases() -> Value {
     json!({"notice": shown, "answer": answer})
 }
 
-fn prepare_app(f: &Fixture) -> PublicKey {
-    let app_hex = f.phone.to_hex();
+fn prepare_app(f: &Fixture, app: PublicKey) -> PublicKey {
+    let app_hex = app.to_hex();
     let confirmer = PublicKey::from_hex(&"03".repeat(32)).unwrap();
     let db = rusqlite::Connection::open(f.root.join("store.db")).unwrap();
     db.execute(
@@ -218,19 +226,12 @@ fn prepare_app(f: &Fixture) -> PublicKey {
     confirmer
 }
 
-fn vouch_app(f: &Fixture, confirmer: PublicKey, bytes: &[u8]) {
+fn vouch_app(f: &Fixture, app: PublicKey, confirmer: PublicKey, bytes: &[u8]) {
     let key = crate::approval_public_key::ApprovalKey::parse(bytes).unwrap();
     assert!(matches!(
         f.registry
             .store
-            .approval_key_vouch(
-                confirmer,
-                1,
-                [1; 16],
-                *f.phone.as_bytes(),
-                Some(&key),
-                || true
-            )
+            .approval_key_vouch(confirmer, 1, [1; 16], *app.as_bytes(), Some(&key), || true)
             .unwrap(),
         Some(fed_core::approval_key::Outcome::Stored { .. })
     ));
@@ -246,8 +247,8 @@ pub(crate) async fn desktop_rsa_presence_cases() -> Value {
 
     let f = Fixture::new();
     f.proof.store(false, Ordering::Release);
-    let confirmer = prepare_app(&f);
-    vouch_app(&f, confirmer, rsa::SPKI);
+    let confirmer = prepare_app(&f, f.phone);
+    vouch_app(&f, f.phone, confirmer, rsa::SPKI);
     let mut watch = f.watch().await;
     let start = |id| f.start(f.req(id), CancellationToken::new());
     let assert_refused = |refusal: &Value| {
@@ -280,7 +281,7 @@ pub(crate) async fn desktop_rsa_presence_cases() -> Value {
     );
 
     let point = f.key.verifying_key().to_encoded_point(false);
-    vouch_app(&f, confirmer, point.as_bytes());
+    vouch_app(&f, f.phone, confirmer, point.as_bytes());
     let active = start(14);
     let second = notice(&mut *watch).await;
     let statement = statement_from_notice(&second, Answer::Approve);
@@ -331,6 +332,459 @@ async fn presence_request_replies_match_published_samples() {
         };
         assert_eq!(f.answer(answer).await, json!({}));
         assert_reply(reply(task).await, sample);
+    }
+}
+
+const ANY_NAME: &str = "Hosted\u{200b} Computer";
+
+struct AnyFixture {
+    f: Fixture,
+    app: PublicKey,
+    confirmer: PublicKey,
+    app_key: SigningKey,
+}
+
+impl AnyFixture {
+    fn new() -> Self {
+        let f = Fixture::new();
+        f.register(&f.key);
+        let app = PublicKey::from_hex(&"04".repeat(32)).unwrap();
+        f.pair(app);
+        let confirmer = prepare_app(&f, app);
+        Self {
+            f,
+            app,
+            confirmer,
+            app_key: SigningKey::from_slice(&[0x5b; 32]).unwrap(),
+        }
+    }
+
+    fn vouch(&self, bytes: &[u8]) {
+        vouch_app(&self.f, self.app, self.confirmer, bytes);
+    }
+
+    fn vouch_p256(&self) {
+        self.vouch(
+            self.app_key
+                .verifying_key()
+                .to_encoded_point(false)
+                .as_bytes(),
+        );
+    }
+
+    async fn watch(&self, peer: PublicKey, any_device: bool) -> Box<dyn ModuleWatch> {
+        self.f
+            .registry
+            .watch_opts(peer, Some(if peer == self.app { 2 } else { 1 }), any_device)
+            .await
+            .unwrap()
+    }
+
+    fn start(&self, id: u64, cancel: CancellationToken) -> tokio::task::JoinHandle<RequestResult> {
+        let registry = Arc::clone(&self.f.registry);
+        let req = self.f.req(id);
+        tokio::spawn(async move {
+            registry
+                .request_inner(
+                    Request::AnyDevice(AnyDeviceRequest {
+                        request_id: req.request_id,
+                        computer_name: ANY_NAME.into(),
+                        summary: req.summary,
+                        asked_by: req.asked_by,
+                        expires_at_ms: req.expires_at_ms,
+                    }),
+                    cancel,
+                )
+                .await
+        })
+    }
+
+    async fn answer_app(&self, params: Value) -> Value {
+        self.f.answer_as(self.app, Some(2), params).await
+    }
+}
+
+async fn any_reply(task: tokio::task::JoinHandle<RequestResult>) -> RequestResult {
+    tokio::time::timeout(WAIT, task).await.unwrap().unwrap()
+}
+
+async fn any_notice(
+    task: &mut tokio::task::JoinHandle<RequestResult>,
+    watch: &mut dyn ModuleWatch,
+) -> Value {
+    tokio::select! {
+        outcome = task => panic!("group ended before sending the notice: {:?}", outcome.unwrap().reply),
+        shown = notice(watch) => shown,
+    }
+}
+
+async fn no_presence_notice(watch: &mut dyn ModuleWatch) {
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), watch.next())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn presence_any_racing_approvals_settle_once_and_audit_the_winner() {
+    use std::{future::Future, task::Poll};
+
+    let g = AnyFixture::new();
+    g.vouch_p256();
+    let mut phone = g.watch(g.f.phone, true).await;
+    let mut app = g.watch(g.app, true).await;
+    let mut task = g.start(1, CancellationToken::new());
+    let on_phone = any_notice(&mut task, &mut *phone).await;
+    let on_app = any_notice(&mut task, &mut *app).await;
+
+    let guard = g.f.registry.key_gate.lock().await;
+    let mut phone_answer = std::pin::pin!(g.f.answer(signed(&on_phone, Answer::Approve, &g.f.key)));
+    let mut app_answer = std::pin::pin!(g.answer_app(signed(&on_app, Answer::Approve, &g.app_key)));
+    // Both calls must queue at the FIFO key gate before either can settle.
+    // Poll in the order that must win, independent of the runtime scheduler.
+    std::future::poll_fn(|cx| {
+        assert!(phone_answer.as_mut().poll(cx).is_pending());
+        assert!(app_answer.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    drop(guard);
+    let (phone_reply, app_reply) =
+        tokio::time::timeout(WAIT, async { tokio::join!(phone_answer, app_answer) })
+            .await
+            .unwrap();
+    assert_eq!(phone_reply, json!({}));
+    assert_eq!(app_reply["code"], ALREADY_ANSWERED);
+    assert_any_reply(any_reply(task).await, PresenceOutcome::Verified, g.f.phone);
+    assert_eq!(notice(&mut *phone).await["ended"], "answered");
+    assert_eq!(notice(&mut *app).await["ended"], "withdrawn");
+    let rows = audit_cli_rows(&g.f.root.join("store.db")).unwrap();
+    let rows: Vec<_> = rows
+        .iter()
+        .filter(|row| row.tool == "presence_request")
+        .collect();
+    let [row] = rows.as_slice() else {
+        panic!(
+            "expected one presence request audit row, got {}",
+            rows.len()
+        )
+    };
+    assert_eq!(row.peer_fingerprint, g.f.phone.fingerprint());
+    assert_eq!(row.outcome.as_deref(), Some("verified"));
+    assert_eq!(
+        serde_json::from_str::<Value>(row.detail.as_deref().unwrap()).unwrap(),
+        json!({"any_device":true,"devices_reached":2,"asked_by":"example-module","reason":null})
+    );
+}
+
+#[tokio::test]
+async fn presence_any_late_join_disconnect_and_key_removal_are_not_answers() {
+    let g = AnyFixture::new();
+    g.vouch_p256();
+    let mut phone = g.watch(g.f.phone, true).await;
+    let mut task = g.start(2, CancellationToken::new());
+    let on_phone = any_notice(&mut task, &mut *phone).await;
+    let mut app = g.watch(g.app, true).await;
+    let on_app = any_notice(&mut task, &mut *app).await;
+    assert_eq!(on_app["request_id"], on_phone["request_id"]);
+    drop(app);
+    assert_eq!(g.answer_app(unsigned(&on_app)).await["code"], UNKNOWN);
+    let mut app = g.watch(g.app, true).await;
+    assert_eq!(any_notice(&mut task, &mut *app).await, on_app);
+    assert_eq!(g.f.registry.remove_key(g.app, 2).await.unwrap(), Some(true));
+    assert_eq!(
+        notice(&mut *app).await,
+        json!({"request_id":on_app["request_id"],"ended":"withdrawn"})
+    );
+    assert_eq!(g.answer_app(unsigned(&on_app)).await["code"], UNKNOWN);
+    assert_eq!(
+        g.f.answer(signed(&on_phone, Answer::Approve, &g.f.key))
+            .await,
+        json!({})
+    );
+    assert_any_reply(any_reply(task).await, PresenceOutcome::Verified, g.f.phone);
+    assert_eq!(notice(&mut *phone).await["ended"], "answered");
+    no_presence_notice(&mut *app).await;
+}
+
+#[tokio::test]
+async fn presence_any_checks_proof_key_and_watch_at_request_time() {
+    let g = AnyFixture::new();
+    let mut legacy_phone = g.watch(g.f.phone, false).await;
+    let mut app = g.watch(g.app, true).await;
+    let missing_key = any_reply(g.start(3, CancellationToken::new())).await;
+    assert_eq!(missing_key.reply, unavailable("not_connected"));
+    let mut phone = g.watch(g.f.phone, true).await;
+    g.f.proof.store(false, Ordering::Release);
+    let no_release = any_reply(g.start(4, CancellationToken::new())).await;
+    assert_eq!(no_release.reply, unavailable("not_connected"));
+    assert_eq!(no_release.device, None);
+    assert_eq!(no_release.devices_reached, 0);
+    let rows = audit_cli_rows(&g.f.root.join("store.db")).unwrap();
+    let row = rows
+        .iter()
+        .rev()
+        .find(|row| row.tool == "presence_request")
+        .unwrap();
+    assert!(row.peer_fingerprint.is_empty());
+    assert_eq!(
+        serde_json::from_str::<Value>(row.detail.as_deref().unwrap()).unwrap(),
+        json!({"any_device":true,"devices_reached":0,"asked_by":"example-module","reason":"not_connected"})
+    );
+    no_presence_notice(&mut *app).await;
+    no_presence_notice(&mut *legacy_phone).await;
+    no_presence_notice(&mut *phone).await;
+}
+
+#[tokio::test]
+async fn presence_any_counts_once_per_device_and_rejects_duplicate_ids() {
+    let g = AnyFixture::new();
+    g.vouch_p256();
+    let mut phone = g.watch(g.f.phone, true).await;
+    let mut phone_second = g.watch(g.f.phone, true).await;
+    let cancel = CancellationToken::new();
+    let mut tasks = Vec::new();
+    for id in 1..=MAX_PENDING {
+        let mut task = g.start(id as u64, cancel.clone());
+        let shown = any_notice(&mut task, &mut *phone).await;
+        assert_eq!(any_notice(&mut task, &mut *phone_second).await, shown);
+        tasks.push(task);
+    }
+    assert_eq!(
+        any_reply(g.start(1, cancel.clone())).await.reply,
+        unavailable("bad_request")
+    );
+    assert_eq!(
+        any_reply(g.start(20, cancel.clone())).await.reply,
+        unavailable("busy")
+    );
+
+    let mut app = g.watch(g.app, true).await;
+    // The late-joining desktop can see each pending group independently of the phone's quota.
+    for _ in 0..MAX_PENDING {
+        assert_eq!(notice(&mut *app).await["any_device"], true);
+    }
+    assert_eq!(
+        any_reply(g.start(21, cancel.clone())).await.reply,
+        unavailable("busy")
+    );
+    cancel.cancel();
+    for task in tasks {
+        let result = any_reply(task).await;
+        assert_eq!(result.reply, unavailable("withdrawn"));
+        assert_eq!(result.devices_reached, 2);
+    }
+    assert_eq!(
+        any_reply(g.start(1, CancellationToken::new())).await.reply,
+        unavailable("bad_request")
+    );
+}
+
+fn assert_any_reply(result: RequestResult, outcome: PresenceOutcome, device: PublicKey) {
+    assert_eq!(result.reply.outcome, outcome);
+    assert_eq!(result.device, Some(device));
+}
+
+#[tokio::test]
+async fn presence_any_vectors_match_production() {
+    let g = AnyFixture::new();
+    g.vouch_p256();
+    let mut phone = g.watch(g.f.phone, true).await;
+    let mut app = g.watch(g.app, true).await;
+    let mut legacy = g.watch(g.f.phone, false).await;
+    let mut approving = g.start(41, CancellationToken::new());
+    let on_phone = any_notice(&mut approving, &mut *phone).await;
+    let on_app = any_notice(&mut approving, &mut *app).await;
+    no_presence_notice(&mut *legacy).await;
+    for (shown, peer, counter) in [(&on_phone, g.f.phone, 1), (&on_app, g.app, 2)] {
+        assert_eq!(shown["any_device"], true);
+        assert_eq!(shown["computer_name"], "Hosted Computer");
+        assert_eq!(shown["computer"], COMPUTER);
+        assert_eq!(shown["device_fingerprint"], peer.fingerprint());
+        assert_eq!(shown["pairing_id"], format!("{INCARNATION}:{counter}"));
+    }
+    let approve = signed(&on_phone, Answer::Approve, &g.f.key);
+    let statement: Value = serde_json::from_str(approve["statement"].as_str().unwrap()).unwrap();
+    assert_eq!(statement["v"], "cortexkit-operator-presence-any-v1");
+    let wrong_key = g
+        .answer_app(signed(&on_app, Answer::Approve, &g.f.key))
+        .await;
+    assert_eq!(wrong_key["code"], BAD_STATEMENT);
+    assert_eq!(wrong_key["detail"]["reason"], "signature");
+    let approval_reply = g.f.answer(approve.clone()).await;
+    assert_eq!(approval_reply, json!({}));
+    assert_any_reply(
+        any_reply(approving).await,
+        PresenceOutcome::Verified,
+        g.f.phone,
+    );
+    let answered = notice(&mut *phone).await;
+    let withdrawn = notice(&mut *app).await;
+    assert_eq!(
+        answered,
+        json!({"request_id":on_phone["request_id"],"ended":"answered"})
+    );
+    assert_eq!(
+        withdrawn,
+        json!({"request_id":on_app["request_id"],"ended":"withdrawn"})
+    );
+    let late = signed(&on_app, Answer::Approve, &g.app_key);
+    let already_answered = g.answer_app(late.clone()).await;
+    assert_eq!(already_answered["code"], ALREADY_ANSWERED);
+    assert_eq!(
+        g.answer_app(unsigned(&on_app)).await["code"],
+        ALREADY_ANSWERED
+    );
+    assert_eq!(g.f.answer(approve.clone()).await, json!({}));
+    no_presence_notice(&mut *legacy).await;
+
+    let mut declining = g.start(42, CancellationToken::new());
+    let phone_decline = any_notice(&mut declining, &mut *phone).await;
+    let app_decline = any_notice(&mut declining, &mut *app).await;
+    let decline = unsigned(&app_decline);
+    let decline_reply = g.answer_app(decline.clone()).await;
+    assert_eq!(decline_reply, json!({}));
+    assert_eq!(g.answer_app(decline.clone()).await, json!({}));
+    assert_any_reply(any_reply(declining).await, PresenceOutcome::Declined, g.app);
+    let phone_declined = notice(&mut *phone).await;
+    let app_declined = notice(&mut *app).await;
+    assert_eq!(
+        phone_declined,
+        json!({"request_id":phone_decline["request_id"],"ended":"withdrawn"})
+    );
+    assert_eq!(
+        app_declined,
+        json!({"request_id":app_decline["request_id"],"ended":"answered"})
+    );
+
+    let cancel = CancellationToken::new();
+    let mut cancelling = g.start(43, cancel.clone());
+    let phone_before_cancel = any_notice(&mut cancelling, &mut *phone).await;
+    let app_before_cancel = any_notice(&mut cancelling, &mut *app).await;
+    drop(phone);
+    let mut phone = g.watch(g.f.phone, true).await;
+    let replayed = any_notice(&mut cancelling, &mut *phone).await;
+    assert_eq!(replayed, phone_before_cancel);
+    no_presence_notice(&mut *phone).await;
+    cancel.cancel();
+    let daemon_cancelled = any_reply(cancelling).await.reply;
+    assert_eq!(daemon_cancelled, unavailable("withdrawn"));
+    let phone_cancelled = notice(&mut *phone).await;
+    let app_cancelled = notice(&mut *app).await;
+    for end in [&phone_cancelled, &app_cancelled] {
+        assert_eq!(
+            *end,
+            json!({"request_id":replayed["request_id"],"ended":"withdrawn"})
+        );
+    }
+
+    let mut expiring = g.start(44, CancellationToken::new());
+    let phone_before_expiry = any_notice(&mut expiring, &mut *phone).await;
+    let app_before_expiry = any_notice(&mut expiring, &mut *app).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(
+        EXPIRES - fed_core::time::now_ms() + 100,
+    ))
+    .await;
+    let phone_expired = notice(&mut *phone).await;
+    let app_expired = notice(&mut *app).await;
+    tokio::time::resume();
+    let daemon_expired = any_reply(expiring).await.reply;
+    assert_eq!(daemon_expired, unavailable("timed_out"));
+    for end in [&phone_expired, &app_expired] {
+        assert_eq!(
+            *end,
+            json!({"request_id":phone_before_expiry["request_id"],"ended":"expired"})
+        );
+    }
+    let expired = g.f.answer(unsigned(&phone_before_expiry)).await;
+    assert_eq!(expired["code"], EXPIRED);
+
+    let mut targeted = g.f.req(45);
+    targeted.device = g.app.fingerprint();
+    let target_task = g.f.start(targeted, CancellationToken::new());
+    let targeted = notice(&mut *app).await;
+    let mut group_task = g.start(46, CancellationToken::new());
+    let group_phone = any_notice(&mut group_task, &mut *phone).await;
+    let group_app = any_notice(&mut group_task, &mut *app).await;
+    let mut wrong_target = targeted.clone();
+    wrong_target["any_device"] = true.into();
+    let mut wrong_group = group_app.clone();
+    wrong_group["any_device"] = false.into();
+    let wrong_target = signed(&wrong_target, Answer::Approve, &g.app_key);
+    let wrong_group = signed(&wrong_group, Answer::Approve, &g.app_key);
+    let target_refusal = g.answer_app(wrong_target.clone()).await;
+    let group_refusal = g.answer_app(wrong_group.clone()).await;
+    for refusal in [&target_refusal, &group_refusal] {
+        assert_eq!(refusal["code"], BAD_STATEMENT);
+        assert_eq!(refusal["detail"]["reason"], "value");
+    }
+    assert_eq!(
+        g.answer_app(signed(&targeted, Answer::Approve, &g.app_key))
+            .await,
+        json!({})
+    );
+    assert_eq!(reply(target_task).await.outcome, PresenceOutcome::Verified);
+    assert_eq!(notice(&mut *app).await["ended"], "answered");
+    assert_eq!(
+        g.answer_app(signed(&group_app, Answer::Approve, &g.app_key))
+            .await,
+        json!({})
+    );
+    assert_eq!(
+        any_reply(group_task).await.reply.outcome,
+        PresenceOutcome::Verified
+    );
+    assert_eq!(notice(&mut *app).await["ended"], "answered");
+    assert_eq!(notice(&mut *phone).await["ended"], "withdrawn");
+
+    use crate::approval_public_key::fixture as rsa;
+    g.vouch(rsa::SPKI);
+    let mut rsa_task = g.start(47, CancellationToken::new());
+    let rsa_phone = any_notice(&mut rsa_task, &mut *phone).await;
+    let rsa_app = any_notice(&mut rsa_task, &mut *app).await;
+    let statement = statement_from_notice(&rsa_app, Answer::Approve);
+    let rsa_answer = json!({"request_id": rsa_app["request_id"], "statement": statement,
+        "signature": STANDARD.encode(rsa::sign(statement.as_bytes(), false))});
+    let rsa_reply = g.answer_app(rsa_answer.clone()).await;
+    assert_eq!(rsa_reply, json!({}));
+    assert_any_reply(any_reply(rsa_task).await, PresenceOutcome::Verified, g.app);
+    let rsa_phone_end = notice(&mut *phone).await;
+    let rsa_app_end = notice(&mut *app).await;
+    assert_eq!(rsa_phone_end["ended"], "withdrawn");
+    assert_eq!(rsa_app_end["ended"], "answered");
+
+    let vectors = json!({
+        "version": "presence-any-v1",
+        "phone_public_key_sec1_hex": hex::encode(g.f.key.verifying_key().to_encoded_point(false).as_bytes()),
+        "desktop_public_key_sec1_hex": hex::encode(g.app_key.verifying_key().to_encoded_point(false).as_bytes()),
+        "desktop_rsa_public_key_spki_hex": hex::encode(rsa::SPKI),
+        "opt_in_and_approve": {"phone_watch": {"params": {"any_device": true}, "notices": [on_phone, answered]},
+            "desktop_watch": {"params": {"any_device": true}, "notices": [on_app, withdrawn]},
+            "legacy_phone_watch": {"params": {}, "notices": []},
+            "approve": {"request": {"method": ANSWER, "params": approve}, "reply": approval_reply},
+            "late_approve": {"request": {"method": ANSWER, "params": late}, "error": already_answered}},
+        "decline": {"phone_notices": [phone_decline, phone_declined], "desktop_notices": [app_decline, app_declined],
+            "answer": {"request": {"method": ANSWER, "params": decline}, "reply": decline_reply}},
+        "cancel_and_reconnect": {"phone_notices": [phone_before_cancel, phone_cancelled],
+            "desktop_notices": [app_before_cancel, app_cancelled], "replayed": [replayed]},
+        "expiry": {"phone_notices": [phone_before_expiry, phone_expired], "desktop_notices": [app_before_expiry, app_expired],
+            "late_error": expired},
+        "purpose_mismatch": {"targeted": {"notice": targeted, "params": wrong_target, "error": target_refusal},
+            "group": {"phone_notice": group_phone, "desktop_notice": group_app, "params": wrong_group, "error": group_refusal}},
+        "rsa_approve": {"phone_notices": [rsa_phone, rsa_phone_end], "desktop_notices": [rsa_app, rsa_app_end],
+            "answer": {"request": {"method": ANSWER, "params": rsa_answer}, "reply": rsa_reply}}
+    });
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&vectors).unwrap());
+    if let Some(output) = std::env::var_os("PRESENCE_ANY_VECTOR_OUTPUT") {
+        let output = PathBuf::from(output);
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("cases.json"), &bytes).unwrap();
+    } else {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/presence-any-v1/cases.json");
+        assert_eq!(std::fs::read(path).unwrap(), bytes.as_bytes());
     }
 }
 
@@ -417,7 +871,7 @@ async fn presence_poisoned_state_refuses_answers_requests_and_watches() {
         unavailable("internal")
     );
     assert!(matches!(
-        f.registry.watch(f.phone, Some(1)).await,
+        f.registry.watch_opts(f.phone, Some(1), false).await,
         Err("fed_target_unavailable")
     ));
 

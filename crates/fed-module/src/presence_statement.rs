@@ -3,7 +3,6 @@
 use crate::approval_public_key::ApprovalKey;
 use crate::consent_statement::{is_canonical, string_members};
 
-const VERSION: &str = "cortexkit-operator-presence-v1";
 const MEMBERS: [&str; 8] = [
     "answer",
     "computer",
@@ -57,7 +56,23 @@ impl Check {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    Device,
+    AnyDevice,
+}
+
+impl Purpose {
+    fn version(self) -> &'static str {
+        match self {
+            Self::Device => "cortexkit-operator-presence-v1",
+            Self::AnyDevice => "cortexkit-operator-presence-any-v1",
+        }
+    }
+}
+
 pub(crate) struct Binding<'a> {
+    pub purpose: Purpose,
     pub computer: &'a str,
     pub device_fingerprint: &'a str,
     pub expires_at_ms: u64,
@@ -76,7 +91,7 @@ impl Binding<'_> {
             self.pairing_id,
             self.request_id,
             self.summary_sha256,
-            VERSION,
+            self.purpose.version(),
         ]
     }
 
