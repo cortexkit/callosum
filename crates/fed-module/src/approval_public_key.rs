@@ -10,14 +10,18 @@ pub(crate) const RSA_SPKI_LEN: usize = 294;
 pub(crate) const RSA_SIGNATURE_LEN: usize = 256;
 const RSA_ENCRYPTION: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
 
+/// A parsed public key for a device's approval signatures.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ApprovalKey {
+pub struct ApprovalKey(Key);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Key {
     P256([u8; 65]),
     Rsa2048(Box<Rsa2048>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Rsa2048 {
+struct Rsa2048 {
     spki: [u8; RSA_SPKI_LEN],
     pkcs1_offset: usize,
 }
@@ -70,27 +74,30 @@ impl Rsa2048 {
 impl ApprovalKey {
     pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
         match bytes.len() {
-            65 => uncompressed_p256_key(bytes).map(Self::P256),
-            RSA_SPKI_LEN => Rsa2048::parse(bytes).map(Box::new).map(Self::Rsa2048),
+            65 => uncompressed_p256_key(bytes).map(Key::P256).map(Self),
+            RSA_SPKI_LEN => Rsa2048::parse(bytes)
+                .map(Box::new)
+                .map(Key::Rsa2048)
+                .map(Self),
             _ => None,
         }
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8] {
-        match self {
-            Self::P256(key) => key,
-            Self::Rsa2048(key) => &key.spki,
+        match &self.0 {
+            Key::P256(key) => key,
+            Key::Rsa2048(key) => &key.spki,
         }
     }
 
     pub(crate) fn is_rsa(&self) -> bool {
-        matches!(self, Self::Rsa2048(_))
+        matches!(&self.0, Key::Rsa2048(_))
     }
 
     pub(crate) fn verify(&self, statement: &[u8], signature: Option<&[u8]>) -> bool {
-        match self {
-            Self::P256(key) => p256_signature_verifies(key, statement, signature),
-            Self::Rsa2048(key) => signature.is_some_and(|signature| {
+        match &self.0 {
+            Key::P256(key) => p256_signature_verifies(key, statement, signature),
+            Key::Rsa2048(key) => signature.is_some_and(|signature| {
                 signature.len() == RSA_SIGNATURE_LEN
                     && UnparsedPublicKey::new(
                         &RSA_PKCS1_2048_8192_SHA256,
@@ -118,7 +125,8 @@ pub(crate) fn p256_signature_verifies(
     statement: &[u8],
     signature: Option<&[u8]>,
 ) -> bool {
-    let Some(signature) = signature else {
+    // Two P-256 scalars can each need one sign byte in a DER INTEGER.
+    let Some(signature) = signature.filter(|signature| signature.len() <= 72) else {
         return false;
     };
     let Ok(key) = VerifyingKey::from_sec1_bytes(key) else {
@@ -258,7 +266,10 @@ mod tests {
             ("trailing bytes after SPKI", trailing_outer),
         ] {
             assert!(
-                matches!(ApprovalKey::parse(&good), Some(ApprovalKey::Rsa2048(_))),
+                matches!(
+                    ApprovalKey::parse(&good),
+                    Some(ApprovalKey(Key::Rsa2048(_)))
+                ),
                 "control for {case}"
             );
             assert!(ApprovalKey::parse(&input).is_none(), "accepted {case}");

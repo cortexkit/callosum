@@ -4627,7 +4627,7 @@ mod tests {
     mod config_consent_control {
         use super::*;
         use fed_module::config_consent::{ConsentHandler, ModuleService, ServiceError};
-        use fed_module::consent_statement::{CurrentPhone, PhoneDirectory};
+        use fed_module::consent_statement::{ApprovalKey as Key, CurrentPhone, PhoneDirectory};
         use subc_protocol::consent::{
             ConsentDecision, ConsentRequest, ConsentResponse, CONSENT_V1,
         };
@@ -4639,7 +4639,7 @@ mod tests {
                 panic!("a declined answer does not need phone verification")
             }
 
-            fn consent_key(&self, _: fed_core::identity::PublicKey, _: &str) -> Option<[u8; 65]> {
+            fn approval_key(&self, _: fed_core::identity::PublicKey, _: &str) -> Option<Key> {
                 panic!("a declined answer does not need a signature key")
             }
 

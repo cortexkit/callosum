@@ -48,8 +48,9 @@ impl PhoneDirectory for Directory {
         })
     }
 
-    fn consent_key(&self, peer: PublicKey, pairing_id: &str) -> Option<[u8; 65]> {
-        (self.key && peer == phone() && pairing_id == PAIRING).then(registered_key)
+    fn approval_key(&self, peer: PublicKey, pairing_id: &str) -> Option<ApprovalKey> {
+        (self.key && peer == phone() && pairing_id == PAIRING)
+            .then(|| ApprovalKey::parse(&registered_key()).unwrap())
     }
 
     fn any_current_key(&self) -> bool {
@@ -550,6 +551,573 @@ async fn a_refused_filing_means_no_phone_can_be_asked() {
         ),
         "{reply:?}"
     );
+}
+
+const DESKTOP_INCARNATION: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+const DESKTOP_PAIRING: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1";
+const SAMPLE_CORRELATION: &str = "000102030405060708090a0b0c0d0e0f";
+
+fn desktop() -> PublicKey {
+    PublicKey::from_hex(&"03".repeat(32)).unwrap()
+}
+
+struct DesktopConsent {
+    root: std::path::PathBuf,
+    store: Arc<FedStore>,
+}
+
+impl DesktopConsent {
+    fn new() -> Self {
+        use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
+
+        let root = std::env::temp_dir().join(format!("config-consent-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("store.db");
+        let descriptor = StorageDescriptor {
+            module_id: "callosum".into(),
+            storage_namespace: "default".into(),
+            isolation: Isolation::Module,
+            backend: StorageBackend::Sqlite {
+                path: path.to_str().unwrap().into(),
+            },
+        };
+        drop(FedStore::open(&descriptor).unwrap());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute(
+            "UPDATE fed_identity SET incarnation = ?1 WHERE id = 0",
+            [DESKTOP_INCARNATION],
+        )
+        .unwrap();
+        for (peer, class) in [(desktop(), "app"), (Self::confirmer(), "computer")] {
+            db.execute(
+                "INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch,
+                                     device_class, ceremony_counter)
+                 VALUES (?1, 'local_verified', 1, '0', ?2, 1)",
+                [peer.to_hex().as_str(), class],
+            )
+            .unwrap();
+        }
+        db.execute(
+            "INSERT INTO remote_pair_permissions (peer_pubkey_hex, pairing_generation, phone, app)
+             VALUES (?1, 1, 0, 1)",
+            [Self::confirmer().to_hex()],
+        )
+        .unwrap();
+        Self {
+            root,
+            store: Arc::new(FedStore::open(&descriptor).unwrap()),
+        }
+    }
+
+    fn confirmer() -> PublicKey {
+        PublicKey::from_hex(&"04".repeat(32)).unwrap()
+    }
+
+    fn vouch(&self, bytes: &[u8]) {
+        let key = ApprovalKey::parse(bytes).unwrap();
+        assert!(matches!(
+            self.store
+                .approval_key_vouch(
+                    Self::confirmer(),
+                    1,
+                    [1; 16],
+                    *desktop().as_bytes(),
+                    Some(&key),
+                    || true,
+                )
+                .unwrap(),
+            Some(fed_core::approval_key::Outcome::Stored { .. })
+        ));
+    }
+
+    fn remove(&self) {
+        assert_eq!(
+            self.store.consent_key_remove(desktop(), 1).unwrap(),
+            Some(true)
+        );
+    }
+
+    fn change_roster(&self, class: &str, counter: i64) {
+        // Leave the old key row behind so the verifier must reject it even if
+        // the key is still in the store after a class or pairing change.
+        rusqlite::Connection::open(self.root.join("store.db"))
+            .unwrap()
+            .execute(
+                "UPDATE roster SET device_class = ?1, ceremony_counter = ?2 WHERE peer_pubkey_hex = ?3",
+                rusqlite::params![class, counter, desktop().to_hex()],
+            )
+            .unwrap();
+    }
+
+    fn directory(&self) -> StoreDirectory {
+        StoreDirectory::new(Arc::clone(&self.store))
+    }
+}
+
+impl Drop for DesktopConsent {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn desktop_request() -> ConsentRequest {
+    let mut plan = request().plan;
+    // Unknown sections intentionally used by other fixtures make a card
+    // decline-only. These samples need a card that can be approved.
+    plan.changeset.policy_changes.clear();
+    ConsentRequest::new(plan).unwrap()
+}
+
+fn desktop_card(request: &ConsentRequest) -> CardBinding {
+    CardBinding {
+        elicitation_id: "el_1".into(),
+        round: 0,
+        plan_digest: request.plan_digest.as_str().into(),
+        base_revision: request.base_revision.to_string(),
+        filed_at_ms: NOW_MS,
+        expires_at_ms: NOW_MS + BUDGET.as_millis() as u64,
+    }
+}
+
+fn desktop_statement(card: &CardBinding) -> Vec<u8> {
+    serde_jcs::to_vec(&Statement {
+        v: STATEMENT_VERSION.into(),
+        computer: COMPUTER_HEX.into(),
+        device_fingerprint: desktop().fingerprint(),
+        pairing_id: DESKTOP_PAIRING.into(),
+        elicitation_id: card.elicitation_id.clone(),
+        round: card.round.to_string(),
+        plan_digest: card.plan_digest.clone(),
+        base_revision: card.base_revision.clone(),
+        decision: "approved".into(),
+        issued_at_ms: (NOW_MS + 2_000).to_string(),
+    })
+    .unwrap()
+}
+
+fn sample_card(card: &CardBinding, filing: Value) -> Value {
+    assert!(filing["config_plan"].get("other_sections").is_none());
+    json!({
+        "consent_request_params": filing,
+        "elicitation_id": card.elicitation_id,
+        "round": card.round,
+        "plan_digest": card.plan_digest,
+        "base_revision": card.base_revision,
+        "filed_at_ms": card.filed_at_ms,
+        "expires_at_ms": card.expires_at_ms,
+    })
+}
+
+fn answering_device(class: &str, registered_key: Option<(&str, &[u8])>) -> Value {
+    json!({
+        "static_key_hex": desktop().to_hex(),
+        "device_fingerprint": desktop().fingerprint(),
+        "pairing_id": DESKTOP_PAIRING,
+        "class": class,
+        "registered_key": registered_key.map(|(form, bytes)| json!({
+            "form": form,
+            "public_key_b64url": URL_SAFE_NO_PAD.encode(bytes),
+        })),
+    })
+}
+
+fn signed_p256(statement: &[u8], key: &SigningKey) -> Vec<u8> {
+    let signature: p256::ecdsa::Signature = key.sign(statement);
+    signature.to_der().as_bytes().to_vec()
+}
+
+fn verify_desktop(
+    directory: &StoreDirectory,
+    card: &CardBinding,
+    statement: &[u8],
+    signature: &[u8],
+) -> Result<(), Check> {
+    verify(
+        statement,
+        Some(signature),
+        crate::consent_statement::APPROVE_OPTION,
+        COMPUTER_HEX,
+        card,
+        directory,
+    )
+}
+
+#[test]
+fn desktop_consent_rejects_non_approving_device_class() {
+    let fixture = DesktopConsent::new();
+    fixture.vouch(&registered_key());
+    fixture.change_roster("computer", 1);
+    let card = desktop_card(&request());
+    let statement = desktop_statement(&card);
+    let signature = signed_p256(&statement, &signing_key());
+    let directory = fixture.directory();
+    assert_eq!(
+        verify_desktop(&directory, &card, &statement, &signature),
+        Err(Check::Device)
+    );
+    assert!(!directory.any_current_key());
+}
+
+#[test]
+fn desktop_consent_rejects_an_old_pairing_even_with_a_key() {
+    let fixture = DesktopConsent::new();
+    fixture.vouch(&registered_key());
+    fixture.change_roster("app", 2);
+    let card = desktop_card(&request());
+    let statement = desktop_statement(&card);
+    let signature = signed_p256(&statement, &signing_key());
+    let directory = fixture.directory();
+    assert_eq!(
+        verify_desktop(&directory, &card, &statement, &signature),
+        Err(Check::Device)
+    );
+    assert!(!directory.any_current_key());
+}
+
+#[derive(Clone, Copy)]
+enum DesktopCase {
+    P256,
+    Rsa,
+    Removed,
+    WrongSigner,
+    RsaOnPhone,
+}
+
+fn desktop_case(case: DesktopCase) -> Value {
+    use crate::approval_public_key::fixture as rsa;
+    use crate::consent_statement::APPROVE_OPTION;
+
+    let fixture = DesktopConsent::new();
+    let request = desktop_request();
+    let card = desktop_card(&request);
+    let statement = desktop_statement(&card);
+    let p256 = registered_key();
+    let (name, class, key_format, key_bytes, expected) = match case {
+        DesktopCase::P256 => ("desktop_p256", "app", "p256_sec1", &p256[..], Ok(())),
+        DesktopCase::Rsa => ("desktop_rsa2048", "app", "rsa2048_spki", rsa::SPKI, Ok(())),
+        DesktopCase::Removed => (
+            "desktop_key_removed",
+            "app",
+            "p256_sec1",
+            &p256[..],
+            Err(Check::Key),
+        ),
+        DesktopCase::WrongSigner => (
+            "desktop_wrong_signer",
+            "app",
+            "p256_sec1",
+            &p256[..],
+            Err(Check::Signature),
+        ),
+        DesktopCase::RsaOnPhone => (
+            "phone_rsa2048",
+            "phone",
+            "rsa2048_spki",
+            rsa::SPKI,
+            Err(Check::Key),
+        ),
+    };
+    fixture.vouch(key_bytes);
+    if matches!(case, DesktopCase::Removed) {
+        fixture.remove();
+    }
+    if matches!(case, DesktopCase::RsaOnPhone) {
+        fixture.change_roster("phone", 1);
+    }
+    let signature = match case {
+        DesktopCase::Rsa | DesktopCase::RsaOnPhone => rsa::sign(&statement, false).to_vec(),
+        DesktopCase::WrongSigner => {
+            let other = SigningKey::from_slice(&[0x5b; 32]).unwrap();
+            signed_p256(&statement, &other)
+        }
+        _ => signed_p256(&statement, &signing_key()),
+    };
+    let directory = fixture.directory();
+    let verdict = verify_desktop(&directory, &card, &statement, &signature);
+    assert_eq!(verdict, expected, "{name}");
+    if matches!(case, DesktopCase::RsaOnPhone) {
+        assert!(
+            !directory.any_current_key(),
+            "RSA on a phone cannot answer a card"
+        );
+    }
+    let filed_card = verdict.is_ok().then(|| {
+        let filing = filing_params(
+            &request,
+            SAMPLE_CORRELATION,
+            card.expires_at_ms - card.filed_at_ms,
+        )
+        .expect("the synthetic settings request fits the card");
+        sample_card(&card, filing)
+    });
+    let (verdict, check, reason_code) = match verdict {
+        Ok(()) => ("accepted", None, None),
+        Err(check) => ("refused", Some(check.name()), Some(check.report_code())),
+    };
+    json!({
+        "name": name,
+        "card": filed_card,
+        "answering_device": answering_device(class, (!matches!(case, DesktopCase::Removed)).then_some((key_format, key_bytes))),
+        "chosen_option": APPROVE_OPTION,
+        "statement_b64url": URL_SAFE_NO_PAD.encode(statement),
+        "signature_b64url": URL_SAFE_NO_PAD.encode(signature),
+        "verdict": verdict,
+        "check": check,
+        "reason_code": reason_code,
+    })
+}
+
+#[test]
+fn desktop_consent_accepts_p256() {
+    desktop_case(DesktopCase::P256);
+}
+
+#[test]
+fn desktop_consent_accepts_rsa2048() {
+    desktop_case(DesktopCase::Rsa);
+}
+
+#[test]
+fn desktop_consent_refuses_a_removed_key() {
+    desktop_case(DesktopCase::Removed);
+}
+
+#[test]
+fn desktop_consent_refuses_another_devices_signature() {
+    desktop_case(DesktopCase::WrongSigner);
+}
+
+#[test]
+fn desktop_consent_never_accepts_rsa_on_a_phone() {
+    desktop_case(DesktopCase::RsaOnPhone);
+}
+
+async fn desktop_filing(with_key: bool) -> Value {
+    use crate::approval_public_key::fixture as rsa;
+    use crate::consent_statement::APPROVE_OPTION;
+
+    let fixture = DesktopConsent::new();
+    if with_key {
+        fixture.vouch(rsa::SPKI);
+    }
+    let request = desktop_request();
+    let card = desktop_card(&request);
+    let statement = desktop_statement(&card);
+    let signed = (
+        URL_SAFE_NO_PAD.encode(&statement),
+        URL_SAFE_NO_PAD.encode(rsa::sign(&statement, false)),
+    );
+    let submission = signed.clone();
+    let cingulate = FakeCingulate::new(move |method, _, _| match method {
+        "consent.request" => filed(),
+        "consent.await" => Reply::Now(Ok(answered(1, APPROVE_OPTION, Some(signed.clone())))),
+        other => panic!("unexpected {other}"),
+    });
+    let handler = ConsentHandler::new(
+        cingulate.clone(),
+        Arc::new(fixture.directory()),
+        PublicKey::from_hex(COMPUTER_HEX).unwrap(),
+    )
+    .with_clock(now);
+    let reply = handler
+        .handle(request.clone(), BUDGET, CancellationToken::new())
+        .await;
+    let (filed_card, outcome) = if with_key {
+        assert_eq!(cingulate.methods(), ["consent.request", "consent.await"]);
+        assert_eq!(reply, approved(&request));
+        let mut filing = cingulate.params("consent.request").pop().unwrap();
+        let correlation = filing["binding"]["correlation"].as_str().unwrap();
+        assert_eq!(hex::decode(correlation).unwrap().len(), 16);
+        filing["binding"]["correlation"] = json!(SAMPLE_CORRELATION);
+        (Some(sample_card(&card, filing)), "approved")
+    } else {
+        assert!(cingulate.methods().is_empty());
+        let ConsentReply::Error { code, .. } = reply else {
+            panic!("expected an error, got {reply:?}");
+        };
+        assert_eq!(code, SURFACE_UNAVAILABLE);
+        (None, code)
+    };
+    json!({
+        "name": if with_key { "desktop_key_only" } else { "no_device_key" },
+        "phone_key_registered": false,
+        "desktop_key_registered": with_key,
+        "card": filed_card,
+        "answering_device": with_key.then(|| answering_device("app", Some(("rsa2048_spki", rsa::SPKI)))),
+        "submitted_answer": with_key.then(|| answered(1, APPROVE_OPTION, Some(submission))),
+        "outcome": outcome,
+    })
+}
+
+#[tokio::test]
+async fn desktop_consent_files_without_a_phone_key() {
+    desktop_filing(true).await;
+}
+
+#[tokio::test]
+async fn desktop_consent_does_not_file_without_any_key() {
+    desktop_filing(false).await;
+}
+
+#[tokio::test]
+async fn desktop_consent_rejects_bad_rsa_signature_lengths() {
+    use crate::approval_public_key::fixture as rsa;
+    use crate::consent_statement::APPROVE_OPTION;
+
+    let fixture = DesktopConsent::new();
+    fixture.vouch(rsa::SPKI);
+    let card = desktop_card(&request());
+    let statement = desktop_statement(&card);
+    let signature = rsa::sign(&statement, false);
+    let handler = ConsentHandler::new(
+        FakeCingulate::new(|method, _, _| panic!("unexpected {method}")),
+        Arc::new(fixture.directory()),
+        PublicKey::from_hex(COMPUTER_HEX).unwrap(),
+    );
+    for bad in [
+        &signature[..signature.len() - 1],
+        &[signature.as_slice(), &[0]].concat(),
+    ] {
+        let record = answered(
+            1,
+            APPROVE_OPTION,
+            Some((
+                URL_SAFE_NO_PAD.encode(&statement),
+                URL_SAFE_NO_PAD.encode(bad),
+            )),
+        );
+        assert_eq!(
+            handler.check_answer(&record, &card).await,
+            Err(Check::Signature)
+        );
+    }
+}
+
+#[tokio::test]
+async fn desktop_consent_vectors_match_production() {
+    use sha2::Digest;
+
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/config-consent-v7.0");
+    let cases = [
+        DesktopCase::P256,
+        DesktopCase::Rsa,
+        DesktopCase::Removed,
+        DesktopCase::WrongSigner,
+        DesktopCase::RsaOnPhone,
+    ]
+    .map(desktop_case);
+    let statements = json!({
+        "version": "7.0",
+        "statement_version": STATEMENT_VERSION,
+        "computer": COMPUTER_HEX,
+        "cases": cases,
+    });
+    let filings = json!({
+        "version": "7.0",
+        "cases": [desktop_filing(true).await, desktop_filing(false).await],
+    });
+    let output = std::env::var_os("CONFIG_CONSENT_VECTOR_OUTPUT_DIR").map(std::path::PathBuf::from);
+    if let Some(output) = &output {
+        std::fs::create_dir_all(output).unwrap();
+    }
+    let readme = std::fs::read(dir.join("README.md")).unwrap();
+    let mut sums = format!("{:x}  README.md\n", sha2::Sha256::digest(readme));
+    for (name, value) in [("filings.json", filings), ("statements.json", statements)] {
+        let generated = format!("{}\n", serde_json::to_string_pretty(&value).unwrap());
+        sums.push_str(&format!(
+            "{:x}  {name}\n",
+            sha2::Sha256::digest(generated.as_bytes())
+        ));
+        if let Some(output) = &output {
+            std::fs::write(output.join(name), generated).unwrap();
+        } else {
+            assert_eq!(
+                std::fs::read_to_string(dir.join(name)).unwrap(),
+                generated,
+                "{name}"
+            );
+        }
+    }
+    if let Some(output) = &output {
+        std::fs::write(output.join("SHA256SUMS"), sums).unwrap();
+    } else {
+        assert_eq!(
+            std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap(),
+            sums
+        );
+    }
+}
+
+#[test]
+fn desktop_consent_v71_p256_forms_match_production() {
+    use p256::ecdsa::Signature;
+    use sha2::Digest;
+
+    let published = vector("config-consent-v7.0/statements.json");
+    let mut case = published["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|case| case["name"] == "desktop_p256")
+        .unwrap()
+        .clone();
+    let decode = |field: &Value| URL_SAFE_NO_PAD.decode(field.as_str().unwrap()).unwrap();
+    let statement = decode(&case["statement_b64url"]);
+    let high_der = decode(&case["signature_b64url"]);
+    let low = Signature::from_der(&high_der)
+        .unwrap()
+        .normalize_s()
+        .expect("the published v7.0 P-256 signature has high S");
+    assert!(low.normalize_s().is_none());
+    let low_der = low.to_der();
+
+    let fixture = DesktopConsent::new();
+    fixture.vouch(&decode(
+        &case["answering_device"]["registered_key"]["public_key_b64url"],
+    ));
+    let card = desktop_card(&desktop_request());
+    let directory = fixture.directory();
+    for (form, signature) in [
+        ("high S", high_der.as_slice()),
+        ("low S", low_der.as_bytes()),
+    ] {
+        assert_eq!(
+            verify_desktop(&directory, &card, &statement, signature),
+            Ok(()),
+            "{form}"
+        );
+    }
+
+    case["name"] = json!("desktop_p256_low_s");
+    case["signature_b64url"] = json!(URL_SAFE_NO_PAD.encode(low_der.as_bytes()));
+    let document = json!({
+        "version": "7.1",
+        "statement_version": STATEMENT_VERSION,
+        "computer": COMPUTER_HEX,
+        "cases": [case],
+    });
+    let generated = format!("{}\n", serde_json::to_string_pretty(&document).unwrap());
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/config-consent-v7.1");
+    let sums = format!(
+        "{:x}  README.md\n{:x}  statements.json\n",
+        sha2::Sha256::digest(std::fs::read(dir.join("README.md")).unwrap()),
+        sha2::Sha256::digest(generated.as_bytes()),
+    );
+    if let Some(output) = std::env::var_os("CONFIG_CONSENT_VECTOR_OUTPUT_DIR") {
+        let output = std::path::PathBuf::from(output);
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("statements.json"), generated).unwrap();
+        std::fs::write(output.join("SHA256SUMS"), sums).unwrap();
+    } else {
+        assert_eq!(
+            std::fs::read_to_string(dir.join("statements.json")).unwrap(),
+            generated
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap(),
+            sums
+        );
+    }
 }
 
 #[tokio::test]

@@ -451,8 +451,12 @@ fn registration_is_per_pairing_and_reports_what_changed() {
         Some(30)
     );
     assert_eq!(
-        store.consent_key(phone, &pairing).unwrap(),
-        Some(crate::approval_public_key::ApprovalKey::P256(key(2)))
+        store
+            .consent_key(phone, &pairing)
+            .unwrap()
+            .unwrap()
+            .as_bytes(),
+        key(2)
     );
     assert_eq!(store.consent_key(phone, "other:1").unwrap(), None);
     assert_eq!(

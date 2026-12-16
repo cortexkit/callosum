@@ -1,0 +1,85 @@
+{
+  "cases": [
+    {
+      "answering_device": {
+        "class": "app",
+        "device_fingerprint": "648aa5c579fb30f38af744d97d6ec840",
+        "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+        "registered_key": {
+          "form": "rsa2048_spki",
+          "public_key_b64url": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqZbyxTbhvfI9R_cRstzwb0HVZZIzBdvTdrC79oDMLY-3qPaLVuVLiYJtQ1KcxbdAZTG5bwjWFuJdCTCe62LV_Ynwmi-A4uc8ZQgv3ERyHL9325YEY3AWkTjgbP-QTbTw5v-uWsG4KZeA56MicL5yPmYIMLbJGRKqXu_ao2M7nwt9m17LjkmqqRCP0bRwrGppBoH8VpyIZN7HC9fKe616BIggk91wGr1LS3_G8FFQJY0-jPFRtzP_EoUtK_2asSLX53T88XXLkh-e31XM6hCFV4Bb5cB4bdxyPkwwPdJyU6Qv_TN9YmBbuSqyy7GaihPcQHCbH33ALGYYp9BRxC2I5wIDAQAB"
+        },
+        "static_key_hex": "0303030303030303030303030303030303030303030303030303030303030303"
+      },
+      "card": {
+        "base_revision": "7",
+        "consent_request_params": {
+          "binding": {
+            "base_revision": "7",
+            "correlation": "000102030405060708090a0b0c0d0e0f",
+            "input_vector": {
+              "inputs": {
+                "subc.jsonc": {
+                  "state": "absent"
+                }
+              }
+            },
+            "plan_digest": "sha256:8850ff1f01b65603624c1572a3638125f287239d8a80c79e8266ffb727362d67"
+          },
+          "config_plan": {
+            "apply": {
+              "modules": [],
+              "operation": "change",
+              "review": null,
+              "rollback_to": null
+            },
+            "base_revision": "7",
+            "changes": [
+              {
+                "apply": "live",
+                "module_id": "example-module",
+                "new": true,
+                "new_source": "project",
+                "old": false,
+                "old_source": "default",
+                "path": "/settings/enabled",
+                "project_id": "example-project"
+              }
+            ],
+            "plan_digest": "sha256:8850ff1f01b65603624c1572a3638125f287239d8a80c79e8266ffb727362d67"
+          },
+          "expires_in_ms": 300000,
+          "kind": "config_plan"
+        },
+        "elicitation_id": "el_1",
+        "expires_at_ms": 1763100300000,
+        "filed_at_ms": 1763100000000,
+        "plan_digest": "sha256:8850ff1f01b65603624c1572a3638125f287239d8a80c79e8266ffb727362d67",
+        "round": 0
+      },
+      "desktop_key_registered": true,
+      "name": "desktop_key_only",
+      "outcome": "approved",
+      "phone_key_registered": false,
+      "submitted_answer": {
+        "answer_seq": 1,
+        "answered_choice_id": "approve",
+        "elicitation_id": "el_1",
+        "kind": "config_plan",
+        "signature_b64url": "R2x2lblg9U_ydAIWX29RLIPTIs0lcPWpGEQFIqX7C8bODzatQU_7EXZ9wWZyzRhAKzzOchr5ob59cgyli6MA7UYVHFMuq_6452gcJSeHAJBDdXnmBFPNnE5VNd3duFPhVwxGHmPcYFQ9V7tR_r3nkHakuSTVvu915l_eNXiFxkTaGn29k468iKlOZopK1EQWZNTua_9ffg2_aMtiMeKu4vOID64DUywYcllqqXgiKz6WgUMnJb2MYecJ9WefnCbZ9R27Yg4PNWPlcSCqP_ahGeoDo4zYGgW47UL1PdCeg6OryY-r5WMPlbmAvcUKEwc07kgNb0yvdXJBcTPubL6eug",
+        "state": "answered",
+        "statement": "eyJiYXNlX3JldmlzaW9uIjoiNyIsImNvbXB1dGVyIjoiMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMSIsImRlY2lzaW9uIjoiYXBwcm92ZWQiLCJkZXZpY2VfZmluZ2VycHJpbnQiOiI2NDhhYTVjNTc5ZmIzMGYzOGFmNzQ0ZDk3ZDZlYzg0MCIsImVsaWNpdGF0aW9uX2lkIjoiZWxfMSIsImlzc3VlZF9hdF9tcyI6IjE3NjMxMDAwMDIwMDAiLCJwYWlyaW5nX2lkIjoiMGYxZTJkM2MtNGI1YS02OTc4LTg3OTYtYTViNGMzZDJlMWYwOjEiLCJwbGFuX2RpZ2VzdCI6InNoYTI1Njo4ODUwZmYxZjAxYjY1NjAzNjI0YzE1NzJhMzYzODEyNWYyODcyMzlkOGE4MGM3OWU4MjY2ZmZiNzI3MzYyZDY3Iiwicm91bmQiOiIwIiwidiI6ImNrLWNvbmZpZy1jb25zZW50L3YzIn0"
+      }
+    },
+    {
+      "answering_device": null,
+      "card": null,
+      "desktop_key_registered": false,
+      "name": "no_device_key",
+      "outcome": "approval_surface_unavailable",
+      "phone_key_registered": false,
+      "submitted_answer": null
+    }
+  ],
+  "version": "7.0"
+}

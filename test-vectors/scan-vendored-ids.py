@@ -1823,6 +1823,41 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated config-consent-v6.1 vectors)",
         "source_path": "crates/fed-module/src/consent_key_tests.rs",
     },
+    "test-vectors/config-consent-v7.0/README.md": {
+        "sha256": "ff67d18dba03f10fdfcbca00157bbd3b58e4335648d0b207e55e88dd6cbf59c9",
+        "source_repo": "callosum (production-generated config-consent-v7.0 vectors)",
+        "source_path": "test-vectors/config-consent-v7.0/README.md",
+    },
+    "test-vectors/config-consent-v7.0/SHA256SUMS": {
+        "sha256": "7a835e85226942144f80623b7ef5fca00cc6834c10a427a52510c877824f391f",
+        "source_repo": "callosum (production-generated config-consent-v7.0 vectors)",
+        "source_path": "crates/fed-module/src/config_consent_tests.rs",
+    },
+    "test-vectors/config-consent-v7.0/filings.json": {
+        "sha256": "a3522e8f1dfe5be4715e64d651d5e60a5b1a86614d14baa7bd768ab81cc5a3c1",
+        "source_repo": "callosum (production-generated config-consent-v7.0 vectors)",
+        "source_path": "crates/fed-module/src/config_consent_tests.rs",
+    },
+    "test-vectors/config-consent-v7.0/statements.json": {
+        "sha256": "8a1c13405e912c16efbe550c8d04599ed3871f0f4a59ecc077992a9f9e53bdd1",
+        "source_repo": "callosum (production-generated config-consent-v7.0 vectors)",
+        "source_path": "crates/fed-module/src/config_consent_tests.rs",
+    },
+    "test-vectors/config-consent-v7.1/README.md": {
+        "sha256": "4a50f8b2e8c149d052d85d257a144632cfddf28a80b7cfa4749b5434cc553649",
+        "source_repo": "callosum (production-generated config-consent-v7.1 vectors)",
+        "source_path": "test-vectors/config-consent-v7.1/README.md",
+    },
+    "test-vectors/config-consent-v7.1/SHA256SUMS": {
+        "sha256": "1fc9d82d759b193bbe1ac84f36507118e6abef94f2a1f0bed23d892e1be6aefb",
+        "source_repo": "callosum (production-generated config-consent-v7.1 vectors)",
+        "source_path": "crates/fed-module/src/config_consent_tests.rs",
+    },
+    "test-vectors/config-consent-v7.1/statements.json": {
+        "sha256": "011ae3952e00dabef59b342851202ee9c6ed794d5480186384c0b8a2e1958c97",
+        "source_repo": "callosum (production-generated config-consent-v7.1 vectors)",
+        "source_path": "crates/fed-module/src/config_consent_tests.rs",
+    },
     "test-vectors/computers-read-v1/README.md": {
         "sha256": "4042a914a09b6251f6fbb5e7094a6a7c3092e65036a7dc0acaed2f4e32d3095b",
         "source_repo": "callosum (production-generated computers-read-v1 vectors)",
