@@ -65,7 +65,11 @@ fn check_request(
     value: &Value,
     operation: &str,
 ) -> Result<(), HandlerOutcome> {
-    authorize(caller)?;
+    if operation == REMOTE_PROVIDERS_READ_OPERATION {
+        authorize_read(caller)?;
+    } else {
+        authorize_watch(caller)?;
+    }
     if value["method"] != operation
         || !value["params"]
             .as_object()
@@ -79,7 +83,25 @@ fn check_request(
     Ok(())
 }
 
-pub fn authorize(caller: Option<&Principal>) -> Result<(), HandlerOutcome> {
+/// Modules allowed to read the remote-provider inventory on demand. The
+/// Spending Tracker (astrocyte) reads the list on demand with a short cache;
+/// it does not watch, so it needs no watch access.
+const READ_CALLERS: &[&str] = &["prefrontal", "astrocyte"];
+
+pub fn authorize_read(caller: Option<&Principal>) -> Result<(), HandlerOutcome> {
+    // Only the daemon-stamped local reserved principals count; request JSON
+    // cannot grant access. Refuse before parsing params or looking up runtime state.
+    if !matches!(caller, Some(Principal::Reserved { module_id }) if READ_CALLERS.contains(&module_id.as_str()))
+    {
+        return Err(error(
+            "fed_not_authorized",
+            "remote providers require reserved:prefrontal or reserved:astrocyte",
+        ));
+    }
+    Ok(())
+}
+
+pub fn authorize_watch(caller: Option<&Principal>) -> Result<(), HandlerOutcome> {
     // Only the daemon-stamped local reserved principal counts; request JSON
     // cannot grant access. Refuse before parsing params or looking up runtime state.
     if !matches!(caller, Some(Principal::Reserved { module_id }) if module_id == "prefrontal") {

@@ -2734,17 +2734,21 @@ it.
 | `callosum.push_submit` | `reserved:prefrontal` | Never federated |
 | `callosum.paired_devices_read` | reserved:claustrum or reserved:ckbus; returns caller-scoped paired devices, account tombstones and this computer's serving static public key in `self` | Never federated |
 | `callosum.paired_devices_watch` | reserved:claustrum or reserved:ckbus; watches the same caller-scoped pairing inventory | Never federated |
-| `callosum.remote_providers_read` | `reserved:prefrontal`; local reserved principal only, returns verified computers and registered re-exports | Never federated |
+| `callosum.remote_providers_read` | reserved:prefrontal or reserved:astrocyte; local reserved principals only, returns verified computers and registered re-exports | Never federated |
 | `callosum.remote_providers_watch` | `reserved:prefrontal`; local reserved principal only, watches the same remote-provider inventory | Never federated |
 
 `callosum.remote_providers_read {}` is a query for prefrontal's remote tool
-targets. `callosum.remote_providers_watch {}` has `delivery: "watch"`: it sends
+targets, also served to the Spending Tracker (`reserved:astrocyte`), which reads
+the list on demand with a short cache and does not watch.
+`callosum.remote_providers_watch {}` has `delivery: "watch"`: it sends
 one full snapshot on open, then changed snapshots at most once per second.
 Changes coalesce, and unsubscribe, drain and shutdown end it as they end
 `devices_watch`. Callosum re-reads the inventory when one of its inputs reports
 a change, and at least every 30 seconds for changes made by another process. Both
 require empty object params and refuse other principals with
-`fed_not_authorized` before looking up inventory state.
+`fed_not_authorized` before looking up inventory state: the read accepts
+`reserved:prefrontal` or `reserved:astrocyte`, while the watch accepts
+`reserved:prefrontal` only.
 
 ```json
 {"version":"1","computers":[{"fingerprint":"11111111111111111111111111111111","box_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","name":"Fixture desktop","reachable":false,"modules":["aft","occipital"]}]}

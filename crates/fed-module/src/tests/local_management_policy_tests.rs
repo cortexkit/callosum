@@ -193,7 +193,10 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
             "callosum.paired_devices_watch",
             "reserved:claustrum or reserved:ckbus",
         ),
-        ("callosum.remote_providers_read", "reserved:prefrontal"),
+        (
+            "callosum.remote_providers_read",
+            "reserved:prefrontal or reserved:astrocyte",
+        ),
         ("callosum.remote_providers_watch", "reserved:prefrontal"),
     ];
     let source = include_str!("../main.rs");

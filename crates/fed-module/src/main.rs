@@ -2156,8 +2156,8 @@ impl ModuleHandler for FedModuleHandler {
                     }
                 }
             }
-            REMOTE_PROVIDERS_READ_OPERATION | REMOTE_PROVIDERS_WATCH_OPERATION => {
-                if let Err(refusal) = remote_providers::authorize(caller.as_ref()) {
+            REMOTE_PROVIDERS_READ_OPERATION => {
+                if let Err(refusal) = remote_providers::authorize_read(caller.as_ref()) {
                     finish!(operation.clone(), refusal);
                 }
                 let runtime = self
@@ -2166,22 +2166,26 @@ impl ModuleHandler for FedModuleHandler {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .clone();
-                if request.method == REMOTE_PROVIDERS_WATCH_OPERATION {
-                    remote_providers::handle_watch_value(
-                        runtime.as_ref(),
-                        caller.as_ref(),
-                        &request.value,
-                        &ctx,
-                    )
+                remote_providers::handle_value(runtime.as_ref(), caller.as_ref(), &request.value)
                     .await
-                } else {
-                    remote_providers::handle_value(
-                        runtime.as_ref(),
-                        caller.as_ref(),
-                        &request.value,
-                    )
-                    .await
+            }
+            REMOTE_PROVIDERS_WATCH_OPERATION => {
+                if let Err(refusal) = remote_providers::authorize_watch(caller.as_ref()) {
+                    finish!(operation.clone(), refusal);
                 }
+                let runtime = self
+                    .state
+                    .peer_keys
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                remote_providers::handle_watch_value(
+                    runtime.as_ref(),
+                    caller.as_ref(),
+                    &request.value,
+                    &ctx,
+                )
+                .await
             }
             PAIRED_DEVICES_WATCH_OPERATION => {
                 let keypair = self

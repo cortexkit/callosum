@@ -81,12 +81,35 @@ fn remote_providers_revision_tracks_changes_to_the_away_timestamp() {
 }
 
 #[tokio::test]
-async fn remote_providers_refuses_non_prefrontal_before_params_or_runtime() {
+async fn remote_providers_refuses_unauthorized_callers_before_params_or_runtime() {
     for operation in [
         REMOTE_PROVIDERS_READ_OPERATION,
         REMOTE_PROVIDERS_WATCH_OPERATION,
     ] {
         assert!(crate::forwarder::NEVER_FEDERATE_MANAGEMENT_OPERATIONS.contains(&operation));
+    }
+    // The read serves prefrontal and the on-demand Tracker (astrocyte); the
+    // watch serves prefrontal only. Every other caller is refused before params
+    // are parsed or runtime state is read.
+    for principal in [
+        None,
+        Some(Principal::Direct),
+        Some(caller("prefrontal-core")),
+        Some(caller("claustrum")),
+        Some(caller("ckbus")),
+        Some(caller("occipital")),
+    ] {
+        let malformed =
+            json!({"method": REMOTE_PROVIDERS_READ_OPERATION, "params": {"unexpected":true}});
+        assert_eq!(
+            refusal(handle_value(None, principal.as_ref(), &malformed).await),
+            json!({"code":"fed_not_authorized", "message":"remote providers require reserved:prefrontal or reserved:astrocyte"})
+        );
+        let well_formed = request(REMOTE_PROVIDERS_READ_OPERATION);
+        assert_eq!(
+            refusal(handle_value(None, principal.as_ref(), &well_formed).await)["code"],
+            "fed_not_authorized"
+        );
     }
     for principal in [
         None,
@@ -94,31 +117,37 @@ async fn remote_providers_refuses_non_prefrontal_before_params_or_runtime() {
         Some(caller("prefrontal-core")),
         Some(caller("claustrum")),
         Some(caller("ckbus")),
+        Some(caller("occipital")),
+        Some(caller("astrocyte")),
     ] {
-        for operation in [
-            REMOTE_PROVIDERS_READ_OPERATION,
-            REMOTE_PROVIDERS_WATCH_OPERATION,
-        ] {
-            let malformed = json!({"method": operation, "params": {"unexpected":true}});
-            let outcome = if operation == REMOTE_PROVIDERS_READ_OPERATION {
-                handle_value(None, principal.as_ref(), &malformed).await
-            } else {
-                serve_watch(
-                    None,
-                    principal.as_ref(),
-                    &malformed,
-                    |_| async { panic!("refused caller emitted") },
-                    std::future::pending(),
-                    Duration::ZERO,
-                    crate::devices_watch::SIGNALLED_BACKSTOP,
-                )
-                .await
-            };
-            assert_eq!(
-                refusal(outcome),
-                json!({"code":"fed_not_authorized", "message":"remote providers require reserved:prefrontal"})
-            );
-        }
+        let malformed =
+            json!({"method": REMOTE_PROVIDERS_WATCH_OPERATION, "params": {"unexpected":true}});
+        let outcome = serve_watch(
+            None,
+            principal.as_ref(),
+            &malformed,
+            |_| async { panic!("refused caller emitted") },
+            std::future::pending(),
+            Duration::ZERO,
+            crate::devices_watch::SIGNALLED_BACKSTOP,
+        )
+        .await;
+        assert_eq!(
+            refusal(outcome),
+            json!({"code":"fed_not_authorized", "message":"remote providers require reserved:prefrontal"})
+        );
+        let well_formed = request(REMOTE_PROVIDERS_WATCH_OPERATION);
+        let outcome = serve_watch(
+            None,
+            principal.as_ref(),
+            &well_formed,
+            |_| async { panic!("refused caller emitted") },
+            std::future::pending(),
+            Duration::ZERO,
+            crate::devices_watch::SIGNALLED_BACKSTOP,
+        )
+        .await;
+        assert_eq!(refusal(outcome)["code"], "fed_not_authorized");
     }
     let prefrontal = caller("prefrontal");
     assert_eq!(
@@ -142,6 +171,47 @@ async fn remote_providers_refuses_non_prefrontal_before_params_or_runtime() {
             .await
         )["code"],
         "fed_bad_request"
+    );
+}
+
+#[tokio::test]
+async fn remote_providers_read_admits_astrocyte_for_on_demand_inventory() {
+    let astrocyte = caller("astrocyte");
+    let read = request(REMOTE_PROVIDERS_READ_OPERATION);
+    assert!(check_request(Some(&astrocyte), &read, REMOTE_PROVIDERS_READ_OPERATION).is_ok());
+    // Authorization passes, so a well-formed read reaches the runtime lookup
+    // (which reports not-ready here) instead of being refused as unauthorized.
+    assert_eq!(
+        refusal(handle_value(None, Some(&astrocyte), &read).await)["code"],
+        "fed_not_ready"
+    );
+    assert_eq!(
+        refusal(
+            handle_value(
+                None,
+                Some(&astrocyte),
+                &json!({"method":REMOTE_PROVIDERS_READ_OPERATION,"params":{"extra":1}})
+            )
+            .await
+        )["code"],
+        "fed_bad_request"
+    );
+    // The Tracker reads on demand with a short cache; it does not watch.
+    let watch = request(REMOTE_PROVIDERS_WATCH_OPERATION);
+    assert!(check_request(Some(&astrocyte), &watch, REMOTE_PROVIDERS_WATCH_OPERATION).is_err());
+    let outcome = serve_watch(
+        None,
+        Some(&astrocyte),
+        &watch,
+        |_| async { panic!("refused caller emitted") },
+        std::future::pending(),
+        Duration::ZERO,
+        crate::devices_watch::SIGNALLED_BACKSTOP,
+    )
+    .await;
+    assert_eq!(
+        refusal(outcome),
+        json!({"code":"fed_not_authorized", "message":"remote providers require reserved:prefrontal"})
     );
 }
 
@@ -247,12 +317,12 @@ async fn remote_providers_vectors() {
     if let Some(root) = std::env::var_os("CK_REGENERATE_REMOTE_PROVIDERS_VECTORS") {
         let root = std::path::PathBuf::from(root);
         std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("cases-v1.2.json"), generated).unwrap();
+        std::fs::write(root.join("cases-v1.3.json"), generated).unwrap();
     } else {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../test-vectors/remote-providers-v1");
         assert_eq!(
-            std::fs::read_to_string(root.join("cases-v1.2.json")).unwrap(),
+            std::fs::read_to_string(root.join("cases-v1.3.json")).unwrap(),
             generated
         );
     }
