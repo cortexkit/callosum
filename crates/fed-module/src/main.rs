@@ -507,7 +507,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                 },
                 ManagementOperation {
                     name: REMOTE_PROVIDERS_READ_OPERATION.to_string(),
-                    description: Some("Returns verified computers and their registered re-exports to prefrontal; local only.".to_string()),
+                    description: Some("Returns verified computers and their registered re-exports to prefrontal and the Spending Tracker; local only.".to_string()),
                     kind: ManagementOperationKind::Query,
                 },
                 ManagementOperation {
