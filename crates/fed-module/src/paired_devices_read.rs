@@ -69,9 +69,10 @@ impl PairedApprovalKey {
 }
 
 fn approval_key_form(key: &ApprovalKey) -> &'static str {
-    match key {
-        ApprovalKey::P256(_) => "p256_sec1",
-        ApprovalKey::Rsa2048(_) => "rsa2048_spki",
+    if key.is_rsa() {
+        "rsa2048_spki"
+    } else {
+        "p256_sec1"
     }
 }
 
