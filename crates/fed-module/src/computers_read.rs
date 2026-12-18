@@ -44,11 +44,12 @@ pub async fn handle_value(
 ) -> HandlerOutcome {
     match caller {
         Some(Principal::Direct) => (),
-        Some(Principal::Reserved { module_id }) if module_id == "cingulate" => (),
+        Some(Principal::Reserved { module_id })
+            if module_id == "cingulate" || module_id == "cerebellum" => (),
         _ => {
             return error(
                 "fed_not_authorized",
-                "callosum.computers_read requires reserved:cingulate or a direct caller",
+                "callosum.computers_read requires reserved:cingulate, reserved:cerebellum or a direct caller",
             )
         }
     }
