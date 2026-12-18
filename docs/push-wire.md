@@ -2533,7 +2533,8 @@ receives `fed_operator_app_only`.
   the old fingerprint. Success is the registered status below.
 - `callosum.local_approval_key_status {}` returns `{"registered":false}` or
   `{"registered":true,"fingerprint":"<64 lowercase hex>","registered_at_ms":<Unix ms>}`.
-  The fingerprint is SHA-256 of the decoded key bytes. No prompt runs.
+  The fingerprint is SHA-256 of the decoded key bytes. Use that fingerprint as
+  `local_key_fingerprint` when signing a local settings answer. No prompt runs.
 - `callosum.local_approval_key_remove {}` returns `{"removed":true}` if it deleted
   the key and recorded its removal, or `{"removed":false}` if it was absent.
   No prompt runs.
@@ -2851,11 +2852,13 @@ this field. Production samples are in `test-vectors/desktop-approver-v2.2/`.
 
 For `consent/v1`, Connected Devices can file a `config_plan` card when a phone
 has a key registered with release-build proof (fed-wire.md §3.6.1), or a paired
-Desktop has a confirmed key. The key must be for the current pairing. If no
-device has such a key, Connected Devices returns `approval_surface_unavailable`
-to the daemon without filing a card.
+Desktop has a confirmed key. The key must be for the current pairing. This
+computer's own registered Desktop key also counts if Approvals (`cingulate`)
+advertises `config-plan-local/v1` in its live catalog. If none of these keys
+can answer, Connected Devices returns `approval_surface_unavailable` to the
+daemon without filing a card.
 
-For a config-plan approval the answering device signs JCS canonical JSON with
+For a paired config-plan approval the answering device signs JCS canonical JSON with
 exactly these ten string members: `v: "ck-config-consent/v3"`, `computer`,
 `device_fingerprint`, `pairing_id`, `elicitation_id`, `plan_digest`,
 `base_revision`, `decision`, `issued_at_ms` and `round`. The three identity values come
@@ -2874,6 +2877,28 @@ the DER ECDSA signature for P-256 or the raw, exactly 256-byte
 RSASSA-PKCS1-v1_5 signature for RSA-2048, both over the unchanged statement
 bytes with SHA-256. Phone and paired Desktop vectors are in
 `test-vectors/config-consent-v3/` and `test-vectors/config-consent-v7.0/`.
+
+This computer's trusted local Desktop signs JCS canonical JSON with exactly
+these nine string members: `v: "ck-config-consent-local/v1"`, `computer`,
+`local_key_fingerprint`, `elicitation_id`, `round`, `plan_digest`,
+`base_revision`, `decision` and `issued_at_ms`. `computer` is this computer's
+64-lowercase-hex static public key, and `local_key_fingerprint` is the
+64-lowercase-hex SHA-256 of the exact registered bytes (65-byte uncompressed
+P-256 SEC1 or 294-byte RSA-2048 SPKI DER). It is the fingerprint returned by
+`callosum.local_approval_key_status`. There is no pairing ID or paired device
+fingerprint in a local statement. Connected Devices checks the fingerprint and
+signature against the key currently in the local slot, with the same card,
+round, clock skew and signature checks as for a paired statement. Replacing
+or removing the local key makes an approval signed with the old key unusable.
+The two versions are not interchangeable. In both versions an approval needs
+`decision: "approved"` and the `approve` choice; a decline never authorizes
+the change. On requester records, Approvals identifies a local answer with
+`answered_surface: "operator_app"` and no `answered_device`. A paired answer
+has `answered_device` and no `answered_surface`. For an approval, Connected
+Devices checks that the route matches the signed version and that a paired
+answer's device equals its signed `device_fingerprint`. A mismatch is reported
+as an unverified approval. See `test-vectors/config-consent-vectors-v8.0/` for
+examples.
 
 Connected Devices advertises `presence-request/v1`. The daemon sends it a
 `presence.request` to verify the person on the device that opened the route.

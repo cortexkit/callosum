@@ -2,8 +2,8 @@
 //! callosum runs on it before it tells the daemon a person approved.
 //!
 //! The daemon's `consent/v1` reply carries only `approved` or `declined`, so
-//! callosum alone vouches that the approval came from a paired production phone
-//! or paired Desktop after a fresh user-presence check. Cingulate carries the
+//! callosum alone verifies the approval key of a paired production phone,
+//! paired Desktop, or this computer's trusted local Desktop. Cingulate carries the
 //! device's statement bytes and signature unchanged and checks neither.
 //!
 //! The statement is RFC 8785 (JCS) canonical JSON with exactly these members,
@@ -17,8 +17,10 @@
 //!  "plan_digest":"sha256:<64 hex>","round":"0","v":"ck-config-consent/v3"}
 //! ```
 //!
-//! The key registered for the device's current pairing determines the signature:
-//! DER ECDSA P-256 or, for a paired Desktop only, 256-byte RSA-2048 PKCS#1 v1.5.
+//! A local answer instead uses `ck-config-consent-local/v1` and replaces
+//! `device_fingerprint` and `pairing_id` with `local_key_fingerprint`.
+//! The key in the answering device's current pairing or local slot determines
+//! the signature: DER ECDSA P-256 or, for Desktop, 256-byte RSA-2048 PKCS#1 v1.5.
 //! Both sign those exact bytes with SHA-256.
 
 use std::collections::BTreeMap;
@@ -31,6 +33,7 @@ pub use crate::approval_public_key::{key_fingerprint, uncompressed_p256_key, App
 
 /// The statement's `v` member.
 pub const STATEMENT_VERSION: &str = "ck-config-consent/v3";
+pub const LOCAL_STATEMENT_VERSION: &str = "ck-config-consent-local/v1";
 
 /// Clock skew allowed between the approving device and this computer on each side of the
 /// card's lifetime.
@@ -56,11 +59,9 @@ pub struct Statement {
     pub issued_at_ms: String,
 }
 
-const MEMBERS: [&str; 10] = [
+const COMMON_MEMBERS: [&str; 8] = [
     "v",
     "computer",
-    "device_fingerprint",
-    "pairing_id",
     "elicitation_id",
     "round",
     "plan_digest",
@@ -68,6 +69,12 @@ const MEMBERS: [&str; 10] = [
     "decision",
     "issued_at_ms",
 ];
+
+/// Answering route reported by Approvals on the requester record.
+pub enum AnsweringSurface {
+    Paired(String),
+    LocalDesktop,
+}
 
 /// One verification step, in the order they run. The first that fails is
 /// the reason an approval is refused.
@@ -82,10 +89,10 @@ pub enum Check {
     Binding,
     /// The signed round equals the answered card's reopen count.
     Round,
-    /// `device_fingerprint` names a currently paired, verified phone or app
-    /// and `pairing_id` is its current pairing.
+    /// The answering route matches the statement, and a paired answer names
+    /// a currently paired, verified phone or app and its current pairing.
     Device,
-    /// A supported approval key is registered for the device's current pairing.
+    /// The current paired or local approval key is missing or does not match.
     Key,
     /// The signature verifies under that key.
     Signature,
@@ -115,7 +122,7 @@ impl Check {
     /// accepts only `time`, `plan`, `decision`, `signature` and `key`.
     /// Malformed signed bytes count as a bad signature; a statement for
     /// another computer binds the wrong plan, as a mismatched binding does;
-    /// a phone that isn't currently paired has no usable key.
+    /// an answer from the wrong route has no usable key.
     pub fn report_code(self) -> &'static str {
         match self {
             Self::Parse | Self::Signature => "signature",
@@ -162,9 +169,13 @@ pub trait PhoneDirectory: Send + Sync {
     }
     /// The approval key registered for exactly this pairing of the peer.
     fn approval_key(&self, peer: PublicKey, pairing_id: &str) -> Option<ApprovalKey>;
-    /// Whether any currently paired phone or app has a supported key for its
-    /// current pairing, so a card could be approved at all.
-    fn any_current_key(&self) -> bool;
+    /// The key registered in this computer's local Desktop slot.
+    fn local_approval_key(&self) -> Option<ApprovalKey> {
+        None
+    }
+    /// Whether any current key can answer, including the local slot only when
+    /// the live Approvals registration supports local settings answers.
+    fn any_current_key(&self, local_supported: bool) -> bool;
 }
 
 /// Run every check in order on one answer. `computer_hex` is this computer's
@@ -174,41 +185,39 @@ pub fn verify(
     statement: &[u8],
     signature: Option<&[u8]>,
     chosen_option: &str,
+    answering: Option<AnsweringSurface>,
     computer_hex: &str,
     card: &CardBinding,
     directory: &dyn PhoneDirectory,
 ) -> Result<(), Check> {
-    let (parsed, issued_at_ms) = parse(statement).ok_or(Check::Parse)?;
-    if parsed.computer != computer_hex {
+    let (parsed, issued_at_ms) = parse_members(statement).ok_or(Check::Parse)?;
+    // The strict parser guarantees that the common members and the members
+    // specific to the indicated version exist and are strings.
+    let field = |name: &str| parsed[name].as_str();
+    if field("computer") != computer_hex {
         return Err(Check::Computer);
     }
-    if parsed.elicitation_id != card.elicitation_id
-        || parsed.plan_digest != card.plan_digest
-        || parsed.base_revision != card.base_revision
+    if field("elicitation_id") != card.elicitation_id
+        || field("plan_digest") != card.plan_digest
+        || field("base_revision") != card.base_revision
     {
         return Err(Check::Binding);
     }
-    if decimal_u64(&parsed.round) != Some(card.round) {
+    if decimal_u64(field("round")) != Some(card.round) {
         return Err(Check::Round);
     }
-    let (device, is_phone) =
-        if let Some(phone) = directory.current_phone(&parsed.device_fingerprint) {
-            (phone, true)
-        } else {
-            (
-                directory
-                    .current_app(&parsed.device_fingerprint)
-                    .ok_or(Check::Device)?,
-                false,
-            )
-        };
-    if device.pairing_id != parsed.pairing_id {
-        return Err(Check::Device);
-    }
-    let key = directory
-        .approval_key(device.peer, &device.pairing_id)
-        .filter(|key| !is_phone || !key.is_rsa())
-        .ok_or(Check::Key)?;
+    let key = match (field("v"), answering) {
+        (STATEMENT_VERSION, Some(AnsweringSurface::Paired(fingerprint)))
+            if fingerprint == field("device_fingerprint") =>
+        {
+            paired_key(directory, &fingerprint, field("pairing_id"))?
+        }
+        (LOCAL_STATEMENT_VERSION, Some(AnsweringSurface::LocalDesktop)) => directory
+            .local_approval_key()
+            .filter(|key| key_fingerprint(key.as_bytes()) == field("local_key_fingerprint"))
+            .ok_or(Check::Key)?,
+        _ => return Err(Check::Device),
+    };
     if !key.verify(statement, signature) {
         return Err(Check::Signature);
     }
@@ -217,28 +226,65 @@ pub fn verify(
     if !(earliest..=latest).contains(&issued_at_ms) {
         return Err(Check::Time);
     }
-    if parsed.decision != "approved" || chosen_option != APPROVE_OPTION {
+    if field("decision") != "approved" || chosen_option != APPROVE_OPTION {
         return Err(Check::Decision);
     }
     Ok(())
+}
+
+fn paired_key(
+    directory: &dyn PhoneDirectory,
+    fingerprint: &str,
+    pairing_id: &str,
+) -> Result<ApprovalKey, Check> {
+    let (device, is_phone) = if let Some(phone) = directory.current_phone(fingerprint) {
+        (phone, true)
+    } else {
+        (
+            directory.current_app(fingerprint).ok_or(Check::Device)?,
+            false,
+        )
+    };
+    if device.pairing_id != pairing_id {
+        return Err(Check::Device);
+    }
+    directory
+        .approval_key(device.peer, &device.pairing_id)
+        .filter(|key| !is_phone || !key.is_rsa())
+        .ok_or(Check::Key)
+}
+
+/// Parse a paired-device statement. The verifier also accepts the independently
+/// bound local Desktop version.
+pub fn parse(bytes: &[u8]) -> Option<(Statement, u64)> {
+    let (members, issued_at_ms) = parse_members(bytes)?;
+    let statement = serde_json::from_value(serde_json::to_value(members).ok()?).ok()?;
+    Some((statement, issued_at_ms))
 }
 
 /// The strict parse: a JSON object with exactly the statement's members, each
 /// a string, whose bytes are already its JCS canonical form. Re-serializing
 /// the parsed members and comparing bytes also refuses duplicate members,
 /// whitespace and any other encoding of the same values.
-pub fn parse(bytes: &[u8]) -> Option<(Statement, u64)> {
-    let members = string_members(bytes, &MEMBERS)?;
-    if !is_canonical(bytes, &members) {
+fn parse_members(bytes: &[u8]) -> Option<(BTreeMap<String, String>, u64)> {
+    let members: BTreeMap<String, String> = serde_json::from_slice(bytes).ok()?;
+    let identity: &[&str] = match members.get("v")?.as_str() {
+        STATEMENT_VERSION => &["device_fingerprint", "pairing_id"],
+        LOCAL_STATEMENT_VERSION => &["local_key_fingerprint"],
+        _ => return None,
+    };
+    if members.len() != COMMON_MEMBERS.len() + identity.len()
+        || !COMMON_MEMBERS
+            .iter()
+            .chain(identity)
+            .all(|name| members.contains_key(*name))
+        || !serde_jcs::to_vec(&members).is_ok_and(|canonical| canonical == bytes)
+    {
         return None;
     }
-    let statement: Statement = serde_json::from_value(serde_json::to_value(members).ok()?).ok()?;
-    if statement.v != STATEMENT_VERSION {
-        return None;
-    }
-    let issued_at_ms = decimal_u64(&statement.issued_at_ms)?;
-    decimal_u64(&statement.round)?;
-    Some((statement, issued_at_ms))
+    let issued_at_ms = decimal_u64(&members["issued_at_ms"])?;
+    decimal_u64(&members["round"])?;
+    Some((members, issued_at_ms))
 }
 
 pub(crate) fn string_members(bytes: &[u8], names: &[&str]) -> Option<BTreeMap<String, Value>> {

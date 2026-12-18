@@ -204,7 +204,7 @@ where
     }
 }
 
-fn status(row: Option<&LocalApprovalKey>) -> Value {
+pub(crate) fn status(row: Option<&LocalApprovalKey>) -> Value {
     match row {
         Some(row) => json!({
             "registered": true,

@@ -1,5 +1,5 @@
-//! Serving the daemon's `consent/v1` request: ask a paired production phone or
-//! paired Desktop to approve a settings change through a Cingulate `config_plan` card.
+//! Serving the daemon's `consent/v1` request: ask a phone or Desktop to approve
+//! a settings change through a Cingulate `config_plan` card.
 //!
 //! When the daemon's config gate needs a person to approve a plan and this
 //! computer cannot prompt, the daemon sends callosum a `consent/v1` REQUEST on
@@ -11,7 +11,7 @@
 //!
 //! 1. An inconsistent request (its plan does not hash to its digest, or its
 //!    revision or input vector differ from the plan's) is declined.
-//! 2. With no current phone or paired Desktop holding an eligible approval key, or when
+//! 2. With no answering surface holding an eligible approval key, or when
 //!    Cingulate refuses the filing, the reply is the error
 //!    `approval_surface_unavailable`: the daemon keeps the plan and says no
 //!    device could be asked, instead of counting it as declined.
@@ -40,10 +40,12 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::approval_public_key::{ApprovalKey, RSA_SIGNATURE_LEN};
-use crate::consent_statement::{verify, CardBinding, Check, CurrentPhone, PhoneDirectory};
+use crate::consent_statement::{
+    verify, AnsweringSurface, CardBinding, Check, CurrentPhone, PhoneDirectory,
+};
 use crate::roster::DeviceClass;
 use crate::store::FedStore;
-use crate::subc::LocalManagementCall;
+use crate::subc::{CatalogClient, LocalManagementCall};
 
 /// Whether callosum lists `consent/v1` in its HELLO `control_ops`, which is
 /// what makes the daemon send it settings approvals. A card this handler files
@@ -70,6 +72,7 @@ pub const MAX_OPEN_REQUESTS: usize = 4;
 
 /// The module that holds the cards.
 const CINGULATE: &str = "cingulate";
+const LOCAL_CONFIG_PLAN_CAPABILITY: &str = "config-plan-local/v1";
 
 /// Bound on one filing, report or withdrawal call.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -124,6 +127,11 @@ pub struct ServiceError {
 /// uses [`ManagementService`]; tests script the replies.
 #[async_trait::async_trait]
 pub trait ModuleService: Send + Sync {
+    /// Whether this Approvals registration can route a local Desktop answer.
+    async fn supports_local_config_plan(&self) -> bool {
+        false
+    }
+
     /// Call `method` with `params` and return the reply's `result`.
     async fn call(
         &self,
@@ -140,21 +148,40 @@ pub trait ModuleService: Send + Sync {
 pub struct ManagementService {
     client: Arc<dyn LocalManagementCall>,
     module: &'static str,
+    catalog: Option<CatalogClient>,
 }
 
 impl ManagementService {
     pub fn new(client: Arc<dyn LocalManagementCall>, module: &'static str) -> Self {
-        Self { client, module }
+        Self {
+            client,
+            module,
+            catalog: None,
+        }
     }
 
     /// The Cingulate card service.
-    pub fn cingulate(client: Arc<dyn LocalManagementCall>) -> Self {
-        Self::new(client, CINGULATE)
+    pub fn cingulate(client: Arc<dyn LocalManagementCall>, catalog: CatalogClient) -> Self {
+        Self {
+            catalog: Some(catalog),
+            ..Self::new(client, CINGULATE)
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl ModuleService for ManagementService {
+    async fn supports_local_config_plan(&self) -> bool {
+        match &self.catalog {
+            Some(catalog) => {
+                catalog
+                    .running_module_provides(self.module, LOCAL_CONFIG_PLAN_CAPABILITY)
+                    .await
+            }
+            None => false,
+        }
+    }
+
     async fn call(
         &self,
         method: &str,
@@ -293,14 +320,33 @@ impl ConsentHandler {
         let budget = budget.min(MAX_BUDGET);
         let deadline = started + budget;
         let directory = Arc::clone(&self.directory);
-        let any_key =
-            crate::blocking::run_blocking("consent key check", move || directory.any_current_key())
+        let (paired_key, local_candidate) =
+            crate::blocking::run_blocking("consent key check", move || {
+                let paired_key = directory.any_current_key(false);
+                (
+                    paired_key,
+                    !paired_key && directory.local_approval_key().is_some(),
+                )
+            })
+            .await
+            .unwrap_or_default();
+        // Only a local-only filing needs a live capability read. The key may
+        // have been removed while that read was in flight, so check again.
+        let any_key = paired_key
+            || if local_candidate && self.cingulate.supports_local_config_plan().await {
+                let directory = Arc::clone(&self.directory);
+                crate::blocking::run_blocking("consent key check", move || {
+                    directory.any_current_key(true)
+                })
                 .await
-                .unwrap_or(false);
+                .unwrap_or(false)
+            } else {
+                false
+            };
         if !any_key {
             tracing::info!(target: "consent",
-                "no paired device has an eligible approval key; the request cannot be raised");
-            return ConsentReply::unavailable("no paired device has an eligible approval key");
+                "no available approval surface has an eligible key; the request cannot be raised");
+            return ConsentReply::unavailable("no available approval surface has an eligible key");
         }
         let expires_in_ms = u64::try_from(budget.as_millis())
             .unwrap_or(u64::MAX)
@@ -348,7 +394,7 @@ impl ConsentHandler {
         };
         match settled {
             Settled::Approved if !cancel.is_cancelled() => {
-                tracing::info!(target: "consent", "a paired device approved the settings change");
+                tracing::info!(target: "consent", "an eligible device approved the settings change");
                 ConsentReply::Response(ConsentResponse::new(&request, ConsentDecision::Approved))
             }
             Settled::Declined => ConsentReply::declined(&request),
@@ -484,6 +530,18 @@ impl ConsentHandler {
             .as_str()
             .unwrap_or("")
             .to_string();
+        let answering = match (
+            record.get("answered_surface"),
+            record.get("answered_device"),
+        ) {
+            (Some(surface), None) if surface.as_str() == Some("operator_app") => {
+                Some(AnsweringSurface::LocalDesktop)
+            }
+            (None, Some(device)) => device
+                .as_str()
+                .map(|id| AnsweringSurface::Paired(id.to_owned())),
+            _ => None,
+        };
         let directory = Arc::clone(&self.directory);
         let computer = self.computer_hex.clone();
         let card = card.clone();
@@ -507,6 +565,7 @@ impl ConsentHandler {
                 &statement,
                 signature_len.map(|len| &signature_bytes[..len]),
                 &chosen,
+                answering,
                 &computer,
                 &card,
                 directory.as_ref(),
@@ -1013,7 +1072,20 @@ impl PhoneDirectory for StoreDirectory {
             }
         }
     }
-    fn any_current_key(&self) -> bool {
+    fn local_approval_key(&self) -> Option<ApprovalKey> {
+        match self.store.local_approval_key() {
+            Ok(row) => row.map(|row| row.key),
+            Err(error) => {
+                tracing::warn!(target: "consent", "local approval key read failed: {error}");
+                None
+            }
+        }
+    }
+
+    fn any_current_key(&self, local_supported: bool) -> bool {
+        if local_supported && self.local_approval_key().is_some() {
+            return true;
+        }
         match self.store.consent_key_owners() {
             Ok(owners) => owners.into_iter().any(|(peer, pairing)| {
                 let is_phone =

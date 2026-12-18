@@ -1,0 +1,98 @@
+{
+  "cases": [
+    {
+      "answer": {
+        "answer_seq": 1,
+        "answered_choice_id": "decline",
+        "answered_surface": "operator_app",
+        "elicitation_id": "el_1",
+        "kind": "config_plan",
+        "signature_b64url": "MEUCIQC4ktqjgdsq2sOGRR0SGLarkXs9FrgvZtiX3jFWl1w-ugIgY35o1yOnMHUczPVVlqqsEDPcws14TaSMFHRYKblvqf4",
+        "state": "answered",
+        "statement": "eyJiYXNlX3JldmlzaW9uIjoiNyIsImNvbXB1dGVyIjoiMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMSIsImRlY2lzaW9uIjoiZGVjbGluZWQiLCJlbGljaXRhdGlvbl9pZCI6ImVsXzEiLCJpc3N1ZWRfYXRfbXMiOiIxNzYzMTAwMDAyMDAwIiwibG9jYWxfa2V5X2ZpbmdlcnByaW50IjoiZDEyZmIyYTY5NTNmNzFjYTFkYjJiYjM4NTM3MDllMWFmYTE4MzViODNjMGRkMTEzYjY0ZWVhZGVkZGViNDkxMyIsInBsYW5fZGlnZXN0Ijoic2hhMjU2Ojg4NTBmZjFmMDFiNjU2MDM2MjRjMTU3MmEzNjM4MTI1ZjI4NzIzOWQ4YTgwYzc5ZTgyNjZmZmI3MjczNjJkNjciLCJyb3VuZCI6IjAiLCJ2IjoiY2stY29uZmlnLWNvbnNlbnQtbG9jYWwvdjEifQ"
+      },
+      "card": {
+        "base_revision": "7",
+        "consent_request_params": {
+          "binding": {
+            "base_revision": "7",
+            "correlation": "000102030405060708090a0b0c0d0e0f",
+            "input_vector": {
+              "inputs": {
+                "subc.jsonc": {
+                  "state": "absent"
+                }
+              }
+            },
+            "plan_digest": "sha256:8850ff1f01b65603624c1572a3638125f287239d8a80c79e8266ffb727362d67"
+          },
+          "config_plan": {
+            "apply": {
+              "modules": [],
+              "operation": "change",
+              "review": null,
+              "rollback_to": null
+            },
+            "base_revision": "7",
+            "changes": [
+              {
+                "apply": "live",
+                "module_id": "example-module",
+                "new": true,
+                "new_source": "project",
+                "old": false,
+                "old_source": "default",
+                "path": "/settings/enabled",
+                "project_id": "example-project"
+              }
+            ],
+            "plan_digest": "sha256:8850ff1f01b65603624c1572a3638125f287239d8a80c79e8266ffb727362d67"
+          },
+          "expires_in_ms": 300000,
+          "kind": "config_plan"
+        },
+        "elicitation_id": "el_1",
+        "expires_at_ms": 1763100300000,
+        "filed_at_ms": 1763100000000,
+        "plan_digest": "sha256:8850ff1f01b65603624c1572a3638125f287239d8a80c79e8266ffb727362d67",
+        "round": 0
+      },
+      "cingulate_capabilities_provided": [
+        "consent/v1",
+        "config-plan-local/v1"
+      ],
+      "local_registered_key": {
+        "form": "p256_sec1",
+        "public_key_b64url": "BPaLHeD1zmhhkvS9D9NBY4Y_LonThfi8-4WXlTOlesmwTwIqtrCWyL9CgE2OZ9OLP4iGaYDMkD9o_enS4UPZMmc",
+        "status": {
+          "fingerprint": "d12fb2a6953f71ca1db2bb3853709e1afa1835b83c0dd113b64eeadeddeb4913",
+          "registered": true,
+          "registered_at_ms": 1763100000000
+        }
+      },
+      "name": "local_key_only_with_support",
+      "outcome": "declined",
+      "paired_key_registered": false
+    },
+    {
+      "answer": null,
+      "card": null,
+      "cingulate_capabilities_provided": [
+        "consent/v1"
+      ],
+      "local_registered_key": {
+        "form": "p256_sec1",
+        "public_key_b64url": "BPaLHeD1zmhhkvS9D9NBY4Y_LonThfi8-4WXlTOlesmwTwIqtrCWyL9CgE2OZ9OLP4iGaYDMkD9o_enS4UPZMmc",
+        "status": {
+          "fingerprint": "d12fb2a6953f71ca1db2bb3853709e1afa1835b83c0dd113b64eeadeddeb4913",
+          "registered": true,
+          "registered_at_ms": 1763100000000
+        }
+      },
+      "name": "local_key_only_without_support",
+      "outcome": "approval_surface_unavailable",
+      "paired_key_registered": false
+    }
+  ],
+  "version": "8.0"
+}
