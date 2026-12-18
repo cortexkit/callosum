@@ -40,6 +40,14 @@ pub(crate) struct ApprovalKeyIdentity {
     pub(crate) fleet: ApprovalKeyFleet,
 }
 
+pub(crate) struct PresenceCandidate {
+    pub(crate) peer: PublicKey,
+    pub(crate) pairing_id: String,
+    pub(crate) key_fingerprint: [u8; 32],
+    pub(crate) phone: bool,
+    pub(crate) opted_in: bool,
+}
+
 pub(super) fn local_approval_key_identity(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<Option<ApprovalKeyIdentity>> {
@@ -822,6 +830,88 @@ impl FedStore {
             self.store
                 .with_conn(|conn| read_key(conn, &peer_hex, pairing))?,
         )
+    }
+
+    /// Remember the last watch's choice only for the pairing that opened it.
+    pub(crate) fn presence_set_opt_in(
+        &self,
+        peer: PublicKey,
+        counter: u64,
+        opted_in: bool,
+    ) -> Result<bool, StoreError> {
+        let hex = peer.to_hex();
+        let pairing = pairing_id(self.incarnation(), counter);
+        self.store.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            if eligible_pairing_counter(&tx, &hex, |class| {
+                matches!(class, DeviceClass::Phone | DeviceClass::App)
+            })? != Some(counter)
+            {
+                return Ok(false);
+            }
+            if opted_in {
+                tx.execute(
+                    "INSERT INTO presence_opt_ins (peer_pubkey_hex, pairing_id) VALUES (?1, ?2)
+                     ON CONFLICT(peer_pubkey_hex) DO UPDATE SET pairing_id = excluded.pairing_id
+                     WHERE pairing_id <> excluded.pairing_id",
+                    rusqlite::params![hex, pairing],
+                )?;
+            } else {
+                tx.execute(
+                    "DELETE FROM presence_opt_ins WHERE peer_pubkey_hex = ?1 AND pairing_id = ?2",
+                    rusqlite::params![hex, pairing],
+                )?;
+            }
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
+    /// Read pairing, durable build proof, key and opt-in together. The phone's
+    /// live session must still prove its build separately before using a watch.
+    pub(crate) fn presence_candidates(
+        &self,
+        peer: Option<PublicKey>,
+    ) -> Result<Vec<PresenceCandidate>, StoreError> {
+        let hex = peer.map(|peer| peer.to_hex());
+        self.store.with_conn(|conn| {
+            let snapshot = conn.unchecked_transaction()?;
+            let mut query = snapshot.prepare_cached(
+                "SELECT r.peer_pubkey_hex, r.ceremony_counter, k.public_key,
+                        r.device_class = 'phone', m.pairing_id IS NOT NULL
+                 FROM roster r JOIN consent_keys k
+                   ON k.peer_pubkey_hex = r.peer_pubkey_hex
+                  AND k.pairing_id = (?1 || ':' || r.ceremony_counter)
+                 LEFT JOIN presence_opt_ins m ON m.peer_pubkey_hex = k.peer_pubkey_hex
+                   AND m.pairing_id = k.pairing_id
+                 WHERE (?2 IS NULL OR r.peer_pubkey_hex = ?2)
+                   AND ((r.device_class = 'phone' AND r.build_class = 'production')
+                     OR (r.device_class = 'app' AND k.source = 'vouched'))",
+            )?;
+            let mut rows = query.query(rusqlite::params![self.incarnation(), hex])?;
+            let mut candidates = Vec::new();
+            while let Some(row) = rows.next()? {
+                let hex: String = row.get(0)?;
+                let counter = nonnegative_i64(row.get(1)?, "ceremony_counter")?;
+                if eligible_pairing_counter(&snapshot, &hex, |class| {
+                    matches!(class, DeviceClass::Phone | DeviceClass::App)
+                })? != Some(counter)
+                {
+                    continue;
+                }
+                let peer = PublicKey::from_hex(&hex).map_err(|_| rusqlite::Error::InvalidQuery)?;
+                let key_bytes: Vec<u8> = row.get(2)?;
+                let key = ApprovalKey::parse(&key_bytes).ok_or(rusqlite::Error::InvalidQuery)?;
+                candidates.push(PresenceCandidate {
+                    peer,
+                    pairing_id: pairing_id(self.incarnation(), counter),
+                    key_fingerprint: fingerprint(key.as_bytes()),
+                    phone: row.get(3)?,
+                    opted_in: row.get(4)?,
+                });
+            }
+            Ok(candidates)
+        })
     }
 
     /// Peer pairings with a registered key, for deciding whether a phone or

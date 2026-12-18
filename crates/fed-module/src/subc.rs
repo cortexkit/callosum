@@ -3934,7 +3934,12 @@ impl LocalDispatch for PeerDispatch {
             finish!(self.serve_consent_key_call(&body, framed).await);
         }
         if crate::consent_key::is_approval_operation(module, surface, &name) {
-            if framed || name != crate::presence::ANSWER {
+            if framed
+                || !matches!(
+                    name.as_str(),
+                    crate::presence::ANSWER | crate::presence::REQUEST_STATUS
+                )
+            {
                 finish!(DispatchOutcome::NotExposed);
             }
             let (Some(peer), Some(presence)) = (self.federated_peer, self.inner.presence()) else {
@@ -3943,6 +3948,13 @@ impl LocalDispatch for PeerDispatch {
                     None
                 ));
             };
+            if name == crate::presence::REQUEST_STATUS {
+                finish!(
+                    presence
+                        .serve_request_status(peer, self.pairing_counter, &body)
+                        .await
+                );
+            }
             finish!(
                 presence
                     .serve_answer(peer, self.pairing_counter, &body)

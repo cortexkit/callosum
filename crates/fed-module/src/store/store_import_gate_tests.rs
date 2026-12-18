@@ -9,6 +9,7 @@ fn trust_restore_classifies_every_migrated_table_exactly_once() {
         .iter()
         .any(|spec| spec.name == "approval_key_removals"));
     assert!(EPHEMERAL_TABLES.contains(&"consent_keys"));
+    assert!(EPHEMERAL_TABLES.contains(&"presence_opt_ins"));
     let directory = TestDir::new("trust-table-classification");
     let store = FedStore::open(&trust_store_descriptor(&directory.join("store.db"))).unwrap();
     let actual = store

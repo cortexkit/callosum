@@ -1501,6 +1501,7 @@ async fn consent_key_catalog_keeps_phone_proof_and_omits_registration_for_apps()
             {"name": STATUS_OPERATION, "kind": "query"},
             {"name": REMOVE_OPERATION, "kind": "mutate"},
             {"name": presence::ANSWER, "kind": "query"},
+            {"name": "callosum.presence_request_status", "kind": "query"},
             {"name": "callosum.own_declared_operations_read", "kind": "query"},
         ]))
     );
@@ -1511,6 +1512,7 @@ async fn consent_key_catalog_keeps_phone_proof_and_omits_registration_for_apps()
             {"name": STATUS_OPERATION, "kind": "query"},
             {"name": REMOVE_OPERATION, "kind": "mutate"},
             {"name": presence::ANSWER, "kind": "query"},
+            {"name": "callosum.presence_request_status", "kind": "query"},
             {"name": presence::WATCH, "kind": "query", "delivery": "watch"},
         ]))
     );
@@ -1602,6 +1604,87 @@ async fn presence_any_watch_tolerates_non_opt_in_params_and_keeps_caller_admissi
             if code == "fed_not_exposed"),
             "{class:?}: {:?}",
             frame.header
+        );
+        caller.cleanup();
+    }
+}
+
+#[tokio::test]
+async fn presence_request_status_is_a_direct_approval_device_query() {
+    use base64::Engine;
+    use fed_core::app_attest::{AttestedKey, Environment};
+    use subc_protocol::session::AnyDevicePresenceRequest;
+
+    let mut phone = ConsentPeer::new(Some(DeviceClass::Phone), true).await;
+    let public_key = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(key())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    assert!(phone
+        .harness
+        .store
+        .roster_set_attestation(
+            phone.harness.peer_public,
+            Some(&AttestedKey {
+                public_key,
+                counter: 1,
+                environment: Environment::Production,
+            })
+        )
+        .unwrap());
+    assert_eq!(phone.call(1, register()).await.kind, "response");
+    phone
+        .session
+        .subscriptions
+        .on_subscribe(
+            1,
+            "callosum".into(),
+            presence::WATCH.into(),
+            br#"{"any_device":true}"#.to_vec(),
+        )
+        .await;
+    let open = phone.harness.next_peer_frame(Duration::from_secs(30)).await;
+    assert_eq!(open.header, FedHeader::Open { id: 1 });
+
+    let registry = Arc::clone(phone.dispatch.presence().unwrap());
+    let id = "00000000000000000000000000000034";
+    let req = AnyDevicePresenceRequest::new(
+        id.into(),
+        "Test Computer".into(),
+        "Confirm this action".into(),
+        "example-module".into(),
+        fed_core::time::now_ms() + 30_000,
+    );
+    let cancel = CancellationToken::new();
+    let request_cancel = cancel.clone();
+    let task = tokio::spawn(async move {
+        presence::handle_daemon_request_any(Some(&registry), req, request_cancel).await
+    });
+    let notice = phone.harness.next_peer_frame(Duration::from_secs(30)).await;
+    assert!(matches!(notice.header, FedHeader::Notice { id: 1, .. }));
+    let shown: serde_json::Value = serde_json::from_slice(&notice.body).unwrap();
+    assert_eq!(shown["request_id"], id);
+    let status = serde_json::json!({"method": presence::REQUEST_STATUS, "params": {"request_ref": shown["request_ref"]}});
+    assert_eq!(
+        body(&phone.call(2, status.clone()).await),
+        serde_json::json!({"state":"open"})
+    );
+    cancel.cancel();
+    let ended = phone.harness.next_peer_frame(Duration::from_secs(30)).await;
+    assert!(matches!(ended.header, FedHeader::Notice { id: 1, .. }));
+    assert_eq!(task.await.unwrap().reason.as_deref(), Some("withdrawn"));
+    assert_eq!(
+        body(&phone.call(3, status.clone()).await),
+        serde_json::json!({"state":"ended"})
+    );
+    phone.cleanup();
+
+    for (class, release) in [(DeviceClass::Computer, true), (DeviceClass::Phone, false)] {
+        let mut caller = ConsentPeer::new(Some(class), release).await;
+        assert_eq!(
+            body(&caller.call(1, status.clone()).await)["code"],
+            "fed_not_exposed"
         );
         caller.cleanup();
     }

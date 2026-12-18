@@ -1203,7 +1203,12 @@ before dispatch. All three are admitted
 for a verified roster `phone` whose current session's release-build proof
 verified (§3.6.1; routes carry `build_class: production`). A verified roster
 `app` can call status, remove, and the presence watch and answer (push-wire.md), without
-build proof, but cannot register directly. Other peers, including a simulator, a phone on a
+build proof, but cannot register directly. The presence request status query
+is offered alongside the presence answer. It is served only by the computer
+holding the request, on the approving device's own session, and is never
+forwarded or re-exported. Without a current approval key that matches the
+request's record for that pairing, the query returns `unknown`. Other peers,
+including a simulator, a phone on a
 session without a verified assertion, a computer, and a phone reclassed away from
 `phone`, gets `fed_not_exposed`, exactly as for an unexposed operation, so the
 exception reveals nothing. They are never forwarded to the local daemon: callosum
