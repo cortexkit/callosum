@@ -77,6 +77,7 @@ impl ConsentPeer {
         dispatch.install_presence(PresenceRegistry::new(
             Arc::clone(&harness.store),
             PublicKey::from_hex(&"01".repeat(32)).unwrap(),
+            None,
             move |_| release_build,
         ));
         session.release_build = harness
@@ -1467,6 +1468,7 @@ async fn snapshot_for(class: Option<DeviceClass>, release_build: bool, watches: 
     dispatch.install_presence(PresenceRegistry::new(
         Arc::clone(&harness.store),
         session.shared.keypair.public(),
+        None,
         move |_| release_build,
     ));
     let mut entry = RosterEntry::local(LocalTrust::Verified, 1);

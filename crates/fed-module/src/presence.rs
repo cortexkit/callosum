@@ -1,7 +1,7 @@
 //! Pending phone and app presence requests and their federation operations.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -13,17 +13,18 @@ use sha2::{Digest, Sha256};
 use subc_protocol::session::{
     AnyDevicePresenceRequest, PresenceOutcome, PresenceReply, PresenceRequest,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::approval_public_key::{fingerprint, ApprovalKey, RSA_SIGNATURE_LEN};
-use crate::config_consent::StoreDirectory;
+use crate::config_consent::{reply_result, StoreDirectory};
 use crate::consent_statement::{CurrentPhone, PhoneDirectory};
 use crate::forwarder::DispatchOutcome;
 use crate::lock_poison::lock_or_refuse;
 use crate::presence_statement::{self, Answer, Binding, Check, Purpose};
 use crate::store::{pairing_id, AuditEvent, FedStore, PresenceCandidate};
+use crate::subc::LocalManagementCall;
 use crate::subscription::{ModuleWatch, ModuleWatchEnd, FED_TARGET_UNAVAILABLE};
 
 pub(crate) const WATCH: &str = "callosum.presence_watch";
@@ -31,6 +32,10 @@ pub(crate) const ANSWER: &str = "callosum.presence_answer";
 pub(crate) const REQUEST_STATUS: &str = "callosum.presence_request_status";
 const MAX_PENDING: usize = 8;
 const MAX_HELD: usize = 32;
+const MAX_ALERT_LIFECYCLES: usize = MAX_HELD * 2;
+const ALERT_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+const CONFIRMATION_WAITING: &str = "push.confirmation_waiting";
+const CONFIRMATION_ENDED: &str = "push.confirmation_ended";
 pub(crate) const MAX_REPLAY_NOTICES: usize = MAX_HELD + MAX_PENDING;
 const MAX_ENDED_REFS: usize = 256;
 const ENDED_REF_TTL_MS: u64 = 300_000;
@@ -561,12 +566,87 @@ impl State {
     }
 }
 
+struct ConfirmationAlert {
+    client: Weak<dyn LocalManagementCall>,
+    slot: Arc<OwnedSemaphorePermit>,
+    device: String,
+    request_ref: String,
+    waiting_event_ms: u64,
+}
+
+impl ConfirmationAlert {
+    fn spawn_call(&self, operation: &'static str, params: Value) {
+        let client = self.client.clone();
+        let slot = Arc::clone(&self.slot);
+        let request_ref = self.request_ref.clone();
+        tokio::spawn(async move {
+            // Both calls share the reserved slot, even if they overlap or the
+            // waiting call outlives the hold. A withdrawal never queues behind it.
+            let _slot = slot;
+            let Some(client) = client.upgrade() else {
+                log_alert(operation, &request_ref, "management_unavailable");
+                return;
+            };
+            let body = json!({"method": operation, "params": params})
+                .to_string()
+                .into_bytes();
+            let result = tokio::time::timeout(
+                ALERT_CALL_TIMEOUT,
+                client.call_management_with_error("prefrontal", body, ALERT_CALL_TIMEOUT),
+            )
+            .await;
+            match result {
+                Ok(Ok(reply)) => match reply_result(&reply) {
+                    Ok(result) => log_alert(operation, &request_ref, alert_status(&result)),
+                    Err(error) => log_alert(
+                        operation,
+                        &request_ref,
+                        error.code.as_deref().unwrap_or("unexpected_reply"),
+                    ),
+                },
+                Ok(Err(error)) => log_alert(
+                    operation,
+                    &request_ref,
+                    error.code.as_deref().unwrap_or("call_failed"),
+                ),
+                Err(_) => log_alert(operation, &request_ref, "timed_out"),
+            }
+        });
+    }
+
+    fn end(self) {
+        let event_ms = fed_core::time::now_ms().max(self.waiting_event_ms.saturating_add(1));
+        self.spawn_call(
+            CONFIRMATION_ENDED,
+            json!({"device": self.device, "request_ref": self.request_ref, "event_ms": event_ms}),
+        );
+    }
+}
+
+fn alert_status(reply: &Value) -> &'static str {
+    match reply.get("status").and_then(Value::as_str) {
+        Some("sent") => "sent",
+        Some("retry_scheduled") => "retry_scheduled",
+        Some("withdrawn") => "withdrawn",
+        Some("not_sent") => "not_sent",
+        Some("wire_unavailable") => "wire_unavailable",
+        Some("submit_indeterminate") => "submit_indeterminate",
+        _ => "unexpected_reply",
+    }
+}
+
+fn log_alert(operation: &str, request_ref: &str, outcome: &str) {
+    tracing::info!(target: "presence", operation, request_ref_prefix = %&request_ref[..8], outcome, "confirmation phone alert");
+}
+
 pub struct PresenceRegistry {
     store: Arc<FedStore>,
     directory: StoreDirectory,
     computer: String,
     release_proven: Box<dyn Fn(PublicKey) -> bool + Send + Sync>,
     request_ref_key: [u8; 32],
+    alert_client: Option<Weak<dyn LocalManagementCall>>,
+    alert_slots: Arc<Semaphore>,
     // Keep key lookup and use ordered with removal so a request or answer
     // cannot use a key it read before the removal committed.
     key_gate: Arc<tokio::sync::Mutex<()>>,
@@ -577,6 +657,7 @@ impl PresenceRegistry {
     pub(crate) fn new(
         store: Arc<FedStore>,
         computer: PublicKey,
+        alert_client: Option<Weak<dyn LocalManagementCall>>,
         release_proven: impl Fn(PublicKey) -> bool + Send + Sync + 'static,
     ) -> Arc<Self> {
         static REQUEST_REF_KEY: OnceLock<[u8; 32]> = OnceLock::new();
@@ -586,6 +667,8 @@ impl PresenceRegistry {
             computer: computer.to_hex(),
             release_proven: Box::new(release_proven),
             request_ref_key: *REQUEST_REF_KEY.get_or_init(rand::random),
+            alert_client,
+            alert_slots: Arc::new(Semaphore::new(MAX_ALERT_LIFECYCLES)),
             key_gate: Arc::default(),
             state: Mutex::default(),
         })
@@ -660,23 +743,50 @@ impl PresenceRegistry {
         let Some(deadline) = Instant::now().checked_add(remaining) else {
             return RequestResult::unavailable("bad_request");
         };
-        let (finished, mut end) = oneshot::channel();
+        let (finished, end) = oneshot::channel();
+        let request_ref =
+            (req.purpose() == Purpose::AnyDevice).then(|| self.request_ref(fields.id));
         let pending = Pending {
             summary_sha256: format!(
                 "sha256:{}",
                 hex::encode(Sha256::digest(fields.summary.as_bytes()))
             ),
             request: Arc::clone(&req),
-            request_ref: (req.purpose() == Purpose::AnyDevice).then(|| self.request_ref(fields.id)),
+            request_ref: request_ref.clone(),
             recipients,
             deadline,
             cancel: cancel.clone(),
             finished,
         };
-        if let Err(reason) = self.insert(pending, candidates) {
-            return RequestResult::unavailable(reason);
-        }
+        let unreached_phones = match self.insert(pending, candidates) {
+            Ok(phones) => phones,
+            Err(reason) => return RequestResult::unavailable(reason),
+        };
         drop(key_guard);
+        let alerts: Vec<_> = match (req.as_ref(), request_ref.as_deref()) {
+            (Request::AnyDevice(req), Some(request_ref)) => unreached_phones
+                .into_iter()
+                .filter_map(|peer| {
+                    self.start_confirmation_alert(req, request_ref, || peer.fingerprint())
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let result = self.wait_for_end(&req, cancel, deadline, end).await;
+        for alert in alerts {
+            alert.end();
+        }
+        result
+    }
+
+    async fn wait_for_end(
+        &self,
+        req: &Arc<Request>,
+        cancel: CancellationToken,
+        deadline: Instant,
+        mut end: oneshot::Receiver<RequestResult>,
+    ) -> RequestResult {
+        let id = req.fields().id;
         let terminal = tokio::select! {
             outcome = &mut end => return outcome.unwrap_or_else(|_| RequestResult::unavailable("internal")),
             () = cancel.cancelled() => End::Withdrawn,
@@ -688,14 +798,46 @@ impl PresenceRegistry {
             };
             if state
                 .pending
-                .get(fields.id)
-                .is_some_and(|pending| Arc::ptr_eq(&pending.request, &req))
+                .get(id)
+                .is_some_and(|pending| Arc::ptr_eq(&pending.request, req))
             {
-                state.finish(fields.id, terminal, None);
+                state.finish(id, terminal, None);
             }
         }
         end.await
             .unwrap_or_else(|_| RequestResult::unavailable("internal"))
+    }
+
+    fn start_confirmation_alert(
+        &self,
+        req: &AnyDevicePresenceRequest,
+        request_ref: &str,
+        device: impl FnOnce() -> String,
+    ) -> Option<ConfirmationAlert> {
+        let client = self.alert_client.as_ref()?;
+        let Ok(slot) = Arc::clone(&self.alert_slots).try_acquire_owned() else {
+            log_alert(CONFIRMATION_WAITING, request_ref, "at_capacity");
+            return None;
+        };
+        let alert = ConfirmationAlert {
+            client: client.clone(),
+            slot: Arc::new(slot),
+            device: device(),
+            request_ref: request_ref.to_owned(),
+            waiting_event_ms: fed_core::time::now_ms(),
+        };
+        alert.spawn_call(
+            CONFIRMATION_WAITING,
+            json!({
+                "device": alert.device,
+                "computer": self.computer,
+                "computer_name": req.computer_name,
+                "request_ref": request_ref,
+                "expires_at_ms": req.expires_at_ms,
+                "event_ms": alert.waiting_event_ms,
+            }),
+        );
+        Some(alert)
     }
 
     fn current_device(&self, fingerprint: &str) -> Option<CurrentPhone> {
@@ -752,7 +894,7 @@ impl PresenceRegistry {
         &self,
         mut pending: Pending,
         candidates: Vec<PresenceCandidate>,
-    ) -> Result<(), &'static str> {
+    ) -> Result<Vec<PublicKey>, &'static str> {
         let mut state = lock_or_refuse(&self.state).map_err(|_| "internal")?;
         state.finish_due_holds();
         state.prune_ended();
@@ -770,6 +912,7 @@ impl PresenceRegistry {
         }
         state.forget_closed_watches();
         let purpose = pending.request.purpose();
+        let mut unreached_phones = Vec::new();
         match &pending.recipients {
             Recipients::Device(owner) => {
                 if !state.watched(owner, purpose) {
@@ -806,6 +949,7 @@ impl PresenceRegistry {
                     candidates
                         .into_iter()
                         .map(|candidate| {
+                            let can_alert = candidate.phone && candidate.opted_in;
                             let can_notify = candidate.opted_in
                                 && (!candidate.phone || (self.release_proven)(candidate.peer));
                             let binding = DeviceBinding::from(candidate);
@@ -816,6 +960,9 @@ impl PresenceRegistry {
                                     purpose,
                                     pending.notice_bytes(&self.computer, owner),
                                 );
+                            if can_alert && !reached {
+                                unreached_phones.push(owner.peer);
+                            }
                             Recipient {
                                 binding,
                                 reached,
@@ -827,7 +974,7 @@ impl PresenceRegistry {
             }
         }
         state.pending.insert(id, pending);
-        Ok(())
+        Ok(unreached_phones)
     }
 
     async fn audit(&self, req: &Request, result: &RequestResult, started: Instant) {

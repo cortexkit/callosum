@@ -3,11 +3,14 @@ use super::*;
 impl RendezvousRuntime {
     pub(super) fn install_presence(&self) {
         let active_peers = Arc::downgrade(&self.peers);
+        // The shared consumer calls as Connected Devices itself, not as a paired peer.
+        let client: Arc<dyn crate::subc::LocalManagementCall> = self.shared.dispatch.clone();
         self.shared
             .dispatch
             .install_presence(crate::presence::PresenceRegistry::new(
                 Arc::clone(&self.shared.store),
                 self.shared.keypair.public(),
+                Some(Arc::downgrade(&client)),
                 move |peer| {
                     let admission = active_peers.upgrade().and_then(|peers| {
                         peers
