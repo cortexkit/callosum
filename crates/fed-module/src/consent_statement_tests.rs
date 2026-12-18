@@ -99,7 +99,7 @@ impl PhoneDirectory for Directory {
             .map(|key| ApprovalKey::parse(&key).unwrap())
     }
 
-    fn any_current_key(&self) -> bool {
+    fn any_current_key(&self, _: bool) -> bool {
         self.phone_paired && self.key.is_some()
     }
 }
@@ -151,6 +151,7 @@ impl Case {
             &self.bytes,
             self.signature.as_deref(),
             self.chosen,
+            Some(AnsweringSurface::Paired(phone().fingerprint())),
             COMPUTER_HEX,
             &CardBinding {
                 round: self.round,

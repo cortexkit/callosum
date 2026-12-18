@@ -1199,6 +1199,7 @@ async fn run_module(
         fed_module::config_consent::ConsentHandler::new(
             Arc::new(fed_module::config_consent::ManagementService::cingulate(
                 consent_client,
+                CatalogClient::new(&connection_file),
             )),
             Arc::new(fed_module::config_consent::StoreDirectory::new(Arc::clone(
                 &store,
@@ -4675,7 +4676,7 @@ mod tests {
                 panic!("a declined answer does not need a signature key")
             }
 
-            fn any_current_key(&self) -> bool {
+            fn any_current_key(&self, _: bool) -> bool {
                 self.0
             }
         }

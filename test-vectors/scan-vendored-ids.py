@@ -1875,6 +1875,26 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated config-consent-v7.1 vectors)",
         "source_path": "crates/fed-module/src/config_consent_tests.rs",
     },
+    "test-vectors/config-consent-vectors-v8.0/README.md": {
+        "sha256": "622eb9c6b86d53c8b6d9a0bcb85893d12f80b9de02a0dfaee80d016994bcc3c5",
+        "source_repo": "callosum (production-generated config-consent-vectors-v8.0 vectors)",
+        "source_path": "test-vectors/config-consent-vectors-v8.0/README.md",
+    },
+    "test-vectors/config-consent-vectors-v8.0/SHA256SUMS": {
+        "sha256": "d7be556fc2a044a50a6900057e767133f0e3b8f109467431fc847dbf3925dc5b",
+        "source_repo": "callosum (production-generated config-consent-vectors-v8.0 vectors)",
+        "source_path": "crates/fed-module/src/config_consent_tests.rs",
+    },
+    "test-vectors/config-consent-vectors-v8.0/filings.json": {
+        "sha256": "0d3d8d07aba15ecd3bd03dce43a9890b12ed6e78ccb9f8c439345201a28fd69a",
+        "source_repo": "callosum (production-generated config-consent-vectors-v8.0 vectors)",
+        "source_path": "crates/fed-module/src/config_consent_tests.rs",
+    },
+    "test-vectors/config-consent-vectors-v8.0/statements.json": {
+        "sha256": "b3454f52b822734b41ac32bb3991f53c2020a210f955900873bb56ca4fd4e722",
+        "source_repo": "callosum (production-generated config-consent-vectors-v8.0 vectors)",
+        "source_path": "crates/fed-module/src/config_consent_tests.rs",
+    },
     "test-vectors/computers-read-v1/README.md": {
         "sha256": "4042a914a09b6251f6fbb5e7094a6a7c3092e65036a7dc0acaed2f4e32d3095b",
         "source_repo": "callosum (production-generated computers-read-v1 vectors)",

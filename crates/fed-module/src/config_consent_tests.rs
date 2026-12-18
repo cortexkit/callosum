@@ -1,5 +1,7 @@
 use super::*;
-use crate::consent_statement::{Statement, CLOCK_SKEW_MS, STATEMENT_VERSION};
+use crate::consent_statement::{
+    Statement, CLOCK_SKEW_MS, LOCAL_STATEMENT_VERSION, STATEMENT_VERSION,
+};
 use p256::ecdsa::{signature::Signer, SigningKey, VerifyingKey};
 use std::path::Path;
 use std::sync::Mutex;
@@ -53,7 +55,7 @@ impl PhoneDirectory for Directory {
             .then(|| ApprovalKey::parse(&registered_key()).unwrap())
     }
 
-    fn any_current_key(&self) -> bool {
+    fn any_current_key(&self, _: bool) -> bool {
         self.key
     }
 }
@@ -150,6 +152,28 @@ impl ModuleService for FakeCingulate {
     }
 }
 
+#[async_trait::async_trait]
+impl LocalManagementCall for FakeCingulate {
+    async fn call_management(
+        &self,
+        module: &str,
+        body: Vec<u8>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, String> {
+        assert_eq!(module, "cingulate");
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let result = self
+            .call(
+                body["method"].as_str().unwrap(),
+                body["params"].clone(),
+                timeout,
+            )
+            .await
+            .map_err(|error| error.message)?;
+        Ok(serde_json::to_vec(&json!({"result": result})).unwrap())
+    }
+}
+
 fn handler(cingulate: Arc<FakeCingulate>, key: bool) -> ConsentHandler {
     ConsentHandler::new(
         cingulate,
@@ -188,7 +212,7 @@ fn statement(filing: &Value, change: impl FnOnce(&mut Statement)) -> (String, St
     )
 }
 
-fn answered(seq: u64, choice: &str, signed: Option<(String, String)>) -> Value {
+fn answer_body(seq: u64, choice: &str, signed: Option<(String, String)>) -> Value {
     let mut record = json!({
         "elicitation_id": "el_1",
         "kind": "config_plan",
@@ -200,6 +224,18 @@ fn answered(seq: u64, choice: &str, signed: Option<(String, String)>) -> Value {
         record["statement"] = json!(statement);
         record["signature_b64url"] = json!(signature);
     }
+    record
+}
+
+fn answered(seq: u64, choice: &str, signed: Option<(String, String)>) -> Value {
+    let mut record = answer_body(seq, choice, signed);
+    record["answered_device"] = json!(phone().fingerprint());
+    record
+}
+
+fn desktop_answered(seq: u64, choice: &str, signed: (String, String)) -> Value {
+    let mut record = answer_body(seq, choice, Some(signed));
+    record["answered_device"] = json!(desktop().fingerprint());
     record
 }
 
@@ -736,6 +772,7 @@ fn verify_desktop(
         statement,
         Some(signature),
         crate::consent_statement::APPROVE_OPTION,
+        Some(AnsweringSurface::Paired(desktop().fingerprint())),
         COMPUTER_HEX,
         card,
         directory,
@@ -755,7 +792,7 @@ fn desktop_consent_rejects_non_approving_device_class() {
         verify_desktop(&directory, &card, &statement, &signature),
         Err(Check::Device)
     );
-    assert!(!directory.any_current_key());
+    assert!(!directory.any_current_key(false));
 }
 
 #[test]
@@ -771,7 +808,7 @@ fn desktop_consent_rejects_an_old_pairing_even_with_a_key() {
         verify_desktop(&directory, &card, &statement, &signature),
         Err(Check::Device)
     );
-    assert!(!directory.any_current_key());
+    assert!(!directory.any_current_key(false));
 }
 
 #[derive(Clone, Copy)]
@@ -837,7 +874,7 @@ fn desktop_case(case: DesktopCase) -> Value {
     assert_eq!(verdict, expected, "{name}");
     if matches!(case, DesktopCase::RsaOnPhone) {
         assert!(
-            !directory.any_current_key(),
+            !directory.any_current_key(false),
             "RSA on a phone cannot answer a card"
         );
     }
@@ -910,7 +947,7 @@ async fn desktop_filing(with_key: bool) -> Value {
     let submission = signed.clone();
     let cingulate = FakeCingulate::new(move |method, _, _| match method {
         "consent.request" => filed(),
-        "consent.await" => Reply::Now(Ok(answered(1, APPROVE_OPTION, Some(signed.clone())))),
+        "consent.await" => Reply::Now(Ok(desktop_answered(1, APPROVE_OPTION, signed.clone()))),
         other => panic!("unexpected {other}"),
     });
     let handler = ConsentHandler::new(
@@ -944,7 +981,7 @@ async fn desktop_filing(with_key: bool) -> Value {
         "desktop_key_registered": with_key,
         "card": filed_card,
         "answering_device": with_key.then(|| answering_device("app", Some(("rsa2048_spki", rsa::SPKI)))),
-        "submitted_answer": with_key.then(|| answered(1, APPROVE_OPTION, Some(submission))),
+        "submitted_answer": with_key.then(|| answer_body(1, APPROVE_OPTION, Some(submission))),
         "outcome": outcome,
     })
 }
@@ -978,19 +1015,496 @@ async fn desktop_consent_rejects_bad_rsa_signature_lengths() {
         &signature[..signature.len() - 1],
         &[signature.as_slice(), &[0]].concat(),
     ] {
-        let record = answered(
+        let record = desktop_answered(
             1,
             APPROVE_OPTION,
-            Some((
+            (
                 URL_SAFE_NO_PAD.encode(&statement),
                 URL_SAFE_NO_PAD.encode(bad),
-            )),
+            ),
         );
         assert_eq!(
             handler.check_answer(&record, &card).await,
             Err(Check::Signature)
         );
     }
+}
+
+fn register_local(fixture: &DesktopConsent, bytes: &[u8]) -> Value {
+    let store = &fixture.store;
+    let expected = store.local_approval_key().unwrap();
+    assert!(store
+        .local_approval_key_register(expected, ApprovalKey::parse(bytes).unwrap(), now, || true)
+        .unwrap()
+        .is_some());
+    let row = store.local_approval_key().unwrap().unwrap();
+    assert_eq!(row.key.as_bytes(), bytes);
+    let status = crate::local_approval_key::status(Some(&row));
+    assert_eq!(
+        status["fingerprint"],
+        format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(bytes))
+    );
+    status
+}
+
+fn local_statement(card: &CardBinding, status: &Value, decision: &str) -> Value {
+    json!({
+        "v": LOCAL_STATEMENT_VERSION,
+        "computer": COMPUTER_HEX,
+        "local_key_fingerprint": status["fingerprint"],
+        "elicitation_id": card.elicitation_id,
+        "round": card.round.to_string(),
+        "plan_digest": card.plan_digest,
+        "base_revision": card.base_revision,
+        "decision": decision,
+        "issued_at_ms": (NOW_MS + 2_000).to_string(),
+    })
+}
+
+fn signed_record(choice: &str, statement: &[u8], signature: &[u8]) -> Value {
+    answer_body(
+        1,
+        choice,
+        Some((
+            URL_SAFE_NO_PAD.encode(statement),
+            URL_SAFE_NO_PAD.encode(signature),
+        )),
+    )
+}
+
+fn local_record(choice: &str, statement: &[u8], signature: &[u8]) -> Value {
+    let mut record = signed_record(choice, statement, signature);
+    record["answered_surface"] = json!("operator_app");
+    record
+}
+
+fn local_sample_card(request: &ConsentRequest, card: &CardBinding) -> Value {
+    let filing = filing_params(
+        request,
+        SAMPLE_CORRELATION,
+        card.expires_at_ms - card.filed_at_ms,
+    )
+    .expect("the synthetic settings request fits the card");
+    sample_card(card, filing)
+}
+
+fn local_sample_key(status: &Value, bytes: &[u8]) -> Value {
+    let form = if bytes.len() == 65 {
+        "p256_sec1"
+    } else {
+        "rsa2048_spki"
+    };
+    json!({"form": form, "public_key_b64url": URL_SAFE_NO_PAD.encode(bytes), "status": status})
+}
+
+fn signed_low_s_p256(statement: &[u8]) -> Vec<u8> {
+    let signature: p256::ecdsa::Signature = signing_key().sign(statement);
+    signature
+        .normalize_s()
+        .unwrap_or(signature)
+        .to_der()
+        .as_bytes()
+        .to_vec()
+}
+
+fn local_handler(cingulate: Arc<dyn ModuleService>, fixture: &DesktopConsent) -> ConsentHandler {
+    ConsentHandler::new(
+        cingulate,
+        Arc::new(fixture.directory()),
+        PublicKey::from_hex(COMPUTER_HEX).unwrap(),
+    )
+    .with_clock(now)
+}
+
+async fn local_statement_case(rsa: bool, approve: bool) -> Value {
+    use crate::approval_public_key::fixture;
+    let store = DesktopConsent::new();
+    let p256 = registered_key();
+    let bytes = if rsa { fixture::SPKI } else { &p256 };
+    let status = register_local(&store, bytes);
+    let request = desktop_request();
+    let card = desktop_card(&request);
+    let decision = if approve { "approved" } else { "declined" };
+    let choice = if approve { "approve" } else { "decline" };
+    let statement = serde_jcs::to_vec(&local_statement(&card, &status, decision)).unwrap();
+    let signature = if rsa {
+        fixture::sign(&statement, false).to_vec()
+    } else {
+        signed_low_s_p256(&statement)
+    };
+    let record = local_record(choice, &statement, &signature);
+    let answer = record.clone();
+    let cingulate = FakeCingulate::new(move |method, _, _| match method {
+        "consent.await" => Reply::Now(Ok(answer.clone())),
+        other => panic!("unexpected {other}"),
+    });
+    let handler = local_handler(cingulate.clone(), &store);
+    let expected = if approve {
+        Ok(())
+    } else {
+        Err(Check::Decision)
+    };
+    let checked = handler.check_answer(&record, &card).await;
+    assert_eq!(checked, expected);
+    let settled = handler
+        .wait_for_answer("el_1", &card, Instant::now() + BUDGET)
+        .await;
+    let outcome = match settled {
+        Settled::Approved => "approved",
+        Settled::Declined => "declined",
+        _ => panic!("unexpected end of consent wait"),
+    };
+    assert_eq!(outcome, decision);
+    assert_eq!(cingulate.methods(), ["consent.await"]);
+    let key = local_sample_key(&status, bytes);
+    json!({
+        "name": format!("local_{}_{}", key["form"].as_str().unwrap(), choice),
+        "card": local_sample_card(&request, &card),
+        "local_registered_key": key,
+        "answer": record,
+        "approval_check_failed": checked.err().map(Check::name),
+        "outcome": outcome,
+    })
+}
+
+#[tokio::test]
+async fn local_config_consent_p256_approve() {
+    local_statement_case(false, true).await;
+}
+
+#[tokio::test]
+async fn local_config_consent_p256_decline() {
+    local_statement_case(false, false).await;
+}
+
+#[tokio::test]
+async fn local_config_consent_rsa_approve() {
+    local_statement_case(true, true).await;
+}
+
+#[tokio::test]
+async fn local_config_consent_rsa_decline() {
+    local_statement_case(true, false).await;
+}
+
+async fn local_replaced_key() -> Value {
+    let store = DesktopConsent::new();
+    let old = registered_key();
+    let replacement = crate::approval_public_key::fixture::SPKI;
+    let status = register_local(&store, &old);
+    let request = desktop_request();
+    let card = desktop_card(&request);
+    let statement = serde_jcs::to_vec(&local_statement(&card, &status, "approved")).unwrap();
+    let record = local_record("approve", &statement, &signed_low_s_p256(&statement));
+    let handler = local_handler(
+        FakeCingulate::new(|method, _, _| panic!("{method}")),
+        &store,
+    );
+    assert_eq!(handler.check_answer(&record, &card).await, Ok(()));
+    let replaced_status = register_local(&store, replacement);
+    let check = handler.check_answer(&record, &card).await.unwrap_err();
+    assert_eq!(check, Check::Key);
+    json!({
+        "name": "local_key_replaced",
+        "card": local_sample_card(&request, &card),
+        "previous_local_key": local_sample_key(&status, &old),
+        "local_registered_key": local_sample_key(&replaced_status, replacement),
+        "answer": record,
+        "approval_check_failed": check.name(),
+        "reason_code": check.report_code(),
+        "outcome": "refused",
+    })
+}
+
+#[tokio::test]
+async fn local_config_consent_replaced_key_is_refused() {
+    local_replaced_key().await;
+}
+
+#[tokio::test]
+async fn local_config_consent_paired_key_cannot_supply_local_slot() {
+    let fixture = DesktopConsent::new();
+    fixture.vouch(&registered_key());
+    let request = desktop_request();
+    let card = desktop_card(&request);
+    let status =
+        json!({"fingerprint": crate::approval_public_key::key_fingerprint(&registered_key())});
+    let local = serde_jcs::to_vec(&local_statement(&card, &status, "approved")).unwrap();
+    let handler = local_handler(
+        FakeCingulate::new(|method, _, _| panic!("{method}")),
+        &fixture,
+    );
+    assert_eq!(
+        handler
+            .check_answer(
+                &local_record("approve", &local, &signed_p256(&local, &signing_key())),
+                &card
+            )
+            .await,
+        Err(Check::Key)
+    );
+}
+
+#[tokio::test]
+async fn local_config_consent_local_key_cannot_supply_paired_slot() {
+    let fixture = DesktopConsent::new();
+    register_local(&fixture, &registered_key());
+    let card = desktop_card(&desktop_request());
+    let paired = desktop_statement(&card);
+    let handler = local_handler(
+        FakeCingulate::new(|method, _, _| panic!("{method}")),
+        &fixture,
+    );
+    let mut record = signed_record("approve", &paired, &signed_p256(&paired, &signing_key()));
+    record["answered_device"] = json!(desktop().fingerprint());
+    assert_eq!(handler.check_answer(&record, &card).await, Err(Check::Key));
+}
+
+#[derive(Clone, Copy)]
+enum RouteMismatch {
+    LocalOnPaired,
+    PairedOnLocal,
+    Both,
+    Neither,
+    WrongDevice,
+}
+
+async fn local_route_mismatch(case: RouteMismatch) -> Value {
+    let fixture = DesktopConsent::new();
+    // Both slots have exactly the same key: the signature is not enough to
+    // distinguish the route that supplied the answer.
+    let status = register_local(&fixture, &registered_key());
+    fixture.vouch(&registered_key());
+    let request = desktop_request();
+    let card = desktop_card(&request);
+    let local = matches!(case, RouteMismatch::LocalOnPaired | RouteMismatch::Both);
+    let statement = if local {
+        serde_jcs::to_vec(&local_statement(&card, &status, "approved")).unwrap()
+    } else {
+        desktop_statement(&card)
+    };
+    let mut record = signed_record("approve", &statement, &signed_low_s_p256(&statement));
+    let fingerprint = desktop().fingerprint();
+    let name = match case {
+        RouteMismatch::LocalOnPaired => {
+            record["answered_device"] = json!(fingerprint);
+            "local_statement_on_paired_route"
+        }
+        RouteMismatch::PairedOnLocal => {
+            record["answered_surface"] = json!("operator_app");
+            "paired_statement_on_local_route"
+        }
+        RouteMismatch::Both => {
+            record["answered_device"] = json!(fingerprint);
+            record["answered_surface"] = json!("operator_app");
+            "both_answering_members"
+        }
+        RouteMismatch::Neither => "neither_answering_member",
+        RouteMismatch::WrongDevice => {
+            record["answered_device"] = json!(phone().fingerprint());
+            "paired_answer_from_wrong_device"
+        }
+    };
+    let answer = record.clone();
+    let mut first = true;
+    let cingulate = FakeCingulate::new(move |method, _, _| match method {
+        "consent.await" if std::mem::take(&mut first) => Reply::Now(Ok(answer.clone())),
+        "consent.await" => Reply::Now(Ok(json!({"state": "expired"}))),
+        "consent.report_unverified" => Reply::Now(Ok(json!({"state": "pending"}))),
+        other => panic!("unexpected {other}"),
+    });
+    let handler = local_handler(cingulate.clone(), &fixture);
+    assert_eq!(
+        handler.check_answer(&record, &card).await,
+        Err(Check::Device),
+        "{name}"
+    );
+    let settled = handler
+        .wait_for_answer("el_1", &card, Instant::now() + BUDGET)
+        .await;
+    assert!(matches!(settled, Settled::Declined), "{name}");
+    assert_eq!(
+        cingulate.methods(),
+        [
+            "consent.await",
+            "consent.report_unverified",
+            "consent.await"
+        ],
+        "{name}"
+    );
+    let reports = cingulate.params("consent.report_unverified");
+    assert_eq!(
+        reports,
+        [json!({"elicitation_id": "el_1", "answer_seq": 1, "code": "key"})]
+    );
+    json!({
+        "name": name,
+        "card": local_sample_card(&request, &card),
+        "local_registered_key": local_sample_key(&status, &registered_key()),
+        "paired_device": answering_device("app", Some(("p256_sec1", &registered_key()))),
+        "answer": record,
+        "report_unverified": reports[0],
+        "outcome": "refused",
+    })
+}
+
+#[tokio::test]
+async fn local_config_consent_refuses_local_on_paired_route() {
+    local_route_mismatch(RouteMismatch::LocalOnPaired).await;
+}
+
+#[tokio::test]
+async fn local_config_consent_refuses_paired_on_local_route() {
+    local_route_mismatch(RouteMismatch::PairedOnLocal).await;
+}
+
+#[tokio::test]
+async fn local_config_consent_refuses_both_answering_members() {
+    local_route_mismatch(RouteMismatch::Both).await;
+}
+
+#[tokio::test]
+async fn local_config_consent_refuses_neither_answering_member() {
+    local_route_mismatch(RouteMismatch::Neither).await;
+}
+
+#[tokio::test]
+async fn local_config_consent_refuses_mismatched_paired_device() {
+    local_route_mismatch(RouteMismatch::WrongDevice).await;
+}
+
+async fn local_filing(supports_local: bool) -> Value {
+    use subc_control::{CatalogEntry, CatalogState};
+    use subc_protocol::manifest::CapabilityDeclarations;
+
+    let fixture = DesktopConsent::new();
+    let bytes = registered_key();
+    let status = register_local(&fixture, &bytes);
+    let request = desktop_request();
+    let card = desktop_card(&request);
+    let statement = serde_jcs::to_vec(&local_statement(&card, &status, "declined")).unwrap();
+    let answer = local_record("decline", &statement, &signed_low_s_p256(&statement));
+    let submitted = answer.clone();
+    let cingulate = FakeCingulate::new(move |method, _, _| match method {
+        "consent.request" => filed(),
+        "consent.await" => Reply::Now(Ok(submitted.clone())),
+        other => panic!("unexpected {other}"),
+    });
+    let entry = |module, capabilities: Vec<String>| {
+        let mut entry = CatalogEntry::new(module, vec![], vec![]);
+        entry.state = Some(CatalogState::Running);
+        entry.capabilities = Some(CapabilityDeclarations {
+            provides: capabilities,
+            requires: vec![],
+            must_never_reach: vec![],
+        });
+        entry
+    };
+    let mut capabilities = vec!["consent/v1".to_owned()];
+    if supports_local {
+        capabilities.push("config-plan-local/v1".to_owned());
+    }
+    let entries = vec![
+        entry("cingulate", capabilities.clone()),
+        entry("another-module", vec!["config-plan-local/v1".to_owned()]),
+    ];
+    let (catalog, serving, _, _) =
+        crate::subc::tests::phone_catalog_script_modules(vec![(None, 1, entries, Duration::ZERO)])
+            .await;
+    let approvals = Arc::new(ManagementService::cingulate(cingulate.clone(), catalog));
+    let reply = local_handler(approvals, &fixture)
+        .handle(request.clone(), BUDGET, CancellationToken::new())
+        .await;
+    let (filed_card, outcome) = if supports_local {
+        assert_eq!(reply, declined(&request));
+        assert_eq!(cingulate.methods(), ["consent.request", "consent.await"]);
+        let mut filing = cingulate.params("consent.request").pop().unwrap();
+        let correlation = filing["binding"]["correlation"].as_str().unwrap();
+        assert_eq!(hex::decode(correlation).unwrap().len(), 16);
+        filing["binding"]["correlation"] = json!(SAMPLE_CORRELATION);
+        (Some(sample_card(&card, filing)), "declined")
+    } else {
+        let ConsentReply::Error { code, .. } = reply else {
+            panic!("expected unavailable, got {reply:?}");
+        };
+        assert_eq!(code, SURFACE_UNAVAILABLE);
+        assert!(cingulate.methods().is_empty());
+        (None, code)
+    };
+    serving.await.unwrap();
+    json!({
+        "name": if supports_local { "local_key_only_with_support" } else { "local_key_only_without_support" },
+        "cingulate_capabilities_provided": capabilities,
+        "paired_key_registered": false,
+        "local_registered_key": local_sample_key(&status, &bytes),
+        "card": filed_card,
+        "answer": supports_local.then_some(answer),
+        "outcome": outcome,
+    })
+}
+
+#[tokio::test]
+async fn local_config_consent_files_when_approvals_supports_local() {
+    local_filing(true).await;
+}
+
+#[tokio::test]
+async fn local_config_consent_does_not_file_when_approvals_lacks_support() {
+    local_filing(false).await;
+}
+
+#[tokio::test]
+async fn local_config_consent_vectors_match_production() {
+    use sha2::Digest;
+
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/config-consent-vectors-v8.0");
+    let statements = json!({
+        "version": "8.0",
+        "local_statement_version": LOCAL_STATEMENT_VERSION,
+        "paired_statement_version": STATEMENT_VERSION,
+        "computer": COMPUTER_HEX,
+        "cases": [
+            local_statement_case(false, true).await,
+            local_statement_case(false, false).await,
+            local_statement_case(true, true).await,
+            local_statement_case(true, false).await,
+            local_replaced_key().await,
+            local_route_mismatch(RouteMismatch::PairedOnLocal).await,
+            local_route_mismatch(RouteMismatch::LocalOnPaired).await,
+        ],
+    });
+    let filings =
+        json!({"version": "8.0", "cases": [local_filing(true).await, local_filing(false).await]});
+
+    let output = std::env::var_os("CONFIG_CONSENT_VECTOR_OUTPUT_DIR").map(std::path::PathBuf::from);
+    if let Some(output) = &output {
+        std::fs::create_dir_all(output).unwrap();
+    }
+    let compare_or_write = |name, contents| {
+        if let Some(output) = &output {
+            std::fs::write(output.join(name), contents).unwrap();
+        } else {
+            assert_eq!(
+                std::fs::read_to_string(dir.join(name)).unwrap(),
+                contents,
+                "{name}"
+            );
+        }
+    };
+    let mut sums = format!(
+        "{:x}  README.md\n",
+        sha2::Sha256::digest(std::fs::read(dir.join("README.md")).unwrap())
+    );
+    for (name, value) in [("filings.json", filings), ("statements.json", statements)] {
+        let generated = format!("{}\n", serde_json::to_string_pretty(&value).unwrap());
+        sums.push_str(&format!(
+            "{:x}  {name}\n",
+            sha2::Sha256::digest(generated.as_bytes())
+        ));
+        compare_or_write(name, generated);
+    }
+    compare_or_write("SHA256SUMS", sums);
 }
 
 #[tokio::test]

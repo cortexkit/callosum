@@ -976,6 +976,22 @@ impl CatalogClient {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Ask the daemon for the current advertisement, not the last projected
+    /// peer catalog, which can retain offers through a module restart.
+    pub(crate) async fn running_module_provides(&self, module: &str, capability: &str) -> bool {
+        self.catalog_read(None, CONTROL_TIMEOUT)
+            .await
+            .is_ok_and(|(_, entries, _)| {
+                entries.iter().any(|entry| {
+                    entry.module_id == module
+                        && matches!(entry.state, None | Some(CatalogState::Running))
+                        && entry.capabilities.as_ref().is_some_and(|caps| {
+                            caps.provides.iter().any(|provided| provided == capability)
+                        })
+                })
+            })
+    }
+
     async fn catalog_read(
         &self,
         module_id: Option<&str>,

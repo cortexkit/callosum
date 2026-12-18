@@ -1,6 +1,8 @@
 use super::*;
 use crate::config_consent::ServiceError;
-use crate::consent_statement::{verify, CardBinding, Check, Statement, STATEMENT_VERSION};
+use crate::consent_statement::{
+    verify, AnsweringSurface, CardBinding, Check, Statement, STATEMENT_VERSION,
+};
 use crate::store::{
     rdv_cli_begin_pairing_ceremony_for_machine, rdv_cli_confirm_pairing_ceremony_for_device,
     RdvPairingConfirmationOutcome,
@@ -190,6 +192,9 @@ async fn status_reply_builds_a_statement_the_verifier_accepts() {
             &bytes,
             Some(signature.to_der().as_bytes()),
             "approve",
+            Some(AnsweringSurface::Paired(
+                statement.device_fingerprint.clone(),
+            )),
             COMPUTER_HEX,
             &card,
             &directory,
