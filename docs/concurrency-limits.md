@@ -46,6 +46,7 @@ Callosum terminates federation sessions with paired peers and forwards admitted 
 | Name | Value | Definition | Bounds | On limit |
 |---|---|---|---|---|
 | `MAX_HELD` | 32 requests | `crates/fed-module/src/presence.rs` `PresenceRegistry::insert` | Held any-device requests per computer, including when no eligible device is connected. | A new request returns `unavailable` with `busy`; there is no wait queue. |
+| `MAX_ALERT_LIFECYCLES`, `ALERT_CALL_TIMEOUT` | 64 phone alerts (two phones per allowed hold on average); 5 s per local call | `crates/fed-module/src/presence.rs` `PresenceRegistry::start_confirmation_alert`, `ConfirmationAlert::spawn_call` | Bounded best-effort work. Each admitted alert reserves room for its withdrawal, so waiting and withdrawal can overlap (at most two calls per slot). Both must finish before the slot is released after the hold ends. | Drop and log new waiting alerts at capacity; never queue them or take away an admitted alert's withdrawal slot. |
 | `MAX_ENDED_REFS`, `ENDED_REF_TTL_MS` | 256 references; retained no later than five minutes past original expiry | `crates/fed-module/src/presence.rs` `State::finish`, `State::prune_ended` | Ended any-device requests remembered for `callosum.presence_request_status`. | Oldest ended entries are evicted first at capacity; evicted or expired references return `unknown`. |
 
 ## Deadlines and timeouts

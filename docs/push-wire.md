@@ -3001,6 +3001,25 @@ until `expires_at_ms` even when no watch is open. Disconnecting the last watch
 does not end the hold. A new request past 32 holds returns `unavailable` with
 `busy`; holds do not survive a computer process restart.
 
+At the start of the hold, Connected Devices asks Agent Coordination
+(`prefrontal`) to send one plain "A confirmation is waiting" alert to each
+eligible opted-in phone that did not get the watch notice. Desktops do not get
+this alert. A phone whose watch closes later does not get another chance at an
+alert for the same request. The alert is only a hint to reconnect: it has no
+request summary or approval action.
+
+Connected Devices calls `push.confirmation_waiting` on its own local management
+route (`reserved:callosum`), not through a paired device's route. It sends the
+phone's `device` fingerprint, the `computer` static key and display
+`computer_name` from the notice, the same `request_ref`, and `expires_at_ms` and
+`event_ms` as integer milliseconds. When the request ends for any reason, it
+calls `push.confirmation_ended` with `device`, `request_ref` and a strictly newer
+`event_ms` for each phone it attempted to alert, even if the first call failed
+or is still running. Recording the end first prevents a later send. Withdrawal
+is best effort: the phone may still show the banner. Connected Devices does
+not retry either call, and a missing alert or withdrawal never changes the
+hold, the watch notices, or the reply to the daemon.
+
 A watch that opts in later can replay every still-open request for which the
 device had a qualifying pairing and key when the request started. The pairing
 and key must still match, and a phone must prove its production build on the
@@ -3016,10 +3035,11 @@ The daemon gets `verified` or `declined` and the answering fingerprint in
 `device`. An equivalent retry by the winning device and pairing still gets
 `{}`. A late answer from another participant gets `fed_presence_already_answered`.
 
-A daemon cancellation sends `withdrawn` to every participant; expiry sends
-`expired`. Removing a pairing's approval key withdraws that pairing's notice
-but does not settle the request on the other devices. A lost watch, closing a
-prompt, cancelling an OS prompt, or failing to unlock is not an answer.
+A daemon cancellation or loss of the daemon request sends `withdrawn` to every
+participant; expiry sends `expired`. Removing a pairing's approval key withdraws
+that pairing's notice but does not settle the request on the other devices.
+A lost watch, closing a prompt, cancelling an OS prompt, or failing to unlock
+is not an answer.
 Clients close the prompt permanently for `fed_presence_already_answered`,
 `fed_presence_expired`, and `fed_presence_unknown`. A `fed_presence_bad_statement`
 rejects only that answer. While the request is still open, the device may

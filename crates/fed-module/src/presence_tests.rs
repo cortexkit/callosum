@@ -52,6 +52,7 @@ impl Fixture {
             registry: PresenceRegistry::new(
                 Arc::new(FedStore::open(&descriptor).unwrap()),
                 PublicKey::from_hex(COMPUTER).unwrap(),
+                None,
                 move |_| proof_check.load(Ordering::Acquire),
             ),
             proof,
@@ -76,26 +77,29 @@ impl Fixture {
     }
 
     fn register_for(&self, counter: u64, key: &SigningKey) {
+        self.register_phone(self.phone, counter, key);
+    }
+
+    fn register_phone(&self, phone: PublicKey, counter: u64, key: &SigningKey) {
         let point = key.verifying_key().to_encoded_point(false);
         self.registry
             .store
-            .consent_key_register(
-                self.phone,
-                counter,
-                point.as_bytes().try_into().unwrap(),
-                || 1,
-            )
+            .consent_key_register(phone, counter, point.as_bytes().try_into().unwrap(), || 1)
             .unwrap()
             .expect("register approval key");
     }
 
     fn record_release_proof(&self) {
+        self.record_phone_release_proof(self.phone);
+    }
+
+    fn record_phone_release_proof(&self, phone: PublicKey) {
         use fed_core::app_attest::{AttestedKey, Environment};
         assert!(self
             .registry
             .store
             .roster_set_attestation(
-                self.phone,
+                phone,
                 Some(&AttestedKey {
                     public_key: self
                         .key
@@ -582,6 +586,404 @@ async fn expire_hold(
     result
 }
 
+#[derive(Clone, Copy)]
+enum WaitingReply {
+    Sent,
+    Refused,
+    Hang,
+}
+
+struct AlertClient {
+    calls: mpsc::UnboundedSender<(String, Vec<u8>, Duration)>,
+    waiting_reply: WaitingReply,
+    waiting_dropped: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl crate::subc::LocalManagementCall for AlertClient {
+    async fn call_management(&self, _: &str, _: Vec<u8>, _: Duration) -> Result<Vec<u8>, String> {
+        panic!("alert calls should preserve typed refusal codes")
+    }
+
+    async fn call_management_with_error(
+        &self,
+        module: &str,
+        body: Vec<u8>,
+        deadline: Duration,
+    ) -> Result<Vec<u8>, crate::subc::LocalManagementCallError> {
+        let call: Value = serde_json::from_slice(&body).unwrap();
+        self.calls.send((module.into(), body, deadline)).unwrap();
+        if call["method"] == "push.confirmation_waiting" {
+            match self.waiting_reply {
+                WaitingReply::Sent => {
+                    Ok(br#"{"result":{"already_sent":false,"status":"sent"}}"#.to_vec())
+                }
+                WaitingReply::Refused => Err(crate::subc::LocalManagementCallError {
+                    code: Some("invalid_params".into()),
+                    message: "refused by prefrontal".into(),
+                }),
+                WaitingReply::Hang => {
+                    let _guard = AlertCallDrop(&self.waiting_dropped);
+                    std::future::pending().await
+                }
+            }
+        } else {
+            Ok(br#"{"result":{"already_sent":false,"status":"withdrawn"}}"#.to_vec())
+        }
+    }
+}
+
+struct AlertCallDrop<'a>(&'a tokio::sync::Notify);
+
+impl Drop for AlertCallDrop<'_> {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+struct AlertCalls {
+    _client: Arc<dyn crate::subc::LocalManagementCall>,
+    calls: mpsc::UnboundedReceiver<(String, Vec<u8>, Duration)>,
+    waiting_dropped: Arc<tokio::sync::Notify>,
+}
+
+impl AlertCalls {
+    fn install(g: &mut AnyFixture, waiting_reply: WaitingReply, cap: usize) -> Self {
+        let (sender, calls) = mpsc::unbounded_channel();
+        let waiting_dropped = Arc::new(tokio::sync::Notify::new());
+        let client: Arc<dyn crate::subc::LocalManagementCall> = Arc::new(AlertClient {
+            calls: sender,
+            waiting_reply,
+            waiting_dropped: Arc::clone(&waiting_dropped),
+        });
+        let registry = Arc::get_mut(&mut g.f.registry).unwrap();
+        registry.alert_client = Some(Arc::downgrade(&client));
+        registry.alert_slots = Arc::new(tokio::sync::Semaphore::new(cap));
+        Self {
+            _client: client,
+            calls,
+            waiting_dropped,
+        }
+    }
+
+    async fn next(&mut self, method: &str) -> (Value, Vec<u8>, Duration) {
+        let (module, bytes, deadline) = tokio::time::timeout(WAIT, self.calls.recv())
+            .await
+            .unwrap_or_else(|_| panic!("no {method} local management call"))
+            .unwrap();
+        assert_eq!(module, "prefrontal");
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["method"], method);
+        (body["params"].clone(), bytes, deadline)
+    }
+
+    async fn no_more(&mut self) {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), self.calls.recv())
+                .await
+                .is_err(),
+            "unexpected additional prefrontal call"
+        );
+    }
+}
+
+fn assert_alert_ended(waiting: &Value, ended: &Value) {
+    assert_eq!(ended["device"], waiting["device"]);
+    assert_eq!(ended["request_ref"], waiting["request_ref"]);
+    assert!(ended["event_ms"].as_u64().unwrap() > waiting["event_ms"].as_u64().unwrap());
+}
+
+#[tokio::test]
+async fn presence_alert_targets_only_unreached_opted_in_start_phones() {
+    let mut g = AnyFixture::new();
+    let mut calls = AlertCalls::install(&mut g, WaitingReply::Sent, 8);
+    g.vouch_p256();
+    drop(g.watch(g.app, true).await);
+    drop(g.watch(g.f.phone, true).await);
+    let reached = PublicKey::from_hex(&"05".repeat(32)).unwrap();
+    let not_opted_in = PublicKey::from_hex(&"06".repeat(32)).unwrap();
+    let another_unreached = PublicKey::from_hex(&"07".repeat(32)).unwrap();
+    for (phone, counter) in [(reached, 3), (not_opted_in, 4), (another_unreached, 5)] {
+        g.f.pair(phone);
+        g.f.record_phone_release_proof(phone);
+        g.f.register_phone(phone, counter, &g.f.key);
+    }
+    drop(
+        g.f.registry
+            .watch_opts(another_unreached, Some(5), true)
+            .await
+            .unwrap(),
+    );
+    let mut reached_watch =
+        g.f.registry
+            .watch_opts(reached, Some(3), true)
+            .await
+            .unwrap();
+    let cancel = CancellationToken::new();
+    let before = fed_core::time::now_ms();
+    let display_name = "é".repeat(80);
+    let mut hold = g.start_named(
+        79,
+        &format!("\u{7}{display_name} not shown"),
+        cancel.clone(),
+    );
+    let shown = any_notice(&mut hold, &mut *reached_watch).await;
+    assert_eq!(shown["computer_name"], display_name);
+    let mut waiting_by_device = HashMap::new();
+    for _ in 0..2 {
+        let (waiting, _, _) = calls.next("push.confirmation_waiting").await;
+        assert_eq!(waiting["request_ref"], shown["request_ref"]);
+        assert_eq!(waiting["computer"], shown["computer"]);
+        assert_eq!(waiting["computer_name"], shown["computer_name"]);
+        assert_eq!(waiting["expires_at_ms"], shown["expires_at_ms"]);
+        let stamp = waiting["event_ms"].as_u64().unwrap();
+        assert!((before..=fed_core::time::now_ms()).contains(&stamp));
+        let device = waiting["device"].as_str().unwrap().to_owned();
+        assert!(waiting_by_device.insert(device, waiting).is_none());
+    }
+    assert!(waiting_by_device.contains_key(&g.f.phone.fingerprint()));
+    assert!(waiting_by_device.contains_key(&another_unreached.fingerprint()));
+    drop(reached_watch);
+    let mut late =
+        g.f.registry
+            .watch_opts(not_opted_in, Some(4), true)
+            .await
+            .unwrap();
+    assert_eq!(
+        any_notice(&mut hold, &mut *late).await["request_ref"],
+        shown["request_ref"]
+    );
+    drop(late);
+    let mut alerted = g.watch(g.f.phone, true).await;
+    assert_eq!(
+        any_notice(&mut hold, &mut *alerted).await["request_ref"],
+        shown["request_ref"]
+    );
+    drop(alerted);
+    calls.no_more().await;
+    cancel.cancel();
+    assert_eq!(any_reply(hold).await.reply, unavailable("withdrawn"));
+    for _ in 0..2 {
+        let (ended, _, _) = calls.next("push.confirmation_ended").await;
+        let waiting = waiting_by_device
+            .remove(ended["device"].as_str().unwrap())
+            .unwrap();
+        assert_alert_ended(&waiting, &ended);
+    }
+    calls.no_more().await;
+}
+
+#[tokio::test]
+async fn presence_alert_requests_match_prefrontal_samples() {
+    let mut g = AnyFixture::new();
+    let mut calls = AlertCalls::install(&mut g, WaitingReply::Sent, 1);
+    let mut request = g.daemon_request(80, "Stu\u{7}dio");
+    request.expires_at_ms = 1800000290123;
+    let registry = Arc::get_mut(&mut g.f.registry).unwrap();
+    registry.computer = "22f952e0e97bf8e1ae553cec603b0dc30157d1f6c554c7070286474027ff0800".into();
+    // The sample supplies the phone fingerprint and opaque reference. The hold
+    // tests check how Connected Devices obtains both values from a real pairing.
+    let alert = registry
+        .start_confirmation_alert(&request, "3f2a9c41d07b5e86a1c4f9e20d6b7a53", || {
+            "a3c9e1f05b7d2468ac0e13579bdf0246".into()
+        })
+        .unwrap();
+    let (waiting, waiting_bytes, _) = calls.next("push.confirmation_waiting").await;
+    drop(alert);
+    let (ended, ended_bytes, _) = calls.next("push.confirmation_ended").await;
+    assert_alert_ended(&waiting, &ended);
+    let samples: Value = serde_json::from_str(include_str!(
+        "../tests/fixtures/prefrontal-push-confirmation-waiting-v1.json"
+    ))
+    .unwrap();
+    for (sample, params, bytes) in [
+        ("waiting", waiting, waiting_bytes),
+        ("ended", ended, ended_bytes),
+    ] {
+        let mut expected = samples[sample].clone();
+        expected["params"]["event_ms"] = params["event_ms"].clone();
+        assert_eq!(bytes, serde_json::to_vec(&expected).unwrap());
+    }
+}
+
+async fn alert_end_path(end: End, waiting_reply: WaitingReply) {
+    let mut g = AnyFixture::new();
+    let mut calls = AlertCalls::install(&mut g, waiting_reply, 1);
+    drop(g.watch(g.f.phone, true).await);
+    g.f.proof.store(false, Ordering::Release);
+    let cancel = CancellationToken::new();
+    let mut hold = g.start(81, cancel.clone());
+    let (waiting, _, _) = calls.next("push.confirmation_waiting").await;
+    assert!(!hold.is_finished());
+    g.f.proof.store(true, Ordering::Release);
+    let mut watch = g.watch(g.f.phone, true).await;
+    let shown = any_notice(&mut hold, &mut *watch).await;
+    assert_eq!(waiting["request_ref"], shown["request_ref"]);
+    let reply = match end {
+        End::Answered(answer) => {
+            let params = match answer {
+                Answer::Approve => signed(&shown, answer, &g.f.key),
+                Answer::Decline => unsigned(&shown),
+            };
+            assert_eq!(g.f.answer(params.clone()).await, json!({}));
+            let reply = any_reply(hold).await;
+            assert_eq!(g.f.answer(params).await, json!({}));
+            assert_eq!(reply.device, Some(g.f.phone));
+            reply
+        }
+        End::Withdrawn => {
+            cancel.cancel();
+            any_reply(hold).await
+        }
+        End::Expired => expire_hold(&g, 81, hold).await,
+        End::KeyRemoved => unreachable!("key removal does not end a hold"),
+    };
+    let expected = match end {
+        End::Answered(Answer::Approve) => PresenceReply::new(PresenceOutcome::Verified, None),
+        End::Answered(Answer::Decline) => PresenceReply::new(PresenceOutcome::Declined, None),
+        End::Withdrawn => unavailable("withdrawn"),
+        End::Expired => unavailable("timed_out"),
+        End::KeyRemoved => unreachable!(),
+    };
+    assert_eq!(reply.reply, expected);
+    assert_eq!(reply.devices_reached, 1);
+    let label = match end {
+        End::Answered(_) => "answered",
+        End::Withdrawn => "withdrawn",
+        End::Expired => "expired",
+        End::KeyRemoved => unreachable!(),
+    };
+    assert_eq!(
+        notice(&mut *watch).await,
+        json!({"request_id":shown["request_id"],"request_ref":shown["request_ref"],"ended":label})
+    );
+    let (ended, _, _) = calls.next("push.confirmation_ended").await;
+    assert_alert_ended(&waiting, &ended);
+    calls.no_more().await;
+}
+
+#[tokio::test]
+async fn presence_alert_ends_on_approval() {
+    alert_end_path(End::Answered(Answer::Approve), WaitingReply::Sent).await;
+}
+
+#[tokio::test]
+async fn presence_alert_ends_on_decline_even_after_refusal() {
+    alert_end_path(End::Answered(Answer::Decline), WaitingReply::Refused).await;
+}
+
+#[tokio::test]
+async fn presence_alert_ends_on_daemon_withdrawal() {
+    alert_end_path(End::Withdrawn, WaitingReply::Sent).await;
+}
+
+#[tokio::test]
+async fn presence_alert_ends_once_when_daemon_request_future_is_dropped() {
+    let mut g = AnyFixture::new();
+    let mut calls = AlertCalls::install(&mut g, WaitingReply::Sent, 1);
+    drop(g.watch(g.f.phone, true).await);
+    let cancel = CancellationToken::new();
+    let mut request = Box::pin(handle_daemon_request_any(
+        Some(&g.f.registry),
+        g.daemon_request(84, ANY_NAME),
+        cancel.clone(),
+    ));
+    let (waiting, _, _) = tokio::select! {
+        reply = &mut request => panic!("hold ended early: {reply:?}"),
+        call = calls.next("push.confirmation_waiting") => call,
+    };
+    let mut watch = g.watch(g.f.phone, true).await;
+    let shown = notice(&mut *watch).await;
+    drop(request);
+    assert!(!cancel.is_cancelled(), "withdraw only the dropped request");
+
+    let (ended, _, _) = calls.next("push.confirmation_ended").await;
+    assert_alert_ended(&waiting, &ended);
+    assert_eq!(
+        notice(&mut *watch).await,
+        json!({"request_id":shown["request_id"],"request_ref":shown["request_ref"],"ended":"withdrawn"})
+    );
+    assert_eq!(
+        g.f.answer(unsigned(&shown)).await["code"],
+        "fed_presence_unknown"
+    );
+    calls.no_more().await;
+}
+
+#[tokio::test]
+async fn presence_alert_ends_once_when_hold_task_is_aborted() {
+    let mut g = AnyFixture::new();
+    let mut calls = AlertCalls::install(&mut g, WaitingReply::Sent, 1);
+    drop(g.watch(g.f.phone, true).await);
+    let registry = Arc::clone(&g.f.registry);
+    let request = Arc::new(Request::AnyDevice(g.daemon_request(85, "Test computer")));
+    let hold = tokio::spawn(async move {
+        registry
+            .run_request(request, CancellationToken::new())
+            .await
+    });
+    let (waiting, _, _) = calls.next("push.confirmation_waiting").await;
+    hold.abort();
+    assert!(matches!(hold.await, Err(error) if error.is_cancelled()));
+    let (ended, _, _) = calls.next("push.confirmation_ended").await;
+    assert_alert_ended(&waiting, &ended);
+    calls.no_more().await;
+}
+
+#[tokio::test]
+async fn presence_alert_ends_on_expiry() {
+    alert_end_path(End::Expired, WaitingReply::Sent).await;
+}
+
+#[tokio::test]
+async fn presence_alert_hang_keeps_hold_and_reply_and_reserves_end_at_capacity() {
+    let mut g = AnyFixture::new();
+    let mut calls = AlertCalls::install(&mut g, WaitingReply::Hang, 1);
+    drop(g.watch(g.f.phone, true).await);
+    let first_cancel = CancellationToken::new();
+    let mut first = g.start(82, first_cancel.clone());
+    let (waiting, _, timeout) = calls.next("push.confirmation_waiting").await;
+    assert_eq!(timeout, Duration::from_secs(5));
+
+    let second_cancel = CancellationToken::new();
+    let mut second = g.start(83, second_cancel.clone());
+    wait_for_hold(&g, 83, &second).await;
+    calls.no_more().await;
+    let mut watch = g.watch(g.f.phone, true).await;
+    let mut shown = [
+        any_notice(&mut first, &mut *watch).await,
+        any_notice(&mut second, &mut *watch).await,
+    ];
+    shown.sort_by_key(|notice| notice["request_id"].as_str().unwrap().to_owned());
+    let [first_shown, second_shown] = shown;
+    assert_eq!(first_shown["request_ref"], waiting["request_ref"]);
+    assert_ne!(second_shown["request_ref"], waiting["request_ref"]);
+
+    first_cancel.cancel();
+    assert_eq!(any_reply(first).await.reply, unavailable("withdrawn"));
+    assert_eq!(
+        notice(&mut *watch).await["request_ref"],
+        first_shown["request_ref"]
+    );
+    let (ended, _, _) = calls.next("push.confirmation_ended").await;
+    assert_alert_ended(&waiting, &ended);
+    assert_eq!(g.f.registry.alert_slots.available_permits(), 0);
+
+    second_cancel.cancel();
+    assert_eq!(any_reply(second).await.reply, unavailable("withdrawn"));
+    assert_eq!(
+        notice(&mut *watch).await["request_ref"],
+        second_shown["request_ref"]
+    );
+    calls.no_more().await;
+    tokio::time::pause();
+    tokio::time::advance(timeout).await;
+    tokio::time::timeout(WAIT, calls.waiting_dropped.notified())
+        .await
+        .unwrap();
+    assert_eq!(g.f.registry.alert_slots.available_permits(), 1);
+}
+
 #[tokio::test]
 async fn presence_hold_targeted_watch_clears_an_older_live_opt_in() {
     let g = AnyFixture::new();
@@ -692,6 +1094,7 @@ async fn presence_hold_remembered_opt_in_survives_restart_but_not_approval_key_c
     g.f.registry = PresenceRegistry::new(
         Arc::clone(&g.f.registry.store),
         PublicKey::from_hex(COMPUTER).unwrap(),
+        None,
         move |_| proof.load(Ordering::Acquire),
     );
     let cancel = CancellationToken::new();

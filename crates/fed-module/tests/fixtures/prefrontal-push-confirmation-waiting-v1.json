@@ -1,0 +1,21 @@
+{
+  "waiting": {
+    "method": "push.confirmation_waiting",
+    "params": {
+      "computer": "22f952e0e97bf8e1ae553cec603b0dc30157d1f6c554c7070286474027ff0800",
+      "computer_name": "Studio",
+      "device": "a3c9e1f05b7d2468ac0e13579bdf0246",
+      "event_ms": 1800000000000,
+      "expires_at_ms": 1800000290123,
+      "request_ref": "3f2a9c41d07b5e86a1c4f9e20d6b7a53"
+    }
+  },
+  "ended": {
+    "method": "push.confirmation_ended",
+    "params": {
+      "device": "a3c9e1f05b7d2468ac0e13579bdf0246",
+      "event_ms": 1800000000002,
+      "request_ref": "3f2a9c41d07b5e86a1c4f9e20d6b7a53"
+    }
+  }
+}
