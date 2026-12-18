@@ -1,0 +1,127 @@
+{
+  "answer_not_replayed": {
+    "notices": [],
+    "params": {
+      "any_device": true
+    }
+  },
+  "answered_by_late_watch": {
+    "answer": {
+      "reply": {},
+      "request": {
+        "method": "callosum.presence_answer",
+        "params": {
+          "request_id": "0000000000000000000000000000003d",
+          "signature": "MEUCICKwRLpPm1g59fOR4W1GjOKbpGyQCztcHYRH/gEjIn3vAiEAnDOxvJBSGq/ZtDo90FcPgdeYgXs2Z/qFe3GpsxKoreM=",
+          "statement": "{\"answer\":\"approve\",\"computer\":\"0101010101010101010101010101010101010101010101010101010101010101\",\"device_fingerprint\":\"75877bb41d393b5fb8455ce60ecd8dda\",\"expires_at_ms\":\"4102444800000\",\"pairing_id\":\"0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1\",\"request_id\":\"0000000000000000000000000000003d\",\"summary_sha256\":\"sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf\",\"v\":\"cortexkit-operator-presence-any-v1\"}"
+        }
+      }
+    },
+    "daemon_reply": {
+      "device": "75877bb41d393b5fb8455ce60ecd8dda",
+      "op": "presence.request",
+      "outcome": "verified"
+    },
+    "watch": {
+      "notices": [
+        {
+          "any_device": true,
+          "asked_by": "example-module",
+          "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+          "computer_name": "Hosted Computer",
+          "device_fingerprint": "75877bb41d393b5fb8455ce60ecd8dda",
+          "expires_at_ms": 4102444800000,
+          "pairing_id": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0:1",
+          "request_id": "0000000000000000000000000000003d",
+          "request_ref": "dc5b7bcebf26bd9f892c6d4d590ebd6d",
+          "summary": "Confirm this action ✓",
+          "summary_sha256": "sha256:91b87a27a43ca72a9fe473883bbc5360c15918fde268a1eb8b4e7cde3bfb2ddf"
+        },
+        {
+          "ended": "answered",
+          "request_id": "0000000000000000000000000000003d",
+          "request_ref": "dc5b7bcebf26bd9f892c6d4d590ebd6d"
+        }
+      ],
+      "params": {
+        "any_device": true
+      }
+    }
+  },
+  "expires_disconnected": {
+    "daemon_reply": {
+      "op": "presence.request",
+      "outcome": "unavailable",
+      "reason": "timed_out"
+    }
+  },
+  "no_eligible_device": {
+    "daemon_reply": {
+      "op": "presence.request",
+      "outcome": "unavailable",
+      "reason": "not_connected"
+    }
+  },
+  "phone_public_key_sec1_hex": "04f68b1de0f5ce686192f4bd0fd34163863f2e89d385f8bcfb85979533a57ac9b04f022ab6b096c8bf42804d8e67d38b3f88866980cc903f68fde9d2e143d93267",
+  "repaired_device_not_replayed": {
+    "notices": [],
+    "status": {
+      "reply": {
+        "state": "unknown"
+      },
+      "request": {
+        "method": "callosum.presence_request_status",
+        "params": {
+          "request_ref": "fb32768674cc8b64d1c80aefc5bfae0c"
+        }
+      }
+    },
+    "watch_params": {
+      "any_device": true
+    }
+  },
+  "status": [
+    {
+      "reply": {
+        "state": "open"
+      },
+      "request": {
+        "method": "callosum.presence_request_status",
+        "params": {
+          "request_ref": "dc5b7bcebf26bd9f892c6d4d590ebd6d"
+        }
+      }
+    },
+    {
+      "reply": {
+        "state": "ended"
+      },
+      "request": {
+        "method": "callosum.presence_request_status",
+        "params": {
+          "request_ref": "dc5b7bcebf26bd9f892c6d4d590ebd6d"
+        }
+      }
+    },
+    {
+      "reply": {
+        "state": "unknown"
+      },
+      "request": {
+        "method": "callosum.presence_request_status",
+        "params": {
+          "request_ref": "00000000000000000000000000000000"
+        }
+      }
+    }
+  ],
+  "targeted_only_clears_opt_in": {
+    "daemon_reply": {
+      "op": "presence.request",
+      "outcome": "unavailable",
+      "reason": "not_connected"
+    },
+    "watch_params": {}
+  },
+  "version": "presence-any-v1.1"
+}

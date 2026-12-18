@@ -497,7 +497,10 @@ fn only_the_fixed_list_skips_exposure_in_the_forwarder() {
         "    is_phone_consent_key_call(module, surface, name)\n",
         "        || (module == MODULE\n",
         "            && surface == CallSurfaceKind::Management\n",
-        "            && matches!(name, crate::presence::ANSWER | crate::presence::WATCH))\n",
+        "            && matches!(\n",
+        "                name,\n",
+        "                crate::presence::ANSWER | crate::presence::WATCH | crate::presence::REQUEST_STATUS\n",
+        "            ))\n",
         "}\n",
     );
     assert_eq!(

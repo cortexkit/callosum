@@ -23,7 +23,8 @@
 //! a unary call, so none of the forwarder's call machinery is involved.
 //!
 //! Notices: each open subscription has its own relay queue of at most
-//! [`RELAY_QUEUE_NOTICES`] notices or [`RELAY_QUEUE_BYTES`] bytes. One pump
+//! [`RELAY_QUEUE_NOTICES`] notices (more for a presence replay) or
+//! [`RELAY_QUEUE_BYTES`] bytes. One pump
 //! task per session moves notices from those queues into the session's notice
 //! lane, taking one notice from each subscription in turn. The lane has only a
 //! few session-wide slots and the session driver writes from it only when
@@ -1576,7 +1577,11 @@ impl SubscriptionRelay {
         let presence_watch = is_presence_watch(module, op);
         let builtin_watch = own_watch || batch_watch || presence_watch;
         if (presence_watch && !self.routes.permits_presence_watch())
-            || (module == crate::consent_key::MODULE && op == crate::presence::ANSWER)
+            || (module == crate::consent_key::MODULE
+                && matches!(
+                    op,
+                    crate::presence::ANSWER | crate::presence::REQUEST_STATUS
+                ))
         {
             return Err(FED_NOT_EXPOSED);
         }
@@ -2455,8 +2460,15 @@ impl SubscriptionRelay {
         }
         // The byte budget also refuses a single notice larger than the whole
         // queue, even when the queue is empty.
+        let notice_limit = if is_presence_watch(&served.module, &served.op) {
+            // A replay can deliver all held and device-route requests before
+            // the session's writer gets a turn.
+            crate::presence::MAX_REPLAY_NOTICES
+        } else {
+            RELAY_QUEUE_NOTICES
+        };
         if len as u64 > self.peer_max_body_bytes
-            || queue.notices.len() >= RELAY_QUEUE_NOTICES
+            || queue.notices.len() >= notice_limit
             || queue.bytes + len > RELAY_QUEUE_BYTES
         {
             return false;

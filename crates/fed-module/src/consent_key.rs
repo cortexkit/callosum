@@ -45,7 +45,10 @@ pub(crate) fn is_approval_operation(module: &str, surface: CallSurfaceKind, name
     is_phone_consent_key_call(module, surface, name)
         || (module == MODULE
             && surface == CallSurfaceKind::Management
-            && matches!(name, crate::presence::ANSWER | crate::presence::WATCH))
+            && matches!(
+                name,
+                crate::presence::ANSWER | crate::presence::WATCH | crate::presence::REQUEST_STATUS
+            ))
 }
 
 /// Registration and removal go through the serving ledger, so a retried

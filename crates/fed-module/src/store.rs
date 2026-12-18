@@ -80,6 +80,7 @@ mod hub;
 mod consent_key;
 pub(crate) use consent_key::{
     pairing_id, ApprovalKeyFleet, ApprovalKeyIdentity, ConsentKeyRegistration, LocalApprovalKey,
+    PresenceCandidate,
 };
 
 #[path = "store/enrollment.rs"]
@@ -492,6 +493,7 @@ const EPHEMERAL_TABLES: &[&str] = &[
     // A phone's config-approval key belongs to one pairing on this store.
     // An import replaces the pairings, so phones register their keys again.
     "consent_keys",
+    "presence_opt_ins",
     "fleet_containers_seen",
     "fleet_answers",
     "fleet_outbox",

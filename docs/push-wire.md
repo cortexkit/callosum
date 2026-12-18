@@ -2804,6 +2804,7 @@ caller. A local call answers `fed_bad_request`, as an unknown method does.
 | `callosum.consent_key_remove` | None | Peers only: the same caller rule as `callosum.consent_key_status`, over the device's own session; never forwarded or re-exported |
 | `callosum.presence_watch` | None | Peers only: the same caller rule as `callosum.consent_key_status`, over `subscribe` |
 | `callosum.presence_answer` | None | Peers only: the same caller rule as `callosum.consent_key_status`; advertised as a query |
+| `callosum.presence_request_status` | None | Peers only: offered alongside `callosum.presence_answer`; a query served on that device's own session, never forwarded or re-exported |
 | `callosum.own_declared_operations_read` | None | Peers only: roster phones and simulators, without an exposure entry; rows only for a release-proven phone |
 | `callosum.own_declared_operations_watch` | None | Peers only: same caller rule as `callosum.own_declared_operations_read`, over `subscribe` |
 
@@ -2933,23 +2934,37 @@ field, or a missing computer name) gets a correlated `ERROR` with code
 Only `callosum.presence_watch {"any_device":true}` opts in. This watch also
 gets normal device-route notices. A watch with empty bytes, `{}`, or any
 other valid JSON parameters opens as a plain watch and gets only device-route
-notices.
+notices. The last watch choice is remembered for that device's current pairing
+even after a disconnect or a computer restart. A plain watch clears the opt-in,
+as do unpairing, re-pairing, revocation, removal or replacement of the approval
+key, and a trust import.
 
 An any-device notice has all the members above, with that watch owner's
-`device_fingerprint` and `pairing_id`, plus `any_device: true` and
-`computer_name`. `computer_name` is the computer's display name, with hidden
+`device_fingerprint` and `pairing_id`, plus `any_device: true`,
+`computer_name`, and `request_ref` next to `request_id`. `request_ref` is an
+opaque 32-character lowercase hex string. It is the first 16 bytes of
+HMAC-SHA256 of the request ID under a random key generated at process start.
+The reference is the same in opening and ending notices for a request. It is
+not part of the signed statement. Device-route notices do not carry it.
+`computer_name` is the computer's display name, with hidden
 characters stripped and at most 80 characters. If no name remains, Connected
 Devices returns `unavailable` with `bad_request` before sending any notices.
-`computer` remains the
-computer's paired static public key. An opted-in watch receives the request
-only for a current app pairing, or a phone that proved its production build
-on the connection. Either device needs a key for that pairing. The daemon
-gets `unavailable` with `not_connected` if there is no eligible watch, or
-`busy` if all eligible watches belong to devices already at the
-eight-pending-request limit.
-An opted-in watch opened while the request is pending can join it. On
-reconnect rebuild the prompt list from the open notices; ended requests
-are not replayed.
+`computer` remains the computer's paired static public key.
+
+A device can keep the request open if its current pairing has the remembered
+opt-in and an approval key, and is either a phone with a production build on
+record or a Desktop with a confirmed key. The computer returns `unavailable`
+with `not_connected` immediately if there is no such device. Otherwise, it
+notifies eligible devices with open opted-in watches and holds the request
+until `expires_at_ms` even when no watch is open. Disconnecting the last watch
+does not end the hold. A new request past 32 holds returns `unavailable` with
+`busy`; holds do not survive a computer process restart.
+
+A watch that opts in later can replay every still-open request for which the
+device had a qualifying pairing and key when the request started. The pairing
+and key must still match, and a phone must prove its production build on the
+new connection. On reconnect, rebuild the prompt list from the open notices;
+ended requests are not replayed. Closing without answering is local app state.
 
 Sign the same eight-member statement but set `v` to
 `"cortexkit-operator-presence-any-v1"`. A signature for either purpose cannot
@@ -2969,7 +2984,20 @@ Clients close the prompt permanently for `fed_presence_already_answered`,
 rejects only that answer. While the request is still open, the device may
 decline or build and sign a fresh statement once. Do not resend the same bytes.
 For `fed_busy`, `fed_not_ready`, or a dropped connection, retry only while
-the watch still shows the request as open. See `test-vectors/presence-any-v1/`.
+the watch still shows the request as open.
+
+`callosum.presence_request_status {"request_ref":"<32 lowercase hex>"}` is a
+read-only query on the device's own session to the requesting computer, offered
+wherever `callosum.presence_answer` is offered. It returns `{"state":"open"}`
+if the request is held and the device's current pairing and approval key match
+its record at the start of the hold. A Desktop without a current confirmed
+approval key gets `{"state":"unknown"}`. The query returns
+`{"state":"ended"}` under the same binding rule if the request ended and its
+reference is still retained. The computer retains up to 256 ended references,
+no later than five minutes after the request's original expiry. All other
+references return `{"state":"unknown"}`. The query gives no summary, reason,
+or ability to answer. Neither `unknown` nor silence on the watch proves a
+request ended. See `test-vectors/presence-any-v1.1/` for production samples.
 
 Each successful hosted push-device reply is streamed with a 64 KiB maximum body,
 the same reply cap as `callosum.push_submit`. Oversized replies are refused before

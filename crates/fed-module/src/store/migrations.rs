@@ -1997,4 +1997,45 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                 VALUES ('peer_sharing_spending_figures_default_v1', 0);
         ",
     },
+    Migration {
+        version: 99,
+        statements: "
+            CREATE TABLE presence_opt_ins (
+                peer_pubkey_hex TEXT PRIMARY KEY,
+                pairing_id TEXT NOT NULL
+            ) WITHOUT ROWID;
+
+            -- Pairing and key writes also run outside the daemon. Clear the
+            -- opt-in in the same commit, regardless of which writer ran.
+            CREATE TRIGGER presence_opt_in_roster_delete AFTER DELETE ON roster
+            BEGIN
+                DELETE FROM presence_opt_ins WHERE peer_pubkey_hex = OLD.peer_pubkey_hex;
+            END;
+            CREATE TRIGGER presence_opt_in_roster_change
+            AFTER UPDATE OF ceremony_counter, provenance, device_class ON roster
+            WHEN OLD.ceremony_counter IS NOT NEW.ceremony_counter
+              OR OLD.device_class IS NOT NEW.device_class
+              OR NEW.provenance NOT IN ('local_verified', 'org_member')
+            BEGIN
+                DELETE FROM presence_opt_ins WHERE peer_pubkey_hex = OLD.peer_pubkey_hex;
+            END;
+            CREATE TRIGGER presence_opt_in_tombstone_insert AFTER INSERT ON rdv_tombstones
+            BEGIN
+                DELETE FROM presence_opt_ins WHERE peer_pubkey_hex = NEW.x25519_pubkey_hex;
+            END;
+            CREATE TRIGGER presence_opt_in_tombstone_update AFTER UPDATE ON rdv_tombstones
+            BEGIN
+                DELETE FROM presence_opt_ins WHERE peer_pubkey_hex IN (OLD.x25519_pubkey_hex, NEW.x25519_pubkey_hex);
+            END;
+            CREATE TRIGGER presence_opt_in_key_delete AFTER DELETE ON consent_keys
+            BEGIN
+                DELETE FROM presence_opt_ins WHERE peer_pubkey_hex = OLD.peer_pubkey_hex AND pairing_id = OLD.pairing_id;
+            END;
+            CREATE TRIGGER presence_opt_in_key_replace AFTER UPDATE OF public_key, source ON consent_keys
+            WHEN OLD.public_key IS NOT NEW.public_key OR OLD.source IS NOT NEW.source
+            BEGIN
+                DELETE FROM presence_opt_ins WHERE peer_pubkey_hex = OLD.peer_pubkey_hex AND pairing_id = OLD.pairing_id;
+            END;
+        ",
+    },
 ];
