@@ -721,14 +721,20 @@ async fn presence_alert_targets_only_unreached_opted_in_start_phones() {
             .unwrap();
     let cancel = CancellationToken::new();
     let before = fed_core::time::now_ms();
-    let mut hold = g.start(79, cancel.clone());
+    let display_name = "é".repeat(80);
+    let mut hold = g.start_named(
+        79,
+        &format!("\u{7}{display_name} not shown"),
+        cancel.clone(),
+    );
     let shown = any_notice(&mut hold, &mut *reached_watch).await;
+    assert_eq!(shown["computer_name"], display_name);
     let mut waiting_by_device = HashMap::new();
     for _ in 0..2 {
         let (waiting, _, _) = calls.next("push.confirmation_waiting").await;
         assert_eq!(waiting["request_ref"], shown["request_ref"]);
         assert_eq!(waiting["computer"], shown["computer"]);
-        assert_eq!(waiting["computer_name"], "Hosted Computer");
+        assert_eq!(waiting["computer_name"], shown["computer_name"]);
         assert_eq!(waiting["expires_at_ms"], shown["expires_at_ms"]);
         let stamp = waiting["event_ms"].as_u64().unwrap();
         assert!((before..=fed_core::time::now_ms()).contains(&stamp));
@@ -771,7 +777,7 @@ async fn presence_alert_targets_only_unreached_opted_in_start_phones() {
 async fn presence_alert_requests_match_prefrontal_samples() {
     let mut g = AnyFixture::new();
     let mut calls = AlertCalls::install(&mut g, WaitingReply::Sent, 1);
-    let mut request = g.daemon_request(80, "Studio");
+    let mut request = g.daemon_request(80, "Stu\u{7}dio");
     request.expires_at_ms = 1800000290123;
     let registry = Arc::get_mut(&mut g.f.registry).unwrap();
     registry.computer = "22f952e0e97bf8e1ae553cec603b0dc30157d1f6c554c7070286474027ff0800".into();
@@ -783,7 +789,7 @@ async fn presence_alert_requests_match_prefrontal_samples() {
         })
         .unwrap();
     let (waiting, waiting_bytes, _) = calls.next("push.confirmation_waiting").await;
-    alert.end();
+    drop(alert);
     let (ended, ended_bytes, _) = calls.next("push.confirmation_ended").await;
     assert_alert_ended(&waiting, &ended);
     let samples: Value = serde_json::from_str(include_str!(
@@ -869,6 +875,59 @@ async fn presence_alert_ends_on_decline_even_after_refusal() {
 #[tokio::test]
 async fn presence_alert_ends_on_daemon_withdrawal() {
     alert_end_path(End::Withdrawn, WaitingReply::Sent).await;
+}
+
+#[tokio::test]
+async fn presence_alert_ends_once_when_daemon_request_future_is_dropped() {
+    let mut g = AnyFixture::new();
+    let mut calls = AlertCalls::install(&mut g, WaitingReply::Sent, 1);
+    drop(g.watch(g.f.phone, true).await);
+    let cancel = CancellationToken::new();
+    let mut request = Box::pin(handle_daemon_request_any(
+        Some(&g.f.registry),
+        g.daemon_request(84, ANY_NAME),
+        cancel.clone(),
+    ));
+    let (waiting, _, _) = tokio::select! {
+        reply = &mut request => panic!("hold ended early: {reply:?}"),
+        call = calls.next("push.confirmation_waiting") => call,
+    };
+    let mut watch = g.watch(g.f.phone, true).await;
+    let shown = notice(&mut *watch).await;
+    drop(request);
+    assert!(!cancel.is_cancelled(), "withdraw only the dropped request");
+
+    let (ended, _, _) = calls.next("push.confirmation_ended").await;
+    assert_alert_ended(&waiting, &ended);
+    assert_eq!(
+        notice(&mut *watch).await,
+        json!({"request_id":shown["request_id"],"request_ref":shown["request_ref"],"ended":"withdrawn"})
+    );
+    assert_eq!(
+        g.f.answer(unsigned(&shown)).await["code"],
+        "fed_presence_unknown"
+    );
+    calls.no_more().await;
+}
+
+#[tokio::test]
+async fn presence_alert_ends_once_when_hold_task_is_aborted() {
+    let mut g = AnyFixture::new();
+    let mut calls = AlertCalls::install(&mut g, WaitingReply::Sent, 1);
+    drop(g.watch(g.f.phone, true).await);
+    let registry = Arc::clone(&g.f.registry);
+    let request = Arc::new(Request::AnyDevice(g.daemon_request(85, "Test computer")));
+    let hold = tokio::spawn(async move {
+        registry
+            .run_request(request, CancellationToken::new())
+            .await
+    });
+    let (waiting, _, _) = calls.next("push.confirmation_waiting").await;
+    hold.abort();
+    assert!(matches!(hold.await, Err(error) if error.is_cancelled()));
+    let (ended, _, _) = calls.next("push.confirmation_ended").await;
+    assert_alert_ended(&waiting, &ended);
+    calls.no_more().await;
 }
 
 #[tokio::test]

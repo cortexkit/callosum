@@ -3035,10 +3035,11 @@ The daemon gets `verified` or `declined` and the answering fingerprint in
 `device`. An equivalent retry by the winning device and pairing still gets
 `{}`. A late answer from another participant gets `fed_presence_already_answered`.
 
-A daemon cancellation sends `withdrawn` to every participant; expiry sends
-`expired`. Removing a pairing's approval key withdraws that pairing's notice
-but does not settle the request on the other devices. A lost watch, closing a
-prompt, cancelling an OS prompt, or failing to unlock is not an answer.
+A daemon cancellation or loss of the daemon request sends `withdrawn` to every
+participant; expiry sends `expired`. Removing a pairing's approval key withdraws
+that pairing's notice but does not settle the request on the other devices.
+A lost watch, closing a prompt, cancelling an OS prompt, or failing to unlock
+is not an answer.
 Clients close the prompt permanently for `fed_presence_already_answered`,
 `fed_presence_expired`, and `fed_presence_unknown`. A `fed_presence_bad_statement`
 rejects only that answer. While the request is still open, the device may

@@ -568,6 +568,7 @@ impl State {
 
 struct ConfirmationAlert {
     client: Weak<dyn LocalManagementCall>,
+    runtime: tokio::runtime::Handle,
     slot: Arc<OwnedSemaphorePermit>,
     device: String,
     request_ref: String,
@@ -579,7 +580,7 @@ impl ConfirmationAlert {
         let client = self.client.clone();
         let slot = Arc::clone(&self.slot);
         let request_ref = self.request_ref.clone();
-        tokio::spawn(async move {
+        self.runtime.spawn(async move {
             // Both calls share the reserved slot, even if they overlap or the
             // waiting call outlives the hold. A withdrawal never queues behind it.
             let _slot = slot;
@@ -613,8 +614,10 @@ impl ConfirmationAlert {
             }
         });
     }
+}
 
-    fn end(self) {
+impl Drop for ConfirmationAlert {
+    fn drop(&mut self) {
         let event_ms = fed_core::time::now_ms().max(self.waiting_event_ms.saturating_add(1));
         self.spawn_call(
             CONFIRMATION_ENDED,
@@ -694,10 +697,17 @@ impl PresenceRegistry {
         mut req: Request,
         cancel: CancellationToken,
     ) -> RequestResult {
-        if let Request::AnyDevice(req) = &mut req {
+        let (cancel, _withdraw_on_drop) = if let Request::AnyDevice(req) = &mut req {
             req.computer_name = display_computer_name(&req.computer_name);
-        }
-        // Keep expiry, withdrawal and audit running if the caller stops awaiting us.
+            // Once the daemon stops awaiting an any-device answer, that
+            // request is withdrawn, but the detached task still settles it.
+            let cancel = cancel.child_token();
+            let withdraw_on_drop = cancel.clone().drop_guard();
+            (cancel, Some(withdraw_on_drop))
+        } else {
+            (cancel, None)
+        };
+        // Keep settlement and audit running if the caller stops awaiting us.
         let registry = Arc::clone(self);
         tokio::spawn(async move {
             let started = Instant::now();
@@ -773,9 +783,7 @@ impl PresenceRegistry {
             _ => Vec::new(),
         };
         let result = self.wait_for_end(&req, cancel, deadline, end).await;
-        for alert in alerts {
-            alert.end();
-        }
+        drop(alerts);
         result
     }
 
@@ -821,6 +829,7 @@ impl PresenceRegistry {
         };
         let alert = ConfirmationAlert {
             client: client.clone(),
+            runtime: tokio::runtime::Handle::current(),
             slot: Arc::new(slot),
             device: device(),
             request_ref: request_ref.to_owned(),
@@ -831,7 +840,7 @@ impl PresenceRegistry {
             json!({
                 "device": alert.device,
                 "computer": self.computer,
-                "computer_name": req.computer_name,
+                "computer_name": display_computer_name(&req.computer_name),
                 "request_ref": request_ref,
                 "expires_at_ms": req.expires_at_ms,
                 "event_ms": alert.waiting_event_ms,
