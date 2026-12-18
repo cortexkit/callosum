@@ -121,7 +121,7 @@ A computer pairs a new phone by showing a QR code. The QR carries the computer's
 
 ### 3.6.1 Session assertion
 
-On an ordinary session with a computer that recorded an attested key at pairing, the phone MAY send `{"type":"session_assertion","assertion":"<base64url>"}` as its **first frame after `hello`**, with no body. `assertion` is the CBOR object from App Attest `generateAssertion`, made with `clientDataHash = SHA-256(SHA-256("ck-session-assert-v1" || h))`, where `h` is this session's IK handshake hash. The computer checks the signature by the recorded key over `SHA-256(authenticatorData || clientDataHash)`, the `rpIdHash`, and a counter strictly greater than the recorded one, and it records the new counter durably before using the result. Only then do this session's local routes carry `build_class: production` in their bind (§8.4). If any other frame arrives first, the frame is malformed, or a check fails, the session has no `build_class` for its whole life; the session itself is unaffected and no error is sent. A second `session_assertion`, or one on a share session, is ignored. A computer that predates this ignores the unknown frame type after `hello` (§5.1), so no hello feature is needed. `build_class` is read only by the local daemon's operator-confirmation shortcut, never by modules, and it never changes the device's class.
+On an ordinary session with a computer that recorded an attested key at pairing, the phone MAY send `{"type":"session_assertion","assertion":"<base64url>"}` as its **first frame after `hello`**, with no body. `assertion` is the CBOR object from App Attest `generateAssertion`, made with `clientDataHash = SHA-256(SHA-256("ck-session-assert-v1" || h))`, where `h` is this session's IK handshake hash. The computer checks the signature by the recorded key over `SHA-256(authenticatorData || clientDataHash)`, the `rpIdHash`, and a counter strictly greater than the recorded one, and it records the new counter durably before using the result. Only then do this session's local routes carry `build_class: production` in their bind (§8.4). If any other frame arrives first, the frame is malformed, or a check fails, the session has no `build_class` for its whole life; the session itself is unaffected and no error is sent. A second `session_assertion`, or one on a share session, is ignored. A computer that predates this ignores the unknown frame type after `hello` (§5.1), so no hello feature is needed. The local daemon's operator-confirmation shortcut reads `build_class`, and modules that require a release build read it from the route as `peer_build` (`peer-build/v1`; the vault and Approvals do). It never changes the device's class.
 
 ### 3.7 Share sessions
 
@@ -1167,17 +1167,24 @@ The tool name lives **inside** the body (the v1 provider tool-call contract: `{ 
 
 **Consumed services and the vault approver exception.** Modules callosum consumes
 (`claustrum`) may expose static management operations to current roster computers,
-except for these thirteen management operations for roster phones and apps:
+except for these twenty-two management operations for roster phones and apps:
 `secret.home`, `secret.phone_keys_register`, `secret.deposit_keys`,
 `secret.deposit`, `secret.approve`, `secret.list`, `secret.delete`,
 `secret.revoke_grant`, `manifest.approve`, `access.approve`,
-`recovery.passkey_seal_phone`, `connect.describe`, and `key.deposit`. Phones
+`recovery.passkey_seal_phone`, `connect.describe`, `key.deposit`,
+`connectors.list`, `manage.logout`, `manage.remove`, `manage.reactivate`,
+`manage.set_plan`, `manage.set_charge_basis`, `manage.clear_condition`,
+`manage.revoke_grant`, and `manage.sync_resolve`. Phones
 deposit sealed secrets and post signed approvals straight to the vault, ask any
 vault which computer holds the account's secrets, approve a bot's GitHub App
 gaining a repository, approve a module's request for access to a vault item,
 seal the vault's recovery passkey file after the person approves its card, and,
 during a package review, see which connections a computer already has and add
-a key typed on the phone (add only: never read, replace or delete).
+a key typed on the phone (add only: never read, replace or delete), and, from
+the Sign-ins and keys page, list a computer's sign-ins and keys and change one
+there. The last eleven, from `connect.describe` on, are for phones only; apps
+never get them. The vault itself refuses each `manage.*` change unless the
+phone's route carries `build_class: production` (release-build proof, §3.6.1).
 Each operation must still appear in the peer's effective exposure, and each call
 checks the current roster through its `fed-phone:<fingerprint>` or
 `fed-app:<fingerprint>` identity. An app gets these operations from the live

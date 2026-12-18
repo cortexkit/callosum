@@ -64,7 +64,11 @@ pub const CONSUMED_SERVICES: &[&str] = &["claustrum"];
 /// person approves its card (`recovery.passkey_seal_phone`), and, from a
 /// package review, see which connections a computer already has
 /// (`connect.describe`) and add a key typed on the phone (`key.deposit`, which
-/// only adds and never reads, replaces or deletes).
+/// only adds and never reads, replaces or deletes). From the phone's Sign-ins
+/// and keys page they list a computer's sign-ins and keys (`connectors.list`)
+/// and change one there (the `manage.*` operations). The vault refuses each
+/// `manage.*` change unless the phone's route carries `build_class:
+/// production`, the release-build proof from App Attest (fed-wire §3.6.1).
 pub const PHONE_VAULT_OPERATIONS: &[&str] = &[
     "secret.home",
     "secret.phone_keys_register",
@@ -79,11 +83,33 @@ pub const PHONE_VAULT_OPERATIONS: &[&str] = &[
     "recovery.passkey_seal_phone",
     "connect.describe",
     "key.deposit",
+    "connectors.list",
+    "manage.logout",
+    "manage.remove",
+    "manage.reactivate",
+    "manage.set_plan",
+    "manage.set_charge_basis",
+    "manage.clear_condition",
+    "manage.revoke_grant",
+    "manage.sync_resolve",
 ];
 
 /// The part of [`PHONE_VAULT_OPERATIONS`] that phones may call but desktop apps
-/// may not: the package review is a phone flow, and was approved for phones.
-pub const PHONE_ONLY_VAULT_OPERATIONS: &[&str] = &["connect.describe", "key.deposit"];
+/// may not: the package review and the Sign-ins and keys page are phone flows,
+/// approved for phones. A desktop app manages its own computer's vault directly.
+pub const PHONE_ONLY_VAULT_OPERATIONS: &[&str] = &[
+    "connect.describe",
+    "key.deposit",
+    "connectors.list",
+    "manage.logout",
+    "manage.remove",
+    "manage.reactivate",
+    "manage.set_plan",
+    "manage.set_charge_basis",
+    "manage.clear_condition",
+    "manage.revoke_grant",
+    "manage.sync_resolve",
+];
 
 fn exposable_module(module: &str) -> bool {
     !CONSUMED_SERVICES.contains(&module)
@@ -1955,7 +1981,7 @@ impl Error for ProfileError {}
 #[cfg(test)]
 mod tests {
     #[test]
-    fn phone_vault_operations_are_exactly_the_thirteen_management_names() {
+    fn phone_vault_operations_are_exactly_the_twenty_two_management_names() {
         assert_eq!(
             PHONE_VAULT_OPERATIONS,
             &[
@@ -1972,12 +1998,21 @@ mod tests {
                 "recovery.passkey_seal_phone",
                 "connect.describe",
                 "key.deposit",
+                "connectors.list",
+                "manage.logout",
+                "manage.remove",
+                "manage.reactivate",
+                "manage.set_plan",
+                "manage.set_charge_basis",
+                "manage.clear_condition",
+                "manage.revoke_grant",
+                "manage.sync_resolve",
             ]
         );
     }
 
     #[test]
-    fn phone_vault_profile_allows_the_thirteen_without_computer_authority() {
+    fn phone_vault_profile_allows_every_phone_vault_operation_without_computer_authority() {
         let mut doc: serde_json::Value =
             serde_json::from_str(&minimal_profile_json(&peer_key_hex())).unwrap();
         for operation in PHONE_VAULT_OPERATIONS {
