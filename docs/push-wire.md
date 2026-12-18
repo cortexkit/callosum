@@ -2963,7 +2963,7 @@ and a signed or unsigned decline means `declined`. If it cannot be shown, the
 result is `unavailable` with `not_release_proven`, `no_key`, `not_connected`,
 `bad_request`, or `busy` (eight requests are already pending for the device).
 Expiry returns `unavailable` with `timed_out`. See `test-vectors/presence-v1/`
-and `test-vectors/desktop-approver-v2.4/` for production-generated examples.
+and `test-vectors/desktop-approver-v2.5/` for production-generated examples.
 
 For a confirmation raised on a computer rather than a device route, the
 daemon can ask every eligible paired device with one any-device request when

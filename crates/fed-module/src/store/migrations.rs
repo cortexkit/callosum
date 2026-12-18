@@ -2015,7 +2015,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             AFTER UPDATE OF ceremony_counter, provenance, device_class ON roster
             WHEN OLD.ceremony_counter IS NOT NEW.ceremony_counter
               OR OLD.device_class IS NOT NEW.device_class
-              OR NEW.provenance NOT IN ('local_verified', 'org_member')
+              OR OLD.provenance IS NOT NEW.provenance
             BEGIN
                 DELETE FROM presence_opt_ins WHERE peer_pubkey_hex = OLD.peer_pubkey_hex;
             END;

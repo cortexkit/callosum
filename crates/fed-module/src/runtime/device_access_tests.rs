@@ -873,7 +873,7 @@ async fn device_access_repair_fences_a_stale_desktop_revision() {
     assert_eq!(row(&f.read("new_pairing").await, "read")["state"], "on");
 }
 
-/// Folder-browse vectors (device-access-v1.3): the prefrontal folders-only
+/// Folder-browse vectors (v1.3 access, v1.4 session): the prefrontal folders-only
 /// read switch for a paired desktop app device. The declaration lives in the
 /// live catalog through the scripted daemon catalog, with no production
 /// change: module `prefrontal`, management operation `folder.browse` as a
@@ -1041,8 +1041,8 @@ fn any_row<'a>(access: &'a Value, name: &str) -> &'a Value {
 
 /// Byte-compare the v1.3 access samples: desktop read on, save off plus
 /// read off, and a phone read with no folder browse. The session catalogs
-/// and the refused call live in `session.json`, generated from a live peer
-/// session in the own-declared operations tests.
+/// and the refused call live in `device-access-v1.4/session.json`, generated
+/// from a live peer session in the own-declared operations tests.
 #[tokio::test]
 async fn device_access_folder_browse_vectors() {
     let mut desktop = FolderBrowseFixture::new("device-access-v12-desktop", "44", "desktop", "app");

@@ -535,7 +535,7 @@ async fn desktop_approver_presence_query_vectors_match_production() {
     use serde_json::json;
 
     let mut cases = record_desktop_peer_exchanges(true).await;
-    cases["tag"] = json!("desktop-approver-v2.4");
+    cases["tag"] = json!("desktop-approver-v2.5");
     let catalog = snapshot_for(Some(DeviceClass::App), false, true).await;
     let operations = callosum_operations(&catalog).unwrap();
     assert!(operations
@@ -550,7 +550,7 @@ async fn desktop_approver_presence_query_vectors_match_production() {
         std::fs::write(output, generated).unwrap();
     } else {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/desktop-approver-v2.4/cases.json");
+            .join("../../test-vectors/desktop-approver-v2.5/cases.json");
         assert_eq!(std::fs::read(path).unwrap(), generated);
     }
 }

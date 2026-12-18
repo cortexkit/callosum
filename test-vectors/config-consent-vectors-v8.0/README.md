@@ -3,8 +3,9 @@
 `statements.json` contains signed local approvals and declines for P-256 SEC1
 and RSA-2048 SPKI keys. The local fingerprint comes from the same status
 builder that answers `callosum.local_approval_key_status`. All keys and cards
-are synthetic. P-256 samples use low-S DER signatures; the verifier accepts
-both S forms, just as it does for paired Desktop answers.
+are synthetic. P-256 samples use low-S DER signatures: of the two equivalent
+values for the ECDSA `S` component, the signature encodes the smaller one.
+The verifier accepts either form, just as it does for paired Desktop answers.
 
 The refusal cases cover a replaced local key and presenting either statement
 version on the other route, even with the same key registered in both slots.
