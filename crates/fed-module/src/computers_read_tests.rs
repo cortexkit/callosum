@@ -52,6 +52,35 @@ fn pair(fixture: &Fixture, peer: PublicKey, id: Option<&MachineId>, class: &str,
 }
 
 #[tokio::test]
+async fn computers_read_admits_cerebellum_but_refuses_other_reserved_callers() {
+    let fixture = Fixture::new();
+    let own_id = MachineId::from_bytes([0x11; 16]);
+    fixture.store.record_machine_id(&own_id).unwrap();
+    let call = |module_id: &str| {
+        let fixture = &fixture;
+        let caller = Principal::Reserved {
+            module_id: module_id.into(),
+        };
+        async move {
+            response(
+                handle_value(
+                    Arc::clone(&fixture.store),
+                    Some(&fixture.local),
+                    Some(&caller),
+                    &request(json!({})),
+                )
+                .await,
+            )
+        }
+    };
+    assert_eq!(
+        call("cerebellum").await,
+        json!({"self":{"machine_id":own_id,"fingerprint":fixture.local.public().fingerprint()},"computers":[]})
+    );
+    assert_eq!(call("other").await["code"], "fed_not_authorized");
+}
+
+#[tokio::test]
 async fn computers_read_vectors_match_production() {
     let fixture = Fixture::new();
     let keypair =
@@ -107,6 +136,9 @@ async fn computers_read_vectors_match_production() {
     let cingulate = Principal::Reserved {
         module_id: "cingulate".into(),
     };
+    let cerebellum = Principal::Reserved {
+        module_id: "cerebellum".into(),
+    };
     let other = Principal::Reserved {
         module_id: "other".into(),
     };
@@ -116,6 +148,13 @@ async fn computers_read_vectors_match_production() {
             "all",
             "reserved:cingulate",
             &cingulate,
+            json!({}),
+            json!({"self":own,"computers":[named,unnamed]}),
+        ),
+        (
+            "cerebellum",
+            "reserved:cerebellum",
+            &cerebellum,
             json!({}),
             json!({"self":own,"computers":[named,unnamed]}),
         ),
@@ -138,7 +177,7 @@ async fn computers_read_vectors_match_production() {
             "reserved:other",
             &other,
             json!({}),
-            json!({"code":"fed_not_authorized","message":"callosum.computers_read requires reserved:cingulate or a direct caller"}),
+            json!({"code":"fed_not_authorized","message":"callosum.computers_read requires reserved:cingulate, reserved:cerebellum or a direct caller"}),
         ),
     ] {
         let value = request(params);
@@ -159,7 +198,7 @@ async fn computers_read_vectors_match_production() {
         serde_json::to_string_pretty(&json!({"version":1,"cases":cases})).unwrap()
     );
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/computers-read-v1/cases.json");
+        .join("../../test-vectors/computers-read-v1.1/cases.json");
     if let Some(output) = std::env::var_os("WRITE_COMPUTERS_READ_VECTORS") {
         std::fs::write(output, generated).unwrap();
     } else {
