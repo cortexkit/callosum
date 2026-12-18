@@ -729,7 +729,8 @@ correct, and the result is a notification that never appears.
 ### 4.3a Implemented submit request and APNs payload
 
 `POST /v1/push/submit` requires a device bearer token and exactly these JSON
-keys; unknown or missing keys are bad requests (HTTP 400). There is no
+keys, with `expires_at_ms` required only for `confirmation_waiting`. Unknown
+keys or missing required keys are bad requests (HTTP 400). There is no
 compatibility path for the earlier `title` and `body` fields, and producers never
 send notification text.
 
@@ -738,9 +739,10 @@ send notification text.
 | `x25519_pubkey_hex` | Target device: 64 lowercase hex characters, in the authenticated account. |
 | `environment` | Selects the target's enrolled route, unchanged. |
 | `sealed_payload_base64` | Sealed blob, validated against its version-derived cap. |
-| `kind` | `delivery`, `thread_update`, `room_mention`, `notice`, `notice_summary`, `retraction`, or `resolved`. |
+| `kind` | `delivery`, `thread_update`, `room_mention`, `notice`, `notice_summary`, `confirmation_waiting`, `retraction`, or `resolved`. |
 | `collapse_id` | 1..64 bytes of printable ASCII (space through tilde), sent as `apns-collapse-id`; producers use the ask id allocated for this specific request for a decision. Asking the same question again allocates a new ask id, so stale retractions cannot replace the new notification (see §4.3). |
 | `interruption_level` | `active` or `time-sensitive`; required even for silent kinds, which only accept `active`. |
+| `expires_at_ms` | A decimal string of Unix milliseconds, strictly in the future and at most five minutes ahead. Required for `confirmation_waiting`; an unknown key for every other kind. |
 
 The hosted service builds all notification text. For alert kinds the title is
 the fixed string `Alfonso`, and the body is fixed per kind:
@@ -752,12 +754,26 @@ the fixed string `Alfonso`, and the body is fixed per kind:
 | `room_mention` | `You were mentioned in a room` |
 | `notice` | `You have a new notice` |
 | `notice_summary` | `You have new notices` |
+| `confirmation_waiting` | `A confirmation is waiting` |
 
 `notice` carries one user notice and `notice_summary` the hourly attention
 summary. Their real title and text travel only inside the sealed payload, for
 the phone to show after opening it. The fixed body above is what the phone's
 push service displays when the phone cannot open the payload. Both kinds accept
 either interruption level.
+
+`confirmation_waiting` is a visible hint to open the app, not an approval
+card. In the notification sent to the phone, the computer name, opaque request
+reference and exact expiry ride only inside the sealed payload. The hosted
+service uses the submit request's `expires_at_ms` for delivery only: it sets
+the `apns-expiration` header to `floor(expires_at_ms / 1000)` so the APNs
+expiry is no later than the request deadline.
+
+When the request ends, withdraw the alert with an existing silent kind
+(`retraction` or `resolved`), the same sender-chosen opaque collapse id and
+a newer sealed event stamp. The withdrawal has no `expires_at_ms`, so the
+alert deadline cannot prevent the withdrawal from being sent. Removal of an
+alert already shown is best effort.
 
 Alert JSON is `{"aps":{"alert":{"title":"Alfonso","body":"<fixed body>"},...}}`.
 It uses `apns-push-type: alert` and priority 10. Retractions and resolutions use
@@ -3452,25 +3468,34 @@ key. It reuses the profile rendezvous URL, device credential and 10-second
 HTTP client used for the device read.
 
 The local request is `{"method":"callosum.push_submit","params":{...}}`.
-Params are exactly `target_x25519_pubkey_hex` (64 lowercase hex), `environment`
-(`sandbox` or `production`), `sealed_payload_base64` (nonempty standard base64,
+The six common params are `target_x25519_pubkey_hex` (64 lowercase hex),
+`environment` (`sandbox` or `production`), `sealed_payload_base64` (nonempty standard base64,
 optional padding; decoded, version 2 only, at least 10 and at most 2,105 bytes:
 the version byte, an 8-byte sender key id, then the encapsulated key and
-ciphertext; see §4.1), `kind` (`delivery`,
-`thread_update`, `room_mention`, `notice`, `notice_summary`, `retraction`,
-`resolved`), `collapse_id` (1–64 printable ASCII
+ciphertext; see §4.1), `kind` (`delivery`, `thread_update`, `room_mention`,
+`notice`, `notice_summary`, `confirmation_waiting`, `retraction`, `resolved`),
+`collapse_id` (1–64 printable ASCII
 bytes), and `interruption_level` (`active` or `time-sensitive`). Silent kinds
-`retraction` and `resolved` cannot use `time-sensitive`. Invalid params return
-`fed_bad_request`, naming the field, before any HTTP request. Sealed-payload
+`retraction` and `resolved` cannot use `time-sensitive`.
+
+`confirmation_waiting` also requires `expires_at_ms`, a string of decimal
+digits representing Unix milliseconds. At admission, Callosum refuses an
+expiry at or before its current time or more than 300,000 milliseconds ahead.
+Every other kind refuses `expires_at_ms` as an unknown param, even when it is
+`null`. Invalid params return `fed_bad_request`, naming the field, before any
+HTTP request. Sealed-payload
 refusals read `params.sealed_payload_base64 has unknown version` for any first
 byte other than 2 (including retired version 1), `params.sealed_payload_base64 is too short for version 2`,
 or `params.sealed_payload_base64 exceeds N decoded bytes`, where N is the cap of
 the frame's version. Callosum checks only the frame's version byte and decoded
 length; it never opens the frame, and forwards `sealed_payload_base64` unchanged.
 Version 1 is refused with the same code and message as every unknown version,
-regardless of its length. The HTTP JSON
-contains exactly those six fields, with the target renamed `x25519_pubkey_hex`;
-there are no `title` or `body` fields.
+regardless of its length. The HTTP JSON contains the six common fields, with
+the target renamed `x25519_pubkey_hex`, and the unchanged `expires_at_ms`
+string for `confirmation_waiting` only. There are no `title` or `body` fields.
+See §4.3a for the fixed alert and its silent withdrawal. Producers must wait
+until the hosted service and the receiving phone support the new kind before
+sending it.
 
 This local management operation is a mutation, not a query. Callosum keeps the
 daemon-stamped `RouteBindRequest.principal` that the SDK delivers, indexed by
@@ -3502,7 +3527,8 @@ characters of the target fingerprint, never the payload or a token.
 On HTTP 401, callosum checks the current device credential. It retries the
 submission once only if the bearer changed; the 401 proves nothing reached the
 platform. The outcome table applies to the final attempt. No other outcome
-triggers a second submit.
+triggers a second submit. The hosted service checks the expiry if an alert
+passes its deadline in flight.
 
 Local-operation vectors live in `test-vectors/push-submit/`.
 `worker-replies.json` vendors the exact route replies produced by the hosted
@@ -3512,7 +3538,9 @@ version 2 size boundaries. The contract is published under the
 `push-submit-vectors-v3.x` tags: v3.0 retires version 1, v3.1 adds the
 `room_mention` kind, and v3.2 adds the `notice` and `notice_summary` kinds.
 `worker-replies.json` keeps its earlier bytes until it is regenerated from the
-live hosted route.
+live hosted route. The `push-submit-vectors-v3.3` additions are in
+`test-vectors/push-submit-v3.3/`: a `confirmation_waiting` submit, expiry
+refusals, and a silent withdrawal after the alert deadline.
 
 ## Retired waiting calls
 
@@ -3550,3 +3578,4 @@ by the test-vector set that publishes them.
 | `computer-pairing-ops-v1.1` | Added `callosum.devices_watch` and the `self.fingerprint` and `self.account_name` members of `callosum.devices_read`, and made `callosum.unpair` return `fed_not_paired` instead of `fed_bad_request` for a well-formed fingerprint that names no paired device. |
 | `push-submit-vectors-v3.0` | Made `callosum.push_submit` refuse payload version `0x01` as an unknown version before network I/O, because the iOS client no longer opens it, and moved the accepted and validation samples to version `0x02`. |
 | Waiting calls retired | Removed waiting calls, their result notices and the `deferred-v1` feature, and removed callosum's tool-provider operations (`role.describe`, `tool.catalog`) and the `federation_call_*` tools. |
+| `push-submit-vectors-v3.3` | Added the fixed `confirmation_waiting` alert with a required expiry; its silent withdrawal can be sent after the deadline. |

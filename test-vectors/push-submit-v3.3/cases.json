@@ -1,0 +1,129 @@
+[
+  {
+    "name": "confirmation_waiting_accepted",
+    "now_ms": "1800000000456",
+    "op_request": {
+      "method": "callosum.push_submit",
+      "params": {
+        "collapse_id": "confirmation:7640d2f6389a",
+        "environment": "sandbox",
+        "expires_at_ms": "1800000290456",
+        "interruption_level": "active",
+        "kind": "confirmation_waiting",
+        "sealed_payload_base64": "AgICAgICAgICAg==",
+        "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+      }
+    },
+    "worker_body": {
+      "collapse_id": "confirmation:7640d2f6389a",
+      "environment": "sandbox",
+      "expires_at_ms": "1800000290456",
+      "interruption_level": "active",
+      "kind": "confirmation_waiting",
+      "sealed_payload_base64": "AgICAgICAgICAg==",
+      "x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+    }
+  },
+  {
+    "name": "missing_expiry_refused",
+    "now_ms": "1800000000456",
+    "op_request": {
+      "method": "callosum.push_submit",
+      "params": {
+        "collapse_id": "confirmation:7640d2f6389a",
+        "environment": "sandbox",
+        "interruption_level": "active",
+        "kind": "confirmation_waiting",
+        "sealed_payload_base64": "AgICAgICAgICAg==",
+        "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+      }
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.expires_at_ms must be a string"
+    }
+  },
+  {
+    "name": "past_expiry_refused",
+    "now_ms": "1800000000456",
+    "op_request": {
+      "method": "callosum.push_submit",
+      "params": {
+        "collapse_id": "confirmation:7640d2f6389a",
+        "environment": "sandbox",
+        "expires_at_ms": "1800000000455",
+        "interruption_level": "active",
+        "kind": "confirmation_waiting",
+        "sealed_payload_base64": "AgICAgICAgICAg==",
+        "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+      }
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.expires_at_ms must be in the future"
+    }
+  },
+  {
+    "name": "too_far_expiry_refused",
+    "now_ms": "1800000000456",
+    "op_request": {
+      "method": "callosum.push_submit",
+      "params": {
+        "collapse_id": "confirmation:7640d2f6389a",
+        "environment": "sandbox",
+        "expires_at_ms": "1800000300457",
+        "interruption_level": "active",
+        "kind": "confirmation_waiting",
+        "sealed_payload_base64": "AgICAgICAgICAg==",
+        "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+      }
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.expires_at_ms must be at most 5 minutes ahead"
+    }
+  },
+  {
+    "name": "expiry_on_delivery_refused",
+    "now_ms": "1800000000456",
+    "op_request": {
+      "method": "callosum.push_submit",
+      "params": {
+        "collapse_id": "thread:1",
+        "environment": "sandbox",
+        "expires_at_ms": "1800000290456",
+        "interruption_level": "active",
+        "kind": "delivery",
+        "sealed_payload_base64": "AgICAgICAgICAg==",
+        "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+      }
+    },
+    "refusal": {
+      "code": "fed_bad_request",
+      "message": "params.expires_at_ms is unknown"
+    }
+  },
+  {
+    "name": "withdrawal_after_expiry_accepted",
+    "now_ms": "1800000290457",
+    "op_request": {
+      "method": "callosum.push_submit",
+      "params": {
+        "collapse_id": "confirmation:7640d2f6389a",
+        "environment": "sandbox",
+        "interruption_level": "active",
+        "kind": "retraction",
+        "sealed_payload_base64": "AgICAgICAgICAg==",
+        "target_x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+      }
+    },
+    "worker_body": {
+      "collapse_id": "confirmation:7640d2f6389a",
+      "environment": "sandbox",
+      "interruption_level": "active",
+      "kind": "retraction",
+      "sealed_payload_base64": "AgICAgICAgICAg==",
+      "x25519_pubkey_hex": "abababababababababababababababababababababababababababababababab"
+    }
+  }
+]

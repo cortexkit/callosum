@@ -7,6 +7,7 @@ use base64::{
     engine::{general_purpose::GeneralPurpose, DecodePaddingMode, GeneralPurposeConfig},
     Engine,
 };
+use fed_core::time::now_ms;
 use subc_protocol::Principal;
 
 const PUSH_SUBMIT_REPLY_LIMIT: usize = 64 * 1024;
@@ -19,13 +20,12 @@ const SEALED_PAYLOAD_V2_KEY_ID_BYTES: usize = 8;
 /// layout and forwards the frame unchanged; it never opens it.
 const SEALED_PAYLOAD_V2_MIN_BYTES: usize = 1 + SEALED_PAYLOAD_V2_KEY_ID_BYTES + 1;
 const COLLAPSE_ID_MAX_BYTES: usize = 64;
-/// Every push kind the hosted worker builds a payload for the phone's push
-/// service. The set is
-/// closed because the worker, not the producer, writes each kind's alert text;
-/// a new kind ships here only after the worker knows it (docs/push-wire.md
-/// §4.3a). `retraction` and `resolved` are silent; the rest alert. New kinds go
-/// at the end so the generated vectors only gain entries.
-const PUSH_KINDS: [&str; 7] = [
+const CONFIRMATION_WAITING: &str = "confirmation_waiting";
+const CONFIRMATION_EXPIRY_WINDOW_MS: u64 = 5 * 60 * 1000;
+/// The set is closed because the hosted worker, not the producer, writes the
+/// alert text. Producers must wait for the worker and phone to support a new
+/// kind before sending it. `retraction` and `resolved` are silent.
+const PUSH_KINDS: [&str; 8] = [
     "delivery",
     "thread_update",
     "room_mention",
@@ -33,6 +33,7 @@ const PUSH_KINDS: [&str; 7] = [
     "resolved",
     "notice",
     "notice_summary",
+    CONFIRMATION_WAITING,
 ];
 
 fn validate_sealed_payload_len(decoded_len: usize, limit: usize) -> Result<(), String> {
@@ -56,16 +57,40 @@ fn bad(message: String) -> HandlerOutcome {
 fn request(body: &[u8]) -> Result<Value, String> {
     let value: Value =
         serde_json::from_slice(body).map_err(|_| "request body must be JSON".to_string())?;
-    request_value(&value)
+    request_value(&value, now_ms)
 }
 
-fn request_value(value: &Value) -> Result<Value, String> {
+fn validate_confirmation_expiry(
+    expiry: Option<&Value>,
+    clock: impl FnOnce() -> u64,
+) -> Result<(), String> {
+    let raw = expiry
+        .and_then(Value::as_str)
+        .ok_or("params.expires_at_ms must be a string")?;
+    let expiry_ms = raw
+        .parse::<u64>()
+        .ok()
+        .filter(|_| raw.bytes().all(|b| b.is_ascii_digit()))
+        .ok_or("params.expires_at_ms must be a decimal Unix timestamp in milliseconds")?;
+    let now = clock();
+    if expiry_ms <= now {
+        return Err("params.expires_at_ms must be in the future".into());
+    }
+    if expiry_ms - now > CONFIRMATION_EXPIRY_WINDOW_MS {
+        return Err("params.expires_at_ms must be at most 5 minutes ahead".into());
+    }
+    Ok(())
+}
+
+fn request_value(value: &Value, clock: impl FnOnce() -> u64) -> Result<Value, String> {
     if value["method"] != PUSH_SUBMIT_OPERATION {
         return Err("method must be callosum.push_submit".into());
     }
     let params = value["params"]
         .as_object()
         .ok_or("params must be an object")?;
+    let confirmation_waiting =
+        params.get("kind").and_then(Value::as_str) == Some(CONFIRMATION_WAITING);
     let fields = [
         "target_x25519_pubkey_hex",
         "environment",
@@ -75,7 +100,7 @@ fn request_value(value: &Value) -> Result<Value, String> {
         "interruption_level",
     ];
     for key in params.keys() {
-        if !fields.contains(&key.as_str()) {
+        if !(fields.contains(&key.as_str()) || (confirmation_waiting && key == "expires_at_ms")) {
             return Err(format!("params.{key} is unknown"));
         }
     }
@@ -138,6 +163,9 @@ fn request_value(value: &Value) -> Result<Value, String> {
         || (level == "time-sensitive" && matches!(string("kind"), "retraction" | "resolved"))
     {
         return Err("params.interruption_level is invalid for kind".into());
+    }
+    if confirmation_waiting {
+        validate_confirmation_expiry(params.get("expires_at_ms"), clock)?;
     }
     let mut result = params.clone();
     let target = result.remove("target_x25519_pubkey_hex").unwrap();
@@ -232,7 +260,7 @@ pub(super) async fn handle_value(
     // not submit learns nothing about which of its params would be accepted.
     let result = match authorize_caller(caller, PUSH_SUBMIT_OPERATION) {
         Err(refusal) => refusal,
-        Ok(()) => match request_value(value) {
+        Ok(()) => match request_value(value, now_ms) {
             Err(error) => bad(error),
             Ok(request) => submit(reader, &request).await,
         },
@@ -332,6 +360,225 @@ mod tests {
             module_id: "prefrontal".into(),
         }
     }
+
+    const CONFIRMATION_NOW_MS: u64 = 1_800_000_000_456;
+    const CONFIRMATION_EXPIRES_AT_MS: u64 = 1_800_000_290_456;
+    // Keep the published v3.2 vectors unchanged when adding a kind.
+    const V3_2_KINDS: [&str; 7] = [
+        "delivery",
+        "thread_update",
+        "room_mention",
+        "retraction",
+        "resolved",
+        "notice",
+        "notice_summary",
+    ];
+
+    fn confirmation_params(expiry: Option<Value>) -> Value {
+        let mut p = params();
+        p["kind"] = json!("confirmation_waiting");
+        p["collapse_id"] = json!("confirmation:7640d2f6389a");
+        if let Some(expiry) = expiry {
+            p["expires_at_ms"] = expiry;
+        }
+        p
+    }
+
+    fn confirmation_request(expiry: Option<Value>) -> Result<Value, String> {
+        let value = json!({"method":PUSH_SUBMIT_OPERATION,"params":confirmation_params(expiry)});
+        request_value(&value, || CONFIRMATION_NOW_MS)
+    }
+
+    #[test]
+    fn push_submit_confirmation_expiry_accepts_future_through_five_minutes() {
+        for offset in [1, 300_000] {
+            let expiry = json!((CONFIRMATION_NOW_MS + offset).to_string());
+            assert_eq!(
+                confirmation_request(Some(expiry.clone())).unwrap()["expires_at_ms"],
+                expiry,
+                "offset {offset} ms"
+            );
+        }
+    }
+
+    #[test]
+    fn push_submit_confirmation_expiry_is_required() {
+        assert_eq!(
+            confirmation_request(None).unwrap_err(),
+            "params.expires_at_ms must be a string"
+        );
+    }
+
+    #[test]
+    fn push_submit_confirmation_expiry_refuses_now_or_past() {
+        for expiry in [CONFIRMATION_NOW_MS, CONFIRMATION_NOW_MS - 1] {
+            assert_eq!(
+                confirmation_request(Some(json!(expiry.to_string()))).unwrap_err(),
+                "params.expires_at_ms must be in the future",
+                "expiry {expiry}"
+            );
+        }
+    }
+
+    #[test]
+    fn push_submit_confirmation_expiry_refuses_over_five_minutes() {
+        assert_eq!(
+            confirmation_request(Some(json!((CONFIRMATION_NOW_MS + 300_001).to_string())))
+                .unwrap_err(),
+            "params.expires_at_ms must be at most 5 minutes ahead"
+        );
+    }
+
+    #[test]
+    fn push_submit_confirmation_expiry_requires_decimal_string() {
+        for expiry in [Value::Null, json!(CONFIRMATION_EXPIRES_AT_MS)] {
+            assert_eq!(
+                confirmation_request(Some(expiry)).unwrap_err(),
+                "params.expires_at_ms must be a string"
+            );
+        }
+        for expiry in [
+            "".into(),
+            format!("+{CONFIRMATION_EXPIRES_AT_MS}"),
+            format!("-{CONFIRMATION_EXPIRES_AT_MS}"),
+            format!(" {CONFIRMATION_EXPIRES_AT_MS}"),
+            format!("{CONFIRMATION_EXPIRES_AT_MS}.0"),
+            "1e12".into(),
+            "١٨٠٠٠٠٠٢٩٠٤٥٦".into(),
+            "18446744073709551616".into(),
+        ] {
+            assert_eq!(
+                confirmation_request(Some(json!(expiry))).unwrap_err(),
+                "params.expires_at_ms must be a decimal Unix timestamp in milliseconds",
+                "expiry {expiry:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn push_submit_confirmation_expiry_is_unknown_for_every_other_kind() {
+        for kind in V3_2_KINDS {
+            for expiry in [Value::Null, json!(CONFIRMATION_EXPIRES_AT_MS.to_string())] {
+                let mut p = confirmation_params(Some(expiry));
+                p["kind"] = json!(kind);
+                assert_eq!(
+                    request(&body(p)).unwrap_err(),
+                    "params.expires_at_ms is unknown",
+                    "kind {kind}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn push_submit_confirmation_refuses_unsealed_content() {
+        for field in ["title", "body", "computer_name", "request_ref"] {
+            let mut p = confirmation_params(Some(json!(CONFIRMATION_EXPIRES_AT_MS.to_string())));
+            p[field] = json!("producer content");
+            let value = json!({"method":PUSH_SUBMIT_OPERATION,"params":p});
+            assert_eq!(
+                request_value(&value, || CONFIRMATION_NOW_MS).unwrap_err(),
+                format!("params.{field} is unknown")
+            );
+        }
+    }
+
+    #[test]
+    fn push_submit_confirmation_accepts_existing_silent_withdrawals_after_expiry() {
+        for kind in ["resolved", "retraction"] {
+            let mut p = confirmation_params(None);
+            p["kind"] = json!(kind);
+            let value = json!({"method":PUSH_SUBMIT_OPERATION,"params":p});
+            let sent = request_value(&value, || CONFIRMATION_EXPIRES_AT_MS + 1).unwrap();
+            assert_eq!(sent["collapse_id"], "confirmation:7640d2f6389a");
+            assert_eq!(sent["kind"], kind);
+            assert_eq!(sent["interruption_level"], "active");
+            assert_eq!(sent.as_object().unwrap().len(), 6);
+            assert!(sent.get("expires_at_ms").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn push_submit_confirmation_forwards_exact_body_without_producer_text() {
+        let expiry = (now_ms() + 120_000).to_string();
+        let p = confirmation_params(Some(json!(expiry)));
+        let root = temp_dir("submit-confirmation");
+        let (url, task) = push_device_stub("200 OK", br#"{"ok":true}"#.to_vec()).await;
+        let reader = test_push_device_reader(&url, &root);
+        assert_eq!(
+            response_value(handle(Some(&reader), Some(&caller()), &body(p)).await),
+            json!({"ok":true})
+        );
+        let wire = String::from_utf8(
+            tokio::time::timeout(Duration::from_secs(30), task)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(wire.starts_with("POST /v1/push/submit HTTP/1.1\r\n"));
+        let sent: Value = serde_json::from_str(wire.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(
+            sent,
+            json!({
+                "x25519_pubkey_hex": "ab".repeat(32),
+                "environment": "sandbox",
+                "sealed_payload_base64": "AgICAgICAgICAg==",
+                "kind": "confirmation_waiting",
+                "collapse_id": "confirmation:7640d2f6389a",
+                "interruption_level": "active",
+                "expires_at_ms": expiry,
+            })
+        );
+        drop(reader);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn push_submit_confirmation_bad_expiry_never_reaches_network() {
+        let root = temp_dir("submit-confirmation-refusals");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reader = test_push_device_reader(
+            &format!("ws://{}/v1/ws", listener.local_addr().unwrap()),
+            &root,
+        );
+        for (expiry, message) in [
+            (None, "params.expires_at_ms must be a string"),
+            (
+                Some(json!("1")),
+                "params.expires_at_ms must be in the future",
+            ),
+            (
+                Some(json!(u64::MAX.to_string())),
+                "params.expires_at_ms must be at most 5 minutes ahead",
+            ),
+        ] {
+            let op_body = body(confirmation_params(expiry));
+            let principal = caller();
+            let refusal = tokio::select! {
+                result = handle(Some(&reader), Some(&principal), &op_body) => result,
+                _ = listener.accept() => panic!("bad expiry must be refused before network"),
+            };
+            match refusal {
+                HandlerOutcome::Error {
+                    code,
+                    message: actual,
+                } => {
+                    assert_eq!(code, "fed_bad_request");
+                    assert_eq!(actual, message);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+        drop(reader);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn invalid() -> Vec<Value> {
         let cases = vec![
             ("target_x25519_pubkey_hex", json!("AB".repeat(32))),
@@ -822,12 +1069,76 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
+    fn push_submit_confirmation_v3_3_vectors_match_production() {
+        let expiry = json!(CONFIRMATION_EXPIRES_AT_MS.to_string());
+        let mut delivery = params();
+        delivery["expires_at_ms"] = expiry.clone();
+        let mut withdrawal = confirmation_params(None);
+        withdrawal["kind"] = json!("retraction");
+        let cases: Vec<_> = [
+            (
+                "confirmation_waiting_accepted",
+                CONFIRMATION_NOW_MS,
+                confirmation_params(Some(expiry)),
+            ),
+            (
+                "missing_expiry_refused",
+                CONFIRMATION_NOW_MS,
+                confirmation_params(None),
+            ),
+            (
+                "past_expiry_refused",
+                CONFIRMATION_NOW_MS,
+                confirmation_params(Some(json!((CONFIRMATION_NOW_MS - 1).to_string()))),
+            ),
+            (
+                "too_far_expiry_refused",
+                CONFIRMATION_NOW_MS,
+                confirmation_params(Some(json!((CONFIRMATION_NOW_MS + 300_001).to_string()))),
+            ),
+            ("expiry_on_delivery_refused", CONFIRMATION_NOW_MS, delivery),
+            (
+                "withdrawal_after_expiry_accepted",
+                CONFIRMATION_EXPIRES_AT_MS + 1,
+                withdrawal,
+            ),
+        ]
+        .into_iter()
+        .map(|(name, now, params)| {
+            let op_request: Value = serde_json::from_slice(&body(params)).unwrap();
+            let mut case = json!({"name":name,"now_ms":now.to_string(),"op_request":op_request});
+            match request_value(&op_request, || now) {
+                Ok(worker_body) => case["worker_body"] = worker_body,
+                Err(message) => {
+                    let HandlerOutcome::Error { code, message } = bad(message) else {
+                        unreachable!("bad requests return an error");
+                    };
+                    case["refusal"] = json!({"code":code,"message":message});
+                }
+            }
+            case
+        })
+        .collect();
+
+        let generated = format!("{}\n", serde_json::to_string_pretty(&cases).unwrap());
+        if let Some(output) = std::env::var_os("PUSH_SUBMIT_V3_3_VECTOR_OUTPUT") {
+            let output = std::path::PathBuf::from(output);
+            std::fs::create_dir_all(&output).unwrap();
+            std::fs::write(output.join("cases.json"), generated).unwrap();
+            return;
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/push-submit-v3.3/cases.json");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), generated);
+    }
+
+    #[test]
     fn push_submit_generated_vectors_match() {
         let mut requests = Vec::new();
         // What a producer sends to the local op, paired with the worker body
         // the op builds from it, so a producer can pin its own request bytes.
         let mut accepted = Vec::new();
-        for kind in PUSH_KINDS {
+        for kind in V3_2_KINDS {
             let mut p = params();
             p["kind"] = json!(kind);
             let op_body = body(p);
