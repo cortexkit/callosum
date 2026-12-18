@@ -146,6 +146,11 @@ async fn replay_roster_then_bind(
 }
 
 fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("doctor")) {
+        return fed_module::doctor::run(&args.collect::<Vec<_>>());
+    }
+
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     // This one binary plays both roles by argv. subc supervises it with
     // `--subc <connection-file>` (serve mode); any other invocation is the
@@ -352,6 +357,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         // name it in `x-ck-requires` (the vault's login sharing does), so apps
         // can say a setting has no effect without it. Never rename it.
         "connected-devices/v1".into(),
+        "doctor/v1".into(),
         PRESENCE_REQUEST_CAPABILITY.into(),
         ANY_DEVICE_PRESENCE_CAPABILITY.into(),
     ];

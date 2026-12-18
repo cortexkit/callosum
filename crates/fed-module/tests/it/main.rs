@@ -14,6 +14,7 @@ mod build_script;
 mod ckdev_binary_guard;
 mod desktop_approval;
 mod device_class;
+mod doctor;
 mod effect_status_list_packing;
 mod fed_cli;
 mod fed_wire_conformance_budget;

@@ -56,6 +56,21 @@ Most commands talk to the CortexKit daemon, which runs after `ck setup`.
 Commands that read the store need that daemon to have run at least once,
 because only it creates the store.
 
+### Doctor checks
+
+`ck doctor` checks Connected Devices without changing its data. It reports:
+
+- a store that cannot be read, was written by a newer version, or has an
+  unusually large write-ahead log;
+- a damaged record of removed devices;
+- a missing or out-of-date backup description, which the doctor can safely
+  create again;
+- whether Connected Devices is running and its store therefore cannot be
+  inspected safely.
+
+A full doctor check also verifies the store's integrity and the audit log's
+tamper-evident chain. A fresh installation with no store is not a fault.
+
 ### Join your account
 
 A computer must be enrolled in your CortexKit account before it can pair with

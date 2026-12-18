@@ -205,6 +205,63 @@ impl AuditPruneContinuation {
         null_tolerant_max(self.age_target_row_id, self.cap_target_row_id)
     }
 }
+/// Verify the retained audit chain from one consistent checkpoint snapshot on
+/// any connection. Retention prunes an old prefix; the checkpoint seals that
+/// prefix so the first retained row can still be verified against its
+/// predecessor. The explicit deferred transaction keeps the seal and row walk
+/// on one snapshot.
+pub(crate) fn verify_audit_chain_connection(
+    conn: &rusqlite::Connection,
+) -> rusqlite::Result<AuditChainState> {
+    let transaction = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
+    let checkpoint: Option<(i64, String)> = transaction
+        .query_row(
+            "SELECT sealed_row_id, sealed_row_hash
+             FROM fed_audit_checkpoint WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, audit_checkpoint_hash(row, 1)?)),
+        )
+        .optional()?;
+
+    let orphan_row_id = if let Some((sealed_row_id, _)) = checkpoint.as_ref() {
+        transaction
+            .query_row(
+                "SELECT row_id FROM fed_audit
+                 WHERE row_id <= ?1 ORDER BY row_id ASC LIMIT 1",
+                rusqlite::params![sealed_row_id],
+                |row| row.get(0),
+            )
+            .optional()?
+    } else {
+        None
+    };
+
+    let mut broken_at = orphan_row_id;
+    let mut saw_retained_row = false;
+    if broken_at.is_none() {
+        let (saw_rows, first_broken) = verify_audit_rows_through(
+            &transaction,
+            checkpoint.as_ref().map(|(sealed_row_id, _)| *sealed_row_id),
+            checkpoint
+                .as_ref()
+                .map(|(_, sealed_row_hash)| sealed_row_hash.clone())
+                .unwrap_or_else(|| GENESIS_HASH.to_string()),
+            None,
+        )?;
+        saw_retained_row = saw_rows;
+        broken_at = first_broken;
+    }
+
+    let state = match broken_at {
+        Some(row_id) => AuditChainState::BrokenAt { row_id },
+        None if checkpoint.is_some() && !saw_retained_row => AuditChainState::CheckpointOnly,
+        None if checkpoint.is_none() && !saw_retained_row => AuditChainState::Empty,
+        None => AuditChainState::Intact,
+    };
+    transaction.commit()?;
+    Ok(state)
+}
+
 impl FedStore {
     /// Register the optional process-global wake callback. The callback is
     /// deliberately separate from audit and relay transactions: a lost signal is
@@ -371,73 +428,12 @@ impl FedStore {
         result
     }
 
-    /// Verify the retained audit chain from one consistent checkpoint snapshot.
-    /// Retention prunes an old prefix; the checkpoint seals that prefix so the
-    /// first retained row can still be verified against its predecessor.
-    ///
-    /// Tests and test harnesses only: nothing in the daemon calls this. It
-    /// walks every retained row in one transaction while holding the store's
-    /// writer connection, which on a full log (hundreds of thousands of rows)
-    /// would stall every other store write. Pruning verifies incrementally
-    /// through `verify_audit_rows_through` instead. Exposing this to
-    /// operators would first need a batched walk.
+    /// Verify the retained audit chain through the store's serialized writer.
+    /// Offline diagnostics use [`verify_audit_chain_connection`] with their own
+    /// immutable connection instead of opening or migrating the managed store.
     #[cfg(test)]
     pub fn verify_audit_chain(&self) -> Result<AuditChainState, StoreError> {
-        self.store.with_conn(|conn| {
-            // The store mutex serializes this connection today; the explicit
-            // deferred transaction keeps the seal and retained-row walk on one
-            // snapshot if the store later grows additional connections.
-            let transaction =
-                rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
-            let checkpoint: Option<(i64, String)> = transaction
-                .query_row(
-                    "SELECT sealed_row_id, sealed_row_hash
-                     FROM fed_audit_checkpoint WHERE id = 1",
-                    [],
-                    |row| Ok((row.get(0)?, audit_checkpoint_hash(row, 1)?)),
-                )
-                .optional()?;
-
-            let orphan_row_id = if let Some((sealed_row_id, _)) = checkpoint.as_ref() {
-                transaction
-                    .query_row(
-                        "SELECT row_id FROM fed_audit
-                         WHERE row_id <= ?1 ORDER BY row_id ASC LIMIT 1",
-                        rusqlite::params![sealed_row_id],
-                        |row| row.get(0),
-                    )
-                    .optional()?
-            } else {
-                None
-            };
-
-            let mut broken_at = orphan_row_id;
-            let mut saw_retained_row = false;
-            if broken_at.is_none() {
-                let (saw_rows, first_broken) = verify_audit_rows_through(
-                    &transaction,
-                    checkpoint.as_ref().map(|(sealed_row_id, _)| *sealed_row_id),
-                    checkpoint
-                        .as_ref()
-                        .map(|(_, sealed_row_hash)| sealed_row_hash.clone())
-                        .unwrap_or_else(|| GENESIS_HASH.to_string()),
-                    None,
-                )?;
-                saw_retained_row = saw_rows;
-                broken_at = first_broken;
-            }
-
-            let state = match broken_at {
-                Some(row_id) => AuditChainState::BrokenAt { row_id },
-                None if checkpoint.is_some() && !saw_retained_row => {
-                    AuditChainState::CheckpointOnly
-                }
-                None if checkpoint.is_none() && !saw_retained_row => AuditChainState::Empty,
-                None => AuditChainState::Intact,
-            };
-            transaction.commit()?;
-            Ok(state)
-        })
+        self.store.with_conn(verify_audit_chain_connection)
     }
 
     /// Audit row count (observability/test helper).

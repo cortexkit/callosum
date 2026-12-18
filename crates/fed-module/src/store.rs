@@ -134,7 +134,7 @@ const TRUST_IMPORT_MARKER: &str = "trust_import_v1";
 const TRUST_STORE_MODULE_ID: &str = "callosum";
 const TRUST_STORE_NAMESPACE: &str = "default";
 const TRUST_IMPORT_SIDECAR: &str = "trust-import.json";
-const ROSTER_RETIREMENTS_JOURNAL: &str = "roster-retirements.jsonl";
+pub(crate) const ROSTER_RETIREMENTS_JOURNAL: &str = "roster-retirements.jsonl";
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
@@ -668,7 +668,7 @@ struct SharedLeaseFile {
 mod import_gate_tests;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum RosterJournalEntry {
+pub(crate) enum RosterJournalEntry {
     Retire {
         peer_pubkey_hex: String,
         roster_version_retired: u64,
@@ -694,7 +694,7 @@ struct JournalRepairRecord<'a> {
     at_ms: u64,
 }
 
-const ENGRAM_CATALOG: &str = "engram-catalog.json";
+pub(crate) const ENGRAM_CATALOG: &str = "engram-catalog.json";
 
 /// Engram's backup catalog for this module: which files it backs up and how.
 /// The store is copied whole through SQLite's online backup API while the
@@ -707,7 +707,7 @@ const ENGRAM_CATALOG: &str = "engram-catalog.json";
 /// Logs, lease files and staged deploy copies are rebuildable and left out.
 /// Device keys and tokens live under ~/.config, not in this folder.
 /// The bytes must stay identical between runs; engram validates the shape.
-const ENGRAM_CATALOG_BYTES: &str = r#"{
+pub(crate) const ENGRAM_CATALOG_BYTES: &str = r#"{
  "schema_version": 1,
  "module_id": "callosum",
  "entries": [
@@ -2197,6 +2197,7 @@ mod tests {
 
 mod audit;
 pub use audit::audit_cli_rows;
+pub(crate) use audit::verify_audit_chain_connection;
 #[cfg(test)]
 use audit::AuditBreakStatus;
 use audit::*;
@@ -2330,6 +2331,7 @@ pub use trust::import_trust_document;
 pub(crate) use trust::is_trust_export;
 pub use trust::AccountPresence;
 use trust::*;
+pub(crate) use trust::{current_schema_version, parse_roster_retirement_journal};
 
 #[cfg(test)]
 macro_rules! source_files {

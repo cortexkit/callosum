@@ -97,7 +97,7 @@ pub(crate) fn is_trust_export(reader: impl std::io::Read) -> bool {
         .is_ok_and(|document| trust_digest(&document).is_ok_and(|digest| digest == document.digest))
 }
 
-pub(super) fn current_schema_version(conn: &rusqlite::Connection) -> rusqlite::Result<u32> {
+pub(crate) fn current_schema_version(conn: &rusqlite::Connection) -> rusqlite::Result<u32> {
     let version_table_exists = table_exists(conn, "cortexkit_schema_version")?;
     if !version_table_exists {
         return Ok(0);
@@ -1146,7 +1146,7 @@ pub(super) fn read_roster_retirement_journal(
 ///   device again. Nothing removed comes back; the person pairs it again.
 ///
 /// The next append repairs the tail (`repair_journal_tail`).
-pub(super) fn parse_roster_retirement_journal(
+pub(crate) fn parse_roster_retirement_journal(
     raw: impl AsRef<[u8]>,
 ) -> Result<Vec<RosterJournalEntry>, StoreError> {
     let raw = raw.as_ref();

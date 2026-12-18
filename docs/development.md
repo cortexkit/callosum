@@ -23,6 +23,20 @@ JSON object of exact internal limits, for example
 is read at startup and overrides the corresponding settings-derived values in
 test builds only. The production binary does not recognize the variable.
 
+## Doctor log-template manifest
+
+After changing logging calls or doctor manifest metadata in `crates/fed-module`,
+regenerate the embedded manifest through the `cortexkit-log-manifest` library API:
+
+```sh
+CK_CALLOSUM_WRITE_DOCTOR_MANIFEST=1 cargo test --locked -p fed-module --lib \
+  doctor::tests::doctor_manifest_is_fresh -- --exact
+```
+
+Without the environment variable, the same test regenerates in memory and
+byte-compares the checked-in file. Review the resulting template and digest
+changes before committing them.
+
 ## Vendored cross-repo vectors: drift check
 
 Run `python3 test-vectors/scan-vendored-ids.py` (`--verbose` for per-file counts).
