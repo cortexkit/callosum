@@ -3849,6 +3849,7 @@ mod tests {
             "agent-run-scopes/v1",
             "scope-workdir/v1",
             "connected-devices/v1",
+            "doctor/v1",
             "presence-request/v1",
             "presence-request-any/v1",
         ];
