@@ -3,14 +3,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use cortexkit_doctor::FindingId;
 use cortexkit_doctor_conformance::{Adapter, Outcome};
 use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
 use fed_module::store::FedStore;
 
 struct CallosumDoctor {
     program: PathBuf,
-    fixable_id: FindingId,
 }
 
 impl Adapter for CallosumDoctor {
@@ -43,10 +41,6 @@ impl Adapter for CallosumDoctor {
         Ok(())
     }
 
-    fn fixable_id(&self) -> Option<&FindingId> {
-        Some(&self.fixable_id)
-    }
-
     fn non_prompting(&self) -> bool {
         true
     }
@@ -56,7 +50,6 @@ impl Adapter for CallosumDoctor {
 fn doctor_v1_conformance() {
     let mut adapter = CallosumDoctor {
         program: crate::common::ckdev_binary(Path::new(env!("CARGO_BIN_EXE_ck-callosum"))),
-        fixable_id: FindingId::new("engram_catalog.stale").expect("static finding id"),
     };
     let results = cortexkit_doctor_conformance::run(&mut adapter);
     let names: Vec<_> = results.iter().map(|result| result.name).collect();
@@ -80,7 +73,11 @@ fn doctor_v1_conformance() {
         let expected_skip = matches!(
             (result.name, &result.outcome),
             (
-                "fix.module_running" | "fix.full_recheck",
+                "fix.stale_digest"
+                    | "fix.module_running"
+                    | "fix.no_terminal"
+                    | "fix.full_recheck"
+                    | "fix.no_change_on_refusal",
                 Outcome::Skipped { .. }
             )
         );

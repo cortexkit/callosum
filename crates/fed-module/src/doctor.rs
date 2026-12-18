@@ -13,10 +13,9 @@ use std::{
 };
 
 use cortexkit_doctor::{
-    module::{self, CheckError, FixOutcome, FixRefusal, PreflightError},
+    module::{self, CheckError, FixOutcome, PreflightError},
     Evidence, EvidenceValue, Finding, FindingId, Fix, Mode, Severity,
 };
-use cortexkit_lease::{FileLeaseStore, LeaseError, LeaseKey, LeaseStore};
 use rusqlite::{Connection, OpenFlags};
 
 use crate::store::{self, AuditChainState, STORE_SCHEMA_VERSION};
@@ -26,16 +25,12 @@ const STORE_UNREADABLE_SUMMARY: &str = "Connected Devices' store can't be read, 
 const STORE_NEWER_SUMMARY: &str = "Connected Devices' store was upgraded by a newer version, so this version won't start on it. Run `ck upgrade` to install the newest release.";
 const STORE_WAL_LARGE_SUMMARY: &str = "Connected Devices' store has a write-ahead log over 256 MiB. Restart it with `ck module restart callosum` to shrink it.";
 const RETIREMENTS_UNREADABLE_SUMMARY: &str = "Connected Devices' record of removed devices is damaged, so restoring paired devices from a backup will fail. Send a doctor report so it can be repaired.";
-const ENGRAM_CATALOG_STALE_SUMMARY: &str = "Connected Devices' backup description file is missing or out of date, so backups may leave out its paired devices.";
+const ENGRAM_CATALOG_STALE_SUMMARY: &str = "Connected Devices' backup description file is missing or out of date, so backups may leave out its paired devices. Run `ck module restart callosum` to write it again.";
 const STORE_CORRUPT_SUMMARY: &str = "Connected Devices' store failed its integrity check. Restore Connected Devices from Backup & Restore in Alfonso Desktop.";
 const AUDIT_CHAIN_BROKEN_SUMMARY: &str =
     "Connected Devices' audit log has a break in its tamper-evident chain. Send a doctor report.";
-const ENGRAM_CATALOG_FIX_STEP: &str =
-    "Write the backup description file again from this version of Connected Devices.";
-
 const ENGRAM_CATALOG_ID: &str = "engram_catalog.stale";
 const WAL_LARGE_THRESHOLD_BYTES: u64 = 256 * 1024 * 1024;
-const CATALOG_FIX_TIMEOUT_MS: u64 = 10_000;
 const DOCTOR_MANIFEST: &str = include_str!("../doctor-manifest.json");
 
 /// Run a doctor invocation. The binary calls this before every normal
@@ -86,7 +81,6 @@ fn check(mode: Mode) -> Result<Vec<Finding>, CheckError> {
 }
 
 struct DoctorPaths {
-    module_dir: PathBuf,
     store: PathBuf,
     wal: PathBuf,
     shm: PathBuf,
@@ -104,7 +98,6 @@ impl DoctorPaths {
             retirements: module_dir.join(store::ROSTER_RETIREMENTS_JOURNAL),
             catalog: module_dir.join(store::ENGRAM_CATALOG),
             store,
-            module_dir,
         }
     }
 }
@@ -288,24 +281,12 @@ fn check_non_store_findings(paths: &DoctorPaths, store_exists: bool, findings: &
     }
 
     if store_exists && !catalog_is_current(&paths.catalog) {
-        let id = finding_id(ENGRAM_CATALOG_ID);
-        let fix = Fix::safe(
-            &id,
-            false,
-            vec![ENGRAM_CATALOG_FIX_STEP.to_owned()],
-            CATALOG_FIX_TIMEOUT_MS,
-        )
-        .expect("the static catalog fix plan is valid");
-        findings.push(
-            Finding::new(
-                id,
-                Severity::Warning,
-                ENGRAM_CATALOG_STALE_SUMMARY,
-                Vec::new(),
-                fix,
-            )
-            .expect("the static catalog finding is valid"),
-        );
+        findings.push(no_fix_finding(
+            ENGRAM_CATALOG_ID,
+            Severity::Warning,
+            ENGRAM_CATALOG_STALE_SUMMARY,
+            Vec::new(),
+        ));
     }
 }
 
@@ -422,73 +403,12 @@ fn no_fix_finding(id: &str, severity: Severity, summary: &str, evidence: Vec<Evi
     .expect("the static finding is valid")
 }
 
-fn preflight(finding: &Finding) -> Result<(), PreflightError> {
-    if finding.id().as_str() != ENGRAM_CATALOG_ID {
-        return Err(PreflightError::Failed);
-    }
-    // Taking the file lease advances its writer epoch. That belongs to the
-    // apply, not to a preflight whose confirmation may still be refused.
-    Ok(())
+fn preflight(_finding: &Finding) -> Result<(), PreflightError> {
+    Err(PreflightError::Failed)
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum CatalogApplyError {
-    PlanChanged,
-    FilesInUse,
-    LockFailed,
-    WriteFailed,
-}
-
-fn apply_fix(finding: Finding) -> FixOutcome {
-    if finding.id().as_str() != ENGRAM_CATALOG_ID {
-        return FixOutcome::failed("unknown_finding", Vec::new())
-            .expect("the static fix failure is valid");
-    }
-    let data_home = PathBuf::from(cortexkit_store_types::resolve_data_home());
-    match apply_catalog_fix_at(&data_home) {
-        Ok(_) => FixOutcome::fixed(Vec::new()).expect("empty fix evidence is valid"),
-        Err(CatalogApplyError::PlanChanged) => FixOutcome::refused(FixRefusal::PlanChanged),
-        Err(CatalogApplyError::FilesInUse) => FixOutcome::refused(FixRefusal::FilesInUse),
-        Err(CatalogApplyError::LockFailed) => FixOutcome::failed("catalog_lock_failed", Vec::new())
-            .expect("the static fix failure is valid"),
-        Err(CatalogApplyError::WriteFailed) => {
-            FixOutcome::failed("catalog_write_failed", Vec::new())
-                .expect("the static fix failure is valid")
-        }
-    }
-}
-
-/// Rewrite the generated backup catalog while holding the same exclusive store
-/// lease as normal module startup. The second staleness check and the shared
-/// atomic writer both run under that lease; an already-current file is a no-op.
-fn apply_catalog_fix_at(data_home: &Path) -> Result<bool, CatalogApplyError> {
-    let paths = DoctorPaths::new(data_home);
-    if !paths.store.is_file() {
-        return Err(CatalogApplyError::PlanChanged);
-    }
-    if catalog_is_current(&paths.catalog) {
-        return Ok(false);
-    }
-    let _lease = acquire_catalog_lease(&paths)?;
-    if !paths.store.is_file() {
-        return Err(CatalogApplyError::PlanChanged);
-    }
-    if catalog_is_current(&paths.catalog) {
-        return Ok(false);
-    }
-    store::ensure_engram_catalog(&paths.module_dir).map_err(|_| CatalogApplyError::WriteFailed)
-}
-
-fn acquire_catalog_lease(
-    paths: &DoctorPaths,
-) -> Result<Box<dyn cortexkit_lease::LeaseHandle>, CatalogApplyError> {
-    let key = LeaseKey::new("callosum", "sqlite", "default");
-    FileLeaseStore::new(&paths.module_dir)
-        .acquire(&key)
-        .map_err(|error| match error {
-            LeaseError::Held { .. } => CatalogApplyError::FilesInUse,
-            LeaseError::Io(_) => CatalogApplyError::LockFailed,
-        })
+fn apply_fix(_finding: Finding) -> FixOutcome {
+    FixOutcome::failed("unknown_finding", Vec::new()).expect("the static fix failure is valid")
 }
 
 #[cfg(test)]

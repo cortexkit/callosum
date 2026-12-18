@@ -13,7 +13,7 @@ impl Fixture {
         let temp = TestDir::new(&format!("callosum-doctor-{label}"));
         let data_home = temp.to_path_buf();
         let paths = DoctorPaths::new(&data_home);
-        fs::create_dir_all(&paths.module_dir).unwrap();
+        fs::create_dir_all(paths.store.parent().unwrap()).unwrap();
         Self {
             _temp: temp,
             data_home,
@@ -24,7 +24,7 @@ impl Fixture {
     fn migrated(label: &str) -> Self {
         let fixture = Self::new(label);
         drop(FedStore::open(&descriptor(&fixture.paths.store)).unwrap());
-        store::ensure_engram_catalog(&fixture.paths.module_dir).unwrap();
+        store::ensure_engram_catalog(fixture.paths.store.parent().unwrap()).unwrap();
         fixture
     }
 
@@ -191,29 +191,16 @@ fn non_regular_retirement_journal_is_unreadable() {
 }
 
 #[test]
-fn catalog_fix_rewrites_atomically_and_a_second_apply_is_a_no_op() {
-    let fixture = Fixture::migrated("catalog-fix");
+fn missing_catalog_is_reported_without_a_fix() {
+    let fixture = Fixture::migrated("missing-catalog");
     fs::remove_file(&fixture.paths.catalog).unwrap();
     let findings = fixture.check(Mode::Quick);
     assert_eq!(ids(&findings), vec![ENGRAM_CATALOG_ID]);
     let catalog = finding(&findings, ENGRAM_CATALOG_ID);
     assert_eq!(catalog.severity(), Severity::Warning);
-    assert_eq!(catalog.fix().class(), cortexkit_doctor::FixClass::Safe);
+    assert_eq!(catalog.fix().class(), cortexkit_doctor::FixClass::None);
     assert!(!catalog.fix().needs_stop());
-    assert_eq!(
-        catalog.fix().plan().unwrap().steps(),
-        &[ENGRAM_CATALOG_FIX_STEP.to_owned()]
-    );
-
-    assert_eq!(apply_catalog_fix_at(&fixture.data_home), Ok(true));
-    assert_eq!(
-        fs::read(&fixture.paths.catalog).unwrap(),
-        store::ENGRAM_CATALOG_BYTES.as_bytes()
-    );
-    let first_bytes = fs::read(&fixture.paths.catalog).unwrap();
-    assert_eq!(apply_catalog_fix_at(&fixture.data_home), Ok(false));
-    assert_eq!(fs::read(&fixture.paths.catalog).unwrap(), first_bytes);
-    assert!(fixture.check(Mode::Quick).is_empty());
+    assert!(catalog.fix().plan().is_none());
 }
 
 #[test]
@@ -326,19 +313,6 @@ fn check_does_not_change_the_store_or_create_sidecars() {
 }
 
 #[test]
-fn catalog_apply_refuses_a_held_store_lease_without_writing() {
-    let fixture = Fixture::migrated("catalog-locked");
-    fs::remove_file(&fixture.paths.catalog).unwrap();
-    let held = acquire_catalog_lease(&fixture.paths).unwrap();
-    assert_eq!(
-        apply_catalog_fix_at(&fixture.data_home),
-        Err(CatalogApplyError::FilesInUse)
-    );
-    assert!(!fixture.paths.catalog.exists());
-    drop(held);
-}
-
-#[test]
 fn sqlite_uri_escapes_path_delimiters() {
     let fixture = Fixture::migrated("uri space#%");
     assert!(fixture.check(Mode::Full).is_empty());
@@ -355,7 +329,6 @@ fn summaries_fit_the_wire_limit() {
         ENGRAM_CATALOG_STALE_SUMMARY,
         STORE_CORRUPT_SUMMARY,
         AUDIT_CHAIN_BROKEN_SUMMARY,
-        ENGRAM_CATALOG_FIX_STEP,
     ] {
         assert!((1..=200).contains(&summary.chars().count()), "{summary}");
         assert!(!summary.chars().any(|character| {
