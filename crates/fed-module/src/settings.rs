@@ -26,17 +26,48 @@ const MINUTE: u64 = 60 * SECOND;
 const HOUR: u64 = 60 * MINUTE;
 const DAY: u64 = 24 * HOUR;
 
-fn leaf(mut shape: Value, title: &str, description: &str, apply: &str) -> Value {
+/// The least technical Settings level that shows a setting. Simple holds the
+/// choices a person makes about privacy and safety, Advanced the network and
+/// retention choices of someone setting up connections, and Expert the service
+/// addresses and per-connection limits that only matter when debugging.
+#[derive(Clone, Copy)]
+enum Level {
+    Simple,
+    Advanced,
+    Expert,
+}
+
+impl Level {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Simple => "simple",
+            Self::Advanced => "advanced",
+            Self::Expert => "expert",
+        }
+    }
+}
+
+fn leaf(mut shape: Value, level: Level, title: &str, description: &str, apply: &str) -> Value {
     shape["title"] = json!(title);
     shape["description"] = json!(description);
     shape["x-ck-layers"] = json!(["user"]);
     shape["x-ck-apply"] = json!(apply);
+    shape["x-ck-level"] = json!(level.as_str());
     shape
 }
 
-fn integer(title: &str, description: &str, default: u64, min: u64, max: u64, apply: &str) -> Value {
+fn integer(
+    level: Level,
+    title: &str,
+    description: &str,
+    default: u64,
+    min: u64,
+    max: u64,
+    apply: &str,
+) -> Value {
     leaf(
         json!({"type":"integer", "default":default, "minimum":min, "maximum":max}),
+        level,
         title,
         description,
         apply,
@@ -48,37 +79,38 @@ fn group(title: &str, properties: Value) -> Value {
 }
 
 pub fn document() -> Value {
+    use Level::{Advanced, Expert, Simple};
     let mut root = group(
         "Connected Devices",
         json!({
             "network": group("Network", json!({
-                "listen_address": leaf(json!({"type":"string", "default":""}), "Listen address", "IP address and port for incoming device connections. Leave empty to dial out only.", "module_restart"),
-                "announce_on_local_network": leaf(json!({"type":"boolean", "default":true}), "Announce on the local network", "Let other devices on this network discover this computer. The announcement is visible to anyone on the local network.", "module_restart"),
-                "router_port_mapping": leaf(json!({"type":"boolean", "default":true}), "Router port mapping", "Ask the router to map a port for incoming device connections.", "live"),
+                "listen_address": leaf(json!({"type":"string", "default":""}), Advanced, "Listen address", "IP address and port for incoming device connections. Leave empty to dial out only.", "module_restart"),
+                "announce_on_local_network": leaf(json!({"type":"boolean", "default":true}), Simple, "Announce on the local network", "Let other devices on this network discover this computer. The announcement is visible to anyone on the local network. Needs a listen address.", "module_restart"),
+                "router_port_mapping": leaf(json!({"type":"boolean", "default":true}), Advanced, "Router port mapping (UPnP)", "Ask the router through UPnP to forward the listen port to this computer, so devices outside this network can connect directly. Needs a listen address.", "live"),
             })),
             "cloud": group("Cloud", json!({
-                "service_url": leaf(json!({"type":"string", "default":SERVICE_URL}), "Service URL", "WebSocket URL of the cloud service that coordinates device connections.", "module_restart"),
-                "relay_url": leaf(json!({"type":"string", "default":RELAY_URL}), "Relay URL", "WebSocket base URL used when devices cannot connect directly.", "module_restart"),
+                "service_url": leaf(json!({"type":"string", "default":SERVICE_URL}), Expert, "Service URL", "WebSocket URL of the cloud service that coordinates device connections.", "module_restart"),
+                "relay_url": leaf(json!({"type":"string", "default":RELAY_URL}), Expert, "Relay URL", "WebSocket base URL used when devices cannot connect directly.", "module_restart"),
             })),
             "audit": group("Audit", json!({
-                "keep_days": integer("Days to keep audit records", "How many days to keep audit records before pruning.", 30, 1, 3_650, "live"),
-                "max_records": integer("Maximum audit records", "Number of audit records to keep before pruning the oldest records.", 500_000, 1_000, 100_000_000, "live"),
+                "keep_days": integer(Advanced, "Days to keep audit records", "How many days to keep audit records before pruning.", 30, 1, 3_650, "live"),
+                "max_records": integer(Expert, "Maximum audit records", "Number of audit records to keep before pruning the oldest records.", 500_000, 1_000, 100_000_000, "live"),
             })),
             "devices": group("Devices", json!({
-                "calls_at_once": integer("Concurrent calls", "Maximum simultaneous calls per device connection.", 64, 1, 4096, "new_sessions"),
-                "live_watches": integer("Live watches", "Maximum live watches per device connection.", 16, 1, 64, "new_sessions"),
-                "max_message_mb": integer("Maximum message size", "Maximum message size in megabytes (1,048,576 bytes each) per device connection.", 16, 1, u32::MAX as u64 / MB, "new_sessions"),
-                "call_time_limit_minutes": integer("Call time limit", "Time limit in minutes for a call without a shorter deadline.", 5, 1, 60, "new_sessions"),
-                "reconnect_grace_seconds": integer("Reconnect grace period", "Seconds a device has to resume its connection.", 90, 1, 300, "new_sessions"),
-                "change_records_keep_hours": integer("Hours to keep change records", "How many hours per device to keep settled change records before pruning.", 24, 0, 8_760, "live"),
-                "change_records_max": integer("Maximum change records", "Maximum number of change records retained per device.", 4096, 1, 1_000_000, "live"),
-                "change_records_max_mb": integer("Maximum change-record storage", "Maximum change-record storage per device in megabytes (1,048,576 bytes each).", 256, 1, 65_536, "live"),
-                "confirm_sharing_on": leaf(json!({"type":"boolean", "default":true, "x-ck-bound":"raise_only", "x-ck-ordering":[false, true]}), "Confirm turning on sharing", "Ask for this computer's approval when turning on a sharing switch.", "live"),
-                "confirm_hub_change": leaf(json!({"type":"boolean", "default":true, "x-ck-bound":"raise_only", "x-ck-ordering":[false, true]}), "Confirm message hub changes", "Ask for this computer's approval when choosing or clearing the message hub.", "live"),
-                "access_changes_from": leaf(json!({"type":"string", "enum":["computer", "app_only"], "default":"computer", "x-ck-bound":"raise_only", "x-ck-ordering":["computer", "app_only"]}), "Allow device access changes from", "Choose whether device access can be granted from this computer or only from the Alfonso app.", "live"),
+                "calls_at_once": integer(Expert, "Concurrent calls", "Maximum simultaneous calls per device connection.", 64, 1, 4096, "new_sessions"),
+                "live_watches": integer(Expert, "Live watches", "Maximum live watches per device connection.", 16, 1, 64, "new_sessions"),
+                "max_message_mb": integer(Expert, "Maximum message size", "Maximum message size in megabytes (1,048,576 bytes each) per device connection.", 16, 1, u32::MAX as u64 / MB, "new_sessions"),
+                "call_time_limit_minutes": integer(Advanced, "Call time limit", "Time limit in minutes for a call without a shorter deadline.", 5, 1, 60, "new_sessions"),
+                "reconnect_grace_seconds": integer(Expert, "Reconnect grace period", "Seconds a device has to resume its connection.", 90, 1, 300, "new_sessions"),
+                "change_records_keep_hours": integer(Expert, "Hours to keep change records", "How many hours per device to keep settled change records before pruning.", 24, 0, 8_760, "live"),
+                "change_records_max": integer(Expert, "Maximum change records", "Maximum number of change records retained per device.", 4096, 1, 1_000_000, "live"),
+                "change_records_max_mb": integer(Expert, "Maximum change-record storage", "Maximum change-record storage per device in megabytes (1,048,576 bytes each).", 256, 1, 65_536, "live"),
+                "confirm_sharing_on": leaf(json!({"type":"boolean", "default":true, "x-ck-bound":"raise_only", "x-ck-ordering":[false, true]}), Simple, "Confirm turning on sharing", "Ask for this computer's approval when turning on a sharing switch.", "live"),
+                "confirm_hub_change": leaf(json!({"type":"boolean", "default":true, "x-ck-bound":"raise_only", "x-ck-ordering":[false, true]}), Advanced, "Confirm message hub changes", "Ask for this computer's approval when choosing or clearing the message hub.", "live"),
+                "access_changes_from": leaf(json!({"type":"string", "enum":["computer", "app_only"], "default":"computer", "x-ck-bound":"raise_only", "x-ck-ordering":["computer", "app_only"]}), Simple, "Allow device access changes from", "Choose whether device access can be granted from this computer or only from the Alfonso app.", "live"),
             })),
             "remote_tools": group("Remote tools", json!({
-                "enabled": leaf(json!({"type":"boolean", "default":true, "x-ck-bound":"lower_only", "x-ck-ordering":[false, true], "x-ck-safety":{"locked":{"value":false, "line":"Your tools on other computers are off"}}}), "Use tools on other computers", "Let agents on this computer use tools on your other paired computers.", "live"),
+                "enabled": leaf(json!({"type":"boolean", "default":true, "x-ck-bound":"lower_only", "x-ck-ordering":[false, true], "x-ck-safety":{"locked":{"value":false, "line":"Your tools on other computers are off"}}}), Simple, "Use tools on other computers", "Let agents on this computer use tools on your other paired computers.", "live"),
             })),
         }),
     );
@@ -764,6 +796,52 @@ mod tests {
             }
         }
         check(&document, "");
+    }
+
+    #[test]
+    fn every_setting_declares_its_settings_level() {
+        // Apps show an untagged setting only under Advanced, so every leaf
+        // names its level, and groups stay untagged so each leaf decides.
+        let declared = document();
+        let mut levels = std::collections::BTreeMap::new();
+        for (group, node) in declared["properties"].as_object().unwrap() {
+            assert!(node.get("x-ck-level").is_none(), "group {group} is tagged");
+            for (key, leaf) in node["properties"].as_object().unwrap() {
+                let level = leaf["x-ck-level"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("/{group}/{key} has no level"));
+                levels.insert(format!("/{group}/{key}"), level.to_owned());
+            }
+        }
+        let named = |level: &str| {
+            levels
+                .iter()
+                .filter(|(_, l)| l.as_str() == level)
+                .map(|(path, _)| path.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            named("simple"),
+            [
+                "/devices/access_changes_from",
+                "/devices/confirm_sharing_on",
+                "/network/announce_on_local_network",
+                "/remote_tools/enabled",
+            ]
+        );
+        assert_eq!(
+            named("advanced"),
+            [
+                "/audit/keep_days",
+                "/devices/call_time_limit_minutes",
+                "/devices/confirm_hub_change",
+                "/network/listen_address",
+                "/network/router_port_mapping",
+            ]
+        );
+        assert_eq!(named("expert").len(), 10);
+        assert_eq!(levels.len(), 19);
+        Schema::new(declared).expect("daemon accepts the level annotations");
     }
 
     #[test]
