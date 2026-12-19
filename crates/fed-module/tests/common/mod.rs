@@ -336,6 +336,30 @@ pub(crate) fn edit_device_fixture(
     tx.commit().unwrap();
 }
 
+/// The listen address a rig fixture asks for, refusing any fixture that leaves
+/// it out or could open a reachable port. Callosum's own default listens on
+/// every network on port 7841: parallel rigs would collide on it and open the
+/// port on the owner's real networks. A rig either asks for an OS-assigned
+/// loopback port (`"127.0.0.1:0"` or `"[::1]:0"`) or for no listener (`""`).
+pub(crate) fn rig_listen_address(fixture: &Value) -> &str {
+    let address = fixture["listen_addr"].as_str().unwrap_or_else(|| {
+        panic!(
+            "daemon test rigs must set listen_addr to an OS-assigned loopback port such as \
+             \"127.0.0.1:0\", or to \"\" for no listener; leaving it out listens on every \
+             network on port 7841"
+        )
+    });
+    let allowed = address.is_empty()
+        || address
+            .parse::<std::net::SocketAddr>()
+            .is_ok_and(|address| address.ip().is_loopback() && address.port() == 0);
+    assert!(
+        allowed,
+        "daemon test rigs must listen on an OS-assigned loopback port or not at all, not {address:?}"
+    );
+    address
+}
+
 /// Translate rig input into the three resources the serving process uses:
 /// managed settings, the vault, and paired-device state. The rig input never
 /// becomes a file read by Callosum.
@@ -356,6 +380,7 @@ fn prepare_callosum_fixture(config: &mut Value, rig: &Path) {
     let Some(mut fixture) = module.remove("test_fixture") else {
         return;
     };
+    let listen_address = rig_listen_address(&fixture).to_owned();
     let key_path = fixture["device_key_path"]
         .as_str()
         .expect("fixture identity path");
@@ -386,11 +411,11 @@ fn prepare_callosum_fixture(config: &mut Value, rig: &Path) {
         std::fs::write(vault_path, serde_json::to_vec(&vault).unwrap()).unwrap();
     }
 
-    let mut settings =
-        json!({"network": {"announce_on_local_network":false,"router_port_mapping":false}});
-    if let Some(addr) = fixture["listen_addr"].as_str() {
-        settings["network"]["listen_address"] = json!(addr);
-    }
+    let mut settings = json!({"network": {
+        "listen_address": listen_address,
+        "announce_on_local_network": false,
+        "router_port_mapping": false,
+    }});
     if let Some(rdv) = fixture["rendezvous"].as_object() {
         settings["cloud"] =
             json!({"service_url":rdv["control_url"],"relay_url":rdv["relay_base_url"]});

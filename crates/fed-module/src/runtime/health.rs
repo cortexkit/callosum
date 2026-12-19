@@ -35,6 +35,7 @@ impl Default for HealthState {
             rendezvous_credential_error: AtomicBool::new(false),
             identity_error: std::sync::Mutex::new(None),
             candidate_publication: std::sync::Mutex::new(CandidatePublicationHealth::Healthy),
+            listen_failure: std::sync::Mutex::new(None),
             bus_publish: StdMutex::default(),
             wan_port_mapping: std::sync::Mutex::new((
                 crate::wan_mapping::MappingState::Unsupported,
@@ -131,13 +132,75 @@ impl BusPublishHealth {
 #[derive(Default)]
 struct HealthIssues {
     failing: Option<&'static str>,
-    degraded: [Option<Cow<'static, str>>; 12],
+    degraded: [Option<Cow<'static, str>>; 13],
 }
 
 /// The health reason while audit rows go unrecorded. One plain line, well
 /// within the summary limit even beside the longest other reason.
 pub(super) const AUDIT_ROWS_UNRECORDED: &str =
     "device activity history isn't being recorded; see the Connected Devices log";
+
+/// The listen address startup could not open, kept for health.
+pub(super) struct ListenFailure {
+    address: String,
+    error: String,
+    reason: String,
+}
+
+/// The health reason when the listen address cannot be opened: one plain
+/// line naming the address, the cause in plain words, and what happens
+/// instead. The daemon drops a summary with brackets, so an IPv6 address is
+/// written as "address port N", and the line never exceeds the summary limit
+/// (an unfamiliar OS error is shortened to fit).
+pub(super) fn listen_failure_reason(address: &str, error: &std::io::Error) -> String {
+    let address = match address.parse::<std::net::SocketAddr>() {
+        Ok(std::net::SocketAddr::V6(socket)) => format!("{} port {}", socket.ip(), socket.port()),
+        Ok(socket) => socket.to_string(),
+        Err(_) => address.replace(['[', ']'], ""),
+    };
+    let (cause, until) = match error.kind() {
+        std::io::ErrorKind::AddrInUse => {
+            (Cow::Borrowed("the address is in use"), "the port is free")
+        }
+        std::io::ErrorKind::PermissionDenied => (
+            Cow::Borrowed("this computer doesn't allow it"),
+            "the address is changed",
+        ),
+        std::io::ErrorKind::AddrNotAvailable => (
+            Cow::Borrowed("that address isn't on this computer"),
+            "the address is changed",
+        ),
+        _ => (Cow::Owned(error.to_string()), "the address is changed"),
+    };
+    let before = format!("can't accept direct connections on {address}: ");
+    let after = format!(
+        ", so devices connect through the relay until {until} and Connected Devices restarts"
+    );
+    let budget = subc_protocol::session::HEALTH_SUMMARY_MAX_CHARS
+        .saturating_sub(before.chars().count() + after.chars().count());
+    // OS error text can hold line breaks or brackets the daemon refuses.
+    let cause = cause
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}' | '{' | '[' | '`') {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect::<String>();
+    let cause = cause.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cause = if cause.chars().count() > budget {
+        let kept = cause
+            .chars()
+            .take(budget.saturating_sub(1))
+            .collect::<String>();
+        format!("{}…", kept.trim_end())
+    } else {
+        cause
+    };
+    format!("{before}{cause}{after}")
+}
 
 impl HealthIssues {
     fn is_degraded(&self) -> bool {
@@ -157,9 +220,16 @@ impl HealthIssues {
         if let Some(first_letter) = line.get_mut(..1) {
             first_letter.make_ascii_uppercase();
         }
+        // A second reason is added only when both fit the daemon's summary
+        // limit; some reasons, such as a listen address that could not be
+        // opened, are long enough to fill most of it alone.
         if let Some(second) = reasons.next() {
-            line.push_str("; ");
-            line.push_str(&second);
+            if line.chars().count() + "; ".len() + second.chars().count()
+                <= subc_protocol::session::HEALTH_SUMMARY_MAX_CHARS
+            {
+                line.push_str("; ");
+                line.push_str(&second);
+            }
         }
         Some(line)
     }
@@ -849,6 +919,16 @@ impl HealthState {
         crate::lock_poison::lock(&self.identity_error).is_none()
     }
 
+    /// Record that the listen address could not be opened at startup, so
+    /// health stays degraded and names the address until a restart.
+    pub fn set_listen_failed(&self, address: &str, error: &std::io::Error) {
+        *crate::lock_poison::lock(&self.listen_failure) = Some(ListenFailure {
+            address: address.to_owned(),
+            error: error.to_string(),
+            reason: listen_failure_reason(address, error),
+        });
+    }
+
     pub fn set_candidate_publication(&self, status: CandidatePublicationHealth) {
         *self
             .candidate_publication
@@ -1200,6 +1280,9 @@ impl HealthState {
             .candidate_publication
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        let listen_error = crate::lock_poison::lock(&self.listen_failure)
+            .as_ref()
+            .map(|failure| serde_json::json!({"address": failure.address, "error": failure.error}));
         let last_successful_poll_ms = self.last_successful_poll_ms.load(Ordering::Relaxed);
         let unverified_offers_dropped = self.unverified_offers_dropped.load(Ordering::Relaxed);
         // Lifetime refused-handshake totals per limiter reason, plus the
@@ -1232,6 +1315,7 @@ impl HealthState {
             "bus_unreachable": bus_unreachable,
             "identity_error": crate::lock_poison::lock(&self.identity_error).map(IdentityBoot::code),
             "candidate_publication": candidate_publication,
+            "listen_error": listen_error,
             "wan_port_mapping": wan_port_mapping,
             "wan_reachability": wan_reachability,
             "last_successful_poll_ms": last_successful_poll_ms,
@@ -1342,6 +1426,9 @@ impl HealthState {
                 "{paired_down} of {paired} paired devices are unavailable"
             )),
         });
+        let listen_failure = crate::lock_poison::lock(&self.listen_failure)
+            .as_ref()
+            .map(|failure| Cow::Owned(failure.reason.clone()));
         let bus_unreachable = self.bus_unreachable_duration().map(|elapsed| {
             let minutes = elapsed.as_secs() / 60;
             let unit = if minutes == 1 { "minute" } else { "minutes" };
@@ -1365,6 +1452,7 @@ impl HealthState {
                 policy_down.then_some(Cow::Borrowed(
                     "could not read or apply saved device sharing settings",
                 )),
+                listen_failure,
                 devices_unavailable,
                 candidate_publication_down.then_some(Cow::Borrowed(
                     "could not find network addresses to share with paired devices",

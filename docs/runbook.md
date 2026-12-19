@@ -52,8 +52,11 @@ There is no command that generates or upgrades a key.
 
 1. Configure claustrum with module-secret support (the API used by
    `cortexkit-claustrum-client` 0.13.0) and managed callosum storage as in §4.
-2. To accept direct incoming connections, set the listen address in desktop
-   Settings (for example `0.0.0.0:7841`). Leave it empty to dial out only.
+2. Callosum accepts direct incoming connections on every network, on port
+   7841, by default. To use another address, set the listen address in desktop
+   Settings (`/network/listen_address`). Set it empty to dial out only. If the
+   port is busy or can't be opened, callosum still starts, uses the relay only,
+   and its health names the address.
 3. Start callosum under the subc daemon. After registration, callosum connects
    to the vault through its own daemon connection, so the vault knows the
    caller is callosum. A connection that cannot prove this sees no module
@@ -626,6 +629,11 @@ ck-subc
 which is how clients find the daemon, so nothing needs the number in advance.
 Pin a port only when a client outside the test setup must reconnect across
 daemon restarts, and never pin the port of an installed daemon.
+
+Callosum's own listener defaults to port 7841 on every network, which an
+installed callosum may already hold. In the test daemon's
+`config/cortexkit/callosum.jsonc`, set `/network/listen_address` to
+`127.0.0.1:0` for an OS-assigned loopback port, or to `""` to dial out only.
 
 ## 5. Verifying
 

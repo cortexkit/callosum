@@ -402,6 +402,9 @@ pub struct HealthState {
     rendezvous_credential_error: AtomicBool,
     identity_error: std::sync::Mutex<Option<IdentityBoot>>,
     candidate_publication: std::sync::Mutex<CandidatePublicationHealth>,
+    /// Why the listen address could not be opened at startup, when it could
+    /// not. Never cleared: the address changes only on a restart.
+    listen_failure: std::sync::Mutex<Option<ListenFailure>>,
     bus_publish: std::sync::Mutex<BusPublishHealth>,
     /// The mapping state and the last reachability verdict, written together
     /// from the same mapping-controller step.

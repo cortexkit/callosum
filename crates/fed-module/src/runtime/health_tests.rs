@@ -224,6 +224,68 @@ async fn health_degrades_while_audit_rows_go_unrecorded_and_clears_after_a_commi
     std::fs::remove_dir_all(dir).ok();
 }
 
+#[tokio::test]
+async fn health_summary_names_an_unopened_listen_address_in_plain_words() {
+    let health = Arc::new(HealthState::default());
+    health.set_listen_failed(
+        "0.0.0.0:7841",
+        &std::io::Error::from(std::io::ErrorKind::AddrInUse),
+    );
+    let report = health.report_async().await;
+    assert_eq!(
+        report.2["listen_error"]["address"], "0.0.0.0:7841",
+        "metrics keep the exact address"
+    );
+    assert_health_summary(
+        report,
+        HealthStatus::Degraded,
+        "Can't accept direct connections on 0.0.0.0:7841: the address is in use, so devices \
+         connect through the relay until the port is free and Connected Devices restarts",
+    );
+
+    // A second reason is left out rather than pushing the line past the limit.
+    health.set_rendezvous(RendezvousHealth::AccountKeyMismatch);
+    assert_health_summary(
+        health.report_async().await,
+        HealthStatus::Failing,
+        "The account signing key does not match the saved key",
+    );
+
+    let worst_ipv6 = "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535";
+    for (error, words) in [
+        (
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            "this computer doesn't allow it",
+        ),
+        (
+            std::io::Error::from(std::io::ErrorKind::AddrNotAvailable),
+            "that address isn't on this computer",
+        ),
+        (
+            std::io::Error::other(format!("[odd]\n{{failure}} `{}`", "x".repeat(300))),
+            "odd",
+        ),
+    ] {
+        let line = listen_failure_reason("[::1]:7841", &error);
+        assert!(line.starts_with("can't accept direct connections on ::1 port 7841: "));
+        assert!(line.contains(words), "{line}");
+        for address in ["[::1]:7841", worst_ipv6] {
+            let line = listen_failure_reason(address, &error);
+            assert!(
+                line.chars().count() <= subc_protocol::session::HEALTH_SUMMARY_MAX_CHARS,
+                "{line}"
+            );
+            assert!(
+                !line
+                    .chars()
+                    .any(|ch| ch.is_control()
+                        || matches!(ch, '\u{2028}' | '\u{2029}' | '{' | '[' | '`')),
+                "the daemon would drop {line:?}"
+            );
+        }
+    }
+}
+
 /// The unrecorded-audit reason fits the summary limit beside the longest
 /// failing reason.
 #[tokio::test]

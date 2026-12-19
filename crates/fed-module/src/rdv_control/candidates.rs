@@ -488,12 +488,14 @@ fn reconcile_mdns_advertisement(
 
 /// Starts the one local interface enumeration loop used by cloud candidate
 /// publication and mDNS. It runs before control-WS connection attempts, so LAN
-/// discovery remains available when the internet is not.
+/// discovery remains available when the internet is not. Everything it
+/// announces comes from `bound`, the listener startup actually opened.
 pub async fn spawn_local_candidate_advertiser(
     shared: Arc<Shared>,
-    listener_families: ListenerFamilies,
+    bound: BoundListener,
 ) -> (watch::Receiver<CandidateSet>, tokio::task::JoinHandle<()>) {
-    let mdns_advertise = shared.profile.mdns_advertise && shared.profile.listen_addr.is_some();
+    let mdns_advertise = bound.announces_on_local_network(shared.profile.mdns_advertise);
+    let mapped_port = bound.port_to_map();
     let transport_pubkey = shared.keypair.public();
     let (updates, receiver) = watch::channel(CandidateSet::empty());
     let (ready, ready_receiver) = tokio::sync::oneshot::channel();
@@ -506,7 +508,7 @@ pub async fn spawn_local_candidate_advertiser(
         let mut settings = shared.settings.clone();
         let (mut mapping_enabled, mut mapping) = initial_mapping(
             || wants_port_mapping(&shared),
-            |enabled| mapping_controller(&shared, enabled),
+            |enabled| mapping_controller(&shared, enabled, mapped_port),
         );
         candidate_refresh.tick().await;
         // The caller waits for `ready` before starting the control client, so it
@@ -525,7 +527,7 @@ pub async fn spawn_local_candidate_advertiser(
                 &updates,
                 &mut consecutive_failures,
                 mapping.as_mut(),
-                listener_families,
+                &bound,
                 Some(ready),
             ),
         )
@@ -547,7 +549,7 @@ pub async fn spawn_local_candidate_advertiser(
                     if let Some(controller) = mapping.as_mut() {
                         controller.resume(Instant::now());
                     } else {
-                        mapping = mapping_controller(&shared, enabled);
+                        mapping = mapping_controller(&shared, enabled, mapped_port);
                     }
                 } else if let Some(controller) = mapping.as_mut() {
                     withdraw_disabled_mapping(
@@ -571,7 +573,7 @@ pub async fn spawn_local_candidate_advertiser(
                     &updates,
                     &mut consecutive_failures,
                     mapping.as_mut().filter(|_| mapping_enabled),
-                    listener_families,
+                    &bound,
                     None,
                 ),
             )
@@ -644,21 +646,11 @@ fn initial_port_mapping_flag_and_controller_use_one_settings_snapshot() {
 fn mapping_controller(
     shared: &Shared,
     enabled: bool,
+    listen_port: Option<u16>,
 ) -> Option<
     PortMappingController<NativeIgdPortMapper, RendezvousAddressEcho, StoredReachabilityMemory>,
 > {
-    let listen_port = enabled
-        .then(|| {
-            shared
-                .profile
-                .listen_addr
-                .as_deref()?
-                .parse::<SocketAddr>()
-                .ok()
-        })
-        .flatten()
-        .map(|address| address.port())
-        .filter(|port| *port != 0)?;
+    let listen_port = listen_port.filter(|_| enabled)?;
     let rendezvous = shared.profile.rendezvous.as_ref()?;
     let echo = RendezvousAddressEcho::from_control_url(
         &rendezvous.control_url,
@@ -703,12 +695,13 @@ async fn refresh_local_candidates_with_mapping<M>(
             StoredReachabilityMemory,
         >,
     >,
-    listener_families: ListenerFamilies,
+    listener: &BoundListener,
     published: Option<tokio::sync::oneshot::Sender<()>>,
 ) where
     M: MdnsPublisher,
 {
-    let listen_addr = shared.profile.listen_addr.clone();
+    let listen_addr = listener.address.clone();
+    let listener_families = listener.families;
     let interfaces = Arc::clone(interfaces);
     let base = enumerate_local_candidates_with(move || {
         let mut cache = crate::lock_poison::lock(&interfaces);
@@ -1412,6 +1405,103 @@ fn retain_listener_families(candidates: &mut CandidateSet, families: ListenerFam
     candidates
         .public_candidates
         .retain(|c| families.accepts(&c.addr));
+}
+
+/// The listener startup actually opened. Candidate publication, the
+/// local-network (mDNS) announcement and router port mapping take the listen
+/// address from here, never from the `/network/listen_address` setting: when
+/// the bind failed, another program may hold that port, and announcing it
+/// would send peers, and through a router port mapping the internet, to that
+/// program. The default value means nothing listens, and announces nothing.
+#[derive(Clone, Default)]
+pub struct BoundListener {
+    address: Option<String>,
+    families: ListenerFamilies,
+}
+
+impl BoundListener {
+    /// Keeps the configured address text rather than the socket's address:
+    /// a configured port of zero has no stable endpoint to announce, and the
+    /// candidate rules recognise it only in that form.
+    pub fn from_listener(
+        address: &str,
+        listener: &tokio::net::TcpListener,
+    ) -> std::io::Result<Self> {
+        Ok(Self {
+            address: Some(address.to_owned()),
+            families: ListenerFamilies::from_listener(listener)?,
+        })
+    }
+
+    /// The listen address that may be announced; `None` when nothing listens.
+    pub fn address(&self) -> Option<&str> {
+        self.address.as_deref()
+    }
+
+    /// Whether to announce this computer on the local network, given the
+    /// `/network/announce_on_local_network` setting.
+    pub fn announces_on_local_network(&self, setting: bool) -> bool {
+        setting && self.address.is_some()
+    }
+
+    /// The port router mapping may forward: none without a listener, or for
+    /// an OS-chosen port that changes on every restart.
+    pub fn port_to_map(&self) -> Option<u16> {
+        self.address
+            .as_deref()?
+            .parse::<SocketAddr>()
+            .ok()
+            .map(|address| address.port())
+            .filter(|port| *port != 0)
+    }
+}
+
+/// What startup's bind produced: the socket when it opened, and what may be
+/// announced for it.
+pub struct StartupListener {
+    pub listener: Option<tokio::net::TcpListener>,
+    pub bound: BoundListener,
+}
+
+impl StartupListener {
+    fn none() -> Self {
+        Self {
+            listener: None,
+            bound: BoundListener::default(),
+        }
+    }
+}
+
+/// Opens the configured listen address at startup. A bind that fails (the
+/// port is taken, not allowed, or the address isn't on this computer) does
+/// not stop Connected Devices: it logs one warning, degrades health with a
+/// line naming the address, and continues with no listener, so devices reach
+/// this computer through the relay. Nothing retries: the address changes
+/// only on a restart.
+pub async fn bind_startup_listener(
+    address: Option<&str>,
+    health: &crate::runtime::HealthState,
+) -> Result<StartupListener, String> {
+    let Some(address) = address else {
+        return Ok(StartupListener::none());
+    };
+    match bind_candidate_listener(address).await {
+        Ok(listener) => {
+            let bound = BoundListener::from_listener(address, &listener)
+                .map_err(|error| format!("could not read listener address families: {error}"))?;
+            Ok(StartupListener {
+                listener: Some(listener),
+                bound,
+            })
+        }
+        Err(error) => {
+            tracing::warn!(target: "callosum",
+                "can't listen on {address}: {error}; devices connect through the relay only"
+            );
+            health.set_listen_failed(address, &error);
+            Ok(StartupListener::none())
+        }
+    }
 }
 
 /// Request dual-stack explicitly; if the OS refuses, advertise only what the

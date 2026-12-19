@@ -19,6 +19,11 @@ use tokio::sync::watch;
 
 pub const SERVICE_URL: &str = "wss://rdv.cortexkit.io/v1/ws";
 pub const RELAY_URL: &str = "wss://rdv.cortexkit.io";
+/// Where Connected Devices accepts direct connections unless a person sets
+/// another address: every network on this computer, on a fixed port so peers
+/// can dial it again after a restart. An empty `/network/listen_address`
+/// still means dial out only.
+pub const DEFAULT_LISTEN_ADDRESS: &str = "0.0.0.0:7841";
 const MODULE: &str = "callosum";
 const MB: u64 = 1024 * 1024;
 const SECOND: u64 = 1_000;
@@ -84,7 +89,7 @@ pub fn document() -> Value {
         "Connected Devices",
         json!({
             "network": group("Network", json!({
-                "listen_address": leaf(json!({"type":"string", "default":""}), Advanced, "Listen address", "IP address and port for incoming device connections. Leave empty to dial out only.", "module_restart"),
+                "listen_address": leaf(json!({"type":"string", "default":DEFAULT_LISTEN_ADDRESS}), Advanced, "Listen address", "IP address and port for incoming device connections. Leave empty to dial out only.", "module_restart"),
                 "announce_on_local_network": leaf(json!({"type":"boolean", "default":true}), Simple, "Announce on the local network", "Let other devices on this network discover this computer. The announcement is visible to anyone on the local network. Needs a listen address.", "module_restart"),
                 "router_port_mapping": leaf(json!({"type":"boolean", "default":true}), Advanced, "Router port mapping (UPnP)", "Ask the router through UPnP to forward the listen port to this computer, so devices outside this network can connect directly. Needs a listen address.", "live"),
             })),
@@ -752,7 +757,7 @@ mod tests {
         assert_eq!(
             defaults.effective,
             json!({
-                "network":{"listen_address":"","announce_on_local_network":true,"router_port_mapping":true},
+                "network":{"listen_address":"0.0.0.0:7841","announce_on_local_network":true,"router_port_mapping":true},
                 "cloud":{"service_url":"wss://rdv.cortexkit.io/v1/ws","relay_url":"wss://rdv.cortexkit.io"},
                 "audit":{"keep_days":30,"max_records":500000},
                 "devices":{"calls_at_once":64,"live_watches":16,"max_message_mb":16,"call_time_limit_minutes":5,
@@ -767,6 +772,29 @@ mod tests {
             DeveloperFlags::default()
         )
         .is_err());
+    }
+
+    #[test]
+    fn listen_address_defaults_to_every_network_and_empty_still_dials_out_only() {
+        let flags = DeveloperFlags::default();
+        assert_eq!(
+            Settings::default().restart.listen_addr.as_deref(),
+            Some("0.0.0.0:7841")
+        );
+        let dial_out_only = Settings::validate(
+            MODULE,
+            Some(json!({"network":{"listen_address":""}})),
+            flags,
+        )
+        .unwrap();
+        assert_eq!(dial_out_only.restart.listen_addr, None);
+        let set = Settings::validate(
+            MODULE,
+            Some(json!({"network":{"listen_address":"[::1]:9000"}})),
+            flags,
+        )
+        .unwrap();
+        assert_eq!(set.restart.listen_addr.as_deref(), Some("[::1]:9000"));
     }
 
     #[test]

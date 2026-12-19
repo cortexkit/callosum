@@ -7429,6 +7429,62 @@ async fn live_ipv6_only_socket_withholds_ipv4_candidates() {
     );
 }
 
+/// What startup announces comes from the listener it opened. After a failed
+/// bind there is none, so the advertisement carries no LAN or public
+/// candidates, mDNS stays off and no router port is mapped, for an interface
+/// table where an open listener on the default address announces all three.
+#[tokio::test]
+async fn failed_startup_bind_announces_no_candidates_mdns_or_port_mapping() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = taken.local_addr().unwrap().to_string();
+    let health = Arc::new(crate::runtime::HealthState::default());
+    let startup = bind_startup_listener(Some(&address), &health)
+        .await
+        .expect("a taken listen port must not stop startup");
+    assert!(startup.listener.is_none());
+    assert!(health.status().1, "a failed bind degrades health");
+    let table = fake_interface_table("lan0", &[("lan0", &["192.168.1.44", "8.8.8.8"])]);
+    let announce = |bound: &BoundListener| {
+        let set = local_candidate_advertisement_from_table(
+            bound.address(),
+            bound.families,
+            &table,
+            Some("lan0"),
+        )
+        .unwrap();
+        let owned =
+            |addresses: Vec<&str>| addresses.into_iter().map(str::to_owned).collect::<Vec<_>>();
+        (
+            owned(lan_addresses(&set.lan_candidates)),
+            owned(public_addresses(&set.public_candidates)),
+            bound.announces_on_local_network(true),
+            bound.port_to_map(),
+        )
+    };
+    assert_eq!(
+        announce(&startup.bound),
+        (Vec::<String>::new(), Vec::<String>::new(), false, None)
+    );
+
+    let open = BoundListener {
+        address: Some(crate::settings::DEFAULT_LISTEN_ADDRESS.into()),
+        families: ListenerFamilies {
+            ipv4: true,
+            ipv6: false,
+        },
+    };
+    assert_eq!(
+        announce(&open),
+        (
+            vec!["192.168.1.44:7841".to_owned()],
+            vec!["8.8.8.8:7841".to_owned()],
+            true,
+            Some(7841)
+        )
+    );
+    drop(taken);
+}
+
 #[test]
 fn credential_protection_precedes_secret_write_and_replacement() {
     let root = std::env::temp_dir().join(format!("rdv-protect-{}", rand::rng().random::<u64>()));

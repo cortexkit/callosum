@@ -130,9 +130,7 @@ fn provider_readiness_is_published_after_catalog_and_listener_setup() {
         .expect("the listener path is optional for dial-out-only startup")
         .1;
     let after_both_listener_paths = after_dial_out
-        .split_once(
-            "spawn_local_candidate_advertiser(Arc::clone(&shared), listener_families).await",
-        )
+        .split_once("spawn_local_candidate_advertiser(Arc::clone(&shared), bound_listener).await")
         .expect("candidate setup runs after either binding or selecting dial-out only")
         .1;
     assert!(

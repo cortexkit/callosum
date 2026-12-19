@@ -295,15 +295,21 @@ Connected Devices runs on Windows, Linux and macOS. These parts differ:
 - **Sign-in files.** On Linux and macOS, `enroll`, `login` and `devices remove`
   refuse a sign-in or token file that other users can read. Windows has no
   such check, so keep those files private yourself.
+- **Incoming connections on Windows.** The first time Connected Devices
+  listens, Windows can ask whether to allow incoming connections; if you
+  decline, that computer stays on the relay.
 
 ## Security
 
 ### What it can reach
 
-- **The network.** It listens on the address in `/network/listen_address`, if
-  you set one. It connects to the CortexKit cloud for your device list, addresses,
-  relayed links and push notifications. It talks to your router for port
-  mapping, and it announces itself on the local network with mDNS.
+- **The network.** It listens for device connections on the address in
+  `/network/listen_address`: every network on this computer, on port 7841,
+  unless you set another address or leave it empty. It connects to the
+  CortexKit cloud for your device list, addresses, relayed links and push
+  notifications. It talks to your router for port mapping, and it announces
+  itself on the local network with mDNS. When it can't open its listen
+  address, it does neither and announces no address for it.
 - **Your modules, for paired devices.** A paired device can call only the
   tools and operations in its permission group, plus the operations of
   sharing switches that are on for it. Everything else is refused. Of
@@ -424,9 +430,13 @@ with the rest of the pairing records.
 
 ### `/network/listen_address`
 
-Default: empty (dial out only). To accept connections, enter a numeric IP
-address and port, for example `0.0.0.0:7841` or `[::]:7841`, and allow inbound
-TCP on that port. Applies after Connected Devices restarts.
+Default: `0.0.0.0:7841`, every network on this computer on port 7841. To use
+another address, enter a numeric IP address and port, for example
+`192.168.1.20:7841` or `[::]:7841`. Leave it empty to dial out only: devices
+then reach this computer only through the relay. Allow inbound TCP on the port
+if a firewall blocks it. If the port is busy or can't be opened, Connected
+Devices still starts and uses the relay only, and its health names the
+address. Applies after Connected Devices restarts.
 
 ### `/network/announce_on_local_network`
 
@@ -667,6 +677,13 @@ reasons, separated by `;`. The reasons are:
 - **Could not read or apply saved device sharing settings.** Connected Devices
   couldn't read or apply the saved devices and permission groups in its store.
   Check the store and the reported error before retrying.
+- **Can't accept direct connections on ADDRESS: REASON, so devices connect
+  through the relay until ... and Connected Devices restarts.** Connected
+  Devices couldn't open `/network/listen_address`, for example because another
+  program uses the port, the computer doesn't allow it, or the address isn't
+  on this computer. Devices still connect through the relay, and nothing
+  announces the address or maps it on the router. Free the port or change the
+  address, then restart Connected Devices.
 - **Using default settings until your settings are approved.** Connected
   Devices is running with its built-in settings. Review and approve the
   settings in desktop Settings. If the upgrade lists settings from the
@@ -699,7 +716,7 @@ as unavailable.
 
 - For QR pairing, the phone must reach this computer on the local network.
   Check that both are on the same network and that `/network/listen_address`
-  is set. If it still fails, pair from your account's list instead.
+  isn't empty. If it still fails, pair from your account's list instead.
 - If the QR code expired (after five minutes), run the command again. If the
   command says a device used the code but wasn't added, someone may have
   photographed the code: run it again.

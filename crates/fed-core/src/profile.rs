@@ -209,7 +209,9 @@ impl std::fmt::Display for NonDefaultSetting {
 /// A validated profile: what `fed-module` runs from.
 #[derive(Debug, Clone)]
 pub struct Profile {
-    /// Absent on a dial-only node.
+    /// The configured listen address; absent on a dial-only node. It may not
+    /// be open: anything that announces this computer's address must use the
+    /// address startup actually bound, not this value.
     pub listen_addr: Option<String>,
     /// Whether this listener is announced as `_cortexkit._tcp` on the local LAN.
     ///

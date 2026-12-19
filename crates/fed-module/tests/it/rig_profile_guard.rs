@@ -6,7 +6,10 @@
 //! fed profile written by a test (a `json!` block naming `"device_key_path"`)
 //! bypasses it without disabling mDNS itself.
 //! A listener must also request port zero: choosing a free port and releasing
-//! its probe socket leaves a race before callosum binds it.
+//! its probe socket leaves a race before callosum binds it. A rig that must
+//! not listen says so with an empty `listen_addr`. Leaving `listen_addr` out is
+//! refused too, because callosum's own default listens on every network on
+//! port 7841.
 //!
 //! The scanner walks Rust source by hand rather than matching lines, so that a
 //! profile split across lines is still found and an example inside a comment
@@ -189,10 +192,10 @@ fn has_only_ephemeral_listener(body: &[u8]) -> bool {
                 return false;
             }
             let end = skip_quoted(body, index);
-            let address = serde_json::from_slice::<String>(&body[index..end])
-                .ok()
-                .and_then(|value| value.parse::<std::net::SocketAddr>().ok());
-            if !address.is_some_and(|address| address.port() == 0) {
+            let value = serde_json::from_slice::<String>(&body[index..end]).ok();
+            let dial_out_only = value.as_deref() == Some("");
+            let address = value.and_then(|value| value.parse::<std::net::SocketAddr>().ok());
+            if !dial_out_only && !address.is_some_and(|address| address.port() == 0) {
                 return false;
             }
             index = end;
@@ -333,11 +336,12 @@ fn daemon_rig_profiles_use_os_assigned_listen_ports() {
             "device_key_path": "key", "listen_addr": "127.0.0.1:0"
         }));
         let ipv6 = json! {"device_key_path": "key", "listen_addr": "[::1]:0"};
+        let dial_out_only = json!({"device_key_path": "key", "listen_addr": ""});
         // json!({"device_key_path": "key", "listen_addr": "127.0.0.1:99"});
         let example = r##"json!({"device_key_path": "key", "listen_addr": "127.0.0.1:99"})"##;
     "###;
     let profiles = profile_uses(planted);
-    assert_eq!(profiles.len(), 5);
+    assert_eq!(profiles.len(), 6);
     assert!(profiles[..3]
         .iter()
         .all(|profile| !profile.ephemeral_listener));
@@ -357,7 +361,37 @@ fn daemon_rig_profiles_use_os_assigned_listen_ports() {
     );
     assert!(
         violations.is_empty(),
-        "daemon profile JSON must request an OS-assigned listen port with listen_addr port 0: {}",
+        "daemon profile JSON must set listen_addr to an OS-assigned port (port 0) or to \"\" for no listener: {}",
         violations.join(", ")
     );
+}
+
+/// The scan above sees only profiles written as `json!` literals. Every rig
+/// fixture also passes `rig_listen_address` when the rig starts, so one built
+/// any other way still cannot fall back to callosum's default listen address
+/// or open a port beyond loopback.
+#[test]
+fn rig_fixtures_without_an_explicit_loopback_listen_address_are_refused() {
+    use crate::common::rig_listen_address;
+    use serde_json::json;
+
+    assert_eq!(
+        rig_listen_address(&json!({"listen_addr": "127.0.0.1:0"})),
+        "127.0.0.1:0"
+    );
+    assert_eq!(
+        rig_listen_address(&json!({"listen_addr": "[::1]:0"})),
+        "[::1]:0"
+    );
+    assert_eq!(rig_listen_address(&json!({"listen_addr": ""})), "");
+    for refused in [
+        json!({"peers": []}),
+        json!({"listen_addr": null}),
+        json!({"listen_addr": "0.0.0.0:7841"}),
+        json!({"listen_addr": "0.0.0.0:0"}),
+        json!({"listen_addr": "127.0.0.1:7841"}),
+    ] {
+        let result = std::panic::catch_unwind(|| rig_listen_address(&refused).to_owned());
+        assert!(result.is_err(), "{refused} must be refused");
+    }
 }

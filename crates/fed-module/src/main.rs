@@ -34,8 +34,7 @@ use fed_module::peer_keys::{self, local_peer_keys_read};
 use fed_module::peer_keys::{handle_local_peer_keys_read, peer_keys_response, PEER_KEYS_LOOKUP};
 use fed_module::presence::PresenceRegistry;
 use fed_module::rdv_control::{
-    bind_candidate_listener, spawn_control_client, spawn_local_candidate_advertiser,
-    ListenerFamilies,
+    bind_startup_listener, spawn_control_client, spawn_local_candidate_advertiser, StartupListener,
 };
 use fed_module::rdv_relay::relay_control_channel;
 use fed_module::runtime::device_access;
@@ -106,7 +105,8 @@ async fn replay_tombstones_then_bind(
     store: &Arc<FedStore>,
     tombstones: &[LocalTombstoneRecord],
     listen_addr: Option<&str>,
-) -> Result<Option<tokio::net::TcpListener>, String> {
+    health: &HealthState,
+) -> Result<StartupListener, String> {
     for record in tombstones {
         #[cfg(test)]
         tests::run_startup_replay_hook();
@@ -118,13 +118,7 @@ async fn replay_tombstones_then_bind(
         })?;
     }
 
-    match listen_addr {
-        Some(address) => bind_candidate_listener(address)
-            .await
-            .map(Some)
-            .map_err(|error| format!("listen on {address}: {error}")),
-        None => Ok(None),
-    }
+    bind_startup_listener(listen_addr, health).await
 }
 
 async fn replay_roster_then_bind(
@@ -132,7 +126,8 @@ async fn replay_roster_then_bind(
     runtime: &Arc<RendezvousRuntime>,
     tombstones: &[LocalTombstoneRecord],
     listen_addr: Option<&str>,
-) -> Result<Option<tokio::net::TcpListener>, String> {
+    health: &HealthState,
+) -> Result<StartupListener, String> {
     let entries = store
         .roster_entries()
         .map_err(|error| format!("startup roster replay failed: {error}"))?;
@@ -142,7 +137,7 @@ async fn replay_roster_then_bind(
     for record in tombstones {
         runtime.publish_local_tombstone_startup(record);
     }
-    replay_tombstones_then_bind(store, tombstones, listen_addr).await
+    replay_tombstones_then_bind(store, tombstones, listen_addr, health).await
 }
 
 fn main() -> ExitCode {
@@ -1259,11 +1254,18 @@ async fn run_module(
         let _ = handler_state.fleet_carrier.set(carrier.clone());
         tokio::spawn(carrier.run(shutdown.clone()));
     }
-    let listener = replay_roster_then_bind(
+    // A listen address that cannot be opened leaves startup going with no
+    // listener: `bound_listener` is then empty, so nothing announces the
+    // address that some other program may hold.
+    let StartupListener {
+        listener,
+        bound: bound_listener,
+    } = replay_roster_then_bind(
         &store,
         &rendezvous_runtime,
         &startup_tombstones,
         shared.profile.listen_addr.as_deref(),
+        &shared.health,
     )
     .await?;
     rendezvous_runtime
@@ -1288,12 +1290,6 @@ async fn run_module(
     router
         .remote_pairing()
         .configure_notices(shared.dispatch.clone());
-    let listener_families = listener
-        .as_ref()
-        .map(ListenerFamilies::from_listener)
-        .transpose()
-        .map_err(|error| format!("could not read listener address families: {error}"))?
-        .unwrap_or_default();
     let listener_task = if let Some(listener) = listener {
         // Report the socket's address, not the profile's: port zero asks the OS
         // to choose a port, which is only known after the listener binds. The
@@ -1336,7 +1332,7 @@ async fn run_module(
         None
     };
     let (candidate_updates, advertiser_task) =
-        spawn_local_candidate_advertiser(Arc::clone(&shared), listener_families).await;
+        spawn_local_candidate_advertiser(Arc::clone(&shared), bound_listener).await;
     let _ = handler_state
         .candidate_updates
         .set(candidate_updates.clone());
@@ -5404,7 +5400,13 @@ mod tests {
             let store = Arc::clone(&store);
             let record = record.clone();
             async move {
-                replay_tombstones_then_bind(&store, &[record], Some(&address.to_string())).await
+                replay_tombstones_then_bind(
+                    &store,
+                    &[record],
+                    Some(&address.to_string()),
+                    &HealthState::default(),
+                )
+                .await
             }
         });
         tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
@@ -5422,11 +5424,49 @@ mod tests {
         );
         release_tx.send(()).unwrap();
 
-        let listener = replay.await.unwrap().unwrap().unwrap();
+        let listener = replay.await.unwrap().unwrap().listener.unwrap();
         assert_eq!(listener.local_addr().unwrap(), address);
         assert!(store.rdv_is_tombstoned(key).unwrap());
         drop(listener);
         // SQLite handles must close before Windows can delete their files.
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A listen port another program holds must not stop startup: it goes on
+    /// with no listener, health names the address, and nothing is left that
+    /// would announce the address or map it through the router.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn startup_with_the_listen_port_taken_continues_on_the_relay_and_announces_nothing() {
+        let root = temp_dir("listen-port-taken");
+        let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = taken.local_addr().unwrap().to_string();
+        let health = Arc::new(HealthState::default());
+
+        let startup = replay_tombstones_then_bind(&store, &[], Some(&address), &health)
+            .await
+            .expect("a taken listen port must not stop startup");
+
+        assert!(startup.listener.is_none());
+        assert_eq!(startup.bound.address(), None);
+        assert!(!startup.bound.announces_on_local_network(true));
+        assert_eq!(startup.bound.port_to_map(), None);
+        let (status, summary, metrics) = health.report_async().await;
+        assert_eq!(status, subc_protocol::session::HealthStatus::Degraded);
+        assert_eq!(
+            summary.as_deref(),
+            Some(
+                format!(
+                    "Can't accept direct connections on {address}: the address is in use, so \
+                     devices connect through the relay until the port is free and Connected \
+                     Devices restarts"
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(metrics["listen_error"]["address"], address);
+        drop(taken);
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
