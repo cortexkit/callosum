@@ -125,9 +125,9 @@ does not create or migrate the store.
 QR pairing and attestation, `roster set-class`, `peer set-profile`, and
 `expose add` and `expose remove` use the running local daemon's store. They no
 longer accept `--store`: remove it from old scripts and use the daemon that
-owns the store you mean to edit. Where an edit needs approval, follow the
-daemon's operator prompt: Touch ID or password on macOS, Windows Hello on
-Windows, and polkit or a typed confirmation in the terminal on Linux.
+owns the store you mean to edit. Where an edit needs approval, verify it's you
+when the daemon asks: Touch ID or password on macOS, Windows Hello on Windows,
+and polkit or a typed confirmation in the terminal on Linux.
 
 Sharing (`share-v1`) currently refuses peers with `OrgGrant` roster provenance
 or a required organization transport gate. The share hello is refused with
@@ -194,12 +194,12 @@ to allow: `ck callosum remote-pair set-profile --class phone --profile <group>`
    it fails because the target has not opened its pairing window yet; try
    again on the phone or app after `add` says `Ready`.
    Compare the six-digit code with the one on the phone or app, type `yes`
-   only if they match, and follow any daemon confirmation prompt.
+   only if they match, and verify it's you if the daemon asks.
    Wait for the CLI to report whether the pairing was granted. Ctrl-C asks
    the daemon to cancel the attempt.
 3. For a **phone**, vault access stays on hold until you approve it on the
    **target**. When ready, run `ck callosum vault-hold clear <phone>` there
-   and follow any daemon confirmation prompt. This step does not apply to apps.
+   and verify it's you if the daemon asks. This step does not apply to apps.
 
 Each name must identify one device. If a name is ambiguous, use the full
 32-hex-digit fingerprint printed in the error. A short fingerprint is only a
@@ -368,7 +368,7 @@ sharing, and the error lists every match with its fingerprint. An exact
 fingerprint always takes precedence over a name match. Prefixes are not
 accepted. The operator confirmation for enabling a switch shows both the
 display-safe peer name and its full fingerprint. Pairing enables only the vault
-switch, and disabling a switch needs no operator prompt.
+switch, and turning a switch off doesn't ask you to verify it's you.
 
 ### Manage which declared operations a phone can use
 
@@ -401,7 +401,7 @@ a stored name.
 ck callosum roster set-class <peer-name-or-fingerprint> phone
 ```
 
-Check the name and class in the daemon's operator prompt and approve the
+Check the name and class the daemon shows, then verify it's you to approve the
 change. No daemon restart is needed. Use `app` instead of `phone` for
 a calling-only app. Trust export and import keep the recorded class; a document
 from an older release imports with no class. Only verified `computer` peers'

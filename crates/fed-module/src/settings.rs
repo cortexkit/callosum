@@ -105,8 +105,8 @@ pub fn document() -> Value {
                 "change_records_keep_hours": integer(Expert, "Hours to keep change records", "How many hours per device to keep settled change records before pruning.", 24, 0, 8_760, "live"),
                 "change_records_max": integer(Expert, "Maximum change records", "Maximum number of change records retained per device.", 4096, 1, 1_000_000, "live"),
                 "change_records_max_mb": integer(Expert, "Maximum change-record storage", "Maximum change-record storage per device in megabytes (1,048,576 bytes each).", 256, 1, 65_536, "live"),
-                "confirm_sharing_on": leaf(json!({"type":"boolean", "default":true, "x-ck-bound":"raise_only", "x-ck-ordering":[false, true]}), Simple, "Confirm turning on sharing", "Ask for this computer's approval when turning on a sharing switch.", "live"),
-                "confirm_hub_change": leaf(json!({"type":"boolean", "default":true, "x-ck-bound":"raise_only", "x-ck-ordering":[false, true]}), Advanced, "Confirm message hub changes", "Ask for this computer's approval when choosing or clearing the message hub.", "live"),
+                "confirm_sharing_on": leaf(json!({"type":"boolean", "default":true, "x-ck-bound":"raise_only", "x-ck-ordering":[false, true]}), Simple, "Verify it's you to turn on sharing", "Ask you to verify it's you on this computer before a sharing switch turns on.", "live"),
+                "confirm_hub_change": leaf(json!({"type":"boolean", "default":true, "x-ck-bound":"raise_only", "x-ck-ordering":[false, true]}), Advanced, "Verify it's you to change the message hub", "Ask you to verify it's you on this computer before the message hub is chosen or cleared.", "live"),
                 "access_changes_from": leaf(json!({"type":"string", "enum":["computer", "app_only"], "default":"computer", "x-ck-bound":"raise_only", "x-ck-ordering":["computer", "app_only"]}), Simple, "Allow device access changes from", "Choose whether device access can be granted from this computer or only from the Alfonso app.", "live"),
             })),
             "remote_tools": group("Remote tools", json!({

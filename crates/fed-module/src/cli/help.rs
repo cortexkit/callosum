@@ -258,7 +258,7 @@ Acknowledge a device's join notice by fingerprint.
             " [join|removal] <approval>
 
 Use the approval reference shown by devices list. Specify join or removal
-if the reference is ambiguous. Follow the confirmation prompt.",
+if the reference is ambiguous. Verify it's you when this computer asks.",
         ),
         ("devices", "remove") => ("devices remove", " <public-key-hex> [--rotate-token] [--account-file <file>] [--store <store-path>]
        ck callosum devices remove --removal <removal>

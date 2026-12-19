@@ -120,7 +120,8 @@ ck callosum pair --computer <name or fingerprint>
 
 The command waits for the other computer to take part. It then shows a
 comparison code and asks `Do they match? [y/n]:`. Answer `y` only if the code
-matches the one on the other computer, then approve the confirmation prompt.
+matches the one on the other computer, then verify it's you when this computer
+asks.
 If a name matches more than one computer, the command lists the matches with
 their fingerprints. Use the fingerprint instead.
 
@@ -286,7 +287,7 @@ Connected Devices runs on Windows, Linux and macOS. These parts differ:
   If binding or the reachability check fails, Connected Devices does not publish
   the mapped address. Your devices can still connect on the local network or
   through the relay.
-- **Approval prompts.** The CortexKit daemon shows the prompt. On macOS, it's
+- **Verify it's you.** The CortexKit daemon shows this step. On macOS, it's
   Touch ID or your account password. On Windows, it's Windows Hello, or your
   account credentials when Windows Hello isn't set up. On Linux, it's the
   system authentication prompt (polkit), or typed confirmation in the CLI if
@@ -332,9 +333,9 @@ Connected Devices runs on Windows, Linux and macOS. These parts differ:
 
 ### What it asks your approval for
 
-By default, Connected Devices asks the CortexKit daemon to confirm these
-actions with this computer's own prompt (see
-[Platform differences](#platform-differences)) before they take effect:
+By default, Connected Devices asks you to verify it's you on this computer (see
+[Platform differences](#platform-differences)) before these actions take
+effect:
 
 - pairing a phone or desktop app with a QR code, pairing two computers with
   `pair --computer`, and confirming a remote pairing;
@@ -349,35 +350,35 @@ actions with this computer's own prompt (see
   computer its own hub.
 
 Approving a join or a removal also needs the 12-digit code of that device.
-Settings changes are approved with this computer's prompt. A small change can be
-approved from its summary in the prompt itself. A larger one is reviewed in full
-in the desktop app and then approved with the same prompt, or on a paired phone,
-which signs your answer after a biometric or passcode check. Connected Devices
+Settings changes are approved when you verify it's you on this computer. A small
+change can be approved from its summary in that step itself. A larger one is
+reviewed in full in the desktop app and then approved the same way, or on a
+paired phone, which signs your answer after you verify it's you there. Connected Devices
 checks that signature before it accepts the answer.
 
 Removing access, preparing a group for an unpaired device, turning a switch
-off, unpairing, and cancelling a join request don't need a prompt.
-Where this computer cannot show a prompt, commands that need explicit approval
+off, unpairing, and cancelling a join request don't ask you to verify it's you.
+Where this computer can't show that step, commands that need explicit approval
 may ask you to type a confirmation instead.
 
-You can turn off the prompts for sharing switches and message hub changes in
+You can turn off Verify it's you for sharing switches and message hub changes in
 [Settings](#settings). You can also require the Alfonso app for local changes
 that give a device more access. That requirement does not remove access or stop
 an already authorized computer from confirming a remote pairing. If you choose
 the Locked safety level, review which computers can add devices to this one.
 To withdraw an earlier permission, use `ck callosum remote-pair allow <computer> --off`.
 
-These prompts protect the supported commands. They do not prevent a process
+This step protects the supported commands. They do not prevent a process
 with the same file access as you from editing the store outside Connected
 Devices.
 
 ### Check a person's presence on a phone
 
-For actions started on a paired phone that need a separate presence check,
+For actions started on a paired phone that need you to verify it's you,
 Connected Devices can show the request on that same phone. The phone must
 have proved it is running a release build and registered its hardware approval
-key. After its local user check, the phone can sign an approval for that one
-request; it can also decline without signing. A request can end if it expires
+key. After you verify it's you on the phone, it can sign an approval for that
+one request; it can also decline without signing. A request can end if it expires
 or the requester withdraws it. Connected Devices records the requesting
 module, phone, and result in the audit log, but not the prompt or signature.
 
@@ -508,7 +509,7 @@ workspace or project settings. They apply without restarting.
 
 ### `/devices/confirm_sharing_on`
 
-Default: `true`. Ask for this computer's approval when turning on or
+Default: `true`. Ask you to verify it's you on this computer when turning on or
 reapproving a sharing switch. Set it to `false` to turn on a switch without
 that check. Turning a switch off never asks. If a module adds operations to a
 switch that is already on, those operations still wait for you to reapprove
@@ -516,8 +517,8 @@ the switch.
 
 ### `/devices/confirm_hub_change`
 
-Default: `true`. Ask for this computer's approval when choosing or clearing the
-message hub. Set it to `false` to save those changes without asking. The rules
+Default: `true`. Ask you to verify it's you on this computer when choosing or
+clearing the message hub. Set it to `false` to save those changes without asking. The rules
 for setting up a lone computer as its own hub stay the same.
 
 ### `/devices/access_changes_from`

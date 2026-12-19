@@ -994,7 +994,7 @@ async fn follow(
                 awaiting_answer = false;
                 writeln!(output).map_err(output_error)?;
                 if decision == "confirm" {
-                    writeln!(output, "Follow any confirmation prompt from the daemon.").map_err(output_error)?;
+                    writeln!(output, "Verify it's you when this computer asks.").map_err(output_error)?;
                 }
                 if let Err(body) = ops.call_management(REMOTE_PAIRING_CONFIRM_OPERATION, json!({
                     "attempt_id": attempt_id, "decision": decision,
