@@ -1495,7 +1495,7 @@ pub async fn bind_startup_listener(
             })
         }
         Err(error) => {
-            tracing::warn!(target: "callosum",
+            tracing::warn!(target: "rdv-control",
                 "can't listen on {address}: {error}; devices connect through the relay only"
             );
             health.set_listen_failed(address, &error);
