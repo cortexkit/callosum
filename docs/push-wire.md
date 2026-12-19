@@ -1134,7 +1134,8 @@ names it.
 ## Local computer names: `callosum.computers_read`
 
 This local-only query accepts the daemon-stamped `reserved:cingulate`,
-`reserved:cerebellum` or direct caller. Other callers receive `fed_not_authorized`. The request params are `{}`
+`reserved:cerebellum`, `reserved:claustrum` or direct caller. Other callers
+receive `fed_not_authorized`. The request params are `{}`
 or `{"machine_ids":[...]}` with no more than 64 machine id strings. Other shapes
 return `fed_bad_request`.
 
@@ -1151,7 +1152,7 @@ Names are filtered for display and omitted when unknown, never replaced with a
 fingerprint. When `machine_ids` is supplied, the array contains only matching
 paired computers; unknown ids are absent. An empty filter still returns `self`
 and an empty `computers` array. There is no watch. See
-`test-vectors/computers-read-v1.1/` for samples.
+`test-vectors/computers-read-v1.2/` for samples.
 
 ## Local enrollment and credential operations
 
@@ -2681,7 +2682,7 @@ it.
 | --- | --- | --- |
 | `fed.effect_status` | Any local caller (local effect-status consumers; a send-log miss proves non-execution only for change requests, because pure-call effect ids are never logged, fed-wire §8.8) | Never federated |
 | `callosum.identity_read` | Any local caller | Never federated |
-| `callosum.computers_read` | reserved:cingulate, reserved:cerebellum or direct caller | Never federated |
+| `callosum.computers_read` | reserved:cingulate, reserved:cerebellum, reserved:claustrum or direct caller | Never federated |
 | `callosum.fleet_keybook_read` | nonce-verified `fleet-guard/v1` module | Never federated |
 | `callosum.fleet_keybook_watch` | nonce-verified `fleet-guard/v1` module | Never federated |
 | `callosum.fleet_result_report` | nonce-verified `fleet-guard/v1` module; issuer only | Never federated |
