@@ -29,6 +29,10 @@ case "$name" in
         [ "$CK_TEST_CASE" != missing_origin ] || exit 1
         if [ "$CK_TEST_CASE" = ahead ]; then echo 1; else echo 0; fi ;;
       rev-parse) printf '%040d\n' 1 ;;
+      for-each-ref)
+        # `ahead` is on no origin branch; origin/HEAD alone must not count.
+        echo refs/remotes/origin/HEAD
+        [ "$CK_TEST_CASE" = ahead ] || echo refs/remotes/origin/master ;;
     esac ;;
   cargo) mkdir -p target/release; printf 'new binary\n' >target/release/ck-callosum ;;
   nm) : ;;
@@ -96,6 +100,18 @@ run_case() {
   data="$CK_TEST_DIR/home/.local/share/cortexkit/callosum"
   mkdir -p "$repo/scripts" "$CK_TEST_DIR/home/.local/share/cortexkit/bin" "$data"
   cp "$root/scripts/deploy-local.sh" "$repo/scripts/deploy-local.sh"
+  # Stands in for Subconscious's record writer in the sibling checkout.
+  mkdir -p "$CK_TEST_DIR/subconscious/scripts/fleet/lib"
+  cat >"$CK_TEST_DIR/subconscious/scripts/fleet/lib/dev_origin_record.py" <<'PY'
+import os, sys
+module, commit, digest = sys.argv[1:]
+assert module == "callosum"
+with open(os.environ["CK_TEST_DIR"] + "/lifecycle", "a") as log:
+    log.write(f"record:{commit}\n")
+if commit:
+    with open(os.environ["CK_TEST_DIR"] + "/record-digest", "w") as out:
+        out.write(digest)
+PY
   printf 'old binary\n' >"$CK_TEST_DIR/home/.local/share/cortexkit/bin/ck-callosum"
   "$real_python" - "$data/store.db" "$2" <<'PY'
 import sqlite3, sys
@@ -129,6 +145,19 @@ ENV
       fi
       if [ "$1" = ahead ] && ! grep -q "isn't pushed yet" "$CK_TEST_DIR/output"; then
         echo "FAIL $test_name: unpushed commit warning missing"; failed=1; return
+      fi
+      local placed_digest expected
+      placed_digest="$(shasum -a 256 "$CK_TEST_DIR/home/.local/share/cortexkit/bin/ck-callosum" | cut -d' ' -f1)"
+      if [ "$1" = master ]; then
+        # A published commit gets a record naming it and the placed program,
+        # written before the restart that makes the daemon read it.
+        expected="$(printf 'record:%040d\nrestart' 1)"
+        if [ "$(<"$CK_TEST_DIR/lifecycle")" != "$expected" ] || [ "$(<"$CK_TEST_DIR/record-digest")" != "$placed_digest" ]; then
+          echo "FAIL $test_name: no development placement record for the placed program before the restart"; failed=1; return
+        fi
+      elif [ "$(<"$CK_TEST_DIR/lifecycle")" != "$(printf 'record:\nrestart')" ] \
+        || ! grep -q 'on no origin branch' "$CK_TEST_DIR/output"; then
+        echo "FAIL $test_name: an unpublished commit kept or wrote a development placement record"; failed=1; return
       fi ;;
     flaky_reads)
       test_name=deploy_local_tolerates_failed_informational_reads
@@ -150,13 +179,13 @@ ENV
       test_name=deploy_local_failed_health_restores_previous_binary
       if [ "$1" = already_stopped ]; then test_name=deploy_local_rollback_accepts_an_already_stopped_module; fi
       if [ "$status" = 0 ] || [ "$(<"$CK_TEST_DIR/home/.local/share/cortexkit/bin/ck-callosum")" != 'old binary' ] \
-        || [ "$(<"$CK_TEST_DIR/lifecycle")" != "$(printf 'restart\nstop\nstart')" ]; then
-        echo "FAIL $test_name: rollback must stop the candidate, then restore and start the previous binary"; failed=1; return
+        || [ "$(<"$CK_TEST_DIR/lifecycle")" != "$(printf 'record:%040d\nrestart\nstop\nrecord:\nstart' 1)" ]; then
+        echo "FAIL $test_name: rollback must stop the candidate, remove its record, then restore and start the previous binary"; failed=1; return
       fi ;;
     migration_during_stop|stop_failed|stop_unconfirmed)
       test_name="deploy_local_rollback_refused_$1"
       if [ "$status" = 0 ] || [ "$(<"$CK_TEST_DIR/home/.local/share/cortexkit/bin/ck-callosum")" != 'new binary' ] \
-        || [ "$(<"$CK_TEST_DIR/lifecycle")" != "$(printf 'restart\nstop')" ]; then
+        || [ "$(<"$CK_TEST_DIR/lifecycle")" != "$(printf 'record:%040d\nrestart\nstop' 1)" ]; then
         echo "FAIL $test_name: rollback replaced or started a binary without a safe stopped schema"; failed=1; return
       fi
       local reason='could not confirm callosum is stopped'

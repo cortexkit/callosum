@@ -282,6 +282,12 @@ fn init_serve_logging() -> Option<cortexkit_log::Handle> {
 ///
 /// `trust_tier` is declared: this module is first-party.
 ///
+/// `hosts_third_party_code` is declared `false`, which the daemon requires
+/// before it marks a spawn first-party. Connected Devices runs only its own
+/// code. The two fixed system tools it reads on macOS (`/sbin/ifconfig` and
+/// `/sbin/route`, see `system_tool_command`) run by absolute path with its
+/// daemon credential removed, so they hold none of its authority.
+///
 /// `bindings` is NOT declared. The store lives at
 /// `$XDG_DATA_HOME/cortexkit/callosum/store.db` -- one per MACHINE, holding
 /// the peer roster, the exactly-once ledger, and the audit chain for every
@@ -368,6 +374,7 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         .icon("monitor-smartphone")
         .expect("the Connected Devices icon name is valid")
         .trust_tier(Some(TrustTier::FirstParty))
+        .hosts_third_party_code(false)
         .capabilities(Some(subc_protocol::manifest::CapabilityDeclarations {
             provides: provided_capabilities,
             requires: Vec::new(),
@@ -3797,12 +3804,15 @@ mod tests {
     fn local_manifest_declares_first_party_and_no_false_storage_scope() {
         let manifest = local_manifest("callosum");
         assert_eq!(manifest.trust_tier, Some(TrustTier::FirstParty));
+        // Omitted counts as hosting third-party code, which withholds the mark.
+        assert_eq!(manifest.hosts_third_party_code, Some(false));
         assert!(
             manifest.bindings.is_none(),
             "a per-machine store cannot be declared with a project-only scope enum"
         );
         let wire = serde_json::to_value(&manifest).unwrap();
         assert_eq!(wire["trust_tier"], "first_party");
+        assert_eq!(wire["hosts_third_party_code"], false);
         assert!(
             wire.get("bindings").is_none_or(|v| v.is_null()),
             "bindings must be absent on the wire: {wire}"

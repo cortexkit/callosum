@@ -29,6 +29,10 @@ placed="${bin_dir}/ck-callosum"
 data_dir="${XDG_DATA_HOME:-${HOME}/.local/share}/cortexkit/callosum"
 store="${data_dir}/store.db"
 backup_root="${data_dir}/deploy-backup"
+# The daemon marks a module first-party only when a development placement
+# record names the program it spawns and a commit on origin. Subconscious owns
+# the record format and its writer; use that writer from the sibling checkout.
+dev_origin_lib="${repo_root}/../subconscious/scripts/fleet/lib/dev_origin_record.py"
 candidate=""
 staged=""
 debug_output=""
@@ -85,6 +89,8 @@ PY
       echo "deploy-local: rollback refused: store schema ${actual} exceeds backup support ${supported}" >&2
     else
       restore="$(mktemp "${bin_dir}/.ck-callosum.rollback.XXXXXX")" || return
+      # The record names the candidate's program, so it must not outlive it.
+      dev_origin_record "" "" || echo 'deploy-local: could not remove the development placement record' >&2
       if cp "$backup/binary" "$restore" && chmod 755 "$restore" && mv -f "$restore" "$placed"; then
         if ck module start callosum; then
           echo 'deploy-local: restored and started previous binary; store untouched' >&2
@@ -121,6 +127,17 @@ trap cleanup EXIT
 fail() {
   echo "deploy-local: $*" >&2
   exit 1
+}
+
+# dev_origin_record COMMIT DIGEST writes the record; an empty COMMIT removes it.
+# The daemon reads the record only when it spawns the module, so this runs
+# before each restart or start.
+dev_origin_record() {
+  if [ ! -f "$dev_origin_lib" ]; then
+    echo "deploy-local: no development placement record: ${dev_origin_lib} is missing" >&2
+    return 0
+  fi
+  python3 -B "$dev_origin_lib" callosum "$1" "$2"
 }
 
 [ "$(uname -s)" = "Darwin" ] || fail "this script signs with codesign and runs on macOS only"
@@ -210,6 +227,23 @@ if [[ "$entitlements" == *get-task-allow* ]]; then
   fail "placed binary carries get-task-allow, which reopens debugger attach"
 fi
 echo "deploy-local: placed binary is hardened (flags: ${flags}), team ${team}"
+
+# Only a commit on an origin branch counts as published; a check branch pushed
+# for CI is enough. Without one, remove any older record so it can't describe
+# this program.
+# Read the list whole: under pipefail, `| grep -q` can kill the writer with
+# SIGPIPE and turn a match into "not published".
+published=false
+while read -r ref; do
+  if [ -n "$ref" ] && [ "$ref" != refs/remotes/origin/HEAD ]; then published=true; fi
+done <<<"$(git for-each-ref --format='%(refname)' --contains "$head" refs/remotes/origin/)"
+if "$published"; then
+  dev_origin_record "$head" "$(shasum -a 256 "$placed" | cut -d' ' -f1)"
+  echo "deploy-local: development placement record names ${head:0:7}"
+else
+  dev_origin_record "" ""
+  echo "deploy-local: ${head:0:7} is on no origin branch, so callosum starts without the first-party mark; push a check branch first to get it" >&2
+fi
 
 ck module restart callosum
 
