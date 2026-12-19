@@ -7485,6 +7485,44 @@ async fn failed_startup_bind_announces_no_candidates_mdns_or_port_mapping() {
     drop(taken);
 }
 
+/// The configured listen address may name a port another program holds, so
+/// only startup's bind may read it. Candidates, mDNS and router port mapping
+/// must take the address from `BoundListener`; a read of the setting anywhere
+/// else would announce, and forward through the router, a port nobody of ours
+/// listens on.
+#[test]
+fn only_startup_reads_the_configured_listen_address() {
+    fn scan(dir: &std::path::Path, reads: &mut Vec<(String, usize)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                scan(&path, reads);
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !name.ends_with(".rs") || name.contains("test") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            let count = source
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .filter(|line| line.contains("profile.listen_addr"))
+                .count();
+            if count > 0 {
+                reads.push((name, count));
+            }
+        }
+    }
+    let mut reads = Vec::new();
+    scan(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut reads,
+    );
+    // main.rs copies the setting into the profile and hands it to the bind.
+    assert_eq!(reads, [("main.rs".to_owned(), 2)]);
+}
+
 #[test]
 fn credential_protection_precedes_secret_write_and_replacement() {
     let root = std::env::temp_dir().join(format!("rdv-protect-{}", rand::rng().random::<u64>()));
