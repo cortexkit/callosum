@@ -71,15 +71,19 @@ mod push_targets;
 mod settings_health;
 use reqwest::{Client, StatusCode, Url};
 use serde_json::Value;
-use subc_client_rs::{serve_with_handle, ConnectionEnd, HandlerOutcome, ModuleHandler, RequestCtx};
+use subc_client_rs::{
+    serve_with_handle, ConnectionEnd, HandlerOutcome, ModuleHandler, PresenceReviewRequest,
+    RequestCtx,
+};
 use subc_protocol::manifest::{
     build_provenance_from_source, BuildGitShaAbsenceReason, BuildGitShaSource, Concurrency,
     GitTreeState, ManagementOperation, ManagementOperationKind, ModuleManifest, ProviderRole,
     SelfSignalDeclaration, SelfSignalEffect, SelfSignalKind, SignalAnchor, TrustTier,
 };
 use subc_protocol::session::{
-    AnyDevicePresenceRequest, PresenceReply, PresenceRequest, ANY_DEVICE_PRESENCE_CAPABILITY,
-    PRESENCE_REQUEST_CAPABILITY,
+    AnyDevicePresenceRequest, PresenceReply, PresenceRequest, PresenceReviewOutcome,
+    ANY_DEVICE_PRESENCE_CAPABILITY, PRESENCE_REQUEST_CAPABILITY,
+    PRESENCE_REQUEST_REVIEW_CAPABILITY,
 };
 use subc_protocol::MachineId;
 use tokio_util::sync::CancellationToken;
@@ -362,6 +366,9 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
         PRESENCE_REQUEST_CAPABILITY.into(),
         ANY_DEVICE_PRESENCE_CAPABILITY.into(),
     ];
+    if fed_module::presence::REVIEWS_ADVERTISED {
+        provided_capabilities.push(PRESENCE_REQUEST_REVIEW_CAPABILITY.into());
+    }
     if fed_module::remote_pairing_batch::LOCAL_APP_ENABLED {
         provided_capabilities.push(subc_protocol::peer::OPERATOR_APP_CAPABILITY.into());
     }
@@ -1845,6 +1852,19 @@ impl ModuleHandler for FedModuleHandler {
     ) -> PresenceReply {
         fed_module::presence::handle_daemon_request_any(self.state.presence.get(), request, cancel)
             .await
+    }
+
+    async fn presence_review_request(
+        &self,
+        request: PresenceReviewRequest,
+        cancel: CancellationToken,
+    ) -> PresenceReviewOutcome {
+        fed_module::presence::handle_daemon_request_review(
+            self.state.presence.get(),
+            request,
+            cancel,
+        )
+        .await
     }
 
     async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
@@ -3858,6 +3878,7 @@ mod tests {
             "doctor/v1",
             "presence-request/v1",
             "presence-request-any/v1",
+            "presence-request-review/v1",
         ];
         if fed_module::remote_pairing_batch::LOCAL_APP_ENABLED {
             expected.push(subc_protocol::peer::OPERATOR_APP_CAPABILITY);

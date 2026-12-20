@@ -2973,10 +2973,11 @@ Connected Devices advertises `presence-request-any/v1`. The channel-0
 `device`. A malformed body (including both routing fields, neither routing
 field, or a missing computer name) gets a correlated `ERROR` with code
 `bad_request` before it reaches the request handler.
-Only `callosum.presence_watch {"any_device":true}` opts in. This watch also
-gets normal device-route notices. A watch with empty bytes, `{}`, or any
-other valid JSON parameters opens as a plain watch and gets only device-route
-notices. The last watch choice is remembered for that device's current pairing
+`callosum.presence_watch {"any_device":true}` opts in to any-device notices.
+That opt-in can be combined with the review opt-in below. This watch also
+gets normal device-route notices. A watch with empty bytes, `{}`, or unsupported
+JSON parameters opens as a plain watch and gets only device-route notices.
+The last watch choice is remembered for that device's current pairing
 even after a disconnect or a computer restart. A plain watch clears the opt-in,
 as do unpairing, re-pairing, revocation, removal or replacement of the approval
 key, and a trust import.
@@ -3061,14 +3062,12 @@ references return `{"state":"unknown"}`. The query gives no summary, reason,
 or ability to answer. Neither `unknown` nor silence on the watch proves a
 request ended. See `test-vectors/presence-any-v1.1/` for production samples.
 
-#### Full operator reviews (not yet advertised)
+#### Full operator reviews
 
 When Connected Devices advertises `presence-request-review/v1`, a device can
 open `callosum.presence_watch {"reviews":true}` to opt in to reviews. It can
 also send `{"any_device":true,"reviews":true}` to opt in to both reviews and
 the older any-device notices. Review support does not require the other opt-in.
-Until the capability is advertised, either new parameter object opens a
-plain watch, just like other unsupported watch parameters today.
 
 Only a watch that opted in and whose session's fed-wire hello `max_body_bytes`
 fits the entire serialized notice can receive a review. Devices opting in

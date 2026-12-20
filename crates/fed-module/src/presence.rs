@@ -13,8 +13,10 @@ use fed_core::identity::PublicKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use subc_client_rs::PresenceReviewRequest;
 use subc_protocol::session::{
     AnyDevicePresenceRequest, PresenceOutcome, PresenceReply, PresenceRequest,
+    PresenceReviewOutcome,
 };
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
@@ -53,7 +55,8 @@ const MAX_ENCODED_REVIEW_BYTES: usize = (MAX_REVIEW_BYTES * 4).div_ceil(3);
 // transport-only fields, identity bindings, and JSON member names.
 const MAX_REVIEW_NOTICE_BYTES: usize = MAX_ENCODED_REVIEW_BYTES + MAX_REVIEW_BYTES + 1024;
 const REVIEW_RELAY_QUEUE_BYTES: usize = MAX_REPLAY_NOTICES * MAX_REVIEW_NOTICE_BYTES;
-const REVIEWS_ADVERTISED: bool = false;
+/// Keep manifest advertisement and review watch opt-in in step.
+pub const REVIEWS_ADVERTISED: bool = true;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct WatchOptions {
@@ -99,26 +102,15 @@ fn unavailable(reason: &str) -> PresenceReply {
 enum Request {
     Device(PresenceRequest),
     AnyDevice(AnyDevicePresenceRequest),
-    Review(ReviewRequest),
+    DeviceReview(PresenceRequest),
+    AnyDeviceReview(AnyDevicePresenceRequest),
 }
 
-// Constructed by the daemon SDK adapter once it can receive review requests.
-#[allow(dead_code)]
-pub(crate) enum ReviewRoute {
-    Any,
-    Device(String),
-}
-
-pub(crate) struct ReviewRequest {
-    pub route: ReviewRoute,
-    pub computer_name: String,
-    pub asked_by: String,
-    pub opened_by: String,
-    pub request_id: String,
-    pub expires_at_ms: u64,
-    pub summary: String,
-    pub review: String,
-    pub review_digest: String,
+struct ReviewData<'a> {
+    computer_name: &'a str,
+    opened_by: &'a str,
+    encoded: &'a str,
+    digest: &'a str,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -157,17 +149,15 @@ struct ReviewEntry {
     detail: Option<String>,
 }
 
-impl ReviewRequest {
-    fn valid(&self) -> bool {
-        if self.review.len() > MAX_ENCODED_REVIEW_BYTES || self.review_digest.len() != 64 {
+impl ReviewData<'_> {
+    fn valid(&self, fields: RequestFields<'_>) -> bool {
+        if self.encoded.len() > MAX_ENCODED_REVIEW_BYTES || self.digest.len() != 64 {
             return false;
         }
-        let Ok(bytes) = URL_SAFE_NO_PAD.decode(&self.review) else {
+        let Ok(bytes) = URL_SAFE_NO_PAD.decode(self.encoded) else {
             return false;
         };
-        if bytes.len() > MAX_REVIEW_BYTES
-            || hex::encode(Sha256::digest(&bytes)) != self.review_digest
-        {
+        if bytes.len() > MAX_REVIEW_BYTES || hex::encode(Sha256::digest(&bytes)) != self.digest {
             return false;
         }
         let Ok(doc) = serde_json::from_slice::<CanonicalReview>(&bytes) else {
@@ -175,36 +165,15 @@ impl ReviewRequest {
         };
         doc.format == "operator-review-canonical/v1"
             && doc.review.format == "operator-review/v1"
-            && doc.review.title == self.summary
+            && doc.review.title == fields.summary
             && doc.computer_name == self.computer_name
-            && doc.asked_by == self.asked_by
+            && doc.asked_by == fields.asked_by
             && doc.opened_by == self.opened_by
-            && doc.request_id == self.request_id
-            && doc.expires_at_ms == self.expires_at_ms
-            && doc.summary == self.summary
+            && doc.request_id == fields.id
+            && doc.expires_at_ms == fields.expires_at_ms
+            && doc.summary == fields.summary
             && serde_jcs::to_vec(&doc).is_ok_and(|jcs| jcs == bytes)
     }
-}
-
-// The daemon SDK does not expose a review reply yet.
-#[derive(Serialize)]
-pub(crate) struct ReviewReply {
-    op: &'static str,
-    request_id: String,
-    review_digest: String,
-    outcome: ReviewOutcome,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    device: Option<String>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-enum ReviewOutcome {
-    Verified,
-    Declined,
-    Unavailable,
 }
 
 struct RequestFields<'a> {
@@ -215,21 +184,23 @@ struct RequestFields<'a> {
 }
 
 impl Request {
+    fn from_review(request: PresenceReviewRequest) -> Option<Self> {
+        match request {
+            PresenceReviewRequest::Device(req) => Some(Self::DeviceReview(req)),
+            PresenceReviewRequest::AnyDevice(req) => Some(Self::AnyDeviceReview(req)),
+            _ => None,
+        }
+    }
+
     fn fields(&self) -> RequestFields<'_> {
         match self {
-            Self::Device(req) => RequestFields {
+            Self::Device(req) | Self::DeviceReview(req) => RequestFields {
                 id: &req.request_id,
                 asked_by: &req.asked_by,
                 summary: &req.summary,
                 expires_at_ms: req.expires_at_ms,
             },
-            Self::AnyDevice(req) => RequestFields {
-                id: &req.request_id,
-                asked_by: &req.asked_by,
-                summary: &req.summary,
-                expires_at_ms: req.expires_at_ms,
-            },
-            Self::Review(req) => RequestFields {
+            Self::AnyDevice(req) | Self::AnyDeviceReview(req) => RequestFields {
                 id: &req.request_id,
                 asked_by: &req.asked_by,
                 summary: &req.summary,
@@ -238,14 +209,45 @@ impl Request {
         }
     }
 
+    fn review(&self) -> Option<ReviewData<'_>> {
+        match self {
+            Self::DeviceReview(req) => Some(ReviewData {
+                computer_name: req.computer_name.as_deref()?,
+                opened_by: req.opened_by.as_deref()?,
+                encoded: req.review.as_deref()?,
+                digest: req.review_digest.as_deref()?,
+            }),
+            Self::AnyDeviceReview(req) => Some(ReviewData {
+                computer_name: &req.computer_name,
+                opened_by: req.opened_by.as_deref()?,
+                encoded: req.review.as_deref()?,
+                digest: req.review_digest.as_deref()?,
+            }),
+            _ => None,
+        }
+    }
+
+    fn computer_name(&self) -> Option<&str> {
+        match self {
+            Self::Device(_) => None,
+            Self::DeviceReview(req) => req.computer_name.as_deref(),
+            Self::AnyDevice(req) | Self::AnyDeviceReview(req) => Some(&req.computer_name),
+        }
+    }
+
+    fn target(&self) -> Option<&str> {
+        match self {
+            Self::Device(req) | Self::DeviceReview(req) => Some(&req.device),
+            _ => None,
+        }
+    }
+
     fn purpose(&self) -> Purpose {
         match self {
             Self::Device(_) => Purpose::Device,
             Self::AnyDevice(_) => Purpose::AnyDevice,
-            Self::Review(req) => Purpose::Review(match req.route {
-                ReviewRoute::Any => ReviewScope::Any,
-                ReviewRoute::Device(_) => ReviewScope::Device,
-            }),
+            Self::DeviceReview(_) => Purpose::Review(ReviewScope::Device),
+            Self::AnyDeviceReview(_) => Purpose::Review(ReviewScope::Any),
         }
     }
 
@@ -305,6 +307,20 @@ pub async fn handle_daemon_request_any(
         .await;
     result.reply.device = result.device.map(|peer| peer.fingerprint());
     result.reply
+}
+
+/// Settle a review from the SDK; it binds the outcome to the original request.
+pub async fn handle_daemon_request_review(
+    registry: Option<&Arc<PresenceRegistry>>,
+    request: PresenceReviewRequest,
+    cancel: CancellationToken,
+) -> PresenceReviewOutcome {
+    match registry {
+        Some(registry) => registry.request_review(request, cancel).await,
+        None => PresenceReviewOutcome::Unavailable {
+            reason: "not_ready".into(),
+        },
+    }
 }
 
 fn display_computer_name(name: &str) -> String {
@@ -428,24 +444,17 @@ impl Pending {
         fingerprint: &'a str,
     ) -> RequestNotice<'a> {
         let fields = self.request.fields();
-        let (computer_name, review) = match self.request.as_ref() {
-            Request::Device(_) => (None, None),
-            Request::AnyDevice(req) => (Some(req.computer_name.as_str()), None),
-            Request::Review(req) => (
-                Some(req.computer_name.as_str()),
-                Some(ReviewNotice {
-                    review: &req.review,
-                    review_digest: &self.digest,
-                    opened_by: &req.opened_by,
-                    remaining_ms: fields.expires_at_ms.saturating_sub((self.now_ms)()),
-                    scope: if self.request.is_any() {
-                        ReviewScope::Any
-                    } else {
-                        ReviewScope::Device
-                    },
-                }),
-            ),
-        };
+        let review = self.request.review().map(|data| ReviewNotice {
+            review: data.encoded,
+            review_digest: data.digest,
+            opened_by: data.opened_by,
+            remaining_ms: fields.expires_at_ms.saturating_sub((self.now_ms)()),
+            scope: if self.request.is_any() {
+                ReviewScope::Any
+            } else {
+                ReviewScope::Device
+            },
+        });
         RequestNotice {
             request_id: fields.id,
             request_ref: self.request_ref.as_deref(),
@@ -457,7 +466,7 @@ impl Pending {
             device_fingerprint: fingerprint,
             pairing_id: &owner.pairing_id,
             any_device: self.request.is_any().then_some(true),
-            computer_name,
+            computer_name: self.request.computer_name(),
             review,
         }
     }
@@ -954,27 +963,27 @@ impl PresenceRegistry {
         self.request_inner(Request::Device(req), cancel).await.reply
     }
 
-    // Kept internal until the daemon SDK exposes the review request and reply.
-    #[allow(dead_code)]
-    pub(crate) async fn request_review(
+    async fn request_review(
         self: &Arc<Self>,
-        req: ReviewRequest,
+        request: PresenceReviewRequest,
         cancel: CancellationToken,
-    ) -> ReviewReply {
-        let request_id = req.request_id.clone();
-        let review_digest = req.review_digest.clone();
-        let result = self.request_inner(Request::Review(req), cancel).await;
-        ReviewReply {
-            op: "presence.review_answer",
-            request_id,
-            review_digest,
-            outcome: match result.reply.outcome {
-                PresenceOutcome::Verified => ReviewOutcome::Verified,
-                PresenceOutcome::Declined => ReviewOutcome::Declined,
-                PresenceOutcome::Unavailable => ReviewOutcome::Unavailable,
+    ) -> PresenceReviewOutcome {
+        let Some(req) = Request::from_review(request) else {
+            return PresenceReviewOutcome::Unavailable {
+                reason: "not_supported".into(),
+            };
+        };
+        let result = self.request_inner(req, cancel).await;
+        match (result.reply.outcome, result.device) {
+            (PresenceOutcome::Verified, Some(peer)) => PresenceReviewOutcome::Verified {
+                device: peer.fingerprint(),
             },
-            reason: result.reply.reason,
-            device: result.device.map(|peer| peer.fingerprint()),
+            (PresenceOutcome::Declined, Some(peer)) => PresenceReviewOutcome::Declined {
+                device: peer.fingerprint(),
+            },
+            _ => PresenceReviewOutcome::Unavailable {
+                reason: result.reply.reason.unwrap_or_else(|| "internal".into()),
+            },
         }
     }
 
@@ -1014,25 +1023,19 @@ impl PresenceRegistry {
         cancel: CancellationToken,
     ) -> RequestResult {
         let fields = req.fields();
+        let target = req.target();
+        let review = req.review();
         if !is_id(fields.id)
-            || matches!(req.as_ref(), Request::Device(req) if !is_id(&req.device))
+            || target.is_some_and(|device| !is_id(device))
             || matches!(req.as_ref(), Request::AnyDevice(req) if req.computer_name.is_empty())
-            || matches!(req.as_ref(), Request::Review(req) if !req.valid()
-                || matches!(&req.route, ReviewRoute::Device(device) if !is_id(device)))
+            || (matches!(req.purpose(), Purpose::Review(_))
+                && !review.as_ref().is_some_and(|data| data.valid(req.fields())))
             || fields.summary.is_empty()
             || fields.summary.chars().count() > 200
         {
             return RequestResult::unavailable("bad_request");
         }
         let key_guard = self.key_gate.lock().await;
-        let target = match req.as_ref() {
-            Request::Device(req) => Some(req.device.as_str()),
-            Request::Review(ReviewRequest {
-                route: ReviewRoute::Device(device),
-                ..
-            }) => Some(device.as_str()),
-            _ => None,
-        };
         let (recipients, candidates) = match target {
             Some(device) => match self.target_device(device).await {
                 Ok(owner) => (Recipients::Device(owner), Vec::new()),
@@ -1050,9 +1053,9 @@ impl PresenceRegistry {
         let (finished, end) = oneshot::channel();
         let request_ref = req.is_any().then(|| self.request_ref(fields.id));
         let pending = Pending {
-            digest: match req.as_ref() {
-                Request::Review(req) => req.review_digest.clone(),
-                _ => format!(
+            digest: match review {
+                Some(data) => data.digest.to_owned(),
+                None => format!(
                     "sha256:{}",
                     hex::encode(Sha256::digest(fields.summary.as_bytes()))
                 ),
@@ -1070,12 +1073,7 @@ impl PresenceRegistry {
             Err(reason) => return RequestResult::unavailable(reason),
         };
         drop(key_guard);
-        let computer_name = match req.as_ref() {
-            Request::AnyDevice(req) => Some(req.computer_name.as_str()),
-            Request::Review(req) => Some(req.computer_name.as_str()),
-            Request::Device(_) => None,
-        };
-        let alerts: Vec<_> = match (computer_name, request_ref.as_deref()) {
+        let alerts: Vec<_> = match (req.computer_name(), request_ref.as_deref()) {
             (Some(computer_name), Some(request_ref)) => unreached_phones
                 .into_iter()
                 .filter_map(|peer| {
@@ -1340,8 +1338,10 @@ impl PresenceRegistry {
         };
         let mut detail = json!({"asked_by": req.fields().asked_by, "reason": result.reply.reason});
         let peer_fingerprint = match req.as_ref() {
-            Request::Device(req) if is_id(&req.device) => req.device.to_ascii_lowercase(),
-            Request::Device(_) => String::new(),
+            Request::Device(req) | Request::DeviceReview(req) if is_id(&req.device) => {
+                req.device.to_ascii_lowercase()
+            }
+            Request::Device(_) | Request::DeviceReview(_) => String::new(),
             Request::AnyDevice(_) => {
                 detail["any_device"] = true.into();
                 detail["devices_reached"] = result.devices_reached.into();
@@ -1350,13 +1350,10 @@ impl PresenceRegistry {
                     .map(|peer| peer.fingerprint())
                     .unwrap_or_default()
             }
-            Request::Review(req) => match &req.route {
-                ReviewRoute::Device(device) if is_id(device) => device.to_ascii_lowercase(),
-                _ => result
-                    .device
-                    .map(|peer| peer.fingerprint())
-                    .unwrap_or_default(),
-            },
+            Request::AnyDeviceReview(_) => result
+                .device
+                .map(|peer| peer.fingerprint())
+                .unwrap_or_default(),
         };
         let event = AuditEvent {
             ts_unix_ms: fed_core::time::now_ms(),

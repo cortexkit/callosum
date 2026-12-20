@@ -6,6 +6,7 @@ use crate::store::{
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use subc_protocol::session::PresenceReviewAnswer;
 
 const COMPUTER: &str = "0101010101010101010101010101010101010101010101010101010101010101";
 const INCARNATION: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
@@ -419,15 +420,15 @@ const REVIEW_TEST_NOW: u64 = 1_796_687_700_000;
 const REVIEW_TEST_EXPIRES: u64 = REVIEW_TEST_NOW + 290_000;
 
 #[test]
-fn presence_review_watch_opt_in_is_dormant_and_independent() {
+fn presence_review_watch_opt_in_is_independent_when_advertised() {
     for (params, any_device) in [
         (json!({"reviews":true}), false),
         (json!({"reviews":true,"any_device":true}), true),
     ] {
-        let disabled = watch_params(&params, REVIEW_TEST_CAP);
+        let disabled = parse_watch_params(&params, REVIEW_TEST_CAP, false);
         assert!(!disabled.any_device);
         assert_eq!(disabled.review_cap, None);
-        let enabled = parse_watch_params(&params, REVIEW_TEST_CAP, true);
+        let enabled = watch_params(&params, REVIEW_TEST_CAP);
         assert_eq!(enabled.any_device, any_device);
         assert_eq!(enabled.review_cap, Some(REVIEW_TEST_CAP));
     }
@@ -436,21 +437,23 @@ fn presence_review_watch_opt_in_is_dormant_and_independent() {
         json!({"reviews":"true"}),
         json!({"reviews":true,"extra":true}),
     ] {
-        assert_eq!(
-            parse_watch_params(&params, REVIEW_TEST_CAP, true).review_cap,
-            None
-        );
+        assert_eq!(watch_params(&params, REVIEW_TEST_CAP).review_cap, None);
     }
 }
 
-fn review_request(id: u64, route: ReviewRoute, canonical_len: Option<usize>) -> ReviewRequest {
+fn review_request(
+    id: u64,
+    device: Option<String>,
+    canonical_len: Option<usize>,
+) -> PresenceReviewRequest {
     let mut doc = CanonicalReview {
         format: "operator-review-canonical/v1".into(),
         computer_name: "Example Computer".into(),
         asked_by: "Example Module".into(),
-        opened_by: match route {
-            ReviewRoute::Any => "Example App",
-            ReviewRoute::Device(_) => "Example Device",
+        opened_by: if device.is_some() {
+            "Example Device"
+        } else {
+            "Example App"
         }
         .into(),
         request_id: format!("{id:032x}"),
@@ -490,16 +493,29 @@ fn review_request(id: u64, route: ReviewRoute, canonical_len: Option<usize>) -> 
     }
     let bytes = serde_jcs::to_vec(&doc).unwrap();
     assert_eq!(bytes.len(), canonical_len.unwrap_or(bytes.len()));
-    ReviewRequest {
-        route,
-        computer_name: doc.computer_name,
-        asked_by: doc.asked_by,
-        opened_by: doc.opened_by,
-        request_id: doc.request_id,
-        expires_at_ms: doc.expires_at_ms,
-        summary: doc.summary,
-        review: URL_SAFE_NO_PAD.encode(&bytes),
-        review_digest: hex::encode(Sha256::digest(bytes)),
+    let review = URL_SAFE_NO_PAD.encode(&bytes);
+    let digest = hex::encode(Sha256::digest(bytes));
+    match device {
+        Some(device) => PresenceReviewRequest::Device(
+            PresenceRequest::new(
+                doc.request_id,
+                device,
+                doc.summary,
+                doc.asked_by,
+                doc.expires_at_ms,
+            )
+            .with_review(review, digest, doc.computer_name, doc.opened_by),
+        ),
+        None => PresenceReviewRequest::AnyDevice(
+            AnyDevicePresenceRequest::new(
+                doc.request_id,
+                doc.computer_name,
+                doc.summary,
+                doc.asked_by,
+                doc.expires_at_ms,
+            )
+            .with_review(review, digest, doc.opened_by),
+        ),
     }
 }
 
@@ -508,7 +524,7 @@ async fn review_watch(g: &AnyFixture, peer: PublicKey, cap: u64) -> Box<dyn Modu
         .watch_opts(
             peer,
             Some(if peer == g.app { 2 } else { 1 }),
-            parse_watch_params(&json!({"reviews":true}), cap, true),
+            watch_params(&json!({"reviews":true}), cap),
         )
         .await
         .unwrap()
@@ -516,14 +532,20 @@ async fn review_watch(g: &AnyFixture, peer: PublicKey, cap: u64) -> Box<dyn Modu
 
 fn start_review(
     g: &AnyFixture,
-    req: ReviewRequest,
+    req: PresenceReviewRequest,
     cancel: CancellationToken,
-) -> tokio::task::JoinHandle<ReviewReply> {
+) -> tokio::task::JoinHandle<PresenceReviewAnswer> {
     let registry = Arc::clone(&g.f.registry);
-    tokio::spawn(async move { registry.request_review(req, cancel).await })
+    let body = review_wire_request(&req);
+    let request_id = body["request_id"].as_str().unwrap().to_owned();
+    let digest = body["review_digest"].as_str().unwrap().to_owned();
+    tokio::spawn(async move {
+        let outcome = handle_daemon_request_review(Some(&registry), req, cancel).await;
+        PresenceReviewAnswer::new(request_id, digest, outcome)
+    })
 }
 
-async fn join_review(task: tokio::task::JoinHandle<ReviewReply>) -> Value {
+async fn join_review(task: tokio::task::JoinHandle<PresenceReviewAnswer>) -> Value {
     serde_json::to_value(tokio::time::timeout(WAIT, task).await.unwrap().unwrap()).unwrap()
 }
 
@@ -537,30 +559,31 @@ async fn wait_for_review_count(g: &AnyFixture, count: usize) {
     .unwrap();
 }
 
-fn review_refusal_request(request: &ReviewRequest) -> Value {
-    let mut body = json!({
-        "computer_name": request.computer_name,
-        "asked_by": request.asked_by,
-        "opened_by": request.opened_by,
-        "request_id": request.request_id,
-        "expires_at_ms": request.expires_at_ms,
-        "summary": request.summary,
-        "review": request.review,
-        "review_digest": request.review_digest,
-    });
-    match &request.route {
-        ReviewRoute::Any => body["any_device"] = true.into(),
-        ReviewRoute::Device(device) => body["device"] = device.as_str().into(),
+fn review_wire_request(request: &PresenceReviewRequest) -> Value {
+    match request {
+        PresenceReviewRequest::Device(req) => serde_json::to_value(req).unwrap(),
+        PresenceReviewRequest::AnyDevice(req) => serde_json::to_value(req).unwrap(),
+        _ => panic!("unknown presence review scope"),
     }
+}
+
+fn review_refusal_request(request: &PresenceReviewRequest) -> Value {
+    let mut body = review_wire_request(request);
+    // The device vectors record the daemon's request fields without its op.
+    body.as_object_mut().unwrap().remove("op");
     body
+}
+
+fn sdk_review_valid(request: PresenceReviewRequest) -> bool {
+    let req = Request::from_review(request).unwrap();
+    req.review().is_some_and(|data| data.valid(req.fields()))
 }
 
 #[test]
 fn presence_review_accepts_subc_canonical_samples_byte_for_byte() {
-    // Pre-tag operator review samples from subconscious (daemon commit
-    // 608088e4). Keep this copy byte-for-byte until the daemon repository
-    // tags its operator review vectors. Only admission samples are inputs here.
-    let fixture = include_bytes!("../tests/fixtures/operator-review-v1-pretag-608088e4.json");
+    // The operator-review-v1-v1.0 samples from the subconscious daemon.
+    // Replay admission bytes, not the hand-recorded post-admission exchanges.
+    let fixture = include_bytes!("../tests/fixtures/operator-review-v1-v1.0.json");
     assert_eq!(
         hex::encode(Sha256::digest(fixture)),
         "481a1ba622ddb8a056691e6a09020b8630263ac069b83affd895327d9212f8c3"
@@ -625,18 +648,19 @@ fn presence_review_accepts_subc_canonical_samples_byte_for_byte() {
                     (URL_SAFE_NO_PAD.encode(&bytes), digest, false)
                 };
             let field = |name: &str| frozen[name].as_str().unwrap().to_owned();
-            let request = ReviewRequest {
-                route: ReviewRoute::Any,
-                computer_name: field("computer_name"),
-                asked_by: field("asked_by"),
-                opened_by: field("opened_by"),
-                request_id: field("request_id"),
-                expires_at_ms: frozen["expires_at_ms"].as_u64().unwrap(),
-                summary: field("summary"),
-                review,
-                review_digest,
-            };
-            assert_eq!(request.valid(), expected_valid, "{label}: review admission");
+            let request = AnyDevicePresenceRequest::new(
+                field("request_id"),
+                field("computer_name"),
+                field("summary"),
+                field("asked_by"),
+                frozen["expires_at_ms"].as_u64().unwrap(),
+            )
+            .with_review(review, review_digest, field("opened_by"));
+            assert_eq!(
+                sdk_review_valid(PresenceReviewRequest::AnyDevice(request)),
+                expected_valid,
+                "{label}: review admission"
+            );
             eprintln!(
                 "{label}: {} bytes, {}",
                 bytes.len(),
@@ -653,8 +677,12 @@ fn presence_review_accepts_subc_canonical_samples_byte_for_byte() {
 
 #[test]
 fn presence_review_requires_canonical_bytes_and_matching_header() {
-    let request = || review_request(1, ReviewRoute::Any, None);
-    assert!(request().valid());
+    let request = || match review_request(1, None, None) {
+        PresenceReviewRequest::AnyDevice(req) => req,
+        _ => unreachable!(),
+    };
+    let valid = |req| sdk_review_valid(PresenceReviewRequest::AnyDevice(req));
+    assert!(valid(request()));
     let mut invalid = [
         request(),
         request(),
@@ -665,24 +693,26 @@ fn presence_review_requires_canonical_bytes_and_matching_header() {
     ];
     invalid[0].computer_name.push('!');
     invalid[1].asked_by.push('!');
-    invalid[2].opened_by.push('!');
+    invalid[2].opened_by.as_mut().unwrap().push('!');
     invalid[3].request_id = "a".repeat(32);
     invalid[4].expires_at_ms += 1;
     invalid[5].summary.push('!');
     for request in invalid {
-        assert!(!request.valid());
+        assert!(!valid(request));
     }
-    let over_limit = review_request(1, ReviewRoute::Any, Some(MAX_REVIEW_BYTES + 1));
-    assert!(!over_limit.valid());
+    let over_limit = review_request(1, None, Some(MAX_REVIEW_BYTES + 1));
+    assert!(!sdk_review_valid(over_limit));
     let mut noncanonical = request();
-    let mut bytes = URL_SAFE_NO_PAD.decode(&noncanonical.review).unwrap();
+    let mut bytes = URL_SAFE_NO_PAD
+        .decode(noncanonical.review.as_deref().unwrap())
+        .unwrap();
     bytes.push(b' ');
-    noncanonical.review = URL_SAFE_NO_PAD.encode(&bytes);
-    noncanonical.review_digest = hex::encode(Sha256::digest(bytes));
-    assert!(!noncanonical.valid());
+    noncanonical.review = Some(URL_SAFE_NO_PAD.encode(&bytes));
+    noncanonical.review_digest = Some(hex::encode(Sha256::digest(bytes)));
+    assert!(!valid(noncanonical));
     let mut upper = request();
-    upper.review_digest.make_ascii_uppercase();
-    assert!(!upper.valid());
+    upper.review_digest.as_mut().unwrap().make_ascii_uppercase();
+    assert!(!valid(upper));
 }
 
 #[tokio::test]
@@ -704,21 +734,13 @@ async fn presence_review_holds_on_remembered_cap_and_rechecks_live_cap() {
     assert!(!remembered().opted_in);
 
     let cancel = CancellationToken::new();
-    let held = start_review(
-        &g,
-        review_request(11, ReviewRoute::Any, Some(4096)),
-        cancel.clone(),
-    );
+    let held = start_review(&g, review_request(11, None, Some(4096)), cancel.clone());
     wait_for_review_count(&g, 1).await;
     let mut too_small = review_watch(&g, phone, 4096).await;
     assert_eq!(remembered().review_cap, Some(4096));
     no_presence_notice(&mut *too_small).await;
 
-    let new_hold = start_review(
-        &g,
-        review_request(12, ReviewRoute::Any, Some(4096)),
-        cancel.clone(),
-    );
+    let new_hold = start_review(&g, review_request(12, None, Some(4096)), cancel.clone());
     assert_eq!(join_review(new_hold).await["reason"], "not_connected");
     assert!(!held.is_finished());
 
@@ -734,7 +756,7 @@ async fn presence_review_holds_on_remembered_cap_and_rechecks_live_cap() {
     drop(too_small);
     drop(g.watch(phone, false).await);
     assert_eq!(remembered().review_cap, None);
-    let cleared = start_review(&g, review_request(13, ReviewRoute::Any, None), cancel);
+    let cleared = start_review(&g, review_request(13, None, None), cancel);
     assert_eq!(join_review(cleared).await["reason"], "not_connected");
 }
 
@@ -752,10 +774,13 @@ async fn presence_review_full_maximum_replay_fits_the_relay_queue() {
     let mut tasks = Vec::new();
     let mut watch = review_watch(&g, g.f.phone, REVIEW_TEST_CAP).await;
     for id in 1..=MAX_PENDING {
-        let route = ReviewRoute::Device(g.f.phone.fingerprint());
         tasks.push(start_review(
             &g,
-            review_request(id as u64, route, Some(MAX_REVIEW_BYTES)),
+            review_request(
+                id as u64,
+                Some(g.f.phone.fingerprint()),
+                Some(MAX_REVIEW_BYTES),
+            ),
             cancel.clone(),
         ));
         assert_eq!(notice(&mut *watch).await["scope"], "device");
@@ -764,7 +789,7 @@ async fn presence_review_full_maximum_replay_fits_the_relay_queue() {
     for id in MAX_PENDING + 1..=MAX_REPLAY_NOTICES {
         tasks.push(start_review(
             &g,
-            review_request(id as u64, ReviewRoute::Any, Some(MAX_REVIEW_BYTES)),
+            review_request(id as u64, None, Some(MAX_REVIEW_BYTES)),
             cancel.clone(),
         ));
     }
@@ -809,11 +834,7 @@ async fn presence_review_device_vectors_match_production() {
     let answer_case =
         |params, reply| json!({"request":{"method": ANSWER, "params":params},"reply":reply});
 
-    let task = start_review(
-        &g,
-        review_request(1, ReviewRoute::Any, None),
-        cancel.clone(),
-    );
+    let task = start_review(&g, review_request(1, None, None), cancel.clone());
     let any = notice(&mut *phone_watch).await;
     let any_other = notice(&mut *app_watch).await;
     assert_eq!(any["scope"], "any");
@@ -871,12 +892,8 @@ async fn presence_review_device_vectors_match_production() {
         (3, ReviewScope::Device, Answer::Approve, "verified"),
         (4, ReviewScope::Device, Answer::Decline, "declined"),
     ] {
-        let route = if scope == ReviewScope::Any {
-            ReviewRoute::Any
-        } else {
-            ReviewRoute::Device(phone.fingerprint())
-        };
-        let task = start_review(&g, review_request(id, route, None), cancel.clone());
+        let device = (scope == ReviewScope::Device).then(|| phone.fingerprint());
+        let task = start_review(&g, review_request(id, device, None), cancel.clone());
         let shown = notice(&mut *phone_watch).await;
         assert_eq!(shown["scope"], json!(scope));
         let params = signed(&shown, decision, &g.f.key);
@@ -902,7 +919,7 @@ async fn presence_review_device_vectors_match_production() {
 
     let task = start_review(
         &g,
-        review_request(5, ReviewRoute::Device(phone.fingerprint()), None),
+        review_request(5, Some(phone.fingerprint()), None),
         cancel.clone(),
     );
     let shown = notice(&mut *phone_watch).await;
@@ -928,12 +945,15 @@ async fn presence_review_device_vectors_match_production() {
 
     let mut malformed_cases = Vec::new();
     for (id, reason) in [(6, "digest_mismatch"), (7, "header_mismatch")] {
-        let mut req = review_request(id, ReviewRoute::Any, None);
+        let PresenceReviewRequest::AnyDevice(mut req) = review_request(id, None, None) else {
+            unreachable!();
+        };
         if id == 6 {
-            req.review_digest = "0".repeat(64);
+            req.review_digest = Some("0".repeat(64));
         } else {
-            req.opened_by = "Different Example App".into();
+            req.opened_by = Some("Different Example App".into());
         }
+        let req = PresenceReviewRequest::AnyDevice(req);
         let request = review_refusal_request(&req);
         let reply = join_review(start_review(&g, req, cancel.clone())).await;
         assert_eq!(reply["reason"], "bad_request");
@@ -973,7 +993,7 @@ async fn presence_review_device_vectors_match_production() {
 
     let late = start_review(
         &g,
-        review_request(9, ReviewRoute::Device(phone.fingerprint()), None),
+        review_request(9, Some(phone.fingerprint()), None),
         cancel.clone(),
     );
     let late_notice = notice(&mut *phone_watch).await;
@@ -989,7 +1009,7 @@ async fn presence_review_device_vectors_match_production() {
 
     drop(phone_watch);
     let mut small_watch = review_watch(&g, phone, 4096).await;
-    let too_large = review_request(10, ReviewRoute::Device(phone.fingerprint()), Some(4096));
+    let too_large = review_request(10, Some(phone.fingerprint()), Some(4096));
     let request = review_refusal_request(&too_large);
     let over_cap = join_review(start_review(&g, too_large, cancel)).await;
     assert_eq!(over_cap["reason"], "review_unsupported");
@@ -1925,10 +1945,18 @@ impl subc_client_rs::ModuleHandler for PresenceTestModule {
     ) -> PresenceReply {
         handle_daemon_request_any(Some(&self.0), request, cancel).await
     }
+
+    async fn presence_review_request(
+        &self,
+        request: PresenceReviewRequest,
+        cancel: CancellationToken,
+    ) -> PresenceReviewOutcome {
+        handle_daemon_request_review(Some(&self.0), request, cancel).await
+    }
 }
 
 #[tokio::test]
-async fn presence_any_sdk_wire_rejects_malformed_requests_and_dispatches_groups() {
+async fn presence_sdk_wire_validates_requests_and_replies_on_original_correlation() {
     use subc_protocol::{
         ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, Priority, PROTOCOL_VERSION,
     };
@@ -1962,8 +1990,9 @@ async fn presence_any_sdk_wire_rejects_malformed_requests_and_dispatches_groups(
         reply.body
     }
 
-    let g = AnyFixture::new();
+    let mut g = AnyFixture::new();
     g.vouch_p256();
+    Arc::get_mut(&mut g.f.registry).unwrap().now_ms = || REVIEW_TEST_NOW;
     let mut phone = g.watch(g.f.phone, true).await;
     let mut app = g.watch(g.app, true).await;
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
@@ -2002,7 +2031,7 @@ async fn presence_any_sdk_wire_rejects_malformed_requests_and_dispatches_groups(
         assert_eq!(hello.header.ty, FrameType::Hello);
         let ack = ModuleHelloAckBody {
             negotiated_ver: PROTOCOL_VERSION,
-            subc_ops: Vec::new(),
+            subc_ops: vec![subc_protocol::operator_review::OPERATOR_CONFIRM_REVIEW_CAPABILITY.into()],
             subc_capabilities: Vec::new(),
             storage: None,
             machine_id: None,
@@ -2102,6 +2131,52 @@ async fn presence_any_sdk_wire_rejects_malformed_requests_and_dispatches_groups(
         let withdrawn = json!({"request_id":req.request_id,"request_ref":g.f.registry.request_ref(&req.request_id),"ended":"withdrawn"});
         assert_eq!(notice(&mut *phone).await, withdrawn);
         assert_eq!(notice(&mut *app).await, withdrawn);
+        drop(phone);
+        drop(app);
+
+        let fingerprint = g.f.phone.fingerprint();
+        let mut phone = review_watch(&g, g.f.phone, REVIEW_TEST_CAP).await;
+        let mut app = review_watch(&g, g.app, REVIEW_TEST_CAP).await;
+        for (corr, device, decision, scope) in [
+            (31, None, Answer::Approve, "any"),
+            (32, Some(fingerprint.clone()), Answer::Decline, "device"),
+        ] {
+            let request = review_wire_request(&review_request(corr, device, None));
+            send(&mut stream, FrameType::Request, corr, serde_json::to_vec(&request).unwrap()).await;
+            let shown = notice(&mut *phone).await;
+            assert_eq!(shown["scope"], scope);
+            assert_eq!(shown["review"], request["review"]);
+            if scope == "any" {
+                assert_eq!(notice(&mut *app).await["request_id"], shown["request_id"]);
+            } else {
+                no_presence_notice(&mut *app).await;
+            }
+            assert_eq!(g.f.answer(signed(&shown, decision, &g.f.key)).await, json!({}));
+            let outcome = if decision == Answer::Approve {
+                PresenceReviewOutcome::Verified { device: fingerprint.clone() }
+            } else {
+                PresenceReviewOutcome::Declined { device: fingerprint.clone() }
+            };
+            let expected = PresenceReviewAnswer::new(
+                request["request_id"].as_str().unwrap().into(),
+                request["review_digest"].as_str().unwrap().into(),
+                outcome,
+            );
+            let body = receive(&mut stream, FrameType::Response, corr).await;
+            assert_eq!(serde_json::from_slice::<PresenceReviewAnswer>(&body).unwrap(), expected);
+            assert_eq!(notice(&mut *phone).await["ended"], "answered");
+            if scope == "any" {
+                assert_eq!(notice(&mut *app).await["ended"], "withdrawn");
+            }
+        }
+
+        let request = review_wire_request(&review_request(33, None, None));
+        send(&mut stream, FrameType::Request, 33, serde_json::to_vec(&request).unwrap()).await;
+        assert_eq!(notice(&mut *phone).await["request_id"], request["request_id"]);
+        assert_eq!(notice(&mut *app).await["request_id"], request["request_id"]);
+        send(&mut stream, FrameType::Cancel, 33, Vec::new()).await;
+        assert_eq!(notice(&mut *phone).await["ended"], "withdrawn");
+        assert_eq!(notice(&mut *app).await["ended"], "withdrawn");
         send(&mut stream, FrameType::Goodbye, 0, Vec::new()).await;
         assert!(
             read_frame(&mut stream).await.unwrap().is_none(),
