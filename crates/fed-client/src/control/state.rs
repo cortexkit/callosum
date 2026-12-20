@@ -14,13 +14,7 @@ pub struct SessionState {
     pub qr_binding: Option<String>,
     pub seq: u64,
     pub local_candidates: Vec<Candidate>,
-    /// When the last `candidate_update` of this session was sent and its echo
-    /// has not yet arrived as an own-row registry delta. While set,
-    /// offer-triggered accepts stay queued: every pre-update mirror entry is
-    /// stale once the cloud applies the update, since it re-stamps
-    /// generation and expiry on each entry. Cleared by the next own-row
-    /// delta or, if the echo is lost, by the timeout in the accept path.
-    pub self_row_in_flight_since: Option<Instant>,
+    pub(super) self_row_echoes: SelfRowEchoes,
     /// Whether any registry row in this session matched this device's own key.
     /// Absence is the silent failure the `local_candidates` comment describes:
     /// the field stays empty for the whole session, every accept offers the peer
@@ -52,6 +46,58 @@ pub struct SessionState {
     /// rendezvous still lists them, so the snapshot must not withdraw them;
     /// see `RendezvousRuntime::apply_registry_snapshot_retaining`.
     pub dropped_snapshot_peers: HashSet<PublicKey>,
+}
+
+/// Own-row deltas do not echo the client sequence, so count outstanding updates.
+#[derive(Default)]
+pub(super) struct SelfRowEchoes {
+    pending: Option<PendingSelfRowEchoes>,
+}
+
+struct PendingSelfRowEchoes {
+    remaining: u64,
+    last_sent_at: Instant,
+}
+
+impl SelfRowEchoes {
+    pub(super) fn record_send(&mut self) {
+        self.pending = Some(PendingSelfRowEchoes {
+            remaining: self
+                .pending
+                .as_ref()
+                .map_or(1, |echoes| echoes.remaining + 1),
+            last_sent_at: Instant::now(),
+        });
+    }
+
+    /// Returns true only when the last outstanding echo arrives.
+    pub(super) fn acknowledge(&mut self) -> bool {
+        let Some(echoes) = &mut self.pending else {
+            return false;
+        };
+        echoes.remaining -= 1;
+        if echoes.remaining != 0 {
+            return false;
+        }
+        self.pending = None;
+        true
+    }
+
+    pub(super) fn blocks_accept(&mut self) -> bool {
+        let Some(echoes) = &self.pending else {
+            return false;
+        };
+        if echoes.last_sent_at.elapsed() < SELF_ROW_ECHO_TIMEOUT {
+            return true;
+        }
+        // A lost or refused update produces no delta. Discard all outstanding
+        // echoes at the deadline so they cannot keep the accept queued.
+        self.pending = None;
+        tracing::debug!(target: "rdv-control",
+            "self row echo bound fired; answering queued offer from the current mirror"
+        );
+        false
+    }
 }
 
 pub struct PendingCandidates {

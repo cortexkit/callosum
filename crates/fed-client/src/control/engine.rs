@@ -1704,12 +1704,10 @@ where
         );
         state.local_candidates = row.candidates;
         state.saw_self_row = true;
-        // The sequenced echo of the in-flight update. Any content clears the
-        // marker: the new mirror holds fresh stamps, so queued accepts can go
-        // out from it. Snapshots never clear it; at startup the snapshot still
-        // carries the pre-update row, and only the later delta is the echo.
+        // Each own-row delta answers one update. The startup snapshot can
+        // carry the pre-update row, so only deltas count toward releasing accepts.
         if matches!(persistence, RegistryRowPersistence::PerRow)
-            && state.self_row_in_flight_since.take().is_some()
+            && state.self_row_echoes.acknowledge()
         {
             retry_pending_candidates(ws, host, state).await?;
         }

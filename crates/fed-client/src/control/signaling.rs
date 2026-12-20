@@ -141,26 +141,11 @@ where
     let Some(pending) = state.pending_candidates.get(&peer) else {
         return Ok(());
     };
-    // While a `candidate_update` is in flight, the mirror still holds the
-    // pre-update row, but the cloud has already re-stamped every entry of the
-    // new row (generation and expiry), so no pre-update entry is byte-equal
-    // to the current row anymore. An accept must stay queued until the echo
-    // arrives as an own-row delta; the sequenced stream delivers it after the
-    // cloud applied the update. Past the echo bound a lost echo must not stall
-    // accepts, so the queued accept proceeds from the mirror if the echo is
-    // lost. Handoffs without an offer nonce
-    // carry only the peer's candidates and are never queued here.
-    if pending.offer_nonce.is_some() {
-        if let Some(sent_at) = state.self_row_in_flight_since {
-            if Instant::now().saturating_duration_since(sent_at) >= SELF_ROW_ECHO_TIMEOUT {
-                state.self_row_in_flight_since = None;
-                tracing::debug!(target: "rdv-control",
-                    "self row echo bound fired; answering queued offer from the current mirror"
-                );
-            } else {
-                return Ok(());
-            }
-        }
+    // The cloud re-stamps every entry on each update, so the mirror may not
+    // match the current row until the last echo arrives. Only offer-triggered
+    // handoffs use the self row; the others carry just the peer's candidates.
+    if pending.offer_nonce.is_some() && state.self_row_echoes.blocks_accept() {
+        return Ok(());
     }
     // Poll the real bounded channel once. Dropping a pending Tokio send is
     // cancellation-safe, and the retained set is retried after authority checks.
@@ -172,10 +157,8 @@ where
         .remove(&peer)
         .expect("handoff still pending");
     if let Some(offer_nonce) = pending.offer_nonce {
-        // The mirror (`state.local_candidates`) is populated ONLY by our own
-        // row in `apply_registry_row`. While no update is in flight it is the
-        // cloud's current row; while one is in flight the offer stayed queued
-        // above until the echo replaced it, so it is the echoed row here.
+        // The mirror holds the latest signed self row we received. If an echo
+        // timed out, it is the best available row to answer from.
         let accept = ClientMessage::ConnectAccept(ConnectAccept {
             seq: state.next_seq()?,
             offer_nonce,
@@ -250,10 +233,7 @@ where
     };
     let advertised = sent.lan_candidates.len() + sent.public_candidates.len();
     send_client_message(ws, &update).await?;
-    // Mark the self row as in flight. The cloud re-stamps every entry on
-    // each update, so until the sequenced echo arrives as an own-row delta,
-    // offer-triggered accepts stay queued in `flush_pending_candidates`.
-    state.self_row_in_flight_since = Some(Instant::now());
+    state.self_row_echoes.record_send();
     // Any advertisement sent supersedes a resend still waiting on a refusal.
     state.candidate_republish_at = None;
     Ok(advertised)

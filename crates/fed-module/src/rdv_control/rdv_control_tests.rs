@@ -3869,7 +3869,6 @@ async fn connect_accept_waits_for_the_echoed_row() {
     send_candidate_update(&mut sink, &mut state, &advertised)
         .await
         .unwrap();
-    assert!(state.self_row_in_flight_since.is_some());
     sink.sent.clear();
     deliver_payload(
         &runtime,
@@ -3912,7 +3911,6 @@ async fn connect_accept_waits_for_the_echoed_row() {
         "the accept must carry the new generation entries from the echo"
     );
     assert!(state.pending_candidates.is_empty());
-    assert!(state.self_row_in_flight_since.is_none());
     assert_eq!(runtime.live_candidate_application_count(), 1);
     shared.shutdown.cancel();
     let _ = std::fs::remove_dir_all(root);
@@ -3959,8 +3957,110 @@ async fn connect_accept_echo_bound_sends_from_mirror() {
         accept.candidates, old_self,
         "past the echo bound the queued offer falls back to the current mirror"
     );
-    assert!(state.self_row_in_flight_since.is_none());
     assert!(state.pending_candidates.is_empty());
+    assert_eq!(runtime.live_candidate_application_count(), 1);
+    shared.shutdown.cancel();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn connect_accept_waits_for_the_last_candidate_update_echo() {
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let (root, shared, runtime) = test_runtime_with_peer("accept-last-echo", Some((peer, true)));
+    let mut state = SessionState::new();
+    let mut sink = RecordingSink::default();
+
+    let mut advertised = lan_candidate_set("192.168.1.70:7841");
+    send_candidate_update(&mut sink, &mut state, &advertised)
+        .await
+        .unwrap();
+    advertised.public_candidates.push(PublicCandidate {
+        addr: "203.0.113.70:7841".to_string(),
+    });
+    send_candidate_update(&mut sink, &mut state, &advertised)
+        .await
+        .unwrap();
+    assert_eq!(wire_candidate_updates(&sink.sent).len(), 2);
+    sink.sent.clear();
+
+    deliver_payload(
+        &runtime,
+        &shared,
+        &mut state,
+        &mut sink,
+        connect_offer(peer, vec![]),
+    )
+    .await;
+    assert!(
+        sink.sent.is_empty(),
+        "the offer must stay queued before any echo"
+    );
+
+    let mut first_echo = refreshed_self_candidates(8);
+    first_echo.retain(|candidate| candidate.kind != CandidateKind::Public);
+    deliver_self_delta(&runtime, &shared, &mut state, &mut sink, first_echo).await;
+    assert!(
+        sink.sent.is_empty(),
+        "the first echo must not release the accept"
+    );
+    assert_eq!(runtime.live_candidate_application_count(), 0);
+
+    let last_echo = refreshed_self_candidates(9);
+    deliver_self_delta(&runtime, &shared, &mut state, &mut sink, last_echo.clone()).await;
+    assert_eq!(sent_connect_accept(&sink).candidates, last_echo);
+    assert_eq!(runtime.live_candidate_application_count(), 1);
+    shared.shutdown.cancel();
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test(start_paused = true)]
+async fn connect_accept_echo_bound_runs_from_the_last_candidate_update() {
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let (root, shared, runtime) =
+        test_runtime_with_peer("accept-last-echo-bound", Some((peer, true)));
+    let mut state = SessionState::new();
+    let mut sink = RecordingSink::default();
+
+    let advertised = lan_candidate_set("192.168.1.70:7841");
+    send_candidate_update(&mut sink, &mut state, &advertised)
+        .await
+        .unwrap();
+    let between_updates = SELF_ROW_ECHO_TIMEOUT / 2;
+    tokio::time::advance(between_updates).await;
+    send_candidate_update(&mut sink, &mut state, &advertised)
+        .await
+        .unwrap();
+    sink.sent.clear();
+
+    deliver_payload(
+        &runtime,
+        &shared,
+        &mut state,
+        &mut sink,
+        connect_offer(peer, vec![]),
+    )
+    .await;
+    let first_echo = refreshed_self_candidates(8);
+    deliver_self_delta(&runtime, &shared, &mut state, &mut sink, first_echo.clone()).await;
+
+    tokio::time::advance(SELF_ROW_ECHO_TIMEOUT - between_updates).await;
+    retry_pending_candidates(&mut sink, &shared, &runtime, &mut state)
+        .await
+        .unwrap();
+    assert!(
+        sink.sent.is_empty(),
+        "the first update's deadline must not release the accept"
+    );
+
+    tokio::time::advance(between_updates).await;
+    retry_pending_candidates(&mut sink, &shared, &runtime, &mut state)
+        .await
+        .unwrap();
+    assert_eq!(
+        sent_connect_accept(&sink).candidates,
+        first_echo,
+        "without the last echo, the accept falls back to the current mirror at the deadline"
+    );
     assert_eq!(runtime.live_candidate_application_count(), 1);
     shared.shutdown.cancel();
     let _ = std::fs::remove_dir_all(root);
