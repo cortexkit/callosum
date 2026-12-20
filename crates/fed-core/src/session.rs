@@ -72,6 +72,9 @@ fn call_origin_negotiated(ours: &[String], theirs: &[String]) -> bool {
 pub const FEATURE_EFFECTS_V1: &str = "effects-v1";
 pub const FEATURE_EFFECTS_V2: &str = "effects-v2";
 pub const FEATURE_SUBSCRIBE_V1: &str = "subscribe-v1";
+/// A serving computer accepts `reviews: true` on `callosum.presence_watch`.
+/// The watching device does not advertise this feature in return.
+pub const FEATURE_PRESENCE_REVIEW_V1: &str = "presence-review-v1";
 /// Share sessions (fed-wire §3.7). Not in [`SUPPORTED_FEATURES`]: a side lists
 /// it only while the share serving startup gates are open.
 pub const FEATURE_SHARE_V1: &str = "share-v1";
@@ -163,7 +166,8 @@ pub struct NegotiatedSession {
     pub peer_ledger_epoch: String,
     pub peer_features: Vec<String>,
     /// The validated peer hello's offers before mutual-negotiation filtering.
-    /// Retained for diagnostics; runtime feature checks use `peer_features`.
+    /// Use `peer_features` for negotiated capabilities and these offers for
+    /// one-sided announcements.
     pub peer_offered_features: Vec<String>,
     /// Optional fed-wire r5 attempt id advertised by the peer's hello.
     pub peer_connection_attempt_id: Option<String>,

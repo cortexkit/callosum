@@ -15,7 +15,7 @@ use fed_core::{
     frame::{CallFrameKind, CallSurface, EffectRef, FedFrame, FedHeader},
     session::{
         call_cancel_header, call_header, NegotiatedSession, OutboundFrame, SessionHandle,
-        SessionSendError,
+        SessionSendError, FEATURE_PRESENCE_REVIEW_V1,
     },
     strict_json,
 };
@@ -415,6 +415,17 @@ impl OriginWire {
 }
 
 impl OriginSession {
+    /// Whether the peer's authenticated hello advertised support for review watches.
+    /// Check the replacement session again after reconnecting before sending
+    /// `reviews: true` on `callosum.presence_watch`.
+    pub fn peer_announces_presence_review(&self) -> bool {
+        self.origin
+            .negotiated
+            .peer_offered_features
+            .iter()
+            .any(|feature| feature == FEATURE_PRESENCE_REVIEW_V1)
+    }
+
     /// Copy the last catalog applied on this session, even after it closes.
     /// Returns `None` before the first catalog is applied or if the state is unavailable.
     pub fn applied_catalog(&self) -> Option<AppliedCatalog> {

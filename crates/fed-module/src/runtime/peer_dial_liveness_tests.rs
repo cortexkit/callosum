@@ -467,6 +467,55 @@ async fn hello_logging_raw_connection(
     (raw, remote, remote_noise.unwrap())
 }
 
+#[tokio::test]
+async fn hello_announces_presence_review_for_phone_and_app() {
+    use fed_core::session::FEATURE_PRESENCE_REVIEW_V1;
+
+    let fixture = hello_logging_fixture("presence-review-hello");
+    let remote_key = Arc::new(fixture.peer_key);
+    let remote_hello = params("review-device", INC_B, &[FEATURE_MGMT_V1], 1_000);
+
+    for (class, offers_presence_watch) in [
+        (Some(DeviceClass::Phone), true),
+        (Some(DeviceClass::App), true),
+        (Some(DeviceClass::Computer), false),
+        (Some(DeviceClass::Sim), false),
+        (None, false),
+    ] {
+        let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+        entry.device_class = class;
+        assert!(fixture
+            .manager
+            .runtime
+            .admission
+            .publish_roster_entry(entry));
+
+        let (raw, mut remote, mut noise) =
+            hello_logging_raw_connection(&fixture.shared, &remote_key).await;
+        let (prepared, hello) = timeout(Duration::from_secs(30), async {
+            tokio::join!(
+                fixture.manager.prepare_session(raw),
+                exchange_hello(&mut remote, &mut noise, &remote_hello),
+            )
+        })
+        .await
+        .expect("the hello exchange must finish");
+        assert!(prepared.is_some(), "ordinary session for {class:?}");
+        assert_eq!(
+            hello
+                .unwrap()
+                .peer_offered_features
+                .iter()
+                .any(|feature| feature == FEATURE_PRESENCE_REVIEW_V1),
+            crate::presence::REVIEWS_ADVERTISED && offers_presence_watch,
+            "review announcement for {class:?}",
+        );
+    }
+
+    fixture.shared.shutdown.cancel();
+    std::fs::remove_dir_all(fixture.root).ok();
+}
+
 async fn failed_hello_log(
     manager: &ConnectionManager,
     raw: RawConnection,

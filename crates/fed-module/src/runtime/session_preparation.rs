@@ -279,6 +279,18 @@ impl SessionPreparation {
                             .and_then(|entry| entry.device_class)
                             == Some(DeviceClass::Computer),
                 ))
+                // A phone proves its release build after hello. The feature
+                // describes support for review watches, not permission to open one.
+                .chain(
+                    (crate::presence::REVIEWS_ADVERTISED
+                        && crate::consent_key::approval_class_admits(
+                            self.admission
+                                .roster_entry()
+                                .and_then(|entry| entry.device_class),
+                            crate::presence::WATCH,
+                        ))
+                    .then(|| fed_core::session::FEATURE_PRESENCE_REVIEW_V1.to_owned()),
+                )
                 .chain(
                     self.shared
                         .store

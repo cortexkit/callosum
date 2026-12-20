@@ -3064,10 +3064,14 @@ request ended. See `test-vectors/presence-any-v1.1/` for production samples.
 
 #### Full operator reviews
 
-When Connected Devices advertises `presence-request-review/v1`, a device can
-open `callosum.presence_watch {"reviews":true}` to opt in to reviews. It can
-also send `{"any_device":true,"reviews":true}` to opt in to both reviews and
-the older any-device notices. Review support does not require the other opt-in.
+When Connected Devices lists `presence-review-v1` in its authenticated fed-wire
+hello on the current ordinary session, a device can open
+`callosum.presence_watch {"reviews":true}` to opt in to reviews. It can also
+send `{"any_device":true,"reviews":true}` to opt in to both reviews and the
+older any-device notices. Review support does not require the other opt-in.
+If the hello omits the feature, send `{"any_device":true}` alone for any-device
+notices. Check each new session's hello; the `presence-request-review/v1`
+manifest capability is only the local daemon's routing signal.
 
 Only a watch that opted in and whose session's fed-wire hello `max_body_bytes`
 fits the entire serialized notice can receive a review. Devices opting in

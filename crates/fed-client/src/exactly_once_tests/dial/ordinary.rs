@@ -9,6 +9,7 @@ use fed_core::{
         RelayChallenge, RelayGrant, RelayReady, ServerMessage,
     },
     remote_pair::{Mode, Purpose},
+    session::FEATURE_PRESENCE_REVIEW_V1,
     transport::{initiate_remote_pairing, WsCarrier},
 };
 use futures_util::SinkExt;
@@ -464,6 +465,41 @@ async fn accept_ordinary_leaf(
         driver: tokio::spawn(driver.run()),
         hello,
     }
+}
+
+#[tokio::test]
+async fn leaf_reconnect_reads_presence_review_from_each_peer_hello() {
+    let store = MemoryStore::new();
+    let client = Arc::new(Client::new(Arc::clone(&store)));
+    let (leaf, peer) = ordered_keys();
+    store.pin_peer(peer.public()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let link = client
+        .reconnect_leaf(config(
+            &leaf,
+            &peer,
+            vec![listener.local_addr().unwrap().to_string()],
+        ))
+        .unwrap();
+
+    let mut params = serving_hello();
+    params.features.push(FEATURE_PRESENCE_REVIEW_V1.into());
+    let mut first = accept_ordinary_leaf(&listener, &leaf, &peer, params).await;
+    let session = timeout(GUARD, link.session()).await.unwrap().unwrap();
+    assert!(session.peer_announces_presence_review());
+    assert!(!first
+        .hello
+        .peer_offered_features
+        .iter()
+        .any(|feature| feature == FEATURE_PRESENCE_REVIEW_V1));
+    first.handle.fence();
+    timeout(GUARD, &mut first.driver).await.unwrap().unwrap();
+
+    let mut next = accept_ordinary_leaf(&listener, &leaf, &peer, serving_hello()).await;
+    let session = timeout(GUARD, link.session()).await.unwrap().unwrap();
+    assert!(!session.peer_announces_presence_review());
+    timeout(GUARD, link.shutdown()).await.unwrap();
+    timeout(GUARD, &mut next.driver).await.unwrap().unwrap();
 }
 
 #[tokio::test]
