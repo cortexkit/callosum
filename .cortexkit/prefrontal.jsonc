@@ -1,7 +1,4 @@
 {
-  "board": {
-    "enabled": true
-  },
   // Masons may run compile checks and ordinary tests on the Linux build server
   // (`runon: "linux"`) instead of the development computer. Keep these local:
   // - `cargo build`: a remote build leaves no binary in the local checkout, so a
