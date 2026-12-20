@@ -556,6 +556,102 @@ fn review_refusal_request(request: &ReviewRequest) -> Value {
 }
 
 #[test]
+fn presence_review_accepts_subc_canonical_samples_byte_for_byte() {
+    // Pre-tag operator review samples from subconscious (daemon commit
+    // 991c4fbe). Keep this copy byte-for-byte until the daemon repository
+    // tags its operator review vectors. Only admission samples are inputs here.
+    let fixture = include_bytes!("../tests/fixtures/operator-review-v1-pretag-991c4fbe.json");
+    assert_eq!(
+        hex::encode(Sha256::digest(fixture)),
+        "e0fd9ecabde1fbcb3d3e418550c919949cfbd6f77de18aa5b8e8d01ea760e25a"
+    );
+    let vectors: Value = serde_json::from_slice(fixture).unwrap();
+    let (mut accepted, mut oversized) = (0, 0);
+    for sample in vectors["samples"].as_array().unwrap() {
+        for case in sample["cases"].as_array().unwrap() {
+            let steps = case["steps"].as_array().unwrap();
+            let Some(canonicalize) = steps.iter().find(|step| step["kind"] == "canonicalize")
+            else {
+                continue;
+            };
+            let label = format!("#{} {}", sample["number"], case["name"]);
+            let module_request = &steps
+                .iter()
+                .find(|step| {
+                    step["direction"] == "to_daemon" && step["body"]["op"] == "operator.confirm"
+                })
+                .expect("module request to freeze")["body"];
+            let mut frozen = canonicalize["fields"].clone();
+            frozen["format"] = "operator-review-canonical/v1".into();
+            frozen["summary"] = module_request["summary"].clone();
+            frozen["review"] = module_request["review"].clone();
+            let bytes = serde_jcs::to_vec(&frozen).unwrap();
+            assert_eq!(
+                Some(bytes.len() as u64),
+                canonicalize["canonical_bytes"].as_u64(),
+                "{label}"
+            );
+            let digest = hex::encode(Sha256::digest(&bytes));
+
+            let (review, review_digest, expected_valid) =
+                if let Some(recorded) = canonicalize["canonical"].as_str() {
+                    let expected = URL_SAFE_NO_PAD.decode(recorded).unwrap();
+                    assert_eq!(
+                        bytes.len(),
+                        expected.len(),
+                        "{label}: canonical length differs"
+                    );
+                    let first_difference = bytes.iter().zip(&expected).position(|(a, b)| a != b);
+                    assert_eq!(
+                        first_difference, None,
+                        "{label}: canonical byte differs at offset"
+                    );
+                    assert_eq!(
+                        canonicalize["review_digest"], digest,
+                        "{label}: digest differs"
+                    );
+                    accepted += 1;
+                    (
+                        recorded.to_owned(),
+                        canonicalize["review_digest"].as_str().unwrap().to_owned(),
+                        true,
+                    )
+                } else {
+                    // The oversized sample records only the byte count. Build a
+                    // well-formed transport value and digest to test the size check.
+                    assert_eq!(bytes.len(), MAX_REVIEW_BYTES + 1, "{label}");
+                    assert!(canonicalize.get("review_digest").is_none(), "{label}");
+                    oversized += 1;
+                    (URL_SAFE_NO_PAD.encode(&bytes), digest, false)
+                };
+            let field = |name: &str| frozen[name].as_str().unwrap().to_owned();
+            let request = ReviewRequest {
+                route: ReviewRoute::Any,
+                computer_name: field("computer_name"),
+                asked_by: field("asked_by"),
+                opened_by: field("opened_by"),
+                request_id: field("request_id"),
+                expires_at_ms: frozen["expires_at_ms"].as_u64().unwrap(),
+                summary: field("summary"),
+                review,
+                review_digest,
+            };
+            assert_eq!(request.valid(), expected_valid, "{label}: review admission");
+            eprintln!(
+                "{label}: {} bytes, {}",
+                bytes.len(),
+                if expected_valid {
+                    "accepted, byte-exact"
+                } else {
+                    "refused as expected"
+                }
+            );
+        }
+    }
+    assert_eq!((accepted, oversized), (16, 2));
+}
+
+#[test]
 fn presence_review_requires_canonical_bytes_and_matching_header() {
     let request = || review_request(1, ReviewRoute::Any, None);
     assert!(request().valid());
