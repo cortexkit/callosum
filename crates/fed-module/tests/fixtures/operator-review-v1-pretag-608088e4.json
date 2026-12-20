@@ -4793,6 +4793,7 @@
                 "request_id": "00000000000000000000000000000005",
                 "review_digest": "0a11c255bfcab4e42bf46b60f6034029d4647cdeb3f3d08a89da085a59817355",
                 "expires_at_ms": 1796688000000,
+                "opened_by": "Alfonso Desktop",
                 "summary": "Apply sample changes — café",
                 "review": "eyJhc2tlZF9ieSI6IkV4YW1wbGUgV29ya3NwYWNlIFRvb2xzIiwiY29tcHV0ZXJfbmFtZSI6IkV4YW1wbGUgQ29tcHV0ZXIiLCJleHBpcmVzX2F0X21zIjoxNzk2Njg4MDAwMDAwLCJmb3JtYXQiOiJvcGVyYXRvci1yZXZpZXctY2Fub25pY2FsL3YxIiwib3BlbmVkX2J5IjoiQWxmb25zbyBEZXNrdG9wIiwicmVxdWVzdF9pZCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA1IiwicmV2aWV3Ijp7ImZvcm1hdCI6Im9wZXJhdG9yLXJldmlldy92MSIsInNlY3Rpb25zIjpbeyJlbnRyaWVzIjpbeyJkZXRhaWwiOiJCw7xybyAvIENhbCIsImxhYmVsIjoiUmVhZCBcIkV4YW1wbGVcIiJ9XSwiaGVhZGluZyI6IkFjY2VzcyJ9LHsiZW50cmllcyI6W10sImhlYWRpbmciOiJUdXJuZWQgb2ZmIn1dLCJ0aXRsZSI6IkFwcGx5IHNhbXBsZSBjaGFuZ2VzIOKAlCBjYWbDqSJ9LCJzdW1tYXJ5IjoiQXBwbHkgc2FtcGxlIGNoYW5nZXMg4oCUIGNhZsOpIn0",
                 "computer_name": "Example Computer",
@@ -5480,6 +5481,7 @@
                 "request_id": "00000000000000000000000000000008",
                 "review_digest": "ed6dea44f0a91582894cef511c5c2b325ed097ea938433bb9ae8f88c8f7968bf",
                 "expires_at_ms": 1796688000000,
+                "opened_by": "Alfonso Desktop",
                 "summary": "Apply sample changes — café",
                 "review": "eyJhc2tlZF9ieSI6IkV4YW1wbGUgV29ya3NwYWNlIFRvb2xzIiwiY29tcHV0ZXJfbmFtZSI6IkV4YW1wbGUgQ29tcHV0ZXIiLCJleHBpcmVzX2F0X21zIjoxNzk2Njg4MDAwMDAwLCJmb3JtYXQiOiJvcGVyYXRvci1yZXZpZXctY2Fub25pY2FsL3YxIiwib3BlbmVkX2J5IjoiQWxmb25zbyBEZXNrdG9wIiwicmVxdWVzdF9pZCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA4IiwicmV2aWV3Ijp7ImZvcm1hdCI6Im9wZXJhdG9yLXJldmlldy92MSIsInNlY3Rpb25zIjpbeyJlbnRyaWVzIjpbeyJkZXRhaWwiOiJCw7xybyAvIENhbCIsImxhYmVsIjoiUmVhZCBcIkV4YW1wbGVcIiJ9XSwiaGVhZGluZyI6IkFjY2VzcyJ9LHsiZW50cmllcyI6W10sImhlYWRpbmciOiJUdXJuZWQgb2ZmIn1dLCJ0aXRsZSI6IkFwcGx5IHNhbXBsZSBjaGFuZ2VzIOKAlCBjYWbDqSJ9LCJzdW1tYXJ5IjoiQXBwbHkgc2FtcGxlIGNoYW5nZXMg4oCUIGNhZsOpIn0",
                 "computer_name": "Example Computer",
@@ -6283,6 +6285,7 @@
                 "request_id": "0000000000000000000000000000000c",
                 "review_digest": "a37caf36cbbb87dd3d980d97278e7b69da77de8d183309ad7f8d64490d5e6c99",
                 "expires_at_ms": 1796688000000,
+                "opened_by": "Alfonso Desktop",
                 "summary": "Apply sample changes — café",
                 "review": "eyJhc2tlZF9ieSI6IkV4YW1wbGUgV29ya3NwYWNlIFRvb2xzIiwiY29tcHV0ZXJfbmFtZSI6IkV4YW1wbGUgQ29tcHV0ZXIiLCJleHBpcmVzX2F0X21zIjoxNzk2Njg4MDAwMDAwLCJmb3JtYXQiOiJvcGVyYXRvci1yZXZpZXctY2Fub25pY2FsL3YxIiwib3BlbmVkX2J5IjoiQWxmb25zbyBEZXNrdG9wIiwicmVxdWVzdF9pZCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDBjIiwicmV2aWV3Ijp7ImZvcm1hdCI6Im9wZXJhdG9yLXJldmlldy92MSIsInNlY3Rpb25zIjpbeyJlbnRyaWVzIjpbeyJkZXRhaWwiOiJCw7xybyAvIENhbCIsImxhYmVsIjoiUmVhZCBcIkV4YW1wbGVcIiJ9XSwiaGVhZGluZyI6IkFjY2VzcyJ9LHsiZW50cmllcyI6W10sImhlYWRpbmciOiJUdXJuZWQgb2ZmIn1dLCJ0aXRsZSI6IkFwcGx5IHNhbXBsZSBjaGFuZ2VzIOKAlCBjYWbDqSJ9LCJzdW1tYXJ5IjoiQXBwbHkgc2FtcGxlIGNoYW5nZXMg4oCUIGNhZsOpIn0",
                 "computer_name": "Example Computer",
@@ -6447,6 +6450,7 @@
                 "request_id": "0000000000000000000000000000000d",
                 "review_digest": "65ce5a21842aea0aa8b2ce460a355aba4dd3ff55602e6415b0223922b2addee5",
                 "expires_at_ms": 1796688000000,
+                "opened_by": "Alfonso Desktop",
                 "summary": "Apply sample changes — café",
                 "review": "eyJhc2tlZF9ieSI6IkV4YW1wbGUgV29ya3NwYWNlIFRvb2xzIiwiY29tcHV0ZXJfbmFtZSI6IkV4YW1wbGUgQ29tcHV0ZXIiLCJleHBpcmVzX2F0X21zIjoxNzk2Njg4MDAwMDAwLCJmb3JtYXQiOiJvcGVyYXRvci1yZXZpZXctY2Fub25pY2FsL3YxIiwib3BlbmVkX2J5IjoiQWxmb25zbyBEZXNrdG9wIiwicmVxdWVzdF9pZCI6IjAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDBkIiwicmV2aWV3Ijp7ImZvcm1hdCI6Im9wZXJhdG9yLXJldmlldy92MSIsInNlY3Rpb25zIjpbeyJlbnRyaWVzIjpbeyJkZXRhaWwiOiJCw7xybyAvIENhbCIsImxhYmVsIjoiUmVhZCBcIkV4YW1wbGVcIiJ9XSwiaGVhZGluZyI6IkFjY2VzcyJ9LHsiZW50cmllcyI6W10sImhlYWRpbmciOiJUdXJuZWQgb2ZmIn1dLCJ0aXRsZSI6IkFwcGx5IHNhbXBsZSBjaGFuZ2VzIOKAlCBjYWbDqSJ9LCJzdW1tYXJ5IjoiQXBwbHkgc2FtcGxlIGNoYW5nZXMg4oCUIGNhZsOpIn0",
                 "computer_name": "Example Computer",
@@ -6783,7 +6787,7 @@
                 "outcome": "unavailable",
                 "request_id": "00000000000000000000000000000072",
                 "review_digest": "b41c351a2946d11cb4c393038af8c2d1332c5f6924d7d09346ab181db8d5e6ce",
-                "reason": "not_connected"
+                "reason": "review_unsupported"
               }
             },
             {

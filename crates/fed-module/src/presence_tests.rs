@@ -558,12 +558,12 @@ fn review_refusal_request(request: &ReviewRequest) -> Value {
 #[test]
 fn presence_review_accepts_subc_canonical_samples_byte_for_byte() {
     // Pre-tag operator review samples from subconscious (daemon commit
-    // 991c4fbe). Keep this copy byte-for-byte until the daemon repository
+    // 608088e4). Keep this copy byte-for-byte until the daemon repository
     // tags its operator review vectors. Only admission samples are inputs here.
-    let fixture = include_bytes!("../tests/fixtures/operator-review-v1-pretag-991c4fbe.json");
+    let fixture = include_bytes!("../tests/fixtures/operator-review-v1-pretag-608088e4.json");
     assert_eq!(
         hex::encode(Sha256::digest(fixture)),
-        "e0fd9ecabde1fbcb3d3e418550c919949cfbd6f77de18aa5b8e8d01ea760e25a"
+        "481a1ba622ddb8a056691e6a09020b8630263ac069b83affd895327d9212f8c3"
     );
     let vectors: Value = serde_json::from_slice(fixture).unwrap();
     let (mut accepted, mut oversized) = (0, 0);
