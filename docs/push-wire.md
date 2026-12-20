@@ -3061,6 +3061,75 @@ references return `{"state":"unknown"}`. The query gives no summary, reason,
 or ability to answer. Neither `unknown` nor silence on the watch proves a
 request ended. See `test-vectors/presence-any-v1.1/` for production samples.
 
+#### Full operator reviews (not yet advertised)
+
+When Connected Devices advertises `presence-request-review/v1`, a device can
+open `callosum.presence_watch {"reviews":true}` to opt in to reviews. It can
+also send `{"any_device":true,"reviews":true}` to opt in to both reviews and
+the older any-device notices. Review support does not require the other opt-in.
+Until the capability is advertised, either new parameter object opens a
+plain watch, just like other unsupported watch parameters today.
+
+Only a watch that opted in and whose session's fed-wire hello `max_body_bytes`
+fits the entire serialized notice can receive a review. Devices opting in
+announce at least 131,072 bytes. For an any-scope hold, the last watch's opt-in
+and cap are remembered for the current pairing, with the same clearing rules
+as the any-device opt-in. A reconnect always checks its own hello cap before
+replay, so a connection whose cap is too small receives no notice for that
+review. A review watch can queue up to 40 notices (32 held and eight
+device-route) and up to 6,157,680 bytes to fit a full replay. Plain presence
+and other watches keep the 256 KiB relay queue byte limit.
+
+A review notice is a presence notice without `summary_sha256`, and with
+`review`, `review_digest`, `computer_name`, `opened_by`, `scope` and
+`remaining_ms`. Scope `any` also carries the existing `any_device: true` and
+`request_ref`. Scope `device` goes only to the device whose route raised the
+request and has neither member. Its request is never held for an offline
+device or sent to another surface. The static key in `computer` still names
+the computer; display the label from the pairing, not the informational
+`computer_name`.
+
+`review` is the RFC 8785 UTF-8 canonical review, at most 65,536 bytes before
+base64url encoding without padding. `review_digest` is its bare lowercase
+hex SHA-256, with no prefix. Before delivering, Connected Devices decodes
+the review, checks its digest, and checks its `computer_name`, `asked_by`,
+`opened_by`, `request_id`, `expires_at_ms` and `summary` against the request.
+A device also checks the digest and that the canonical header matches the
+notice before displaying or signing it. `summary` equals the canonical
+review's title. `remaining_ms` is the milliseconds left on the computer's
+clock at send, recomputed on each replay, and is not signed. The device
+counts down from receipt and stops at the earlier of that countdown and
+`expires_at_ms`. The existing `ended` notices close the review too. A wake-up
+push, when used, stays a generic alert with no review or summary.
+
+To answer, send `callosum.presence_answer {request_id, statement, signature}`
+with these exact RFC 8785 statement members, all strings:
+
+```json
+{"answer":"approve","computer":"<64 hex>","device_fingerprint":"<32 hex>","expires_at_ms":"1796687990000","pairing_id":"<incarnation>:<ceremony counter>","request_id":"<32 hex>","review_digest":"<64 lowercase hex>","scope":"any","v":"cortexkit-operator-presence-review-v1"}
+```
+
+`answer` is `approve` or `decline`; `scope` is `any` or `device`, exactly as on
+the notice. The registered P-256 or RSA approval key and signature encoding
+are the same as for the other presence purposes. A signed answer for either
+older purpose cannot settle a review, and a review statement cannot settle a
+non-review request. The answering device and pairing may send the same unsigned
+`{request_id, answer: "decline"}` as before; no unsigned answer can approve.
+A late signature from the request's device and pairing gets
+`fed_presence_expired`. It never settles the request.
+
+Connected Devices returns `presence.review_answer` with `request_id`,
+`review_digest`, and `outcome`. A decision has `outcome: "verified"` or
+`"declined"` and the answering fingerprint in `device`. An unavailable
+result carries a reason instead: `bad_request` for an invalid canonical
+review, digest or header; `review_unsupported` for a device-route review
+whose watch did not opt in or whose cap is too small; or `not_connected`
+when there is no reachable watch for that route or no eligible any-scope
+device to hold the request. The existing expiry reason is `timed_out`.
+Review bytes are held only in memory and neither they, the summary, nor
+the digest are written to logs or audit records. See
+`test-vectors/presence-review-vectors-v1.0/` for production-generated samples.
+
 Each successful hosted push-device reply is streamed with a 64 KiB maximum body,
 the same reply cap as `callosum.push_submit`. Oversized replies are refused before
 the body is validated; `push_targets_read` reports that lookup as an item error.

@@ -46,6 +46,7 @@ pub(crate) struct PresenceCandidate {
     pub(crate) key_fingerprint: [u8; 32],
     pub(crate) phone: bool,
     pub(crate) opted_in: bool,
+    pub(crate) review_cap: Option<u64>,
 }
 
 pub(super) fn local_approval_key_identity(
@@ -837,10 +838,14 @@ impl FedStore {
         &self,
         peer: PublicKey,
         counter: u64,
-        opted_in: bool,
+        any_device: bool,
+        review_cap: Option<u64>,
     ) -> Result<bool, StoreError> {
         let hex = peer.to_hex();
         let pairing = pairing_id(self.incarnation(), counter);
+        let review_cap = review_cap.map(i64::try_from).transpose().map_err(|_| {
+            StoreError::Backend("presence watch cap exceeds SQLite integer range".into())
+        })?;
         self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             if eligible_pairing_counter(&tx, &hex, |class| {
@@ -849,12 +854,15 @@ impl FedStore {
             {
                 return Ok(false);
             }
-            if opted_in {
+            if any_device || review_cap.is_some() {
                 tx.execute(
-                    "INSERT INTO presence_opt_ins (peer_pubkey_hex, pairing_id) VALUES (?1, ?2)
-                     ON CONFLICT(peer_pubkey_hex) DO UPDATE SET pairing_id = excluded.pairing_id
-                     WHERE pairing_id <> excluded.pairing_id",
-                    rusqlite::params![hex, pairing],
+                    "INSERT INTO presence_opt_ins (peer_pubkey_hex, pairing_id, any_device, review_cap)
+                     VALUES (?1, ?2, ?3, ?4) ON CONFLICT(peer_pubkey_hex) DO UPDATE SET
+                         pairing_id = excluded.pairing_id, any_device = excluded.any_device,
+                         review_cap = excluded.review_cap
+                     WHERE pairing_id <> excluded.pairing_id OR any_device <> excluded.any_device
+                         OR review_cap IS NOT excluded.review_cap",
+                    rusqlite::params![hex, pairing, any_device, review_cap],
                 )?;
             } else {
                 tx.execute(
@@ -878,7 +886,7 @@ impl FedStore {
             let snapshot = conn.unchecked_transaction()?;
             let mut query = snapshot.prepare_cached(
                 "SELECT r.peer_pubkey_hex, r.ceremony_counter, k.public_key,
-                        r.device_class = 'phone', m.pairing_id IS NOT NULL
+                        r.device_class = 'phone', COALESCE(m.any_device, 0), m.review_cap
                  FROM roster r JOIN consent_keys k
                    ON k.peer_pubkey_hex = r.peer_pubkey_hex
                   AND k.pairing_id = (?1 || ':' || r.ceremony_counter)
@@ -908,6 +916,10 @@ impl FedStore {
                     key_fingerprint: fingerprint(key.as_bytes()),
                     phone: row.get(3)?,
                     opted_in: row.get(4)?,
+                    review_cap: row
+                        .get::<_, Option<i64>>(5)?
+                        .map(|cap| nonnegative_i64(cap, "review_cap"))
+                        .transpose()?,
                 });
             }
             Ok(candidates)

@@ -651,6 +651,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated presence-any-v1.1 vectors)",
         "source_path": "crates/fed-module/src/presence_tests.rs:presence_hold_vectors_match_production",
     },
+    "test-vectors/presence-review-vectors-v1.0/README.md": {
+        "sha256": "a7c12ff77151a97712d8fc62509a9eb585d39b5ce7570e8fb7ce926171e57622",
+        "source_repo": "callosum (presence-review-vectors-v1.0)",
+        "source_path": "test-vectors/presence-review-vectors-v1.0/README.md",
+    },
+    "test-vectors/presence-review-vectors-v1.0/SHA256SUMS": {
+        "sha256": "b479a8d4808e1ba0de3f3a6fa8923f5b6b4454c1e9becf1c01b2e6066aec9278",
+        "source_repo": "callosum (presence-review-vectors-v1.0)",
+        "source_path": "test-vectors/presence-review-vectors-v1.0/SHA256SUMS",
+    },
+    "test-vectors/presence-review-vectors-v1.0/cases.json": {
+        "sha256": "d9642d182c4d6b09663810253f0710939f654d130de2318ed4b1ef3bc502520e",
+        "source_repo": "callosum (production-generated presence-review-vectors-v1.0)",
+        "source_path": "crates/fed-module/src/presence_tests.rs:presence_review_device_vectors_match_production",
+    },
     "test-vectors/config-consent-v4/README.md": {
         "sha256": "fd56a403a727618ff290ceec0c559a2150b1e7c5e095d81c914c5b1734320704",
         "source_repo": "callosum (production-generated config-consent-v4 vectors)",

@@ -13,6 +13,17 @@ const MEMBERS: [&str; 8] = [
     "summary_sha256",
     "v",
 ];
+const REVIEW_MEMBERS: [&str; 9] = [
+    "answer",
+    "computer",
+    "device_fingerprint",
+    "expires_at_ms",
+    "pairing_id",
+    "request_id",
+    "review_digest",
+    "scope",
+    "v",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Answer {
@@ -60,6 +71,23 @@ impl Check {
 pub(crate) enum Purpose {
     Device,
     AnyDevice,
+    Review(ReviewScope),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ReviewScope {
+    Any,
+    Device,
+}
+
+impl ReviewScope {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::Device => "device",
+        }
+    }
 }
 
 impl Purpose {
@@ -67,6 +95,14 @@ impl Purpose {
         match self {
             Self::Device => "cortexkit-operator-presence-v1",
             Self::AnyDevice => "cortexkit-operator-presence-any-v1",
+            Self::Review(_) => "cortexkit-operator-presence-review-v1",
+        }
+    }
+
+    fn members(self) -> &'static [&'static str] {
+        match self {
+            Self::Review(_) => &REVIEW_MEMBERS,
+            _ => &MEMBERS,
         }
     }
 }
@@ -78,30 +114,38 @@ pub(crate) struct Binding<'a> {
     pub expires_at_ms: u64,
     pub pairing_id: &'a str,
     pub request_id: &'a str,
-    pub summary_sha256: &'a str,
+    pub digest: &'a str,
 }
 
 impl Binding<'_> {
-    fn values<'b>(&'b self, answer: Answer, expires_at_ms: &'b str) -> [&'b str; MEMBERS.len()] {
-        [
+    fn entries<'b>(
+        &'b self,
+        answer: Answer,
+        expires_at_ms: &'b str,
+    ) -> impl Iterator<Item = (&'static str, &'b str)> {
+        let version = self.purpose.version();
+        let (scope_or_version, review_version) = match self.purpose {
+            Purpose::Review(scope) => (scope.as_str(), version),
+            _ => (version, ""),
+        };
+        self.purpose.members().iter().copied().zip([
             answer.as_str(),
             self.computer,
             self.device_fingerprint,
             expires_at_ms,
             self.pairing_id,
             self.request_id,
-            self.summary_sha256,
-            self.purpose.version(),
-        ]
+            self.digest,
+            scope_or_version,
+            review_version,
+        ])
     }
 
     #[cfg(test)]
     pub(crate) fn canonical_statement(&self, answer: Answer) -> String {
         let expires_at_ms = self.expires_at_ms.to_string();
-        let members: std::collections::BTreeMap<_, _> = MEMBERS
-            .into_iter()
-            .zip(self.values(answer, &expires_at_ms))
-            .collect();
+        let members: std::collections::BTreeMap<_, _> =
+            self.entries(answer, &expires_at_ms).collect();
         String::from_utf8(serde_jcs::to_vec(&members).expect("serialize presence statement"))
             .expect("canonical JSON is UTF-8")
     }
@@ -113,15 +157,14 @@ pub(crate) fn verify(
     key: Option<&ApprovalKey>,
     binding: &Binding<'_>,
 ) -> Result<Answer, Check> {
-    let members = string_members(bytes, &MEMBERS).ok_or(Check::Members)?;
+    let members = string_members(bytes, binding.purpose.members()).ok_or(Check::Members)?;
     let answer = members["answer"]
         .as_str()
         .and_then(Answer::parse)
         .ok_or(Check::Value)?;
     let expires_at_ms = binding.expires_at_ms.to_string();
-    if MEMBERS
-        .into_iter()
-        .zip(binding.values(answer, &expires_at_ms))
+    if binding
+        .entries(answer, &expires_at_ms)
         .any(|(name, value)| members[name].as_str() != Some(value))
     {
         return Err(Check::Value);

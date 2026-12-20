@@ -2038,4 +2038,12 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             END;
         ",
     },
+    Migration {
+        version: 100,
+        statements: "
+            ALTER TABLE presence_opt_ins ADD COLUMN any_device INTEGER NOT NULL DEFAULT 1
+                CHECK (any_device IN (0, 1));
+            ALTER TABLE presence_opt_ins ADD COLUMN review_cap INTEGER CHECK (review_cap > 0);
+        ",
+    },
 ];

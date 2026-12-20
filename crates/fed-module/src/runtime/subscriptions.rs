@@ -125,6 +125,7 @@ pub(super) fn session_subscription_relay(
         )
         .with_federated_peer(peer.public_key)
         .with_pairing_counter(pairing_counter)
+        .with_peer_max_body_bytes(negotiated.peer_max_body_bytes)
         .with_shared_memo(shared.health.serving_subscriptions()),
     );
     crate::subscription::SubscriptionRelay::new(

@@ -1159,7 +1159,7 @@ async fn consent_key_remove_ends_open_presence_and_refuses_a_late_answer() {
         .watch_opts(
             peer.harness.peer_public,
             peer.session.pairing_counter,
-            false,
+            crate::presence::WatchOptions::default(),
         )
         .await
         .unwrap();

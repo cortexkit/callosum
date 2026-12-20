@@ -4,10 +4,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
-use base64::{engine::general_purpose::STANDARD, Engine};
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine,
+};
 use cortexkit_store::StoreError;
 use fed_core::identity::PublicKey;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use subc_protocol::session::{
@@ -22,7 +25,7 @@ use crate::config_consent::{reply_result, StoreDirectory};
 use crate::consent_statement::{CurrentPhone, PhoneDirectory};
 use crate::forwarder::DispatchOutcome;
 use crate::lock_poison::lock_or_refuse;
-use crate::presence_statement::{self, Answer, Binding, Check, Purpose};
+use crate::presence_statement::{self, Answer, Binding, Check, Purpose, ReviewScope};
 use crate::store::{pairing_id, AuditEvent, FedStore, PresenceCandidate};
 use crate::subc::LocalManagementCall;
 use crate::subscription::{ModuleWatch, ModuleWatchEnd, FED_TARGET_UNAVAILABLE};
@@ -44,11 +47,38 @@ const UNKNOWN: &str = "fed_presence_unknown";
 const EXPIRED: &str = "fed_presence_expired";
 const ALREADY_ANSWERED: &str = "fed_presence_already_answered";
 const BAD_STATEMENT: &str = "fed_presence_bad_statement";
+const MAX_REVIEW_BYTES: usize = 65_536;
+const MAX_ENCODED_REVIEW_BYTES: usize = (MAX_REVIEW_BYTES * 4).div_ceil(3);
+// Repeated header strings fit inside the canonical byte cap. Leave room for
+// transport-only fields, identity bindings, and JSON member names.
+const MAX_REVIEW_NOTICE_BYTES: usize = MAX_ENCODED_REVIEW_BYTES + MAX_REVIEW_BYTES + 1024;
+const REVIEW_RELAY_QUEUE_BYTES: usize = MAX_REPLAY_NOTICES * MAX_REVIEW_NOTICE_BYTES;
+const REVIEWS_ADVERTISED: bool = false;
 
-pub(crate) fn watch_params(params: &Value) -> bool {
-    params.as_object().is_some_and(|fields| {
-        fields.len() == 1 && fields.get("any_device") == Some(&Value::Bool(true))
-    })
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WatchOptions {
+    pub(crate) any_device: bool,
+    pub(crate) review_cap: Option<u64>,
+}
+
+pub(crate) fn watch_params(params: &Value, peer_max_body_bytes: u64) -> WatchOptions {
+    parse_watch_params(params, peer_max_body_bytes, REVIEWS_ADVERTISED)
+}
+
+fn parse_watch_params(params: &Value, cap: u64, reviews_advertised: bool) -> WatchOptions {
+    let Some(fields) = params.as_object() else {
+        return WatchOptions::default();
+    };
+    if fields.iter().any(|(name, value)| {
+        value != &Value::Bool(true)
+            || !(name == "any_device" || (reviews_advertised && name == "reviews"))
+    }) {
+        return WatchOptions::default();
+    }
+    WatchOptions {
+        any_device: fields.contains_key("any_device"),
+        review_cap: fields.contains_key("reviews").then_some(cap),
+    }
 }
 
 pub(crate) fn add_to_snapshot(snapshot: &mut Value, version: &str, supports_watches: bool) {
@@ -69,6 +99,112 @@ fn unavailable(reason: &str) -> PresenceReply {
 enum Request {
     Device(PresenceRequest),
     AnyDevice(AnyDevicePresenceRequest),
+    Review(ReviewRequest),
+}
+
+// Constructed by the daemon SDK adapter once it can receive review requests.
+#[allow(dead_code)]
+pub(crate) enum ReviewRoute {
+    Any,
+    Device(String),
+}
+
+pub(crate) struct ReviewRequest {
+    pub route: ReviewRoute,
+    pub computer_name: String,
+    pub asked_by: String,
+    pub opened_by: String,
+    pub request_id: String,
+    pub expires_at_ms: u64,
+    pub summary: String,
+    pub review: String,
+    pub review_digest: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CanonicalReview {
+    format: String,
+    computer_name: String,
+    asked_by: String,
+    opened_by: String,
+    request_id: String,
+    expires_at_ms: u64,
+    summary: String,
+    review: ReviewBody,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewBody {
+    format: String,
+    title: String,
+    sections: Vec<ReviewSection>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewSection {
+    heading: String,
+    entries: Vec<ReviewEntry>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewEntry {
+    label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+}
+
+impl ReviewRequest {
+    fn valid(&self) -> bool {
+        if self.review.len() > MAX_ENCODED_REVIEW_BYTES || self.review_digest.len() != 64 {
+            return false;
+        }
+        let Ok(bytes) = URL_SAFE_NO_PAD.decode(&self.review) else {
+            return false;
+        };
+        if bytes.len() > MAX_REVIEW_BYTES
+            || hex::encode(Sha256::digest(&bytes)) != self.review_digest
+        {
+            return false;
+        }
+        let Ok(doc) = serde_json::from_slice::<CanonicalReview>(&bytes) else {
+            return false;
+        };
+        doc.format == "operator-review-canonical/v1"
+            && doc.review.format == "operator-review/v1"
+            && doc.review.title == self.summary
+            && doc.computer_name == self.computer_name
+            && doc.asked_by == self.asked_by
+            && doc.opened_by == self.opened_by
+            && doc.request_id == self.request_id
+            && doc.expires_at_ms == self.expires_at_ms
+            && doc.summary == self.summary
+            && serde_jcs::to_vec(&doc).is_ok_and(|jcs| jcs == bytes)
+    }
+}
+
+// The daemon SDK does not expose a review reply yet.
+#[derive(Serialize)]
+pub(crate) struct ReviewReply {
+    op: &'static str,
+    request_id: String,
+    review_digest: String,
+    outcome: ReviewOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ReviewOutcome {
+    Verified,
+    Declined,
+    Unavailable,
 }
 
 struct RequestFields<'a> {
@@ -93,6 +229,12 @@ impl Request {
                 summary: &req.summary,
                 expires_at_ms: req.expires_at_ms,
             },
+            Self::Review(req) => RequestFields {
+                id: &req.request_id,
+                asked_by: &req.asked_by,
+                summary: &req.summary,
+                expires_at_ms: req.expires_at_ms,
+            },
         }
     }
 
@@ -100,7 +242,18 @@ impl Request {
         match self {
             Self::Device(_) => Purpose::Device,
             Self::AnyDevice(_) => Purpose::AnyDevice,
+            Self::Review(req) => Purpose::Review(match req.route {
+                ReviewRoute::Any => ReviewScope::Any,
+                ReviewRoute::Device(_) => ReviewScope::Device,
+            }),
         }
+    }
+
+    fn is_any(&self) -> bool {
+        matches!(
+            self.purpose(),
+            Purpose::AnyDevice | Purpose::Review(ReviewScope::Any)
+        )
     }
 }
 
@@ -168,7 +321,8 @@ struct RequestNotice<'a> {
     request_ref: Option<&'a str>,
     asked_by: &'a str,
     summary: &'a str,
-    summary_sha256: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary_sha256: Option<&'a str>,
     expires_at_ms: u64,
     computer: &'a str,
     device_fingerprint: &'a str,
@@ -177,24 +331,17 @@ struct RequestNotice<'a> {
     any_device: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     computer_name: Option<&'a str>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    review: Option<ReviewNotice<'a>>,
 }
 
-impl RequestNotice<'_> {
-    fn binding(&self) -> Binding<'_> {
-        Binding {
-            purpose: if self.any_device == Some(true) {
-                Purpose::AnyDevice
-            } else {
-                Purpose::Device
-            },
-            computer: self.computer,
-            device_fingerprint: self.device_fingerprint,
-            expires_at_ms: self.expires_at_ms,
-            pairing_id: self.pairing_id,
-            request_id: self.request_id,
-            summary_sha256: self.summary_sha256,
-        }
-    }
+#[derive(Serialize)]
+struct ReviewNotice<'a> {
+    review: &'a str,
+    review_digest: &'a str,
+    opened_by: &'a str,
+    remaining_ms: u64,
+    scope: ReviewScope,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -235,8 +382,9 @@ struct Pending {
     request: Arc<Request>,
     request_ref: Option<String>,
     recipients: Recipients,
-    summary_sha256: String,
+    digest: String,
     deadline: Instant,
+    now_ms: fn() -> u64,
     cancel: CancellationToken,
     finished: oneshot::Sender<RequestResult>,
 }
@@ -280,22 +428,55 @@ impl Pending {
         fingerprint: &'a str,
     ) -> RequestNotice<'a> {
         let fields = self.request.fields();
-        let computer_name = match self.request.as_ref() {
-            Request::Device(_) => None,
-            Request::AnyDevice(req) => Some(req.computer_name.as_str()),
+        let (computer_name, review) = match self.request.as_ref() {
+            Request::Device(_) => (None, None),
+            Request::AnyDevice(req) => (Some(req.computer_name.as_str()), None),
+            Request::Review(req) => (
+                Some(req.computer_name.as_str()),
+                Some(ReviewNotice {
+                    review: &req.review,
+                    review_digest: &self.digest,
+                    opened_by: &req.opened_by,
+                    remaining_ms: fields.expires_at_ms.saturating_sub((self.now_ms)()),
+                    scope: if self.request.is_any() {
+                        ReviewScope::Any
+                    } else {
+                        ReviewScope::Device
+                    },
+                }),
+            ),
         };
         RequestNotice {
             request_id: fields.id,
             request_ref: self.request_ref.as_deref(),
             asked_by: fields.asked_by,
             summary: fields.summary,
-            summary_sha256: &self.summary_sha256,
+            summary_sha256: review.is_none().then_some(&self.digest),
             expires_at_ms: fields.expires_at_ms,
             computer,
             device_fingerprint: fingerprint,
             pairing_id: &owner.pairing_id,
-            any_device: computer_name.map(|_| true),
+            any_device: self.request.is_any().then_some(true),
             computer_name,
+            review,
+        }
+    }
+
+    fn binding<'a>(
+        &'a self,
+        computer: &'a str,
+        owner: &'a CurrentPhone,
+        fingerprint: &'a str,
+    ) -> Binding<'a> {
+        let fields = self.request.fields();
+        Binding {
+            purpose: self.request.purpose(),
+            computer,
+            device_fingerprint: fingerprint,
+            expires_at_ms: fields.expires_at_ms,
+            pairing_id: &owner.pairing_id,
+            request_id: fields.id,
+            digest: &self.digest,
         }
     }
 
@@ -308,7 +489,7 @@ impl Pending {
         if self.cancel.is_cancelled() {
             Some(End::Withdrawn)
         } else if Instant::now() >= self.deadline
-            || fed_core::time::now_ms() >= self.request.fields().expires_at_ms
+            || (self.now_ms)() >= self.request.fields().expires_at_ms
         {
             Some(End::Expired)
         } else {
@@ -327,7 +508,7 @@ struct Ended {
     // Keep only the binding needed to reverify a signed retry, not the
     // original request text, answer, signature, or key.
     expires_at_ms: u64,
-    summary_sha256: String,
+    digest: String,
 }
 
 struct EndedRef {
@@ -344,7 +525,14 @@ impl Ended {
         computer: &str,
         key: Option<&ApprovalKey>,
         params: &Value,
+        now_ms: u64,
     ) -> Result<(), Refusal> {
+        if matches!(self.purpose, Purpose::Review(_))
+            && params.get("statement").is_some()
+            && now_ms >= self.expires_at_ms
+        {
+            return Err(Refusal::Expired);
+        }
         let End::Answered(previous) = self.end else {
             return Err(Refusal::ended(self.end));
         };
@@ -358,7 +546,7 @@ impl Ended {
             expires_at_ms: self.expires_at_ms,
             pairing_id: &owner.pairing_id,
             request_id: &self.request_id,
-            summary_sha256: &self.summary_sha256,
+            digest: &self.digest,
         };
         if check_answer(params, key, &binding)? == previous {
             Ok(())
@@ -373,13 +561,27 @@ type Sender = mpsc::Sender<Vec<u8>>;
 struct Watching {
     owner: CurrentPhone,
     sender: Sender,
-    any_device: bool,
+    options: WatchOptions,
+    seen_reviews: HashSet<String>,
 }
 
 impl Watching {
     fn receives(&self, owner: &CurrentPhone, purpose: Purpose) -> bool {
-        self.owner == *owner && (purpose == Purpose::Device || self.any_device)
+        self.owner == *owner
+            && match purpose {
+                Purpose::Device => true,
+                Purpose::AnyDevice => self.options.any_device,
+                Purpose::Review(_) => self.options.review_cap.is_some(),
+            }
     }
+
+    fn fits_review(&self, owner: &CurrentPhone, byte_len: usize) -> bool {
+        self.owner == *owner && review_fits(self.options.review_cap, byte_len)
+    }
+}
+
+fn review_fits(cap: Option<u64>, byte_len: usize) -> bool {
+    cap.is_some_and(|cap| byte_len as u64 <= cap)
 }
 
 #[derive(Default)]
@@ -434,15 +636,68 @@ impl State {
             .any(|watch| watch.receives(owner, purpose) && !watch.sender.is_closed())
     }
 
+    fn review_watched(&self, owner: &CurrentPhone, bytes: &[u8]) -> bool {
+        self.watches
+            .iter()
+            .any(|watch| !watch.sender.is_closed() && watch.fits_review(owner, bytes.len()))
+    }
+
+    fn review_seen(&self, owner: &CurrentPhone, request_id: &str) -> bool {
+        self.watches.iter().any(|watch| {
+            watch.owner == *owner
+                && !watch.sender.is_closed()
+                && watch.seen_reviews.contains(request_id)
+        })
+    }
+
+    fn send_review(&mut self, owner: &CurrentPhone, request_id: &str, bytes: &[u8]) -> bool {
+        let mut sent = false;
+        self.watches.retain_mut(|watch| {
+            if watch.sender.is_closed() {
+                return false;
+            }
+            if !watch.fits_review(owner, bytes.len()) {
+                return true;
+            }
+            if watch.sender.try_send(bytes.to_vec()).is_err() {
+                return false;
+            }
+            watch.seen_reviews.insert(request_id.to_owned());
+            sent = true;
+            true
+        });
+        sent
+    }
+
+    fn send_end(
+        &mut self,
+        owner: &CurrentPhone,
+        purpose: Purpose,
+        request_id: &str,
+        bytes: Vec<u8>,
+    ) {
+        if !matches!(purpose, Purpose::Review(_)) {
+            self.send(owner, purpose, bytes);
+            return;
+        }
+        self.watches.retain_mut(|watch| {
+            !watch.sender.is_closed()
+                && (watch.owner != *owner
+                    || !watch.seen_reviews.remove(request_id)
+                    || watch.sender.try_send(bytes.clone()).is_ok())
+        });
+    }
+
     fn forget_closed_watches(&mut self) {
         self.watches.retain(|watch| !watch.sender.is_closed());
-        for pending in self.pending.values_mut() {
+        for (request_id, pending) in &mut self.pending {
             if let Recipients::AnyDevice(devices) = &mut pending.recipients {
                 for device in devices {
-                    device.active &= self
-                        .watches
-                        .iter()
-                        .any(|watch| watch.receives(&device.binding.owner, Purpose::AnyDevice));
+                    device.active &= self.watches.iter().any(|watch| {
+                        watch.receives(&device.binding.owner, pending.request.purpose())
+                            && (!matches!(pending.request.purpose(), Purpose::Review(_))
+                                || watch.seen_reviews.contains(request_id))
+                    });
                 }
             }
         }
@@ -477,7 +732,7 @@ impl State {
         self.prune_ended();
         let seen_by = match pending.recipients {
             Recipients::Device(owner) => {
-                self.send(&owner, purpose, end.notice(request_id, None));
+                self.send_end(&owner, purpose, request_id, end.notice(request_id, None));
                 vec![owner]
             }
             Recipients::AnyDevice(devices) => {
@@ -490,9 +745,10 @@ impl State {
                         } else {
                             end
                         };
-                        self.send(
+                        self.send_end(
                             owner,
                             purpose,
+                            request_id,
                             notice_end.notice(request_id, pending.request_ref.as_deref()),
                         );
                     }
@@ -534,7 +790,7 @@ impl State {
             end,
             forget_at: Instant::now() + Duration::from_secs(300),
             expires_at_ms: pending.request.fields().expires_at_ms,
-            summary_sha256: pending.summary_sha256,
+            digest: pending.digest,
         });
         let _ = pending.finished.send(reply);
     }
@@ -551,7 +807,11 @@ impl State {
                         .find(|d| d.binding.owner == *owner && d.active)
                     {
                         device.active = false;
-                        groups.push(End::KeyRemoved.notice(id, pending.request_ref.as_deref()));
+                        groups.push((
+                            id.clone(),
+                            pending.request.purpose(),
+                            End::KeyRemoved.notice(id, pending.request_ref.as_deref()),
+                        ));
                     }
                 }
                 _ => {}
@@ -560,8 +820,8 @@ impl State {
         for id in targeted {
             self.finish(&id, End::KeyRemoved, None);
         }
-        for notice in groups {
-            self.send(owner, Purpose::AnyDevice, notice);
+        for (id, purpose, notice) in groups {
+            self.send_end(owner, purpose, &id, notice);
         }
     }
 }
@@ -648,6 +908,7 @@ pub struct PresenceRegistry {
     computer: String,
     release_proven: Box<dyn Fn(PublicKey) -> bool + Send + Sync>,
     request_ref_key: [u8; 32],
+    now_ms: fn() -> u64,
     alert_client: Option<Weak<dyn LocalManagementCall>>,
     alert_slots: Arc<Semaphore>,
     // Keep key lookup and use ordered with removal so a request or answer
@@ -670,6 +931,7 @@ impl PresenceRegistry {
             computer: computer.to_hex(),
             release_proven: Box::new(release_proven),
             request_ref_key: *REQUEST_REF_KEY.get_or_init(rand::random),
+            now_ms: fed_core::time::now_ms,
             alert_client,
             alert_slots: Arc::new(Semaphore::new(MAX_ALERT_LIFECYCLES)),
             key_gate: Arc::default(),
@@ -692,14 +954,40 @@ impl PresenceRegistry {
         self.request_inner(Request::Device(req), cancel).await.reply
     }
 
+    // Kept internal until the daemon SDK exposes the review request and reply.
+    #[allow(dead_code)]
+    pub(crate) async fn request_review(
+        self: &Arc<Self>,
+        req: ReviewRequest,
+        cancel: CancellationToken,
+    ) -> ReviewReply {
+        let request_id = req.request_id.clone();
+        let review_digest = req.review_digest.clone();
+        let result = self.request_inner(Request::Review(req), cancel).await;
+        ReviewReply {
+            op: "presence.review_answer",
+            request_id,
+            review_digest,
+            outcome: match result.reply.outcome {
+                PresenceOutcome::Verified => ReviewOutcome::Verified,
+                PresenceOutcome::Declined => ReviewOutcome::Declined,
+                PresenceOutcome::Unavailable => ReviewOutcome::Unavailable,
+            },
+            reason: result.reply.reason,
+            device: result.device.map(|peer| peer.fingerprint()),
+        }
+    }
+
     async fn request_inner(
         self: &Arc<Self>,
         mut req: Request,
         cancel: CancellationToken,
     ) -> RequestResult {
-        let (cancel, _withdraw_on_drop) = if let Request::AnyDevice(req) = &mut req {
+        if let Request::AnyDevice(req) = &mut req {
             req.computer_name = display_computer_name(&req.computer_name);
-            // Once the daemon stops awaiting an any-device answer, that
+        }
+        let (cancel, _withdraw_on_drop) = if !matches!(req, Request::Device(_)) {
+            // Once the daemon stops awaiting an any-device or review answer, that
             // request is withdrawn, but the detached task still settles it.
             let cancel = cancel.child_token();
             let withdraw_on_drop = cancel.clone().drop_guard();
@@ -713,7 +1001,7 @@ impl PresenceRegistry {
             let started = Instant::now();
             let req = Arc::new(req);
             let reply = registry.run_request(Arc::clone(&req), cancel).await;
-            registry.audit(&req, &reply, started).await;
+            registry.audit(req, &reply, started).await;
             reply
         })
         .await
@@ -729,42 +1017,51 @@ impl PresenceRegistry {
         if !is_id(fields.id)
             || matches!(req.as_ref(), Request::Device(req) if !is_id(&req.device))
             || matches!(req.as_ref(), Request::AnyDevice(req) if req.computer_name.is_empty())
+            || matches!(req.as_ref(), Request::Review(req) if !req.valid()
+                || matches!(&req.route, ReviewRoute::Device(device) if !is_id(device)))
             || fields.summary.is_empty()
             || fields.summary.chars().count() > 200
         {
             return RequestResult::unavailable("bad_request");
         }
         let key_guard = self.key_gate.lock().await;
-        let (recipients, candidates) = match req.as_ref() {
-            Request::Device(req) => match self.target_device(&req.device).await {
+        let target = match req.as_ref() {
+            Request::Device(req) => Some(req.device.as_str()),
+            Request::Review(ReviewRequest {
+                route: ReviewRoute::Device(device),
+                ..
+            }) => Some(device.as_str()),
+            _ => None,
+        };
+        let (recipients, candidates) = match target {
+            Some(device) => match self.target_device(device).await {
                 Ok(owner) => (Recipients::Device(owner), Vec::new()),
                 Err(reason) => return RequestResult::unavailable(reason),
             },
-            Request::AnyDevice(_) => match self.any_candidates().await {
+            None => match self.any_candidates().await {
                 Ok(owners) => (Recipients::AnyDevice(Vec::new()), owners),
                 Err(reason) => return RequestResult::unavailable(reason),
             },
         };
-        let remaining = Duration::from_millis(
-            fields
-                .expires_at_ms
-                .saturating_sub(fed_core::time::now_ms()),
-        );
+        let remaining = Duration::from_millis(fields.expires_at_ms.saturating_sub((self.now_ms)()));
         let Some(deadline) = Instant::now().checked_add(remaining) else {
             return RequestResult::unavailable("bad_request");
         };
         let (finished, end) = oneshot::channel();
-        let request_ref =
-            (req.purpose() == Purpose::AnyDevice).then(|| self.request_ref(fields.id));
+        let request_ref = req.is_any().then(|| self.request_ref(fields.id));
         let pending = Pending {
-            summary_sha256: format!(
-                "sha256:{}",
-                hex::encode(Sha256::digest(fields.summary.as_bytes()))
-            ),
+            digest: match req.as_ref() {
+                Request::Review(req) => req.review_digest.clone(),
+                _ => format!(
+                    "sha256:{}",
+                    hex::encode(Sha256::digest(fields.summary.as_bytes()))
+                ),
+            },
             request: Arc::clone(&req),
             request_ref: request_ref.clone(),
             recipients,
             deadline,
+            now_ms: self.now_ms,
             cancel: cancel.clone(),
             finished,
         };
@@ -773,11 +1070,21 @@ impl PresenceRegistry {
             Err(reason) => return RequestResult::unavailable(reason),
         };
         drop(key_guard);
-        let alerts: Vec<_> = match (req.as_ref(), request_ref.as_deref()) {
-            (Request::AnyDevice(req), Some(request_ref)) => unreached_phones
+        let computer_name = match req.as_ref() {
+            Request::AnyDevice(req) => Some(req.computer_name.as_str()),
+            Request::Review(req) => Some(req.computer_name.as_str()),
+            Request::Device(_) => None,
+        };
+        let alerts: Vec<_> = match (computer_name, request_ref.as_deref()) {
+            (Some(computer_name), Some(request_ref)) => unreached_phones
                 .into_iter()
                 .filter_map(|peer| {
-                    self.start_confirmation_alert(req, request_ref, || peer.fingerprint())
+                    self.start_confirmation_alert(
+                        computer_name,
+                        fields.expires_at_ms,
+                        request_ref,
+                        || peer.fingerprint(),
+                    )
                 })
                 .collect(),
             _ => Vec::new(),
@@ -818,7 +1125,8 @@ impl PresenceRegistry {
 
     fn start_confirmation_alert(
         &self,
-        req: &AnyDevicePresenceRequest,
+        computer_name: &str,
+        expires_at_ms: u64,
         request_ref: &str,
         device: impl FnOnce() -> String,
     ) -> Option<ConfirmationAlert> {
@@ -840,9 +1148,9 @@ impl PresenceRegistry {
             json!({
                 "device": alert.device,
                 "computer": self.computer,
-                "computer_name": display_computer_name(&req.computer_name),
+                "computer_name": display_computer_name(computer_name),
                 "request_ref": request_ref,
-                "expires_at_ms": req.expires_at_ms,
+                "expires_at_ms": expires_at_ms,
                 "event_ms": alert.waiting_event_ms,
             }),
         );
@@ -921,27 +1229,52 @@ impl PresenceRegistry {
         }
         state.forget_closed_watches();
         let purpose = pending.request.purpose();
+        let is_review = matches!(purpose, Purpose::Review(_));
         let mut unreached_phones = Vec::new();
         match &pending.recipients {
             Recipients::Device(owner) => {
+                let bytes = pending.notice_bytes(&self.computer, owner);
+                if is_review
+                    && state.watched(owner, Purpose::Device)
+                    && !state.review_watched(owner, &bytes)
+                {
+                    return Err("review_unsupported");
+                }
                 if !state.watched(owner, purpose) {
                     return Err("not_connected");
                 }
                 if state.pending_for_peer(owner.peer) >= MAX_PENDING {
                     return Err("busy");
                 }
-                state.send(owner, purpose, pending.notice_bytes(&self.computer, owner));
+                if is_review {
+                    if let Some(end) = pending.due() {
+                        return Err(terminal_reason(end));
+                    }
+                    if !state.send_review(owner, &id, &bytes) {
+                        return Err("not_connected");
+                    }
+                } else {
+                    state.send(owner, purpose, bytes);
+                }
             }
             Recipients::AnyDevice(_) => {
-                if !candidates.iter().any(|owner| owner.opted_in) {
+                if !candidates.iter().any(|candidate| {
+                    if !is_review {
+                        return candidate.opted_in;
+                    }
+                    let owner = CurrentPhone {
+                        peer: candidate.peer,
+                        pairing_id: candidate.pairing_id.clone(),
+                    };
+                    let bytes = pending.notice_bytes(&self.computer, &owner);
+                    review_fits(candidate.review_cap, bytes.len())
+                        || ((!candidate.phone || (self.release_proven)(candidate.peer))
+                            && state.review_watched(&owner, &bytes))
+                }) {
                     return Err("not_connected");
                 }
                 if let Some(end) = pending.due() {
-                    return Err(if end == End::Expired {
-                        "timed_out"
-                    } else {
-                        "withdrawn"
-                    });
+                    return Err(terminal_reason(end));
                 }
                 if state
                     .pending
@@ -958,18 +1291,30 @@ impl PresenceRegistry {
                     candidates
                         .into_iter()
                         .map(|candidate| {
-                            let can_alert = candidate.phone && candidate.opted_in;
-                            let can_notify = candidate.opted_in
-                                && (!candidate.phone || (self.release_proven)(candidate.peer));
+                            let phone = candidate.phone;
+                            let current = !phone || (self.release_proven)(candidate.peer);
+                            let (opted_in, review_cap) = (candidate.opted_in, candidate.review_cap);
                             let binding = DeviceBinding::from(candidate);
                             let owner = &binding.owner;
-                            let reached = can_notify
-                                && state.send(
-                                    owner,
-                                    purpose,
-                                    pending.notice_bytes(&self.computer, owner),
-                                );
-                            if can_alert && !reached {
+                            let (can_alert, reached) = if is_review {
+                                let bytes = pending.notice_bytes(&self.computer, owner);
+                                (
+                                    review_fits(review_cap, bytes.len()),
+                                    current && state.send_review(owner, &id, &bytes),
+                                )
+                            } else {
+                                (
+                                    opted_in,
+                                    opted_in
+                                        && current
+                                        && state.send(
+                                            owner,
+                                            purpose,
+                                            pending.notice_bytes(&self.computer, owner),
+                                        ),
+                                )
+                            };
+                            if phone && can_alert && !reached {
                                 unreached_phones.push(owner.peer);
                             }
                             Recipient {
@@ -986,7 +1331,7 @@ impl PresenceRegistry {
         Ok(unreached_phones)
     }
 
-    async fn audit(&self, req: &Request, result: &RequestResult, started: Instant) {
+    async fn audit(&self, req: Arc<Request>, result: &RequestResult, started: Instant) {
         let store = Arc::clone(&self.store);
         let outcome = match result.reply.outcome {
             PresenceOutcome::Verified => "verified",
@@ -994,7 +1339,7 @@ impl PresenceRegistry {
             PresenceOutcome::Unavailable => "unavailable",
         };
         let mut detail = json!({"asked_by": req.fields().asked_by, "reason": result.reply.reason});
-        let peer_fingerprint = match req {
+        let peer_fingerprint = match req.as_ref() {
             Request::Device(req) if is_id(&req.device) => req.device.to_ascii_lowercase(),
             Request::Device(_) => String::new(),
             Request::AnyDevice(_) => {
@@ -1005,6 +1350,13 @@ impl PresenceRegistry {
                     .map(|peer| peer.fingerprint())
                     .unwrap_or_default()
             }
+            Request::Review(req) => match &req.route {
+                ReviewRoute::Device(device) if is_id(device) => device.to_ascii_lowercase(),
+                _ => result
+                    .device
+                    .map(|peer| peer.fingerprint())
+                    .unwrap_or_default(),
+            },
         };
         let event = AuditEvent {
             ts_unix_ms: fed_core::time::now_ms(),
@@ -1018,6 +1370,7 @@ impl PresenceRegistry {
             duration_ms: Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
             detail: Some(detail.to_string()),
         };
+        drop(req);
         match crate::blocking::run_blocking("presence audit", move || store.append_audit(&event))
             .await
         {
@@ -1082,7 +1435,7 @@ impl PresenceRegistry {
         self: &Arc<Self>,
         peer: PublicKey,
         counter: Option<u64>,
-        any_device: bool,
+        options: WatchOptions,
     ) -> Result<Box<dyn ModuleWatch>, &'static str> {
         let counter = counter.ok_or("fed_not_exposed")?;
         let key_guard = Arc::clone(&self.key_gate).lock_owned().await;
@@ -1093,7 +1446,7 @@ impl PresenceRegistry {
             let _key_guard = key_guard;
             if !registry
                 .store
-                .presence_set_opt_in(peer, counter, any_device)
+                .presence_set_opt_in(peer, counter, options.any_device, options.review_cap)
                 .map_err(|_| FED_TARGET_UNAVAILABLE)?
             {
                 return Err("fed_not_exposed");
@@ -1102,7 +1455,7 @@ impl PresenceRegistry {
                 peer,
                 pairing_id: pairing_id(registry.store.incarnation(), counter),
             };
-            registry.open_watch(owner, any_device)
+            registry.open_watch(owner, options)
         })
         .await
         .map_err(|_| FED_TARGET_UNAVAILABLE)?
@@ -1111,48 +1464,74 @@ impl PresenceRegistry {
     fn open_watch(
         &self,
         owner: CurrentPhone,
-        any_device: bool,
+        options: WatchOptions,
     ) -> Result<Box<dyn ModuleWatch>, &'static str> {
-        let binding = any_device
+        let binding = (options.any_device || options.review_cap.is_some())
             .then(|| self.current_candidate(&owner))
             .flatten()
-            .filter(|candidate| candidate.opted_in)
-            .map(DeviceBinding::from);
+            .map(|candidate| {
+                (
+                    candidate.opted_in,
+                    candidate.review_cap,
+                    DeviceBinding::from(candidate),
+                )
+            });
         let mut state = lock_or_refuse(&self.state).map_err(|_| FED_TARGET_UNAVAILABLE)?;
         // A reconnect can replay the whole hold set alongside its own
         // device-route requests before the transport starts reading.
         let (sender, receiver) = mpsc::channel(MAX_REPLAY_NOTICES);
+        let mut watch = Watching {
+            owner,
+            sender,
+            options,
+            seen_reviews: HashSet::new(),
+        };
         state.forget_closed_watches();
         state.finish_due_holds();
-        for pending in state
+        for (request_id, pending) in state
             .pending
-            .values_mut()
-            .filter(|entry| entry.due().is_none())
+            .iter_mut()
+            .filter(|(_, entry)| entry.due().is_none())
         {
+            let purpose = pending.request.purpose();
+            if !watch.receives(&watch.owner, purpose) {
+                continue;
+            }
+            let bytes = pending.notice_bytes(&self.computer, &watch.owner);
+            let is_review = matches!(purpose, Purpose::Review(_));
+            if is_review && !watch.fits_review(&watch.owner, bytes.len()) {
+                continue;
+            }
             match &mut pending.recipients {
-                Recipients::Device(target) if target == &owner => {}
+                Recipients::Device(target) if target == &watch.owner => {}
                 Recipients::Device(_) => continue,
                 Recipients::AnyDevice(devices) => {
-                    let Some(device) = devices
-                        .iter_mut()
-                        .find(|d| Some(&d.binding) == binding.as_ref())
-                    else {
+                    let Some((opted_in, cap, binding)) = binding.as_ref() else {
+                        continue;
+                    };
+                    if (is_review && *cap != options.review_cap) || (!is_review && !opted_in) {
+                        continue;
+                    }
+                    let Some(device) = devices.iter_mut().find(|d| &d.binding == binding) else {
                         continue;
                     };
                     device.reached = true;
                     device.active = true;
                 }
             }
-            sender
-                .try_send(pending.notice_bytes(&self.computer, &owner))
+            watch
+                .sender
+                .try_send(bytes)
                 .expect("initial notices fit the watch queue");
+            if is_review {
+                watch.seen_reviews.insert(request_id.clone());
+            }
         }
-        state.watches.push(Watching {
-            owner,
-            sender,
-            any_device,
-        });
-        Ok(Box::new(Watch(receiver)))
+        state.watches.push(watch);
+        Ok(Box::new(Watch {
+            receiver,
+            reviews: options.review_cap.is_some(),
+        }))
     }
 
     pub(crate) async fn serve_request_status(
@@ -1255,22 +1634,33 @@ impl PresenceRegistry {
     ) -> Result<(), Refusal> {
         let mut state = lock_or_refuse(&self.state).map_err(|_| Refusal::Internal)?;
         state.prune_ended();
+        if let Some(end) = state.pending.get(id).and_then(|pending| {
+            matches!(pending.request.purpose(), Purpose::Review(_))
+                .then(|| pending.due())
+                .flatten()
+        }) {
+            state.finish(id, end, None);
+        }
         let Some(pending) = state
             .pending
             .get(id)
             .filter(|pending| match &pending.recipients {
                 Recipients::Device(owner) => owner == phone,
                 Recipients::AnyDevice(devices) => key.is_some_and(|key| {
-                    state.watched(phone, Purpose::AnyDevice)
-                        && self.current_candidate(phone).is_some_and(|candidate| {
-                            candidate.opted_in
-                                && fingerprint(key.as_bytes()) == candidate.key_fingerprint
-                                && devices.iter().any(|d| {
-                                    d.active
-                                        && d.binding.owner == *phone
-                                        && d.binding.key_fingerprint == candidate.key_fingerprint
-                                })
-                        })
+                    let is_review = matches!(pending.request.purpose(), Purpose::Review(_));
+                    (if is_review {
+                        state.review_seen(phone, id)
+                    } else {
+                        state.watched(phone, Purpose::AnyDevice)
+                    }) && self.current_candidate(phone).is_some_and(|candidate| {
+                        (is_review || candidate.opted_in)
+                            && fingerprint(key.as_bytes()) == candidate.key_fingerprint
+                            && devices.iter().any(|d| {
+                                d.active
+                                    && d.binding.owner == *phone
+                                    && d.binding.key_fingerprint == candidate.key_fingerprint
+                            })
+                    })
                 }),
             })
         else {
@@ -1279,7 +1669,7 @@ impl PresenceRegistry {
                 .iter()
                 .find(|entry| entry.request_id == id && entry.seen_by.contains(phone))
                 .ok_or(Refusal::Unknown)?
-                .answer_again(phone, &self.computer, key, params);
+                .answer_again(phone, &self.computer, key, params, (self.now_ms)());
         };
         if let Some(end) = pending.due() {
             state.finish(id, end, None);
@@ -1289,21 +1679,30 @@ impl PresenceRegistry {
         let answer = check_answer(
             params,
             key,
-            &pending
-                .notice(&self.computer, phone, &fingerprint)
-                .binding(),
+            &pending.binding(&self.computer, phone, &fingerprint),
         )?;
         if let Some(end) = pending.due() {
             state.finish(id, end, None);
             return Err(Refusal::ended(end));
         }
-        if pending.request.purpose() == Purpose::AnyDevice
-            && !state.watched(phone, Purpose::AnyDevice)
-        {
+        let still_watched = match pending.request.purpose() {
+            Purpose::AnyDevice => state.watched(phone, Purpose::AnyDevice),
+            Purpose::Review(ReviewScope::Any) => state.review_seen(phone, id),
+            _ => true,
+        };
+        if !still_watched {
             return Err(Refusal::Unknown);
         }
         state.finish(id, End::Answered(answer), Some(phone.clone()));
         Ok(())
+    }
+}
+
+fn terminal_reason(end: End) -> &'static str {
+    if end == End::Expired {
+        "timed_out"
+    } else {
+        "withdrawn"
     }
 }
 
@@ -1401,16 +1800,27 @@ impl Refusal {
     }
 }
 
-struct Watch(mpsc::Receiver<Vec<u8>>);
+struct Watch {
+    receiver: mpsc::Receiver<Vec<u8>>,
+    reviews: bool,
+}
 
 #[async_trait::async_trait]
 impl ModuleWatch for Watch {
+    fn relay_queue_bytes(&self) -> usize {
+        if self.reviews {
+            REVIEW_RELAY_QUEUE_BYTES
+        } else {
+            crate::subscription::RELAY_QUEUE_BYTES
+        }
+    }
+
     fn unsubscribe(&mut self) {
-        self.0.close();
+        self.receiver.close();
     }
 
     async fn next(&mut self) -> Option<Vec<u8>> {
-        self.0.recv().await
+        self.receiver.recv().await
     }
 
     async fn closed(&mut self) -> ModuleWatchEnd {

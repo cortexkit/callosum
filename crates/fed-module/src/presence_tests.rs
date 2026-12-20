@@ -136,7 +136,7 @@ impl Fixture {
 
     async fn watch(&self) -> Box<dyn ModuleWatch> {
         self.registry
-            .watch_opts(self.phone, Some(1), false)
+            .watch_opts(self.phone, Some(1), WatchOptions::default())
             .await
             .unwrap()
     }
@@ -195,18 +195,23 @@ pub(crate) fn unsigned(notice: &Value) -> Value {
 }
 
 pub(crate) fn statement_from_notice(notice: &Value, answer: Answer) -> String {
+    let (purpose, digest) = match notice["scope"].as_str() {
+        Some("any") => (Purpose::Review(ReviewScope::Any), &notice["review_digest"]),
+        Some("device") => (
+            Purpose::Review(ReviewScope::Device),
+            &notice["review_digest"],
+        ),
+        _ if notice["any_device"] == true => (Purpose::AnyDevice, &notice["summary_sha256"]),
+        _ => (Purpose::Device, &notice["summary_sha256"]),
+    };
     let binding = Binding {
-        purpose: if notice["any_device"] == true {
-            Purpose::AnyDevice
-        } else {
-            Purpose::Device
-        },
+        purpose,
         computer: notice["computer"].as_str().unwrap(),
         device_fingerprint: notice["device_fingerprint"].as_str().unwrap(),
         expires_at_ms: notice["expires_at_ms"].as_u64().unwrap(),
         pairing_id: notice["pairing_id"].as_str().unwrap(),
         request_id: notice["request_id"].as_str().unwrap(),
-        summary_sha256: notice["summary_sha256"].as_str().unwrap(),
+        digest: digest.as_str().unwrap(),
     };
     binding.canonical_statement(answer)
 }
@@ -387,7 +392,11 @@ fn presence_any_watch_opt_in_is_exact() {
     ] {
         let request = crate::subscription::module_request(WATCH, body).unwrap();
         let call: Value = serde_json::from_slice(&request).unwrap();
-        assert_eq!(watch_params(&call["params"]), opt_in, "{body:?}");
+        assert_eq!(
+            watch_params(&call["params"], 131_072).any_device,
+            opt_in,
+            "{body:?}"
+        );
     }
 }
 
@@ -396,6 +405,527 @@ struct AnyFixture {
     app: PublicKey,
     confirmer: PublicKey,
     app_key: SigningKey,
+}
+
+fn any_options(any_device: bool) -> WatchOptions {
+    WatchOptions {
+        any_device,
+        review_cap: None,
+    }
+}
+
+const REVIEW_TEST_CAP: u64 = 131_072;
+const REVIEW_TEST_NOW: u64 = 1_796_687_700_000;
+const REVIEW_TEST_EXPIRES: u64 = REVIEW_TEST_NOW + 290_000;
+
+#[test]
+fn presence_review_watch_opt_in_is_dormant_and_independent() {
+    for (params, any_device) in [
+        (json!({"reviews":true}), false),
+        (json!({"reviews":true,"any_device":true}), true),
+    ] {
+        let disabled = watch_params(&params, REVIEW_TEST_CAP);
+        assert!(!disabled.any_device);
+        assert_eq!(disabled.review_cap, None);
+        let enabled = parse_watch_params(&params, REVIEW_TEST_CAP, true);
+        assert_eq!(enabled.any_device, any_device);
+        assert_eq!(enabled.review_cap, Some(REVIEW_TEST_CAP));
+    }
+    for params in [
+        json!({"reviews":false}),
+        json!({"reviews":"true"}),
+        json!({"reviews":true,"extra":true}),
+    ] {
+        assert_eq!(
+            parse_watch_params(&params, REVIEW_TEST_CAP, true).review_cap,
+            None
+        );
+    }
+}
+
+fn review_request(id: u64, route: ReviewRoute, canonical_len: Option<usize>) -> ReviewRequest {
+    let mut doc = CanonicalReview {
+        format: "operator-review-canonical/v1".into(),
+        computer_name: "Example Computer".into(),
+        asked_by: "Example Module".into(),
+        opened_by: match route {
+            ReviewRoute::Any => "Example App",
+            ReviewRoute::Device(_) => "Example Device",
+        }
+        .into(),
+        request_id: format!("{id:032x}"),
+        expires_at_ms: REVIEW_TEST_EXPIRES,
+        summary: "Enable example settings".into(),
+        review: ReviewBody {
+            format: "operator-review/v1".into(),
+            title: "Enable example settings".into(),
+            sections: vec![ReviewSection {
+                heading: "Example settings".into(),
+                entries: vec![ReviewEntry {
+                    label: "Sample setting".into(),
+                    detail: Some("Example only".into()),
+                }],
+            }],
+        },
+    };
+    if let Some(target_len) = canonical_len {
+        let placeholder = ReviewEntry {
+            label: "Section item".into(),
+            detail: Some(String::new()),
+        };
+        let overhead = serde_jcs::to_vec(&placeholder).unwrap().len() + 1;
+        let base_len = serde_jcs::to_vec(&doc).unwrap().len();
+        let entries = (target_len - base_len).div_ceil(overhead + 1024);
+        let mut detail_bytes = target_len - base_len - entries * overhead;
+        for index in 0..entries {
+            let len = detail_bytes.div_ceil(entries - index);
+            assert!((1..=1024).contains(&len));
+            doc.review.sections[0].entries.push(ReviewEntry {
+                label: placeholder.label.clone(),
+                detail: Some("x".repeat(len)),
+            });
+            detail_bytes -= len;
+        }
+        assert_eq!(detail_bytes, 0);
+    }
+    let bytes = serde_jcs::to_vec(&doc).unwrap();
+    assert_eq!(bytes.len(), canonical_len.unwrap_or(bytes.len()));
+    ReviewRequest {
+        route,
+        computer_name: doc.computer_name,
+        asked_by: doc.asked_by,
+        opened_by: doc.opened_by,
+        request_id: doc.request_id,
+        expires_at_ms: doc.expires_at_ms,
+        summary: doc.summary,
+        review: URL_SAFE_NO_PAD.encode(&bytes),
+        review_digest: hex::encode(Sha256::digest(bytes)),
+    }
+}
+
+async fn review_watch(g: &AnyFixture, peer: PublicKey, cap: u64) -> Box<dyn ModuleWatch> {
+    g.f.registry
+        .watch_opts(
+            peer,
+            Some(if peer == g.app { 2 } else { 1 }),
+            parse_watch_params(&json!({"reviews":true}), cap, true),
+        )
+        .await
+        .unwrap()
+}
+
+fn start_review(
+    g: &AnyFixture,
+    req: ReviewRequest,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<ReviewReply> {
+    let registry = Arc::clone(&g.f.registry);
+    tokio::spawn(async move { registry.request_review(req, cancel).await })
+}
+
+async fn join_review(task: tokio::task::JoinHandle<ReviewReply>) -> Value {
+    serde_json::to_value(tokio::time::timeout(WAIT, task).await.unwrap().unwrap()).unwrap()
+}
+
+async fn wait_for_review_count(g: &AnyFixture, count: usize) {
+    tokio::time::timeout(WAIT, async {
+        while g.f.registry.state.lock().unwrap().pending.len() != count {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+fn review_refusal_request(request: &ReviewRequest) -> Value {
+    let mut body = json!({
+        "computer_name": request.computer_name,
+        "asked_by": request.asked_by,
+        "opened_by": request.opened_by,
+        "request_id": request.request_id,
+        "expires_at_ms": request.expires_at_ms,
+        "summary": request.summary,
+        "review": request.review,
+        "review_digest": request.review_digest,
+    });
+    match &request.route {
+        ReviewRoute::Any => body["any_device"] = true.into(),
+        ReviewRoute::Device(device) => body["device"] = device.as_str().into(),
+    }
+    body
+}
+
+#[test]
+fn presence_review_requires_canonical_bytes_and_matching_header() {
+    let request = || review_request(1, ReviewRoute::Any, None);
+    assert!(request().valid());
+    let mut invalid = [
+        request(),
+        request(),
+        request(),
+        request(),
+        request(),
+        request(),
+    ];
+    invalid[0].computer_name.push('!');
+    invalid[1].asked_by.push('!');
+    invalid[2].opened_by.push('!');
+    invalid[3].request_id = "a".repeat(32);
+    invalid[4].expires_at_ms += 1;
+    invalid[5].summary.push('!');
+    for request in invalid {
+        assert!(!request.valid());
+    }
+    let over_limit = review_request(1, ReviewRoute::Any, Some(MAX_REVIEW_BYTES + 1));
+    assert!(!over_limit.valid());
+    let mut noncanonical = request();
+    let mut bytes = URL_SAFE_NO_PAD.decode(&noncanonical.review).unwrap();
+    bytes.push(b' ');
+    noncanonical.review = URL_SAFE_NO_PAD.encode(&bytes);
+    noncanonical.review_digest = hex::encode(Sha256::digest(bytes));
+    assert!(!noncanonical.valid());
+    let mut upper = request();
+    upper.review_digest.make_ascii_uppercase();
+    assert!(!upper.valid());
+}
+
+#[tokio::test]
+async fn presence_review_holds_on_remembered_cap_and_rechecks_live_cap() {
+    let mut g = AnyFixture::new();
+    Arc::get_mut(&mut g.f.registry).unwrap().now_ms = || REVIEW_TEST_NOW;
+    let phone = g.f.phone;
+    let remembered = || {
+        g.f.registry
+            .store
+            .presence_candidates(Some(phone))
+            .unwrap()
+            .into_iter()
+            .find(|c| c.peer == phone)
+            .unwrap()
+    };
+    drop(review_watch(&g, phone, REVIEW_TEST_CAP).await);
+    assert_eq!(remembered().review_cap, Some(REVIEW_TEST_CAP));
+    assert!(!remembered().opted_in);
+
+    let cancel = CancellationToken::new();
+    let held = start_review(
+        &g,
+        review_request(11, ReviewRoute::Any, Some(4096)),
+        cancel.clone(),
+    );
+    wait_for_review_count(&g, 1).await;
+    let mut too_small = review_watch(&g, phone, 4096).await;
+    assert_eq!(remembered().review_cap, Some(4096));
+    no_presence_notice(&mut *too_small).await;
+
+    let new_hold = start_review(
+        &g,
+        review_request(12, ReviewRoute::Any, Some(4096)),
+        cancel.clone(),
+    );
+    assert_eq!(join_review(new_hold).await["reason"], "not_connected");
+    assert!(!held.is_finished());
+
+    let mut fits = review_watch(&g, phone, REVIEW_TEST_CAP).await;
+    let replay = notice(&mut *fits).await;
+    assert_eq!(replay["request_id"], format!("{:032x}", 11));
+    assert_eq!(g.f.answer(unsigned(&replay)).await, json!({}));
+    assert_eq!(join_review(held).await["outcome"], "declined");
+    assert_eq!(notice(&mut *fits).await["ended"], "answered");
+    no_presence_notice(&mut *too_small).await;
+
+    drop(fits);
+    drop(too_small);
+    drop(g.watch(phone, false).await);
+    assert_eq!(remembered().review_cap, None);
+    let cleared = start_review(&g, review_request(13, ReviewRoute::Any, None), cancel);
+    assert_eq!(join_review(cleared).await["reason"], "not_connected");
+}
+
+#[tokio::test]
+async fn presence_review_full_maximum_replay_fits_the_relay_queue() {
+    let mut g = AnyFixture::new();
+    Arc::get_mut(&mut g.f.registry).unwrap().now_ms = || REVIEW_TEST_NOW;
+    let plain = g.watch(g.f.phone, false).await;
+    assert_eq!(
+        plain.relay_queue_bytes(),
+        crate::subscription::RELAY_QUEUE_BYTES
+    );
+    drop(plain);
+    let cancel = CancellationToken::new();
+    let mut tasks = Vec::new();
+    let mut watch = review_watch(&g, g.f.phone, REVIEW_TEST_CAP).await;
+    for id in 1..=MAX_PENDING {
+        let route = ReviewRoute::Device(g.f.phone.fingerprint());
+        tasks.push(start_review(
+            &g,
+            review_request(id as u64, route, Some(MAX_REVIEW_BYTES)),
+            cancel.clone(),
+        ));
+        assert_eq!(notice(&mut *watch).await["scope"], "device");
+    }
+    drop(watch);
+    for id in MAX_PENDING + 1..=MAX_REPLAY_NOTICES {
+        tasks.push(start_review(
+            &g,
+            review_request(id as u64, ReviewRoute::Any, Some(MAX_REVIEW_BYTES)),
+            cancel.clone(),
+        ));
+    }
+    wait_for_review_count(&g, MAX_REPLAY_NOTICES).await;
+    let mut replay = review_watch(&g, g.f.phone, REVIEW_TEST_CAP).await;
+    let mut notices = Vec::new();
+    let mut ids = HashSet::new();
+    for _ in 0..MAX_REPLAY_NOTICES {
+        let bytes = tokio::time::timeout(WAIT, replay.next())
+            .await
+            .unwrap()
+            .unwrap();
+        let doc: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            doc["review"].as_str().unwrap().len(),
+            MAX_ENCODED_REVIEW_BYTES
+        );
+        assert!(ids.insert(doc["request_id"].as_str().unwrap().to_owned()));
+        notices.push(bytes);
+    }
+    crate::subscription::assert_presence_replay_queues(replay.relay_queue_bytes(), notices);
+    cancel.cancel();
+    for task in tasks {
+        assert_eq!(join_review(task).await["reason"], "withdrawn");
+    }
+}
+
+#[tokio::test]
+async fn presence_review_device_vectors_match_production() {
+    use std::sync::atomic::AtomicU64;
+    static NOW: AtomicU64 = AtomicU64::new(REVIEW_TEST_NOW);
+    let mut g = AnyFixture::new();
+    g.vouch_p256();
+    let registry = Arc::get_mut(&mut g.f.registry).unwrap();
+    registry.now_ms = || NOW.load(Ordering::Relaxed);
+    registry.request_ref_key = [0x6a; 32];
+
+    let phone = g.f.phone;
+    let mut app_watch = review_watch(&g, g.app, REVIEW_TEST_CAP).await;
+    let mut phone_watch = review_watch(&g, phone, REVIEW_TEST_CAP).await;
+    let cancel = CancellationToken::new();
+    let answer_case =
+        |params, reply| json!({"request":{"method": ANSWER, "params":params},"reply":reply});
+
+    let task = start_review(
+        &g,
+        review_request(1, ReviewRoute::Any, None),
+        cancel.clone(),
+    );
+    let any = notice(&mut *phone_watch).await;
+    let any_other = notice(&mut *app_watch).await;
+    assert_eq!(any["scope"], "any");
+    assert_eq!(any["any_device"], true);
+    assert_eq!(any["remaining_ms"], 290_000);
+    assert!(any.get("summary_sha256").is_none());
+    assert_eq!(any_other["review"], any["review"]);
+    drop(phone_watch);
+    NOW.store(REVIEW_TEST_NOW + 12_345, Ordering::Relaxed);
+    let mut phone_watch = review_watch(&g, phone, REVIEW_TEST_CAP).await;
+    let replay = notice(&mut *phone_watch).await;
+    let mut expected = any.clone();
+    expected["remaining_ms"] = 277_655.into();
+    assert_eq!(replay, expected);
+
+    let mut old_notice = any.clone();
+    old_notice.as_object_mut().unwrap().remove("scope");
+    old_notice["summary_sha256"] = format!(
+        "sha256:{}",
+        hex::encode(Sha256::digest(any["summary"].as_str().unwrap()))
+    )
+    .into();
+    let old_on_review = signed(&old_notice, Answer::Approve, &g.f.key);
+    let wrong = g.f.answer(old_on_review.clone()).await;
+    assert_eq!(wrong["code"], BAD_STATEMENT);
+    assert_eq!(wrong["detail"]["reason"], "members");
+    for (field, wrong_value) in [
+        ("scope", json!("device")),
+        ("review_digest", json!("0".repeat(64))),
+    ] {
+        let mut wrong_notice = any.clone();
+        wrong_notice[field] = wrong_value;
+        let response =
+            g.f.answer(signed(&wrong_notice, Answer::Approve, &g.f.key))
+                .await;
+        assert_eq!(response["code"], BAD_STATEMENT);
+        assert_eq!(response["detail"]["reason"], "value");
+    }
+    let approved = signed(&replay, Answer::Approve, &g.f.key);
+    let approved_ack = g.f.answer(approved.clone()).await;
+    assert_eq!(approved_ack, json!({}));
+    let any_winner_end = notice(&mut *phone_watch).await;
+    let any_other_end = notice(&mut *app_watch).await;
+    assert_eq!(any_winner_end["ended"], "answered");
+    assert_eq!(any_other_end["ended"], "withdrawn");
+    let any_daemon_reply = join_review(task).await;
+    assert_eq!(
+        any_daemon_reply,
+        json!({"op":"presence.review_answer", "outcome":"verified", "device":phone.fingerprint(), "request_id":any["request_id"], "review_digest":any["review_digest"]})
+    );
+
+    let mut decision_cases = Vec::new();
+    for (id, scope, decision, outcome) in [
+        (2, ReviewScope::Any, Answer::Decline, "declined"),
+        (3, ReviewScope::Device, Answer::Approve, "verified"),
+        (4, ReviewScope::Device, Answer::Decline, "declined"),
+    ] {
+        let route = if scope == ReviewScope::Any {
+            ReviewRoute::Any
+        } else {
+            ReviewRoute::Device(phone.fingerprint())
+        };
+        let task = start_review(&g, review_request(id, route, None), cancel.clone());
+        let shown = notice(&mut *phone_watch).await;
+        assert_eq!(shown["scope"], json!(scope));
+        let params = signed(&shown, decision, &g.f.key);
+        let ack = g.f.answer(params.clone()).await;
+        assert_eq!(ack, json!({}));
+        let end = notice(&mut *phone_watch).await;
+        if scope == ReviewScope::Any {
+            assert_eq!(
+                notice(&mut *app_watch).await["request_id"],
+                shown["request_id"]
+            );
+            assert_eq!(notice(&mut *app_watch).await["ended"], "withdrawn");
+        } else {
+            assert!(shown.get("any_device").is_none());
+            assert!(shown.get("request_ref").is_none());
+            no_presence_notice(&mut *app_watch).await;
+        }
+        let reply = join_review(task).await;
+        assert_eq!(reply["outcome"], outcome);
+        assert_eq!(reply["device"], phone.fingerprint());
+        decision_cases.push(json!({"notice":shown, "ended":end, "answer":answer_case(params, ack), "daemon_reply":reply}));
+    }
+
+    let task = start_review(
+        &g,
+        review_request(5, ReviewRoute::Device(phone.fingerprint()), None),
+        cancel.clone(),
+    );
+    let shown = notice(&mut *phone_watch).await;
+    let params = unsigned(&shown);
+    assert_eq!(
+        g.f.answer_as(g.app, Some(2), params.clone()).await["code"],
+        UNKNOWN
+    );
+    assert_eq!(
+        g.f.answer_as(phone, Some(2), params.clone()).await["code"],
+        UNKNOWN
+    );
+    assert_eq!(
+        g.f.answer(json!({"request_id":shown["request_id"], "answer":"approve"}))
+            .await["code"],
+        BAD_STATEMENT
+    );
+    let ack = g.f.answer(params.clone()).await;
+    assert_eq!(ack, json!({}));
+    let unsigned_end = notice(&mut *phone_watch).await;
+    let unsigned_reply = join_review(task).await;
+    assert_eq!(unsigned_reply["outcome"], "declined");
+
+    let mut malformed_cases = Vec::new();
+    for (id, reason) in [(6, "digest_mismatch"), (7, "header_mismatch")] {
+        let mut req = review_request(id, ReviewRoute::Any, None);
+        if id == 6 {
+            req.review_digest = "0".repeat(64);
+        } else {
+            req.opened_by = "Different Example App".into();
+        }
+        let request = review_refusal_request(&req);
+        let reply = join_review(start_review(&g, req, cancel.clone())).await;
+        assert_eq!(reply["reason"], "bad_request");
+        no_presence_notice(&mut *phone_watch).await;
+        no_presence_notice(&mut *app_watch).await;
+        malformed_cases
+            .push(json!({"case":reason,"request":request,"watch_notices":[],"daemon_reply":reply}));
+    }
+
+    let mut legacy_watch = g.watch(phone, true).await;
+    // Both request types share this clock while testing the purpose boundary.
+    let mut legacy_request = g.daemon_request(8, "Example Computer");
+    legacy_request.expires_at_ms = REVIEW_TEST_EXPIRES;
+    let task = {
+        let registry = Arc::clone(&g.f.registry);
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            registry
+                .request_inner(Request::AnyDevice(legacy_request), cancel)
+                .await
+        })
+    };
+    let legacy = notice(&mut *legacy_watch).await;
+    let mut as_review = legacy.clone();
+    as_review["scope"] = "any".into();
+    as_review["review_digest"] = any["review_digest"].clone();
+    let review_on_old = signed(&as_review, Answer::Approve, &g.f.key);
+    let wrong_reverse = g.f.answer(review_on_old.clone()).await;
+    assert_eq!(wrong_reverse["code"], BAD_STATEMENT);
+    assert_eq!(wrong_reverse["detail"]["reason"], "members");
+    assert_eq!(g.f.answer(unsigned(&legacy)).await, json!({}));
+    assert_eq!(
+        any_reply(task).await.reply.outcome,
+        PresenceOutcome::Declined
+    );
+    drop(legacy_watch);
+
+    let late = start_review(
+        &g,
+        review_request(9, ReviewRoute::Device(phone.fingerprint()), None),
+        cancel.clone(),
+    );
+    let late_notice = notice(&mut *phone_watch).await;
+    let late_params = signed(&late_notice, Answer::Approve, &g.f.key);
+    NOW.store(REVIEW_TEST_EXPIRES + 1, Ordering::Relaxed);
+    let expired = g.f.answer(late_params.clone()).await;
+    assert_eq!(expired["code"], EXPIRED);
+    let expired_end = notice(&mut *phone_watch).await;
+    assert_eq!(expired_end["ended"], "expired");
+    let expired_reply = join_review(late).await;
+    assert_eq!(expired_reply["reason"], "timed_out");
+    NOW.store(REVIEW_TEST_NOW, Ordering::Relaxed);
+
+    drop(phone_watch);
+    let mut small_watch = review_watch(&g, phone, 4096).await;
+    let too_large = review_request(10, ReviewRoute::Device(phone.fingerprint()), Some(4096));
+    let request = review_refusal_request(&too_large);
+    let over_cap = join_review(start_review(&g, too_large, cancel)).await;
+    assert_eq!(over_cap["reason"], "review_unsupported");
+    no_presence_notice(&mut *small_watch).await;
+    no_presence_notice(&mut *app_watch).await;
+
+    let vectors = json!({
+        "version":"presence-review-vectors-v1.0",
+        "phone_public_key_sec1_hex":hex::encode(g.f.key.verifying_key().to_encoded_point(false).as_bytes()),
+        "any_approve":{
+            "notice":any, "replayed":replay, "ended":any_winner_end,
+            "other_device":{"notice":any_other, "ended":any_other_end},
+            "answer":answer_case(approved, approved_ack), "daemon_reply":any_daemon_reply,
+        },
+        "signed_decisions":decision_cases,
+        "unsigned_decline":{"notice":shown,"ended":unsigned_end,"answer":answer_case(params, ack),"daemon_reply":unsigned_reply},
+        "request_refusals":malformed_cases,
+        "any_device_statement_on_review":answer_case(old_on_review, wrong),
+        "review_statement_on_any_device":{"notice":legacy,"answer":answer_case(review_on_old, wrong_reverse)},
+        "expired":{"notice":late_notice,"ended":expired_end,"answered_at_ms":REVIEW_TEST_EXPIRES+1,"answer":answer_case(late_params, expired),"daemon_reply":expired_reply},
+        "cap_too_small":{"peer_max_body_bytes":4096,"request":request,"watch_notices":[],"daemon_reply":over_cap},
+    });
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&vectors).unwrap());
+    if let Some(output) = std::env::var_os("PRESENCE_REVIEW_VECTOR_OUTPUT") {
+        let output = PathBuf::from(output);
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("cases.json"), &bytes).unwrap();
+    } else {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/presence-review-vectors-v1.0/cases.json");
+        assert_eq!(std::fs::read(path).unwrap(), bytes.as_bytes());
+    }
 }
 
 impl AnyFixture {
@@ -430,7 +960,11 @@ impl AnyFixture {
     async fn watch(&self, peer: PublicKey, any_device: bool) -> Box<dyn ModuleWatch> {
         self.f
             .registry
-            .watch_opts(peer, Some(if peer == self.app { 2 } else { 1 }), any_device)
+            .watch_opts(
+                peer,
+                Some(if peer == self.app { 2 } else { 1 }),
+                any_options(any_device),
+            )
             .await
             .unwrap()
     }
@@ -710,13 +1244,13 @@ async fn presence_alert_targets_only_unreached_opted_in_start_phones() {
     }
     drop(
         g.f.registry
-            .watch_opts(another_unreached, Some(5), true)
+            .watch_opts(another_unreached, Some(5), any_options(true))
             .await
             .unwrap(),
     );
     let mut reached_watch =
         g.f.registry
-            .watch_opts(reached, Some(3), true)
+            .watch_opts(reached, Some(3), any_options(true))
             .await
             .unwrap();
     let cancel = CancellationToken::new();
@@ -746,7 +1280,7 @@ async fn presence_alert_targets_only_unreached_opted_in_start_phones() {
     drop(reached_watch);
     let mut late =
         g.f.registry
-            .watch_opts(not_opted_in, Some(4), true)
+            .watch_opts(not_opted_in, Some(4), any_options(true))
             .await
             .unwrap();
     assert_eq!(
@@ -784,9 +1318,12 @@ async fn presence_alert_requests_match_prefrontal_samples() {
     // The sample supplies the phone fingerprint and opaque reference. The hold
     // tests check how Connected Devices obtains both values from a real pairing.
     let alert = registry
-        .start_confirmation_alert(&request, "3f2a9c41d07b5e86a1c4f9e20d6b7a53", || {
-            "a3c9e1f05b7d2468ac0e13579bdf0246".into()
-        })
+        .start_confirmation_alert(
+            &request.computer_name,
+            request.expires_at_ms,
+            "3f2a9c41d07b5e86a1c4f9e20d6b7a53",
+            || "a3c9e1f05b7d2468ac0e13579bdf0246".into(),
+        )
         .unwrap();
     let (waiting, waiting_bytes, _) = calls.next("push.confirmation_waiting").await;
     drop(alert);
@@ -1227,7 +1764,7 @@ async fn presence_hold_vectors_match_production() {
         .all(|c| !c.opted_in));
     let mut repaired =
         g.f.registry
-            .watch_opts(g.f.phone, Some(counter), true)
+            .watch_opts(g.f.phone, Some(counter), any_options(true))
             .await
             .unwrap();
     no_presence_notice(&mut *repaired).await;
@@ -1988,7 +2525,9 @@ async fn presence_poisoned_state_refuses_answers_requests_and_watches() {
         unavailable("internal")
     );
     assert!(matches!(
-        f.registry.watch_opts(f.phone, Some(1), false).await,
+        f.registry
+            .watch_opts(f.phone, Some(1), WatchOptions::default())
+            .await,
         Err("fed_target_unavailable")
     ));
 
