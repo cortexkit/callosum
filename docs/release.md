@@ -21,6 +21,8 @@ Developer ID Application signature, hardened runtime and the `ck-callosum`
 identifier. Apple must accept each macOS ZIP for notarization; Gatekeeper can
 look up its ticket online.
 
+Windows builds link the C runtime statically, and the release rejects Visual C++ runtime DLL imports.
+
 Each ZIP contains one executable and has a SHA-256 sidecar. The generated
 `release-manifest.json` records the full commit and minimum core version for
 the installer. All five archives must be present and verified. The workflow

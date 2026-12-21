@@ -38,6 +38,7 @@ run_scans() {
     run_gate train-preconditions bash scripts/check-train-preconditions.sh || :
     run_gate deploy-local-script bash scripts/tests/deploy-local.test.sh || :
     run_gate release-script env PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/test_release.py || :
+    run_gate windows-import-script env PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/test_check_windows_imports.py || :
     run_gate vendored-ids python3 test-vectors/scan-vendored-ids.py || :
 }
 

@@ -39,7 +39,9 @@ jobs:
           toolchain: stable
 
       - name: Test the release scripts
-        run: env PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/test_release.py
+        run: |
+          env PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/test_release.py
+          env PYTHONDONTWRITEBYTECODE=1 python3 scripts/tests/test_check_windows_imports.py
 
       - name: Compare the tag against the fed-module crate version
         id: source
@@ -164,6 +166,10 @@ jobs:
             exit 1
           fi
           bash scripts/release-build.sh
+
+      - name: Check Windows imports for the Visual C++ runtime
+        if: runner.os == 'Windows'
+        run: python scripts/check-windows-imports.py target/release/ck-callosum.exe
 
       - name: Import Developer ID certificate
         if: runner.os == 'macOS'

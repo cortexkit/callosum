@@ -9,7 +9,7 @@ fn run_script(program: &str, path: &str, args: &[&str]) {
         .args(args)
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .output()
-        .expect("run audit script regression");
+        .expect("run script regression");
     assert!(
         output.status.success(),
         "script regression failed:\n{}\n{}",
@@ -22,6 +22,12 @@ fn run_script(program: &str, path: &str, args: &[&str]) {
 fn audit_verifier_boundary_regressions() {
     let python = if cfg!(windows) { "python" } else { "python3" };
     run_script(python, "scripts/tests/test_verify_audit_chain.py", &[]);
+}
+
+#[test]
+fn windows_import_gate_regressions() {
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    run_script(python, "scripts/tests/test_check_windows_imports.py", &[]);
 }
 
 // This deployment harness mocks macOS signing and uses POSIX chmod/symlinks;
