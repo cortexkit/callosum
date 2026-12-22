@@ -220,7 +220,7 @@ async fn a_device_that_connects_during_the_lookup_still_postpones_the_delete() {
     refresh_at(&mut mapping, now + minutes(30)).await;
     assert!(phone.lock().unwrap().is_some());
     assert_eq!(deletes(&mapping), 0);
-    phone.lock().unwrap().take();
+    drop(phone.lock().unwrap().take());
     refresh_at(&mut mapping, now + minutes(31)).await;
     assert_eq!(deletes(&mapping), 1);
 }
@@ -276,7 +276,7 @@ async fn every_other_reason_deletes_at_once_while_a_device_is_connected() {
         }
         assert_eq!(
             mapping.client.released,
-            [(7841, "192.168.3.4:7841".parse().unwrap())],
+            vec![(7841, "192.168.3.4:7841".parse().unwrap())],
             "{reason}: released under the address it was made for"
         );
         assert_eq!(deletes(&mapping), 2, "{reason}");

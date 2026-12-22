@@ -2634,7 +2634,7 @@ mod tests {
         /// Apply a 24-hour add, but fail to answer it.
         loses_long_answer: bool,
         /// Runs once while the entry at a port is looked up.
-        during_lookup: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        during_lookup: Mutex<ParkedHook>,
         /// Accept adds without listing them, like a router whose list does not
         /// show the mapping it just created.
         unlisted_adds: bool,
