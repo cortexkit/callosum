@@ -2907,7 +2907,10 @@ The device must be a release-proven phone or an app in the current roster.
 Both need a key registered for that pairing; a device without one returns
 `unavailable` with `no_key`. App routes do not carry a production build stamp.
 Until the presence registry is ready, Connected Devices replies `unavailable`
-with reason `not_ready`.
+with reason `not_ready`. It gives the same reply to every new presence or review
+request once the daemon has announced that it will stop Connected Devices, and
+sends no notice or alert for it. Requests that are already open can still be
+answered; fed-wire.md §8.7 and §8.9 have the rules.
 
 `callosum.presence_watch {}` is a live watch for requests sent to this device.
 A newly opened watch first sends every request still open for this device.

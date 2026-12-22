@@ -78,6 +78,7 @@ impl ConsentPeer {
             Arc::clone(&harness.store),
             PublicKey::from_hex(&"01".repeat(32)).unwrap(),
             None,
+            Arc::clone(session.shared.health.serving_drain()),
             move |_| release_build,
         ));
         session.release_build = harness
@@ -813,11 +814,25 @@ async fn desktop_approver_remove_vectors_match_production() {
     }
 }
 
-#[tokio::test]
-async fn desktop_approval_presence_query_completes_while_a_change_is_in_flight() {
-    use crate::presence_statement::Answer;
+/// A Desktop's change is in flight and waits for that Desktop's own
+/// confirmation, whose notice has just arrived on its presence watch, id 1.
+struct WaitingChange {
+    harness: Harness,
+    dispatch: Arc<ConsumerDispatchShared>,
+    /// A permit lets the change finish.
+    gate: Arc<tokio::sync::Semaphore>,
+    drain: Arc<crate::forwarder::ServingDrain>,
+    shutdown: CancellationToken,
+    session: tokio::task::JoinHandle<CloseReason>,
+    change: EffectRef,
+    key: p256::ecdsa::SigningKey,
+    notice: serde_json::Value,
+    reply: tokio::task::JoinHandle<subc_protocol::session::PresenceReply>,
+}
+
+async fn change_waiting_for_its_own_confirmation() -> WaitingChange {
     use p256::ecdsa::SigningKey;
-    use serde_json::{json, Value};
+    use serde_json::Value;
 
     let harness = Harness::new(&[
         FEATURE_MGMT_V1,
@@ -873,6 +888,7 @@ async fn desktop_approval_presence_query_completes_while_a_change_is_in_flight()
         .send_replace(Some(Ok(Arc::new(local))));
     let gate = dispatch.gate_dispatches();
     let shutdown = session.shared.shutdown.clone();
+    let drain = Arc::clone(session.shared.health.serving_drain());
     let task = harness.spawn_production_session(session, events);
 
     let header = fed_core::frame::subscription_header(&FedHeader::Subscribe {
@@ -919,6 +935,37 @@ async fn desktop_approval_presence_query_completes_while_a_change_is_in_flight()
     .await;
     let notice: Value = serde_json::from_slice(&notice.body).unwrap();
     assert_eq!(notice["device_fingerprint"], fingerprint);
+    WaitingChange {
+        harness,
+        dispatch,
+        gate,
+        drain,
+        shutdown,
+        session: task,
+        change,
+        key,
+        notice,
+        reply,
+    }
+}
+
+#[tokio::test]
+async fn desktop_approval_presence_query_completes_while_a_change_is_in_flight() {
+    use crate::presence_statement::Answer;
+    use p256::ecdsa::SigningKey;
+    use serde_json::{json, Value};
+
+    let WaitingChange {
+        mut harness,
+        gate,
+        shutdown,
+        session: task,
+        change,
+        key,
+        notice,
+        reply,
+        ..
+    } = change_waiting_for_its_own_confirmation().await;
     let wrong = SigningKey::from_slice(&[0x5b; 32]).unwrap();
     let approve = presence::signed(&notice, Answer::Approve, &key);
     for (seq, params, expected) in [
@@ -1469,6 +1516,7 @@ async fn snapshot_for(class: Option<DeviceClass>, release_build: bool, watches: 
         Arc::clone(&harness.store),
         session.shared.keypair.public(),
         None,
+        Arc::clone(session.shared.health.serving_drain()),
         move |_| release_build,
     ));
     let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
@@ -1794,4 +1842,170 @@ async fn presence_phone_operations_use_the_release_proof_gate() {
     );
     assert_eq!(proven.dispatch.dispatched_calls(), 0);
     proven.cleanup();
+}
+
+async fn call_callosum(h: &mut Harness, seq: u64, mutating: bool, body: serde_json::Value) {
+    let header = call_header(
+        INC_B,
+        seq,
+        "callosum",
+        Some(&CallSurface::Management),
+        Some(mutating),
+        None,
+        30_000,
+    );
+    let frame = encode_frame(&header, &serde_json::to_vec(&body).unwrap()).unwrap();
+    h.peer_noise
+        .send_all(&mut h.peer_stream, &frame)
+        .await
+        .unwrap();
+}
+
+/// The reply to call `seq`. The presence watch must outlive the call.
+async fn terminal_of(h: &mut Harness, seq: u64) -> serde_json::Value {
+    let frame = receive(h, |header| {
+        assert!(
+            !matches!(header, FedHeader::End { .. }),
+            "the watch ended while its request was unanswered"
+        );
+        matches!(header, FedHeader::CallFrame { effect, last: true, .. } if effect.seq == seq)
+    })
+    .await;
+    serde_json::from_slice(&frame.body).unwrap()
+}
+
+/// The daemon waits for the change, and the change waits for the person.
+/// `mutating` sends the answer as a mutation, which older clients do, instead
+/// of as a query.
+async fn drain_takes_the_awaited_answer(mutating: bool) {
+    use crate::presence_statement::Answer;
+    use serde_json::json;
+
+    let WaitingChange {
+        mut harness,
+        dispatch,
+        gate,
+        drain,
+        shutdown,
+        session,
+        change,
+        key,
+        notice,
+        reply,
+    } = change_waiting_for_its_own_confirmation().await;
+    assert!(drain.begin_draining());
+    assert_eq!(drain.ledgered_in_flight(), 1);
+
+    // A drain still refuses every other call and every new request.
+    call_callosum(&mut harness, 2, false, status()).await;
+    assert_eq!(terminal_of(&mut harness, 2).await["code"], "fed_busy");
+    let registry = Arc::clone(dispatch.presence().unwrap());
+    let late = PresenceRequest::new(
+        "13".repeat(16),
+        harness.peer_public.fingerprint(),
+        "Confirm another action".into(),
+        "example-module".into(),
+        fed_core::time::now_ms() + 30_000,
+    );
+    let late =
+        presence::handle_daemon_request(Some(&registry), late, CancellationToken::new()).await;
+    assert_eq!(late.outcome, PresenceOutcome::Unavailable);
+    assert_eq!(late.reason.as_deref(), Some("not_ready"));
+
+    let reference = json!({"request_ref": "0".repeat(32)});
+    let status = json!({"method": presence::REQUEST_STATUS, "params": reference});
+    call_callosum(&mut harness, 3, false, status).await;
+    assert_eq!(
+        terminal_of(&mut harness, 3).await,
+        json!({"state": "unknown"})
+    );
+
+    // Only this answer may come before the end of the watch, so read both.
+    let approval = presence_answer(presence::signed(&notice, Answer::Approve, &key));
+    call_callosum(&mut harness, 4, mutating, approval).await;
+    let (mut answered, mut ended) = (None, None);
+    while answered.is_none() || ended.is_none() {
+        let frame = harness.next_peer_frame(Duration::from_secs(30)).await;
+        match frame.header {
+            FedHeader::CallFrame { effect, .. } if effect.seq == 4 => {
+                answered = Some(serde_json::from_slice::<serde_json::Value>(&frame.body).unwrap());
+            }
+            FedHeader::End { id: 1, reason } => {
+                assert!(ended.replace(reason).is_none());
+            }
+            FedHeader::Notice { id: 1, .. } => {
+                assert!(ended.is_none(), "a notice followed the end of its watch");
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(answered.unwrap(), json!({}));
+    assert_eq!(ended.unwrap(), "draining");
+    assert_presence_reply(reply, PresenceOutcome::Verified, None).await;
+
+    // The confirmed change finishes, which is what the drain waited for.
+    gate.add_permits(1);
+    receive(
+        &mut harness,
+        |header| matches!(header, FedHeader::CallFrame { effect, last: true, .. } if *effect == change),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while drain.ledgered_in_flight() != 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the drain still waits");
+    shutdown.cancel();
+    session.await.unwrap();
+    harness.cleanup();
+}
+
+#[tokio::test]
+async fn a_drain_still_takes_the_answer_an_admitted_change_waits_for() {
+    drain_takes_the_awaited_answer(false).await;
+}
+
+#[tokio::test]
+async fn a_drain_still_takes_an_older_clients_answer() {
+    drain_takes_the_awaited_answer(true).await;
+}
+
+#[tokio::test]
+async fn a_drain_ends_a_presence_watch_that_nothing_waits_for() {
+    let ConsentPeer {
+        harness,
+        session,
+        events,
+        ..
+    } = ConsentPeer::new(Some(DeviceClass::Phone), true).await;
+    let shutdown = session.shared.shutdown.clone();
+    let drain = Arc::clone(session.shared.health.serving_drain());
+    let task = harness.spawn_production_session(session, events);
+    let mut peer = ApprovalPeerRecorder {
+        harness,
+        seq: 0,
+        notices: VecDeque::new(),
+    };
+    let header = fed_core::frame::subscription_header(&FedHeader::Subscribe {
+        id: 1,
+        module: "callosum".into(),
+        op: presence::WATCH.into(),
+    })
+    .unwrap();
+    peer.send(&encode_frame(&header, b"{}").unwrap()).await;
+    receive(&mut peer.harness, |header| {
+        matches!(header, FedHeader::Open { id: 1 })
+    })
+    .await;
+    assert!(drain.begin_draining());
+    let end = receive(&mut peer.harness, |header| {
+        matches!(header, FedHeader::End { id: 1, .. })
+    })
+    .await;
+    assert!(matches!(end.header, FedHeader::End { reason, .. } if reason == "draining"));
+    shutdown.cancel();
+    task.await.unwrap();
+    peer.harness.cleanup();
 }

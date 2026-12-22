@@ -19,7 +19,7 @@ use subc_protocol::session::{
     AnyDevicePresenceRequest, PresenceOutcome, PresenceReply, PresenceRequest,
     PresenceReviewOutcome,
 };
-use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -27,7 +27,7 @@ use tokio_util::task::TaskTracker;
 use crate::approval_public_key::{ApprovalKey, RSA_SIGNATURE_LEN};
 use crate::config_consent::{reply_result, StoreDirectory};
 use crate::consent_statement::CurrentPhone;
-use crate::forwarder::DispatchOutcome;
+use crate::forwarder::{DispatchOutcome, ServingDrain};
 use crate::lock_poison::lock_or_refuse;
 use crate::presence_statement::{self, Answer, Binding, Check, Purpose, ReviewScope};
 use crate::roster::DeviceClass;
@@ -618,6 +618,8 @@ struct State {
     ended: VecDeque<Ended>,
     ended_refs: VecDeque<EndedRef>,
     watches: Vec<Watching>,
+    // Woken when a request for one device ends.
+    device_request_ended: Arc<Notify>,
 }
 
 impl State {
@@ -709,6 +711,12 @@ impl State {
         self.watches.retain(|watch| !watch.sender.is_closed());
     }
 
+    fn device_request_open(&self, owner: &CurrentPhone) -> bool {
+        self.pending.values().any(
+            |pending| matches!(&pending.recipients, Recipients::Device(target) if target == owner),
+        )
+    }
+
     fn pending_for_peer(&self, peer: PublicKey) -> usize {
         self.pending
             .values()
@@ -738,6 +746,7 @@ impl State {
         self.prune_ended();
         let seen_by = match pending.recipients {
             Recipients::Device(owner) => {
+                self.device_request_ended.notify_waiters();
                 self.send_end(&owner, purpose, request_id, end.notice(request_id, None));
                 vec![owner]
             }
@@ -948,6 +957,7 @@ pub struct PresenceRegistry {
     store: Arc<FedStore>,
     directory: StoreDirectory,
     computer: String,
+    drain: Arc<ServingDrain>,
     release_proven: Box<dyn Fn(PublicKey) -> bool + Send + Sync>,
     request_ref_key: [u8; 32],
     now_ms: fn() -> u64,
@@ -967,6 +977,7 @@ impl PresenceRegistry {
         store: Arc<FedStore>,
         computer: PublicKey,
         alert_client: Option<Weak<dyn LocalManagementCall>>,
+        drain: Arc<ServingDrain>,
         release_proven: impl Fn(PublicKey) -> bool + Send + Sync + 'static,
     ) -> Arc<Self> {
         static REQUEST_REF_KEY: OnceLock<[u8; 32]> = OnceLock::new();
@@ -974,6 +985,7 @@ impl PresenceRegistry {
             directory: StoreDirectory::new(Arc::clone(&store)),
             store,
             computer: computer.to_hex(),
+            drain,
             release_proven: Box::new(release_proven),
             request_ref_key: *REQUEST_REF_KEY.get_or_init(rand::random),
             now_ms: fed_core::time::now_ms,
@@ -1288,6 +1300,12 @@ impl PresenceRegistry {
         candidates: Vec<PresenceCandidate>,
     ) -> Result<Vec<PublicKey>, &'static str> {
         let mut state = lock_or_refuse(&self.state).map_err(|_| "internal")?;
+        // No device can join any more, so nothing could answer. Checked with
+        // the state locked: a request that gets in before the drain notice is
+        // seen by the watches that then decide whether to stay open.
+        if self.drain.is_draining() {
+            return Err("not_ready");
+        }
         state.finish_due_holds();
         state.prune_ended();
         let id = pending.request.fields().id.to_owned();
@@ -1583,6 +1601,41 @@ impl PresenceRegistry {
         Ok(Box::new(Watch {
             receiver,
             reviews: options.review_cap.is_some(),
+        }))
+    }
+
+    /// While a request for exactly this device is open, a future that resolves
+    /// once none is. `None` when none is open now.
+    pub(crate) fn device_requests_settled(
+        self: &Arc<Self>,
+        peer: PublicKey,
+        counter: u64,
+    ) -> Option<futures_util::future::BoxFuture<'static, ()>> {
+        let owner = CurrentPhone {
+            peer,
+            pairing_id: pairing_id(self.store.incarnation(), counter),
+        };
+        let request_ended = {
+            let state = lock_or_refuse(&self.state).ok()?;
+            if !state.device_request_open(&owner) {
+                return None;
+            }
+            Arc::clone(&state.device_request_ended)
+        };
+        let registry = Arc::clone(self);
+        Some(Box::pin(async move {
+            loop {
+                // Registered before the check, so an end in between still wakes it.
+                let ended = request_ended.notified();
+                tokio::pin!(ended);
+                ended.as_mut().enable();
+                let open = lock_or_refuse(&registry.state)
+                    .is_ok_and(|state| state.device_request_open(&owner));
+                if !open {
+                    return;
+                }
+                ended.await;
+            }
         }))
     }
 

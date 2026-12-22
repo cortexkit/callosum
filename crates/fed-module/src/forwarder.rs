@@ -204,6 +204,11 @@ const PURE_CLASSIFY_ATTEMPTS: usize = 3;
 /// Subscriptions are not counted in the gauge, so they never hold the drain
 /// open. Each session's subscription relay instead waits on
 /// [`ServingDrain::draining`] and ends its subscriptions `draining`.
+///
+/// One admitted call can be waiting for a person on the calling device. The
+/// presence answer and status calls therefore still start, uncounted (see
+/// [`answers_presence`]), and that device's presence watch ends only after
+/// its last such request.
 #[derive(Debug, Default)]
 pub struct ServingDrain {
     draining: AtomicBool,
@@ -943,15 +948,31 @@ enum PrecommitCommit {
     Released(Option<LedgeredInFlight>),
 }
 
+/// Whether a call answers a person's confirmation, or asks if one is still
+/// open. A drain waits for admitted changes, and such a change can be waiting
+/// for exactly this answer, so refusing it would hold the drain open until its
+/// limit. Answering starts no module work and can only finish what was already
+/// admitted.
+fn answers_presence(module: &str, surface: CallSurfaceKind, name: &str) -> bool {
+    module == crate::consent_key::MODULE
+        && surface == CallSurfaceKind::Management
+        && matches!(
+            name,
+            crate::presence::ANSWER | crate::presence::REQUEST_STATUS
+        )
+}
+
 /// What a ledgered admission holds from the moment its transaction takes an
 /// execution slot: the slot, and one unit of the drain gauge. Both are taken
 /// together inside the admission transaction, before it commits, so the gauge
 /// already counts the call when its admitted row becomes durable. Taking the
 /// unit later, on the async side after the commit, left a window in which a
 /// drain could read the gauge as zero while an admitted row existed.
+///
+/// `None` for a call the drain neither refuses nor waits for.
 struct AdmissionSlot {
     permit: ExecutionPermit,
-    ledgered: LedgeredInFlight,
+    ledgered: Option<LedgeredInFlight>,
 }
 
 struct PrecommitState {
@@ -1041,7 +1062,7 @@ impl PrecommitState {
         match std::mem::replace(&mut *phase, PrecommitPhase::Released(None)) {
             PrecommitPhase::Committed(slot) => Some(slot),
             PrecommitPhase::Acquired(AdmissionSlot { permit, ledgered }) => {
-                *phase = PrecommitPhase::Released(Some(ledgered));
+                *phase = PrecommitPhase::Released(ledgered);
                 drop(phase);
                 drop(permit);
                 None
@@ -2760,6 +2781,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         // thread commits after its call gave up is recorded as never
         // dispatched before another copy can find the effect free.
         let blocking_hold = Arc::clone(&hold);
+        let passes_drain = answers_presence(&call.module, surface_kind, &canonical.name);
         // From here until promotion, a release means the call never reached
         // its dispatch task: a committed row it leaves is recorded as never
         // dispatched, here or by the admission thread below.
@@ -2789,8 +2811,8 @@ impl<D: LocalDispatch> Forwarder<D> {
             // after this read is certain to see the unit when it reads
             // the gauge, and a drain that set it before is refused here.
             let mut acquire = || {
-                let ledgered = drain.hold_ledgered();
-                if drain.is_draining() {
+                let ledgered = (!passes_drain).then(|| drain.hold_ledgered());
+                if ledgered.is_some() && drain.is_draining() {
                     return false;
                 }
                 execution_budget.try_acquire().is_some_and(|permit| {
@@ -2924,7 +2946,7 @@ impl<D: LocalDispatch> Forwarder<D> {
                 }
                 // The ledger reports every refused slot as `max_in_flight
                 // reached`; once the latch is set, the drain is the reason.
-                let message = if code == "fed_busy" && self.drain.is_draining() {
+                let message = if code == "fed_busy" && !passes_drain && self.drain.is_draining() {
                     DRAINING_MESSAGE
                 } else {
                     message.as_str()
@@ -3111,7 +3133,9 @@ impl<D: LocalDispatch> Forwarder<D> {
                 // either. It is answered `fed_busy` before any dispatch, the
                 // refusal the calling machine reads as "never ran", at the
                 // same step as the ledgered refusal above.
-                if self.drain.is_draining() {
+                if self.drain.is_draining()
+                    && !answers_presence(&call.module, surface_kind, &canonical.name)
+                {
                     break 'admission Err(AdmissionDecision::Refuse {
                         code: "fed_busy",
                         message: DRAINING_MESSAGE.to_string(),
@@ -3512,7 +3536,7 @@ impl<D: LocalDispatch> Forwarder<D> {
     async fn run_ledgered(
         task: DispatchTask<D>,
         execution_permit: ExecutionPermit,
-        ledgered_hold: LedgeredInFlight,
+        ledgered_hold: Option<LedgeredInFlight>,
         admitted_at: tokio::time::Instant,
         ledger_dispatch_max: Duration,
     ) {
@@ -6602,7 +6626,7 @@ mod tests {
         let drain = ServingDrain::new();
         assert!(phase.acquire(AdmissionSlot {
             permit: budget.try_acquire().unwrap(),
-            ledgered: drain.hold_ledgered(),
+            ledgered: Some(drain.hold_ledgered()),
         }));
         assert!(matches!(phase.commit(), Ok(PrecommitCommit::Owned)));
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -13227,6 +13251,70 @@ mod tests {
             "the refused mutating call must stay provably never executed"
         );
         assert_eq!(drain.ledgered_in_flight(), 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Serves the built-in presence calls, as the production peer dispatch does.
+    struct HeldPresenceAnswer(ControlledDispatch);
+
+    #[async_trait::async_trait]
+    impl LocalDispatch for HeldPresenceAnswer {
+        fn permits_call(&self, _: &str, _: CallSurfaceKind, _: &str) -> bool {
+            true
+        }
+
+        async fn call(
+            &self,
+            effect: &EffectRef,
+            module: &str,
+            surface: CallSurfaceKind,
+            body: Vec<u8>,
+            framed: bool,
+        ) -> DispatchOutcome {
+            self.0.call(effect, module, surface, body, framed).await
+        }
+
+        async fn cancel(&self, effect: &EffectRef) {
+            self.0.cancel(effect).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn draining_admits_presence_answers_without_counting_them() {
+        let profile = test_peer();
+        let peer = &profile.peers[0];
+        let dispatch = Arc::new(HeldPresenceAnswer(ControlledDispatch::new(
+            DispatchOutcome::Response {
+                body: b"{}".to_vec(),
+                binary: false,
+            },
+        )));
+        let (store, dir) = temp_store("drain-presence-answer");
+        let (fwd, mut rx, drain) = drained_ledger_forwarder(
+            Arc::clone(&dispatch),
+            Arc::clone(&store),
+            Duration::from_secs(30),
+        );
+        assert!(drain.begin_draining());
+        for (seq, method, mutating) in [
+            (1, crate::presence::ANSWER, false),
+            (2, crate::presence::ANSWER, true),
+            (3, crate::presence::REQUEST_STATUS, false),
+        ] {
+            let mut call = management_call(seq, "callosum", method);
+            call.mutating = Some(mutating);
+            call.deadline_ms = 30_000;
+            call.authority_snapshot.device_class = Some(crate::roster::DeviceClass::Phone);
+            fwd.on_call(peer, call).await;
+            dispatch.0.wait_call_entered().await;
+            assert_eq!(drain.ledgered_in_flight(), 0, "{method} holds the drain");
+            dispatch.0.release_call();
+            let reply = recv_frame(&mut rx, "the presence reply during a drain").await;
+            assert_eq!(
+                (reply.kind, reply.body.as_slice()),
+                ("response", &b"{}"[..])
+            );
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 

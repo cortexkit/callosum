@@ -54,6 +54,7 @@ impl Fixture {
                 Arc::new(FedStore::open(&descriptor).unwrap()),
                 PublicKey::from_hex(COMPUTER).unwrap(),
                 None,
+                ServingDrain::new(),
                 move |_| proof_check.load(Ordering::Acquire),
             ),
             proof,
@@ -1758,6 +1759,7 @@ async fn presence_hold_remembered_opt_in_survives_restart_but_not_approval_key_c
         Arc::clone(&g.f.registry.store),
         PublicKey::from_hex(COMPUTER).unwrap(),
         None,
+        ServingDrain::new(),
         move |_| proof.load(Ordering::Acquire),
     );
     let cancel = CancellationToken::new();
@@ -3457,6 +3459,31 @@ fn presence_rows(f: &Fixture) -> Vec<Option<String>> {
         .filter(|row| row.tool == "presence_request")
         .map(|row| row.outcome)
         .collect()
+}
+
+#[tokio::test]
+async fn presence_requests_during_a_drain_are_refused_without_an_alert() {
+    let mut g = AnyFixture::new();
+    let mut calls = AlertCalls::install(&mut g, WaitingReply::Sent, 8);
+    Arc::get_mut(&mut g.f.registry).unwrap().now_ms = || REVIEW_TEST_NOW;
+    // The phone opted in to everything and is away, so each shared request
+    // would be held and alerted for.
+    let options = watch_params(
+        &json!({"any_device": true, "reviews": true}),
+        REVIEW_TEST_CAP,
+    );
+    let watch = g.f.registry.watch_opts(g.f.phone, Some(1), options).await;
+    drop(watch.unwrap());
+    assert!(g.f.registry.drain.begin_draining());
+
+    let cancel = CancellationToken::new();
+    let shared = any_reply(g.start(171, cancel.clone())).await;
+    assert_eq!(shared.reply, unavailable("not_ready"));
+    let review = start_review(&g, review_request(172, None, None), cancel.clone());
+    assert_eq!(join_review(review).await["reason"], "not_ready");
+    let device = g.f.registry.request(g.f.req(173), cancel).await;
+    assert_eq!(device, unavailable("not_ready"));
+    calls.no_more().await;
 }
 
 #[tokio::test]

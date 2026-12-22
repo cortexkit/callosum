@@ -911,6 +911,7 @@ async fn desktop_approval_vouch_that_replaces_a_key_ends_the_apps_presence_watch
         Arc::clone(&rig.hub.store),
         rig.confirmer.public(),
         None,
+        crate::forwarder::ServingDrain::new(),
         |_| true,
     );
     rig.hub.install_presence(Arc::clone(&presence));

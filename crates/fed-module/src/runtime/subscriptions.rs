@@ -9,6 +9,7 @@ impl RendezvousRuntime {
             Arc::clone(&self.shared.store),
             self.shared.keypair.public(),
             Some(Arc::downgrade(&client)),
+            Arc::clone(self.shared.health.serving_drain()),
             move |peer| {
                 let admission = active_peers.upgrade().and_then(|peers| {
                     peers

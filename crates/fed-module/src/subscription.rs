@@ -574,6 +574,13 @@ pub(crate) trait WatchRoutes: Send + Sync + 'static {
     fn permits_presence_watch(&self) -> bool {
         false
     }
+
+    /// While a confirmation only this device can give is open, a future that
+    /// resolves once none is. `None` when none is open now.
+    fn device_requests_settled(&self) -> Option<BoxFuture<'static, ()>> {
+        None
+    }
+
     /// Open using the requested class, returning the class actually bound.
     /// Production routes derive it from their live bind identity instead of
     /// assuming the caller's earlier authority read is still current.
@@ -739,6 +746,13 @@ impl WatchRoutes for PeerWatchRoutes {
                 crate::presence::WATCH,
             )
     }
+
+    fn device_requests_settled(&self) -> Option<BoxFuture<'static, ()>> {
+        self.dispatch
+            .presence()?
+            .device_requests_settled(self.federated_peer?, self.pairing_counter?)
+    }
+
     async fn subscribe(
         &self,
         module: &str,
@@ -1259,6 +1273,7 @@ enum Entry {
     /// subscription with it right after `open`.
     Opening {
         ending: Option<&'static str>,
+        presence_watch: bool,
     },
     Open(Arc<ServedSubscription>),
     /// The module ended the subscription itself (`completed` or
@@ -1953,12 +1968,13 @@ impl SubscriptionRelay {
         let ending = {
             let mut entries = self.entries();
             match entries.remove(&id) {
-                Some(Entry::Opening { ending: None }) => {
+                Some(Entry::Opening { ending: None, .. }) => {
                     entries.insert(id, Entry::Open(Arc::clone(&served)));
                     None
                 }
                 Some(Entry::Opening {
                     ending: Some(reason),
+                    ..
                 }) => Some(reason),
                 _ => Some(END_UNSUBSCRIBED),
             }
@@ -2000,7 +2016,10 @@ impl SubscriptionRelay {
             let mut entries = self.entries();
             match entries.remove(&id) {
                 Some(Entry::Pending { module, op, .. }) => Action::Cancel { module, op },
-                Some(Entry::Opening { ending }) => {
+                Some(Entry::Opening {
+                    ending,
+                    presence_watch,
+                }) => {
                     // `open` is already on its way; the opening task ends the
                     // subscription right after it, with the first reason that
                     // arrived.
@@ -2008,6 +2027,7 @@ impl SubscriptionRelay {
                         id,
                         Entry::Opening {
                             ending: ending.or(Some(END_UNSUBSCRIBED)),
+                            presence_watch,
                         },
                     );
                     Action::Nothing
@@ -2289,11 +2309,32 @@ impl SubscriptionRelay {
     /// A subscription still being opened ends right after its `open`; one the
     /// module has not accepted yet is refused.
     pub(crate) async fn end_all(&self, reason: &'static str) {
+        self.end_session_subscriptions(reason, false).await;
+    }
+
+    /// End the session's subscriptions for the daemon's drain notice. An
+    /// admitted change can be waiting for this device's own confirmation, and
+    /// the drain waits for that change. Until every such confirmation is
+    /// settled, which the returned future reports, the device's presence
+    /// watch stays open. `None` when nothing is awaited and all have ended.
+    async fn end_for_drain(&self) -> Option<BoxFuture<'static, ()>> {
+        let settled = self.routes.device_requests_settled();
+        self.end_session_subscriptions(END_DRAINING, settled.is_some())
+            .await;
+        settled
+    }
+
+    async fn end_session_subscriptions(&self, reason: &'static str, keep_presence: bool) {
         let mut open: Vec<Arc<ServedSubscription>> = {
             let mut entries = self.entries();
             self.closing.store(true, Ordering::Release);
             let mut open = Vec::new();
             entries.retain(|_, entry| match entry {
+                Entry::Open(served)
+                    if keep_presence && is_presence_watch(&served.module, &served.op) =>
+                {
+                    true
+                }
                 // Taken out now, so this end is the first trigger for each.
                 Entry::Open(served) => {
                     open.push(Arc::clone(served));
@@ -2305,8 +2346,13 @@ impl SubscriptionRelay {
                     Self::override_drain(served, reason);
                     false
                 }
-                Entry::Opening { ending } => {
-                    ending.get_or_insert(reason);
+                Entry::Opening {
+                    ending,
+                    presence_watch,
+                } => {
+                    if !(keep_presence && *presence_watch) {
+                        ending.get_or_insert(reason);
+                    }
                     true
                 }
                 Entry::Pending { .. } => reason != END_SESSION_CLOSED,
@@ -2614,11 +2660,14 @@ impl SubscriptionRelay {
             return None;
         }
         let entry = entries.get_mut(&id)?;
-        if !matches!(entry, Entry::Pending { .. }) {
+        let Entry::Pending { module, op, .. } = &*entry else {
             return None;
-        }
-        let Entry::Pending { slot, .. } = std::mem::replace(entry, Entry::Opening { ending: None })
-        else {
+        };
+        let opening = Entry::Opening {
+            ending: None,
+            presence_watch: is_presence_watch(module, op),
+        };
+        let Entry::Pending { slot, .. } = std::mem::replace(entry, opening) else {
             unreachable!("pending entry was checked while locked");
         };
         Some(slot)
@@ -2809,6 +2858,9 @@ async fn watch_authority(
     shutdown: CancellationToken,
 ) {
     let mut catalog_open = true;
+    // Set once the drain notice has been applied, while a presence watch
+    // stays open for a confirmation the drain is waiting for.
+    let mut settled: Option<BoxFuture<'static, ()>> = None;
     loop {
         // Registered before the recheck, so a change during it is not missed.
         let changed = authority.changed();
@@ -2816,9 +2868,11 @@ async fn watch_authority(
             let Some(relay) = relay.upgrade() else {
                 return;
             };
-            if drain.is_draining() {
-                relay.end_all(END_DRAINING).await;
-                return;
+            if settled.is_none() && drain.is_draining() {
+                settled = relay.end_for_drain().await;
+                if settled.is_none() {
+                    return;
+                }
             }
             relay.reevaluate().await;
         }
@@ -2830,7 +2884,15 @@ async fn watch_authority(
                     catalog_open = false;
                 }
             }
-            () = drain.draining() => {}
+            () = drain.draining(), if settled.is_none() => {}
+            () = async { settled.as_mut().expect("checked by the guard").await },
+                if settled.is_some() =>
+            {
+                if let Some(relay) = relay.upgrade() {
+                    relay.end_all(END_DRAINING).await;
+                }
+                return;
+            }
         }
     }
 }

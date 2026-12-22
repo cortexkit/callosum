@@ -845,6 +845,7 @@ async fn a_replacement_is_answered_before_its_notice_posts() {
         Arc::clone(&fixture.store),
         PublicKey::from_hex(COMPUTER_HEX).unwrap(),
         None,
+        crate::forwarder::ServingDrain::new(),
         |_| true,
     );
     let (posted, mut notices) = tokio::sync::mpsc::unbounded_channel();
