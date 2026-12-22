@@ -2270,7 +2270,7 @@ async fn presence_any_late_join_disconnect_and_key_removal_are_not_answers() {
     let on_app = any_notice(&mut task, &mut *app).await;
     assert_eq!(on_app["request_id"], on_phone["request_id"]);
     drop(app);
-    assert_eq!(g.answer_app(unsigned(&on_app)).await["code"], UNKNOWN);
+    assert!(!task.is_finished(), "a closed watch is not an answer");
     let mut app = g.watch(g.app, true).await;
     assert_eq!(any_notice(&mut task, &mut *app).await, on_app);
     assert_eq!(g.f.registry.remove_key(g.app, 2).await.unwrap(), Some(true));
@@ -3193,4 +3193,114 @@ async fn presence_store_stall_during_an_answer_leaves_the_state_free() {
         DispatchOutcome::Response { .. }
     ));
     assert_any_reply(any_reply(task).await, PresenceOutcome::Verified, g.f.phone);
+}
+
+/// Submit `params`, close `watch` while the answer still waits to be checked,
+/// and return the reply.
+async fn answer_then_close(g: &AnyFixture, params: Value, watch: Box<dyn ModuleWatch>) -> Value {
+    use std::{future::Future, task::Poll};
+
+    let gate = g.f.registry.key_gate.lock().await;
+    let mut answer = std::pin::pin!(g.f.answer(params));
+    std::future::poll_fn(|cx| {
+        assert!(answer.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    drop(watch);
+    drop(gate);
+    tokio::time::timeout(WAIT, answer).await.unwrap()
+}
+
+#[tokio::test]
+async fn presence_any_answer_sent_before_the_watch_closes_still_counts() {
+    let g = AnyFixture::new();
+    for (id, decision, outcome) in [
+        (111, Answer::Approve, PresenceOutcome::Verified),
+        (112, Answer::Decline, PresenceOutcome::Declined),
+    ] {
+        let mut watch = g.watch(g.f.phone, true).await;
+        let mut task = g.start(id, CancellationToken::new());
+        let shown = any_notice(&mut task, &mut *watch).await;
+        let params = match decision {
+            Answer::Approve => signed(&shown, decision, &g.f.key),
+            Answer::Decline => unsigned(&shown),
+        };
+        assert_eq!(answer_then_close(&g, params, watch).await, json!({}));
+        assert_any_reply(any_reply(task).await, outcome, g.f.phone);
+    }
+
+    // Another request started after the watch closed must not lose the answer.
+    let mut watch = g.watch(g.f.phone, true).await;
+    let mut task = g.start(113, CancellationToken::new());
+    let shown = any_notice(&mut task, &mut *watch).await;
+    drop(watch);
+    let cancel = CancellationToken::new();
+    let later = g.start(114, cancel.clone());
+    wait_for_hold(&g, 114, &later).await;
+    let approval = signed(&shown, Answer::Approve, &g.f.key);
+    assert_eq!(g.f.answer(approval).await, json!({}));
+    assert_any_reply(any_reply(task).await, PresenceOutcome::Verified, g.f.phone);
+    cancel.cancel();
+    any_reply(later).await;
+}
+
+#[tokio::test]
+async fn presence_review_answer_sent_before_the_watch_closes_still_counts() {
+    let mut g = AnyFixture::new();
+    Arc::get_mut(&mut g.f.registry).unwrap().now_ms = || REVIEW_TEST_NOW;
+    let mut watch = review_watch(&g, g.f.phone, REVIEW_TEST_CAP).await;
+    let task = start_review(
+        &g,
+        review_request(115, None, None),
+        CancellationToken::new(),
+    );
+    let shown = notice(&mut *watch).await;
+    let approval = signed(&shown, Answer::Approve, &g.f.key);
+    assert_eq!(answer_then_close(&g, approval, watch).await, json!({}));
+    let settled = join_review(task).await;
+    assert_eq!(settled["outcome"], "verified");
+    assert_eq!(settled["device"], g.f.phone.fingerprint());
+
+    // A device that opted out of reviews since is refused.
+    let mut watch = review_watch(&g, g.f.phone, REVIEW_TEST_CAP).await;
+    let cancel = CancellationToken::new();
+    let task = start_review(&g, review_request(116, None, None), cancel.clone());
+    let shown = notice(&mut *watch).await;
+    drop(watch);
+    drop(g.watch(g.f.phone, true).await);
+    let approval = signed(&shown, Answer::Approve, &g.f.key);
+    assert_eq!(g.f.answer(approval).await["code"], UNKNOWN);
+    cancel.cancel();
+    assert_eq!(join_review(task).await["reason"], "withdrawn");
+}
+
+#[tokio::test]
+async fn presence_any_refuses_a_device_that_never_saw_the_request_or_opted_out() {
+    let g = AnyFixture::new();
+    g.vouch_p256();
+    drop(g.watch(g.app, true).await);
+    let mut watch = g.watch(g.f.phone, true).await;
+    let cancel = CancellationToken::new();
+    let mut task = g.start(117, cancel.clone());
+    let on_phone = any_notice(&mut task, &mut *watch).await;
+
+    // The desktop may join this request, but no notice has reached it yet.
+    let mut on_app = on_phone.clone();
+    on_app["device_fingerprint"] = g.app.fingerprint().into();
+    on_app["pairing_id"] = format!("{INCARNATION}:2").into();
+    for params in [
+        signed(&on_app, Answer::Approve, &g.app_key),
+        unsigned(&on_app),
+    ] {
+        assert_eq!(g.answer_app(params).await["code"], UNKNOWN);
+    }
+
+    drop(watch);
+    drop(g.watch(g.f.phone, false).await);
+    let approval = signed(&on_phone, Answer::Approve, &g.f.key);
+    assert_eq!(g.f.answer(approval).await["code"], UNKNOWN);
+    assert!(!task.is_finished());
+    cancel.cancel();
+    assert_eq!(any_reply(task).await.reply, unavailable("withdrawn"));
 }

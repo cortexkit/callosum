@@ -424,6 +424,8 @@ struct Recipient {
     // Keep devices that saw the notice for audit and late-answer refusals,
     // even if their watch closes or their key is removed before settlement.
     reached: bool,
+    // A reached device that may still answer. Closing its watch does not clear
+    // this flag, because the answer can arrive just after; losing the key does.
     active: bool,
 }
 
@@ -660,14 +662,6 @@ impl State {
             .any(|watch| !watch.sender.is_closed() && watch.fits_review(owner, bytes.len()))
     }
 
-    fn review_seen(&self, owner: &CurrentPhone, request_id: &str) -> bool {
-        self.watches.iter().any(|watch| {
-            watch.owner == *owner
-                && !watch.sender.is_closed()
-                && watch.seen_reviews.contains(request_id)
-        })
-    }
-
     fn send_review(&mut self, owner: &CurrentPhone, request_id: &str, bytes: &[u8]) -> bool {
         let mut sent = false;
         self.watches.retain_mut(|watch| {
@@ -708,17 +702,6 @@ impl State {
 
     fn forget_closed_watches(&mut self) {
         self.watches.retain(|watch| !watch.sender.is_closed());
-        for (request_id, pending) in &mut self.pending {
-            if let Recipients::AnyDevice(devices) = &mut pending.recipients {
-                for device in devices {
-                    device.active &= self.watches.iter().any(|watch| {
-                        watch.receives(&device.binding.owner, pending.request.purpose())
-                            && (!matches!(pending.request.purpose(), Purpose::Review(_))
-                                || watch.seen_reviews.contains(request_id))
-                    });
-                }
-            }
-        }
     }
 
     fn pending_for_peer(&self, peer: PublicKey) -> usize {
@@ -1669,13 +1652,15 @@ impl PresenceRegistry {
             .filter(|pending| match &pending.recipients {
                 Recipients::Device(owner) => owner == phone,
                 Recipients::AnyDevice(devices) => {
-                    let is_review = matches!(pending.request.purpose(), Purpose::Review(_));
-                    (if is_review {
-                        state.review_seen(phone, id)
-                    } else {
-                        state.watched(phone, Purpose::AnyDevice)
-                    }) && device.candidate.as_ref().is_some_and(|candidate| {
-                        (is_review || candidate.opted_in)
+                    // The device was sent this request and has not lost its
+                    // key or opted out since. Its watch may be closed: the
+                    // signed statement proves who answers which request.
+                    device.candidate.as_ref().is_some_and(|candidate| {
+                        let opted_in = match pending.request.purpose() {
+                            Purpose::Review(_) => candidate.review_cap.is_some(),
+                            _ => candidate.opted_in,
+                        };
+                        opted_in
                             && devices.iter().any(|d| {
                                 d.active
                                     && d.binding.owner == *phone
@@ -1705,14 +1690,6 @@ impl PresenceRegistry {
         if let Some(end) = pending.due() {
             state.finish(id, end, None);
             return Err(Refusal::ended(end));
-        }
-        let still_watched = match pending.request.purpose() {
-            Purpose::AnyDevice => state.watched(phone, Purpose::AnyDevice),
-            Purpose::Review(ReviewScope::Any) => state.review_seen(phone, id),
-            _ => true,
-        };
-        if !still_watched {
-            return Err(Refusal::Unknown);
         }
         state.finish(id, End::Answered(answer), Some(phone.clone()));
         Ok(())

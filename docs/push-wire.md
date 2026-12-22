@@ -3045,6 +3045,11 @@ participant; expiry sends `expired`. Removing a pairing's approval key withdraws
 that pairing's notice but does not settle the request on the other devices.
 A lost watch, closing a prompt, cancelling an OS prompt, or failing to unlock
 is not an answer.
+An answer does not need an open watch. It counts if the device was sent the
+request, even if its watch has closed since, as long as its pairing, key and
+opt-in are unchanged. A device that was never sent the request, opted out,
+lost its key or replaced it gets `fed_presence_unknown`. The same holds for an
+answer to a full review.
 Clients close the prompt permanently for `fed_presence_already_answered`,
 `fed_presence_expired`, and `fed_presence_unknown`. A `fed_presence_bad_statement`
 rejects only that answer. While the request is still open, the device may
