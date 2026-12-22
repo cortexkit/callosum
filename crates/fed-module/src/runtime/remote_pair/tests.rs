@@ -1854,6 +1854,42 @@ async fn remote_pair_live_and_status_grants_include_stored_machine_id() {
     }
 }
 
+#[tokio::test]
+async fn remote_pair_android_proof_is_granted_without_the_release_build_mark() {
+    let rig = Rig::new();
+    timeout(WAIT, async {
+        let mut link = rig.control().await;
+        let mut device = rig.opened(&mut link).await;
+        rig.confirm(&mut link, &mut device).await;
+        let proof = fed_core::frame::encode_frame(
+            br#"{"type":"pairing_attestation","format":"android-key-attestation","chain":["MIIB","MIIC"]}"#,
+            &[],
+        )
+        .unwrap();
+        device
+            .noise
+            .send_all(&mut device.client, &proof)
+            .await
+            .unwrap();
+        device.send(Frame::Match(true)).await;
+        assert!(matches!(
+            device.next().await,
+            Frame::Result(wire::Outcome::Granted { .. })
+        ));
+    })
+    .await
+    .unwrap();
+    let marks: (Option<Vec<u8>>, Option<String>) = rig
+        .db()
+        .query_row(
+            "SELECT attest_public_key, build_class FROM roster WHERE peer_pubkey_hex = ?1",
+            [rig.device.public().to_hex()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(marks, (None, None));
+}
+
 async fn ordinary_dial_after_app_grant(recover_status: bool) {
     use crate::runtime::{build_runtimes_with_control, run_listener, Shared};
     use fed_core::profile::Profile;

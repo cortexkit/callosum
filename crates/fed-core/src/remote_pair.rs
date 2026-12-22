@@ -637,9 +637,10 @@ fn read_header(header: &[u8], limit: usize) -> Result<Map<String, Value>, FrameE
     }
 }
 
-/// An identifiable proof with invalid base64 is not a malformed frame. The
-/// receiver consumes the proof slot, and the pairing is granted without a
-/// release-build mark.
+/// A frame that is a proof but can't earn the release-build mark is not a
+/// malformed frame. That is an App Attest proof with invalid base64, and any
+/// Android proof, because this decoder has no check for one. The receiver
+/// consumes the proof slot, and the pairing is granted without the mark.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReceivedFrame {
     Frame(Frame),
@@ -952,6 +953,18 @@ fn hex_field<const N: usize>(
 }
 
 fn decode_attestation(members: &Map<String, Value>) -> Result<ReceivedFrame, FrameError> {
+    // A proof without `format` is App Attest.
+    if members.contains_key("format") {
+        exact(members, &["type", "format", "chain"])?;
+        if text(members, "format")? != crate::pairing::ANDROID_PROOF_FORMAT
+            || !members["chain"]
+                .as_array()
+                .is_some_and(|chain| chain.iter().all(Value::is_string))
+        {
+            return Err(FrameError::BadField);
+        }
+        return Ok(ReceivedFrame::InvalidAttestation);
+    }
     exact(members, &["type", "key_id", "attestation"])?;
     let key_id = text(members, "key_id")?;
     let proof = text(members, "attestation")?;

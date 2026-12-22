@@ -22,6 +22,9 @@ use std::sync::LazyLock;
 use crate::identity::PublicKey;
 
 pub const PAIRING_PATTERN: &str = "Noise_IKpsk1_25519_ChaChaPoly_BLAKE2s";
+/// The `format` member of an Android Key Attestation proof, at pairing and in a
+/// session. A proof without that member is App Attest.
+pub const ANDROID_PROOF_FORMAT: &str = "android-key-attestation";
 const PLAIN_PATTERN: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
 const PROLOGUE: &[u8] = b"subc-fed/1";
 const PSK_LABEL: &[u8] = b"ck-fed-pair-v1";
