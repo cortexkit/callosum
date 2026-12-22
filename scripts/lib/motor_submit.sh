@@ -84,7 +84,10 @@ exit "$status"' "$sibling" "$run" "$name" "$name"
         # --secret-file must name a new file, and a refused attempt's secret
         # belongs to no job, so each attempt starts without one.
         rm -f "$logs/secret"
-        ck motor run --vcpus "$vcpus" --timeout "$timeout" --secret-file "$logs/secret" \
+        # A refused job starts again at the end of the line, and a busy server
+        # can need more than the default 30 minutes, so wait up to 4 hours.
+        ck motor run --vcpus "$vcpus" --timeout "$timeout" --queue-wait 14400 \
+            --secret-file "$logs/secret" \
             --sibling "$sibling" -- "$command" 2>&1 | tee "$logs/run.log"
         return "${PIPESTATUS[0]}"
     }

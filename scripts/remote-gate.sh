@@ -77,7 +77,7 @@ gate_run_once() {
     local command
     printf -v command 'CALLOSUM_IN_JOB=1 GIT_OPTIONAL_LOCKS=0 SUBCONSCIOUS_ROOT=%q CALLOSUM_SUBC_TARGET_DIR="$PWD/target/subc" scripts/local-gates.sh --e2e' "$sibling"
     {
-        ck motor run --vcpus 16 --timeout 5400 --secret-file "$tmp/secret" --cwd "$gate" \
+        ck motor run --vcpus 16 --timeout 5400 --queue-wait 14400 --secret-file "$tmp/secret" --cwd "$gate" \
             --sibling "$sibling" \
             -- "$command" \
             2>&1 1>&3 3>&- | tee "$tmp/stderr" >&2 3>&-
