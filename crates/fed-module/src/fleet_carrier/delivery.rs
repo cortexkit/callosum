@@ -598,7 +598,7 @@ impl SettingsLane {
             return None;
         }
         self.busy = true;
-        Some(SettingsAttempt::new(sweep))
+        Some(SettingsAttempt::after(self.last.as_ref(), sweep))
     }
 
     fn finish(&mut self, mut attempt: SettingsAttempt, result: Result<(), DeliveryError>) {

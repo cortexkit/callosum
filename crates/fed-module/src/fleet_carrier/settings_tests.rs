@@ -24,6 +24,9 @@ pub(super) struct Daemon {
     error: Mutex<Option<ConfigFleetDeliverError>>,
     omit: BTreeSet<String>,
     before_reply: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    slow: Mutex<Option<Duration>>,
+    /// Requests received while slow.
+    late: std::sync::atomic::AtomicUsize,
     held: Mutex<Option<(String, bool)>>,
 }
 
@@ -38,6 +41,8 @@ impl Daemon {
             error: Mutex::default(),
             omit: BTreeSet::new(),
             before_reply: Mutex::default(),
+            slow: Mutex::default(),
+            late: 0.into(),
             held: Mutex::default(),
         }
     }
@@ -75,6 +80,11 @@ impl SettingsDaemon for Daemon {
         &self,
         request: FleetDeliverRequest,
     ) -> Result<FleetDeliverResponse, ConfigFleetDeliverError> {
+        let slow = *self.slow.lock().unwrap();
+        if let Some(delay) = slow {
+            self.late.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(delay).await;
+        }
         let (state, reason) = self.verdict.lock().unwrap().clone();
         let results = request
             .records
@@ -356,7 +366,7 @@ async fn fleet_carrier_settings_detaches_large_verified_payload_only() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn fleet_carrier_settings_only_retries_busy_or_new_keys_in_the_current_cut() {
+async fn fleet_carrier_settings_retry_after_any_outcome_but_a_lost_connection() {
     use super::super::settings::SettingsAttempt;
     use subc_protocol::ErrorBody;
 
@@ -381,6 +391,8 @@ async fn fleet_carrier_settings_only_retries_busy_or_new_keys_in_the_current_cut
     new_keys.devices[0].registered_at_ms += 1;
     let mut new_heads = scan();
     new_heads.heads.clear();
+    // Each outcome, whether it is retried on a timer, and whether a changed
+    // setting or device key delivers again.
     let errors = [
         (
             ConfigFleetDeliverError::Refused(ErrorBody::new("config_busy", "busy")),
@@ -394,10 +406,10 @@ async fn fleet_carrier_settings_only_retries_busy_or_new_keys_in_the_current_cut
         (ConfigFleetDeliverError::ConnectionLost, (false, false)),
         (
             ConfigFleetDeliverError::Protocol("unknown variant `future_state`".into()),
-            (false, false),
+            (true, true),
         ),
     ];
-    for (error, (timer_retry, key_retry)) in errors {
+    for (error, (timer_retry, change_retry)) in errors {
         *daemon.error.lock().unwrap() = Some(error);
         let settings = scan();
         let mut attempt = SettingsAttempt::new(&settings);
@@ -405,11 +417,11 @@ async fn fleet_carrier_settings_only_retries_busy_or_new_keys_in_the_current_cut
         assert!(result.is_err());
         attempt.finished(&result, Duration::from_secs(600));
         assert!(!attempt.due(&unchanged));
-        assert!(!attempt.due(&new_heads));
+        assert_eq!(attempt.due(&new_heads), change_retry);
+        assert_eq!(attempt.due(&new_keys), change_retry);
         assert_eq!(attempt.deadline().is_some(), timer_retry);
         tokio::time::advance(Duration::from_secs(600)).await;
         assert_eq!(attempt.due(&unchanged), timer_retry);
-        assert_eq!(attempt.due(&new_keys), key_retry);
         assert!(carrier.store.fleet_publications(FLEET).unwrap().is_empty());
         assert!(carrier
             .store
@@ -684,4 +696,45 @@ async fn fleet_carrier_settings_failed_hub_read_is_not_an_empty_fleet() {
         *daemon.held.lock().unwrap(),
         Some(("old-fleet".into(), true))
     );
+}
+
+/// One slow answer from the daemon must not end settings delivery until the
+/// next cut, which can be days away.
+#[tokio::test(start_paused = true)]
+async fn fleet_carrier_settings_resume_after_a_reply_that_came_too_late() {
+    let daemon = Arc::new(Daemon::new(&[FLEET_DELIVER_OP]));
+    let (fixture, device) = fixture(daemon.clone());
+    let (first, first_lookup) = setting(&device, 1, 1);
+    write_setting(&fixture, first, None);
+    *daemon.slow.lock().unwrap() = Some(CALL_TIMEOUT + Duration::from_secs(1));
+    let carrier = fixture.carrier.clone();
+    let task = tokio::spawn(async move { carrier.drive_records().await });
+    let answered = |lookup: &Lookup| {
+        fixture
+            .carrier
+            .store
+            .fleet_answer(FLEET, &lookup.id, &lookup.digest)
+            .unwrap()
+            .is_some()
+    };
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    let attempts = daemon.late.load(Ordering::SeqCst);
+    assert!(
+        (3..=6).contains(&attempts),
+        "a late reply is retried with a growing wait, not {attempts} times"
+    );
+    assert!(!answered(&first_lookup));
+
+    // A setting changed while the daemon was slow goes out at once.
+    *daemon.slow.lock().unwrap() = None;
+    let (second, second_lookup) = setting(&device, 2, 2);
+    write_setting(&fixture, second, None);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !(answered(&first_lookup) && answered(&second_lookup)) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("both settings are delivered");
+    task.abort();
 }
