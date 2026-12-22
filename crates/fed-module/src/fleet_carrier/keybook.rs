@@ -60,6 +60,8 @@ type KeyMismatch = ([u8; 32], [u8; 32]);
 pub(super) struct ComputerHistory {
     paired: BTreeMap<PairingBinding, BTreeSet<[u8; 32]>>,
     own: BTreeSet<[u8; 32]>,
+    /// This computer's latest known key, kept while the vault is away.
+    own_current: Option<[u8; 32]>,
     mismatches: BTreeMap<PairingBinding, KeyMismatch>,
 }
 
@@ -158,9 +160,22 @@ impl ComputerHistory {
         self.mismatches = mismatches;
         if let Some(key) = own {
             self.own.insert(key);
+            self.own_current = Some(key);
         }
-        if !self.own.is_empty() {
-            book.computers.insert(machine.to_owned(), self.own.clone());
+        if let Some(current) = self.own_current {
+            let mut keys = self.own.clone();
+            // The hub's history covers rotations before this process started,
+            // so this computer's older revokes still verify. As for paired
+            // computers, it counts only if the row names the key we know.
+            let member = book
+                .membership
+                .as_ref()
+                .and_then(|view| view.members.get(machine))
+                .filter(|row| !row.removed && row.key.current.is_some_and(|key| key.0 == current));
+            if let Some(member) = member {
+                keys.extend(member.key.history.iter().map(|old| old.key.0));
+            }
+            book.computers.insert(machine.to_owned(), keys);
         }
         book
     }

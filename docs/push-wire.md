@@ -3522,7 +3522,9 @@ wrapper.
   computers' announced fleet-record keys and this computer's own vault-backed
   announcement, when available. The process also keeps earlier versions it
   has seen for this computer and for each peer's unchanged pairing and machine
-  id. `callosum.fleet_keybook_watch {}`
+  id. While `hub.members` names the same current key for a computer as its own
+  announcement does, this one included, the earlier keys in that row count too,
+  so records signed before a rotation still verify after a restart. `callosum.fleet_keybook_watch {}`
   sends the same bare object initially and again whenever the book changes.
   The vault keeps its own key book.
 - `callosum.fleet_result_report {record_id, record_digest, seq, state, reason?, superseded_by?}`
