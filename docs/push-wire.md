@@ -1660,16 +1660,18 @@ The fixed automatic set for `entorhinal/hub-move` is just the read-only
 `hub.move_status`. These reads let a paired computer check hub move progress.
 The fixed automatic set for `prefrontal/alfonso-coordination` is the read-only
 `fleet.board_item`, `fleet.waits_on` and `fleet.workspace_read`. They let the
-agents (Alfonsos) that prefrontal runs on a paired computer read board items,
-waits and workspace information here, to coordinate work without changing it.
+Fonsos (long-lived agents) that prefrontal runs on a paired computer read board
+items, waits and workspace information here, to coordinate work without changing
+it.
 See [fleet-share relay samples](../test-vectors/fleet-share-relay-v1/README.md)
 for the caller stamp, relayed bodies, refusals and catalog filtering.
 The fixed automatic set for `astrocyte/spending-figures` is just the read-only
 `spend.share.read`. It lets Spending Tracker Analytics include figures from
 other paired computers.
 The switches appear with their modules' `peer-sharing/v1` labels. An undeclared
-switch is not listed. The Alfonso coordination and spending figures approvals
-stay dormant without an error until their modules publish the declarations.
+switch is not listed. The `prefrontal/alfonso-coordination` and
+`astrocyte/spending-figures` approvals stay dormant without an error until their
+modules publish the declarations.
 Operations in the fixed set become effective when declared and stop when removed;
 undeclared operations are neither advertised nor callable through these shares.
 

@@ -281,6 +281,10 @@ impl WatchSession {
 /// A stream of exact notice bodies from a single session. A normal peer end
 /// finishes the stream; an abnormal end or session loss yields one error item.
 /// Dropping an unfinished watch requests unsubscribe without waiting for the peer.
+/// That request is sent in the background, so a watch opened right after the drop
+/// can reach the peer first, while the old one still counts against its limit. To
+/// replace a watch, await [`Watch::unsubscribe`] on the old one before opening the
+/// new one.
 pub struct Watch {
     session: Arc<WatchSession>,
     runtime: Handle,
