@@ -349,7 +349,9 @@ async fn confirm_review(
     route: &RouteHandle,
     review: OperatorReview,
 ) -> ReviewAnswer {
-    // Keep the daemon's enrollment route policy by not declaring a manifest operation.
+    // No operation name: the daemon then applies the rules it has for pairing.
+    // It always asks the person, and at the Locked safety level it refuses a
+    // request that didn't come from the Alfonso app.
     match handle.confirm_operator_review(review, route, None).await {
         Ok(_) => ReviewAnswer::Approved,
         Err(OperatorReviewError::Refused { code, .. }) => {
