@@ -1703,6 +1703,20 @@ So the contract binds both directions, and the second half carries the weight:
   behind carrier NAT has no dialable endpoint to offer and is not expected to
   acquire one.
 
+**A dial-only device's key starts with `00`.** Only the lower key may open a
+relay (§6.5), and a dial-only device doesn't accept a relay for an ordinary
+session. With the higher key it could never use one, and away from the home
+network it could reach only a computer that is open to the internet. So:
+
+- A phone or desktop app that creates its X25519 key MUST repeat until byte 0 of
+  the 32-byte public key is `00`. The comparison of §6.5 is over those raw bytes,
+  from byte 0 on. It takes 256 tries on average.
+- A computer MUST NOT take a key whose byte 0 is `00`, neither its first key nor a
+  replacement.
+- A reader MUST NOT refuse a device because of its key's first byte: older
+  devices have others. A computer that pairs a phone or app with the higher key
+  logs it, because that device will have no relay.
+
 **Consumers use `fed-serve` in `capabilities` (§5.2) to identify devices
 advertising acceptance of paired fed-wire dials, and MUST NOT infer that from
 `platform` or `name`.** Candidate presence describes available routes, not an
@@ -2283,3 +2297,4 @@ escapes.
 | r3, later amendments | Added, without a revision bump: the pairing-window lifecycle (§6.2); the boundary between the signaling initiator and dial permission (§6.5); the `epoch_push` payload (§6.4.1), which always carried `server_seq` although an earlier text said it did not; the list of frame kinds that consume `server_seq` and the 2^53 − 1 bound on `seq` and `server_seq` (§4); the optional `push_seal_pubkey_hex` and `capabilities` members of the enroll context (§2.3); the retirement of the placeholder `server_seq` in the enrollment reply (§4); the note on `connection_attempt_id` (§10); dial-only devices (§5.6) and the serving contract (§6.5.2); unknown-field tolerance in signed payloads except rows and tombstones (§1.2) and the strict whitespace and `__proto__` rules (§1.2); the end of observed public candidates (§5.6); the routed-private and tailnet extensions (§6.5.1); device-token renewal (§3.3); relay redemption and hello preparation off the serve path (§6.6); registry `capabilities`, `fed-serve` and the capabilities update route (§3.5, §5.2); acks for refused tombstones (§5.4); and device approval with its control notices (§3.6, §5.7). |
 | r4 | Added the account-signed `hub_descriptor` that ck-bus reads (§6.4.2). |
 | r5 | Added account deletion: its two control notices and receipt behind the `account-deletion-v1` capability (§5.8), the `account_deleted` refusal on the control upgrade and renewal with the client's account-deleted state (§3.3), and close `4011` (§9). |
+| r6 | A dial-only device creates its X25519 key with byte 0 `00`, and a computer never does, so that a phone or app is always the side that may open a relay (§6.5.2). No message changed. |
