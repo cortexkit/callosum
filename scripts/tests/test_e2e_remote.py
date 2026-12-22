@@ -14,7 +14,7 @@ class RemoteE2ETest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.base = Path(self.tmp.name)
+        self.base = Path(self.tmp.name).resolve()
         self.root = self.base / "family with spaces" / "callosum"
         self.sibling = self.root.parent / "subconscious"
         self.sibling.mkdir(parents=True)
