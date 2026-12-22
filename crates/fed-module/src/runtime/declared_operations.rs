@@ -9,6 +9,8 @@ use subc_client_rs::HandlerOutcome;
 pub(crate) const OWN_READ: &str = "callosum.own_declared_operations_read";
 pub(crate) const OWN_WATCH: &str = "callosum.own_declared_operations_watch";
 
+/// Whether a call names one of the operations in which a device reads about
+/// itself: its declared operations, or its proof of the genuine app.
 pub(crate) fn is_own_declared_operation_call(
     module: &str,
     surface: CallSurfaceKind,
@@ -16,26 +18,44 @@ pub(crate) fn is_own_declared_operation_call(
 ) -> bool {
     module == "callosum"
         && surface == CallSurfaceKind::Management
-        && matches!(name, OWN_READ | OWN_WATCH)
+        && matches!(name, OWN_READ | OWN_WATCH | own_proof::READ)
 }
 
-pub(crate) fn class_admits_read(class: Option<DeviceClass>) -> bool {
-    matches!(class, Some(DeviceClass::Phone | DeviceClass::Sim))
+pub(crate) fn class_admits_own_call(class: Option<DeviceClass>, name: &str) -> bool {
+    match class {
+        Some(DeviceClass::Phone) => true,
+        // A simulator's proof never counts, so there is nothing to read.
+        Some(DeviceClass::Sim) => name != own_proof::READ,
+        _ => false,
+    }
 }
 
 pub(crate) fn identity_admits_own_call(identity: &subc_protocol::BindIdentity, name: &str) -> bool {
-    name == OWN_READ
-        && (identity.harness.starts_with("fed-phone:") || identity.harness.starts_with("fed-sim:"))
+    match name {
+        OWN_READ => {
+            identity.harness.starts_with("fed-phone:") || identity.harness.starts_with("fed-sim:")
+        }
+        own_proof::READ => identity.harness.starts_with("fed-phone:"),
+        _ => false,
+    }
 }
 
 pub(crate) fn empty_params(params: &Value) -> bool {
     params.as_object().is_some_and(serde_json::Map::is_empty)
 }
 
-pub(super) fn add_to_snapshot(snapshot: &mut Value, version: &str, supports_watches: bool) {
+pub(super) fn add_to_snapshot(
+    snapshot: &mut Value,
+    version: &str,
+    class: Option<DeviceClass>,
+    supports_watches: bool,
+) {
     let mut operations = vec![json!({"name": OWN_READ, "kind": "query"})];
     if supports_watches {
         operations.push(json!({"name": OWN_WATCH, "kind": "query", "delivery": "watch"}));
+    }
+    if class_admits_own_call(class, own_proof::READ) {
+        operations.push(json!({"name": own_proof::READ, "kind": "query"}));
     }
     crate::consent_key::add_management_operations(snapshot, version, operations);
 }
@@ -116,10 +136,10 @@ pub(crate) struct DeclarationFence {
 
 pub(super) fn eligible_audience(
     class: Option<DeviceClass>,
-    release_phone: bool,
+    level: ProofLevel,
 ) -> Option<PhoneAudience> {
     match class {
-        Some(DeviceClass::Phone) if release_phone => Some(PhoneAudience::Phone),
+        Some(DeviceClass::Phone) if level.offers_declared_actions() => Some(PhoneAudience::Phone),
         Some(DeviceClass::App) => Some(PhoneAudience::App),
         _ => None,
     }
@@ -138,19 +158,21 @@ impl DeclarationFence {
         }
     }
 
-    pub(super) fn permits_peer(&self, class: Option<DeviceClass>, release_phone: bool) -> bool {
-        eligible_audience(class, release_phone) == Some(self.audience)
+    pub(super) fn permits_peer(&self, class: Option<DeviceClass>, level: ProofLevel) -> bool {
+        eligible_audience(class, level) == Some(self.audience)
     }
 
+    /// This grant for a route of a session with the proof `session`.
+    pub(crate) fn for_session(&self, session: ProofLevel) -> SessionFence<'_> {
+        SessionFence {
+            grant: self,
+            session,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn permits_identity(&self, identity: &subc_protocol::BindIdentity) -> bool {
-        let class = match identity.harness.split_once(':').map(|(class, _)| class) {
-            Some("fed-phone") => Some(DeviceClass::Phone),
-            Some("fed-app") => Some(DeviceClass::App),
-            _ => None,
-        };
-        let production =
-            identity.build_class.as_deref() == Some(subc_protocol::BUILD_CLASS_PRODUCTION);
-        self.permits_peer(class, production)
+        self.for_session(ProofLevel::None).permits(identity)
     }
 
     pub(crate) fn matches(&self, target: &subc_control::RouteOpenTarget) -> bool {
@@ -170,6 +192,38 @@ impl DeclarationFence {
                 && entry.spawn == Some(self.target.spawn)
                 && entry.effective_digest.as_ref() == Some(&self.target.digest)
         })
+    }
+}
+
+/// A grant checked just before its route opens. The bind identity says whether
+/// the session carries the mark, but has no word for a withdrawn proof, which
+/// still earns declared actions. So the session's own level comes along.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SessionFence<'a> {
+    grant: &'a DeclarationFence,
+    session: ProofLevel,
+}
+
+impl SessionFence<'_> {
+    pub(crate) fn permits(&self, identity: &subc_protocol::BindIdentity) -> bool {
+        let class = match identity.harness.split_once(':').map(|(class, _)| class) {
+            Some("fed-phone") => Some(DeviceClass::Phone),
+            Some("fed-app") => Some(DeviceClass::App),
+            _ => None,
+        };
+        let marked = identity.build_class.as_deref() == Some(subc_protocol::BUILD_CLASS_PRODUCTION);
+        self.grant.permits_peer(
+            class,
+            if marked {
+                ProofLevel::Full
+            } else {
+                self.session
+            },
+        )
+    }
+
+    pub(crate) fn matches(&self, target: &subc_control::RouteOpenTarget) -> bool {
+        self.grant.matches(target)
     }
 }
 
@@ -270,7 +324,7 @@ pub(crate) fn grants_without_overrides(catalog: &LocalCatalog) -> DeclarationGra
         facts: Arc::new(super::device_access::catalog_facts(catalog)),
         declarations: Arc::clone(&catalog.phone_declarations),
     };
-    let universe = access.universe(DeviceClass::Phone, true, &[]);
+    let universe = access.universe(DeviceClass::Phone, ProofLevel::Full, &[]);
     let enabled = crate::device_access::evaluate(&universe, &[]).enabled;
     project_grants(&access.declarations, PhoneAudience::Phone, &enabled)
 }
@@ -389,7 +443,7 @@ pub(crate) struct OwnDeclaredOperations {
     peer: PublicKey,
     admission: Arc<PeerAdmission>,
     session_generation: u64,
-    release_build: Arc<AtomicBool>,
+    release_build: Arc<ReleaseProof>,
 }
 
 impl OwnDeclaredOperations {
@@ -398,7 +452,7 @@ impl OwnDeclaredOperations {
         peer: PublicKey,
         admission: &Arc<PeerAdmission>,
         session_generation: u64,
-        release_build: &Arc<AtomicBool>,
+        release_build: &Arc<ReleaseProof>,
     ) -> Self {
         Self {
             shared: Arc::clone(shared),
@@ -409,22 +463,28 @@ impl OwnDeclaredOperations {
         }
     }
 
-    fn access(&self) -> Result<(DispatchAuthoritySnapshot, bool), HandlerOutcome> {
+    fn access(
+        &self,
+        name: &str,
+    ) -> Result<(DispatchAuthoritySnapshot, ProofLevel), HandlerOutcome> {
         let snapshot = self.admission.authority_snapshot_for_device_access();
         if snapshot.session_generation != self.session_generation
             || !snapshot.effective_verified
-            || !class_admits_read(snapshot.device_class)
+            || !class_admits_own_call(snapshot.device_class, name)
         {
             return Err(not_exposed());
         }
-        let release_phone = snapshot.device_class == Some(DeviceClass::Phone)
-            && self.release_build.load(Ordering::Acquire);
-        Ok((snapshot, release_phone))
+        let level = if snapshot.device_class == Some(DeviceClass::Phone) {
+            self.release_build.level()
+        } else {
+            ProofLevel::None
+        };
+        Ok((snapshot, level))
     }
 
     async fn listing(&self) -> Result<Vec<u8>, HandlerOutcome> {
-        let (snapshot, release_phone) = self.access()?;
-        let rows = if release_phone {
+        let (snapshot, level) = self.access(OWN_READ)?;
+        let rows = if level.offers_declared_actions() {
             let shared = Arc::clone(&self.shared);
             let peer = self.peer;
             run_blocking("own declared operations read", move || {
@@ -432,7 +492,7 @@ impl OwnDeclaredOperations {
                     &shared.store,
                     peer,
                     DeviceClass::Phone,
-                    release_phone,
+                    level,
                     if snapshot.exposure_indeterminate {
                         &[]
                     } else {
@@ -458,13 +518,28 @@ impl OwnDeclaredOperations {
         Ok(serde_json::to_vec(&json!({"modules": rows})).expect("JSON values serialize"))
     }
 
+    async fn proof(&self) -> Result<Vec<u8>, HandlerOutcome> {
+        self.access(own_proof::READ)?;
+        let store = Arc::clone(&self.shared.store);
+        let peer = self.peer;
+        let state = run_blocking("own proof read", move || own_proof::read(&store, peer))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(|| {
+                crate::sharing::error("fed_target_unavailable", "could not read the proof")
+            })?;
+        Ok(serde_json::to_vec(&state).expect("JSON values serialize"))
+    }
+
     pub(crate) async fn serve(&self, name: &str, body: &[u8]) -> DispatchOutcome {
         let Ok(request) = serde_json::from_slice::<Value>(body) else {
             return own_call_error(bad_params("invalid management request"));
         };
         let result = match name {
             OWN_READ if empty_params(&request["params"]) => self.listing().await,
-            OWN_READ => Err(bad_params("params must be {}")),
+            own_proof::READ if empty_params(&request["params"]) => self.proof().await,
+            OWN_READ | own_proof::READ => Err(bad_params("params must be {}")),
             _ => return DispatchOutcome::NotExposed,
         };
         match result {

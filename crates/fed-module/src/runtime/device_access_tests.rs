@@ -11,7 +11,7 @@ use tokio::time::timeout;
 struct Fixture {
     inventory: InventoryFixture,
     key: PublicKey,
-    proof: Arc<AtomicBool>,
+    proof: Arc<ReleaseProof>,
     cases: Vec<Value>,
 }
 
@@ -23,7 +23,7 @@ impl Fixture {
         Self::pair(&path, key);
         let entry = inventory.shared.store.roster_entry(key).unwrap().unwrap();
         inventory.runtime.publish_roster_entry_startup(key, entry);
-        let proof = Arc::new(AtomicBool::new(false));
+        let proof = Arc::new(ReleaseProof::new(false));
         inventory.shared.health.track_release_build(key, &proof);
         Self {
             inventory,

@@ -7,18 +7,18 @@ struct VaultPeer {
     dispatch: Arc<ConsumerDispatchShared>,
     forwarder: Forwarder<PeerDispatch>,
     output: mpsc::Receiver<crate::forwarder::OutboundCallFrame>,
-    release_build: Arc<AtomicBool>,
+    release_build: Arc<ReleaseProof>,
 }
 
 impl VaultPeer {
     async fn new(class: Option<DeviceClass>, exposed: bool) -> Self {
-        Self::new_with_release_build(class, exposed, Arc::new(AtomicBool::new(false))).await
+        Self::new_with_release_build(class, exposed, Arc::new(ReleaseProof::new(false))).await
     }
 
     async fn new_with_release_build(
         class: Option<DeviceClass>,
         exposed: bool,
-        release_build: Arc<AtomicBool>,
+        release_build: Arc<ReleaseProof>,
     ) -> Self {
         Self::with_events(class, exposed, release_build).await.0
     }
@@ -26,7 +26,7 @@ impl VaultPeer {
     async fn with_events(
         class: Option<DeviceClass>,
         exposed: bool,
-        release_build: Arc<AtomicBool>,
+        release_build: Arc<ReleaseProof>,
     ) -> (Self, mpsc::Receiver<SessionEvent>) {
         let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
         let exposure = if exposed {
@@ -364,7 +364,7 @@ async fn vault_peer_with_hold(
     release: bool,
 ) -> (VaultPeer, mpsc::Receiver<SessionEvent>) {
     let (mut peer, events) =
-        VaultPeer::with_events(Some(class), exposed, Arc::new(AtomicBool::new(false))).await;
+        VaultPeer::with_events(Some(class), exposed, Arc::new(ReleaseProof::new(false))).await;
     if release {
         let proof = peer
             .harness
@@ -694,7 +694,7 @@ async fn release_build_stamp_needs_a_verified_phone() {
         (None, true, None),
         (None, false, None),
     ] {
-        let flag = Arc::new(AtomicBool::new(verified));
+        let flag = Arc::new(ReleaseProof::new(verified));
         let mut peer = VaultPeer::new_with_release_build(class, true, Arc::clone(&flag)).await;
         // A phone whose assertion failed never sets the flag: it binds here
         // exactly like a phone that never sent one.
@@ -732,7 +732,7 @@ async fn flipping_release_build_changes_the_next_bind() {
     let mut peer = VaultPeer::new_with_release_build(
         Some(DeviceClass::Phone),
         true,
-        Arc::new(AtomicBool::new(false)),
+        Arc::new(ReleaseProof::new(false)),
     )
     .await;
     assert_eq!(peer.call(1, "secret.deposit").await.body, b"vault reply");
@@ -764,7 +764,7 @@ async fn release_build_stamp_applies_to_watch_binds() {
     harness.admission.lock_state().roster_entry = Some(entry);
     let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
     for verified in [false, true] {
-        let flag = Arc::new(AtomicBool::new(verified));
+        let flag = Arc::new(ReleaseProof::new(verified));
         let watch = watch_bind_identity(&session.peer, Arc::clone(&harness.admission), flag)();
         assert_eq!(
             watch.build_class,
@@ -792,7 +792,7 @@ async fn watch_route_close_releases_both_build_class_binds() {
     entry.device_class = Some(DeviceClass::Phone);
     harness.admission.lock_state().roster_entry = Some(entry);
     let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
-    let flag = Arc::new(AtomicBool::new(false));
+    let flag = Arc::new(ReleaseProof::new(false));
     let routes = PeerWatchRoutes::new(
         ConsumerDispatchShared::disconnected(),
         watch_bind_identity(
@@ -882,7 +882,7 @@ async fn verified_phone_call_rebinds_its_route_on_the_wire() {
     entry.device_class = Some(DeviceClass::Phone);
     harness.admission.lock_state().roster_entry = Some(entry);
     let (session, _events, _dispatch, _link) = harness.peer_session(None, None);
-    let release_build = Arc::new(AtomicBool::new(false));
+    let release_build = Arc::new(ReleaseProof::new(false));
     let dispatch = Arc::new(PeerDispatch::with_identity_provider(
         Arc::clone(&consumer),
         peer_bind_identity(
@@ -1045,7 +1045,7 @@ async fn share_call_leaves_the_verified_app_route_alone() {
         peer_bind_identity(
             &session.peer,
             Arc::clone(&harness.admission),
-            Arc::new(AtomicBool::new(true)),
+            Arc::new(ReleaseProof::new(true)),
         ),
     ));
     let share = Arc::new(PeerDispatch::with_identity_provider(
@@ -1055,7 +1055,7 @@ async fn share_call_leaves_the_verified_app_route_alone() {
     let app_session = peer_bind_identity(
         &session.peer,
         Arc::clone(&harness.admission),
-        Arc::new(AtomicBool::new(true)),
+        Arc::new(ReleaseProof::new(true)),
     )()
     .session;
     let effect = |tag: &str, seq| fed_core::frame::EffectRef {

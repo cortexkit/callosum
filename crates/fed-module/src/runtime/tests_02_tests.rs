@@ -2207,7 +2207,7 @@ impl Harness {
             (session.generation, session.fence.clone())
         };
         link.session.install(self.handle.clone());
-        let release_build = Arc::new(AtomicBool::new(false));
+        let release_build = Arc::new(ReleaseProof::new(false));
         let session = PeerSession {
             remote_pairing: None,
             pairing_counter: None,
@@ -2410,7 +2410,8 @@ impl Harness {
                     | SessionEvent::ShareFrame { .. }
                     | SessionEvent::Keepalive { .. }
                     | SessionEvent::RekeyDue { .. }
-                    | SessionEvent::SessionAssertion { .. } => {}
+                    | SessionEvent::SessionAssertion { .. }
+                    | SessionEvent::AndroidSessionSignature { .. } => {}
                     SessionEvent::Closed(_) => {
                         let mut pending = outbound.lock().await;
                         let effects = std::mem::take(&mut *pending);

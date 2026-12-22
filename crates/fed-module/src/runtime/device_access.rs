@@ -226,7 +226,7 @@ impl AccessCatalog {
     pub(super) fn universe(
         &self,
         class: DeviceClass,
-        release_phone: bool,
+        level: ProofLevel,
         profile: &[ExposeEntry],
     ) -> model::Universe {
         let mut members = BTreeMap::new();
@@ -271,7 +271,7 @@ impl AccessCatalog {
                     .or_insert_with(|| Member {
                         source: Source::Declared,
                         facts: facts.clone(),
-                        unavailable: (class == DeviceClass::Phone && !release_phone)
+                        unavailable: (class == DeviceClass::Phone && !level.carries_mark())
                             .then_some(Reason::ReleaseBuildRequired),
                     });
             }
@@ -312,8 +312,9 @@ impl AccessCatalog {
                     .or_insert_with(|| Member {
                         source: Source::Declared,
                         facts: facts.clone(),
-                        unavailable: (class == DeviceClass::Phone && !release_phone)
-                            .then_some(Reason::ReleaseBuildRequired),
+                        unavailable: (class == DeviceClass::Phone
+                            && !level.offers_declared_actions())
+                        .then_some(Reason::ReleaseBuildRequired),
                     });
             }
         }
@@ -353,7 +354,7 @@ fn inside_hard_limits(operation: &Operation, class: DeviceClass) -> bool {
             )
             && !matches!(
                 name,
-                declared_operations::OWN_READ | declared_operations::OWN_WATCH
+                declared_operations::OWN_READ | declared_operations::OWN_WATCH | own_proof::READ
             )))
         && (!phone_vault || class.may_call_vault_operation(name))
         && (!fed_core::profile::CONSUMED_SERVICES.contains(&module) || phone_vault)
@@ -376,13 +377,13 @@ struct Target {
     class: DeviceClass,
     profile: Option<String>,
     exposure: Vec<ExposeEntry>,
-    release_phone: bool,
+    level: ProofLevel,
     saved: DeviceAccessChoices,
 }
 
 impl Target {
     fn universe(&self, catalog: &AccessCatalog) -> model::Universe {
-        catalog.universe(self.class, self.release_phone, &self.exposure)
+        catalog.universe(self.class, self.level, &self.exposure)
     }
 
     fn access(
@@ -472,8 +473,11 @@ impl RendezvousRuntime {
                 .peer_by_key(&key)
                 .map_or_else(Vec::new, |peer| peer.expose.clone()),
         };
-        let release_phone =
-            class == DeviceClass::Phone && self.shared.health.release_build_verified(key);
+        let level = if class == DeviceClass::Phone {
+            self.shared.health.proof_level(key)
+        } else {
+            ProofLevel::None
+        };
         let saved = store
             .device_access_choices(key)
             .map_err(|_| unavailable())?
@@ -484,7 +488,7 @@ impl RendezvousRuntime {
             class,
             profile,
             exposure,
-            release_phone,
+            level,
             saved,
         })
     }

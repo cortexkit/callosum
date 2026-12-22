@@ -2095,4 +2095,58 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                       (SELECT machine_id FROM fed_identity WHERE id = 0);
         ",
     },
+    // The roster keeps meaning "an accepted proof"; `attest_format` says which
+    // kind, NULL being App Attest. What else is known of an Android proof is in
+    // `android_proofs`, one row for each phone that ever sent one in its
+    // current pairing. `qr_pairing_windows.android_proof` carries a checked
+    // proof to the grant, and is cleared when the window ends.
+    Migration {
+        version: ANDROID_PROOF_SCHEMA,
+        statements: "
+            ALTER TABLE roster ADD COLUMN attest_format TEXT
+                CHECK (attest_format IS NULL OR attest_format = 'android-key-attestation');
+            ALTER TABLE qr_pairing_windows ADD COLUMN android_proof TEXT;
+            CREATE TABLE android_proofs (
+                peer_pubkey_hex TEXT PRIMARY KEY NOT NULL
+                    CHECK (length(peer_pubkey_hex) = 64
+                        AND peer_pubkey_hex NOT GLOB '*[^0-9a-f]*'),
+                public_key BLOB
+                    CHECK (public_key IS NULL
+                        OR (typeof(public_key) = 'blob' AND length(public_key) = 65)),
+                serials TEXT NOT NULL,
+                received_ms INTEGER NOT NULL
+                    CHECK (typeof(received_ms) = 'integer' AND received_ms >= 0),
+                state TEXT NOT NULL,
+                reason TEXT,
+                CHECK (state = 'refused' OR public_key IS NOT NULL),
+                CHECK ((state = 'accepted' AND reason IS NULL)
+                    OR (state = 'waiting' AND reason IS 'list_too_old')
+                    OR (state = 'withdrawn' AND reason IS 'revoked')
+                    OR (state = 'refused' AND reason IS NOT NULL AND reason IN
+                        ('unlocked', 'not_hardware', 'revoked', 'other_app', 'invalid',
+                         'list_too_old')))
+            );
+            CREATE TABLE android_key_list (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                fetched_ms INTEGER NOT NULL CHECK (fetched_ms >= 0),
+                list BLOB NOT NULL
+            );
+            -- Unpairing and pairing also run outside the daemon. The row goes
+            -- in the same commit, whichever writer ran.
+            CREATE TRIGGER android_proof_roster_delete AFTER DELETE ON roster BEGIN
+                DELETE FROM android_proofs WHERE peer_pubkey_hex = OLD.peer_pubkey_hex;
+            END;
+            CREATE TRIGGER android_proof_repair AFTER UPDATE OF ceremony_counter ON roster
+            WHEN OLD.ceremony_counter IS NOT NEW.ceremony_counter BEGIN
+                DELETE FROM android_proofs WHERE peer_pubkey_hex = OLD.peer_pubkey_hex;
+            END;
+            CREATE TRIGGER android_proof_tombstone AFTER INSERT ON rdv_tombstones BEGIN
+                DELETE FROM android_proofs WHERE peer_pubkey_hex = NEW.x25519_pubkey_hex;
+            END;
+            CREATE TRIGGER android_proof_window_end AFTER UPDATE OF state ON qr_pairing_windows
+            WHEN NEW.state NOT IN ('claimed', 'pending') AND NEW.android_proof IS NOT NULL BEGIN
+                UPDATE qr_pairing_windows SET android_proof = NULL WHERE id = NEW.id;
+            END;
+        ",
+    },
 ];

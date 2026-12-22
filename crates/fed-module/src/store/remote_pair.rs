@@ -788,7 +788,15 @@ impl FedStore {
                 rusqlite::params![peer_hex, window.class.as_str()],
             )?;
             if window.class == Class::Phone {
-                super::roster::roster_set_attestation_conn(tx, device.key, grant.attestation)?;
+                super::android_proof::record_proof_conn(
+                    tx,
+                    device.key,
+                    super::android_proof::PhoneProof::from_kinds(
+                        grant.attestation,
+                        grant.android_proof,
+                    ),
+                    now,
+                )?;
             }
             if let Some((own, name)) = grant.stored_device {
                 super::paired_devices::record_paired_device(
@@ -907,6 +915,7 @@ pub(crate) struct RemotePairGrant<'a> {
     pub profile: Option<&'a RemotePairProfile>,
     pub transcript: &'a wire::Hash,
     pub attestation: Option<&'a fed_core::app_attest::AttestedKey>,
+    pub android_proof: Option<&'a crate::android_proof::CheckedProof>,
     pub cancelled: &'a tokio_util::sync::CancellationToken,
     pub control_ended: &'a tokio_util::sync::CancellationToken,
     pub session_id: &'a str,

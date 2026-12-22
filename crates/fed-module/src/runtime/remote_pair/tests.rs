@@ -609,6 +609,7 @@ mod ops_vectors {
                 authenticated_key: phone,
                 profile: row.profile.as_ref(),
                 transcript: &attempt.transcript_hash,
+                android_proof: None,
                 attestation: Some(&AttestedKey {
                     public_key: [4; 65],
                     counter: 0,

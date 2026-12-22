@@ -17,6 +17,7 @@ fn window() -> QrWindow {
         failed_trials: 0,
         attest_public_key: None,
         attest_target: None,
+        android_proof: None,
     }
 }
 

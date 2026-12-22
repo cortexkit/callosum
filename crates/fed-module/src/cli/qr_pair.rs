@@ -212,7 +212,7 @@ async fn run_daemon(purpose: Purpose) -> Result<(), CliError> {
             .saturating_sub(unix_now_ms())
             .saturating_add(crate::store::QR_PENDING_MS),
     );
-    tokio::time::timeout(remaining, async {
+    let proof = tokio::time::timeout(remaining, async {
         while let Some(event) = watch.events().recv().await {
             let notice: Value = serde_json::from_slice(&event).map_err(failure)?;
             match notice["state"].as_str() {
@@ -238,7 +238,7 @@ async fn run_daemon(purpose: Purpose) -> Result<(), CliError> {
                                 let notice: Value = serde_json::from_slice(&event).map_err(failure)?;
                                 match notice["state"].as_str() {
                                     Some("foreign_attempt") => eprintln!("{CONSUMED}"),
-                                    Some("granted") => return Ok(()),
+                                    Some("granted") => return Ok(None),
                                     Some("expired" | "declined") => return Err(failure("window ended; no change made")),
                                     _ => return Err(failure("unexpected watch response")),
                                 }
@@ -251,15 +251,20 @@ async fn run_daemon(purpose: Purpose) -> Result<(), CliError> {
                         serde_json::json!({"window_id": id, "words": words.trim()}),
                     )
                     .await?;
+                    let proof = crate::android_proof::wording::sentence(&reply["proof"]);
                     return match reply["result"].as_str() {
-                        Some("granted") => Ok(()),
+                        Some("granted") => Ok(proof),
+                        // The words were right: the phone's proof was refused.
+                        Some("mismatch") if proof.is_some() => {
+                            Err(failure(proof.unwrap_or_default()))
+                        }
                         Some("mismatch") => Err(failure(
                             "words did not match or pairing was declined; no change made",
                         )),
                         _ => Err(failure("unexpected confirmation response")),
                     };
                 }
-                Some("granted") => return Ok(()),
+                Some("granted") => return Ok(None),
                 Some("expired" | "declined") => {
                     return Err(failure("window ended; no change made"))
                 }
@@ -271,6 +276,9 @@ async fn run_daemon(purpose: Purpose) -> Result<(), CliError> {
     .await
     .map_err(|_| failure("window expired"))??;
     println!("{success}");
+    if let Some(proof) = proof {
+        println!("{proof}");
+    }
     Ok(())
 }
 

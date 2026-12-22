@@ -46,6 +46,7 @@ pub struct Signals {
     /// process send nothing, so readers keep a slow backstop.
     qr: watch::Sender<u64>,
     qr_proof_checks: crate::qr_pairing::ProofChecks,
+    android_proofs: crate::android_proof::AndroidProofs,
 }
 
 /// A single, connection-relative SQLite version for all local watch feeds.
@@ -276,6 +277,10 @@ impl Signals {
 
     pub(crate) fn qr_proof_checks(&self) -> &crate::qr_pairing::ProofChecks {
         &self.qr_proof_checks
+    }
+
+    pub(crate) fn android_proofs(&self) -> &crate::android_proof::AndroidProofs {
+        &self.android_proofs
     }
 
     pub(crate) fn qr_changed(&self) {

@@ -2264,7 +2264,10 @@ impl<D: LocalDispatch> Forwarder<D> {
         );
         if own_declared_operation_call
             && (!call.authority_snapshot.effective_verified
-                || !phone_switches::class_admits_read(call.authority_snapshot.device_class))
+                || !phone_switches::class_admits_own_call(
+                    call.authority_snapshot.device_class,
+                    &canonical.name,
+                ))
         {
             return Err(PreAdmissionRefusal::new(
                 &canonical.name,

@@ -1,5 +1,7 @@
 use super::*;
+use crate::android_proof::ProofState;
 use crate::forwarder::AuditJob;
+use crate::store::SessionProofRow;
 use cortexkit_fed_client::{route_status_reply, Watch, WatchError, WatchSession};
 use std::future::Future;
 use subc_client_rs::HandlerOutcome;
@@ -510,6 +512,9 @@ impl StartupEventQueue {
             SessionEvent::SessionAssertion { assertion } => {
                 u64::try_from(assertion.len()).unwrap_or(u64::MAX)
             }
+            SessionEvent::AndroidSessionSignature { signature } => {
+                u64::try_from(signature.len()).unwrap_or(u64::MAX)
+            }
         }
     }
 
@@ -751,7 +756,7 @@ pub(super) struct SentCatalog {
 pub(super) fn peer_bind_identity(
     peer: &Peer,
     admission: Arc<PeerAdmission>,
-    release_build: Arc<AtomicBool>,
+    release_build: Arc<ReleaseProof>,
 ) -> Arc<dyn Fn() -> subc_protocol::BindIdentity + Send + Sync> {
     let peer = peer.clone();
     Arc::new(move || {
@@ -767,17 +772,16 @@ pub(super) fn peer_bind_identity(
 
 /// The opener's release claim (fed-wire §3.6.1, subc-protocol
 /// `BindIdentity::build_class`): only a phone peer's stamped harness on a
-/// session whose own release-build proof (App Attest on iOS) verified stamps it.
-/// The flag belongs
-/// to that session alone (a new session starts unverified), and the class comes
+/// session whose own release-build proof (App Attest or Android Key
+/// Attestation) verified stamps it. The proof belongs to that session alone (a new session starts unverified), and the class comes
 /// from the live roster entry through the stamped harness, so a
 /// reclassification away from phone stops stamping at once. Kept outside
 /// `peer_bind_identity`, which must never touch a harness field itself.
 fn with_release_build_claim(
     mut identity: subc_protocol::BindIdentity,
-    release_build: &AtomicBool,
+    release_build: &ReleaseProof,
 ) -> subc_protocol::BindIdentity {
-    if identity.harness.starts_with("fed-phone:") && release_build.load(Ordering::Acquire) {
+    if identity.harness.starts_with("fed-phone:") && release_build.level().carries_mark() {
         identity.build_class = Some(subc_protocol::BUILD_CLASS_PRODUCTION.to_string());
     }
     identity
@@ -791,13 +795,13 @@ fn with_release_build_claim(
 /// next call would close the share's right back). A share session never
 /// stamps a release claim: fed-wire §3.6.1 gives `build_class` only to an
 /// ordinary session's first-frame assertion, and an assertion on a share
-/// session is ignored — so the flag below stays false and the bind is
+/// session is ignored — so the proof below stays empty and the bind is
 /// class-free on every class of peer.
 pub(super) fn share_bind_identity(
     peer: &Peer,
     admission: Arc<PeerAdmission>,
 ) -> Arc<dyn Fn() -> subc_protocol::BindIdentity + Send + Sync> {
-    let calls = peer_bind_identity(peer, admission, Arc::new(AtomicBool::new(false)));
+    let calls = peer_bind_identity(peer, admission, Arc::default());
     Arc::new(move || {
         let mut identity = calls();
         identity
@@ -814,7 +818,7 @@ pub(super) fn share_bind_identity(
 pub(super) fn watch_bind_identity(
     peer: &Peer,
     admission: Arc<PeerAdmission>,
-    release_build: Arc<AtomicBool>,
+    release_build: Arc<ReleaseProof>,
 ) -> Arc<dyn Fn() -> subc_protocol::BindIdentity + Send + Sync> {
     let calls = peer_bind_identity(peer, admission, release_build);
     Arc::new(move || {
@@ -944,6 +948,7 @@ impl PeerSession {
                 ),
             )
             .with_federated_peer(peer.public_key)
+            .with_release_proof(&self.release_build)
             .with_pairing_counter(self.pairing_counter)
             .with_batch_offers(batch_offers())
             .with_own_declared_operations(declared_operations::OwnDeclaredOperations::new(
@@ -1516,7 +1521,8 @@ impl PeerSession {
                         }
                     }
                     Some(event @ SessionEvent::RekeyDue { .. })
-                    | Some(event @ SessionEvent::SessionAssertion { .. }) => {
+                    | Some(event @ SessionEvent::SessionAssertion { .. })
+                    | Some(event @ SessionEvent::AndroidSessionSignature { .. }) => {
                         if let Err(overflow) = buffered_events.try_push(event) {
                             return Some(self.startup_buffer_overflow(events, buffered_events, &barrier.pending_status, overflow).await);
                         }
@@ -1780,6 +1786,15 @@ impl PeerSession {
             }
             Some(SessionEvent::SessionAssertion { assertion }) => {
                 self.on_session_assertion(assertion).await;
+                None
+            }
+            Some(SessionEvent::AndroidSessionSignature { .. })
+                if *state == PeerSessionState::Closing =>
+            {
+                None
+            }
+            Some(SessionEvent::AndroidSessionSignature { signature }) => {
+                self.on_android_signature(signature).await;
                 None
             }
             Some(SessionEvent::Keepalive { .. }) if *state == PeerSessionState::Closing => None,
@@ -2065,6 +2080,7 @@ impl PeerSession {
                 declared_operations::add_to_snapshot(
                     &mut body_value,
                     version,
+                    class,
                     self.negotiated.peer_supports_subscriptions(),
                 );
             }
@@ -2239,10 +2255,14 @@ impl PeerSession {
             verified_management
                 && (authority.device_class == Some(DeviceClass::App)
                     || (authority.device_class == Some(DeviceClass::Phone)
-                        && self.release_build.load(Ordering::Acquire))),
+                        && self.release_build.level().carries_mark())),
             held,
             authority.declared_grants.is_some(),
-            verified_management && declared_operations::class_admits_read(authority.device_class),
+            verified_management
+                && declared_operations::class_admits_own_call(
+                    authority.device_class,
+                    declared_operations::OWN_READ,
+                ),
         )
     }
 
@@ -2728,7 +2748,9 @@ impl PeerSession {
             // Unknown types are ignored (§5). The session driver delivers a
             // valid first-frame assertion as its own event, never as a frame,
             // and drops every other `session_assertion` (fed-wire §3.6.1).
-            FedHeader::Unknown { .. } | FedHeader::SessionAssertion { .. } => {}
+            FedHeader::Unknown { .. }
+            | FedHeader::SessionAssertion { .. }
+            | FedHeader::AndroidSessionSignature { .. } => {}
             // The session driver already closes an ordinary session that
             // receives a share frame (fed-wire §3.7, §12). Should one ever get
             // here, it is still a protocol violation, never an ignored frame.
@@ -3164,15 +3186,16 @@ pub(super) fn check_session_assertion(
     before_counter_cas: impl FnOnce(),
 ) -> SessionAssertionOutcome {
     use SessionAssertionOutcome::{NoAttestedKey, NotVerified, Verified};
-    let attestation = match store.roster_attestation(peer) {
-        Ok(attestation) => attestation,
+    let (public_key, previous) = match store.session_proof_row(peer) {
+        Ok(SessionProofRow::Absent) => return NoAttestedKey,
+        Ok(SessionProofRow::AppAttest(_, None)) => {
+            return NotVerified("no recorded counter".into())
+        }
+        Ok(SessionProofRow::AppAttest(key, Some(counter))) => (key, counter),
+        Ok(SessionProofRow::Android(..)) => {
+            return NotVerified("the recorded proof is of the other kind".into())
+        }
         Err(error) => return NotVerified(format!("roster read failed: {error}")),
-    };
-    let Some(public_key) = attestation.as_ref().and_then(|row| row.public_key) else {
-        return NoAttestedKey;
-    };
-    let Some(previous) = attestation.and_then(|row| row.counter) else {
-        return NotVerified("no recorded counter".into());
     };
     let next = match fed_core::app_attest::verify_assertion(
         assertion,
@@ -3189,6 +3212,45 @@ pub(super) fn check_session_assertion(
         Ok(true) => Verified(next),
         Ok(false) => NotVerified("attested key or counter changed before the update".into()),
         Err(error) => NotVerified(format!("counter update failed: {error}")),
+    }
+}
+
+/// What one session's Android signature proved (fed-wire §3.6.1).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum AndroidSignatureOutcome {
+    /// The roster row has no attested key, so there is nothing to check.
+    NoAttestedKey,
+    /// Signed by the row's key, whose proof has this state.
+    Verified(ProofState),
+    /// The session stays unverified. The reason names a check, never bytes.
+    NotVerified(String),
+}
+
+/// Verify `signature` against the peer's stored Android key. Blocking. There is
+/// no counter: the signed handshake hash is unique to the session, and the key
+/// can't leave the phone's hardware.
+pub(super) fn check_android_signature(
+    store: &FedStore,
+    peer: PublicKey,
+    handshake_hash: &[u8; 32],
+    signature: &[u8],
+) -> AndroidSignatureOutcome {
+    use AndroidSignatureOutcome::{NoAttestedKey, NotVerified, Verified};
+    let (public_key, state) = match store.session_proof_row(peer) {
+        Ok(SessionProofRow::Absent) => return NoAttestedKey,
+        Ok(SessionProofRow::Android(key, state)) => (key, state),
+        Ok(SessionProofRow::AppAttest(..)) => {
+            return NotVerified("the recorded proof is of the other kind".into())
+        }
+        Err(error) => return NotVerified(format!("roster read failed: {error}")),
+    };
+    match crate::android_attest::verify_session_signature(
+        &public_key,
+        fed_core::pairing::ProofChallenge::session(handshake_hash).as_bytes(),
+        signature,
+    ) {
+        Ok(()) => Verified(state),
+        Err(error) => NotVerified(format!("{error} check failed")),
     }
 }
 
@@ -3270,7 +3332,7 @@ impl PeerSession {
         match outcome {
             SessionAssertionOutcome::NoAttestedKey => {}
             SessionAssertionOutcome::Verified(_) => {
-                self.release_build.store(true, Ordering::Release);
+                self.release_build.raise(ProofLevel::Full);
                 self.log_release_build("release build verified");
                 // A verified session can now see consent-key and declared
                 // operations. Wake the session loop to publish them.
@@ -3283,6 +3345,54 @@ impl PeerSession {
                 self.log_release_build(&format!("release build not verified: {reason}"));
             }
         }
+    }
+
+    /// Handle the Android form of the session's first frame. As for App Attest,
+    /// every failure leaves the session unmarked and otherwise unaffected.
+    pub(super) async fn on_android_signature(&self, signature: Vec<u8>) {
+        if !self.is_phone() {
+            return;
+        }
+        self.session_assertion_handled
+            .store(true, Ordering::Release);
+        let store = Arc::clone(&self.shared.store);
+        let peer = self.peer().public_key;
+        let handshake_hash = self.handshake_hash;
+        let outcome = run_blocking("Android session signature", move || {
+            check_android_signature(&store, peer, &handshake_hash, &signature)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            AndroidSignatureOutcome::NotVerified("verification task failed".into())
+        });
+        let level = match outcome {
+            AndroidSignatureOutcome::Verified(ProofState::Accepted) => ProofLevel::Full,
+            AndroidSignatureOutcome::Verified(ProofState::Withdrawn) => ProofLevel::OffersOnly,
+            // The roster has no key in the other states.
+            AndroidSignatureOutcome::NoAttestedKey
+            | AndroidSignatureOutcome::Verified(
+                ProofState::Waiting | ProofState::Refused(_) | ProofState::WaitedTooLong,
+            ) => return,
+            AndroidSignatureOutcome::NotVerified(reason) => {
+                self.log_release_build(&format!("release build not verified: {reason}"));
+                return;
+            }
+        };
+        if !self.release_build.raise(level) {
+            // The stored proof changed after the check read it, and the
+            // session is already closing for that.
+            self.log_release_build("release build not verified: the recorded proof changed");
+            return;
+        }
+        self.log_release_build(if level.carries_mark() {
+            "release build verified"
+        } else {
+            "release build verified, but its proof was withdrawn: no approvals"
+        });
+        self.link
+            .admission
+            .catalog_authority_changed
+            .notify_waiters();
     }
 
     /// A phone with an attested key whose session never sent a usable first

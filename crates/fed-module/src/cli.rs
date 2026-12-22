@@ -668,7 +668,21 @@ async fn peer_access_with_ops(
         )
         .map_err(device_store_error)
     } else {
-        write!(output, "{}", render_peer_access(&reply)?).map_err(device_store_error)
+        let text = render_peer_access(&reply)?;
+        let device = inventory["devices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|device| device["fingerprint"].as_str() == Some(fingerprint.as_str()));
+        let proof =
+            device.and_then(|device| crate::android_proof::wording::sentence(&device["proof"]));
+        match (proof, text.split_once('\n')) {
+            (Some(proof), Some((device, access))) => {
+                write!(output, "{device}\n{proof}\n{access}")
+            }
+            _ => write!(output, "{text}"),
+        }
+        .map_err(device_store_error)
     }
 }
 
@@ -2530,6 +2544,43 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<Value>(&output).unwrap(),
             access_read(&fingerprint)
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_access_says_why_a_phone_cannot_approve() {
+        let fingerprint = "33".repeat(16);
+        let mut inventory = access_inventory(&fingerprint);
+        inventory["devices"][0]["proof"] =
+            serde_json::json!({"state": "refused", "reason": "unlocked"});
+        let mut ops = AccessOps {
+            inventory,
+            read: access_read(&fingerprint),
+            calls: std::sync::Mutex::new(Vec::new()),
+        };
+        let mut output = Vec::new();
+        peer_access_with_ops(&ops, &fingerprint, false, &mut output)
+            .await
+            .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert_eq!(
+            text.lines().nth(1).unwrap(),
+            "This phone's bootloader is unlocked, so it can't approve anything here. It's paired all the same."
+        );
+        // Without that line it is exactly what every other device shows.
+        ops.inventory["devices"][0]["proof"] = serde_json::json!({"state": "accepted"});
+        let mut accepted = Vec::new();
+        peer_access_with_ops(&ops, &fingerprint, false, &mut accepted)
+            .await
+            .unwrap();
+        let mut lines: Vec<_> = text.lines().collect();
+        lines.remove(1);
+        assert_eq!(
+            String::from_utf8(accepted)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            lines
         );
     }
 

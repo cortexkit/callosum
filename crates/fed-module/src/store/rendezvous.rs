@@ -58,6 +58,8 @@ pub(crate) struct DeviceMetadata {
     pub confirmed_devices: Vec<String>,
     pub vault_held: bool,
     pub pairing_release_build: bool,
+    /// Only for a phone that sent an Android proof in its current pairing.
+    pub android_proof: Option<crate::android_proof::ProofState>,
 }
 
 impl FedStore {
@@ -246,6 +248,8 @@ impl FedStore {
                         },
                         vault_held: held.query_row([&hex], |row| row.get(0)).optional()?.unwrap_or(false),
                         pairing_release_build: attested.query_row([&hex], |row| row.get(0))?,
+                        android_proof: super::android_proof::stored_proof_conn(&snapshot, &hex)?
+                            .map(|proof| proof.state),
                     })
                 })
                 .collect()

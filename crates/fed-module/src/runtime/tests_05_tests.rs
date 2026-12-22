@@ -1376,7 +1376,8 @@
                     | Some(SessionEvent::ShareFrame { .. })
                     | Some(SessionEvent::Keepalive { .. })
                     | Some(SessionEvent::RekeyDue { .. })
-                    | Some(SessionEvent::SessionAssertion { .. }) => {}
+                    | Some(SessionEvent::SessionAssertion { .. })
+                    | Some(SessionEvent::AndroidSessionSignature { .. }) => {}
                     None => {
                         driver_task.await.unwrap();
                         return CloseReason::Transport {

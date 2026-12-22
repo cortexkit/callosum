@@ -225,16 +225,14 @@ impl SharingRegistry {
         store: &FedStore,
         peer: PublicKey,
         class: DeviceClass,
-        release_phone: bool,
+        level: ProofLevel,
         profile: &[ExposeEntry],
     ) -> Result<Vec<model::ModuleRow>, StoreError> {
         let state = self.0.lock().unwrap_or_else(|p| p.into_inner());
         let Some(choices) = store.device_access_choices(peer)? else {
             return Ok(Vec::new());
         };
-        let universe = state
-            .offered_access()
-            .universe(class, release_phone, profile);
+        let universe = state.offered_access().universe(class, level, profile);
         Ok(model::evaluate(&universe, &choices.choices).modules())
     }
 
@@ -622,7 +620,7 @@ impl PeerAdmission {
                     old.offered(),
                     next.offered(),
                     &next.choices,
-                    Self::release_phone_locked(state),
+                    Self::proof_level_locked(state),
                 )
             }
             _ => true,

@@ -1258,6 +1258,10 @@ async fn run_module(
     })
     .await
     .map_err(|error| format!("peer runtime construction failed: {error}"))?;
+    tokio::spawn(fed_module::android_proof::serve(
+        Arc::clone(&store),
+        shutdown.clone(),
+    ));
     if let Some(registry) = shared.dispatch.presence() {
         let _ = handler_state.presence.set(Arc::clone(registry));
     }
