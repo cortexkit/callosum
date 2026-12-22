@@ -1,11 +1,12 @@
-//! Resolve test-only `include!` files for tests that scan production source.
+//! Resolve the files that only tests compile, for tests that scan production
+//! source: those a test-only item brings in with `include!` or `#[path] mod`.
 
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 use crate::source_scan::{strip_comments, test_only_mask};
 
-/// Find files included by test-only items, including through other such files.
+/// Find files that test-only items bring in, including through other such files.
 /// `item_cover` marks the source characters to treat as test-only in each file.
 pub(super) fn test_files<'a>(
     sources: impl IntoIterator<Item = (&'a Path, &'a str)>,
@@ -20,14 +21,20 @@ pub(super) fn test_files<'a>(
             let included = test_files.contains(path);
             let cover = (!included).then(|| item_cover(&code, &in_literal));
             let text: String = code.iter().collect();
-            for (offset, _) in text.match_indices("include!(") {
-                let at = text[..offset].chars().count();
-                if in_literal[at] || cover.as_ref().is_some_and(|mask| !mask[at]) {
-                    continue;
-                }
-                if let Some(target) = include_target(&text[offset..]) {
-                    if let Some(path) = resolve_include(path, target) {
-                        discovered.insert(path);
+            let targets = [
+                ("include!(", include_target as fn(&str) -> Option<&str>),
+                ("#[path", path_module_target),
+            ];
+            for (marker, target) in targets {
+                for (offset, _) in text.match_indices(marker) {
+                    let at = text[..offset].chars().count();
+                    if in_literal[at] || cover.as_ref().is_some_and(|mask| !mask[at]) {
+                        continue;
+                    }
+                    if let Some(target) = target(&text[offset..]) {
+                        if let Some(path) = resolve_include(path, target) {
+                            discovered.insert(path);
+                        }
                     }
                 }
             }
@@ -46,6 +53,22 @@ fn include_target(text: &str) -> Option<&str> {
         .trim_start()
         .strip_prefix('"')?;
     Some(&rest[..rest.find('"')?])
+}
+
+/// The file a `#[path = "..."] mod name;` takes its body from, starting at the
+/// attribute. For `mod name { ... }` the path names a folder, so there is none.
+fn path_module_target(text: &str) -> Option<&str> {
+    let rest = text
+        .strip_prefix("#[path")?
+        .trim_start()
+        .strip_prefix('=')?
+        .trim_start()
+        .strip_prefix('"')?;
+    let (target, rest) = rest.split_once('"')?;
+    let item = rest.trim_start().strip_prefix(']')?;
+    let head = &item[..item.find(['{', ';'])?];
+    let bodyless = item[head.len()..].starts_with(';');
+    (bodyless && head.split_whitespace().any(|word| word == "mod")).then_some(target)
 }
 
 /// Resolve relative to the including file, not by basename. Otherwise a

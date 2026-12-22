@@ -333,6 +333,44 @@ fn shipped_after() {
     );
 }
 
+/// A test module in its own file is found through `#[path]`, also from another
+/// such file. A shipped module and a `#[path]` folder are not.
+#[test]
+fn a_cfg_test_module_covers_the_files_it_names_by_path() {
+    let sources = [
+        Source::new(
+            "src/feature.rs",
+            "\
+#[path = \"feature/shipped.rs\"]
+mod shipped;
+#[cfg(test)]
+#[path = \"feature/tests.rs\"]
+mod tests;
+#[cfg(test)]
+#[path = \"feature/folder.rs\"]
+mod inline { fn local() {} }
+",
+        ),
+        Source::new("src/feature/shipped.rs", "fn shipped() {}\n"),
+        Source::new("src/feature/folder.rs", "fn not_a_module() {}\n"),
+        Source::new(
+            "src/feature/tests.rs",
+            "#[path = \"more_tests.rs\"]\npub(crate) mod more_tests;\n",
+        ),
+        Source::new(
+            "src/feature/more_tests.rs",
+            "fn start() { scripted_daemon::start(\"x\"); }\n",
+        ),
+    ];
+    assert_eq!(
+        test_files(sources.iter().map(Source::as_input), not_compiled_cover),
+        ["src/feature/more_tests.rs", "src/feature/tests.rs"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect()
+    );
+}
+
 /// The owner-ruling exemption accepts only the exact reasoned marker on a
 /// named item: an unmarked allowance, a marked allowance on an unnamed item,
 /// or the marker in a file that does not carry the item are all still faults.
@@ -390,15 +428,15 @@ fn no_test_seam_reaches_a_production_build() {
         if source.path.starts_with("tests/") {
             continue;
         }
+        // Only tests compile these files either, so nothing in them can ship.
+        if test_files.contains(Path::new(&source.path)) {
+            continue;
+        }
         let (code, in_literal) = strip_comments(&source.text);
         let text: String = code.iter().collect();
         let raw_lines: Vec<&str> = source.text.split('\n').collect();
         let code_lines: Vec<&str> = text.split('\n').collect();
-        let cover = if test_files.contains(Path::new(&source.path)) {
-            vec![true; code.len()]
-        } else {
-            not_compiled_cover(&code, &in_literal)
-        };
+        let cover = not_compiled_cover(&code, &in_literal);
         for (line, named) in uncovered_names(&text, &cover) {
             if is_allowed_unused(&source.path, &raw_lines, &code_lines, line - 1) {
                 continue;
