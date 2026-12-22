@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     device::Device,
-    pair,
+    pair::{self, Question},
     protocol::{self, BadLine, Fault, Op, Replies},
 };
 
@@ -29,7 +29,15 @@ const LONGEST_LINE: usize = DEFAULT_MAX_BODY_BYTES as usize + 64 * 1024;
 struct Entry {
     /// Ends the request, and with it everything it waits for.
     end: CancellationToken,
-    is_watch: bool,
+    kind: Kind,
+}
+
+/// What other requests can do to a running one.
+#[derive(Clone)]
+enum Kind {
+    Watch,
+    Pair(Question),
+    Other,
 }
 
 /// Requests that haven't had their last line, by their id as JSON text.
@@ -120,10 +128,14 @@ impl Server {
     async fn start(&mut self, id: Value, op: Op) {
         let key = id.to_string();
         let end = self.stopping.child_token();
-        let is_watch = matches!(op, Op::Watch(_));
+        let kind = match op {
+            Op::Watch(_) => Kind::Watch,
+            Op::Pair { .. } => Kind::Pair(Question::default()),
+            _ => Kind::Other,
+        };
         let entry = Entry {
             end: end.clone(),
-            is_watch,
+            kind: kind.clone(),
         };
         if !admit(&self.running, &key, entry) {
             // Answering under this id would look like the other request's
@@ -141,12 +153,12 @@ impl Server {
             end,
             key,
         };
-        let tasks = if is_watch {
+        let tasks = if matches!(kind, Kind::Watch) {
             &mut self.watches
         } else {
             &mut self.others
         };
-        tasks.spawn(request.run(op));
+        tasks.spawn(request.run(op, kind));
     }
 
     async fn finish(mut self) {
@@ -184,9 +196,9 @@ struct Request {
 }
 
 impl Request {
-    async fn run(self, op: Op) {
+    async fn run(self, op: Op, kind: Kind) {
         // A request that panics still owes its last line.
-        let result = AssertUnwindSafe(self.answer(op))
+        let result = AssertUnwindSafe(self.answer(op, kind))
             .catch_unwind()
             .await
             .unwrap_or_else(|_| Err(Fault::new("internal", "this request failed in the program")));
@@ -195,14 +207,25 @@ impl Request {
         self.replies.finish(result).await;
     }
 
-    async fn answer(&self, op: Op) -> Result<Value, Fault> {
+    async fn answer(&self, op: Op, kind: Kind) -> Result<Value, Fault> {
         match op {
             Op::Join(request) => self.device.join(request, &self.replies, &self.end).await,
-            Op::Pair { code } => self
-                .end
-                .run_until_cancelled(pair::pair(&self.device, &code, &self.replies))
-                .await
-                .unwrap_or_else(|| Err(crate::device::stopped())),
+            Op::Pair { code, addresses } => {
+                let Kind::Pair(question) = kind else {
+                    unreachable!("a pair request is noted as one")
+                };
+                self.end
+                    .run_until_cancelled(pair::pair(
+                        &self.device,
+                        code,
+                        addresses,
+                        &question,
+                        &self.replies,
+                    ))
+                    .await
+                    .unwrap_or_else(|| Err(crate::device::stopped()))
+            }
+            Op::PairConfirm { pair, accepted } => self.pair_confirm(&pair, accepted),
             Op::Catalog => self.device.catalog(&self.end).await,
             Op::Call { target, timeout } => self.device.call(target, timeout, &self.end).await,
             Op::Watch(target) => self.device.watch(target, &self.end, &self.replies).await,
@@ -210,10 +233,26 @@ impl Request {
         }
     }
 
+    fn pair_confirm(&self, pair: &Value, accepted: bool) -> Result<Value, Fault> {
+        match running(&self.running).get(&pair.to_string()) {
+            Some(Entry {
+                kind: Kind::Pair(question),
+                ..
+            }) if question.answer(accepted) => Ok(json!({})),
+            _ => Err(Fault::new(
+                "nothing_to_confirm",
+                "no pair request with this id is waiting for a confirmation",
+            )),
+        }
+    }
+
     fn unwatch(&self, watch: &Value) -> Result<Value, Fault> {
         match running(&self.running).get(&watch.to_string()) {
-            Some(entry) if entry.is_watch => {
-                entry.end.cancel();
+            Some(Entry {
+                end,
+                kind: Kind::Watch,
+            }) => {
+                end.cancel();
                 Ok(json!({}))
             }
             _ => Err(Fault::new(

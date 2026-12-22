@@ -19,13 +19,14 @@ use crate::{
 /// One device: its key, its storage and its connections. Everything lives in
 /// memory, so a new `Device` has joined no account and is paired with nothing.
 pub struct Device {
-    identity: Arc<DeviceKeypair>,
+    pub(crate) identity: Arc<DeviceKeypair>,
     store: Arc<MemoryStore>,
     pub(crate) engine: Arc<ClientCoordinator<MemoryStore>>,
     pub(crate) routes: Arc<Routes>,
     pub(crate) account_state: watch::Sender<AccountState>,
     allow_plain_http: bool,
     joining: Mutex<()>,
+    pub(crate) pairing: Mutex<()>,
     account: OnceLock<Account>,
 }
 
@@ -46,6 +47,7 @@ impl Device {
             account_state: watch::Sender::new(AccountState::NotJoined),
             allow_plain_http: false,
             joining: Mutex::default(),
+            pairing: Mutex::default(),
             account: OnceLock::new(),
         }
     }

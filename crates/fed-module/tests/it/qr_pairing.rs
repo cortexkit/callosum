@@ -33,7 +33,7 @@ fn paired_device() -> (serde_json::Value, String) {
     )
 }
 
-fn seed_window(conn: &rusqlite::Connection, psk: &[u8; 32]) -> i64 {
+pub(super) fn seed_window(conn: &rusqlite::Connection, psk: &[u8; 32]) -> i64 {
     let now = i64::try_from(now_ms()).unwrap();
     conn.execute(
         "INSERT INTO qr_pairing_windows (psk, device_class, expose_group, opened_at_ms, expires_at_ms, state) VALUES (?1, 'phone', 'mobile', ?2, ?3, 'open')",

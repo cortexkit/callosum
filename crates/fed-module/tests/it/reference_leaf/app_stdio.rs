@@ -1,19 +1,26 @@
 //! The paired app that other teams' tests drive over stdin and stdout, against
 //! a real daemon.
 
-use std::{sync::Arc, time::Duration};
-
-use cortexkit_fed_client::ClientStore;
-use fed_app_stdio::Device;
-use fed_core::identity::DeviceKeypair;
-use serde_json::{json, Value};
-use tokio::{
-    io::{
-        duplex, split, AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf,
-        WriteHalf,
-    },
-    time::timeout,
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
 };
+
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use cortexkit_fed_client::{
+    control::{account_binding_for_pin, RegistryUpdateView},
+    CredentialStore,
+};
+use fed_app_stdio::{Device, MemoryStore};
+use fed_core::{
+    identity::{DeviceKeypair, PublicKey},
+    pairing::{derive_psk, QrPayload},
+    rdv::{AccountSigningKeyPin, RegistryRow, FED_SERVE_CAPABILITY},
+};
+use fed_module::PAIRING_QR_CONFIRM_OPERATION;
+use serde_json::{json, Value};
+use subc_client_rs::{ConsumerOptions, SubcConsumer};
+use subc_protocol::manifest::ExecutionMode;
 
 use super::{wait_until, Probe, MODULE, WAIT};
 use crate::{
@@ -22,34 +29,52 @@ use crate::{
         forwarded_provider::{wait_pinned, Driver, ProviderLink},
         modeflip,
     },
-    remote_pairing::start_computer_with_modules,
+    qr_pairing::seed_window,
+    remote_pairing::{call as call_computer, seed_registry, start_computer_with_modules},
 };
-use subc_protocol::manifest::ExecutionMode;
 
-struct App {
-    input: WriteHalf<DuplexStream>,
-    output: Lines<BufReader<ReadHalf<DuplexStream>>>,
-}
+#[path = "../../../../app-stdio/tests/support/app.rs"]
+mod support;
 
-impl App {
-    async fn send(&mut self, request: Value) {
-        let line = format!("{request}\n");
-        self.input.write_all(line.as_bytes()).await.unwrap();
-    }
+use support::{by_id, App};
 
-    async fn next(&mut self) -> Value {
-        let line = timeout(WAIT + Duration::from_secs(5), self.output.next_line())
-            .await
-            .expect("the app gave no answer")
-            .unwrap()
-            .expect("the app's output ended");
-        serde_json::from_str(&line).unwrap()
-    }
-
-    async fn ask(&mut self, request: Value) -> Value {
-        self.send(request).await;
-        self.next().await
-    }
+/// Put into the app's storage what a join and the account's device list leave
+/// there: the sign-in, and rows for the app itself and for the computer.
+fn join_account(store: &MemoryStore, app: PublicKey, computer: PublicKey) {
+    let claims = URL_SAFE_NO_PAD.encode(json!({"account_id":"example"}).to_string());
+    let pin = AccountSigningKeyPin {
+        key_id: "example-key".into(),
+        ed25519_pubkey_hex: "11".repeat(32),
+    };
+    store
+        .publish_sign_in(format!("{claims}.unsigned"), pin.clone())
+        .unwrap();
+    let row = |key: PublicKey, name: &str, capabilities: &[&str]| RegistryRow {
+        x25519_pubkey_hex: key.to_hex(),
+        ed25519_pubkey_hex: "11".repeat(32),
+        name: name.into(),
+        platform: "linux".into(),
+        capabilities: capabilities.iter().map(|&name| name.to_owned()).collect(),
+        candidates: vec![],
+        last_seen_ms: 1u64.into(),
+        online: true,
+        reenrolled_after_tombstone: false,
+        enrollment_id: "example-enrollment".into(),
+        supersession_generation: None,
+    };
+    store
+        .apply_registry_view(
+            &account_binding_for_pin("example", &pin),
+            RegistryUpdateView::Snapshot {
+                server_seq: 1,
+                rows: vec![
+                    row(app, "Example desk", &[]),
+                    row(computer, "Example computer", &[FED_SERVE_CAPABILITY]),
+                ],
+                retained: Default::default(),
+            },
+        )
+        .unwrap();
 }
 
 fn call(id: &str, module: &str, method: &str, params: Value) -> Value {
@@ -58,7 +83,7 @@ fn call(id: &str, module: &str, method: &str, params: Value) -> Value {
 
 #[tokio::test]
 #[ignore = "requires a sibling daemon with test-support and loopback federation listeners"]
-async fn stdio_app_reads_changes_and_watches_over_a_real_daemon() {
+async fn stdio_app_pairs_reads_changes_and_watches_over_a_real_daemon() {
     let binary = ckdev_binary(std::path::PathBuf::from(
         std::env::var_os("CALLOSUM_OPERATOR_TEST_DAEMON").expect(
             "set CALLOSUM_OPERATOR_TEST_DAEMON to ck-subc-under-test built with --features test-support",
@@ -69,14 +94,16 @@ async fn stdio_app_reads_changes_and_watches_over_a_real_daemon() {
     let probe = Arc::new(Probe::default());
     let provider = ProviderLink::start(MODULE, Driver::Leaf(Arc::clone(&probe))).await;
     let tool = modeflip::Registration::prepare(ExecutionMode::Mutating, false, None).await;
-    let (daemon, _store, address) = start_computer_with_modules(
+    // The computer listens only once it has a paired device, and this test
+    // writes the open pairing window into its store itself.
+    let paired_already = DeviceKeypair::generate().unwrap().public();
+    let (daemon, store, address) = start_computer_with_modules(
         &binary,
         &computer,
-        key.public(),
-        "",
+        paired_already,
+        "approve\n",
         |settings| {
-            settings["peers"][0]["expose_profile"] = json!("desktop");
-            settings["expose_profiles"]["desktop"] = json!({"expose":[
+            settings["expose_profiles"]["mobile"] = json!({"expose":[
                 {"module":MODULE,"operation":"read"},
                 {"module":MODULE,"operation":"change"},
                 {"module":MODULE,"operation":"watch"},
@@ -89,17 +116,64 @@ async fn stdio_app_reads_changes_and_watches_over_a_real_daemon() {
     wait_pinned(&daemon.connection_file, MODULE, None, WAIT).await;
     tool.wait_ready(&daemon.connection_file, WAIT).await;
 
-    let device = Arc::new(Device::new(key));
-    device.store().pin_peer(computer.public()).unwrap();
-    device.connect(computer.public(), vec![address]).unwrap();
-    let (ours, theirs) = duplex(1 << 16);
-    let (reader, writer) = split(theirs);
-    let (output, input) = split(ours);
-    let running = tokio::spawn(fed_app_stdio::run(device, reader, writer));
-    let mut app = App {
-        input,
-        output: BufReader::new(output).lines(),
-    };
+    seed_registry(&store, &[(key.public(), "Example desk", "linux", "[]")]);
+    let secret = [0x83; 32];
+    let window = seed_window(
+        &rusqlite::Connection::open(&store).unwrap(),
+        &derive_psk(computer.public(), &secret),
+    );
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let code = QrPayload {
+        computer_key: computer.public(),
+        secret,
+        expiry_unix: u32::try_from(now).unwrap() + 300,
+        name: "Example computer".into(),
+        hints: vec![],
+    }
+    .encode()
+    .unwrap();
+
+    let device = Device::new(key.clone());
+    join_account(device.store(), key.public(), computer.public());
+    let mut app = App::start(Arc::new(device));
+    let shown = app
+        .ask(json!({"id":"pair","op":"pair","code":code,"addresses":[address]}))
+        .await;
+    let words: Vec<_> = shown["event"]["words"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no words to show: {shown}"))
+        .iter()
+        .map(|word| word.as_str().unwrap())
+        .collect();
+    let local = SubcConsumer::connect(&daemon.connection_file, ConsumerOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        call_computer(
+            &local,
+            PAIRING_QR_CONFIRM_OPERATION,
+            json!({"window_id":window,"words":words.join(" ")}),
+        )
+        .await
+        .unwrap(),
+        json!({"result":"granted"})
+    );
+    assert_eq!(
+        app.next().await,
+        json!({"id":"pair","event":{"granted":true}})
+    );
+    app.send(json!({"id":"confirm","op":"pair_confirm","pair":"pair","accepted":true}))
+        .await;
+    assert_eq!(
+        by_id([app.next().await, app.next().await]),
+        [
+            json!({"id":"confirm","ok":{}}),
+            json!({"id":"pair","ok":{"computer":computer.public().fingerprint()}})
+        ]
+    );
 
     // The first request goes out before there is a connection or a catalog.
     assert_eq!(
@@ -154,10 +228,8 @@ async fn stdio_app_reads_changes_and_watches_over_a_real_daemon() {
     assert_eq!(app.ask(watch("second")).await, notice("second"));
     app.send(json!({"id":"end","op":"unwatch","watch":"first"}))
         .await;
-    let mut ended = [app.next().await, app.next().await];
-    ended.sort_by_key(|line| line["id"].to_string());
     assert_eq!(
-        ended,
+        by_id([app.next().await, app.next().await]),
         [
             json!({"id":"end","ok":{}}),
             json!({"id":"first","ok":{"ended":"unsubscribed"}})
@@ -165,17 +237,10 @@ async fn stdio_app_reads_changes_and_watches_over_a_real_daemon() {
     );
 
     // The end of the input ends the other watch at the module too.
-    app.input.shutdown().await.unwrap();
     assert_eq!(
-        app.next().await,
-        json!({"id":"second","ok":{"ended":"unsubscribed"}})
+        app.end().await,
+        [json!({"id":"second","ok":{"ended":"unsubscribed"}})]
     );
-    assert!(timeout(WAIT, app.output.next_line())
-        .await
-        .expect("the app didn't end")
-        .unwrap()
-        .is_none());
-    timeout(WAIT, running).await.unwrap().unwrap().unwrap();
     wait_until("both watches cancelled at the module", || {
         probe.cancelled() == 2
     })

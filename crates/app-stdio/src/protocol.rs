@@ -17,11 +17,23 @@ pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_millis(DEFAULT_TIMEO
 
 pub(crate) enum Op {
     Join(Join),
-    Pair { code: String },
+    Pair {
+        code: String,
+        addresses: Vec<String>,
+    },
+    PairConfirm {
+        pair: Value,
+        accepted: bool,
+    },
     Catalog,
-    Call { target: Target, timeout: Duration },
+    Call {
+        target: Target,
+        timeout: Duration,
+    },
     Watch(Target),
-    Unwatch { watch: Value },
+    Unwatch {
+        watch: Value,
+    },
 }
 
 pub(crate) struct Join {
@@ -178,6 +190,14 @@ fn op(mut members: Map<String, Value>) -> Result<Op, Fault> {
         }),
         "pair" => Op::Pair {
             code: members.text("code")?,
+            addresses: members.addresses()?,
+        },
+        "pair_confirm" => Op::PairConfirm {
+            pair: members.id("pair")?,
+            accepted: match members.take("accepted") {
+                Some(Value::Bool(accepted)) => accepted,
+                _ => return Err(bad_request("`accepted` must be true or false")),
+            },
         },
         "catalog" => Op::Catalog,
         "call" => Op::Call {
@@ -191,7 +211,7 @@ fn op(mut members: Map<String, Value>) -> Result<Op, Fault> {
         _ => {
             return Err(Fault::new(
                 "unknown_op",
-                "the op must be join, pair, catalog, call, watch or unwatch",
+                "the op must be join, pair, pair_confirm, catalog, call, watch or unwatch",
             ))
         }
     };
@@ -233,6 +253,21 @@ impl Members {
                 _ => return Err(bad_request("`params` must be an object")),
             },
         })
+    }
+
+    fn addresses(&mut self) -> Result<Vec<String>, Fault> {
+        let refused = || bad_request("`addresses` must be a list of texts like 192.0.2.1:9444");
+        match self.take("addresses") {
+            None => Ok(Vec::new()),
+            Some(Value::Array(addresses)) => addresses
+                .into_iter()
+                .map(|address| match address {
+                    Value::String(address) if !address.is_empty() => Ok(address),
+                    _ => Err(refused()),
+                })
+                .collect(),
+            Some(_) => Err(refused()),
+        }
     }
 
     fn timeout(&mut self) -> Result<Duration, Fault> {

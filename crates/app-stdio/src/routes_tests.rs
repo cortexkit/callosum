@@ -1,32 +1,21 @@
 use std::time::Duration;
 
-use cortexkit_fed_client::{enrollment::enrollment_account, ClientStore};
-use fed_core::rdv::{AccountSigningKeyPin, RegistryChange};
+use cortexkit_fed_client::ClientStore;
+use fed_core::rdv::RegistryChange;
 use tokio::time::timeout;
 
 use super::*;
-use crate::test_rows::{delta, key, row, snapshot, tombstone};
+use crate::test_rows::{delta, key, row, sign_in, snapshot, tombstone};
 
 const HINT: &str = "192.0.2.1:9444";
 
 /// Routes of a device that has joined an account, and that account's binding.
 fn joined() -> (Routes, String) {
-    // Only the account in a token's readable part matters here:
-    // {"account_id":"example"}
-    let token = "eyJhY2NvdW50X2lkIjoiZXhhbXBsZSJ9.unsigned";
-    assert_eq!(enrollment_account(token).unwrap(), "example");
-    let pin = AccountSigningKeyPin {
-        key_id: "example-key".into(),
-        ed25519_pubkey_hex: "11".repeat(32),
-    };
     let store = Arc::new(MemoryStore::new());
-    store.publish_sign_in(token.into(), pin.clone()).unwrap();
+    let account = sign_in(&store);
     let engine = Arc::new(ClientCoordinator::new(store.clone()));
     let identity = Arc::new(DeviceKeypair::generate().unwrap());
-    (
-        Routes::new(identity, store, engine),
-        account_binding_for_pin("example", &pin),
-    )
+    (Routes::new(identity, store, engine), account)
 }
 
 fn direct(routes: &Routes, peer: PublicKey) -> Option<Vec<String>> {

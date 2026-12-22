@@ -17,7 +17,13 @@ mod protocol;
 mod routes;
 mod server;
 #[cfg(test)]
+#[path = "../tests/support/app.rs"]
+mod test_app;
+#[cfg(test)]
 mod test_rows;
+
+#[cfg(test)]
+extern crate self as fed_app_stdio;
 
 pub use device::Device;
 pub use memory::MemoryStore;

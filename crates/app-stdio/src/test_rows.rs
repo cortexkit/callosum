@@ -1,15 +1,36 @@
 //! Made-up device-list rows for this crate's unit tests.
 
-use cortexkit_fed_client::control::RegistryUpdateView;
+use cortexkit_fed_client::{
+    control::{account_binding_for_pin, RegistryUpdateView},
+    enrollment::enrollment_account,
+    CredentialStore,
+};
 use fed_core::{
     identity::{DeviceKeypair, PublicKey},
     rdv::{
-        Candidate, CandidateKind, CandidateProvenance, LocalTombstoneRecord, RegistryChange,
-        RegistryRow, FED_SERVE_CAPABILITY,
+        AccountSigningKeyPin, Candidate, CandidateKind, CandidateProvenance, LocalTombstoneRecord,
+        RegistryChange, RegistryRow, FED_SERVE_CAPABILITY,
     },
 };
 
+use crate::MemoryStore;
+
 pub(crate) const ACCOUNT: &str = "example-account-binding";
+
+/// Give the store the sign-in that a join leaves there, and return the
+/// binding of that account.
+pub(crate) fn sign_in(store: &MemoryStore) -> String {
+    // Only the account in a token's readable part matters here:
+    // {"account_id":"example"}
+    let token = "eyJhY2NvdW50X2lkIjoiZXhhbXBsZSJ9.unsigned";
+    assert_eq!(enrollment_account(token).unwrap(), "example");
+    let pin = AccountSigningKeyPin {
+        key_id: "example-key".into(),
+        ed25519_pubkey_hex: "11".repeat(32),
+    };
+    store.publish_sign_in(token.into(), pin.clone()).unwrap();
+    account_binding_for_pin("example", &pin)
+}
 
 pub(crate) fn key() -> PublicKey {
     DeviceKeypair::generate().unwrap().public()

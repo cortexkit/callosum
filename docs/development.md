@@ -54,13 +54,38 @@ come in another order.
 | `op` | Members | Events | `ok` |
 | --- | --- | --- | --- |
 | `join` | `control_url`, `account_id`, `account_token`, `device_name`, optional `signin_context` | `{"state":"pending","code":"…","enrollment_id":"…"}` if a person must approve the device. `code` is the 12 digits to compare, in three groups. `enrollment_id` names the request when approving it. | `{"fingerprint":"…","public_key":"…"}` once the device is active. `public_key` is the device's X25519 key, 64 lowercase hex digits. |
-| `pair` | `code`, the text of the QR code (`ckpair:1/…`) | `{"words":["…","…","…","…"]}` | `{"computer":"<fingerprint>"}` |
+| `pair` | `code`, the text of the QR code (`ckpair:1/…`), optional `addresses` (a list of `host:port`), extra addresses to try | `{"words":["…","…","…","…"]}` to type on the computer, then `{"granted":true}` once the computer granted | `{"computer":"<fingerprint>"}` |
+| `pair_confirm` | `pair` (the `id` of the pair request), `accepted` (true or false) | none | `{}` |
 | `catalog` | none | none | `{"modules":[…]}`: what the computer offers this device. Each module has `module`, `operations` and `tools`. Each of those has a `name` and a `kind`, `read` or `change`. An operation also has `watch`, true if it's for `watch` and not for `call`. |
 | `call` | `module`, `method`, `params`, optional `timeout_ms` (default 30000) | none | `{"reply": …}`, the module's reply as JSON |
 | `watch` | `module`, `method`, `params` | `{"notice": …}` for each notice | `{"ended":"<reason>"}` |
 | `unwatch` | `watch`, the `id` of the watch | none | `{}` |
 
-`pair` isn't built yet and answers with the error code `not_built_yet`.
+**Pairing.** The device must have joined an account first. After
+`{"granted":true}`, `pair` waits for `pair_confirm` for as long as it takes: did the
+command on the computer say that it accepted the words? Only `"accepted":true`
+saves the computer. If stdin ends before that, nothing is saved. A code never holds
+a loopback address, so a test on one machine passes `127.0.0.1:<port>` in
+`addresses`.
+
+`pair` ends with one of these error codes if it doesn't succeed:
+
+| Code | Meaning |
+| --- | --- |
+| `not_joined` | The device hasn't joined an account. |
+| `not_ready` | The account's device list hasn't arrived yet. Try again in a moment. |
+| `not_in_account` | The account's device list has no such computer. Nothing was dialed. |
+| `no_answer` | The computer was reached but didn't answer. The likeliest reason: this device isn't in the device list that the computer has. A wrong or used code looks the same. |
+| `no_network_path` | None of the addresses could be reached. |
+| `declined` | Somebody declined on the computer, or typed other words. |
+| `expired` | The code is too old, a newer one replaced it, or nobody typed the words in time. |
+| `not_confirmed` | `pair_confirm` said no. |
+| `not_a_pairing_code` | The text isn't a pairing code. |
+| `newer_version` | The code comes from a newer version. |
+| `failed` | Another fault; the message names it. |
+
+A code works only once. After any end that followed the words, the computer must
+show a new one.
 
 **Calls.**
 
@@ -94,7 +119,9 @@ service comes through as its code, without its text.
 **A private account service without TLS** needs
 `CALLOSUM_ALLOW_INSECURE_ENROLLMENT=1` in the program's environment.
 
-An example with made-up values. Lines with `>` go in, lines with `<` come out:
+An example with made-up values. Lines with `>` go in, lines with `<` come out. The
+`pair_confirm` comes after the person has seen the command on the computer accept
+the words.
 
 ```text
 > {"id":1,"op":"join","control_url":"https://account.example","account_id":"example-account","account_token":"example-token","device_name":"Example desk"}
@@ -102,9 +129,12 @@ An example with made-up values. Lines with `>` go in, lines with `<` come out:
 < {"id":1,"ok":{"fingerprint":"example-device","public_key":"0f…20"}}
 > {"id":2,"op":"pair","code":"ckpair:1/example"}
 < {"id":2,"event":{"words":["apple","river","stone","cloud"]}}
+< {"id":2,"event":{"granted":true}}
+> {"id":3,"op":"pair_confirm","pair":2,"accepted":true}
+< {"id":3,"ok":{}}
 < {"id":2,"ok":{"computer":"example-computer"}}
-> {"id":3,"op":"call","module":"example-notes","method":"notes.add","params":{"text":"Hello"}}
-< {"id":3,"ok":{"reply":{"note":"example-note"}}}
+> {"id":4,"op":"call","module":"example-notes","method":"notes.add","params":{"text":"Hello"}}
+< {"id":4,"ok":{"reply":{"note":"example-note"}}}
 ```
 
 ## Doctor log-template manifest

@@ -7,74 +7,18 @@ use fed_app_stdio::Device;
 use fed_core::identity::DeviceKeypair;
 use serde_json::{json, Value};
 use tokio::{
-    io::{
-        duplex, split, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream,
-        Lines, ReadHalf, WriteHalf,
-    },
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
-    task::JoinHandle,
     time::timeout,
 };
 
+#[path = "support/app.rs"]
+mod support;
+
+use support::{by_id, App};
+
 /// A hang guard for things that should happen.
 const WAIT: Duration = Duration::from_secs(30);
-
-struct App {
-    input: WriteHalf<DuplexStream>,
-    output: Lines<BufReader<ReadHalf<DuplexStream>>>,
-    running: JoinHandle<std::io::Result<()>>,
-}
-
-impl App {
-    fn start(device: Arc<Device>) -> Self {
-        let (ours, theirs) = duplex(1 << 16);
-        let (reader, writer) = split(theirs);
-        let (output, input) = split(ours);
-        Self {
-            input,
-            output: BufReader::new(output).lines(),
-            running: tokio::spawn(fed_app_stdio::run(device, reader, writer)),
-        }
-    }
-
-    async fn send(&mut self, line: impl std::fmt::Display) {
-        let line = format!("{line}\n");
-        self.input.write_all(line.as_bytes()).await.unwrap();
-    }
-
-    async fn next(&mut self) -> Value {
-        let line = timeout(WAIT, self.output.next_line())
-            .await
-            .expect("no answer")
-            .unwrap()
-            .expect("the output ended");
-        serde_json::from_str(&line).unwrap()
-    }
-
-    async fn ask(&mut self, line: impl std::fmt::Display) -> Value {
-        self.send(line).await;
-        self.next().await
-    }
-
-    /// End the input and return the lines still to come.
-    async fn end(mut self) -> Vec<Value> {
-        self.input.shutdown().await.unwrap();
-        let mut rest = Vec::new();
-        while let Some(line) = timeout(WAIT, self.output.next_line())
-            .await
-            .expect("the app didn't end with its input")
-            .unwrap()
-        {
-            rest.push(serde_json::from_str(&line).unwrap());
-        }
-        timeout(WAIT, self.running)
-            .await
-            .expect("the app didn't return")
-            .unwrap()
-            .unwrap();
-        rest
-    }
-}
 
 fn device() -> Arc<Device> {
     Arc::new(Device::new(DeviceKeypair::generate().unwrap()))
@@ -159,7 +103,22 @@ async fn bad_lines_get_an_error_and_the_app_goes_on() {
         (
             json!({"id": 7, "op": "pair", "code": secret}).to_string(),
             json!(7),
-            "not_built_yet",
+            "not_joined",
+        ),
+        (
+            json!({"id": 9, "op": "pair", "code": secret, "addresses": [secret, 1]}).to_string(),
+            json!(9),
+            "bad_request",
+        ),
+        (
+            json!({"id": 10, "op": "pair_confirm", "pair": 7, "accepted": secret}).to_string(),
+            json!(10),
+            "bad_request",
+        ),
+        (
+            json!({"id": 11, "op": "pair_confirm", "pair": 7, "accepted": true}).to_string(),
+            json!(11),
+            "nothing_to_confirm",
         ),
     ] {
         let answer = app.ask(&line).await;
@@ -215,9 +174,8 @@ async fn a_long_call_holds_up_no_other_request_and_ends_with_the_input() {
     let message = answer["error"]["message"].as_str().unwrap();
     assert!(message.contains("hasn't joined an account"), "{message}");
 
-    let mut rest = app.end().await;
-    rest.sort_by_key(|line| line["id"].to_string());
-    assert_eq!(rest.len(), 2, "{rest:?}");
+    let rest: [Value; 2] = app.end().await.try_into().unwrap();
+    let rest = by_id(rest);
     assert_eq!(rest[0]["id"], "long");
     assert_eq!(rest[0]["error"]["code"], "stopped");
     assert_eq!(rest[0]["error"]["ran"], "no");

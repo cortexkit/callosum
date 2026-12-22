@@ -346,8 +346,8 @@ fn reply(terminal: Terminal, ran: Option<Ran>) -> Result<Value, Fault> {
     if terminal.kind != CallFrameKind::Response {
         return Err(module_fault(&terminal.body).with_ran(ran));
     }
-    // Recovery marks every body as binary, so the flag doesn't say whether
-    // this one is JSON.
+    // Don't go by the terminal's binary flag: a reply that was lost with its
+    // connection and fetched again always has it, even when it's JSON.
     serde_json::from_slice::<Value>(&terminal.body)
         .map(|reply| json!({ "reply": reply }))
         .map_err(|_| Fault::new("reply_not_json", "the module's reply isn't JSON").with_ran(ran))
