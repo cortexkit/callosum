@@ -20,6 +20,9 @@ use crate::{blocking::run_blocking, store::FleetReportWrite};
 
 pub(super) const GUARD: &str = "subc";
 const BUSY_BACKOFF: Duration = Duration::from_secs(5);
+/// The first wait after a reply that never came or can't be read. It doubles
+/// up to the regular redelivery time.
+const UNKNOWN_BACKOFF: Duration = Duration::from_secs(5);
 
 #[async_trait::async_trait]
 pub(super) trait SettingsDaemon: Send + Sync {
@@ -50,6 +53,10 @@ pub(super) enum DeliveryError {
     NotAdvertised,
     Busy,
     Refused,
+    /// The connection to the daemon ended. Its successor starts a new cut.
+    ConnectionLost,
+    /// No reply in time, or one that can't be read. The daemon may have
+    /// applied the settings.
     UnknownOutcome(String),
     Local(String),
 }
@@ -120,12 +127,14 @@ pub(super) struct SettingsAttempt {
     heads: Vec<String>,
     devices: Vec<FleetDeliverDevice>,
     retry: RetrySettings,
+    /// How long to wait if this attempt's outcome stays unknown.
+    unknown_backoff: Duration,
 }
 
 enum RetrySettings {
+    /// Only a new cut delivers again.
     Cut,
-    Keys,
-    At(Instant),
+    /// A changed setting or device key delivers again, and so does the time.
     ChangeOr(Option<Instant>),
 }
 
@@ -145,6 +154,16 @@ impl SettingsAttempt {
                 .collect(),
             devices: sweep.devices.clone(),
             retry: RetrySettings::Cut,
+            unknown_backoff: UNKNOWN_BACKOFF,
+        }
+    }
+
+    /// Begin the attempt after `last`, waiting longer if its outcome was
+    /// unknown too.
+    pub fn after(last: Option<&Self>, sweep: &SettingsSweep) -> Self {
+        Self {
+            unknown_backoff: last.map_or(UNKNOWN_BACKOFF, |last| last.unknown_backoff),
+            ..Self::new(sweep)
         }
     }
 
@@ -158,23 +177,27 @@ impl SettingsAttempt {
     }
 
     pub fn finished(&mut self, result: &Result<(), DeliveryError>, backstop: Duration) {
-        let now = Instant::now();
-        self.retry = match result {
-            Ok(()) => RetrySettings::ChangeOr((!self.heads.is_empty()).then_some(now + backstop)),
-            Err(DeliveryError::Busy) => RetrySettings::At(now + BUSY_BACKOFF),
-            Err(DeliveryError::Refused) => RetrySettings::Keys,
-            Err(DeliveryError::Local(_)) => RetrySettings::ChangeOr(Some(now + backstop)),
-            Err(DeliveryError::NotAdvertised | DeliveryError::UnknownOutcome(_)) => {
-                RetrySettings::Cut
+        let unknown_backoff = std::mem::replace(&mut self.unknown_backoff, UNKNOWN_BACKOFF);
+        let wait = match result {
+            Ok(()) => (!self.heads.is_empty()).then_some(backstop),
+            Err(DeliveryError::Busy) => Some(BUSY_BACKOFF),
+            Err(DeliveryError::Refused) => None,
+            Err(DeliveryError::Local(_)) => Some(backstop),
+            Err(DeliveryError::UnknownOutcome(_)) => {
+                self.unknown_backoff = (unknown_backoff * 2).min(backstop);
+                Some(unknown_backoff)
+            }
+            Err(DeliveryError::NotAdvertised | DeliveryError::ConnectionLost) => {
+                self.retry = RetrySettings::Cut;
+                return;
             }
         };
+        self.retry = RetrySettings::ChangeOr(wait.map(|wait| Instant::now() + wait));
     }
 
     pub fn due(&self, sweep: &SettingsSweep) -> bool {
         match self.retry {
             RetrySettings::Cut => false,
-            RetrySettings::Keys => self.devices != sweep.devices,
-            RetrySettings::At(at) => Instant::now() >= at,
             RetrySettings::ChangeOr(at) => {
                 !self.unchanged(sweep) || at.is_some_and(|at| Instant::now() >= at)
             }
@@ -183,9 +206,8 @@ impl SettingsAttempt {
 
     pub fn deadline(&self) -> Option<Instant> {
         match self.retry {
-            RetrySettings::At(at) => Some(at),
             RetrySettings::ChangeOr(at) => at,
-            _ => None,
+            RetrySettings::Cut => None,
         }
     }
 }
@@ -267,46 +289,50 @@ impl FleetCarrier {
             biased;
             () = lease.cancelled.cancelled() => return Err(DeliveryError::UnknownOutcome("fleet changed".into())),
             result = tokio::time::timeout(CALL_TIMEOUT, daemon.deliver(request)) => {
-                result.unwrap_or(Err(ConfigFleetDeliverError::ConnectionLost)).map_err(delivery_error)?
+                result
+                    .map_err(|_| DeliveryError::UnknownOutcome("no reply in time".into()))?
+                    .map_err(delivery_error)?
             }
         };
+        let hashes: Vec<_> = batch.iter().map(|delivery| delivery.hash.clone()).collect();
         let answers = self
             .settings_answers(lease, batch, response)
             .map_err(DeliveryError::UnknownOutcome)?;
-        if answers.is_empty() {
+        if hashes.is_empty() {
             return Ok(());
         }
         let carrier = self.clone();
         let lease = lease.clone();
         let changed = run_blocking("fleet settings answers", move || {
-            let fence = carrier.fence.lock().unwrap_or_else(|p| p.into_inner());
-            if !fence
-                .active
-                .as_ref()
-                .is_some_and(|active| active.generation == lease.generation)
-            {
-                return Ok(false);
-            }
-            let mut changed = false;
-            for entry in answers {
-                changed |= carrier
-                    .store
-                    .fleet_write_report(FleetReportWrite {
-                        answer: &entry.answer,
-                        answer_bytes: &entry.canonical,
-                        record: &entry.record,
-                        seq: None,
-                        incarnation: GUARD,
-                    })
-                    .map_err(|error| error.to_string())?;
-            }
-            Ok::<_, String>(changed)
+            carrier
+                .while_current(&lease, || {
+                    carrier
+                        .store
+                        .fleet_settings_delivered(&lease.id, &hashes, fed_core::time::now_ms())
+                        .map_err(|error| error.to_string())?;
+                    let mut changed = false;
+                    for entry in answers {
+                        changed |= carrier
+                            .store
+                            .fleet_write_report(FleetReportWrite {
+                                answer: &entry.answer,
+                                answer_bytes: &entry.canonical,
+                                record: &entry.record,
+                                seq: None,
+                                incarnation: GUARD,
+                            })
+                            .map_err(|error| error.to_string())?;
+                    }
+                    Ok::<_, String>(changed)
+                })
+                .unwrap_or(Ok(false))
         })
         .await
         .map_err(|error| DeliveryError::Local(error.to_string()))?
         .map_err(DeliveryError::Local)?;
         if changed {
             self.signal();
+            self.queued_publication();
         }
         Ok(())
     }
@@ -360,6 +386,7 @@ fn delivery_error(error: ConfigFleetDeliverError) -> DeliveryError {
     static PROTOCOL_ERRORS: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
     match error {
         ConfigFleetDeliverError::NotAdvertised => DeliveryError::NotAdvertised,
+        ConfigFleetDeliverError::ConnectionLost => DeliveryError::ConnectionLost,
         ConfigFleetDeliverError::Refused(body) if body.code == "config_busy" => DeliveryError::Busy,
         ConfigFleetDeliverError::Refused(body) => {
             if first_notice(&REFUSALS, &body.code) {

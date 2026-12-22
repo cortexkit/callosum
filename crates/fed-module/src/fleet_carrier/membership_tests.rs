@@ -456,3 +456,53 @@ async fn membership_refreshes_on_start_catalog_and_five_minute_backstop_and_keep
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
 }
+
+/// The process remembers its own rotations, but not those before it started.
+/// Without the hub's history, this computer's older revokes look forged.
+#[test]
+fn own_revoke_signed_before_a_rotation_verifies_after_a_restart() {
+    let fixture = Fixture::new();
+    let carrier = &fixture.carrier;
+    let lease = carrier.active().unwrap();
+    let guards = fixture.guards.borrow().clone();
+    let old = SigningKey::from_bytes(&[33; 32]);
+    let new = SigningKey::from_bytes(&[34; 32]);
+    let old_key = old.verifying_key().to_bytes();
+    let new_key = new.verifying_key().to_bytes();
+    let record = fleet_revoke();
+    let signer = Signer::Computer {
+        box_id: SELF.into(),
+    };
+    let signature = old
+        .sign(&records::signing_input(&record, &signer))
+        .to_bytes();
+    let entry = BucketEntry {
+        key: records::bucket_key(&record).unwrap(),
+        revision: 1,
+        bytes: Some(records::encode_container(&record, &signer, &signature, None).unwrap()),
+    };
+    let view = |current, removed| {
+        let row = member(SELF, Some(current), &[old_key], removed);
+        Some(Arc::new(reply(Some(HUB_SPKI), false, vec![row])))
+    };
+    let delivered = |history: &mut ComputerHistory, own, view| {
+        let book = history.build(SELF, vec![], own, view);
+        let entry = std::slice::from_ref(&entry);
+        let sweep = carrier
+            .scan_with_book(&lease, &guards, entry, &[], &book)
+            .unwrap();
+        sweep.deliveries.len()
+    };
+    let mut history = ComputerHistory::default();
+    assert_eq!(
+        delivered(&mut history, Some(new_key), view(new_key, false)),
+        1
+    );
+    // The vault restarting doesn't make the row's history doubtful.
+    assert_eq!(delivered(&mut history, None, view(new_key, false)), 1);
+    // A row that names another key, or a removed row, vouches for nothing.
+    for view in [view([9; 32], false), view(new_key, true), None] {
+        let mut history = ComputerHistory::default();
+        assert_eq!(delivered(&mut history, Some(new_key), view), 0);
+    }
+}

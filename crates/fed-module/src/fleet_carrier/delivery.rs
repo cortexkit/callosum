@@ -1,27 +1,36 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::{atomic::Ordering, Arc},
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use cortexkit_fleet_records::{bucket_key, fingerprint, result::State, Context, Record, Refusal};
-use futures_util::StreamExt as _;
+use cortexkit_fleet_records::{fingerprint, Record};
+use futures_util::{FutureExt as _, StreamExt as _};
 use serde_json::json;
-use tokio::time::Instant;
+use tokio::{task::JoinSet, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    keybook::FleetKeyBook,
-    protocol::{decode_record, prefilter, Decision, Meta, PERMISSIONS},
-    settings::{self, SettingDelivery, SettingsAttempt, SettingsSweep},
-    Bucket, BucketEntry, FleetCarrier, FleetLease, Guard, Guards, REVOKE, SETTING,
+    inventory::{Delivery, Inventory, Sweep, DELIVERY_RETRY},
+    protocol::Meta,
+    settings::{DeliveryError, SettingsAttempt, SettingsSweep},
+    Bucket, BucketEntry, FleetCarrier, FleetLease, Guard, GuardError, Guards,
 };
-use crate::{blocking::run_blocking, store::SeenFleetContainer};
+use crate::blocking::run_blocking;
 
 const FLEET_REFRESH: Duration = Duration::from_secs(3600);
-const DELIVERY_RETRY: Duration = Duration::from_secs(600);
+const IDENTITY_RETRY: Duration = Duration::from_secs(1);
+const IDENTITY_RETRY_MAX: Duration = Duration::from_secs(60);
 const REOPEN: Duration = Duration::from_secs(5);
+/// The first pause after a guard didn't answer. It doubles up to
+/// [`DELIVERY_RETRY`].
+const GUARD_RETRY: Duration = Duration::from_secs(5);
+/// How many records a guard gets before the next look at what it needs, so a
+/// revoke that arrives during a long backlog is next.
+const LANE_BATCH: usize = 16;
+/// The least time between two passes asked for by reports or key changes.
+const SWEEP_GAP: Duration = Duration::from_millis(100);
 
 impl FleetCarrier {
     pub async fn run(self: Arc<Self>, stop: CancellationToken) {
@@ -49,49 +58,75 @@ impl FleetCarrier {
         }
     }
 
+    /// Read the fleet hourly, and soon again after a read that failed.
     async fn refresh_identity(self: &Arc<Self>) {
-        let mut hourly = tokio::time::interval(FLEET_REFRESH);
-        hourly.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut backoff = IDENTITY_RETRY;
+        let mut next = Instant::now();
         loop {
-            hourly.tick().await;
-            self.refresh_fleet().await;
-        }
-    }
-
-    pub(super) async fn refresh_fleet(self: &Arc<Self>) {
-        let _read = self.identity_read.lock().await;
-        let current = self.identity.current().await;
-        let carrier = self.clone();
-        let _ = run_blocking("fleet identity fence", move || carrier.set_fleet(current)).await;
-    }
-
-    pub(super) fn set_fleet(&self, current: Result<Option<String>, String>) {
-        let mut fence = self.fence.lock().unwrap_or_else(|p| p.into_inner());
-        if matches!((&fence.active, &current), (Some(old), Ok(Some(id))) if old.id == *id) {
-            return;
-        }
-        if let Some(old) = fence.active.take() {
-            old.cancelled.cancel();
-        }
-        if let Ok(current) = current {
-            match self.store.fleet_drop_other_outboxes(current.as_deref()) {
-                Ok(()) => {
-                    if let Some(id) = current {
-                        fence.generation = fence.generation.wrapping_add(1);
-                        fence.active = Some(FleetLease {
-                            id,
-                            generation: fence.generation,
-                            cancelled: CancellationToken::new(),
-                        });
+            tokio::select! {
+                () = tokio::time::sleep_until(next) => {
+                    if self.refresh_fleet().await {
+                        backoff = IDENTITY_RETRY;
+                        next = Instant::now() + FLEET_REFRESH;
+                    } else {
+                        next = Instant::now() + backoff;
+                        backoff = (backoff * 2).min(IDENTITY_RETRY_MAX);
                     }
                 }
-                Err(error) => {
-                    tracing::warn!(target: "runtime", %error, "could not fence the old fleet's outbox")
+                () = self.identity_retry.notified() => {
+                    next = next.min(Instant::now() + backoff);
                 }
             }
         }
-        self.recut();
-        self.signal();
+    }
+
+    /// Read which fleet this computer is in. Returns whether the answer is in
+    /// force; a failed read changes nothing.
+    pub(super) async fn refresh_fleet(self: &Arc<Self>) -> bool {
+        let _read = self.identity_read.lock().await;
+        let current = self.identity.current().await;
+        let carrier = self.clone();
+        run_blocking("fleet identity fence", move || carrier.set_fleet(current))
+            .await
+            .unwrap_or(false)
+    }
+
+    /// A vault that can't answer hasn't said that this computer left its
+    /// fleet, so only a successful read ends the current one.
+    pub(super) fn set_fleet(&self, current: Result<Option<String>, String>) -> bool {
+        let current = match current {
+            Ok(current) => current,
+            Err(error) => {
+                tracing::debug!(target: "runtime", %error, "could not read the current fleet; keeping the last answer");
+                return false;
+            }
+        };
+        let mut generation = self.fence.lock().unwrap_or_else(|p| p.into_inner());
+        let old = self.active();
+        let unchanged = old.as_ref().map(|old| &old.id) == current.as_ref();
+        if unchanged && old.is_some() {
+            return true;
+        }
+        if let Some(old) = old {
+            old.cancelled.cancel();
+            self.current.send_replace(None);
+        }
+        let fenced = self.store.fleet_drop_others(current.as_deref());
+        if let Err(error) = &fenced {
+            tracing::warn!(target: "runtime", %error, "could not clear the old fleet's rows");
+        } else {
+            *generation = generation.wrapping_add(1);
+            self.current.send_replace(current.map(|id| FleetLease {
+                id,
+                generation: *generation,
+                cancelled: CancellationToken::new(),
+            }));
+        }
+        if !unchanged {
+            self.recut();
+            self.signal();
+        }
+        fenced.is_ok()
     }
 
     async fn track_keys(self: &Arc<Self>) {
@@ -106,16 +141,34 @@ impl FleetCarrier {
             .runtime
             .as_ref()
             .map(|runtime| runtime.announced_own_key_changes());
+        let mut last = None;
         loop {
+            // The store's revision also moves on this process's own writes, so
+            // most wake-ups find the same keys and end here.
             let carrier = self.clone();
-            if let Ok(Ok(book)) = run_blocking("refresh fleet keys", move || carrier.book()).await {
-                if let Some(lease) = self.active() {
-                    let mut results = self.results.lock().unwrap_or_else(|p| p.into_inner());
+            let known = last.take();
+            let refreshed = run_blocking("refresh fleet keys", move || {
+                let Ok(book) = carrier.book() else {
+                    return (known, false);
+                };
+                if known.as_ref() == Some(&book) {
+                    return (known, false);
+                }
+                if let Some(lease) = carrier.active() {
+                    let mut results = carrier.results.lock().unwrap_or_else(|p| p.into_inner());
                     if results.fleet == lease.id {
                         results.recheck(&lease, &book);
                     }
                 }
-                self.signal();
+                (Some(book), true)
+            })
+            .await;
+            if let Ok((book, changed)) = refreshed {
+                last = book;
+                if changed {
+                    self.signal();
+                    self.want_records();
+                }
             }
             tokio::select! {
                 _ = pairing.changed() => {},
@@ -136,13 +189,17 @@ impl FleetCarrier {
         let Some(bucket) = &self.bucket else { return };
         let mut requested = self.cut_requested.subscribe();
         let mut guards = self.guards.clone();
+        let mut cuts = 0;
+        let inventory = Arc::<Mutex<Inventory>>::default();
         loop {
             requested.borrow_and_update();
             let registrations = guards.borrow_and_update().clone();
             if let Some(lease) = self.active() {
+                cuts += 1;
                 let run = async {
                     let cut = bucket.watch(&lease.id, Bucket::Records, "").await?;
-                    self.record_cut(&lease, &registrations, cut).await
+                    self.record_cut(&lease, &registrations, cut, (cuts, inventory.clone()))
+                        .await
                 };
                 tokio::select! {
                     biased;
@@ -167,7 +224,19 @@ impl FleetCarrier {
                     self.observe_results(&lease, cut.entries).await?;
                     let mut changes = cut.changes;
                     while let Some(entry) = changes.next().await {
-                        self.observe_results(&lease, vec![entry?]).await?;
+                        let mut batch = vec![entry?];
+                        let end = loop {
+                            match changes.next().now_or_never() {
+                                Some(Some(Ok(entry))) => batch.push(entry),
+                                Some(Some(Err(error))) => break Some(Err(error)),
+                                Some(None) => break Some(Ok(())),
+                                None => break None,
+                            }
+                        };
+                        self.observe_results(&lease, batch).await?;
+                        if let Some(end) = end {
+                            return end;
+                        }
                     }
                     Ok::<_, String>(())
                 };
@@ -191,15 +260,12 @@ impl FleetCarrier {
         let lease = lease.clone();
         run_blocking("verify fleet results", move || {
             let keys = carrier.book()?;
-            let fence = carrier.fence.lock().unwrap_or_else(|p| p.into_inner());
-            if !fence
-                .active
-                .as_ref()
-                .is_some_and(|active| active.generation == lease.generation)
-            {
+            let mut results = carrier.results.lock().unwrap_or_else(|p| p.into_inner());
+            // Checked with the results held: a later fleet's results replace
+            // these, never the other way round.
+            if !carrier.is_current(&lease) {
                 return Ok::<_, String>(());
             }
-            let mut results = carrier.results.lock().unwrap_or_else(|p| p.into_inner());
             if results.fleet != lease.id {
                 *results = super::status::Results::default();
                 results.fleet.clone_from(&lease.id);
@@ -215,178 +281,227 @@ impl FleetCarrier {
         Ok(())
     }
 
+    /// Follow the record bucket from one cut until its watch ends, handing
+    /// each guard its records. Guards and the daemon work on their own, so a
+    /// guard that hangs holds up neither the others nor the reading of the hub.
     async fn record_cut(
         self: &Arc<Self>,
         lease: &FleetLease,
         guards: &Guards,
         cut: super::BucketCut,
+        inventory: (u64, Arc<Mutex<Inventory>>),
     ) -> Result<(), String> {
         let through = cut.through;
         let mut changes = cut.changes;
-        let initial: Arc<[BucketEntry]> = cut.entries.into();
-        let mut inventory = BTreeMap::<String, BucketEntry>::new();
-        let mut sent = BTreeSet::new();
-        let mut attempts = BTreeMap::<String, Instant>::new();
-        let mut settings_attempt = None::<SettingsAttempt>;
-        let mut changed = self.changed.subscribe();
-        for entry in initial.iter() {
-            self.republish_deleted(lease, guards, entry).await?;
-        }
+        let hub_keys = HubKeys::new(self, &cut.entries);
+        let mut loaded = Some(cut.entries);
+        let mut updates = Vec::new();
+        let mut lanes = BTreeMap::<String, GuardLane>::new();
+        let mut settings = SettingsLane::default();
+        let mut work = JoinSet::<Result<Done, String>>::new();
+        let mut wanted = self.records_wanted.subscribe();
         loop {
-            changed.borrow_and_update();
-            // An error queued behind the initial snapshot invalidates its barrier.
-            while let Some(next) = futures_util::FutureExt::now_or_never(changes.next()) {
-                self.apply_update(
+            wanted.borrow_and_update();
+            // An error queued behind the cut invalidates its barrier.
+            while let Some(next) = changes.next().now_or_never() {
+                updates.push(hub_keys.follow(next)?);
+            }
+            let swept_at = Instant::now();
+            let sweep = self
+                .sweep_records(
                     lease,
                     guards,
-                    &mut inventory,
-                    next.ok_or("fleet records watch ended")??,
+                    &inventory,
+                    loaded.take(),
+                    std::mem::take(&mut updates),
+                    settings.busy || lanes.values().any(|lane| lane.busy),
                 )
                 .await?;
-            }
-            let sweep = {
-                let carrier = self.clone();
-                let initial = initial.clone();
-                let updated: Vec<_> = inventory.values().cloned().collect();
-                let lease = lease.clone();
-                let guards = guards.clone();
-                run_blocking("fleet record pre-filter", move || {
-                    carrier.scan(&lease, &guards, &initial, &updated)
-                })
-                .await
-                .map_err(|error| error.to_string())??
-            };
-            let mut changed_status = false;
-            for delivery in sweep.deliveries {
-                if attempts
-                    .get(&delivery.hash)
-                    .is_some_and(|last| last.elapsed() < DELIVERY_RETRY)
-                {
-                    continue;
-                }
-                attempts.insert(delivery.hash.clone(), Instant::now());
-                if lease.cancelled.is_cancelled() {
-                    return Ok(());
-                }
-                let _receipt = self.begin_delivery(lease, &delivery);
-                if self
-                    .caller
-                    .call(
-                        &delivery.guard,
-                        "fleet.record_deliver",
-                        json!({"container_b64url":URL_SAFE_NO_PAD.encode(&delivery.bytes)}),
-                    )
-                    .await
-                    .is_ok()
-                {
-                    self.stamp_delivery(lease, &delivery).await?;
-                } else {
-                    tracing::debug!(target: "runtime", issuer = %delivery.guard.module, "fleet record delivery awaits retry");
-                }
-                changed_status = true;
-            }
-            if sweep.changed || changed_status {
+            if sweep.changed {
                 self.signal();
             }
-            // A watch can end while the guard is handling a delivery. Check
-            // it again before announcing that this cut is safe to act on.
-            if let Some(next) = futures_util::FutureExt::now_or_never(changes.next()) {
-                self.apply_update(
-                    lease,
-                    guards,
-                    &mut inventory,
-                    next.ok_or("fleet records watch ended")??,
-                )
-                .await?;
+            // A watch can end during the pass. Check it again before telling
+            // a guard that this cut is safe to act on.
+            if let Some(next) = changes.next().now_or_never() {
+                updates.push(hub_keys.follow(next)?);
                 continue;
             }
-            if !sweep.held_revoke {
-                for guard in guards
-                    .values()
-                    .filter(|guard| guard.ready && !sweep.blocked.contains(&guard.module))
-                {
-                    if sent.contains(&guard.module) {
-                        continue;
-                    }
-                    if lease.cancelled.is_cancelled() {
-                        return Ok(());
-                    }
-                    // A watch can wait silently for a lost bucket to return.
-                    // Require a live read before telling a guard its records are caught up.
-                    let bucket = self.bucket.as_ref().ok_or("hub unavailable")?;
-                    bucket.get(&lease.id, Bucket::Records, "revoke").await?;
-                    // The guard may adopt a new fleet while this call is in
-                    // flight; naming the cut's fleet lets it ignore a
-                    // caught-up that belongs to the old one.
-                    let params = json!({"through":through, "fleet_id":lease.id});
-                    if self
-                        .caller
-                        .call(guard, "fleet.records_caught_up", params)
-                        .await
-                        .is_ok()
-                    {
-                        sent.insert(guard.module.clone());
-                    }
+            let mut wake = Instant::now() + sweep.next_check;
+            let mut offered = BTreeMap::<String, Vec<Delivery>>::new();
+            for delivery in sweep.deliveries {
+                offered
+                    .entry(delivery.guard.module.clone())
+                    .or_default()
+                    .push(delivery);
+            }
+            for guard in guards.values().filter(|guard| guard.ready) {
+                let lane = lanes.entry(guard.module.clone()).or_default();
+                if lane.busy {
+                    continue;
+                }
+                if let Some(until) = lane.paused_until() {
+                    wake = wake.min(until);
+                    continue;
+                }
+                let mut batch = offered.remove(&guard.module).unwrap_or_default();
+                batch.retain(|delivery| lane.due(&delivery.hash));
+                batch.truncate(LANE_BATCH);
+                let (carrier, lease) = (self.clone(), lease.clone());
+                if !batch.is_empty() {
+                    lane.busy = true;
+                    work.spawn(carrier.deliver_batch(lease, guard.module.clone(), batch));
+                } else if !lane.caught_up && !sweep.blocked.contains(&guard.module) {
+                    lane.busy = true;
+                    work.spawn(carrier.tell_caught_up(lease, guard.clone(), through));
                 }
             }
-            let settings_available = self.settings_available();
-            if settings_available
-                && settings_attempt
-                    .as_ref()
-                    .is_none_or(|last| last.due(&sweep.settings))
-            {
-                let mut attempt = SettingsAttempt::new(&sweep.settings);
-                let result = self.deliver_settings(lease, sweep.settings).await;
-                attempt.finished(&result, DELIVERY_RETRY);
-                settings_attempt = Some(attempt);
-                if let Err(error) = result {
-                    tracing::debug!(target: "runtime", ?error, "fleet settings delivery did not get a usable reply");
+            if self.settings_available() {
+                if let Some(attempt) = settings.start(&sweep.settings) {
+                    let (carrier, lease) = (self.clone(), lease.clone());
+                    work.spawn(async move {
+                        let result = carrier.deliver_settings(&lease, sweep.settings).await;
+                        Ok(Done::Settings(attempt, result))
+                    });
                 }
-            }
-            let mut retry_at = Instant::now() + sweep.next_check;
-            if settings_available {
-                if let Some(deadline) = settings_attempt
-                    .as_ref()
-                    .and_then(SettingsAttempt::deadline)
-                {
-                    retry_at = retry_at.min(deadline);
-                }
+                wake = settings.deadline().map_or(wake, |at| wake.min(at));
             }
             tokio::select! {
                 biased;
-                next = changes.next() => self.apply_update(lease, guards, &mut inventory, next.ok_or("fleet records watch ended")??).await?,
-                _ = changed.changed() => {},
-                () = tokio::time::sleep_until(retry_at) => {},
+                next = changes.next() => updates.push(hub_keys.follow(next)?),
+                Some(done) = work.join_next() => {
+                    match done.map_err(|error| error.to_string())?? {
+                        Done::Delivered { module, attempted, answered } => {
+                            let lane = lanes.entry(module).or_default();
+                            let now = Instant::now();
+                            lane.attempts.extend(attempted.into_iter().map(|hash| (hash, now)));
+                            lane.finish(answered);
+                            self.signal();
+                        }
+                        Done::CaughtUp { module, answered } => {
+                            let lane = lanes.entry(module).or_default();
+                            lane.caught_up = answered;
+                            lane.finish(answered);
+                        }
+                        Done::Settings(attempt, result) => settings.finish(attempt, result),
+                    }
+                }
+                _ = wanted.changed() => {
+                    // A guard that restarts reports on every record at once.
+                    tokio::time::sleep_until(swept_at + SWEEP_GAP).await;
+                }
+                () = tokio::time::sleep_until(wake) => {},
             }
         }
     }
 
-    async fn apply_update(
+    async fn sweep_records(
         self: &Arc<Self>,
         lease: &FleetLease,
         guards: &Guards,
-        inventory: &mut BTreeMap<String, BucketEntry>,
-        entry: BucketEntry,
-    ) -> Result<(), String> {
-        if entry.bytes.is_none() {
-            self.republish_deleted(lease, guards, &entry).await?;
-            if !entry.key.starts_with("setting.") {
-                return Ok(());
+        (cut, inventory): &(u64, Arc<Mutex<Inventory>>),
+        loaded: Option<Vec<BucketEntry>>,
+        updates: Vec<BucketEntry>,
+        delivering: bool,
+    ) -> Result<Sweep, String> {
+        let carrier = self.clone();
+        let lease = lease.clone();
+        let guards = guards.clone();
+        let cut = *cut;
+        let inventory = inventory.clone();
+        run_blocking("check fleet records", move || {
+            let book = carrier.book()?;
+            let mut inventory = inventory.lock().unwrap_or_else(|p| p.into_inner());
+            if !inventory.claim(cut) {
+                return Err("a newer cut replaced this one".into());
             }
-        }
-        inventory.insert(entry.key.clone(), entry);
-        Ok(())
+            if let Some(entries) = loaded {
+                inventory.load(&lease, entries);
+            }
+            for entry in updates {
+                inventory.apply(entry);
+            }
+            inventory.set_delivering(delivering);
+            carrier.sweep(&lease, &guards, &mut inventory, book)
+        })
+        .await
+        .map_err(|error| error.to_string())?
     }
 
-    fn begin_delivery(&self, lease: &FleetLease, delivery: &Delivery) -> Receipt<'_> {
+    /// Hand one guard some of its records, stopping at the first one it
+    /// doesn't answer.
+    async fn deliver_batch(
+        self: Arc<Self>,
+        lease: FleetLease,
+        module: String,
+        batch: Vec<Delivery>,
+    ) -> Result<Done, String> {
+        let mut attempted = Vec::new();
+        let mut answered = true;
+        for delivery in batch {
+            let _receipt = self.begin_delivery(&lease, &delivery);
+            let params = json!({"container_b64url":URL_SAFE_NO_PAD.encode(&delivery.bytes)});
+            match self
+                .caller
+                .call(&delivery.guard, "fleet.record_deliver", params)
+                .await
+            {
+                Ok(_) => self.stamp_delivery(&lease, &delivery).await?,
+                Err(error) => {
+                    tracing::debug!(target: "runtime", issuer = %module, %error, "fleet record delivery awaits retry");
+                    if matches!(error, GuardError::Unanswered(_)) {
+                        answered = false;
+                        break;
+                    }
+                }
+            }
+            attempted.push(delivery.hash);
+        }
+        Ok(Done::Delivered {
+            module,
+            attempted,
+            answered,
+        })
+    }
+
+    async fn tell_caught_up(
+        self: Arc<Self>,
+        lease: FleetLease,
+        guard: Guard,
+        through: u64,
+    ) -> Result<Done, String> {
+        // A watch can wait silently for a lost bucket to return.
+        // Require a live read before telling a guard its records are caught up.
+        let bucket = self.bucket.as_ref().ok_or("hub unavailable")?;
+        bucket.get(&lease.id, Bucket::Records, "revoke").await?;
+        // The guard may adopt a new fleet while this call is in flight; naming
+        // the cut's fleet lets it ignore a caught-up that belongs to the old one.
+        let params = json!({"through":through, "fleet_id":lease.id});
+        let sent = self
+            .caller
+            .call(&guard, "fleet.records_caught_up", params)
+            .await;
+        Ok(Done::CaughtUp {
+            module: guard.module,
+            answered: sent.is_ok(),
+        })
+    }
+
+    fn begin_delivery(self: &Arc<Self>, lease: &FleetLease, delivery: &Delivery) -> Receipt {
         // A guard can report from inside its delivery handler, before the
         // terminal reply allows us to persist the delivery receipt.
-        *self.delivering.lock().unwrap_or_else(|p| p.into_inner()) = Some(InFlight {
-            generation: lease.generation,
-            record: delivery.record.clone(),
-            guard: delivery.guard.clone(),
-        });
-        Receipt(self)
+        let module = delivery.guard.module.clone();
+        self.delivering
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                module.clone(),
+                InFlight {
+                    generation: lease.generation,
+                    record: delivery.record.clone(),
+                    guard: delivery.guard.clone(),
+                },
+            );
+        Receipt(self.clone(), module)
     }
 
     pub(super) fn in_flight_record(
@@ -397,7 +512,7 @@ impl FleetCarrier {
         digest: &str,
     ) -> Option<Vec<u8>> {
         let inflight = self.delivering.lock().unwrap_or_else(|p| p.into_inner());
-        let flight = inflight.as_ref()?;
+        let flight = inflight.get(&guard.module)?;
         if flight.generation != lease.generation
             || &flight.guard != guard
             || fingerprint(&flight.record) != digest
@@ -412,246 +527,155 @@ impl FleetCarrier {
         self: &Arc<Self>,
         lease: &FleetLease,
         delivery: &Delivery,
-    ) -> Result<bool, String> {
+    ) -> Result<(), String> {
         let carrier = self.clone();
         let lease = lease.clone();
         let hash = delivery.hash.clone();
         let guard = delivery.guard.clone();
         run_blocking("fleet delivery receipt", move || {
-            let fence = carrier.fence.lock().unwrap_or_else(|p| p.into_inner());
-            if !fence
-                .active
-                .as_ref()
-                .is_some_and(|active| active.generation == lease.generation)
-            {
-                return Ok(false);
-            }
-            let guards = carrier.guards.borrow();
-            if guards.get(&guard.module) != Some(&guard) {
-                return Ok(false);
-            }
             carrier
-                .store
-                .fleet_delivered(&lease.id, &hash, &guard.token(), fed_core::time::now_ms())
-                .map_err(|error| error.to_string())?;
-            Ok(true)
+                .while_current(&lease, || {
+                    if !carrier.is_live(&guard) {
+                        return Ok(());
+                    }
+                    carrier.store.fleet_delivered(
+                        &lease.id,
+                        &hash,
+                        &guard.token(),
+                        fed_core::time::now_ms(),
+                    )
+                })
+                .unwrap_or(Ok(()))
         })
         .await
         .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
+    }
+}
+
+/// What one guard is doing. A guard that doesn't answer is left alone for a
+/// while, longer each time.
+#[derive(Default)]
+struct GuardLane {
+    busy: bool,
+    caught_up: bool,
+    /// When each record was last handed over. A guard that took a record
+    /// without reporting on it gets it again after a while.
+    attempts: BTreeMap<String, Instant>,
+    pause: Option<(Instant, Duration)>,
+}
+
+impl GuardLane {
+    fn due(&self, hash: &str) -> bool {
+        self.attempts
+            .get(hash)
+            .is_none_or(|last| last.elapsed() >= DELIVERY_RETRY)
     }
 
-    pub(super) fn scan(
-        &self,
-        lease: &FleetLease,
-        guards: &Guards,
-        initial: &[BucketEntry],
-        updated: &[BucketEntry],
-    ) -> Result<Sweep, String> {
-        let book = self.book()?;
-        self.scan_with_book(lease, guards, initial, updated, &book)
+    fn paused_until(&self) -> Option<Instant> {
+        let (until, _) = self.pause?;
+        (Instant::now() < until).then_some(until)
     }
 
-    pub(super) fn scan_with_book(
-        &self,
-        lease: &FleetLease,
-        guards: &Guards,
-        initial: &[BucketEntry],
-        updated: &[BucketEntry],
-        book: &FleetKeyBook,
-    ) -> Result<Sweep, String> {
-        if lease.cancelled.is_cancelled() {
-            return Err("fleet changed".into());
-        }
-        let now = fed_core::time::now_ms();
-        let mut sweep = Sweep {
-            next_check: DELIVERY_RETRY,
-            ..Sweep::default()
-        };
-        if self.settings_daemon.is_some() {
-            sweep.settings.load_devices(book)?;
-        }
-        let mut handled = BTreeSet::new();
-        for (in_cut, entry) in initial
-            .iter()
-            .map(|entry| (true, entry))
-            .chain(updated.iter().map(|entry| (false, entry)))
-        {
-            if lease.cancelled.is_cancelled() {
-                return Err("fleet changed".into());
-            }
-            if let Some(bytes) = &entry.bytes {
-                let hash = fingerprint(bytes);
-                if !handled.insert((entry.key.as_str(), hash.clone())) {
-                    continue;
-                }
-                if !in_cut {
-                    // A new setting slot value replaces the initial snapshot's
-                    // value, even if the replacement fails the pre-filter.
-                    sweep.settings.heads.remove(&entry.key);
-                }
-                self.scan_one(lease, guards, book, now, entry, &hash, &mut sweep, in_cut)?;
-            } else if !in_cut {
-                sweep.settings.heads.remove(&entry.key);
-            }
-        }
-        Ok(sweep)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn scan_one(
-        &self,
-        lease: &FleetLease,
-        guards: &Guards,
-        book: &FleetKeyBook,
-        now: u64,
-        entry: &BucketEntry,
-        hash: &str,
-        sweep: &mut Sweep,
-        in_cut: bool,
-    ) -> Result<(), String> {
-        let Some(bytes) = &entry.bytes else {
-            return Ok(());
-        };
-        let (decision, payload) = prefilter(
-            bytes,
-            Context {
-                expected_kinds: PERMISSIONS,
-                fleet_id: &lease.id,
-                machine_id: &self.machine,
-                now_ms: now,
-                keys: book,
-                first_apply: false,
-            },
-        );
-        let (record, outcome, dropped) = match decision {
-            Decision::Deliver(record) => (Some(record), "deliver", false),
-            Decision::Hold(reason) => (decode_record(bytes), reason.code(), false),
-            Decision::Ignore(Refusal::NotAddressed) => {
-                (decode_record(bytes), "not_addressed", false)
-            }
-            Decision::Ignore(reason) => (None, reason.code(), false),
-            Decision::Drop(reason) => (None, reason.code(), true),
-        };
-        let meta = record.as_ref().and_then(Meta::from_record);
-        let wrong_slot = record
-            .as_ref()
-            .is_some_and(|record| bucket_key(record).ok().as_ref() != Some(&entry.key));
-        let canonical = record
-            .as_ref()
-            .and_then(|record| record.canonical_bytes().ok());
-        let digest = canonical.as_ref().map(|bytes| fingerprint(bytes));
-        let changed = self
-            .store
-            .fleet_seen(
-                &lease.id,
-                SeenFleetContainer {
-                    hash,
-                    key: &entry.key,
-                    outcome: if wrong_slot { "wrong_slot" } else { outcome },
-                    record: meta
-                        .as_ref()
-                        .zip(canonical.as_deref())
-                        .zip(digest.as_deref())
-                        .map(|((meta, canonical), digest)| {
-                            (meta.id, digest, meta.issuer, canonical)
-                        }),
-                },
-            )
-            .map_err(|error| error.to_string())?;
-        if changed && (dropped || wrong_slot) {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-        }
-        sweep.changed |= changed;
-        let (Some(meta), Some(digest), Some(record)) = (meta, digest, record.as_ref()) else {
-            return Ok(());
-        };
-        if wrong_slot {
-            return Ok(());
-        }
-        if outcome == "issued_in_future" {
-            let delay = meta
-                .issued_at_ms
-                .saturating_sub(now)
-                .saturating_sub(super::protocol::CLOCK_SKEW_MS);
-            sweep.next_check = sweep.next_check.min(Duration::from_millis(delay.max(1)));
-        }
-        if meta.kind == SETTING && meta.issuer == settings::GUARD {
-            if outcome == "deliver" {
-                let payload = payload.ok_or("verified fleet setting has no payload")?;
-                sweep.settings.heads.insert(
-                    entry.key.clone(),
-                    SettingDelivery {
-                        id: meta.id.into(),
-                        digest,
-                        hash: hash.into(),
-                        record: canonical.expect("verified record has canonical bytes"),
-                        wire: settings::detach_verified(bytes, &payload)?,
-                    },
-                );
-            }
-            return Ok(());
-        }
-        let held = matches!(outcome, "signer_unknown" | "issued_in_future");
-        if held && meta.kind == REVOKE {
-            sweep.held_revoke = true;
-        }
-        if in_cut && held && meta.kind == SETTING {
-            sweep.blocked.insert(meta.issuer.to_owned());
-        }
-        if outcome != "deliver" {
-            return Ok(());
-        }
-        let guard = guards.get(meta.issuer);
-        let answered = if let (Some(guard), Some(answer)) = (
-            guard,
-            self.store
-                .fleet_answer(&lease.id, meta.id, &digest)
-                .map_err(|error| error.to_string())?,
-        ) {
-            answer.incarnation == guard.token()
-                && matches!(Record::decode(&answer.answer), Ok(Record::Result(result)) if result.state != State::Waiting)
-        } else {
-            false
-        };
-        if !answered && in_cut && matches!(meta.kind, REVOKE | SETTING) {
-            sweep.blocked.insert(meta.issuer.to_owned());
-        }
-        if let Some(guard) =
-            guard.filter(|guard| guard.ready && guard.kinds.contains(&record.kind()))
-        {
-            if !answered
-                || !self
-                    .store
-                    .fleet_was_delivered(&lease.id, hash, &guard.token())
-                    .map_err(|error| error.to_string())?
-            {
-                sweep.deliveries.push(Delivery {
-                    hash: hash.into(),
-                    guard: guard.clone(),
-                    bytes: bytes.clone(),
-                    record: canonical.expect("verified record has canonical bytes"),
-                });
-            }
-        }
-        Ok(())
+    fn finish(&mut self, answered: bool) {
+        self.busy = false;
+        self.pause = (!answered).then(|| {
+            let delay = self
+                .pause
+                .map_or(GUARD_RETRY, |(_, last)| (last * 2).min(DELIVERY_RETRY));
+            (Instant::now() + delay, delay)
+        });
     }
 }
 
 #[derive(Default)]
-pub(super) struct Sweep {
-    pub held_revoke: bool,
-    pub blocked: BTreeSet<String>,
-    pub deliveries: Vec<Delivery>,
-    pub settings: SettingsSweep,
-    next_check: Duration,
-    changed: bool,
+struct SettingsLane {
+    busy: bool,
+    last: Option<SettingsAttempt>,
 }
 
-pub(super) struct Delivery {
-    pub hash: String,
-    guard: Guard,
-    bytes: Vec<u8>,
-    record: Vec<u8>,
+impl SettingsLane {
+    /// Begin a delivery if one is due.
+    fn start(&mut self, sweep: &SettingsSweep) -> Option<SettingsAttempt> {
+        if self.busy || self.last.as_ref().is_some_and(|last| !last.due(sweep)) {
+            return None;
+        }
+        self.busy = true;
+        Some(SettingsAttempt::after(self.last.as_ref(), sweep))
+    }
+
+    fn finish(&mut self, mut attempt: SettingsAttempt, result: Result<(), DeliveryError>) {
+        attempt.finished(&result, DELIVERY_RETRY);
+        if let Err(error) = result {
+            tracing::debug!(target: "runtime", ?error, "fleet settings delivery did not get a usable reply");
+        }
+        self.busy = false;
+        self.last = Some(attempt);
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        let last = self.last.as_ref().filter(|_| !self.busy)?;
+        last.deadline()
+    }
+}
+
+/// How a piece of work started by a cut ended. An error ends the cut.
+enum Done {
+    Delivered {
+        module: String,
+        attempted: Vec<String>,
+        answered: bool,
+    },
+    CaughtUp {
+        module: String,
+        answered: bool,
+    },
+    Settings(SettingsAttempt, Result<(), DeliveryError>),
+}
+
+/// The grant and revoke keys the hub holds, for as long as a cut is followed.
+struct HubKeys<'a>(&'a FleetCarrier);
+
+impl<'a> HubKeys<'a> {
+    fn new(carrier: &'a FleetCarrier, entries: &[BucketEntry]) -> Self {
+        let keys = entries
+            .iter()
+            .filter(|entry| entry.bytes.is_some() && is_permission(&entry.key))
+            .map(|entry| entry.key.clone())
+            .collect();
+        *carrier.hub_keys.lock().unwrap_or_else(|p| p.into_inner()) = Some(keys);
+        carrier.republish.notify_one();
+        Self(carrier)
+    }
+
+    fn follow(&self, next: Option<Result<BucketEntry, String>>) -> Result<BucketEntry, String> {
+        let entry = next.ok_or("fleet records watch ended")??;
+        if is_permission(&entry.key) {
+            let mut keys = self.0.hub_keys.lock().unwrap_or_else(|p| p.into_inner());
+            let keys = keys.get_or_insert_default();
+            if entry.bytes.is_some() {
+                keys.insert(entry.key.clone());
+            } else {
+                keys.remove(&entry.key);
+                self.0.republish.notify_one();
+            }
+        }
+        Ok(entry)
+    }
+}
+
+impl Drop for HubKeys<'_> {
+    fn drop(&mut self) {
+        self.0
+            .hub_keys
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+    }
+}
+
+fn is_permission(key: &str) -> bool {
+    key.starts_with("grant.") || key.starts_with("revoke.")
 }
 
 pub(super) struct InFlight {
@@ -660,13 +684,14 @@ pub(super) struct InFlight {
     record: Vec<u8>,
 }
 
-struct Receipt<'a>(&'a FleetCarrier);
-impl Drop for Receipt<'_> {
+struct Receipt(Arc<FleetCarrier>, String);
+
+impl Drop for Receipt {
     fn drop(&mut self) {
         self.0
             .delivering
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .take();
+            .remove(&self.1);
     }
 }

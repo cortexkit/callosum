@@ -30,6 +30,7 @@ impl Default for HealthState {
             audit_unacknowledged_breaks: std::sync::atomic::AtomicU64::new(0),
             audit_oldest_retained_ms: std::sync::Mutex::new(None),
             audit_store: std::sync::OnceLock::new(),
+            dispatch: std::sync::OnceLock::new(),
             stored_policy: StdMutex::default(),
             rendezvous: std::sync::Mutex::new(RendezvousHealth::Disabled),
             rendezvous_credential_error: AtomicBool::new(false),
@@ -132,13 +133,18 @@ impl BusPublishHealth {
 #[derive(Default)]
 struct HealthIssues {
     failing: Option<&'static str>,
-    degraded: [Option<Cow<'static, str>>; 13],
+    degraded: [Option<Cow<'static, str>>; 14],
 }
 
 /// The health reason while audit rows go unrecorded. One plain line, well
 /// within the summary limit even beside the longest other reason.
 pub(super) const AUDIT_ROWS_UNRECORDED: &str =
     "device activity history isn't being recorded; see the Connected Devices log";
+
+/// The health reason while no forwarded call can reach a module, see
+/// [`ConsumerDispatchShared::forwarding_blocked`].
+pub(super) const FORWARDING_BLOCKED: &str =
+    "paired devices can't use this computer; restart Connected Devices to fix it";
 
 /// The listen address startup could not open, kept for health.
 pub(super) struct ListenFailure {
@@ -241,6 +247,12 @@ impl HealthState {
     /// attached is the one watched.
     pub fn attach_audit_store(&self, store: &Arc<FedStore>) {
         let _ = self.audit_store.set(Arc::downgrade(store));
+    }
+
+    /// Watch the local dispatch: health degrades while its connection to the
+    /// daemon refuses every forwarded call.
+    pub fn attach_dispatch(&self, dispatch: &Arc<ConsumerDispatchShared>) {
+        let _ = self.dispatch.set(Arc::downgrade(dispatch));
     }
 
     fn audit_store(&self) -> Option<Arc<FedStore>> {
@@ -1404,6 +1416,11 @@ impl HealthState {
         let audit_unrecorded = self
             .audit_store()
             .is_some_and(|store| store.audit_rows_unrecorded());
+        let forwarding_blocked = self
+            .dispatch
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|dispatch| dispatch.forwarding_blocked());
         const RENDEZVOUS_REFUSED: &str = "the device connection service refused the connection";
         let rendezvous_failure = total == 0 && rendezvous_down;
         let failing = if rendezvous == RendezvousHealth::AccountKeyMismatch {
@@ -1439,6 +1456,7 @@ impl HealthState {
         HealthIssues {
             failing,
             degraded: [
+                forwarding_blocked.then_some(Cow::Borrowed(FORWARDING_BLOCKED)),
                 audit_broken.then_some(Cow::Borrowed(
                     "device activity history could not be verified",
                 )),

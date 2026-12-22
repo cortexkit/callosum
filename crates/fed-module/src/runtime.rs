@@ -395,6 +395,7 @@ pub struct HealthState {
     /// The store whose audit commits health watches, once the daemon has
     /// attached it. Weak, so health never keeps a closed store alive.
     audit_store: std::sync::OnceLock<std::sync::Weak<FedStore>>,
+    dispatch: std::sync::OnceLock<std::sync::Weak<ConsumerDispatchShared>>,
     stored_policy: StdMutex<device_configuration::StoredPolicyHealth>,
     #[cfg(test)]
     before_policy_snapshot: StdMutex<Option<OneShotTestHook>>,

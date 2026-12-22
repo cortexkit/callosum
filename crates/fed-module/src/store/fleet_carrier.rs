@@ -18,8 +18,27 @@ pub(crate) struct FleetReportWrite<'a> {
 pub(crate) struct FleetAnswer {
     pub answer: Vec<u8>,
     pub record: Vec<u8>,
-    pub incarnation: String,
     pub queued: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct FleetMarks {
+    answered: BTreeMap<(String, String), String>,
+    delivered: BTreeMap<String, String>,
+}
+
+impl FleetMarks {
+    /// The guard process whose answer settles a record.
+    pub fn answered_by(&self, id: &str, digest: &str) -> Option<&str> {
+        self.answered
+            .get(&(id.to_owned(), digest.to_owned()))
+            .map(String::as_str)
+    }
+
+    /// The guard process that last took a container.
+    pub fn delivered_to(&self, hash: &str) -> Option<&str> {
+        self.delivered.get(hash).map(String::as_str)
+    }
 }
 
 #[derive(Clone)]
@@ -30,35 +49,165 @@ pub(crate) struct FleetPublication {
     pub issuer: String,
     pub value: Vec<u8>,
     pub floor: u64,
-    pub seq: Option<Vec<u8>>,
-    pub incarnation: Option<String>,
 }
 
 impl FedStore {
+    /// Occupy the store's writer while `hold` runs.
+    #[cfg(test)]
+    pub(crate) fn hold_writer_for_test(&self, hold: impl FnOnce()) -> Result<(), StoreError> {
+        self.store.with_conn(|_| {
+            hold();
+            Ok(())
+        })
+    }
+
+    /// How many container and answer rows the store holds.
+    #[cfg(test)]
+    pub(crate) fn fleet_row_counts(&self) -> Result<(i64, i64), StoreError> {
+        self.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM fleet_containers_seen), (SELECT COUNT(*) FROM fleet_answers)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+    }
+
+    /// Save what checking containers found, in one transaction. A refused
+    /// container gets no row of its own, or anyone who can write the hub could
+    /// grow this table; it only updates the row of one accepted earlier.
+    /// Returns whether a row changed.
     pub(crate) fn fleet_seen(
         &self,
         fleet: &str,
-        seen: SeenFleetContainer<'_>,
+        seen: &[SeenFleetContainer<'_>],
     ) -> Result<bool, StoreError> {
-        let (id, digest, issuer, record) = seen
-            .record
-            .map_or((None, None, None, None), |(id, digest, issuer, record)| {
-                (Some(id), Some(digest), Some(issuer), Some(record))
-            });
         self.store.with_conn(|conn| {
-            let changed = conn.execute(
-                "INSERT INTO fleet_containers_seen (fleet_id, container_hash, record_id, record_digest, issuer, record, bucket_key, outcome)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                 ON CONFLICT(fleet_id, container_hash) DO UPDATE SET
-                    outcome = excluded.outcome, bucket_key = excluded.bucket_key,
-                    record_id = COALESCE(record_id, excluded.record_id),
-                    record_digest = COALESCE(record_digest, excluded.record_digest),
-                    issuer = COALESCE(issuer, excluded.issuer), record = COALESCE(record, excluded.record)
-                 WHERE (outcome != excluded.outcome OR bucket_key != excluded.bucket_key)
-                     AND (excluded.outcome != 'wrong_slot' OR outcome = 'wrong_slot')",
-                rusqlite::params![fleet, seen.hash, id, digest, issuer, record, seen.key, seen.outcome],
-            )?;
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let mut changed = 0;
+            {
+                let mut accepted = tx.prepare(
+                    "INSERT INTO fleet_containers_seen (fleet_id, container_hash, bucket_key, outcome, record_id, record_digest, issuer, record)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(fleet_id, container_hash) DO UPDATE SET
+                        outcome = excluded.outcome, bucket_key = excluded.bucket_key,
+                        record_id = COALESCE(record_id, excluded.record_id),
+                        record_digest = COALESCE(record_digest, excluded.record_digest),
+                        issuer = COALESCE(issuer, excluded.issuer), record = COALESCE(record, excluded.record)
+                     WHERE outcome != excluded.outcome OR bucket_key != excluded.bucket_key",
+                )?;
+                // A copy in another record's place says nothing about the
+                // same container in its own.
+                let mut refused = tx.prepare(
+                    "UPDATE fleet_containers_seen SET outcome = ?4
+                     WHERE fleet_id = ?1 AND container_hash = ?2 AND bucket_key = ?3 AND outcome != ?4",
+                )?;
+                for row in seen {
+                    changed += match row.record {
+                        Some((id, digest, issuer, record)) => accepted.execute(rusqlite::params![
+                            fleet, row.hash, row.key, row.outcome, id, digest, issuer, record
+                        ])?,
+                        None => refused
+                            .execute(rusqlite::params![fleet, row.hash, row.key, row.outcome])?,
+                    };
+                }
+            }
+            tx.commit()?;
             Ok(changed != 0)
+        })
+    }
+
+    /// Which guard processes have answered and received this fleet's records.
+    pub(crate) fn fleet_marks(&self, fleet: &str) -> Result<FleetMarks, StoreError> {
+        self.store.with_read(|conn| {
+            let mut answered = BTreeMap::new();
+            let mut query = conn.prepare_cached(
+                "SELECT record_id, record_digest, answered_by, answer FROM fleet_answers WHERE fleet_id = ?1",
+            )?;
+            let mut rows = query.query([fleet])?;
+            while let Some(row) = rows.next()? {
+                if crate::fleet_carrier::settles(row.get_ref(3)?.as_blob()?) {
+                    answered.insert((row.get(0)?, row.get(1)?), row.get(2)?);
+                }
+            }
+            let mut query = conn.prepare_cached(
+                "SELECT container_hash, delivered_to FROM fleet_containers_seen
+                 WHERE fleet_id = ?1 AND delivered_to IS NOT NULL",
+            )?;
+            let delivered = query
+                .query_map([fleet], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(FleetMarks {
+                answered,
+                delivered,
+            })
+        })
+    }
+
+    /// Delete the rows of containers the hub no longer holds, given every one
+    /// it does hold. A container handed to a guard keeps its row until the
+    /// guard has answered and the answer is published. Settings change often
+    /// and never come back, so a replaced one goes with its answer, unless it
+    /// was delivered after `settings_since_ms`: an app can still be showing
+    /// it. Answers about grants and revokes stay, with the revision their next
+    /// publication has to exceed, because a guard can publish those records
+    /// again.
+    pub(crate) fn fleet_prune(
+        &self,
+        fleet: &str,
+        live: &[&str],
+        settings_since_ms: u64,
+    ) -> Result<(), StoreError> {
+        let live = serde_json::to_string(live).expect("hashes serialize");
+        self.store.with_conn(|conn| {
+            let since = sql_integer(settings_since_ms)?;
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            tx.execute(
+                "DELETE FROM fleet_answers AS a WHERE fleet_id = ?1
+                   AND EXISTS (SELECT 1 FROM fleet_containers_seen s WHERE s.fleet_id = ?1
+                       AND s.record_id = a.record_id AND s.record_digest = a.record_digest
+                       AND s.bucket_key LIKE 'setting.%')
+                   AND NOT EXISTS (SELECT 1 FROM fleet_containers_seen s WHERE s.fleet_id = ?1
+                       AND s.record_id = a.record_id AND s.record_digest = a.record_digest
+                       AND (s.delivered_at_ms > ?3 OR s.container_hash IN (SELECT value FROM json_each(?2))))
+                   AND NOT EXISTS (SELECT 1 FROM fleet_outbox o WHERE o.fleet_id = ?1 AND o.kind = 'answer'
+                       AND o.record_id = a.record_id AND o.record_digest = a.record_digest)",
+                rusqlite::params![fleet, live, since],
+            )?;
+            tx.execute(
+                "DELETE FROM fleet_containers_seen AS s WHERE fleet_id = ?1
+                   AND outcome != 'published_local'
+                   AND container_hash NOT IN (SELECT value FROM json_each(?2))
+                   AND NOT EXISTS (SELECT 1 FROM fleet_outbox o WHERE o.fleet_id = ?1 AND o.kind = 'answer'
+                       AND o.record_id = s.record_id AND o.record_digest = s.record_digest)
+                   AND CASE WHEN bucket_key LIKE 'setting.%'
+                       THEN delivered_at_ms IS NULL OR delivered_at_ms <= ?3
+                       ELSE delivered_to IS NULL OR EXISTS (SELECT 1 FROM fleet_answers a WHERE a.fleet_id = ?1
+                           AND a.record_id = s.record_id AND a.record_digest = s.record_digest) END",
+                rusqlite::params![fleet, live, since],
+            )?;
+            tx.commit()
+        })
+    }
+
+    /// Note when the daemon first took these settings. It gets the settings in
+    /// force again and again, whether it has answered or not, so nothing notes
+    /// which daemon process has them.
+    pub(crate) fn fleet_settings_delivered(
+        &self,
+        fleet: &str,
+        hashes: &[String],
+        now: u64,
+    ) -> Result<(), StoreError> {
+        let hashes = serde_json::to_string(hashes).expect("hashes serialize");
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "UPDATE fleet_containers_seen SET delivered_at_ms = ?3
+                 WHERE fleet_id = ?1 AND delivered_at_ms IS NULL
+                   AND container_hash IN (SELECT value FROM json_each(?2))",
+                rusqlite::params![fleet, hashes, sql_integer(now)?],
+            )?;
+            Ok(())
         })
     }
 
@@ -78,18 +227,6 @@ impl FedStore {
         })
     }
 
-    pub(crate) fn fleet_was_delivered(
-        &self,
-        fleet: &str,
-        hash: &str,
-        incarnation: &str,
-    ) -> Result<bool, StoreError> {
-        self.store.with_conn(|conn| conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM fleet_containers_seen WHERE fleet_id = ?1 AND container_hash = ?2 AND delivered_to = ?3)",
-            rusqlite::params![fleet, hash, incarnation], |row| row.get(0),
-        ))
-    }
-
     pub(crate) fn fleet_record_for_report(
         &self,
         fleet: &str,
@@ -98,7 +235,7 @@ impl FedStore {
         issuer: &str,
         incarnation: &str,
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        self.store.with_conn(|conn| {
+        self.store.with_read(|conn| {
             conn.query_row(
                 "SELECT value FROM fleet_outbox WHERE fleet_id = ?1 AND kind = 'revoke' AND record_id = ?2 AND record_digest = ?3 AND issuer = ?4
                  UNION ALL SELECT record FROM fleet_containers_seen WHERE fleet_id = ?1 AND record_id = ?2 AND record_digest = ?3 AND issuer = ?4 AND delivered_to = ?5 LIMIT 1",
@@ -113,7 +250,7 @@ impl FedStore {
         id: &str,
         digest: &str,
     ) -> Result<Option<(Vec<u8>, String)>, StoreError> {
-        self.store.with_conn(|conn| {
+        self.store.with_read(|conn| {
             conn.query_row(
                 "SELECT record, outcome FROM fleet_containers_seen
                  WHERE fleet_id = ?1 AND record_id = ?2 AND record_digest = ?3 AND (delivered_at_ms IS NOT NULL OR outcome IN ('deliver', 'signer_unknown', 'issued_in_future', 'not_addressed', 'published_local'))
@@ -129,7 +266,7 @@ impl FedStore {
         id: &str,
         digest: &str,
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        self.store.with_conn(|conn| {
+        self.store.with_read(|conn| {
             conn.query_row(
                 "SELECT value FROM fleet_outbox WHERE fleet_id = ?1 AND kind = 'revoke' AND record_id = ?2 AND record_digest = ?3",
                 rusqlite::params![fleet, id, digest], |row| row.get(0),
@@ -154,53 +291,93 @@ impl FedStore {
         })
     }
 
+    /// Save a guard's verdict on a record, and queue it for publication if it
+    /// differs from the last one. A guard that restarts reports on everything
+    /// it holds again, so a repeated verdict only notes who gave it. Returns
+    /// whether something was queued.
     pub(crate) fn fleet_write_report(
         &self,
         report: FleetReportWrite<'_>,
     ) -> Result<bool, StoreError> {
-        use cortexkit_fleet_records::Record;
+        struct Previous {
+            answer: Vec<u8>,
+            issuer: String,
+            seq: Option<Vec<u8>>,
+            answered_by: String,
+            /// Published already, or queued to be.
+            handled: bool,
+        }
 
         self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             let answer = report.answer;
-            if report.seq.is_none() {
-                // The daemon has no sequence number. Compare its verdict, not
-                // the time or revision added by the carrier.
-                let previous: Option<Vec<u8>> = tx.query_row(
-                    "SELECT answer FROM fleet_answers WHERE fleet_id = ?1 AND record_id = ?2 AND record_digest = ?3 AND issuer = ?4",
-                    rusqlite::params![answer.fleet_id, answer.record_id, answer.record_digest, answer.guard],
-                    |row| row.get(0),
-                ).optional()?;
-                if matches!(previous.as_deref().map(Record::decode), Some(Ok(Record::Result(previous)))
-                    if previous.state == answer.state && previous.reason == answer.reason
-                        && previous.superseded_by == answer.superseded_by)
-                {
+            // A big-endian blob preserves the full unsigned counter range and its ordering.
+            let seq = report.seq.map(|seq| seq.to_be_bytes().to_vec());
+            let previous = tx.query_row(
+                "SELECT answer, issuer, seq, answered_by, published_version IS NOT NULL OR EXISTS(
+                    SELECT 1 FROM fleet_outbox WHERE fleet_id = ?1 AND kind = 'answer' AND record_id = ?2 AND record_digest = ?3
+                 ) FROM fleet_answers WHERE fleet_id = ?1 AND record_id = ?2 AND record_digest = ?3",
+                rusqlite::params![answer.fleet_id, answer.record_id, answer.record_digest],
+                |row| Ok(Previous {
+                    answer: row.get(0)?,
+                    issuer: row.get(1)?,
+                    seq: row.get(2)?,
+                    answered_by: row.get(3)?,
+                    handled: row.get(4)?,
+                }),
+            ).optional()?;
+            if let Some(previous) = previous {
+                if previous.issuer != answer.guard {
+                    return Ok(false);
+                }
+                let same_spawn = previous.answered_by == report.incarnation;
+                // A new guard spawn can start with a restored counter. Within one
+                // spawn, a replay at or below the last counter changes nothing.
+                if same_spawn && seq.is_some() && previous.seq >= seq {
+                    return Ok(false);
+                }
+                if previous.handled && same_verdict(&previous.answer, answer) {
+                    if !same_spawn || previous.seq != seq {
+                        tx.execute(
+                            "UPDATE fleet_answers SET seq = ?4, answered_by = ?5
+                             WHERE fleet_id = ?1 AND record_id = ?2 AND record_digest = ?3",
+                            rusqlite::params![answer.fleet_id, answer.record_id, answer.record_digest, seq, report.incarnation],
+                        )?;
+                        tx.commit()?;
+                    }
                     return Ok(false);
                 }
             }
-            // A big-endian blob preserves the full unsigned counter range and its ordering.
-            let seq = report.seq.map(u64::to_be_bytes);
-            // A new guard spawn can start with a restored counter. Within one
-            // spawn, a replay at or below the last counter changes nothing.
-            let changed = tx.execute(
+            tx.execute(
                 "INSERT INTO fleet_answers (fleet_id, record_id, record_digest, issuer, seq, answered_by, answer, record)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(fleet_id, record_id, record_digest) DO UPDATE SET
-                    seq = excluded.seq, answered_by = excluded.answered_by, answer = excluded.answer
-                 WHERE issuer = excluded.issuer
-                    AND (excluded.seq IS NULL OR answered_by != excluded.answered_by OR seq IS NULL OR seq < excluded.seq)",
-                rusqlite::params![answer.fleet_id, answer.record_id, answer.record_digest, answer.guard, seq.as_ref().map(|seq| seq.as_slice()), report.incarnation, report.answer_bytes, report.record],
+                    seq = excluded.seq, answered_by = excluded.answered_by, answer = excluded.answer",
+                rusqlite::params![answer.fleet_id, answer.record_id, answer.record_digest, answer.guard, seq, report.incarnation, report.answer_bytes, report.record],
             )?;
-            if changed != 0 {
-                tx.execute(
-                    "INSERT INTO fleet_outbox (fleet_id, kind, record_id, record_digest, issuer, value)
-                     VALUES (?1, 'answer', ?2, ?3, ?4, ?5)
-                     ON CONFLICT(fleet_id, kind, record_id, record_digest) DO UPDATE SET value = excluded.value",
-                    rusqlite::params![answer.fleet_id, answer.record_id, answer.record_digest, answer.guard, report.answer_bytes],
-                )?;
-            }
+            tx.execute(
+                "INSERT INTO fleet_outbox (fleet_id, kind, record_id, record_digest, issuer, value)
+                 VALUES (?1, 'answer', ?2, ?3, ?4, ?5)
+                 ON CONFLICT(fleet_id, kind, record_id, record_digest) DO UPDATE SET value = excluded.value",
+                rusqlite::params![answer.fleet_id, answer.record_id, answer.record_digest, answer.guard, report.answer_bytes],
+            )?;
             tx.commit()?;
-            Ok(changed != 0)
+            Ok(true)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fleet_answer_seq(
+        &self,
+        fleet: &str,
+        id: &str,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        self.store.with_read(|conn| {
+            conn.query_row(
+                "SELECT seq FROM fleet_answers WHERE fleet_id = ?1 AND record_id = ?2",
+                [fleet, id],
+                |row| row.get(0),
+            )
         })
     }
 
@@ -210,28 +387,29 @@ impl FedStore {
         id: &str,
         digest: &str,
     ) -> Result<Option<FleetAnswer>, StoreError> {
-        self.store.with_conn(|conn| {
+        self.store.with_read(|conn| {
             conn.query_row(
-                "SELECT answer, record, answered_by, EXISTS(
+                "SELECT answer, record, EXISTS(
                     SELECT 1 FROM fleet_outbox WHERE fleet_id = ?1 AND kind = 'answer' AND record_id = ?2 AND record_digest = ?3
                  ) FROM fleet_answers WHERE fleet_id = ?1 AND record_id = ?2 AND record_digest = ?3",
-                rusqlite::params![fleet, id, digest], |row| Ok(FleetAnswer { answer: row.get(0)?, record: row.get(1)?, incarnation: row.get(2)?, queued: row.get(3)? }),
+                rusqlite::params![fleet, id, digest], |row| Ok(FleetAnswer { answer: row.get(0)?, record: row.get(1)?, queued: row.get(2)? }),
             ).optional()
         })
     }
 
+    /// What is waiting to be published, revokes first.
     pub(crate) fn fleet_publications(
         &self,
         fleet: &str,
     ) -> Result<Vec<FleetPublication>, StoreError> {
-        self.store.with_conn(|conn| {
+        self.store.with_read(|conn| {
             let mut query = conn.prepare(
                 "SELECT o.kind, o.record_id, o.record_digest, o.issuer, o.value,
-                        COALESCE(a.revision_floor, 0), a.seq, a.answered_by
+                        COALESCE(a.revision_floor, 0)
                  FROM fleet_outbox o LEFT JOIN fleet_answers a
                     ON o.kind = 'answer' AND a.fleet_id = o.fleet_id
                        AND a.record_id = o.record_id AND a.record_digest = o.record_digest
-                 WHERE o.fleet_id = ?1 ORDER BY o.kind, o.record_id, o.record_digest",
+                 WHERE o.fleet_id = ?1 ORDER BY o.kind = 'answer', o.record_id, o.record_digest",
             )?;
             let rows = query.query_map([fleet], |row| {
                 let floor: i64 = row.get(5)?;
@@ -243,8 +421,6 @@ impl FedStore {
                     value: row.get(4)?,
                     floor: u64::try_from(floor)
                         .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(5, floor))?,
-                    seq: row.get(6)?,
-                    incarnation: row.get(7)?,
                 })
             })?;
             rows.collect()
@@ -261,8 +437,9 @@ impl FedStore {
         self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             let revision = sql_integer(revision)?;
-            // A superseded report still advanced the revision in the hub.
-            // Keep that floor without acknowledging the newer guard report.
+            // A verdict replaced during its publication still advanced the
+            // revision in the hub. Keep that floor without acknowledging the
+            // newer verdict, which the stored answer no longer matches.
             tx.execute(
                 "UPDATE fleet_answers SET revision_floor = MAX(revision_floor, ?4)
                  WHERE fleet_id = ?1 AND record_id = ?2 AND record_digest = ?3",
@@ -271,16 +448,14 @@ impl FedStore {
             let matched = tx.execute(
                 "UPDATE fleet_answers SET published_version = ?4, answer = ?5
                  WHERE fleet_id = ?1 AND record_id = ?2 AND record_digest = ?3
-                   AND answer = ?6 AND seq IS ?7 AND answered_by IS ?8",
+                   AND answer = ?6",
                 rusqlite::params![
                     fleet,
                     pending.id,
                     pending.digest,
                     revision,
                     canonical,
-                    pending.value,
-                    pending.seq,
-                    pending.incarnation
+                    pending.value
                 ],
             )?;
             if matched != 0 {
@@ -331,13 +506,27 @@ impl FedStore {
         })
     }
 
-    pub(crate) fn fleet_drop_other_outboxes(&self, fleet: Option<&str>) -> Result<(), StoreError> {
+    /// Forget every fleet but `fleet`. Rejoining one starts from the hub and
+    /// the guards again, and a result's revision continues from its hub slot.
+    pub(crate) fn fleet_drop_others(&self, fleet: Option<&str>) -> Result<(), StoreError> {
         self.store.with_conn(|conn| {
-            conn.execute(
-                "DELETE FROM fleet_outbox WHERE ?1 IS NULL OR fleet_id != ?1",
-                [fleet],
-            )?;
-            Ok(())
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            for table in ["fleet_outbox", "fleet_answers", "fleet_containers_seen"] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE ?1 IS NULL OR fleet_id != ?1"),
+                    [fleet],
+                )?;
+            }
+            tx.commit()
         })
     }
+}
+
+fn same_verdict(stored: &[u8], answer: &cortexkit_fleet_records::result::ResultRecord) -> bool {
+    use cortexkit_fleet_records::Record;
+
+    // The time and the revision are the carrier's additions, not the verdict.
+    matches!(Record::decode(stored), Ok(Record::Result(stored))
+        if stored.state == answer.state && stored.reason == answer.reason
+            && stored.superseded_by == answer.superseded_by)
 }

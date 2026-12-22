@@ -1193,12 +1193,22 @@ async fn run_module(
     });
     // Health degrades while this store's audit rows go unrecorded.
     health.attach_audit_store(&store);
+    health.attach_dispatch(&shared.dispatch);
 
     handler_state.set_startup_stage(Some(("catalog", "Waiting for the local module catalog")));
-    shared
+    if !shared
         .dispatch
         .initialize_target_pins(&shared.catalog)
-        .await;
+        .await
+    {
+        let retry = Arc::clone(&shared);
+        tokio::spawn(async move {
+            tokio::select! {
+                () = retry.shutdown.cancelled() => {},
+                () = retry.dispatch.retry_target_pins(&retry.catalog) => {},
+            }
+        });
+    }
     seed_catalog_hub(&shared).await?;
     handler_state.set_startup_stage(Some(("listener", "Starting device connections")));
     // Phones' consent-key operations are answered by callosum itself, from

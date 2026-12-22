@@ -2208,6 +2208,7 @@ pub use authority::classify_legacy_orggrant;
 pub use authority::compare_authority_version;
 use authority::*;
 
+mod compaction;
 mod core;
 pub use core::store_error_domain;
 use core::*;
@@ -2356,6 +2357,7 @@ source_files!(
         "store/authority.rs",
         "store/consent_key.rs",
         "store/fleet_carrier.rs",
+        "store/compaction.rs",
         "store/core.rs",
         "store/cpair.rs",
         "store/ledger.rs",

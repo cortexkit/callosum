@@ -1236,6 +1236,7 @@ dependencies = [
  "subc-config",
  "subc-control",
  "subc-jsonc",
+ "subc-os",
  "subc-protocol",
  "subc-transport",
  "tokio",

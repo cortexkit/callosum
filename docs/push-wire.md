@@ -1604,10 +1604,12 @@ refusal is `fed_operator_app_only`:
 `This computer's safety level allows this change only from the Alfonso app.`
 Disabling needs no prompt. An unknown peer returns
 `fed_not_paired`; an unknown switch or incompatible current roster class returns
-`fed_bad_request`. A declaration or pairing that changes during the prompt must
-be selected and approved again. The switch write checks the durable pairing in
-its transaction, so a CLI re-pair refuses the old confirmation even before the
-daemon refreshes its roster. Non-Direct callers receive `fed_not_authorized`.
+`fed_bad_request`. Disabling needs no running module: it is accepted for any
+switch still shown while its module restarts, and for any switch saved for that
+device, even if its module is gone. A declaration or pairing that changes
+during the prompt must be selected and approved again. The switch write checks
+the durable pairing in its transaction, so a CLI re-pair refuses the old
+confirmation even before the daemon refreshes its roster. Non-Direct callers receive `fed_not_authorized`.
 Federation always refuses the operation, even if a profile or switch names it.
 With `/devices/confirm_sharing_on` set to `false`, enabling skips only the
 confirmation; pairing and declaration checks, audit, and the `needs_review`
@@ -3546,9 +3548,9 @@ Admit only `reserved:callosum` on your local management surface:
 
 | Operation and parameters | Result |
 | --- | --- |
-| `fleet.record_deliver {container_b64url}` | `{}`. Delivery is at least once. Report the answer separately and return the same answer on redelivery of the same record id and digest. |
+| `fleet.record_deliver {container_b64url}` | `{}`. Delivery is at least once. Report the answer separately and return the same answer on redelivery of the same record id and digest. Revokes come before grants. If a call goes unanswered, your deliveries pause for 5 seconds, doubling to 10 minutes while that lasts. |
 | `fleet.records_held {cursor?}` | `{containers_b64url: [...], next_cursor?}`. Page through grants still in their delivery window and all held revokes, preserving the original container bytes. |
-| `fleet.records_caught_up {through, fleet_id}` | `{}`. `through` is the record bucket's cut revision, and `fleet_id` is the fleet that cut belongs to. Act on it only after processing all earlier deliveries, and only when `fleet_id` is your current fleet: a fleet change can race a caught-up already in flight, and a caught-up for another fleet ends nothing. Ignore a caught-up without `fleet_id`. Connected Devices waits for the cut's addressed revokes and settings to be answered and for held revokes addressed here to clear. If the bucket is unreachable, keep restored fleet grants suspended. |
+| `fleet.records_caught_up {through, fleet_id}` | `{}`. `through` is the record bucket's cut revision, and `fleet_id` is the fleet that cut belongs to. Act on it only after processing all earlier deliveries, and only when `fleet_id` is your current fleet: a fleet change can race a caught-up already in flight, and a caught-up for another fleet ends nothing. Ignore a caught-up without `fleet_id`. Connected Devices waits until you have answered the cut's revokes and settings addressed here, and until no revoke issued in your name is held for an unknown signer. Another guard's records don't hold yours up. If the bucket is unreachable, keep restored fleet grants suspended. |
 
 ### Operations your guard calls
 
@@ -3566,7 +3568,9 @@ wrapper.
   computers' announced fleet-record keys and this computer's own vault-backed
   announcement, when available. The process also keeps earlier versions it
   has seen for this computer and for each peer's unchanged pairing and machine
-  id. `callosum.fleet_keybook_watch {}`
+  id. While `hub.members` names the same current key for a computer as its own
+  announcement does, this one included, the earlier keys in that row count too,
+  so records signed before a rotation still verify after a restart. `callosum.fleet_keybook_watch {}`
   sends the same bare object initially and again whenever the book changes.
   The vault keeps its own key book.
 - `callosum.fleet_result_report {record_id, record_digest, seq, state, reason?, superseded_by?}`
@@ -3578,7 +3582,8 @@ wrapper.
   reports at or below the last accepted `seq` are acknowledged without replacing
   the answer. Connected Devices owns the signed result's `revision`, which is
   not part of the guard protocol: it advances only when the answer changes and
-  resumes above the revision stored in the bucket.
+  resumes above the revision stored in the bucket. Repeating an answer, as after
+  a restart, publishes nothing and keeps the time it was first given.
   Use the crate's result states and field rules. `waiting` requires
   `signer_unknown` or `guard_unavailable`; `refused` can carry a reason;
   `superseded` can carry `generation_conflict` and/or the winning setting id.
@@ -3603,7 +3608,10 @@ wrapper.
 
 `callosum.fleet_record_status {records: [{id, digest}]}` accepts up to 64 records
 and returns a bare object with a `records` array (`{"records": []}` for an empty
-request). An unseen record is `{id, digest, known: false}`.
+request). An unseen record is `{id, digest, known: false}`. So is a
+setting that a newer one has replaced, once 7 days have passed since it was
+delivered on this computer and the answer about it is published. A setting never
+delivered here becomes unknown as soon as it is replaced.
 A known record also has `kind`, `targets_complete` and `targets`. For a fleet-wide
 record without the authenticated member list, `targets_complete` is false;
 the list contains this machine and computers with verified results, not every

@@ -227,8 +227,12 @@ impl FedStore {
 
     /// Persist fresh proof boundaries before any session can open. A backup can
     /// roll the database back but cannot make these random namespaces repeat.
+    ///
+    /// This is also where unused space goes back to the disk: nothing else has
+    /// the store open yet, and no device is waiting for an answer.
     pub fn open_for_serving(descriptor: &StorageDescriptor) -> Result<Self, StoreError> {
         let mut store = Self::open(descriptor)?;
+        store.compact();
         let effect_incarnation = uuid::Uuid::new_v4().to_string();
         let ledger_epoch = uuid::Uuid::new_v4().to_string();
         with_write_transaction(&store, |conn| {
@@ -241,6 +245,27 @@ impl FedStore {
         store.effect_incarnation = effect_incarnation;
         store.ledger_epoch = ledger_epoch;
         Ok(store)
+    }
+
+    /// Shrink the store file if most of it is unused. The store works the same
+    /// either way, so a failure is only logged.
+    fn compact(&self) {
+        let compacted = self
+            .store
+            .with_conn(|conn| Ok(compaction::compact(conn, &self.database_path)))
+            .unwrap_or_else(|error| Err(error.to_string()));
+        match compacted {
+            Ok(None) => {}
+            Ok(Some(done)) => tracing::info!(target: "store",
+                before_mb = done.before_bytes / (1024 * 1024),
+                after_mb = done.after_bytes / (1024 * 1024),
+                took_ms = u64::try_from(done.took.as_millis()).unwrap_or(u64::MAX),
+                "gave the store's unused space back to the disk"
+            ),
+            Err(error) => {
+                tracing::warn!(target: "store", %error, "could not give the store's unused space back to the disk");
+            }
+        }
     }
 
     /// Absolute directory of the opened store, independent of profile scope.

@@ -15,8 +15,8 @@ use tokio::time::Instant;
 use super::{
     protocol::{decode_any, decode_record, Meta},
     status::verify_slot,
-    Bucket, BucketEntry, BucketWriteError, FleetBucket, FleetCarrier, FleetLease, FleetSignature,
-    FleetSigner, Guards, SignError, CALL_TIMEOUT,
+    Bucket, BucketWriteError, FleetBucket, FleetCarrier, FleetLease, FleetSignature, FleetSigner,
+    Guard, SignError, CALL_TIMEOUT,
 };
 use crate::{
     blocking::run_blocking,
@@ -138,17 +138,17 @@ impl FleetCarrier {
         if self.signer.is_none() || self.bucket.is_none() {
             return;
         }
-        let mut changed = self.changed.subscribe();
+        let mut queued = self.queued.subscribe();
         let mut recut = self.cut_requested.subscribe();
         let mut warned = BTreeSet::new();
         loop {
-            changed.borrow_and_update();
+            queued.borrow_and_update();
             recut.borrow_and_update();
             if let Some(lease) = self.active() {
                 tokio::select! {
                     biased;
                     () = lease.cancelled.cancelled() => {},
-                    () = self.publish_outbox(&lease, &mut changed, &mut recut, &mut warned) => {},
+                    () = self.publish_outbox(&lease, &mut queued, &mut recut, &mut warned) => {},
                 }
             } else {
                 let _ = recut.changed().await;
@@ -159,15 +159,17 @@ impl FleetCarrier {
     async fn publish_outbox(
         self: &Arc<Self>,
         lease: &FleetLease,
-        changed: &mut tokio::sync::watch::Receiver<u64>,
+        queued: &mut tokio::sync::watch::Receiver<u64>,
         recut: &mut tokio::sync::watch::Receiver<u64>,
         warned: &mut BTreeSet<String>,
     ) {
         let mut retries = BTreeMap::new();
+        let mut revokes = self.queued_revokes.subscribe();
         let bucket = self.bucket.as_ref().expect("outbox requires a bucket");
         let signer = self.signer.as_ref().expect("outbox requires a signer");
         loop {
-            changed.borrow_and_update();
+            queued.borrow_and_update();
+            revokes.borrow_and_update();
             recut.borrow_and_update();
             let carrier = self.clone();
             let fleet = lease.id.clone();
@@ -179,6 +181,13 @@ impl FleetCarrier {
             if let Ok(Ok(rows)) = rows {
                 let mut live_retries = BTreeMap::new();
                 for row in rows {
+                    // Answers can take a while. A revoke queued meanwhile
+                    // goes before the rest of them.
+                    if row.kind == "answer" && revokes.has_changed().unwrap_or(false) {
+                        live_retries.append(&mut retries);
+                        next = Instant::now();
+                        break;
+                    }
                     let key = (
                         row.kind.clone(),
                         row.id.clone(),
@@ -206,7 +215,7 @@ impl FleetCarrier {
                 retries = live_retries;
             }
             tokio::select! {
-                _ = changed.changed() => {},
+                _ = queued.changed() => {},
                 _ = recut.changed() => {},
                 () = tokio::time::sleep_until(next) => {},
             }
@@ -259,30 +268,30 @@ impl FleetCarrier {
                 }
             };
             let carrier = self.clone();
-            let generation = lease.generation;
-            let fleet = lease.id.clone();
+            let lease = lease.clone();
             let pending = pending.clone();
             run_blocking("acknowledge fleet publication", move || {
-                let fence = carrier.fence.lock().unwrap_or_else(|p| p.into_inner());
-                if !fence.active.as_ref().is_some_and(|active| {
-                    active.generation == generation && !active.cancelled.is_cancelled()
-                }) {
-                    return Ok(());
+                let saved = carrier.while_current(&lease, || {
+                    if lease.cancelled.is_cancelled() {
+                        return Ok(());
+                    }
+                    if let Some(revision) = revision {
+                        carrier
+                            .store
+                            .fleet_answer_published(&lease.id, &pending, revision, &bytes)
+                    } else {
+                        carrier.store.fleet_revoke_published(
+                            &lease.id,
+                            &pending,
+                            &key,
+                            &fingerprint(&bytes),
+                        )
+                    }
+                });
+                if let Some(saved) = saved {
+                    saved.map_err(|error| PublishError::Retry(error.to_string()))?;
+                    carrier.signal();
                 }
-                let result = if let Some(revision) = revision {
-                    carrier
-                        .store
-                        .fleet_answer_published(&fleet, &pending, revision, &bytes)
-                } else {
-                    carrier.store.fleet_revoke_published(
-                        &fleet,
-                        &pending,
-                        &key,
-                        &fingerprint(&bytes),
-                    )
-                };
-                result.map_err(|error| PublishError::Retry(error.to_string()))?;
-                carrier.signal();
                 Ok(())
             })
             .await
@@ -408,24 +417,26 @@ impl FleetCarrier {
         Ok(signed)
     }
 
+    /// Put back grants and revokes the hub lost and a guard here still holds:
+    /// hourly, when a key is deleted, and after every new cut or guard change.
     pub(super) async fn drive_republish(self: &Arc<Self>) {
         let Some(bucket) = &self.bucket else { return };
         if self.signer.is_none() {
             return;
         }
-        let mut requested = self.cut_requested.subscribe();
         let mut guards = self.guards.clone();
         loop {
-            requested.borrow_and_update();
             let registrations = guards.borrow_and_update().clone();
             let outcome = if let Some(lease) = self.active() {
-                let work = self.republish_held(&lease, bucket.as_ref(), &registrations, None);
+                let passes = registrations
+                    .values()
+                    .map(|guard| self.republish_held(&lease, bucket.as_ref(), guard));
                 tokio::select! {
                     biased;
                     () = lease.cancelled.cancelled() => continue,
-                    _ = requested.changed() => continue,
-                    _ = guards.changed() => continue,
-                    result = work => result,
+                    passes = futures_util::future::join_all(passes) => {
+                        passes.into_iter().collect::<Result<(), String>>()
+                    }
                 }
             } else {
                 Ok(())
@@ -438,113 +449,87 @@ impl FleetCarrier {
                 }
             };
             tokio::select! {
-                _ = requested.changed() => {},
+                () = self.republish.notified() => {},
                 _ = guards.changed() => {},
                 () = tokio::time::sleep(delay) => {},
             }
         }
     }
 
-    pub(super) async fn republish_deleted(
-        &self,
-        lease: &FleetLease,
-        guards: &Guards,
-        entry: &BucketEntry,
-    ) -> Result<(), String> {
-        if entry.bytes.is_none()
-            && (entry.key.starts_with("grant.") || entry.key.starts_with("revoke."))
-        {
-            let bucket = self.bucket.as_ref().ok_or("hub unavailable")?;
-            self.republish_held(lease, bucket.as_ref(), guards, Some(&entry.key))
-                .await?;
-        }
-        Ok(())
+    /// Whether the hub lacks a key, or `None` while no watch can tell.
+    fn hub_lacks(&self, key: &str) -> Option<bool> {
+        let keys = self.hub_keys.lock().unwrap_or_else(|p| p.into_inner());
+        keys.as_ref().map(|keys| !keys.contains(key))
     }
 
     async fn republish_held(
         &self,
         lease: &FleetLease,
         bucket: &dyn FleetBucket,
-        guards: &Guards,
-        only: Option<&str>,
+        guard: &Guard,
     ) -> Result<(), String> {
-        // Avoid repeatedly querying the local guards while their bucket is unavailable.
-        bucket
-            .get(&lease.id, Bucket::Records, only.unwrap_or("revoke"))
-            .await?;
-        for guard in guards.values().filter(|guard| {
-            guard.ready
-                && guard
-                    .kinds
-                    .iter()
-                    .any(|kind| matches!(kind, Kind::Grant | Kind::Revoke))
-        }) {
-            let mut cursors = BTreeSet::new();
-            let mut params = json!({});
-            loop {
-                if lease.cancelled.is_cancelled() {
-                    return Err("fleet changed".into());
-                }
-                let reply = match self.caller.call(guard, "fleet.records_held", params).await {
-                    Ok(reply) => reply,
-                    Err(error) => {
-                        tracing::debug!(target: "runtime", guard = %guard.module, %error, "could not read held fleet records");
-                        break;
-                    }
-                };
-                for entry in reply["containers_b64url"].as_array().into_iter().flatten() {
-                    let Some(encoded) = entry.as_str().filter(|value| value.len() <= 139_720)
-                    else {
-                        continue;
-                    };
-                    let Ok(bytes) = URL_SAFE_NO_PAD.decode(encoded) else {
-                        continue;
-                    };
-                    let Some(record) = decode_record(&bytes) else {
-                        continue;
-                    };
-                    let Some(meta) = Meta::from_record(&record) else {
-                        continue;
-                    };
-                    if !matches!(record.kind(), Kind::Grant | Kind::Revoke)
-                        || meta.fleet != lease.id
-                        || meta.issuer != guard.module
-                        || !guard.kinds.contains(&record.kind())
-                    {
-                        continue;
-                    }
-                    let Ok(key) = records::bucket_key(&record) else {
-                        continue;
-                    };
-                    if only.is_some_and(|only| only != key) {
-                        continue;
-                    }
-                    if bucket
-                        .get(&lease.id, Bucket::Records, &key)
-                        .await?
-                        .and_then(|entry| entry.bytes)
-                        .is_none()
-                    {
-                        match bucket
-                            .create_or_same(&lease.id, Bucket::Records, &key, bytes)
-                            .await
-                        {
-                            Ok(())
-                            | Err(BucketWriteError::Race | BucketWriteError::DifferentBytes) => {}
-                            Err(error) => return Err(error.to_string()),
-                        }
-                    }
-                }
-                let Some(cursor) = reply["next_cursor"].as_str() else {
-                    break;
-                };
-                if !cursors.insert(cursor.to_owned()) {
-                    break;
-                }
-                params = json!({"cursor":cursor});
-            }
+        let holds_permissions = guard
+            .kinds
+            .iter()
+            .any(|kind| matches!(kind, Kind::Grant | Kind::Revoke));
+        // The next cut asks again.
+        if !guard.ready || !holds_permissions || self.hub_lacks("").is_none() {
+            return Ok(());
         }
-        Ok(())
+        let mut cursors = BTreeSet::new();
+        let mut params = json!({});
+        loop {
+            let reply = match self.caller.call(guard, "fleet.records_held", params).await {
+                Ok(reply) => reply,
+                Err(error) => {
+                    tracing::debug!(target: "runtime", guard = %guard.module, %error, "could not read held fleet records");
+                    return Ok(());
+                }
+            };
+            for entry in reply["containers_b64url"].as_array().into_iter().flatten() {
+                let Some(encoded) = entry.as_str().filter(|value| value.len() <= 139_720) else {
+                    continue;
+                };
+                let Ok(bytes) = URL_SAFE_NO_PAD.decode(encoded) else {
+                    continue;
+                };
+                let Some(record) = decode_record(&bytes) else {
+                    continue;
+                };
+                let Some(meta) = Meta::from_record(&record) else {
+                    continue;
+                };
+                if !matches!(record.kind(), Kind::Grant | Kind::Revoke)
+                    || meta.fleet != lease.id
+                    || meta.issuer != guard.module
+                    || !guard.kinds.contains(&record.kind())
+                {
+                    continue;
+                }
+                let Ok(key) = records::bucket_key(&record) else {
+                    continue;
+                };
+                match self.hub_lacks(&key) {
+                    Some(true) => {}
+                    Some(false) => continue,
+                    None => return Ok(()),
+                }
+                match bucket
+                    .create_or_same(&lease.id, Bucket::Records, &key, bytes)
+                    .await
+                {
+                    Ok(()) | Err(BucketWriteError::Race | BucketWriteError::DifferentBytes) => {}
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            let Some(cursor) = reply["next_cursor"].as_str() else {
+                return Ok(());
+            };
+            if !cursors.insert(cursor.to_owned()) {
+                return Ok(());
+            }
+            params = json!({"cursor":cursor});
+        }
     }
 }
 

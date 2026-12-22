@@ -45,7 +45,7 @@ async fn vault_default_pairing_refreshes_an_existing_peers_live_grants() {
         "pairing must update an admission created before the grant"
     );
     let target = registry
-        .sharing_target(&peer.fingerprint(), "claustrum", "vault")
+        .sharing_target(&peer.fingerprint(), "claustrum", "vault", false)
         .unwrap();
     registry.sharing_commit(target, false).unwrap();
     assert!(!exposed());

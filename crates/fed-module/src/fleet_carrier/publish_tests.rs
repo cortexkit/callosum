@@ -3,6 +3,8 @@ use std::{convert::Infallible, sync::atomic::Ordering};
 use super::*;
 use crate::store::{FleetPublication, FleetReportWrite};
 
+/// Queue an answer. Successive counters alternate between two verdicts, since a
+/// repeated one is not published again.
 fn queue_answer(fixture: &Fixture, record: &Record, seq: u64) -> FleetPublication {
     let meta = Meta::from_record(record).unwrap();
     let canonical = record.canonical_bytes().unwrap();
@@ -12,7 +14,11 @@ fn queue_answer(fixture: &Fixture, record: &Record, seq: u64) -> FleetPublicatio
         record_digest: fingerprint(&canonical),
         machine_id: SELF.into(),
         guard: ISSUER.into(),
-        state: State::Applied,
+        state: if seq % 2 == 1 {
+            State::Applied
+        } else {
+            State::Expired
+        },
         reason: None,
         superseded_by: None,
         revision: 0,
@@ -332,7 +338,7 @@ struct HeldGuard {
 
 #[async_trait::async_trait]
 impl GuardCaller for HeldGuard {
-    async fn call(&self, _: &Guard, method: &str, params: Value) -> Result<Value, String> {
+    async fn call(&self, _: &Guard, method: &str, params: Value) -> Result<Value, GuardError> {
         match method {
             "fleet.records_caught_up" => {
                 self.caught_up.notify_one();
@@ -357,7 +363,9 @@ async fn fleet_carrier_delete_marker_republishes_bytes_from_a_guard_page() {
         grant: bytes.clone(),
         caught_up: tokio::sync::Notify::new(),
     });
-    Arc::get_mut(&mut fixture.carrier).unwrap().caller = guard.clone();
+    let carrier = Arc::get_mut(&mut fixture.carrier).unwrap();
+    carrier.caller = guard.clone();
+    carrier.signer = Some(Arc::new(MemorySigner(SigningKey::from_bytes(&[40; 32]))));
     fixture
         .bucket
         .create_or_same(FLEET, Bucket::Records, &key, bytes.clone())
@@ -397,4 +405,130 @@ async fn fleet_carrier_delete_marker_republishes_bytes_from_a_guard_page() {
     assert_eq!(published.revision, 3);
     stop.cancel();
     carrier.await.unwrap();
+}
+
+/// A guard that restarts reports on every record it holds again. Only a
+/// verdict that changed is worth signing and sending to every computer.
+#[tokio::test]
+async fn fleet_carrier_repeated_verdicts_are_published_once_across_guard_restarts() {
+    let fixture = Fixture::new();
+    let carrier = &fixture.carrier;
+    let signer = MemorySigner(SigningKey::from_bytes(&[40; 32]));
+    install_self_key(carrier, &signer.0);
+    let (_, record, canonical) = record_vector("revoke_ed25519");
+    let id = Meta::from_record(&record).unwrap().id.to_owned();
+    let digest = fingerprint(&canonical);
+    queue_revoke(&fixture, &record);
+    let lease = carrier.active().unwrap();
+    let report_from = |spawn: u64, seq, state| {
+        fixture.guards.send_modify(|guards| {
+            guards.get_mut(ISSUER).unwrap().pin.spawn = spawn;
+        });
+        let guard = fixture.guards.borrow()[ISSUER].clone();
+        let request = report(&record, seq, state);
+        let lease = lease.clone();
+        async move {
+            carrier.report(&lease, &guard, request).await.unwrap();
+            guard.token()
+        }
+    };
+    let answers = || {
+        let rows = carrier.store.fleet_publications(FLEET).unwrap();
+        rows.into_iter()
+            .filter(|row| row.kind == "answer")
+            .collect::<Vec<_>>()
+    };
+
+    // An answer that was never published stays queued, unchanged.
+    report_from(1, 7, State::Removed).await;
+    let first = answers();
+    assert_eq!(first.len(), 1);
+    report_from(2, 1, State::Removed).await;
+    assert_eq!(answers()[0].value, first[0].value);
+    publish(&fixture, &first[0], &signer).await.unwrap();
+    assert!(answers().is_empty());
+
+    for spawn in 3..6 {
+        let token = report_from(spawn, 1, State::Removed).await;
+        assert!(answers().is_empty(), "spawn {spawn} repeated its verdict");
+        let marks = carrier.store.fleet_marks(FLEET).unwrap();
+        assert_eq!(marks.answered_by(&id, &digest), Some(token.as_str()));
+    }
+    // The repeat still counts for ordering within that spawn.
+    report_from(5, 1, State::Expired).await;
+    assert!(answers().is_empty());
+    report_from(5, 2, State::Expired).await;
+    let changed = answers();
+    assert_eq!(changed.len(), 1);
+    publish(&fixture, &changed[0], &signer).await.unwrap();
+    assert_revision(&fixture, &changed[0], 2).await;
+}
+
+/// Queues a revoke while it signs the first answer, and logs what it signs.
+struct QueueingSigner {
+    inner: MemorySigner,
+    carrier: Mutex<Option<Arc<FleetCarrier>>>,
+    revoke: Record,
+    signed: Mutex<Vec<&'static str>>,
+}
+
+#[async_trait::async_trait]
+impl FleetSigner for QueueingSigner {
+    async fn sign(&self, record: &[u8]) -> Result<FleetSignature, SignError> {
+        let kind = match Record::decode(record).unwrap() {
+            Record::Revoke(_) => "revoke",
+            _ => "answer",
+        };
+        self.signed.lock().unwrap().push(kind);
+        if let Some(carrier) = self.carrier.lock().unwrap().take() {
+            let canonical = self.revoke.canonical_bytes().unwrap();
+            let id = Meta::from_record(&self.revoke).unwrap().id;
+            carrier
+                .store
+                .fleet_queue_revoke(FLEET, id, &fingerprint(&canonical), ISSUER, &canonical)
+                .unwrap();
+            carrier.queued_revoke();
+        }
+        self.inner.sign(record).await
+    }
+}
+
+#[tokio::test]
+async fn fleet_carrier_revoke_queued_during_a_long_pass_goes_before_waiting_answers() {
+    use super::status_vectors_tests::grant;
+
+    let mut fixture = Fixture::new();
+    let key = SigningKey::from_bytes(&[40; 32]);
+    install_self_key(&fixture.carrier, &key);
+    for n in 0..5 {
+        queue_answer(&fixture, &grant(1 + n, &[SELF], ISSUER), 1);
+    }
+    let signer = Arc::new(QueueingSigner {
+        inner: MemorySigner(key),
+        carrier: Mutex::default(),
+        revoke: record_vector("revoke_ed25519").1,
+        signed: Mutex::default(),
+    });
+    Arc::get_mut(&mut fixture.carrier).unwrap().signer = Some(signer.clone());
+    *signer.carrier.lock().unwrap() = Some(fixture.carrier.clone());
+    let carrier = fixture.carrier.clone();
+    let publishing = tokio::spawn(async move { carrier.drive_outbox().await });
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !fixture
+            .carrier
+            .store
+            .fleet_publications(FLEET)
+            .unwrap()
+            .is_empty()
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    publishing.abort();
+    assert_eq!(
+        *signer.signed.lock().unwrap(),
+        ["answer", "revoke", "answer", "answer", "answer", "answer"]
+    );
 }

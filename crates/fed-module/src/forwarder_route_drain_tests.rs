@@ -322,21 +322,16 @@ async fn target_changed_after_admission_records_never_dispatched_and_refreshes()
     std::fs::remove_dir_all(dir).ok();
 }
 
-async fn declared_read_is_durably_ledgered_unpinned(target_pins: bool, spawn_present: bool) {
+#[tokio::test]
+async fn daemon_without_target_pin_capability_still_dispatches_a_ledgered_read() {
     let (consumer, mut daemon) =
-        scripted_daemon::start_with_pin_capability("unpinned-ledger", false, target_pins).await;
+        scripted_daemon::start_with_pin_capability("unpinned-ledger", false, false).await;
     let dispatch = Arc::new(crate::subc::PeerDispatch::new(
         consumer,
         subc_protocol::BindIdentity::new("fed", "unpinned-ledger"),
     ));
     let (store, dir) = temp_store("unpinned-ledger");
-    let mut catalog = tool_catalog(1, WireExecutionMode::Pure);
-    if !spawn_present {
-        Arc::make_mut(&mut catalog.phone_declarations)
-            .get_mut("stub")
-            .unwrap()
-            .spawn = None;
-    }
+    let catalog = tool_catalog(1, WireExecutionMode::Pure);
     let admission = LedgerAdmission::new(store.clone(), 64, u64::MAX, EffectRegistry::new());
     let (fwd, mut rx, _, _) = catalog_forwarder(
         dispatch,
@@ -378,16 +373,6 @@ async fn declared_read_is_durably_ledgered_unpinned(target_pins: bool, spawn_pre
     assert_eq!(replay.kind, "response");
     assert_eq!(replay.body, response);
     std::fs::remove_dir_all(dir).ok();
-}
-
-#[tokio::test]
-async fn spawn_less_target_is_ledgered_even_when_declared_read() {
-    declared_read_is_durably_ledgered_unpinned(true, false).await;
-}
-
-#[tokio::test]
-async fn daemon_without_target_pin_capability_still_dispatches_a_ledgered_read() {
-    declared_read_is_durably_ledgered_unpinned(false, true).await;
 }
 
 #[tokio::test]

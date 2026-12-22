@@ -19,6 +19,8 @@ use cortexkit_store_types::{StorageBackend, StorageDescriptor};
 use ed25519_dalek::{Signer as _, SigningKey};
 use tokio::sync::{broadcast, mpsc};
 
+#[path = "lanes_tests.rs"]
+mod lanes_tests;
 #[path = "membership_tests.rs"]
 mod membership_tests;
 #[path = "publish_tests.rs"]
@@ -408,11 +410,20 @@ impl Fixture {
             signer: None,
             hub: None,
             identity_read: tokio::sync::Mutex::new(()),
+            identity_retry: tokio::sync::Notify::new(),
+            current: watch::Sender::new(None),
             membership: membership::Membership::new(Arc::new(NoHubMembers), watch::channel(None).1),
             fence: Mutex::default(),
             keybook: Mutex::default(),
             results: Mutex::default(),
             delivering: Mutex::default(),
+            hub_keys: Mutex::default(),
+            republish: tokio::sync::Notify::new(),
+            records_wanted: watch::Sender::new(0),
+            queued: watch::Sender::new(0),
+            queued_revokes: watch::Sender::new(0),
+            sweeps: 0.into(),
+            checks: 0.into(),
             changed: watch::Sender::new(0),
             cut_requested: watch::Sender::new(0),
             dropped: std::sync::atomic::AtomicU64::new(0),
@@ -450,13 +461,19 @@ impl Fixture {
     }
 }
 
+/// A carrier nothing drives, with the directory that keeps its store.
+pub(super) fn idle_carrier() -> (Arc<FleetCarrier>, TestDir) {
+    let fixture = Fixture::new();
+    (fixture.carrier, fixture._dir)
+}
+
 struct FakeGuard(mpsc::UnboundedSender<(String, Value)>);
 #[async_trait::async_trait]
 impl GuardCaller for FakeGuard {
-    async fn call(&self, _guard: &Guard, method: &str, params: Value) -> Result<Value, String> {
+    async fn call(&self, _: &Guard, method: &str, params: Value) -> Result<Value, GuardError> {
         self.0
             .send((method.into(), params))
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| GuardError::Unanswered(error.to_string()))?;
         Ok(json!({}))
     }
 }
@@ -512,15 +529,17 @@ struct MemoryBucket {
     updates: broadcast::Sender<(BucketKey, BucketEntry)>,
     down: std::sync::atomic::AtomicBool,
     race: Mutex<Option<Vec<u8>>>,
+    gets: Mutex<Vec<String>>,
 }
 
 impl MemoryBucket {
     fn new() -> Self {
         Self {
             entries: Mutex::default(),
-            updates: broadcast::channel(32).0,
+            updates: broadcast::channel(1024).0,
             down: std::sync::atomic::AtomicBool::new(false),
             race: Mutex::default(),
+            gets: Mutex::default(),
         }
     }
 
@@ -570,6 +589,7 @@ impl FleetBucket for MemoryBucket {
         if self.down.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("hub unavailable".into());
         }
+        self.gets.lock().unwrap().push(key.into());
         Ok(self
             .entries
             .lock()
@@ -808,6 +828,10 @@ async fn fleet_carrier_reports_restart_sequence_on_new_spawn_and_fence_old_spawn
             .unwrap()
             .unwrap()
     };
+    let answered_by = || {
+        let marks = carrier.store.fleet_marks(FLEET).unwrap();
+        marks.answered_by(id, &digest).unwrap().to_owned()
+    };
     let old = fixture.guards.borrow()[ISSUER].clone();
     carrier
         .report(&lease, &old, report(&record, 100, State::Removed))
@@ -824,7 +848,7 @@ async fn fleet_carrier_reports_restart_sequence_on_new_spawn_and_fence_old_spawn
         .unwrap();
     let accepted = stored_answer();
     assert_eq!(
-        accepted.incarnation,
+        answered_by(),
         current.token(),
         "the new spawn starts its own counter"
     );
@@ -851,7 +875,7 @@ async fn fleet_carrier_reports_restart_sequence_on_new_spawn_and_fence_old_spawn
         "reports from the old spawn are refused even with a higher counter"
     );
     let final_answer = stored_answer();
-    assert_eq!(final_answer.incarnation, current.token());
+    assert_eq!(answered_by(), current.token());
     assert_eq!(final_answer.answer, accepted.answer);
 }
 
@@ -865,7 +889,7 @@ async fn fleet_carrier_barrier_waits_for_held_revoke_and_current_guard_report() 
     let held = carrier
         .scan(&lease, &guards, std::slice::from_ref(&entry), &[])
         .unwrap();
-    assert!(held.held_revoke);
+    assert!(held.blocked.contains(ISSUER));
     assert!(held.deliveries.is_empty());
     fixture
         .bucket
@@ -921,7 +945,7 @@ async fn fleet_carrier_barrier_waits_for_held_revoke_and_current_guard_report() 
 }
 
 #[test]
-fn fleet_carrier_switch_fences_old_work_but_read_failure_keeps_the_outbox() {
+fn fleet_carrier_switch_fences_old_work_but_read_failure_changes_nothing() {
     let fixture = Fixture::new();
     let carrier = &fixture.carrier;
     let (entry, revoke, bytes) = record_vector("revoke_device");
@@ -932,15 +956,17 @@ fn fleet_carrier_switch_fences_old_work_but_read_failure_keeps_the_outbox() {
         .store
         .fleet_queue_revoke(FLEET, id, &digest, ISSUER, &bytes)
         .unwrap();
-    carrier.set_fleet(Err("vault refused the read".into()));
-    assert!(carrier.active().is_none());
-    assert!(old.cancelled.is_cancelled());
+    // A vault that can't answer hasn't said this computer left its fleet.
+    assert!(!carrier.set_fleet(Err("vault refused the read".into())));
+    assert_eq!(carrier.active().unwrap().generation, old.generation);
+    assert!(!old.cancelled.is_cancelled());
     assert!(carrier
         .store
         .fleet_local_revoke(FLEET, id, &digest)
         .unwrap()
         .is_some());
-    carrier.set_fleet(Ok(Some("new-fleet".into())));
+    assert!(carrier.set_fleet(Ok(Some("new-fleet".into()))));
+    assert!(old.cancelled.is_cancelled());
     assert_ne!(carrier.active().unwrap().generation, old.generation);
     assert!(carrier
         .scan(&old, &fixture.guards.borrow(), &[entry], &[])
@@ -950,6 +976,130 @@ fn fleet_carrier_switch_fences_old_work_but_read_failure_keeps_the_outbox() {
         .fleet_local_revoke(FLEET, id, &digest)
         .unwrap()
         .is_none());
+}
+
+/// Fails its reads while `down`, and counts them.
+struct FlakyIdentity {
+    down: std::sync::atomic::AtomicBool,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl FleetIdentity for FlakyIdentity {
+    async fn current(&self) -> Result<Option<String>, String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.reads.fetch_add(1, SeqCst);
+        if self.down.load(SeqCst) {
+            return Err("the vault is restarting".into());
+        }
+        Ok(Some(FLEET.into()))
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn fleet_carrier_failed_fleet_reads_keep_the_fleet_and_are_retried_soon() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut fixture = Fixture::new();
+    let identity = Arc::new(FlakyIdentity {
+        down: true.into(),
+        reads: 0.into(),
+    });
+    let carrier = Arc::get_mut(&mut fixture.carrier).unwrap();
+    carrier.identity = identity.clone();
+    carrier.current.send_replace(None);
+    let carrier = fixture.carrier.clone();
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(carrier.clone().run(stop.clone()));
+    let wait = |what: &'static str, limit: Duration, ready: Box<dyn Fn() -> bool>| async move {
+        tokio::time::timeout(limit, async {
+            while !ready() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{what}"));
+    };
+
+    // No fleet is known yet, so the first reads fail with nothing to keep.
+    let reads = identity.clone();
+    wait(
+        "a failed first read is retried",
+        Duration::from_secs(60),
+        Box::new(move || reads.reads.load(SeqCst) >= 3),
+    )
+    .await;
+    assert!(carrier.active().is_none());
+    identity.down.store(false, SeqCst);
+    let active = carrier.clone();
+    wait(
+        "the fleet is known soon after the vault answers",
+        Duration::from_secs(61),
+        Box::new(move || active.active().is_some()),
+    )
+    .await;
+
+    // An hourly read that fails leaves the fleet in place and is repeated
+    // within a minute, not at the next hour.
+    let lease = carrier.active().unwrap();
+    identity.down.store(true, SeqCst);
+    let before = identity.reads.load(SeqCst);
+    let reads = identity.clone();
+    wait(
+        "the hourly read runs",
+        Duration::from_secs(3700),
+        Box::new(move || reads.reads.load(SeqCst) > before),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    assert!(
+        identity.reads.load(SeqCst) >= before + 5,
+        "failed reads are retried with a short backoff"
+    );
+    assert_eq!(carrier.active().unwrap().generation, lease.generation);
+    assert!(!lease.cancelled.is_cancelled());
+    stop.cancel();
+    task.await.unwrap();
+}
+
+/// Requests and async tasks read the current fleet, so a store write that a
+/// fleet change waits for must not hold them up.
+#[tokio::test]
+async fn fleet_carrier_reads_the_fleet_while_a_change_waits_for_the_store() {
+    let fixture = Fixture::new();
+    let carrier = fixture.carrier.clone();
+    let (held, holding) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let store = carrier.store.clone();
+    let writer = std::thread::spawn(move || {
+        store
+            .hold_writer_for_test(|| {
+                held.send(()).unwrap();
+                released.recv().unwrap();
+            })
+            .unwrap();
+    });
+    holding.recv().unwrap();
+    let changing = carrier.clone();
+    let change = tokio::task::spawn_blocking(move || changing.set_fleet(Ok(Some("next".into()))));
+    // Read on a thread of its own: a reader that blocks must fail this test,
+    // not hang it.
+    let waiting = carrier.clone();
+    let (read, reading) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // The old fleet ends before the store is touched.
+        while waiting.active().is_some() {
+            std::thread::yield_now();
+        }
+        let _ = read.send(());
+    });
+    let readable = reading.recv_timeout(Duration::from_secs(30));
+    let still_writing = !change.is_finished();
+    release.send(()).unwrap();
+    writer.join().unwrap();
+    readable.expect("the current fleet is readable during the write");
+    assert!(still_writing);
+    assert!(change.await.unwrap());
+    assert_eq!(carrier.active().unwrap().id, "next");
 }
 
 #[test]
