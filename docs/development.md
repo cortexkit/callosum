@@ -64,9 +64,10 @@ come in another order.
 **Pairing.** The device must have joined an account first. After
 `{"granted":true}`, `pair` waits for `pair_confirm` for as long as it takes: did the
 command on the computer say that it accepted the words? Only `"accepted":true`
-saves the computer. If stdin ends before that, nothing is saved. A code never holds
-a loopback address, so a test on one machine passes `127.0.0.1:<port>` in
-`addresses`.
+saves the computer. If stdin ends before that, nothing is saved. A computer that is
+already paired gets no question, so `pair` ends without `{"granted":true}`. A code
+never holds a loopback address, so a test on one machine passes `127.0.0.1:<port>`
+in `addresses`.
 
 `pair` ends with one of these error codes if it doesn't succeed:
 

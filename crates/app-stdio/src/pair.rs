@@ -149,7 +149,7 @@ fn ending(result: &QrPairingResult) -> Fault {
             ("failed", "the computer sent something a pairing doesn't allow")
         }
         QrPairingResult::Failed(QrPairingFailure::Store) => {
-            ("failed", "the computer granted, but its key couldn't be saved")
+            ("failed", "this device couldn't read its device list or save the computer")
         }
         QrPairingResult::Failed(QrPairingFailure::Identity(_)) => {
             ("failed", "this device's own key couldn't be used")
