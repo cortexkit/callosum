@@ -15,6 +15,7 @@ from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
 
 BINARY = "ck-callosum"
+NOTICES = "THIRD-PARTY-NOTICES.md"
 PACKAGE = "fed-module"
 TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
@@ -34,6 +35,7 @@ def pack(args):
     args.directory.mkdir(parents=True, exist_ok=True)
     with ZipFile(archive_path(args.directory, args.target), "x", ZIP_DEFLATED) as archive:
         archive.write(args.source / name, arcname=name)
+        archive.write(args.source / NOTICES, arcname=NOTICES)
 
 
 def checksum(path):
@@ -46,14 +48,18 @@ def checksum(path):
 
 def archive_member(archive, target):
     expected = member_name(target)
-    entries = archive.infolist()
-    if len(entries) != 1 or entries[0].filename != expected or not entries[0].file_size:
-        raise ValueError(f"{archive.filename}: expected only a nonempty {expected} at the ZIP root")
+    names = archive.namelist()
+    if len(names) != 2 or set(names) != {expected, NOTICES}:
+        raise ValueError(f"{archive.filename}: expected exactly {expected} and {NOTICES} at the ZIP root")
+    executable = archive.getinfo(expected)
+    for entry in (executable, archive.getinfo(NOTICES)):
+        if not entry.file_size:
+            raise ValueError(f"{archive.filename}: {entry.filename} must not be empty")
     if not target.startswith("windows-"):
-        mode = entries[0].external_attr >> 16
+        mode = executable.external_attr >> 16
         if not stat.S_ISREG(mode) or not mode & stat.S_IXUSR:
             raise ValueError(f"{archive.filename}: {expected} must be a regular executable")
-    return entries[0]
+    return executable
 
 
 def validate_revision(revision):
