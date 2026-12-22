@@ -23,6 +23,19 @@ This makes cloud and relay connections prefer the X25519MLKEM768 hybrid key
 exchange while still offering X25519 for older servers. The library does not
 install or replace the application's process default.
 
+## Pairing by QR code, and the proof of the genuine app
+
+`qr_pairing::pair_by_qr` pairs with a computer whose code was scanned. It
+reports the four words that the person types on the computer, and saves the
+computer's key before it returns `Paired`.
+
+A phone app proves that it is a genuine release build with one `proof::AppProof`
+hook. Give it to `ClientCoordinator::with_proof`, which uses it in each session
+and in remote pairing, and to `QrPairing::proof`. The library computes the
+challenge and builds the frames; the app makes the key and signs. Read the
+trait's documentation for the hash that each platform needs. The hook replaces
+`PairingHooks::attest` and `BatchHooks::attest`.
+
 ## Remote pairing in 0.7.0
 
 Single-computer pairing still uses `RemotePairing::start` and `PairingHooks`.

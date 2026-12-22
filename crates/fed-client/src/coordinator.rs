@@ -262,6 +262,7 @@ pub struct ClientCoordinator<S> {
     lanes: Mutex<HashMap<String, Arc<PeerLane>>>,
     pub(crate) catalog_history: Arc<CatalogHistory>,
     pub(crate) catalog_credits: CatalogCreditPool,
+    pub(crate) proof: Option<Arc<dyn crate::proof::AppProof>>,
 }
 
 #[derive(Default)]
@@ -313,7 +314,16 @@ impl<S: ClientStore> ClientCoordinator<S> {
             lanes: Mutex::default(),
             catalog_history: Arc::default(),
             catalog_credits: CatalogCreditPool::new(CATALOG_BODY_BUDGET),
+            proof: None,
         }
+    }
+
+    /// Let the app prove that it is a genuine release build, in each session and
+    /// in remote pairing. Set it before the first session or pairing is opened.
+    /// Without it, no proof is sent.
+    pub fn with_proof(mut self, proof: Arc<dyn crate::proof::AppProof>) -> Self {
+        self.proof = Some(proof);
+        self
     }
 
     #[cfg(test)]

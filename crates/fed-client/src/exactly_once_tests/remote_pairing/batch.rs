@@ -1438,6 +1438,11 @@ async fn batch_paired_route_uses_live_watch_and_durable_mutations_without_capabi
     opened(&mut watch.targets[0], &binding);
     computer.send(notice.clone(), &send(&watch)).await;
     let (mut target, attempt) = exchange(&fixture, &listener, &fixture.peer, &binding).await;
+    // A phone in a batch proves itself through the same hook.
+    assert_eq!(
+        target.read_phone_attestation().await,
+        Frame::Attestation(Attestation::new([7; 32], vec![1, 2, 3]).unwrap())
+    );
     let report: OfferReportParams = serde_json::from_value(
         acknowledge_mutation(&mut computer, "callosum.remote_pairing_offer_report").await,
     )

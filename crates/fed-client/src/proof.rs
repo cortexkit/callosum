@@ -12,12 +12,16 @@ pub use fed_core::pairing::{PairingProof, ProofChallenge, SessionProof};
 use tokio::{
     runtime::Handle,
     sync::oneshot,
-    time::{timeout_at, Instant},
+    time::{timeout, timeout_at, Instant},
 };
+use tokio_util::task::AbortOnDropHandle;
 
 /// At pairing the app makes a new key, which can take seconds on a slow phone
 /// and may need the network.
-pub(crate) const PAIRING_PROOF_LIMIT: Duration = Duration::from_secs(15);
+const PAIRING_PROOF_LIMIT: Duration = Duration::from_secs(15);
+
+/// Every connection waits for this proof, so it must not take longer.
+const SESSION_PROOF_LIMIT: Duration = Duration::from_secs(2);
 
 /// Why a proof couldn't be made. It is only logged, so it must not contain
 /// keys or proofs.
@@ -185,4 +189,31 @@ pub(crate) async fn make_pairing_proof(
             None
         }
     }
+}
+
+/// Ask the app for its proof of one session and return the frame to send. The
+/// call runs in its own task, so that a panic in the app costs only the proof.
+/// It ends when its time is over.
+pub(crate) async fn make_session_proof(
+    hook: &Arc<dyn AppProof>,
+    computer: PublicKey,
+    challenge: ProofChallenge,
+) -> Option<Vec<u8>> {
+    let hook = Arc::clone(hook);
+    let call = AbortOnDropHandle::new(tokio::spawn(async move {
+        hook.session_proof(computer, challenge).await
+    }));
+    let reason = match timeout(SESSION_PROOF_LIMIT, call).await {
+        Ok(Ok(Ok(None))) => return None,
+        Ok(Ok(Ok(Some(proof)))) => match proof.frame() {
+            Ok(frame) => return Some(frame),
+            Err(error) => error.to_string(),
+        },
+        Ok(Ok(Err(error))) => error.to_string(),
+        Ok(Err(_)) => "the app failed".to_owned(),
+        Err(_) => "it took too long".to_owned(),
+    };
+    tracing::warn!(target: "fed_client", computer = %computer.fingerprint(), %reason,
+        "no proof of the genuine app for this session");
+    None
 }
