@@ -49,8 +49,6 @@ pub(crate) struct FleetPublication {
     pub issuer: String,
     pub value: Vec<u8>,
     pub floor: u64,
-    pub seq: Option<Vec<u8>>,
-    pub incarnation: Option<String>,
 }
 
 impl FedStore {
@@ -264,53 +262,93 @@ impl FedStore {
         })
     }
 
+    /// Save a guard's verdict on a record, and queue it for publication if it
+    /// differs from the last one. A guard that restarts reports on everything
+    /// it holds again, so a repeated verdict only notes who gave it. Returns
+    /// whether something was queued.
     pub(crate) fn fleet_write_report(
         &self,
         report: FleetReportWrite<'_>,
     ) -> Result<bool, StoreError> {
-        use cortexkit_fleet_records::Record;
+        struct Previous {
+            answer: Vec<u8>,
+            issuer: String,
+            seq: Option<Vec<u8>>,
+            answered_by: String,
+            /// Published already, or queued to be.
+            handled: bool,
+        }
 
         self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             let answer = report.answer;
-            if report.seq.is_none() {
-                // The daemon has no sequence number. Compare its verdict, not
-                // the time or revision added by the carrier.
-                let previous: Option<Vec<u8>> = tx.query_row(
-                    "SELECT answer FROM fleet_answers WHERE fleet_id = ?1 AND record_id = ?2 AND record_digest = ?3 AND issuer = ?4",
-                    rusqlite::params![answer.fleet_id, answer.record_id, answer.record_digest, answer.guard],
-                    |row| row.get(0),
-                ).optional()?;
-                if matches!(previous.as_deref().map(Record::decode), Some(Ok(Record::Result(previous)))
-                    if previous.state == answer.state && previous.reason == answer.reason
-                        && previous.superseded_by == answer.superseded_by)
-                {
+            // A big-endian blob preserves the full unsigned counter range and its ordering.
+            let seq = report.seq.map(|seq| seq.to_be_bytes().to_vec());
+            let previous = tx.query_row(
+                "SELECT answer, issuer, seq, answered_by, published_version IS NOT NULL OR EXISTS(
+                    SELECT 1 FROM fleet_outbox WHERE fleet_id = ?1 AND kind = 'answer' AND record_id = ?2 AND record_digest = ?3
+                 ) FROM fleet_answers WHERE fleet_id = ?1 AND record_id = ?2 AND record_digest = ?3",
+                rusqlite::params![answer.fleet_id, answer.record_id, answer.record_digest],
+                |row| Ok(Previous {
+                    answer: row.get(0)?,
+                    issuer: row.get(1)?,
+                    seq: row.get(2)?,
+                    answered_by: row.get(3)?,
+                    handled: row.get(4)?,
+                }),
+            ).optional()?;
+            if let Some(previous) = previous {
+                if previous.issuer != answer.guard {
+                    return Ok(false);
+                }
+                let same_spawn = previous.answered_by == report.incarnation;
+                // A new guard spawn can start with a restored counter. Within one
+                // spawn, a replay at or below the last counter changes nothing.
+                if same_spawn && seq.is_some() && previous.seq >= seq {
+                    return Ok(false);
+                }
+                if previous.handled && same_verdict(&previous.answer, answer) {
+                    if !same_spawn || previous.seq != seq {
+                        tx.execute(
+                            "UPDATE fleet_answers SET seq = ?4, answered_by = ?5
+                             WHERE fleet_id = ?1 AND record_id = ?2 AND record_digest = ?3",
+                            rusqlite::params![answer.fleet_id, answer.record_id, answer.record_digest, seq, report.incarnation],
+                        )?;
+                        tx.commit()?;
+                    }
                     return Ok(false);
                 }
             }
-            // A big-endian blob preserves the full unsigned counter range and its ordering.
-            let seq = report.seq.map(u64::to_be_bytes);
-            // A new guard spawn can start with a restored counter. Within one
-            // spawn, a replay at or below the last counter changes nothing.
-            let changed = tx.execute(
+            tx.execute(
                 "INSERT INTO fleet_answers (fleet_id, record_id, record_digest, issuer, seq, answered_by, answer, record)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
                  ON CONFLICT(fleet_id, record_id, record_digest) DO UPDATE SET
-                    seq = excluded.seq, answered_by = excluded.answered_by, answer = excluded.answer
-                 WHERE issuer = excluded.issuer
-                    AND (excluded.seq IS NULL OR answered_by != excluded.answered_by OR seq IS NULL OR seq < excluded.seq)",
-                rusqlite::params![answer.fleet_id, answer.record_id, answer.record_digest, answer.guard, seq.as_ref().map(|seq| seq.as_slice()), report.incarnation, report.answer_bytes, report.record],
+                    seq = excluded.seq, answered_by = excluded.answered_by, answer = excluded.answer",
+                rusqlite::params![answer.fleet_id, answer.record_id, answer.record_digest, answer.guard, seq, report.incarnation, report.answer_bytes, report.record],
             )?;
-            if changed != 0 {
-                tx.execute(
-                    "INSERT INTO fleet_outbox (fleet_id, kind, record_id, record_digest, issuer, value)
-                     VALUES (?1, 'answer', ?2, ?3, ?4, ?5)
-                     ON CONFLICT(fleet_id, kind, record_id, record_digest) DO UPDATE SET value = excluded.value",
-                    rusqlite::params![answer.fleet_id, answer.record_id, answer.record_digest, answer.guard, report.answer_bytes],
-                )?;
-            }
+            tx.execute(
+                "INSERT INTO fleet_outbox (fleet_id, kind, record_id, record_digest, issuer, value)
+                 VALUES (?1, 'answer', ?2, ?3, ?4, ?5)
+                 ON CONFLICT(fleet_id, kind, record_id, record_digest) DO UPDATE SET value = excluded.value",
+                rusqlite::params![answer.fleet_id, answer.record_id, answer.record_digest, answer.guard, report.answer_bytes],
+            )?;
             tx.commit()?;
-            Ok(changed != 0)
+            Ok(true)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fleet_answer_seq(
+        &self,
+        fleet: &str,
+        id: &str,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        self.store.with_read(|conn| {
+            conn.query_row(
+                "SELECT seq FROM fleet_answers WHERE fleet_id = ?1 AND record_id = ?2",
+                [fleet, id],
+                |row| row.get(0),
+            )
         })
     }
 
@@ -330,6 +368,7 @@ impl FedStore {
         })
     }
 
+    /// What is waiting to be published, revokes first.
     pub(crate) fn fleet_publications(
         &self,
         fleet: &str,
@@ -337,11 +376,11 @@ impl FedStore {
         self.store.with_read(|conn| {
             let mut query = conn.prepare(
                 "SELECT o.kind, o.record_id, o.record_digest, o.issuer, o.value,
-                        COALESCE(a.revision_floor, 0), a.seq, a.answered_by
+                        COALESCE(a.revision_floor, 0)
                  FROM fleet_outbox o LEFT JOIN fleet_answers a
                     ON o.kind = 'answer' AND a.fleet_id = o.fleet_id
                        AND a.record_id = o.record_id AND a.record_digest = o.record_digest
-                 WHERE o.fleet_id = ?1 ORDER BY o.kind, o.record_id, o.record_digest",
+                 WHERE o.fleet_id = ?1 ORDER BY o.kind = 'answer', o.record_id, o.record_digest",
             )?;
             let rows = query.query_map([fleet], |row| {
                 let floor: i64 = row.get(5)?;
@@ -353,8 +392,6 @@ impl FedStore {
                     value: row.get(4)?,
                     floor: u64::try_from(floor)
                         .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(5, floor))?,
-                    seq: row.get(6)?,
-                    incarnation: row.get(7)?,
                 })
             })?;
             rows.collect()
@@ -371,8 +408,9 @@ impl FedStore {
         self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             let revision = sql_integer(revision)?;
-            // A superseded report still advanced the revision in the hub.
-            // Keep that floor without acknowledging the newer guard report.
+            // A verdict replaced during its publication still advanced the
+            // revision in the hub. Keep that floor without acknowledging the
+            // newer verdict, which the stored answer no longer matches.
             tx.execute(
                 "UPDATE fleet_answers SET revision_floor = MAX(revision_floor, ?4)
                  WHERE fleet_id = ?1 AND record_id = ?2 AND record_digest = ?3",
@@ -381,16 +419,14 @@ impl FedStore {
             let matched = tx.execute(
                 "UPDATE fleet_answers SET published_version = ?4, answer = ?5
                  WHERE fleet_id = ?1 AND record_id = ?2 AND record_digest = ?3
-                   AND answer = ?6 AND seq IS ?7 AND answered_by IS ?8",
+                   AND answer = ?6",
                 rusqlite::params![
                     fleet,
                     pending.id,
                     pending.digest,
                     revision,
                     canonical,
-                    pending.value,
-                    pending.seq,
-                    pending.incarnation
+                    pending.value
                 ],
             )?;
             if matched != 0 {
@@ -455,4 +491,13 @@ impl FedStore {
             tx.commit()
         })
     }
+}
+
+fn same_verdict(stored: &[u8], answer: &cortexkit_fleet_records::result::ResultRecord) -> bool {
+    use cortexkit_fleet_records::Record;
+
+    // The time and the revision are the carrier's additions, not the verdict.
+    matches!(Record::decode(stored), Ok(Record::Result(stored))
+        if stored.state == answer.state && stored.reason == answer.reason
+            && stored.superseded_by == answer.superseded_by)
 }

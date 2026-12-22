@@ -3534,7 +3534,8 @@ wrapper.
   reports at or below the last accepted `seq` are acknowledged without replacing
   the answer. Connected Devices owns the signed result's `revision`, which is
   not part of the guard protocol: it advances only when the answer changes and
-  resumes above the revision stored in the bucket.
+  resumes above the revision stored in the bucket. Repeating an answer, as after
+  a restart, publishes nothing and keeps the time it was first given.
   Use the crate's result states and field rules. `waiting` requires
   `signer_unknown` or `guard_unavailable`; `refused` can carry a reason;
   `superseded` can carry `generation_conflict` and/or the winning setting id.

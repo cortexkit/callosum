@@ -138,17 +138,17 @@ impl FleetCarrier {
         if self.signer.is_none() || self.bucket.is_none() {
             return;
         }
-        let mut changed = self.changed.subscribe();
+        let mut queued = self.queued.subscribe();
         let mut recut = self.cut_requested.subscribe();
         let mut warned = BTreeSet::new();
         loop {
-            changed.borrow_and_update();
+            queued.borrow_and_update();
             recut.borrow_and_update();
             if let Some(lease) = self.active() {
                 tokio::select! {
                     biased;
                     () = lease.cancelled.cancelled() => {},
-                    () = self.publish_outbox(&lease, &mut changed, &mut recut, &mut warned) => {},
+                    () = self.publish_outbox(&lease, &mut queued, &mut recut, &mut warned) => {},
                 }
             } else {
                 let _ = recut.changed().await;
@@ -159,15 +159,17 @@ impl FleetCarrier {
     async fn publish_outbox(
         self: &Arc<Self>,
         lease: &FleetLease,
-        changed: &mut tokio::sync::watch::Receiver<u64>,
+        queued: &mut tokio::sync::watch::Receiver<u64>,
         recut: &mut tokio::sync::watch::Receiver<u64>,
         warned: &mut BTreeSet<String>,
     ) {
         let mut retries = BTreeMap::new();
+        let mut revokes = self.queued_revokes.subscribe();
         let bucket = self.bucket.as_ref().expect("outbox requires a bucket");
         let signer = self.signer.as_ref().expect("outbox requires a signer");
         loop {
-            changed.borrow_and_update();
+            queued.borrow_and_update();
+            revokes.borrow_and_update();
             recut.borrow_and_update();
             let carrier = self.clone();
             let fleet = lease.id.clone();
@@ -179,6 +181,13 @@ impl FleetCarrier {
             if let Ok(Ok(rows)) = rows {
                 let mut live_retries = BTreeMap::new();
                 for row in rows {
+                    // Answers can take a while. A revoke queued meanwhile
+                    // goes before the rest of them.
+                    if row.kind == "answer" && revokes.has_changed().unwrap_or(false) {
+                        live_retries.append(&mut retries);
+                        next = Instant::now();
+                        break;
+                    }
                     let key = (
                         row.kind.clone(),
                         row.id.clone(),
@@ -206,7 +215,7 @@ impl FleetCarrier {
                 retries = live_retries;
             }
             tokio::select! {
-                _ = changed.changed() => {},
+                _ = queued.changed() => {},
                 _ = recut.changed() => {},
                 () = tokio::time::sleep_until(next) => {},
             }

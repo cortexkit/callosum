@@ -310,6 +310,9 @@ pub struct FleetCarrier {
     /// Counts changes that can give a guard something to receive, apart from
     /// changes of the records themselves.
     records_wanted: watch::Sender<u64>,
+    /// Counts publications added to the outbox, and the revokes among them.
+    queued: watch::Sender<u64>,
+    queued_revokes: watch::Sender<u64>,
     cut_requested: watch::Sender<u64>,
     dropped: std::sync::atomic::AtomicU64,
     /// Passes over the records, and signature checks made in them.
@@ -357,6 +360,8 @@ impl FleetCarrier {
             republish: tokio::sync::Notify::new(),
             changed: watch::Sender::new(0),
             records_wanted: watch::Sender::new(0),
+            queued: watch::Sender::new(0),
+            queued_revokes: watch::Sender::new(0),
             cut_requested: watch::Sender::new(0),
             dropped: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
@@ -401,6 +406,16 @@ impl FleetCarrier {
     fn want_records(&self) {
         self.records_wanted
             .send_modify(|rev| *rev = rev.wrapping_add(1));
+    }
+
+    fn queued_publication(&self) {
+        self.queued.send_modify(|rev| *rev = rev.wrapping_add(1));
+    }
+
+    fn queued_revoke(&self) {
+        self.queued_revokes
+            .send_modify(|rev| *rev = rev.wrapping_add(1));
+        self.queued_publication();
     }
 
     fn recut(&self) {

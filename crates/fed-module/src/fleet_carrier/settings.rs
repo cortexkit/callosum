@@ -303,6 +303,7 @@ impl FleetCarrier {
         .map_err(DeliveryError::Local)?;
         if changed {
             self.signal();
+            self.queued_publication();
         }
         Ok(())
     }

@@ -535,7 +535,8 @@ async fn fleet_carrier_settings_only_publish_changed_verdicts_at_higher_revision
         sweep(&fixture, std::slice::from_ref(&entry)).await;
         let outbox = carrier.store.fleet_publications(FLEET).unwrap();
         assert_eq!(outbox.len(), 1);
-        assert!(outbox[0].seq.is_none());
+        let seq = carrier.store.fleet_answer_seq(FLEET, &lookup.id).unwrap();
+        assert!(seq.is_none());
         carrier
             .publish_one(&lease, fixture.bucket.as_ref(), &signer, &outbox[0])
             .await

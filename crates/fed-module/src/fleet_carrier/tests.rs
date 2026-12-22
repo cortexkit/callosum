@@ -420,6 +420,8 @@ impl Fixture {
             hub_keys: Mutex::default(),
             republish: tokio::sync::Notify::new(),
             records_wanted: watch::Sender::new(0),
+            queued: watch::Sender::new(0),
+            queued_revokes: watch::Sender::new(0),
             sweeps: 0.into(),
             checks: 0.into(),
             changed: watch::Sender::new(0),

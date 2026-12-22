@@ -205,6 +205,7 @@ async fn handle_request(
             .await
             .map_err(Error::backend)??;
             carrier.signal();
+            carrier.queued_revoke();
             Ok(Some(json!({"queued":true,"record_id":id})))
         }
         RESYNC => {
@@ -313,7 +314,7 @@ impl FleetCarrier {
         let carrier = self.clone();
         let lease = lease.clone();
         let guard = guard.clone();
-        run_blocking("fleet report commit", move || {
+        let queued = run_blocking("fleet report commit", move || {
             carrier.with_live(&lease, &guard, || {
                 carrier
                     .store
@@ -331,6 +332,9 @@ impl FleetCarrier {
         .map_err(Error::backend)??;
         self.signal();
         self.want_records();
+        if queued {
+            self.queued_publication();
+        }
         Ok(())
     }
 
