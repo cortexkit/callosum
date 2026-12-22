@@ -294,6 +294,7 @@ async fn a_late_verified_assertion_resends_the_catalog_with_consent_key_and_swit
         Some(serde_json::json!([
             {"name": "callosum.own_declared_operations_read", "kind": "query"},
             {"name": "callosum.own_declared_operations_watch", "kind": "query", "delivery": "watch"},
+            {"name": "callosum.own_proof_read", "kind": "query"},
         ]))
     );
 
@@ -317,6 +318,7 @@ async fn a_late_verified_assertion_resends_the_catalog_with_consent_key_and_swit
             {"name": REMOVE_OPERATION, "kind": "mutate"},
             {"name": "callosum.own_declared_operations_read", "kind": "query"},
             {"name": "callosum.own_declared_operations_watch", "kind": "query", "delivery": "watch"},
+            {"name": "callosum.own_proof_read", "kind": "query"},
         ]))
     );
     forwarder.shutdown();

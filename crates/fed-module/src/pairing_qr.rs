@@ -887,6 +887,7 @@ impl Notices {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::android_attest::Refusal;
     mod integrity {
         include!("pairing_qr_integrity_tests.rs");
     }
@@ -1360,6 +1361,110 @@ mod tests {
             started.elapsed()
         );
         assert!(matches!(task.await.unwrap(), HandlerOutcome::Streamed));
+    }
+
+    /// The person hears why a phone can't approve, in the question and with the
+    /// reply. A phone without an Android proof changes neither.
+    #[tokio::test]
+    async fn qr_prompt_and_reply_name_an_android_proofs_state() {
+        use crate::android_proof::{
+            tests::{passed, refused, OTHER_SERIAL},
+            CheckedProof,
+        };
+        for (proof, prompt, reply_proof) in [
+            (
+                CheckedProof {
+                    state: ProofState::Accepted,
+                    ..passed(now_ms())
+                },
+                " (release build verified)?",
+                json!({"state": "accepted"}),
+            ),
+            (
+                refused(Refusal::Unlocked, now_ms()),
+                " (bootloader unlocked, so it can't approve)?",
+                json!({"state": "refused", "reason": "unlocked"}),
+            ),
+        ] {
+            let f = Fixture::new();
+            let service = setup(&f);
+            f.store.android_put_list_for_test(now_ms(), &[OTHER_SERIAL]);
+            let id = pending(&f);
+            assert!(f
+                .store
+                .qr_record_android_proof(id, &proof, now_ms())
+                .unwrap());
+            let granted = service
+                .confirm_with(
+                    Some(&Principal::Direct),
+                    &json!({"params":{"window_id":id,"words":WORDS}}),
+                    |summary| async move {
+                        assert!(summary.ends_with(prompt), "{summary}");
+                        assert!(summary.chars().count() <= 200, "{summary}");
+                        Ok(())
+                    },
+                )
+                .await;
+            assert_eq!(
+                reply(granted),
+                json!({"result": "granted", "proof": reply_proof})
+            );
+        }
+    }
+
+    /// A refused proof in an attest-only window grants nothing, so the person
+    /// isn't asked. The reply gives the reason, and so does the phone's row.
+    #[tokio::test]
+    async fn qr_attest_only_ends_with_the_reason_of_a_refused_android_proof() {
+        use crate::{
+            android_proof::tests::refused,
+            store::{
+                qr_cli_open_attest, rdv_cli_begin_pairing_ceremony_for_machine,
+                rdv_cli_confirm_pairing_ceremony_for_device,
+            },
+        };
+        let f = Fixture::new();
+        let service = setup(&f);
+        rdv_cli_begin_pairing_ceremony_for_machine(&f.path, f.phone, now_ms() + 60_000, None)
+            .unwrap();
+        rdv_cli_confirm_pairing_ceremony_for_device(&f.path, f.phone, None, "phone").unwrap();
+        let id = qr_cli_open_attest(
+            &f.path,
+            &derive_psk(f.local.public(), &f.secret),
+            &f.phone.fingerprint(),
+            &[],
+            &f.credential,
+            now_ms(),
+        )
+        .unwrap();
+        assert!(f
+            .store
+            .qr_claim(id, f.phone, "192.0.2.1:80", now_ms())
+            .unwrap());
+        f.store
+            .qr_pending(id, &typed_words_audit_hash(WORDS))
+            .unwrap();
+        let proof = refused(Refusal::NotHardware, now_ms());
+        assert!(f
+            .store
+            .qr_record_android_proof(id, &proof, now_ms())
+            .unwrap());
+        let ended = service
+            .confirm_with(
+                Some(&Principal::Direct),
+                &json!({"params":{"window_id":id,"words":WORDS}}),
+                |_| async { panic!("nothing to ask") },
+            )
+            .await;
+        assert_eq!(
+            reply(ended),
+            json!({"result": "mismatch", "proof": {"state": "refused", "reason": "not_hardware"}})
+        );
+        assert_eq!(f.row(id).state, "declined");
+        assert_eq!(
+            f.store.android_proof(f.phone).unwrap().unwrap().state,
+            proof.state
+        );
     }
 
     /// A write from another process sends no signal here; the backstop still

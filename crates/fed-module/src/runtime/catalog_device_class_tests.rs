@@ -753,6 +753,119 @@ async fn reviewed_connector_declarations_obey_session_audience() {
     server.await.unwrap();
 }
 
+/// A phone with a withdrawn proof calls and watches declared actions all the way
+/// to the daemon. The route is checked again just before it opens, and its
+/// identity carries no mark.
+#[tokio::test]
+async fn a_withdrawn_phones_declared_call_and_watch_reach_the_module_without_the_mark() {
+    use crate::subc::{
+        scripted_daemon::{self, ROUTE_EPOCH},
+        tests::{phone_catalog_script_modules, reviewed_connector_entry},
+    };
+    use serde_json::json;
+    use subc_protocol::FrameType;
+
+    let adapter = reviewed_connector_entry();
+    let (catalog, server, _, _) = phone_catalog_script_modules(vec![
+        (None, 1, vec![adapter.clone()], Duration::ZERO),
+        (Some(CONNECTOR_MODULE), 1, vec![adapter.clone()], Duration::ZERO),
+    ])
+    .await;
+    let (dispatch, mut daemon) = scripted_daemon::start_pin_capable("withdrawn", false).await;
+    let mut harness =
+        Harness::new(&[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1]).await;
+    let mut roster = RosterEntry::local(LocalTrust::Verified, 1);
+    roster.device_class = Some(DeviceClass::Phone);
+    let roster = harness.commit_access_fixture_roster(roster);
+    assert!(harness.admission.publish_roster_entry(roster));
+    let (mut session, events, _, _) =
+        harness.peer_session_with_dispatch(None, None, &[], catalog, dispatch);
+    let proof = harness
+        .admission
+        .session_release_build(session.admission_generation);
+    assert!(proof.raise(ProofLevel::OffersOnly));
+    // The relay of the watches was built with the session's first proof.
+    assert!(session.release_build.raise(ProofLevel::OffersOnly));
+    session.release_build = proof;
+    let shared = Arc::clone(&session.shared);
+    seed_catalog_hub(&shared).await.unwrap();
+    let running = shared
+        .catalog_tx
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .clone();
+    harness.register_access_catalog(&session, &running);
+    let task = harness.spawn_production_session(session, events);
+
+    let phone = format!("fed-phone:{}", harness.peer_public.fingerprint());
+    let first = scripted_daemon::FIRST_ROUTE_CHANNEL;
+    for (operation, channel) in [(CONNECTOR_LIST, first), (CONNECTOR_WATCH, first + 1)] {
+        if operation == CONNECTOR_LIST {
+            send_connector_call(&mut harness, 1, CONNECTOR_MODULE, operation).await;
+        } else {
+            send_connector_frame(
+                &mut harness,
+                json!({"type":"subscribe", "id":1, "module":CONNECTOR_MODULE, "op":operation}),
+                b"{}",
+            )
+            .await;
+        }
+        let open = daemon.next_of(FrameType::Request).await;
+        assert_eq!(open.header.channel, 0);
+        let subc_control::ClientControlRequest::RouteOpen { identity, .. } =
+            serde_json::from_slice(&open.body).unwrap()
+        else {
+            panic!("expected route.open");
+        };
+        assert_eq!(identity.harness, phone);
+        assert_eq!(identity.build_class, None, "{operation} carries no mark");
+        daemon.send(scripted_daemon::reply(
+            FrameType::Response, 0, 0, open.header.corr,
+            serde_json::to_vec(&json!({"op":"route.open", "route_channel":channel, "route_epoch":ROUTE_EPOCH,
+                "target":{"kind":"spawn", "spawn":adapter.spawn, "incarnation":adapter.incarnation,
+                          "first_party":false, "authority_epoch":1, "approved_declarations_digest":"0".repeat(64),
+                          "effective_declarations_digest":adapter.effective_declarations_digest}
+            })).unwrap(),
+        ));
+        let request = daemon.next_of(FrameType::Request).await;
+        assert_eq!(request.header.channel, channel);
+        assert_eq!(
+            connector_json(&request.body),
+            json!({"method": operation, "params": {}})
+        );
+        if operation == CONNECTOR_LIST {
+            let listed = json!({"servers":[]});
+            daemon.send(scripted_daemon::reply(
+                FrameType::Response,
+                channel,
+                request.header.epoch,
+                request.header.corr,
+                listed.to_string().into_bytes(),
+            ));
+            assert_eq!(
+                connector_call_result(&mut harness, 1, CallFrameKind::Response).await,
+                listed
+            );
+        } else {
+            assert_eq!(
+                next_connector_frame(&mut harness).await.header,
+                FedHeader::Open { id: 1 }
+            );
+        }
+    }
+
+    harness.handle.fence();
+    tokio::time::timeout(Duration::from_secs(30), task)
+        .await
+        .unwrap()
+        .unwrap();
+    server.await.unwrap();
+    harness.cleanup();
+}
+
 #[tokio::test]
 async fn reviewed_connector_declarations_use_phone_routes_and_keep_switches() {
     use crate::subc::{
@@ -1116,7 +1229,11 @@ fn assert_management_schema(body: &serde_json::Value, class: Option<DeviceClass>
     let modules = body["modules"].as_array().unwrap();
     // The operations callosum adds itself for each class, in catalog order.
     let builtin_operations = match class {
-        Some(DeviceClass::Phone | DeviceClass::Sim) => Some(serde_json::json!([
+        Some(DeviceClass::Phone) => Some(serde_json::json!([
+            {"name": "callosum.own_declared_operations_read", "kind": "query"},
+            {"name": "callosum.own_proof_read", "kind": "query"}
+        ])),
+        Some(DeviceClass::Sim) => Some(serde_json::json!([
             {"name": "callosum.own_declared_operations_read", "kind": "query"}
         ])),
         Some(DeviceClass::App) => Some(serde_json::json!([

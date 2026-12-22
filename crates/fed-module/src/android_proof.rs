@@ -14,9 +14,7 @@ use std::{
     time::Duration,
 };
 
-use fed_core::{
-    identity::PublicKey, pairing::ProofChallenge, session::RekeyTrigger, time::now_ms,
-};
+use fed_core::{identity::PublicKey, pairing::ProofChallenge, session::RekeyTrigger, time::now_ms};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -365,7 +363,10 @@ impl AndroidProofs {
     /// taken from them at once, so nothing carries it any more while a session
     /// drains. They end like at a key rotation, and the phone dials again.
     pub(crate) fn state_changed(&self, peer: PublicKey) {
-        for session in lock(&self.sessions).iter().filter(|session| session.peer == peer) {
+        for session in lock(&self.sessions)
+            .iter()
+            .filter(|session| session.peer == peer)
+        {
             if let Some(proof) = session.proof.upgrade() {
                 proof.close();
             }
@@ -417,7 +418,10 @@ impl AndroidProofs {
             )
         });
         #[cfg(not(test))]
-        let test: Option<(android_attest::ExpectedApp<'_>, &[android_attest::TrustedRoot])> = None;
+        let test: Option<(
+            android_attest::ExpectedApp<'_>,
+            &[android_attest::TrustedRoot],
+        )> = None;
         let (app, roots) = match test {
             Some(test) => test,
             None => {
@@ -445,9 +449,7 @@ impl AndroidProofs {
     fn note_fetch(&self, succeeded: bool) {
         let mut retry = lock(&self.retry);
         *retry = (!succeeded).then(|| {
-            let delay = retry.map_or(RETRY_FIRST, |last| {
-                (last.delay * 2).min(RETRY_LONGEST)
-            });
+            let delay = retry.map_or(RETRY_FIRST, |last| (last.delay * 2).min(RETRY_LONGEST));
             Retry {
                 at: Instant::now() + delay,
                 delay,
@@ -647,3 +649,6 @@ pub(crate) async fn keep_list(store: Arc<FedStore>, shutdown: CancellationToken)
     }
 }
 
+#[cfg(test)]
+#[path = "android_proof_tests.rs"]
+pub(crate) mod tests;

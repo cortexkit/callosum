@@ -2457,6 +2457,10 @@ pub(crate) mod tests {
     mod session_assertion_tests {
         include!("runtime/session_assertion_tests.rs");
     }
+
+    mod android_proof_tests {
+        include!("runtime/android_proof_tests.rs");
+    }
 }
 
 /// The session half of peer identity (N1 design §2.3, §3.3, §4.2): what the
@@ -2780,6 +2784,7 @@ source_files!(
         "runtime/serving_session_close_tests.rs",
         "runtime/effect_status_hold_tests.rs",
         "runtime/session_assertion_tests.rs",
+        "runtime/android_proof_tests.rs",
         "runtime/share_serving_tests.rs",
         "runtime/subscription_session_replay_tests.rs",
         "runtime/tests_01_tests.rs",

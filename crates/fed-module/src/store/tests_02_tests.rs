@@ -47,6 +47,10 @@
         include!("store_app_attest_tests.rs");
     }
     #[cfg(test)]
+    mod android_proofs {
+        include!("store_android_proof_tests.rs");
+    }
+    #[cfg(test)]
     mod consent_keys {
         include!("store_consent_key_tests.rs");
     }

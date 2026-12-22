@@ -81,10 +81,6 @@ impl ReleaseProof {
         proof
     }
 
-    pub(crate) fn at(level: ProofLevel) -> Self {
-        Self(AtomicU8::new(level as u8))
-    }
-
     pub(crate) fn store(&self, proven: bool, order: Ordering) {
         let level = if proven {
             ProofLevel::Full

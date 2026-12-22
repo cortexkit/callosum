@@ -84,23 +84,29 @@ impl ClientStore for PhoneStore {
     }
 }
 
-/// An Android phone whose proof is well formed but proves nothing.
+/// An Android phone, with a genuine chain or one that proves nothing.
 #[derive(Default)]
-struct AndroidProof(Mutex<Vec<PairingProofOutcome>>);
+struct AndroidProof {
+    genuine: bool,
+    settled: Mutex<Vec<PairingProofOutcome>>,
+}
 
 #[async_trait]
 impl AppProof for AndroidProof {
     async fn pairing_proof(
         &self,
         _: PublicKey,
-        _: ProofChallenge,
+        challenge: ProofChallenge,
     ) -> Result<Option<PairingProof>, ProofError> {
-        Ok(Some(PairingProof::AndroidKey {
-            chain: vec![vec![0x30; 1200], vec![0x31; 1500], vec![0x32; 1800]],
-        }))
+        let chain = if self.genuine {
+            crate::android_proof::tests::chain(challenge)
+        } else {
+            vec![vec![0x30; 1200], vec![0x31; 1500], vec![0x32; 1800]]
+        };
+        Ok(Some(PairingProof::AndroidKey { chain }))
     }
     async fn pairing_proof_settled(&self, _: PublicKey, outcome: PairingProofOutcome) {
-        self.0.lock().unwrap().push(outcome);
+        self.settled.lock().unwrap().push(outcome);
     }
     async fn session_proof(
         &self,
@@ -245,35 +251,66 @@ async fn client_saves_nothing_when_the_computer_does_not_grant() {
     }
 }
 
-/// This computer can't check an Android proof yet. The pairing completes
-/// without the release-build mark.
-#[tokio::test]
-async fn client_with_an_android_proof_pairs_without_the_release_build_mark() {
-    let fixture = Fixture::new();
-    let phone = account_phone(&fixture);
-    let id = fixture.open();
-    let proof = Arc::new(AndroidProof::default());
-    let (result, pins, _) = scan(
-        &fixture,
-        &phone,
-        fixture.secret,
-        Some(proof.clone()),
-        |words| {
-            assert_eq!(
-                qr_cli_confirm(&fixture.path, id, words, now_ms()).unwrap(),
-                RdvPairingConfirmationOutcome::Granted
-            );
-        },
-    )
-    .await;
-    assert!(matches!(result, QrPairingResult::Paired(_)), "{result:?}");
-    assert_eq!(pins, [fixture.local.public()]);
-    assert_eq!(*proof.0.lock().unwrap(), [PairingProofOutcome::Accepted]);
-    let recorded = fixture
-        .store
-        .roster_attestation(phone.public())
-        .unwrap()
-        .unwrap();
-    assert_eq!(recorded.public_key, None);
-    assert_eq!(recorded.build_class, None);
+/// The phone's frame reaches the roster through the listener. A chain that
+/// proves nothing costs the mark, not the pairing. Two threads, because the
+/// operator's side of `scan` blocks until the proof is judged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_with_an_android_proof_pairs_and_only_a_genuine_one_earns_the_mark() {
+    use crate::{android_attest::Refusal, android_proof::ProofState};
+    for (genuine, state) in [
+        (true, ProofState::Accepted),
+        (false, ProofState::Refused(Refusal::Invalid)),
+    ] {
+        let fixture = Fixture::new();
+        crate::android_proof::tests::trust_test_chains(&fixture.store);
+        fixture
+            .store
+            .android_put_list_for_test(now_ms(), &[crate::android_proof::tests::OTHER_SERIAL]);
+        let phone = account_phone(&fixture);
+        let id = fixture.open();
+        let proof = Arc::new(AndroidProof {
+            genuine,
+            ..AndroidProof::default()
+        });
+        let (result, pins, _) = scan(
+            &fixture,
+            &phone,
+            fixture.secret,
+            Some(proof.clone()),
+            |words| {
+                // The operator's command waits for a check in progress; this
+                // confirmation goes to the store directly.
+                let until = std::time::Instant::now() + Duration::from_secs(30);
+                while fixture.row(id).android_proof.is_none() {
+                    assert!(std::time::Instant::now() < until, "the proof is judged");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(
+                    qr_cli_confirm(&fixture.path, id, words, now_ms()).unwrap(),
+                    RdvPairingConfirmationOutcome::Granted
+                );
+            },
+        )
+        .await;
+        assert!(matches!(result, QrPairingResult::Paired(_)), "{result:?}");
+        assert_eq!(pins, [fixture.local.public()]);
+        assert_eq!(
+            *proof.settled.lock().unwrap(),
+            [PairingProofOutcome::Accepted]
+        );
+        let stored = fixture
+            .store
+            .android_proof(phone.public())
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.state, state);
+        let recorded = fixture
+            .store
+            .roster_attestation(phone.public())
+            .unwrap()
+            .unwrap();
+        assert_eq!(recorded.public_key.is_some(), genuine);
+        assert_eq!(recorded.build_class.is_some(), genuine);
+        assert_eq!(recorded.counter, None);
+    }
 }

@@ -135,7 +135,8 @@ pub(super) fn stored_proof_conn(
 ) -> rusqlite::Result<Option<StoredProof>> {
     conn.prepare_cached(
         "SELECT p.state, p.reason, p.received_ms,
-                CASE WHEN r.attest_format = ?2 THEN r.attest_public_key END
+                CASE WHEN r.attest_format = ?2 AND r.attest_public_key = p.public_key
+                     THEN p.public_key END
          FROM android_proofs p JOIN roster r ON r.peer_pubkey_hex = p.peer_pubkey_hex
          WHERE p.peer_pubkey_hex = ?1",
     )?
@@ -316,9 +317,23 @@ impl FedStore {
     }
 }
 
-/// Only for tests: a list as it was at another time.
 #[cfg(test)]
 impl FedStore {
+    /// Give a paired phone a checked proof, as a grant does.
+    pub(crate) fn android_record_for_test(
+        &self,
+        peer: PublicKey,
+        proof: &CheckedProof,
+    ) -> ProofState {
+        with_write_transaction(self, |tx| {
+            record_proof_conn(tx, peer, PhoneProof::Android(proof), now_unix_ms())
+        })
+        .unwrap()
+        .expect("the phone has a roster row")
+        .expect("an Android proof has a state")
+    }
+
+    /// A list as it was at another time.
     pub(crate) fn android_put_list_for_test(&self, fetched_ms: u64, serials: &[&str]) {
         let entries: serde_json::Map<_, _> = serials
             .iter()

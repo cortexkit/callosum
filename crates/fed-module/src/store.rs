@@ -2408,6 +2408,7 @@ source_files!(
         "store/store_cli_tests.rs",
         "store/store_device_class_tests.rs",
         "store/store_app_attest_tests.rs",
+        "store/store_android_proof_tests.rs",
         "store/store_consent_key_tests.rs",
         "store/device_access.rs",
         "store/store_import_gate_tests.rs",

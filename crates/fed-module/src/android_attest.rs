@@ -17,7 +17,7 @@ mod reader;
 mod status_list;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) use chain::{Provisioning, TrustedRoot};
 pub(crate) use extension::SecurityLevel;
