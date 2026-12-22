@@ -23,6 +23,90 @@ JSON object of exact internal limits, for example
 is read at startup and overrides the corresponding settings-derived values in
 test builds only. The production binary does not recognize the variable.
 
+## The paired app for end-to-end tests
+
+`crates/app-stdio` is a desktop app without a screen. It joins an account, pairs
+with a computer and sends calls. A test in any language can drive it with JSON
+lines and use it as "the app". It uses only what `cortexkit-fed-client` offers
+every app. It isn't part of a release.
+
+```sh
+cargo build --locked -p fed-app-stdio
+```
+
+The program is `target/debug/fed-app-stdio`. One process is one device. It keeps
+everything in memory and writes nothing to disk, so a new process is a new
+device. It doesn't renew its device token, because the token lasts far longer
+than a test run.
+
+**The lines.** Write one JSON object per line to stdin and read one per line from
+stdout. Stderr is only for logs. Requests run at the same time, so answers can
+come in another order.
+
+- A request is `{"id": …, "op": "…", …}`. The `id` is a string or a number that no
+  running request uses.
+- Each request gets exactly one last line: `{"id": …, "ok": {…}}` or
+  `{"id": …, "error": {"code": "…", "message": "…"}}`. Any number of
+  `{"id": …, "event": {…}}` lines can come before it.
+- A line that can't be read gets an error too, and the program goes on. Its `id`
+  is `null` if the line has no usable one, or if another request has it.
+
+| `op` | Members | Events | `ok` |
+| --- | --- | --- | --- |
+| `join` | `control_url`, `account_id`, `account_token`, `device_name`, optional `signin_context` | `{"state":"pending","code":"…","enrollment_id":"…"}` if a person must approve the device. `code` is the 12 digits to compare, in three groups. `enrollment_id` names the request when approving it. | `{"fingerprint":"…","public_key":"…"}` once the device is active. `public_key` is the device's X25519 key, 64 lowercase hex digits. |
+| `pair` | `code`, the text of the QR code (`ckpair:1/…`) | `{"words":["…","…","…","…"]}` | `{"computer":"<fingerprint>"}` |
+| `catalog` | none | none | `{"modules":[…]}`: what the computer offers this device. Each module has `module`, `operations` and `tools`. Each of those has a `name` and a `kind`, `read` or `change`. An operation also has `watch`, true if it's for `watch` and not for `call`. |
+| `call` | `module`, `method`, `params`, optional `timeout_ms` (default 30000) | none | `{"reply": …}`, the module's reply as JSON |
+| `watch` | `module`, `method`, `params` | `{"notice": …}` for each notice | `{"ended":"<reason>"}` |
+| `unwatch` | `watch`, the `id` of the watch | none | `{}` |
+
+`pair` isn't built yet and answers with the error code `not_built_yet`.
+
+**Calls.**
+
+- `call` takes no member that says whether it's a change. The computer's catalog
+  says so. A name that isn't in the catalog counts as a change.
+- `method` is an operation of the module, or else one of its tools. `params` is
+  always an object.
+- A change is sent once and never repeated. Its error also has `ran`: `yes`, `no`
+  or `unknown`. An error from before the catalog arrived has `"ran":"no"` as well.
+- A module's own error keeps its `code`, `message` and `detail`.
+- `call` waits for the connection and the first catalog inside its time limit.
+  `catalog` and `watch` wait up to 30 seconds.
+- When the computer can't be reached, the error `computer_unreachable` also says
+  how the connection to the account service is doing. That connection brings the
+  device list with the computer's addresses. A call doesn't need it once the
+  computer is connected.
+- The error `computer_removed` means that the account's device list no longer
+  offers the computer. The program stops dialing it.
+
+**After an approval,** the program can take up to 72 seconds to notice, because
+the library asks the service about once a minute.
+
+**The end.** When stdin ends, the program ends its watches, closes its connections
+and exits with 0. It doesn't wait for running calls to finish. They get an error
+line first, and for a change that was sent `ran` is `unknown`.
+
+**Secrets.** `account_token`, `signin_context`, keys and device tokens never appear
+in an output line, a log or an error. For the same reason, an error of the account
+service comes through as its code, without its text.
+
+**A private account service without TLS** needs
+`CALLOSUM_ALLOW_INSECURE_ENROLLMENT=1` in the program's environment.
+
+An example with made-up values. Lines with `>` go in, lines with `<` come out:
+
+```text
+> {"id":1,"op":"join","control_url":"https://account.example","account_id":"example-account","account_token":"example-token","device_name":"Example desk"}
+< {"id":1,"event":{"state":"pending","code":"1234-5678-9012","enrollment_id":"example-request"}}
+< {"id":1,"ok":{"fingerprint":"example-device","public_key":"0f…20"}}
+> {"id":2,"op":"pair","code":"ckpair:1/example"}
+< {"id":2,"event":{"words":["apple","river","stone","cloud"]}}
+< {"id":2,"ok":{"computer":"example-computer"}}
+> {"id":3,"op":"call","module":"example-notes","method":"notes.add","params":{"text":"Hello"}}
+< {"id":3,"ok":{"reply":{"note":"example-note"}}}
+```
+
 ## Doctor log-template manifest
 
 After changing logging calls or doctor manifest metadata in `crates/fed-module`,
