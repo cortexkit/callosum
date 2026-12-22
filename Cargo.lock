@@ -724,7 +724,7 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-fed-client"
-version = "0.15.1"
+version = "0.16.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -746,7 +746,7 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-fed-core"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -763,6 +763,7 @@ dependencies = [
  "p256",
  "p384",
  "rand 0.9.4",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

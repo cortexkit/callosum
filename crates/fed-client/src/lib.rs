@@ -16,7 +16,9 @@ pub mod dial;
 pub mod enrollment;
 mod leaf_dialer;
 mod leaf_session;
+mod link_check;
 mod origin;
+mod race;
 mod recovery;
 mod relay_pipe;
 pub mod remote_pairing;
@@ -32,6 +34,7 @@ pub use coordinator::{
 pub use fed_core::catalog::{WireExecutionMode as ToolExecutionMode, WireOpKind as OperationKind};
 pub use leaf_dialer::{LeafDialConfig, ReconnectingSession, TargetRelayPairing};
 pub use leaf_session::LeafSessionError;
+pub use link_check::LinkCheck;
 pub use origin::{
     classify_call, AppliedCatalog, AppliedModule, AppliedOperation, AppliedTool, CallMutability,
     OperationDelivery, OriginCallError, OriginRequest,

@@ -118,12 +118,16 @@ pub fn subscriptions_negotiated(ours: &[String], theirs: &[String]) -> bool {
             .all(|required| features.iter().any(|feature| feature == required))
     })
 }
+/// Echo requests on keepalives (fed-wire §9), on ordinary sessions only: a
+/// side can ask the other to prove that the session still works.
+pub const FEATURE_ECHO_V1: &str = "echo-v1";
 pub const SUPPORTED_FEATURES: &[&str] = &[
     FEATURE_MGMT_V1,
     FEATURE_EFFECTS_V1,
     FEATURE_EFFECTS_V2,
     FEATURE_SUBSCRIBE_V1,
     FEATURE_FRAMED_CALLS_V1,
+    FEATURE_ECHO_V1,
 ];
 
 /// The recipient peer was tombstoned; the sender remains healthy.
@@ -249,6 +253,15 @@ impl NegotiatedSession {
                 .peer_features
                 .iter()
                 .any(|feature| feature == FEATURE_FRAMED_CALLS_V1)
+    }
+    /// Whether echo requests work on this session: both hellos listed the
+    /// feature, and it is an ordinary session.
+    pub fn peer_supports_echo(&self) -> bool {
+        self.peer_session_kind == SessionKind::Ordinary
+            && self
+                .peer_features
+                .iter()
+                .any(|feature| feature == FEATURE_ECHO_V1)
     }
     pub fn peer_supports_mgmt(&self) -> bool {
         self.peer_features
@@ -603,6 +616,8 @@ pub enum SessionCommand {
 /// Sender half handed to the composition layer.
 struct SessionFence {
     fenced: AtomicBool,
+    /// The owner found the peer silent, so the close reports staleness.
+    stale: AtomicBool,
     changed: Notify,
 }
 
@@ -610,6 +625,7 @@ impl SessionFence {
     fn new() -> Self {
         Self {
             fenced: AtomicBool::new(false),
+            stale: AtomicBool::new(false),
             changed: Notify::new(),
         }
     }
@@ -622,6 +638,16 @@ impl SessionFence {
 
     fn is_fenced(&self) -> bool {
         self.fenced.load(Ordering::Acquire)
+    }
+
+    fn close_reason(&self) -> CloseReason {
+        if self.stale.load(Ordering::Acquire) {
+            CloseReason::Stale
+        } else {
+            CloseReason::LocalClose {
+                code: "fed_admission_fenced".into(),
+            }
+        }
     }
 
     async fn cancelled(&self) {
@@ -639,8 +665,10 @@ impl SessionFence {
 pub struct SessionHandle {
     peer_max_body_bytes: u64,
     call_origin_v1: bool,
+    echo_v1: bool,
     tx: mpsc::Sender<SessionCommand>,
     notices: mpsc::Sender<QueuedNotice>,
+    echoes: mpsc::Sender<EchoRequest>,
     fence: Arc<SessionFence>,
     _lifetime: Arc<HandleLifetime>,
 }
@@ -789,6 +817,100 @@ impl SessionHandle {
     pub fn fence(&self) {
         self.fence.fence();
     }
+
+    /// End the session at once, as if the driver itself had found the peer
+    /// silent past its staleness window: no `bye`, and the owner reads
+    /// [`CloseReason::Stale`].
+    pub fn close_stale(&self) {
+        self.fence.stale.store(true, Ordering::Release);
+        self.fence.fence();
+    }
+
+    /// Ask the peer to prove that this session still works (fed-wire §9).
+    ///
+    /// Sends a fresh random value ahead of queued frames and waits for the
+    /// peer to send it back. Frames that arrived earlier can't be mistaken for
+    /// the answer, however long they waited in a buffer.
+    ///
+    /// `quiet` is the time allowed for the answer. It starts again whenever
+    /// part of a large inbound frame arrives, and, until the request itself is
+    /// written, whenever the frame ahead of it makes progress: the peer can't
+    /// answer from the middle of a frame, nor before the request reaches it.
+    /// `limit` bounds the whole wait.
+    ///
+    /// A new request replaces one that is still open on the same session.
+    pub async fn echo(&self, quiet: Duration, limit: Duration) -> Result<(), EchoError> {
+        if !self.echo_v1 {
+            return Err(EchoError::Unsupported);
+        }
+        let start = Instant::now();
+        let mut answer_by = start + quiet;
+        let progress = Arc::new(Notify::new());
+        let (answered, answer) = oneshot::channel();
+        let request = EchoRequest {
+            answered,
+            progress: Arc::clone(&progress),
+        };
+        let exchange = async {
+            self.echoes
+                .send(request)
+                .await
+                .map_err(|_| EchoError::Closed)?;
+            answer.await.unwrap_or(Err(EchoError::Closed))
+        };
+        tokio::pin!(exchange);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut exchange => return result,
+                () = progress.notified() => answer_by = Instant::now() + quiet,
+                () = sleep_until(answer_by.min(start + limit)) => return Err(EchoError::Unanswered),
+            }
+        }
+    }
+}
+
+/// Why [`SessionHandle::echo`] got no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EchoError {
+    /// The session did not negotiate `echo-v1`.
+    Unsupported,
+    /// The peer did not answer in time.
+    Unanswered,
+    /// A newer request on the same session took this one's place.
+    Replaced,
+    /// The session ended first.
+    Closed,
+}
+
+impl std::fmt::Display for EchoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unsupported => "peer does not answer echo requests",
+            Self::Unanswered => "peer did not answer the echo request in time",
+            Self::Replaced => "a newer echo request replaced this one",
+            Self::Closed => "session closed",
+        })
+    }
+}
+
+impl std::error::Error for EchoError {}
+
+/// A caller of [`SessionHandle::echo`] waiting in the driver.
+struct EchoRequest {
+    answered: oneshot::Sender<Result<(), EchoError>>,
+    /// Signalled when the caller's wait for the answer should start again.
+    progress: Arc<Notify>,
+}
+
+/// The one echo request this side has open.
+struct OpenEcho {
+    value: String,
+    request: EchoRequest,
+    /// A keepalive carrying `value` has been prepared for writing.
+    prepared: bool,
+    /// That keepalive has been written.
+    written: bool,
 }
 
 /// A command-queue slot reserved by [`SessionHandle::reserve_send`].
@@ -1137,6 +1259,8 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
                     && (*feature != FEATURE_CALL_ORIGIN_V1
                         || call_origin_negotiated(&ours.features, &theirs.features))
                     && *feature != "deferred-v1"
+                    && (*feature != FEATURE_ECHO_V1
+                        || ours.features.iter().any(|f| f == FEATURE_ECHO_V1))
                     && (*feature != FEATURE_EFFECTS_V2
                         || (theirs.features.iter().any(|f| f == FEATURE_EFFECTS_V1)
                             && ours.features.iter().any(|f| f == FEATURE_EFFECTS_V1)
@@ -1406,10 +1530,18 @@ pub struct SessionDriver<S> {
     /// Lets a [`ByeTrigger`] queue a bye without keeping the queue open.
     bye_commands: mpsc::WeakSender<SessionCommand>,
     notices: mpsc::Receiver<QueuedNotice>,
+    /// Taken by the pump when it starts.
+    echo_requests: Option<mpsc::Receiver<EchoRequest>>,
+    /// Whether echo members mean anything on this session.
+    echo_v1: bool,
+    open_echo: Option<OpenEcho>,
+    /// The newest value the peer asked us to send back.
+    echo_owed: Option<String>,
     fence: Arc<SessionFence>,
     shutdown: Arc<Notify>,
     terminal_events: VecDeque<SessionEvent>,
     last_seen_unix_ms: Option<Arc<AtomicU64>>,
+    last_heard: Option<Arc<crate::time::LastHeard>>,
     #[cfg(test)]
     liveness_observer: Option<Arc<std::sync::Mutex<(Instant, bool)>>>,
     #[cfg(test)]
@@ -1672,6 +1804,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         let (cmd_tx, cmd_rx) = mpsc::channel(CHANNEL_DEPTH);
         let (notice_tx, notice_rx) = mpsc::channel(NOTICE_LANE_DEPTH);
         let (evt_tx, evt_rx) = mpsc::channel(CHANNEL_DEPTH);
+        let (echo_tx, echo_rx) = mpsc::channel(1);
+        let echo_v1 = negotiated.peer_supports_echo();
         let fence = Arc::new(SessionFence::new());
         let shutdown = Arc::new(Notify::new());
         let peer_max_body_bytes = negotiated.peer_max_body_bytes;
@@ -1690,10 +1824,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 bye_commands: cmd_tx.downgrade(),
                 commands: cmd_rx,
                 notices: notice_rx,
+                echo_requests: Some(echo_rx),
+                echo_v1,
+                open_echo: None,
+                echo_owed: None,
                 fence: Arc::clone(&fence),
                 shutdown: Arc::clone(&shutdown),
                 terminal_events: VecDeque::new(),
                 last_seen_unix_ms: None,
+                last_heard: None,
                 #[cfg(test)]
                 liveness_observer: None,
                 #[cfg(test)]
@@ -1722,8 +1861,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             SessionHandle {
                 peer_max_body_bytes,
                 call_origin_v1,
+                echo_v1,
                 tx: cmd_tx,
                 notices: notice_tx,
+                echoes: echo_tx,
                 fence,
                 _lifetime: Arc::new(HandleLifetime { shutdown }),
             },
@@ -1761,6 +1902,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
     /// by default. Empty or rejected records do not renew this liveness signal.
     pub fn observe_last_seen(&mut self, timestamp: Arc<AtomicU64>) {
         self.last_seen_unix_ms = Some(timestamp);
+    }
+
+    /// Record the arrival of every authenticated nonempty record, like
+    /// [`Self::observe_last_seen`], on a clock that goes on while the device
+    /// sleeps.
+    pub fn observe_last_heard(&mut self, last_heard: Arc<crate::time::LastHeard>) {
+        self.last_heard = Some(last_heard);
+    }
+
+    /// Prepare the keepalive that carries our open echo request, the answer we
+    /// owe the peer, or both. `None` when neither is waiting.
+    fn take_echo_frame(&mut self) -> Option<PendingOutboundFrame> {
+        let asks = self.open_echo.as_mut().filter(|open| !open.prepared);
+        let echoed = self.echo_owed.take();
+        if asks.is_none() && echoed.is_none() {
+            return None;
+        }
+        let echo = asks.map(|open| {
+            open.prepared = true;
+            open.value.as_str()
+        });
+        let header = echo_keepalive_header(echo, echoed.as_deref());
+        let carries_request = echo.is_some();
+        let mut frame = PendingOutboundFrame::new(header, Vec::new());
+        frame.carries_echo_request = carries_request;
+        Some(frame)
     }
 
     /// A handle that starts this session's rotation early; see [`RekeyTrigger`].
@@ -1892,6 +2059,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         let shutdown = Arc::clone(&self.shutdown);
         let rekey_request = Arc::clone(&self.rekey_request);
         let events = self.events.clone();
+        let mut echo_requests = self.echo_requests.take().expect("pump starts once");
 
         let reason = 'pump: loop {
             #[cfg(test)]
@@ -1947,9 +2115,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             // Fence and deadlines are checked before any synchronous assembly,
             // encryption or credit acquisition work as well as before I/O polls.
             if fence.is_fenced() {
-                break 'pump CloseReason::LocalClose {
-                    code: "fed_admission_fenced".into(),
-                };
+                break 'pump fence.close_reason();
             }
             let now = Instant::now();
             if closing.is_none() && self.share_idle_deadline().is_some_and(|at| now >= at) {
@@ -2028,11 +2194,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             // credit: those events may hold the semaphore permits we need.
             if let Some(offset) = input_offset {
                 if credit_needed.is_none() && acquisition.is_none() && pending_event.is_none() {
+                    let mid_frame = assembler.in_progress();
                     let (consumed, frames, malformed) = assembler
                         .feed_until_catalog_body_keeping_completed(
                             &self.plaintext_scratch[offset..],
                         );
                     input_offset = Some(offset + consumed);
+                    // The peer can't answer an echo request from the middle
+                    // of a frame, so its answer is late only once the frame
+                    // stops arriving.
+                    if mid_frame || assembler.in_progress() {
+                        if let Some(open) = &self.open_echo {
+                            open.request.progress.notify_one();
+                        }
+                    }
                     // Completed frames end their own assembly budget. Any
                     // following partial frame starts a fresh independent one.
                     if !frames.is_empty() {
@@ -2165,6 +2340,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     }
                 }
             }
+            // An echo goes ahead of every queued frame, but never into the
+            // middle of the one being written.
+            if outbound.is_none() && closing.is_none() {
+                outbound = self.take_echo_frame();
+            }
             if outbound.is_some() && self.outbound_record_scratch.is_empty() {
                 let frame = outbound.as_mut().unwrap();
                 if let Some(chunk) = frame.plan.next() {
@@ -2216,10 +2396,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     flushing = false;
                     write_deadline.get_or_insert_with(|| Instant::now() + window);
                 } else {
-                    if let Some(written) = outbound.as_mut().unwrap().written.take() {
+                    let finished = outbound.as_mut().unwrap();
+                    if let Some(written) = finished.written.take() {
                         let _ = written.send(());
                     }
-                    outbound = queued_frame.take();
+                    if finished.carries_echo_request {
+                        // A newer request that replaced this frame's is not
+                        // prepared yet, so it can't be taken for written.
+                        if let Some(open) = self.open_echo.as_mut().filter(|open| open.prepared) {
+                            open.written = true;
+                        }
+                    }
+                    outbound = if closing.is_none() {
+                        self.take_echo_frame()
+                    } else {
+                        None
+                    };
+                    if outbound.is_none() {
+                        outbound = queued_frame.take();
+                    }
                     write_deadline = None;
                     if closing.is_some() {
                         // The frame that was in flight when the close began is
@@ -2299,7 +2494,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             };
             tokio::select! {
                 biased;
-                () = fence.cancelled() => break 'pump CloseReason::LocalClose { code: "fed_admission_fenced".into() },
+                () = fence.cancelled() => break 'pump fence.close_reason(),
                 () = sleep_until(write_deadline.unwrap_or_else(far_future)), if write_deadline.is_some() => {},
                 () = sleep_until(stale_timer) => {},
                 () = sleep_until(assembly_timer), if closing.is_none() => {},
@@ -2369,6 +2564,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                         }
                     }
                 },
+                Some(request) = echo_requests.recv(), if closing.is_none() => {
+                    let open = OpenEcho {
+                        value: hex::encode(rand::random::<[u8; 16]>()),
+                        request,
+                        prepared: false,
+                        written: false,
+                    };
+                    if let Some(replaced) = self.open_echo.replace(open) {
+                        let _ = replaced.request.answered.send(Err(EchoError::Replaced));
+                    }
+                },
                 // Schedule our keepalive from outbound activity only, ahead of
                 // ready inbound traffic. An existing frame cannot be interleaved.
                 () = sleep_until(next_keepalive), if outbound.is_none() && closing.is_none() => {
@@ -2405,6 +2611,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     }
                 } => match turn {
                     PumpTurn::Write(result) => {
+                    if result.is_ok() {
+                        if let Some(open) = self.open_echo.as_ref().filter(|open| !open.written) {
+                            open.request.progress.notify_one();
+                        }
+                    }
                     match result {
                         Ok(true) => {
                             self.outbound_record_scratch.clear();
@@ -2489,6 +2700,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     }
                     if plaintext_len > 0 {
                         stale_at = authenticated_at + window;
+                        if let Some(last_heard) = &self.last_heard {
+                            last_heard.touch();
+                        }
                         if let Some(timestamp) = &self.last_seen_unix_ms {
                             let now_ms = crate::time::now_ms();
                             timestamp.store(now_ms, Ordering::Relaxed);
@@ -2665,7 +2879,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             FedHeader::Keepalive {
                 confirmed_watermark,
                 confirmed_effects,
+                echo,
+                echoed,
             } => {
+                if self.echo_v1 {
+                    // Several requests that wait together get one answer, to
+                    // the newest: the sender gave up on the others.
+                    if echo.is_some() {
+                        self.echo_owed.clone_from(echo);
+                    }
+                    let answered = self
+                        .open_echo
+                        .take_if(|open| open.prepared && echoed.as_ref() == Some(&open.value));
+                    if let Some(open) = answered {
+                        let _ = open.request.answered.send(Ok(()));
+                    }
+                }
                 if confirmed_watermark.is_some() || confirmed_effects.is_some() {
                     Dispatch::Event(Box::new(SessionEvent::Keepalive {
                         confirmed_watermark: confirmed_watermark.clone(),
@@ -2844,6 +3073,7 @@ struct PendingOutboundFrame {
     body: Vec<u8>,
     plan: FrameChunkPlan,
     written: Option<oneshot::Sender<()>>,
+    carries_echo_request: bool,
 }
 
 impl PendingOutboundFrame {
@@ -2858,6 +3088,7 @@ impl PendingOutboundFrame {
             body,
             plan,
             written: None,
+            carries_echo_request: false,
         }
     }
 }
@@ -3096,6 +3327,20 @@ pub fn keepalive_header_with_confirmations(
     insert_confirmed_effects(&mut obj, confirmed_effects);
     serde_json::to_vec(&serde_json::Value::Object(obj))
         .expect("keepalive header serialization cannot fail")
+}
+
+/// Build a keepalive that asks for an echo, answers one, or does both
+/// (fed-wire §9). Each value is 32 lowercase hex characters.
+pub fn echo_keepalive_header(echo: Option<&str>, echoed: Option<&str>) -> Vec<u8> {
+    let mut obj = serde_json::Map::new();
+    obj.insert("type".into(), "keepalive".into());
+    for (member, value) in [("echo", echo), ("echoed", echoed)] {
+        if let Some(value) = value {
+            debug_assert!(crate::frame::valid_echo_value(value));
+            obj.insert(member.into(), value.into());
+        }
+    }
+    serde_json::to_vec(&obj).expect("keepalive header serialization cannot fail")
 }
 
 /// Build a catalog frame header (used by the composition layer; kept here so
@@ -3399,6 +3644,7 @@ mod tests {
     include!("session_bridge_tests.rs");
     include!("session_assertion_tests.rs");
     include!("session_close_tests.rs");
+    include!("session_echo_tests.rs");
     use super::*;
     use crate::identity::DeviceKeypair;
     use crate::transport::{initiate, respond, WsCarrier};
@@ -5892,7 +6138,8 @@ mod tests {
                 FEATURE_EFFECTS_V1,
                 FEATURE_EFFECTS_V2,
                 FEATURE_SUBSCRIBE_V1,
-                FEATURE_FRAMED_CALLS_V1
+                FEATURE_FRAMED_CALLS_V1,
+                FEATURE_ECHO_V1
             ])
         );
         assert_eq!(ours_json["max_subscriptions"], 16);
@@ -6527,6 +6774,8 @@ mod tests {
                 FedHeader::Keepalive {
                     confirmed_watermark: Some(watermark),
                     confirmed_effects: None,
+                    echo: None,
+                    echoed: None
                 }
             );
         }

@@ -18,6 +18,7 @@ use fed_core::{
     session::{
         CatalogCreditPool, NegotiatedSession, SessionDriver, SessionHandle, SessionSendError,
     },
+    time::{SleepClock, SystemSleepClock},
 };
 #[cfg(test)]
 use fed_core::{frame::ConfirmedRange, session::OutboundFrame};
@@ -29,7 +30,10 @@ use tokio::{
 };
 
 use crate::{
-    ledgered_terminal_disposition, nonsettling_terminal,
+    dial::{DirectConnector, TcpConnector},
+    ledgered_terminal_disposition,
+    link_check::Liveness,
+    nonsettling_terminal,
     origin::{OriginWire, RecoveryReplies, SessionWaiters},
     recovery::{
         reconcile_peer, PendingStatusQueries, ReconcileResult, RecoveryContext, RecoveryPermit,
@@ -262,6 +266,8 @@ pub struct ClientCoordinator<S> {
     lanes: Mutex<HashMap<String, Arc<PeerLane>>>,
     pub(crate) catalog_history: Arc<CatalogHistory>,
     pub(crate) catalog_credits: CatalogCreditPool,
+    pub(crate) connector: Arc<dyn DirectConnector>,
+    pub(crate) sleep_clock: Arc<dyn SleepClock>,
 }
 
 #[derive(Default)]
@@ -276,6 +282,7 @@ struct PeerLane {
 pub struct OriginSession {
     pub(crate) handle: SessionHandle,
     pub(crate) leaf_peer: Option<PublicKey>,
+    pub(crate) liveness: Option<Liveness>,
     peer: PeerEpoch,
     effects: bool,
     generation: u64,
@@ -313,6 +320,8 @@ impl<S: ClientStore> ClientCoordinator<S> {
             lanes: Mutex::default(),
             catalog_history: Arc::default(),
             catalog_credits: CatalogCreditPool::new(CATALOG_BODY_BUDGET),
+            connector: Arc::new(TcpConnector),
+            sleep_clock: Arc::new(SystemSleepClock),
         }
     }
 
@@ -507,6 +516,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         Ok(OriginSession {
             handle,
             leaf_peer: None,
+            liveness: None,
             peer,
             effects: supported,
             generation,

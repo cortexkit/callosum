@@ -663,6 +663,29 @@ mod tests {
         text.parse().expect("test IPv6 literal")
     }
 
+    /// A phone that tries four addresses of this computer 250 ms apart, on a
+    /// path slow enough that all four handshakes are open together, stays
+    /// within its allowance for three connections in a row.
+    #[test]
+    fn a_phone_racing_four_addresses_stays_within_its_allowance() {
+        let limits = production_limits();
+        let source = v4(192, 0, 2, 9);
+        let mut now = Instant::now();
+        for connection in 1..=3 {
+            let slots: Vec<_> = (0..4)
+                .map(|_| {
+                    now += Duration::from_millis(250);
+                    let slot = limits
+                        .try_open(source, now)
+                        .expect("the source has room for four handshakes at once");
+                    assert!(slot.charge_msg1(now), "connection {connection}");
+                    slot
+                })
+                .collect();
+            drop(slots);
+        }
+    }
+
     /// Charge `count` msg1s to `source` through one short-lived slot.
     fn charge(limits: &SourceLimits, source: IpAddr, count: u32, now: Instant) -> u32 {
         let slot = limits.try_open(source, now).expect("slot for charging");

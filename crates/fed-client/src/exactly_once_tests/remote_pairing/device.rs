@@ -466,6 +466,7 @@ async fn d_role_direct_consumes_before_reveal_and_pins_after_durable_ack() {
         peer: target.key,
         direct: target.direct.clone(),
         relay: None,
+        max_body_bytes: fed_core::profile::DEFAULT_MAX_BODY_BYTES,
     };
     assert!(matches!(
         fixture.engine.dial_leaf(&ordinary).await,

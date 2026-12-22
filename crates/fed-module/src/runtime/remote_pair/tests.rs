@@ -1512,6 +1512,43 @@ async fn remote_pair_reap_racing_terminal_cleanup_sends_done() {
 }
 
 #[tokio::test]
+async fn remote_pair_warns_once_when_the_new_device_has_a_higher_key() {
+    let own = Fixture::new().local.public();
+    let high = loop {
+        let key = DeviceKeypair::generate().unwrap();
+        if key.public() > own {
+            break key;
+        }
+    };
+    let low = DeviceKeypair::generate_for_app().unwrap();
+    for (device, warnings) in [(high, 1), (low, 0)] {
+        let fingerprint = device.public().fingerprint();
+        let rig = Rig::with_keys(DeviceKeypair::generate().unwrap(), device);
+        assert_eq!(rig.fixture.local.public(), own);
+        let mark = crate::rdv_control::install_test_logger();
+        let mut link = rig.control().await;
+        let mut device = rig.opened(&mut link).await;
+        rig.confirm(&mut link, &mut device).await;
+        device.send(Frame::Match(true)).await;
+        assert!(matches!(
+            device.next().await,
+            Frame::Result(wire::Outcome::Granted { .. })
+        ));
+        let logged = crate::rdv_control::test_records_since(mark)
+            .into_iter()
+            .filter(|record| {
+                record.level == tracing::Level::WARN
+                    && record.message.contains(&fingerprint[..8])
+                    && record.message.contains("higher than this computer's")
+            })
+            .count();
+        assert_eq!(logged, warnings);
+        rig.shutdown.cancel();
+        assert!(rig.hub.drain(WAIT).await);
+    }
+}
+
+#[tokio::test]
 async fn remote_pair_committed_grant_wins_while_its_result_is_paused() {
     let rig = Rig::new();
     let mut link = rig.control().await;

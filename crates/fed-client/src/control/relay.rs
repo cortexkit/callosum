@@ -1,4 +1,5 @@
 use super::*;
+use crate::LinkCheck;
 use fed_core::rdv::RelayGrant;
 use std::{future::Future, pin::Pin};
 use tokio::sync::{mpsc, oneshot};
@@ -245,17 +246,43 @@ pub(super) struct QueuedRelayOpen {
 /// Sends relay-open requests to the running control engine.
 pub struct RelayControlHandle {
     tx: mpsc::Sender<QueuedRelayOpen>,
+    check: Arc<CheckGate>,
 }
 
 /// Relay-open input consumed by a single control engine.
 pub struct RelayControlReceiver {
     rx: mpsc::Receiver<QueuedRelayOpen>,
+    pub(super) check: Arc<CheckGate>,
+}
+
+impl Drop for RelayControlReceiver {
+    fn drop(&mut self) {
+        self.check.ended();
+    }
 }
 
 /// Make a bounded channel for relay-open requests.
 pub fn relay_control_channel() -> (RelayControlHandle, RelayControlReceiver) {
+    channel_with_gate(CheckGate::default())
+}
+
+#[cfg(test)]
+pub(crate) fn relay_control_channel_with_clock(
+    clock: Arc<dyn fed_core::time::SleepClock>,
+) -> (RelayControlHandle, RelayControlReceiver) {
+    channel_with_gate(CheckGate::with_clock(clock))
+}
+
+fn channel_with_gate(gate: CheckGate) -> (RelayControlHandle, RelayControlReceiver) {
     let (tx, rx) = mpsc::channel(16);
-    (RelayControlHandle { tx }, RelayControlReceiver { rx })
+    let check = Arc::new(gate);
+    (
+        RelayControlHandle {
+            tx,
+            check: Arc::clone(&check),
+        },
+        RelayControlReceiver { rx, check },
+    )
 }
 
 impl RelayControlHandle {
@@ -273,6 +300,25 @@ impl RelayControlHandle {
         admission: impl Future<Output = bool> + Send + 'static,
     ) -> Result<RelayGrantTicket, RelayControlError> {
         self.request(peer, Some(Box::pin(admission))).await
+    }
+
+    /// Find out now whether the account connection still works, and replace it
+    /// at once if it doesn't.
+    ///
+    /// Call this when your app comes to the front and when the device's
+    /// network changes, together with
+    /// [`ReconnectingSession::check_now`](crate::ReconnectingSession::check_now)
+    /// for each computer. Without a connection, a waiting engine connects
+    /// immediately. A connection that has been silent for too long, sleep
+    /// included, is replaced. Otherwise the service is asked and has 2 seconds
+    /// to answer.
+    ///
+    /// You can call this as often as you like: calls during a running check
+    /// join it, and you may drop the returned future at any time. It doesn't
+    /// hurry a device that hasn't joined an account, or one whose sign-in the
+    /// service refused.
+    pub async fn check_now(&self) -> LinkCheck {
+        self.check.check().await
     }
 
     async fn request(

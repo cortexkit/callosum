@@ -30,13 +30,9 @@ pub(super) fn ordered_keys() -> (DeviceKeypair, DeviceKeypair) {
 }
 
 fn config(leaf: &DeviceKeypair, peer: &DeviceKeypair, direct: Vec<String>) -> LeafDialConfig {
-    LeafDialConfig {
-        identity: Arc::new(leaf.clone()),
-        device_name: "leaf".into(),
-        peer: peer.public(),
-        direct,
-        relay: None,
-    }
+    let mut config = LeafDialConfig::new(Arc::new(leaf.clone()), "leaf".into(), peer.public());
+    config.direct = direct;
+    config
 }
 
 #[tokio::test]
@@ -176,9 +172,60 @@ async fn leaf_dial_higher_key_cannot_open_ordinary_relay() {
     ));
 }
 
+/// Where no address answers, the relay carries the session.
+#[tokio::test]
+async fn leaf_dial_opens_its_session_over_the_relay() {
+    let store = MemoryStore::new();
+    let client = Client::new(Arc::clone(&store));
+    let (leaf, peer) = ordered_keys();
+    store.pin_peer(peer.public()).unwrap();
+    let pipe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let refused = unused.local_addr().unwrap().to_string();
+    drop(unused);
+    let (control, mut requests) = relay_control_channel();
+    let mut config = config(&leaf, &peer, vec![refused]);
+    config.relay = Some((control, Arc::new(leaf.clone())));
+    let computer = async {
+        let request = requests.recv().await.unwrap();
+        assert_eq!(request.peer, peer.public());
+        request
+            .response
+            .send(Ok(ticket_for(&pipe, peer.public(), PipeSide::A)))
+            .unwrap();
+        let mut carrier = accept_pipe(&pipe).await;
+        let mut noise = respond(&mut carrier, Arc::new(peer.clone()), &[leaf.public()])
+            .await
+            .unwrap();
+        let params = serving_hello();
+        let hello = exchange_hello(&mut carrier, &mut noise, &params)
+            .await
+            .unwrap();
+        let (driver, handle, events) = SessionDriver::new(carrier, noise, hello.clone(), params);
+        let mut server = LeafPeer {
+            handle,
+            events,
+            driver: tokio::spawn(driver.run()),
+            hello,
+        };
+        server.empty_catalog().await;
+        server
+    };
+    let (session, _server) = timeout(GUARD, async {
+        tokio::join!(client.dial_leaf(&config), computer)
+    })
+    .await
+    .unwrap();
+    assert_eq!(session.unwrap().peer_epoch().ledger_epoch, EPOCH);
+}
+
 const PIPE_ID: &str = "01JTESTREAYZPJPE0000000000";
 
 pub(super) fn ticket(listener: &TcpListener, peer: PublicKey) -> RelayGrantTicket {
+    ticket_for(listener, peer, PipeSide::B)
+}
+
+fn ticket_for(listener: &TcpListener, peer: PublicKey, side: PipeSide) -> RelayGrantTicket {
     let address = listener.local_addr().unwrap();
     RelayGrantTicket::received_now(
         "test-account".into(),
@@ -190,7 +237,7 @@ pub(super) fn ticket(listener: &TcpListener, peer: PublicKey) -> RelayGrantTicke
             pipe_id: PIPE_ID.into(),
             relay_url: format!("ws://{address}/v1/pipe/{PIPE_ID}"),
             pipe_token: "dGVzdC10b2tlbg".into(),
-            side: PipeSide::B,
+            side,
             peer: peer.to_hex(),
             issued_at_ms: DecimalString::from(1_u64),
             expires_at_ms: DecimalString::from(60_001_u64),

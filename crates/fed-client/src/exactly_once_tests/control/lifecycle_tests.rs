@@ -48,7 +48,7 @@ impl CloudScript {
         })
     }
 
-    fn renewal(&self) -> Renewal {
+    pub(super) fn renewal(&self) -> Renewal {
         let store = Arc::new(RenewingCredentials(
             Mutex::new(self.bearer(RENEW_ACCOUNT)),
             self.account_key.pin(),
@@ -68,11 +68,20 @@ impl CloudScript {
 }
 
 #[derive(Default)]
-struct HookSignals {
+pub(super) struct HookSignals {
     registry: Option<mpsc::UnboundedSender<String>>,
     statuses: Option<mpsc::UnboundedSender<ControlStatus>>,
     outbox: Option<mpsc::UnboundedSender<()>>,
     outbox_updates: Option<watch::Receiver<u64>>,
+}
+
+impl HookSignals {
+    pub(super) fn reporting_registry(registry: mpsc::UnboundedSender<String>) -> Self {
+        Self {
+            registry: Some(registry),
+            ..Self::default()
+        }
+    }
 }
 
 #[async_trait::async_trait]

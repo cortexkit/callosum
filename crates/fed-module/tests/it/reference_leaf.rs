@@ -66,19 +66,12 @@ impl BatchLeaf {
         let store = Arc::new(MemoryStore::new());
         store.seed_batch(confirmer, Self::ACCOUNT, target);
         let leaf = Arc::new(Leaf::new(store.clone()));
-        let session = timeout(
-            WAIT,
-            leaf.dial_leaf(&LeafDialConfig {
-                identity: device.clone(),
-                device_name: "Reference phone".into(),
-                peer: confirmer,
-                direct: vec![confirmer_addr],
-                relay: None,
-            }),
-        )
-        .await
-        .expect("reference leaf dial stalled")
-        .unwrap();
+        let mut config = LeafDialConfig::new(device.clone(), "Reference phone".into(), confirmer);
+        config.direct = vec![confirmer_addr];
+        let session = timeout(WAIT, leaf.dial_leaf(&config))
+            .await
+            .expect("reference leaf dial stalled")
+            .unwrap();
         timeout(WAIT, async {
             let mut after = None;
             loop {
@@ -467,6 +460,7 @@ async fn reference_app_pairs_calls_watches_and_recovers() {
         peer: t.public(),
         direct: vec![address.clone()],
         relay: None,
+        max_body_bytes: fed_core::profile::DEFAULT_MAX_BODY_BYTES,
     };
     let target_addr = address.parse().unwrap();
     timeout(

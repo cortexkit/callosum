@@ -317,6 +317,21 @@ pub(crate) struct Pending {
     pub id: i64,
     pub deadline: Instant,
     pub handshake_hash: [u8; 32],
+    /// This computer's own key, to compare with the phone's.
+    pub own: PublicKey,
+}
+
+/// Warn when a phone or app that was just paired as part of `way` has a key
+/// that sorts above this computer's. Only the lower key opens a relay, and a
+/// device that only dials can't accept one, so it is out of reach away from
+/// home. Its key generator missed the rule for apps (rdv-wire §6.5.2).
+pub(crate) fn warn_of_higher_key(way: &str, peer: PublicKey, own: PublicKey) {
+    if !fed_core::rdv::lower_pubkey_initiates(peer, own) {
+        tracing::warn!(target: "runtime",
+            "{way}: the key of the paired device {} is higher than this computer's, so it can never use the relay; its app must generate a low key",
+            &peer.fingerprint()[..8],
+        );
+    }
 }
 
 /// The App ID whose `rpIdHash` every App Attest attestation and assertion
@@ -561,6 +576,7 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
                     id,
                     deadline,
                     handshake_hash,
+                    own: local.public(),
                 }),
                 cpair: None,
                 remote_pairing: None,
@@ -778,6 +794,13 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
         let withdrawn = store.clone();
         let _ = blocking(move || withdrawn.qr_mark_grant_withdrawn(pending.id, now_ms())).await;
         result = PairingResult::Declined;
+    }
+    if matches!(result, PairingResult::Granted) && !attest_only {
+        warn_of_higher_key(
+            &format!("QR pairing window {}", pending.id),
+            noise.peer_static(),
+            pending.own,
+        );
     }
     if verified {
         tracing::info!(target: "runtime", "QR pairing window {}: release build verified", pending.id);

@@ -12,10 +12,11 @@ use fed_core::{
     rdv::DRAIN_SETTLE_BUDGET_MS,
     session::{
         catalog_header, CloseReason, HelloError, HelloParams, NegotiatedSession, OutboundFrame,
-        SessionDriver, SessionEvent, SessionHandle, FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2,
-        FEATURE_FRAMED_CALLS_V1, FEATURE_MGMT_V1, FEATURE_SUBSCRIBE_V1,
+        SessionDriver, SessionEvent, SessionHandle, FEATURE_ECHO_V1, FEATURE_EFFECTS_V1,
+        FEATURE_EFFECTS_V2, FEATURE_FRAMED_CALLS_V1, FEATURE_MGMT_V1, FEATURE_SUBSCRIBE_V1,
     },
     share::SessionKind,
+    time::LastHeard,
     transport::{NoiseSession, TransportError},
 };
 use tokio::{
@@ -27,6 +28,7 @@ use tokio::{
 use crate::{
     coordinator::{CatalogHistory, QUEUE_TIMEOUT},
     dial::{exchange_admitted_hello, AdmittedHelloError, DialError},
+    link_check::Liveness,
     origin::Snapshot,
     pending_status_queries, read_epoch_watermark,
     renewal::TerminalReason,
@@ -97,6 +99,14 @@ impl From<CoordinatorError> for LeafSessionError {
     }
 }
 
+/// What a leaf's hello says about this device.
+#[derive(Clone)]
+pub(crate) struct LeafHello {
+    pub(crate) device_name: String,
+    /// The largest body the computer may send.
+    pub(crate) max_body_bytes: u64,
+}
+
 pub(crate) type ObserveEpoch<'a> = Option<&'a (dyn Fn(&str, bool) + Sync)>;
 
 impl<S: ClientStore> ClientCoordinator<S> {
@@ -114,7 +124,11 @@ impl<S: ClientStore> ClientCoordinator<S> {
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        self.open_leaf_with_attempt(stream, noise, device_name, None, None)
+        let hello = LeafHello {
+            device_name,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+        };
+        self.open_leaf_with_attempt(stream, noise, hello, None, None)
             .await
             .map(|(session, _)| session)
     }
@@ -152,7 +166,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         &self,
         stream: T,
         noise: NoiseSession,
-        device_name: String,
+        hello: LeafHello,
         attempt_id: Option<String>,
         observe_epoch: ObserveEpoch<'_>,
     ) -> Result<(OriginSession, JoinHandle<LeafExit>), LeafSessionError>
@@ -166,7 +180,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 tokio::select! {
                     biased;
                     () = self.work.stopping() => Err(CoordinatorError::Stopped.into()),
-                    session = Box::pin(self.open_leaf(stream, noise, device_name, attempt_id, observe_epoch, |_| {})) => session,
+                    session = Box::pin(self.open_leaf(stream, noise, hello, attempt_id, observe_epoch, |_| {})) => session,
                 }
             })
             .await?
@@ -176,7 +190,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         &self,
         mut stream: T,
         mut noise: NoiseSession,
-        device_name: String,
+        hello: LeafHello,
         attempt_id: Option<String>,
         observe_epoch: ObserveEpoch<'_>,
         on_driver: impl FnOnce(&SessionDriver<T>) + Send,
@@ -187,19 +201,20 @@ impl<S: ClientStore> ClientCoordinator<S> {
         let peer = noise.peer_static();
         let identity = self.store_call(ClientStore::local_identity).await?;
         let ours = HelloParams {
-            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            max_body_bytes: hello.max_body_bytes,
             max_in_flight: DEFAULT_MAX_IN_FLIGHT,
             max_subscriptions: 0,
             keepalive_interval_ms: DEFAULT_KEEPALIVE_MS,
             incarnation: identity.incarnation,
             ledger_epoch: identity.ledger_epoch,
-            device_name,
+            device_name: hello.device_name,
             features: [
                 FEATURE_MGMT_V1,
                 FEATURE_EFFECTS_V1,
                 FEATURE_EFFECTS_V2,
                 FEATURE_SUBSCRIBE_V1,
                 FEATURE_FRAMED_CALLS_V1,
+                FEATURE_ECHO_V1,
             ]
             .map(str::to_owned)
             .to_vec(),
@@ -244,13 +259,15 @@ impl<S: ClientStore> ClientCoordinator<S> {
             .store_call(ClientStore::next_catalog_generation)
             .await?;
         let initiator = noise.is_initiator();
-        let (driver, handle, mut events) = SessionDriver::new_with_catalog_credit_pool(
+        let (mut driver, handle, mut events) = SessionDriver::new_with_catalog_credit_pool(
             stream,
             noise,
             negotiated.clone(),
             ours,
             self.catalog_credits.clone(),
         );
+        let last_heard = Arc::new(LastHeard::new(Arc::clone(&self.sleep_clock)));
+        driver.observe_last_heard(Arc::clone(&last_heard));
         on_driver(&driver);
         let mut router = LeafRouter {
             handle: handle.clone(),
@@ -313,6 +330,10 @@ impl<S: ClientStore> ClientCoordinator<S> {
         }
         let mut session = result?;
         session.leaf_peer = Some(peer);
+        session.liveness = Some(Liveness {
+            last_heard,
+            stale_after: Duration::from_millis(negotiated.peer_keepalive_interval_ms) * 3,
+        });
         if negotiated.peer_supports_effects() {
             let peer = session.peer_epoch().clone();
             // A watermark lets the destination prune its ledger. Wait until

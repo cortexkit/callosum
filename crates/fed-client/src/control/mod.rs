@@ -43,6 +43,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::renewal::{CheckOutcome, Renewal, TerminalReason};
 
+mod check;
 pub(crate) mod engine;
 mod error;
 mod registry;
@@ -58,14 +59,17 @@ pub use error::ControlError;
 pub use registry::{
     account_binding_for_pin, RegistryMirror, RegistryStore, RegistryUpdate, RegistryUpdateView,
 };
-#[cfg(test)]
-pub(crate) use relay::PendingRelayGrants as TestPendingRelayGrants;
 pub use relay::{
     relay_control_channel, RelayControlError, RelayControlHandle, RelayControlReceiver,
     RelayGrantReceipt, RelayGrantTicket,
 };
+#[cfg(test)]
+pub(crate) use relay::{
+    relay_control_channel_with_clock, PendingRelayGrants as TestPendingRelayGrants,
+};
 pub use wire::decode_device_token_account_id;
 
+use check::{CheckGate, ANSWER_STALENESS, CHECK_WAIT};
 use error::*;
 use relay::*;
 use signaling::*;
