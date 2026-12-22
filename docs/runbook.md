@@ -444,9 +444,9 @@ default, but only while it has a paired device:
 | Router port mapping (UPnP) | the first device is paired | the last device is removed |
 
 So a computer with no paired device uses none of the three, and a dial to its
-listen port is refused. When they start, your computer may ask whether
-Callosum may use the local network: macOS asks about finding devices on local
-networks, and the Windows firewall about incoming connections.
+listen port is refused. When they start, macOS may ask whether `ck-callosum`
+may find devices on local networks (incoming connections work without it), and
+the Windows firewall may ask about incoming connections.
 
 Turn off **Announce on the local network** in desktop Settings to
 avoid announcing on a shared network. The daemon setting is:

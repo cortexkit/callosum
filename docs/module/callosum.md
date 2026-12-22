@@ -273,11 +273,16 @@ It still connects to the CortexKit cloud if you're signed in.
   is paired, not while a QR code is only open. They stop when you remove the
   last device, and start again when you pair a new one.
 
-When these start, your computer may ask whether Callosum may use the local
-network. On macOS, the question is about finding devices on local networks. On
-Windows, the firewall may ask whether to allow incoming connections. If you
-say no, your devices can still connect through the relay, but pairing a phone
-with a QR code may not work.
+When these start, your computer may ask for permission:
+
+- **macOS** asks whether `ck-callosum` may find devices on local networks. If
+  you say no, phones on the same network still connect directly, but this
+  computer can't announce itself, use your router or connect directly to
+  another computer. You can change it in System Settings, under Privacy &
+  Security, Local Network.
+- **Windows** may ask in its firewall whether to allow incoming connections. If
+  you say no, your devices connect through the relay, and pairing a phone with
+  a QR code may not work.
 
 Pairing another computer from your account's list, or through a computer you
 have already paired, doesn't need direct connections: it also works through
@@ -291,8 +296,9 @@ port to it, using UPnP. It then checks from the CortexKit cloud that the port
 really is reachable before it shares the public address with your devices. The
 mapping lasts one hour and is renewed every 30 minutes. Connected Devices
 removes it when the computer shuts down or changes network, when you remove
-the last paired device, and when the reachability check fails. If your router doesn't support UPnP, your devices
-still connect on the local network or through the relay.
+the last paired device, and when the reachability check fails. If your router
+doesn't support UPnP, your devices still connect on the local network or
+through the relay.
 
 ### Platform differences
 
@@ -324,10 +330,11 @@ Connected Devices runs on Windows, Linux and macOS. These parts differ:
   refuse a sign-in or token file that other users can read. Windows has no
   such check, so keep those files private yourself.
 - **Permission to use the local network.** The first time Connected Devices
-  uses the local network, macOS can ask whether Callosum may find devices on
-  local networks, and Windows can ask whether to allow incoming connections.
-  Neither asks before you pair a device or open a QR code. If you decline,
-  that computer stays on the relay.
+  uses the local network, macOS can ask whether `ck-callosum` may find devices
+  on local networks, and Windows can ask whether to allow incoming connections.
+  Neither asks before you pair a device or open a QR code. See
+  [When it starts using your local network](#when-it-starts-using-your-local-network)
+  for what declining means.
 
 ## Security
 
@@ -477,8 +484,8 @@ address. Applies after Connected Devices restarts.
 
 Default: `true`. Announces this computer as `_cortexkit._tcp` so nearby devices
 can find it. The announcement starts when the first device is paired and stops
-when the last one is removed. Turn it off on a shared network if you don't want others there to
-see that the computer uses CortexKit. Applies after restart.
+when the last one is removed. Turn it off on a shared network if you don't want
+others there to see that the computer uses CortexKit. Applies after restart.
 
 ### `/network/router_port_mapping`
 
@@ -757,9 +764,8 @@ as unavailable.
 
 - For QR pairing, the phone must reach this computer on the local network.
   Check that both are on the same network and that `/network/listen_address`
-  isn't empty. If your computer asked whether Callosum may use the local
-  network, or whether to allow incoming connections, it must be allowed. If it
-  still fails, pair from your account's list instead.
+  isn't empty. If Windows asked whether to allow incoming connections, they must
+  be allowed. If it still fails, pair from your account's list instead.
 - If the QR code expired (after five minutes), run the command again. If the
   command says a device used the code but wasn't added, someone may have
   photographed the code: run it again.
