@@ -3479,14 +3479,13 @@ mod join_flow {
         }
 
         /// The computer was off when it was removed, so the join is its first contact. A
-        /// deleted account and an expired sign-in end the same way, each with its own reason.
+        /// deleted account ends the same way, with its own reason.
         #[tokio::test]
         async fn joining_finds_out_that_the_old_sign_in_is_over() {
             use crate::secret_source::SignedOut;
             for (status, code, expected) in [
                 (401, "device_removed", SignedOut::DeviceRemoved),
                 (403, "account_deleted", SignedOut::AccountDeleted),
-                (401, "device_token_expired", SignedOut::SignInExpired),
             ] {
                 let device = Arc::new(DeviceKeypair::generate().unwrap());
                 let token = token(&device, ACCOUNT, TOKEN_ID);
@@ -3517,24 +3516,6 @@ mod join_flow {
                 );
                 assert_eq!(server.finish(), 1, "{code}");
             }
-        }
-
-        /// A refused join leaves everything as it was, so an expired sign-in stays renewable.
-        #[tokio::test]
-        async fn a_join_that_is_refused_later_does_not_sign_out() {
-            let device = Arc::new(DeviceKeypair::generate().unwrap());
-            let token = token(&device, ACCOUNT, TOKEN_ID);
-            let server = Server::new(vec![
-                renewal_challenge(token).refusal(401, "device_token_expired")
-            ]);
-            let h = harness_with_device(&server.url, None, device);
-            sign_in(&h, token);
-            let (code, refusal) = call(&h, MATERIAL, material_params()).await.unwrap_err();
-            assert_eq!(code, REFUSED);
-            assert_eq!(refusal["detail"], json!({"reason": "no_machine_key"}));
-            assert_eq!(h.context.secrets.token().unwrap(), token);
-            assert_eq!(signed_out(&h), None);
-            assert_eq!(server.finish(), 1);
         }
 
         #[tokio::test]
@@ -3580,6 +3561,46 @@ mod join_flow {
                 assert_eq!(code, "fed_target_unavailable");
                 assert_eq!(h.context.secrets.token().unwrap(), token);
                 assert_eq!(signed_out(&h), None);
+            }
+        }
+
+        /// The token's own expiry decides nothing: the service answers for the device, and
+        /// a refusal it never gives there leaves the question open.
+        #[tokio::test]
+        async fn an_expired_token_is_judged_by_the_service_alone() {
+            for (refusal, expected, reason) in [
+                (None, REFUSED, json!({"reason": "already_joined"})),
+                (
+                    Some("device_token_expired"),
+                    "fed_target_unavailable",
+                    Value::Null,
+                ),
+            ] {
+                let device = Arc::new(DeviceKeypair::generate().unwrap());
+                let claims = json!({
+                    "account_id": ACCOUNT, "x25519_pubkey_hex": device.public().to_hex(),
+                    "token_id": TOKEN_ID, "token_version": "1", "expires_at_ms": "1",
+                });
+                let token: &'static str = Box::leak(
+                    format!(
+                        "{}.seal",
+                        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
+                    )
+                    .into_boxed_str(),
+                );
+                let step = renewal_challenge(token);
+                let server = Server::new(vec![match refusal {
+                    Some(code) => step.refusal(401, code),
+                    None => step,
+                }]);
+                let h = harness_with_device(&server.url, Some(ed25519_hex(6)), device);
+                sign_in(&h, token);
+                let (code, reply) = call(&h, MATERIAL, material_params()).await.unwrap_err();
+                assert_eq!(code, expected);
+                assert_eq!(reply["detail"], reason);
+                assert_eq!(h.context.secrets.token().unwrap(), token);
+                assert_eq!(signed_out(&h), None);
+                assert_eq!(server.finish(), 1);
             }
         }
 
@@ -3644,10 +3665,7 @@ mod join_flow {
         fn removed_with_saved_join(h: &Harness, machine: &str) {
             let old = token(&h.device, ACCOUNT, TOKEN_ID);
             sign_in(h, old);
-            assert!(h
-                .context
-                .secrets
-                .sign_out_computer(old, crate::secret_source::SignedOut::DeviceRemoved));
+            assert!(h.context.secrets.sign_out_removed_computer(old));
             seed_pending(h, machine);
         }
 
@@ -3758,7 +3776,7 @@ mod join_flow {
             assert_eq!(detail, json!({"reason": "already_joined"}));
 
             let secrets = &h.context.secrets;
-            secrets.sign_out_computer(old, crate::secret_source::SignedOut::DeviceRemoved);
+            secrets.sign_out_removed_computer(old);
             // A saved join of another account doesn't concern the kept key.
             let mut other = seed_pending(&h, &ed25519_hex(6));
             other.enrollment.account = "01ARZ3NDEKTSV4RRFFQ69G5FB1".into();

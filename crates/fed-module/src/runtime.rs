@@ -595,9 +595,6 @@ pub enum RendezvousHealth {
     /// This computer was removed from its account and signed out.
     #[serde(rename = "device_removed")]
     DeviceRemoved,
-    /// This computer's sign-in expired and it was signed out.
-    #[serde(rename = "sign_in_expired")]
-    SignInExpired,
     #[serde(rename = "waiting_for_approval")]
     WaitingForApproval,
     #[serde(rename = "account_key_mismatch")]
@@ -614,9 +611,6 @@ impl RendezvousHealth {
             }
             Self::DeviceRemoved => Some(
                 "This computer was removed from your account. To add it again, run ck account login.",
-            ),
-            Self::SignInExpired => Some(
-                "The sign-in of this computer expired. To sign in again, run ck account login.",
             ),
             _ => None,
         }

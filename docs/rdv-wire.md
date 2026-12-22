@@ -185,8 +185,8 @@ lockout:
   explicit local reset of the pinned account key. Enrollment never resets the
   pin by itself.
 
-A computer that was signed out because it was removed, or because its sign-in
-expired, keeps the pin of that account (§3.3). If it joins the same account
+A computer that was signed out because it was removed keeps the pin of that
+account (§3.3). If it joins the same account
 again and the key differs, the join is refused. The person can then accept the
 new key with `ck callosum join accept-new-key`, after verifying that it's them.
 Callosum has no command yet for a computer that is still signed in.
@@ -457,10 +457,16 @@ renewal backoff. Any answer other than `device_removed` or `account_deleted`
 changes nothing. The same check follows a self-removal that is still `retiring`.
 
 A computer may have been off when it was removed. So when a person joins it to an
-account and it still has a token, it asks once before it answers. In this case
-only, `device_token_expired` also ends the old sign-in, because the service
-refuses an expired token before it looks at the device. That is recorded as an
-expired sign-in, not as a removal.
+account and it still has a token, it first asks the service once whether that
+token still counts.
+
+An expired token doesn't change any of this. The renewal challenge and the
+renewal never look at the token's expiry, so an expired token can always renew
+itself, however old it is, and a removed device with an expired token still
+answers `device_removed`. Both check in this order: `rate_limited` (per network),
+`auth_failed`, `account_deleted` (403), `device_removed` (401), `revoked` (401),
+then everything else. Neither answers `device_token_expired`; if a client gets it
+there, it counts as no answer.
 
 The computer may join the same account again, with the same keys. The service
 treats that as a first contact (§3.2). The computer remembers the account's

@@ -275,7 +275,7 @@ fn trust_export_and_legacy_import_omit_local_join_workflow() {
             (crate::pair_join::RESULT_FIELD, local_result.clone()),
             (crate::secret_source::LEGACY_TOKEN_REPAIR_FIELD, repair),
             (REMOVED_FROM_ACCOUNT, serde_json::json!({"account_id": "a"})),
-            (SIGN_IN_EXPIRED, serde_json::json!({"account_id": "a"})),
+            (PAIRINGS_BEFORE_REJOIN, serde_json::json!({"key": "id"})),
         ])
         .unwrap();
     drop(store);

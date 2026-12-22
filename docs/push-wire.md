@@ -1224,8 +1224,8 @@ empty device token returns the typed `not_enrolled` refusal, while an unreadable
 or invalid credential returns `credential_invalid`. When the cloud deletes this
 computer's account, the daemon discards its credential and returns
 `account_deleted` with detail `{"account_id":"…"}` until a new join succeeds.
-A computer that was removed from its account, or whose sign-in expired when it
-joined again, has no credential either and returns `not_enrolled`.
+A computer that was removed from its account has no credential either and returns
+`not_enrolled`.
 The query is local-only and
 is refused to federation peers even if an expose list names it.
 
@@ -1374,9 +1374,9 @@ another sign-in over the join.
   still in an account, and when the vault holds no key under that id, so `ck
   account` calls it before the sign-in page opens.
   If this computer has a credential, callosum first asks the cloud once whether
-  it still counts, for at most 5 seconds. If the computer was removed, the account
-  was deleted or the credential expired, this computer signs out of it and the
-  call goes on. If the cloud doesn't answer, the call returns
+  it still counts, for at most 5 seconds. If the computer was removed or the
+  account was deleted, this computer signs out of it and the call goes on. An
+  expired credential of a computer that is still in the account still counts. If the cloud doesn't answer, the call returns
   `fed_target_unavailable` and nothing changes.
 - `callosum.join_proofs` takes exactly `{"machine_key_id","account","flow_id",
   "challenge_id","nonce","expires_at_ms","server_eph_x25519_pubkey",
@@ -2187,7 +2187,6 @@ had joined. Health stays `ok`, and the summary is one of these sentences:
 | --- | --- |
 | `account_deleted` | Signed out: this computer's CortexKit account was deleted. |
 | `device_removed` | This computer was removed from your account. To add it again, run ck account login. |
-| `sign_in_expired` | The sign-in of this computer expired. To sign in again, run ck account login. |
 
 The state survives a restart and ends with the next sign-in. A computer that never
 joined an account reports `not_enrolled`, without a summary.
@@ -2503,9 +2502,14 @@ bytes are pinned in `test-vectors/computer-pairing-ops-v8/`.
 The rows are the account registry names the `ck callosum pair` picker lists,
 limited to computer platforms (`macos`, `windows`, `linux`), without this
 computer's own key, ordered by name. `name` passes through
-`fed_core::pairing::display_safe`. `state` is `available` (no roster row, or a
-pending one), `paired` (effectively verified on the roster) or `unavailable`
-(tombstoned, or revoked, dissolved or suspended on the roster). `registry` is
+`fed_core::pairing::display_safe`. `state` is `available` (no roster row, a
+pending one, or a pairing that ended because this computer was removed from the
+account and joined it again), `paired` (effectively verified on the roster) or `unavailable`
+(tombstoned, or revoked, dissolved or suspended on the roster). When this computer
+joins again after a removal, it remembers which computers were paired with it. The
+other computers drop their half when they see the re-enrollment, so each of these
+is `available` until it is paired again; its roster row stays as it is until then.
+`registry` is
 `waiting`, with no devices, until this computer holds a signed account device
 list for its selected credential. Other params receive `fed_bad_request`; a
 store failure receives `fed_target_unavailable`.
@@ -2561,7 +2565,8 @@ slice of that folder).
 hex>}` and replies `{"window_id": <integer>, "expires_at_ms": <integer>}`. The
 fingerprint must name a computer that `pairing_candidates_read` reports as
 `available` and that the profile doesn't already name; otherwise the reply is
-`fed_bad_request`. Opening ends any older computer pairing window, and its
+`fed_bad_request`. A computer that is still named from a pairing that ended when
+one of the two computers was removed and joined the account again is accepted. Opening ends any older computer pairing window, and its
 sessions get `bye {code:"fed_pairing_expired"}`. The window lives five minutes.
 Its role (dialer or acceptor) is frozen from the two keys, and the target's
 registry coordinates are pinned for the grant. A computer with no machine id

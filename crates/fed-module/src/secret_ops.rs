@@ -157,9 +157,9 @@ impl Context {
             SignedOut::AccountDeleted => self
                 .secrets
                 .sign_out_deleted_account(&credential.account_id),
-            SignedOut::DeviceRemoved | SignedOut::SignInExpired => self
+            SignedOut::DeviceRemoved => self
                 .secrets
-                .sign_out_computer(&credential.device_token, reason),
+                .sign_out_removed_computer(&credential.device_token),
         };
         self.renewal.host_signed_out();
     }

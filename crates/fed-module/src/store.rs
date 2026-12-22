@@ -88,7 +88,7 @@ mod enrollment;
 pub use enrollment::{
     enrollment_cli_account_binding, identity_cli_public_key, identity_cli_signing_key,
 };
-pub(crate) use enrollment::{DELETED_ACCOUNT, REMOVED_FROM_ACCOUNT, SIGN_IN_EXPIRED};
+pub(crate) use enrollment::{DELETED_ACCOUNT, PAIRINGS_BEFORE_REJOIN, REMOVED_FROM_ACCOUNT};
 
 /// Counter block size: one durable write per 1024 mints.
 const BLOCK: u64 = 1024;

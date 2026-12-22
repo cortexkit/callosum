@@ -895,7 +895,6 @@ impl HealthState {
                 | RendezvousHealth::NotEnrolled
                 | RendezvousHealth::AccountDeleted
                 | RendezvousHealth::DeviceRemoved
-                | RendezvousHealth::SignInExpired
                 | RendezvousHealth::WaitingForApproval
         ) {
             self.set_rendezvous_credential_error(false);
@@ -1330,7 +1329,6 @@ impl HealthState {
                 RendezvousHealth::NotEnrolled => Some("not_enrolled"),
                 RendezvousHealth::AccountDeleted => Some("account_deleted"),
                 RendezvousHealth::DeviceRemoved => Some("device_removed"),
-                RendezvousHealth::SignInExpired => Some("sign_in_expired"),
                 _ => None,
             },
             "rendezvous": rendezvous,

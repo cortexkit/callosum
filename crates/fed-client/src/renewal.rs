@@ -616,9 +616,6 @@ pub enum CredentialStanding {
     Removed(CheckedCredential),
     /// The account's deletion has started.
     AccountDeleted(CheckedCredential),
-    /// The service refused the credential as expired, before it looked at
-    /// whether the device is still in the account.
-    Expired(CheckedCredential),
     /// The service refused the credential for a reason that doesn't prove a
     /// removal, for example because its token was replaced.
     Refused,
@@ -930,12 +927,6 @@ impl Renewal {
             device_token,
         };
         let status = reply.status;
-        if status == 401
-            && fed_core::strict_json::parse(&reply.body)
-                .is_ok_and(|body| body["error"] == "device_token_expired")
-        {
-            return Ok(CredentialStanding::Expired(checked));
-        }
         match parse_reply::<Challenge>(reply, true) {
             Ok(_) => Ok(CredentialStanding::Accepted),
             Err(Failure::Terminal(code)) => {

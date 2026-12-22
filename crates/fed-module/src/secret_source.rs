@@ -50,8 +50,6 @@ pub(crate) enum SignedOut {
     AccountDeleted,
     /// The account no longer has this computer. It may be added again.
     DeviceRemoved,
-    /// The device token was refused as expired when the person signed in again.
-    SignInExpired,
 }
 
 /// The parts of a device token that a renewal keeps and a new sign-in changes.
@@ -659,12 +657,11 @@ impl SecretSource {
         true
     }
 
-    /// Sign this computer out of an account that no longer has it, or whose
-    /// sign-in here expired. Its keys, paired devices and their access stay.
-    /// `bearer` is the credential that this is about; one installed since then
-    /// is left alone, also when it belongs to the same account.
-    pub(crate) fn sign_out_computer(&self, bearer: &str, reason: SignedOut) -> bool {
-        use crate::store::{REMOVED_FROM_ACCOUNT, SIGN_IN_EXPIRED};
+    /// Sign this computer out of an account that no longer has it. Its keys,
+    /// paired devices and their access stay. `bearer` is the credential that
+    /// the service was asked about; one installed since then is left alone,
+    /// also when it belongs to the same account.
+    pub(crate) fn sign_out_removed_computer(&self, bearer: &str) -> bool {
         let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
         let current = state.token.as_ref().ok().and_then(Option::as_deref);
         if !current.is_some_and(|current| same_sign_in(current, bearer)) {
@@ -673,26 +670,15 @@ impl SecretSource {
         let Ok(account) = enrollment_account(bearer) else {
             return false;
         };
-        let (name, at_field) = match reason {
-            SignedOut::DeviceRemoved => (REMOVED_FROM_ACCOUNT, "removed_at_ms"),
-            SignedOut::SignInExpired => (SIGN_IN_EXPIRED, "expired_at_ms"),
-            SignedOut::AccountDeleted => return false,
-        };
         self.fence_cloud_session(&mut state);
-        if reason == SignedOut::DeviceRemoved {
-            tracing::info!(target: "secret-source", "This computer was removed from your account and signed out. To add it again, run ck account login.");
-        } else {
-            tracing::info!(target: "secret-source", "The sign-in of this computer expired, so it was signed out. To sign in again, run ck account login.");
-        }
+        tracing::info!(target: "secret-source", "This computer was removed from your account and signed out. To add it again, run ck account login.");
         // The record comes first: a credential that is gone without one looks
         // lost, and then neither a join nor health could tell what to do.
         // Without it the bearer stays, and the next check finds the same again.
-        match self.store.record_signed_out_computer(
-            name,
-            &account,
-            at_field,
-            crate::qr_pairing::now_ms(),
-        ) {
+        match self
+            .store
+            .record_removed_computer(&account, crate::qr_pairing::now_ms())
+        {
             Ok(()) => self.remove_signed_out_bearer(&state),
             Err(error) => {
                 tracing::error!(target: "secret-source", %error, "could not record why this computer is signed out; keeping its credential until the next check");
@@ -723,7 +709,6 @@ impl SecretSource {
         for (name, reason) in [
             (crate::store::DELETED_ACCOUNT, SignedOut::AccountDeleted),
             (crate::store::REMOVED_FROM_ACCOUNT, SignedOut::DeviceRemoved),
-            (crate::store::SIGN_IN_EXPIRED, SignedOut::SignInExpired),
         ] {
             if self.sign_out_record(name)?.is_some() {
                 return Ok(Some(reason));
@@ -740,19 +725,14 @@ impl SecretSource {
             account_id: String,
             account_signing_key: Option<AccountSigningKeyPin>,
         }
-        for name in [
-            crate::store::REMOVED_FROM_ACCOUNT,
-            crate::store::SIGN_IN_EXPIRED,
-        ] {
-            if let Some(record) = self.sign_out_record(name)? {
-                let record: Record = serde_json::from_value(record)
-                    .map_err(|error| format!("invalid {name} record: {error}"))?;
-                return Ok(record
-                    .account_signing_key
-                    .map(|pin| (record.account_id, pin)));
-            }
-        }
-        Ok(None)
+        let Some(record) = self.sign_out_record(crate::store::REMOVED_FROM_ACCOUNT)? else {
+            return Ok(None);
+        };
+        let record: Record = serde_json::from_value(record)
+            .map_err(|error| format!("invalid record of the removed computer: {error}"))?;
+        Ok(record
+            .account_signing_key
+            .map(|pin| (record.account_id, pin)))
     }
 
     fn fence_cloud_session(&self, state: &mut TokenState) {

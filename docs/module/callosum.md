@@ -191,7 +191,7 @@ the one in front of you. The two computers must already be paired.
 
 The removal stays on record; see "Security". You can add a removed computer again
 with `ck account login`, and then you have to pair it again with your other
-computers.
+computers. `ck account login --pair` does both in one step.
 
 ### Turn a sharing switch on or off
 
@@ -764,11 +764,8 @@ reasons, separated by `;`. The reasons are:
   `ck account login --pair`. This does not restore the deleted account.
 - **This computer was removed from your account.** This is a normal signed-out
   state (`ok`). Local pairings, access lists and other local data stay. To add the
-  computer again, run `ck account login`, then pair it again with your other
-  computers.
-- **The sign-in of this computer expired.** This is a normal signed-out state
-  (`ok`). It appears when you started to sign in again and didn't finish. Run
-  `ck account login`.
+  computer again and pair it with your other computers again, run
+  `ck account login --pair`.
 - **Device activity history could not be verified.** The record of device calls
   failed its integrity check. Keep a copy of the store file and report the
   problem.

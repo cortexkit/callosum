@@ -286,9 +286,79 @@ fn sweep(tx: &rusqlite::Transaction<'_>, now: u64) -> rusqlite::Result<()> {
     Ok(())
 }
 
+fn is_paired_computer(entry: &RosterEntry) -> bool {
+    entry.provenance == Provenance::Local(LocalTrust::Verified)
+        && matches!(entry.device_class, None | Some(DeviceClass::Computer))
+}
+
+fn current_pairing_id(conn: &rusqlite::Connection, hex: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT i.incarnation, r.ceremony_counter FROM roster r, fed_identity i
+         WHERE i.id = 0 AND r.peer_pubkey_hex = ?1",
+        [hex],
+        |row| {
+            Ok(super::consent_key::pairing_id(
+                &row.get::<_, String>(0)?,
+                sql_unsigned(row, 1)?,
+            ))
+        },
+    )
+    .optional()
+}
+
+/// The computers paired here now, as an object from peer key to pairing id.
+pub(super) fn current_pairings(conn: &rusqlite::Connection) -> rusqlite::Result<serde_json::Value> {
+    let mut pairings = serde_json::Map::new();
+    for (peer, entry) in super::roster::roster_entries_conn(conn)? {
+        if is_paired_computer(&entry) {
+            let hex = peer.to_hex();
+            if let Some(id) = current_pairing_id(conn, &hex)? {
+                pairings.insert(hex, id.into());
+            }
+        }
+    }
+    Ok(serde_json::Value::Object(pairings))
+}
+
+/// Whether the pairing saved here with this computer ended because one of the
+/// two was removed from the account and joined it again. It can't work any more,
+/// so it must not stand in the way of a new ceremony, although its row and its
+/// paired device are still here:
+///
+/// - This computer rejoined. The other one dropped its half when it saw the
+///   re-enrollment, and nothing here shows that, so the row stays verified. It
+///   counts only while it is the very pairing remembered at the rejoin.
+/// - The other computer rejoined, and its re-enrollment reset the row to pending.
+pub(super) fn pairing_ended_by_rejoin(
+    conn: &rusqlite::Connection,
+    hex: &str,
+    entry: Option<&RosterEntry>,
+) -> rusqlite::Result<bool> {
+    let Some(entry) = entry else {
+        return Ok(false);
+    };
+    if is_paired_computer(entry) {
+        let remembered = super::enrollment::read_field(conn, super::PAIRINGS_BEFORE_REJOIN)?;
+        let Some(remembered) = remembered
+            .as_ref()
+            .and_then(|pairings| pairings[hex].as_str())
+        else {
+            return Ok(false);
+        };
+        return Ok(current_pairing_id(conn, hex)?.as_deref() == Some(remembered));
+    }
+    Ok(entry.provenance == Provenance::Local(LocalTrust::Pending)
+        && matches!(entry.device_class, None | Some(DeviceClass::Computer))
+        && entry
+            .reenrollment_enrollment_id
+            .as_deref()
+            .is_some_and(|enrollment| !enrollment.is_empty()))
+}
+
 /// Whether `target` is a computer this one may open a window for: a
 /// serving registry computer, a live device of the signed account list, and
-/// without trust on the roster yet (no row, or a pending one). This is the same
+/// without trust on the roster yet (no row, or a pending one) or with a pairing
+/// that ended when a computer rejoined the account. This is the same
 /// classification as `available` in `callosum.pairing_candidates_read`.
 fn available_target(
     tx: &rusqlite::Transaction<'_>,
@@ -325,6 +395,7 @@ fn available_target(
             provenance: Provenance::Local(LocalTrust::Pending),
             ..
         }) => Ok(Some(Some(name))),
+        entry if pairing_ended_by_rejoin(tx, &hex, entry.as_ref())? => Ok(Some(Some(name))),
         Some(_) => Ok(None),
     }
 }
@@ -750,6 +821,11 @@ impl FedStore {
                     "SELECT EXISTS(SELECT 1 FROM paired_devices WHERE public_key_hex = ?1)",
                     [&hex],
                     |row| row.get::<_, bool>(0),
+                )?
+                && !pairing_ended_by_rejoin(
+                    tx,
+                    &hex,
+                    super::roster::roster_entry_conn(tx, &hex)?.as_ref(),
                 )?
             {
                 end_window(tx, &row, CpairState::Failed, "interrupted", now)?;

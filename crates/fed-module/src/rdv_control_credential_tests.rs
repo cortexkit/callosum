@@ -1000,10 +1000,7 @@ async fn a_computer_removed_while_connected_signs_out_and_waits_for_the_next_sig
         .unwrap();
     assert_eq!(secrets.signed_out().unwrap(), None);
     let socket = control.accept().await;
-    assert!(!secrets.sign_out_computer(
-        &control.token,
-        crate::secret_source::SignedOut::DeviceRemoved
-    ));
+    assert!(!secrets.sign_out_removed_computer(&control.token));
     assert_eq!(secrets.token().unwrap(), next);
     drop((socket, secrets));
     control.stop().await;
@@ -1068,9 +1065,7 @@ fn an_interrupted_sign_out_is_finished_at_the_next_start() {
     let bearer = h.path.with_extension("bearer");
     std::fs::copy(&h.path, &bearer).unwrap();
     let account = h.secrets.account_id().unwrap().unwrap();
-    assert!(h
-        .secrets
-        .sign_out_computer(&token, SignedOut::DeviceRemoved));
+    assert!(h.secrets.sign_out_removed_computer(&token));
     // The record was written and the bearer not yet removed when the process died.
     std::fs::copy(&bearer, &h.path).unwrap();
     let store = h.secrets.store_for_test();
@@ -1108,9 +1103,7 @@ fn a_sign_out_that_cannot_be_recorded_keeps_the_bearer() {
             _ => rusqlite::hooks::Authorization::Allow,
         })
         .unwrap();
-    assert!(h
-        .secrets
-        .sign_out_computer(&token, crate::secret_source::SignedOut::DeviceRemoved));
+    assert!(h.secrets.sign_out_removed_computer(&token));
     store
         .observe_sql_for_test(|_| rusqlite::hooks::Authorization::Allow)
         .unwrap();

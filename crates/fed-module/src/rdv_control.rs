@@ -309,7 +309,6 @@ fn signed_out_health(reason: SignedOut) -> RendezvousHealth {
     match reason {
         SignedOut::AccountDeleted => RendezvousHealth::AccountDeleted,
         SignedOut::DeviceRemoved => RendezvousHealth::DeviceRemoved,
-        SignedOut::SignInExpired => RendezvousHealth::SignInExpired,
     }
 }
 
@@ -362,7 +361,7 @@ impl ControlHooks for CallosumControl<'_> {
         let health = Arc::clone(&self.shared.health);
         let bearer = bearer.to_owned();
         crate::blocking::run_blocking("removed computer sign-out", move || {
-            if secrets.sign_out_computer(&bearer, SignedOut::DeviceRemoved) {
+            if secrets.sign_out_removed_computer(&bearer) {
                 health.set_rendezvous(RendezvousHealth::DeviceRemoved);
             }
             // The local operation that found the removal may have signed out

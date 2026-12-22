@@ -36,7 +36,7 @@ use cortexkit_fed_client::{
         EnrollmentError, EnrollmentOutcome, EnrollmentStore, PairJoinState, PendingEnrollment,
         PushSealProvider,
     },
-    renewal::{CheckedCredential, CredentialStanding},
+    renewal::CredentialStanding,
 };
 use fed_core::rdv::{
     approval_wire::EnrollmentView,
@@ -414,31 +414,33 @@ fn already_joined() -> JoinError {
     refused(AlreadyJoined, "this computer has already joined an account")
 }
 
-/// A sign-in that is left here although the account no longer accepts it: a removal reaches
-/// this computer only while it is connected, and it may have been off. The service decides;
-/// `None` means that no credential is here.
-async fn ended_sign_in(
-    context: &Context,
-) -> Result<Option<(CheckedCredential, SignedOut)>, JoinError> {
+/// Clears the way for a join: a sign-in can be left here although the account no longer has
+/// this computer, because a removal reaches it only while it is connected and it may have
+/// been off. The service decides. A sign-in that still counts refuses the join.
+async fn leave_former_account(context: &Arc<Context>) -> Result<(), JoinError> {
     if !credential_present(context)? {
-        return Ok(None);
+        return Ok(());
     }
-    match context.credential_standing().await {
-        CredentialStanding::Removed(credential) => Ok(Some((credential, SignedOut::DeviceRemoved))),
-        CredentialStanding::AccountDeleted(credential) => {
-            Ok(Some((credential, SignedOut::AccountDeleted)))
+    let (credential, reason) = match context.credential_standing().await {
+        CredentialStanding::Removed(credential) => (credential, SignedOut::DeviceRemoved),
+        CredentialStanding::AccountDeleted(credential) => (credential, SignedOut::AccountDeleted),
+        CredentialStanding::Unanswered => {
+            return Err(unavailable(
+                "the cloud did not answer whether this computer is still in its account",
+            ))
         }
-        // The service refuses an expired token before it looks at the device, so a removal
-        // can't be told apart. The credential is of no use to either computer, and the
-        // person is signing in right now.
-        CredentialStanding::Expired(credential) => Ok(Some((credential, SignedOut::SignInExpired))),
-        CredentialStanding::Unanswered => Err(unavailable(
-            "the cloud did not answer whether this computer is still in its account",
-        )),
         // Any other refusal, such as a replaced token, doesn't prove that the account no
         // longer has this computer.
-        _ => Err(already_joined()),
+        _ => return Err(already_joined()),
+    };
+    context
+        .sign_out(credential, reason)
+        .await
+        .map_err(unavailable)?;
+    if credential_present(context)? {
+        return Err(already_joined());
     }
+    Ok(())
 }
 
 async fn material(context: &Arc<Context>, params: MaterialParams) -> Result<Value, JoinError> {
@@ -451,19 +453,8 @@ async fn material(context: &Arc<Context>, params: MaterialParams) -> Result<Valu
             &saved.enrollment.enrollment_id,
         ));
     }
-    let ended = ended_sign_in(context).await?;
+    leave_former_account(context).await?;
     machine_key(context, &params.machine_key_id).await?;
-    if let Some((credential, reason)) = ended {
-        // Nothing before this line changed anything, so a refused step leaves an expired
-        // sign-in renewable.
-        context
-            .sign_out(credential, reason)
-            .await
-            .map_err(unavailable)?;
-        if credential_present(context)? {
-            return Err(already_joined());
-        }
-    }
     let context_for_store = Arc::clone(context);
     let push_key = blocking("stage join material", move || {
         let context = context_for_store;
@@ -831,20 +822,16 @@ async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
             &enrollment_id,
         )),
         Err(error @ EnrollmentError::AccountKeyMismatch { .. }) => {
-            let since = match acceptable_key(context, Some(&saved.enrollment.account)).await? {
-                Some((_, _, SignedOut::SignInExpired)) => Some("signed out"),
-                Some(_) => Some("removed"),
-                None => None,
-            };
+            let acceptable = acceptable_key(context, Some(&saved.enrollment.account)).await?;
             Err(refused_enrollment(
                 AccountKeyMismatch,
-                match since {
-                    Some(since) => format!(
-                        "The signing key of this account has changed since this computer was \
-                         {since}. If you reset the account, run ck callosum join \
-                         accept-new-key. If you didn't, stop and ask for help."
-                    ),
-                    None => format!("{error}; stop this join with ck callosum join cancel"),
+                if acceptable.is_some() {
+                    "The signing key of this account has changed since this computer was \
+                     removed. If you reset the account, run ck callosum join \
+                     accept-new-key. If you didn't, stop and ask for help."
+                        .to_owned()
+                } else {
+                    format!("{error}; stop this join with ck callosum join cancel")
                 },
                 &enrollment_id,
             ))
@@ -892,22 +879,17 @@ async fn cancel(context: &Arc<Context>) -> Result<Value, JoinError> {
 }
 
 /// The account signing key that a person may give up here: the one kept when this computer
-/// was signed out, unless the saved join is for another account, which it doesn't concern.
+/// was removed, unless the saved join is for another account, which it doesn't concern.
 async fn acceptable_key(
     context: &Arc<Context>,
     joining: Option<&str>,
 ) -> Result<Option<KeptKey>, JoinError> {
     let context = Arc::clone(context);
     let kept = blocking("read kept account key", move || {
-        let secrets = &context.secrets;
-        let reason = secrets.signed_out().map_err(unavailable)?;
-        let key = secrets.signed_out_key().map_err(unavailable)?;
-        Ok(key
-            .zip(reason)
-            .map(|((account, pin), reason)| (account, pin, reason)))
+        context.secrets.signed_out_key().map_err(unavailable)
     })
     .await?;
-    Ok(kept.filter(|(account, ..)| joining.is_none_or(|joining| joining == account)))
+    Ok(kept.filter(|(account, _)| joining.is_none_or(|joining| joining == account)))
 }
 
 #[derive(Deserialize)]
@@ -961,7 +943,7 @@ where
             Err(refusal) => return outcome(Err(refusal)),
         }
     };
-    if let Some((account, pin, _)) = &offered {
+    if let Some((account, pin)) = &offered {
         let binding = format!(
             "accept new account key {} {account} {pin:?}",
             context.secrets.keypair().public().to_hex()
@@ -991,11 +973,11 @@ where
     if current != offered {
         return confirmation::stale();
     }
-    if let Some((account, pin, _)) = current {
+    if let Some((account, pin)) = current {
         let store = context.secrets.store();
         let forgotten = blocking("forget kept account key", move || {
             store
-                .forget_signed_out_key(&account, &pin)
+                .forget_removed_account_key(&account, &pin)
                 .map_err(unavailable)
         })
         .await;
@@ -1015,7 +997,7 @@ where
     outcome(status(&context).await)
 }
 
-type KeptKey = (String, AccountSigningKeyPin, SignedOut);
+type KeptKey = (String, AccountSigningKeyPin);
 
 /// Whether an enrollment is saved here, and the kept key that accepting would give up.
 async fn key_to_accept(context: &Arc<Context>) -> Result<(bool, Option<KeptKey>), JoinError> {
