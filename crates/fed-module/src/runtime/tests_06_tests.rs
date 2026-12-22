@@ -1158,8 +1158,8 @@
             "state changes must preserve, not renew, last_seen"
         );
         shared.shutdown.cancel();
-        manager.close_active_for_shutdown(Some(active), None).await;
         shared.unregister_active_peer(manager.peer());
+        manager.close_active_for_shutdown(Some(active), None).await;
         let closed = inventory.peer_connection(peer);
         assert!(!closed.connected);
         assert_eq!(closed.last_seen_ms, seen.as_u64());
