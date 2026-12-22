@@ -425,3 +425,18 @@ fn store_schema_version_is_the_last_migration_version() {
         "the published schema version must be the version the ledger records"
     );
 }
+
+/// `ck upgrade` copies the store before an update, and its undo picks the
+/// program that can open the copy, only if the release names this number.
+#[test]
+fn release_manifest_names_the_store_and_its_schema() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/release/stores.json");
+    let stores: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        stores,
+        serde_json::json!({ "store.db": STORE_SCHEMA_VERSION }),
+        "set the last migration's version in {}",
+        path.display()
+    );
+}

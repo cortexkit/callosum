@@ -20,6 +20,9 @@ PACKAGE = "fed-module"
 TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
 SCRIPTS = Path(__file__).resolve().parents[1]
+# Our databases, by their path in the data folder, with the schema this version
+# writes. A Rust test keeps the number equal to the last migration's.
+STORES = json.loads((SCRIPTS / "release/stores.json").read_text(encoding="utf-8"))
 
 
 def archive_path(directory, target):
@@ -183,7 +186,12 @@ def assemble(args):
     page = args.output / "module-callosum.md"
     page.write_bytes(content)
     page.with_suffix(".md.sha256").write_bytes(checksum(page))
-    manifest: dict[str, object] = {"binaries": {BINARY: {"reports": reported_commit(args.revision)}}}
+    # `ck upgrade` copies only the databases named here before an update. Without
+    # them, its undo would leave the old program with a store it can't open.
+    manifest: dict[str, object] = {
+        "binaries": {BINARY: {"reports": reported_commit(args.revision)}},
+        "stores": STORES,
+    }
     if floor is not None:
         manifest["requires_core"] = floor
     (args.output / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")

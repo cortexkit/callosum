@@ -167,7 +167,8 @@ printf '%s\\n' 'ck-callosum {version} ({stamp})'
             self.assemble("bad-floor", floor="v1.2.3")
         dry = self.assemble("dry", floor="", dry_run=True)
         public = self.assemble("public")
-        manifest = {"binaries": {"ck-callosum": {"reports": REVISION[:12]}}}
+        stores = json.loads((ROOT / "scripts/release/stores.json").read_bytes())
+        manifest = {"binaries": {"ck-callosum": {"reports": REVISION[:12]}}, "stores": stores}
         self.assertEqual(json.loads((dry / "release-manifest.json").read_bytes()), manifest)
         self.assertEqual(json.loads((public / "release-manifest.json").read_bytes()),
                          {**manifest, "requires_core": "1.2.3"})

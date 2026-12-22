@@ -34,7 +34,10 @@ Only the executable is signed on macOS; Apple notarizes the complete ZIP.
 
 Each ZIP has a separate SHA-256 checksum file. `release-manifest.json` tells
 `ck setup` the minimum core daemon version and the commit prefix that
-`--version` must print; setup refuses a download that prints another one. All five
-archives must be present and verified. The workflow publishes the draft only
+`--version` must print; setup refuses a download that prints another one. It also
+names the database and its schema version from `scripts/release/stores.json`, so
+that `ck upgrade` copies the database before an update. A new migration needs its
+version there, and a test checks that. All five archives must be present and
+verified. The workflow publishes the draft only
 after downloading and comparing every uploaded asset and rechecking that the
 tag still points at the built commit.
