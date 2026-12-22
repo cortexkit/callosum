@@ -820,7 +820,8 @@ fn a_key_description_with_two_readings_is_refused() {
     let hardware = |number, value: Vec<u8>| {
         move |key: &mut KeySpec| put(&mut key.hardware, number, value.clone())
     };
-    let mut cases: Vec<Box<dyn Fn(&mut KeySpec)>> = vec![
+    type Change = Box<dyn Fn(&mut KeySpec)>;
+    let mut cases: Vec<Change> = vec![
         // The same tag twice, with equal and different values, known and not.
         Box::new(|key| key.hardware.push((704, root_of_trust(0xff, 0)))),
         Box::new(|key| key.hardware.insert(0, (704, root_of_trust(0, 2)))),
