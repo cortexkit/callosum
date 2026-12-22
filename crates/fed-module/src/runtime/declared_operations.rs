@@ -161,11 +161,7 @@ impl DeclarationFence {
     }
 
     pub(crate) fn matches_catalog(&self, catalog: &LocalCatalog, module: &str) -> bool {
-        self.matches_registration(catalog.phone_declarations.get(module))
-    }
-
-    fn matches_registration(&self, registration: Option<&ModulePhoneDeclaration>) -> bool {
-        registration.is_some_and(|entry| {
+        catalog.phone_declarations.get(module).is_some_and(|entry| {
             entry.incarnation.as_ref() == Some(&self.target.incarnation)
                 && entry.spawn == Some(self.target.spawn)
                 && entry.effective_digest.as_ref() == Some(&self.target.digest)
@@ -361,18 +357,19 @@ impl DispatchAuthoritySnapshot {
         (!self.profile_grants(peer, surface, module, name)).then_some(fence)
     }
 
-    pub(super) fn declaration_entries<'a>(
-        &'a self,
-        catalog: &'a LocalCatalog,
-    ) -> impl Iterator<Item = ExposeEntry> + 'a {
+    /// The declared operations to offer, whatever process registered them.
+    ///
+    /// The grants are installed before the catalog they came from is
+    /// published, so for a moment a session holds a replacement's grants
+    /// beside the catalog from before it. Comparing their registrations would
+    /// drop the operations from that offer, and nothing would send another:
+    /// the published catalog lists the same modules. A module or operation the
+    /// catalog doesn't list is left out when the offer is built, and a call
+    /// still has to reach the registration that granted it.
+    pub(super) fn declaration_entries(&self) -> impl Iterator<Item = ExposeEntry> + '_ {
         self.declared_grants
             .iter()
             .flat_map(|grants| grants.modules.iter())
-            .filter(|(module, grant)| {
-                grant
-                    .fence
-                    .matches_registration(catalog.offered_phone_declarations().get(module.as_str()))
-            })
             .flat_map(|(module, grant)| {
                 grant
                     .operations

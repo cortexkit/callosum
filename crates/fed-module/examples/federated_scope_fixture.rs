@@ -178,7 +178,62 @@ fn manifest(id: &str) -> ModuleManifest {
     manifest
         .operation_delivery
         .insert("watch".into(), OperationDelivery::Watch);
+    if id == DECLARING_MODULE {
+        declare_realtime_operations(&mut manifest);
+    }
     manifest
+}
+
+/// The one id that serves realtime operations: a permission group can grant
+/// any of them, but two reach a device only through this module's declaration.
+const DECLARING_MODULE: &str = "declaring-probe";
+
+fn declare_realtime_operations(manifest: &mut ModuleManifest) {
+    let operations = [
+        ("realtime.token", ManagementOperationKind::Query),
+        ("realtime.call_started", ManagementOperationKind::Mutate),
+        ("realtime.call_ended", ManagementOperationKind::Mutate),
+        ("realtime.tool_call", ManagementOperationKind::Mutate),
+        ("realtime.call_report", ManagementOperationKind::Mutate),
+        ("realtime.watch", ManagementOperationKind::Query),
+    ];
+    for role in &mut manifest.provides {
+        if let ProviderRole::ManagementSurface {
+            operations: served, ..
+        } = role
+        {
+            *served = operations
+                .iter()
+                .map(|(name, kind)| ManagementOperation {
+                    name: (*name).into(),
+                    description: None,
+                    kind: kind.clone(),
+                })
+                .collect();
+        }
+    }
+    // The daemon applies a module's own declarations only after it says this.
+    manifest.hosts_third_party_code = Some(false);
+    manifest.operation_payload.clear();
+    manifest.operation_delivery = [("realtime.watch".into(), OperationDelivery::Watch)].into();
+    let declared: Vec<_> = ["realtime.tool_call", "realtime.call_report"]
+        .iter()
+        .map(|name| json!({"surface":"management", "name":name, "audience":["phone", "app"]}))
+        .collect();
+    manifest.provider_declarations = Some(
+        serde_json::from_value(json!({"callosum": {"version":1, "phone_operations":declared}}))
+            .unwrap(),
+    );
+}
+
+/// How long to wait before registering, from a file the test can change
+/// between two restarts of the same configured module.
+fn registration_delay(journal: &std::path::Path, id: &str) -> Duration {
+    std::fs::read_to_string(journal.join(format!("{id}-registration-delay-ms")))
+        .ok()
+        .map_or(Duration::ZERO, |text| {
+            Duration::from_millis(text.trim().parse().unwrap())
+        })
 }
 
 struct ScopedCaller {
@@ -301,13 +356,15 @@ async fn main() {
         serve_scope_caller(&connection, &id, consumer).await;
         return;
     }
+    let journal = PathBuf::from(std::env::var_os("FED_SCOPE_JOURNAL").unwrap());
+    tokio::time::sleep(registration_delay(&journal, &id)).await;
     let (_, serve) = subc_client_rs::serve_with_handle(
         &connection,
         manifest(&id),
         Probe {
             binds: Mutex::default(),
             consumer,
-            journal: std::env::var_os("FED_SCOPE_JOURNAL").unwrap().into(),
+            journal,
             id,
         },
     )
