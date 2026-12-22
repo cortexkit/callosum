@@ -44,6 +44,7 @@ async fn remote_pair_batch_prompt_names_five_computers_within_the_limit() {
             *shown.lock().unwrap() = summary;
             std::future::ready(Err(OperatorConfirmError::OperationInvalid))
         },
+        None,
         std::future::pending(),
     )
     .await;
@@ -187,6 +188,7 @@ async fn remote_pair_audit_total_capacity_includes_live_and_retained_batches() {
         |_| -> std::future::Ready<Result<(), OperatorConfirmError>> {
             panic!("over capacity reached the prompt")
         },
+        None,
         std::future::pending(),
     )
     .await;
@@ -905,7 +907,7 @@ async fn remote_pair_batch_caps_and_subscribe_negotiation() {
 async fn remote_pair_batch_typed_approval_and_app_gate_pin_the_prompt() {
     let rig = Rig::new();
     let d = d_peer(&rig, &rig.device, true).await;
-    let t = t_peer(&rig, &rig.confirmer, "Test computer").await;
+    let _t = t_peer(&rig, &rig.confirmer, "Test computer").await;
     let select = rig.hub.select_batch(&params(&d), None).await.unwrap();
     let phone_summary = format!("Give phone \"Example phone\" (key {}) standard access to: \"Test computer\"? Each still confirms its vault actions.", &d.control.key.fingerprint()[..8]);
     assert_eq!(select.summary(), phone_summary);
@@ -918,6 +920,7 @@ async fn remote_pair_batch_typed_approval_and_app_gate_pin_the_prompt() {
             assert_eq!(summary, phone_summary);
             std::future::ready(Err(OperatorConfirmError::PresenceUnsupportedPlatform))
         },
+        None,
         std::future::pending(),
     )
     .await
@@ -939,6 +942,7 @@ async fn remote_pair_batch_typed_approval_and_app_gate_pin_the_prompt() {
             confirmed,
             false,
             |_| std::future::ready(Ok(())),
+            None,
             std::future::pending()
         )
         .await,
@@ -969,7 +973,7 @@ async fn remote_pair_batch_typed_approval_and_app_gate_pin_the_prompt() {
     for (enabled, stamp) in [(false, Some(route.clone())), (true, None)] {
         assert!(
             matches!(crate::remote_pairing_batch::open(&rig.hub, stamp, params.clone(), enabled,
-            |_| -> std::future::Ready<Result<(), OperatorConfirmError>> { panic!("gate runs before the prompt") }, std::future::pending()).await,
+            |_| -> std::future::Ready<Result<(), OperatorConfirmError>> { panic!("gate runs before the prompt") }, None, std::future::pending()).await,
             HandlerOutcome::Error { code, .. } if code == "fed_not_authorized")
         );
     }
@@ -983,6 +987,7 @@ async fn remote_pair_batch_typed_approval_and_app_gate_pin_the_prompt() {
             assert_eq!(text, summary);
             std::future::ready(Ok(()))
         },
+        None,
         std::future::pending(),
     )
     .await
@@ -998,7 +1003,7 @@ async fn remote_pair_batch_typed_approval_and_app_gate_pin_the_prompt() {
 }
 
 #[tokio::test]
-async fn remote_pair_batch_refuses_before_prompt_when_full_summary_does_not_fit() {
+async fn remote_pair_batch_prompt_boundary_with_no_review_viewer() {
     let rig = Rig::new();
     let d = d_peer(&rig, &rig.device, true).await;
     // One name can't reach the limit, because a prompt shows at most 80
@@ -1025,12 +1030,23 @@ async fn remote_pair_batch_refuses_before_prompt_when_full_summary_does_not_fit(
             assert!(summary.len() > 200);
             std::future::ready(Err(OperatorConfirmError::OperationInvalid))
         },
+        None,
         std::future::pending(),
     )
     .await;
     assert!(matches!(response, HandlerOutcome::Response(_)));
     no_frame(&mut at_limit).await;
     let mut too_long = t_peer(&rig, &rig.confirmer, &"é".repeat(room_for_name + 1)).await;
+    assert_eq!(
+        rig.hub
+            .select_batch(&params(&d), None)
+            .await
+            .unwrap()
+            .summary()
+            .chars()
+            .count(),
+        201
+    );
     let response = crate::remote_pairing_batch::open(
         &rig.hub,
         None,
@@ -1039,6 +1055,7 @@ async fn remote_pair_batch_refuses_before_prompt_when_full_summary_does_not_fit(
         |_| -> std::future::Ready<Result<(), OperatorConfirmError>> {
             panic!("oversized summary reached the prompt")
         },
+        None,
         std::future::pending(),
     )
     .await;
@@ -1046,6 +1063,530 @@ async fn remote_pair_batch_refuses_before_prompt_when_full_summary_does_not_fit(
         matches!(response, HandlerOutcome::Error { code, .. } if code == "fed_prompt_too_long")
     );
     no_frame(&mut too_long).await;
+}
+
+#[tokio::test]
+async fn remote_pair_batch_largest_review_passes_protocol_validation() {
+    use subc_protocol::operator_review::OperatorReviewHeader;
+
+    let rig = Rig::new();
+    let name = "🖥".repeat(wire::CONFIRMER_NAME_MAX_CHARS);
+    let device_key = rig.device.public();
+    rig.db()
+        .execute(
+            "UPDATE rdv_registry_platform SET platform='macos' WHERE peer_pubkey_hex=?1",
+            [device_key.to_hex()],
+        )
+        .unwrap();
+    rig.db()
+        .execute(
+            "UPDATE qr_account_devices SET name=?1 WHERE peer_pubkey_hex=?2",
+            rusqlite::params![name, device_key.to_hex()],
+        )
+        .unwrap();
+    let mut targets = Vec::new();
+    for _ in 0..16 {
+        targets.push(t_peer(&rig, &DeviceKeypair::generate().unwrap(), &name).await);
+    }
+    let params = b::BatchOpenParams::LocalApp(b::LocalAppOpenParams {
+        device_key: b::LowerHex(*device_key.as_bytes()),
+        request_id: b::LowerHex([9; 16]),
+    });
+    let selection = rig
+        .hub
+        .select_batch(&params, Some(CancellationToken::new()))
+        .await
+        .unwrap();
+    assert!(selection.summary().chars().count() > 200);
+    let review = selection.review();
+    assert_eq!(review.title, format!("Give desktop app \"{name}\" (key {}) standard access to 16 computers? Each still confirms its vault actions.", &device_key.fingerprint()[..8]));
+    assert_eq!(
+        review.sections[0].entries[1].detail.as_deref(),
+        Some("macOS")
+    );
+    assert_eq!(review.sections[1].entries.len(), 16);
+    assert!(review.sections[1]
+        .entries
+        .iter()
+        .all(|entry| entry.label == name));
+    review.validate_format().unwrap();
+    review.validate_content(&review.title).unwrap();
+    OperatorReviewHeader::new(
+        name,
+        "Callosum".into(),
+        "Alfonso".into(),
+        "a".repeat(32),
+        1_796_688_000_000,
+        review.title.clone(),
+        review,
+    )
+    .freeze()
+    .unwrap();
+}
+
+mod review_requests {
+    use super::*;
+    use crate::{
+        remote_pairing_batch::{self, BATCH_OPEN},
+        subc::scripted_daemon,
+    };
+    use subc_client_rs::{ModuleHandle, ModuleHandler, RequestCtx, SubcModuleError};
+    use subc_protocol::{
+        session::OperatorConfirmRequest, Frame as SubcFrame, FrameType, Principal,
+    };
+    use subc_transport::{read_frame, write_frame};
+
+    const READY: &str = "operator.review_ready";
+    const REVIEW: &str = "operator.confirm.review/v1";
+    const ROUTE: u16 = scripted_daemon::FIRST_ROUTE_CHANNEL;
+    const EPOCH: u32 = scripted_daemon::ROUTE_EPOCH;
+    const OPEN_CORR: u64 = 20;
+
+    struct Handler {
+        hub: Arc<RemotePairHub>,
+        handle: Arc<std::sync::OnceLock<ModuleHandle>>,
+        completed: mpsc::UnboundedSender<b::PairedDeviceOpenReply>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModuleHandler for Handler {
+        async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
+            let result = remote_pairing_batch::handle(
+                Some(&self.hub),
+                Some(&Principal::Direct),
+                None,
+                BATCH_OPEN,
+                &body,
+                self.handle.get(),
+                &ctx,
+            )
+            .await;
+            if let HandlerOutcome::Response(body) = &result {
+                self.completed
+                    .send(serde_json::from_slice(body).unwrap())
+                    .unwrap();
+            }
+            result
+        }
+    }
+
+    struct Daemon {
+        stream: tokio::net::TcpStream,
+        module: JoinHandle<Result<(), SubcModuleError>>,
+        completed: mpsc::UnboundedReceiver<b::PairedDeviceOpenReply>,
+    }
+
+    impl Daemon {
+        async fn open(rig: &Rig, d: &Link, ops: &[&str]) -> Self {
+            let handle = Arc::new(std::sync::OnceLock::new());
+            let (completed, replies) = mpsc::unbounded_channel();
+            let handler = Handler {
+                hub: rig.hub.clone(),
+                handle: handle.clone(),
+                completed,
+            };
+            let (sdk, serve, stream) =
+                scripted_daemon::register_module(rig.fixture.path.parent().unwrap(), handler, ops)
+                    .await;
+            assert!(handle.set(sdk).is_ok());
+            let mut daemon = Self {
+                stream,
+                module: tokio::spawn(serve),
+                completed: replies,
+            };
+            daemon
+                .send(
+                    FrameType::Request,
+                    0,
+                    0,
+                    19,
+                    json!({
+                        "op":"route.bind", "route_channel":ROUTE, "epoch":EPOCH,
+                        "target":{"kind":"management_surface", "module_id":"callosum"},
+                        "identity":{"harness":"test", "session":"test"},
+                        "principal":{"kind":"direct"},
+                    }),
+                )
+                .await;
+            let bound = daemon.next().await;
+            assert_eq!(bound.header.ty, FrameType::Response, "{bound:?}");
+            assert_eq!(bound.header.corr, 19);
+            daemon
+                .send(
+                    FrameType::Request,
+                    ROUTE,
+                    EPOCH,
+                    OPEN_CORR,
+                    serde_json::from_slice(&request(BATCH_OPEN, params(d))).unwrap(),
+                )
+                .await;
+            daemon
+        }
+
+        async fn send(
+            &mut self,
+            ty: FrameType,
+            channel: u16,
+            epoch: u32,
+            corr: u64,
+            body: serde_json::Value,
+        ) {
+            let body = if body.is_null() {
+                Vec::new()
+            } else {
+                serde_json::to_vec(&body).unwrap()
+            };
+            let frame = scripted_daemon::reply(ty, channel, epoch, corr, body);
+            write_frame(&mut self.stream, &frame).await.unwrap();
+        }
+
+        async fn next(&mut self) -> SubcFrame {
+            timeout(WAIT, read_frame(&mut self.stream))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+        }
+
+        async fn ready(&mut self, desktop: bool, paired_devices: bool) {
+            let request = self.next().await;
+            assert_eq!(
+                (request.header.ty, request.header.channel),
+                (FrameType::Request, 0)
+            );
+            let value: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(value, json!({"op": READY}));
+            self.send(
+                FrameType::Response,
+                0,
+                0,
+                request.header.corr,
+                json!({"op": READY, "desktop": desktop, "paired_devices": paired_devices}),
+            )
+            .await;
+        }
+
+        async fn confirm(&mut self) -> (u64, OperatorConfirmRequest) {
+            let request = self.next().await;
+            assert_eq!(
+                (request.header.ty, request.header.channel),
+                (FrameType::Request, 0)
+            );
+            let confirm: OperatorConfirmRequest = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!((confirm.route_channel, confirm.route_epoch), (ROUTE, EPOCH));
+            (request.header.corr, confirm)
+        }
+
+        async fn batch_reply(&mut self) -> b::PairedDeviceOpenReply {
+            let reply = self.next().await;
+            assert_eq!(
+                (reply.header.ty, reply.header.channel, reply.header.corr),
+                (FrameType::Response, ROUTE, OPEN_CORR)
+            );
+            serde_json::from_slice(&reply.body).unwrap()
+        }
+
+        async fn disconnect(self) {
+            drop(self.stream);
+            timeout(WAIT, self.module).await.unwrap().unwrap().unwrap();
+        }
+    }
+
+    async fn long_targets(rig: &Rig) -> [Link; 2] {
+        [
+            t_peer(
+                rig,
+                &rig.confirmer,
+                &"é".repeat(wire::CONFIRMER_NAME_MAX_CHARS),
+            )
+            .await,
+            t_peer(rig, &DeviceKeypair::generate().unwrap(), &"o".repeat(40)).await,
+        ]
+    }
+
+    fn assert_declined(rig: &Rig, reply: &b::PairedDeviceOpenReply) {
+        let batch = rig.hub.batches.get(reply.batch_id).unwrap();
+        let state = batch.subscribe().borrow().clone();
+        assert_eq!(state.state, b::BatchState::Ended);
+        assert_eq!(state.outcome, Some(b::BatchOutcome::Declined));
+        assert!(
+            state
+                .targets
+                .iter()
+                .all(|t| t.state == b::TargetState::Skipped
+                    && t.code == Some(b::TargetCode::Declined))
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_pair_batch_fitting_prompt_never_checks_or_requests_review() {
+        use subc_protocol::session::OperatorConfirmKind;
+
+        let rig = Rig::new();
+        let d = d_peer(&rig, &rig.device, true).await;
+        let _t = t_peer(&rig, &rig.confirmer, "Study").await;
+        let mut daemon = Daemon::open(&rig, &d, &["operator.confirm", REVIEW, READY]).await;
+        let (corr, confirm) = daemon.confirm().await;
+        assert_eq!(confirm.kind, Some(OperatorConfirmKind::Enrollment));
+        assert!(confirm.review.is_none());
+        assert_eq!(confirm.summary, format!("Give phone \"Example phone\" (key {}) standard access to: \"Study\"? Each still confirms its vault actions.", &d.control.key.fingerprint()[..8]));
+        daemon
+            .send(
+                FrameType::Response,
+                0,
+                0,
+                corr,
+                json!({"op":"operator.confirm", "outcome":"confirmed"}),
+            )
+            .await;
+        let reply = daemon.batch_reply().await;
+        assert_eq!(
+            rig.hub
+                .batches
+                .get(reply.batch_id)
+                .unwrap()
+                .subscribe()
+                .borrow()
+                .state,
+            b::BatchState::Offered
+        );
+        daemon.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn remote_pair_batch_full_review_names_frozen_targets_and_approval_offers() {
+        let rig = Rig::new();
+        let d = d_peer(&rig, &rig.device, true).await;
+        let mut targets = Vec::from(long_targets(&rig).await);
+        for name in [
+            "Laptop",
+            "laptop",
+            "Quoted \"office\"",
+            "Unsafe\u{202e}name",
+            " Study ",
+        ] {
+            targets.push(t_peer(&rig, &DeviceKeypair::generate().unwrap(), name).await);
+        }
+        targets.sort_by_key(|t| *t.control.key.as_bytes());
+        let mut watch = peer(&rig, &d)
+            .watch(&request(OFFER_WATCH, json!({})))
+            .await
+            .unwrap();
+        let mut daemon = Daemon::open(&rig, &d, &["operator.confirm", REVIEW, READY]).await;
+        daemon.ready(false, true).await;
+        let (corr, confirm) = daemon.confirm().await;
+        let d_key = d.control.key.fingerprint();
+        let d_short = &d_key[..8];
+        let title = format!("Give phone \"Example phone\" (key {d_short}) standard access to 7 computers? Each still confirms its vault actions.");
+        assert_eq!(confirm.summary, title);
+        assert_eq!(confirm.kind, None);
+        assert_eq!(confirm.operation, None);
+        let entries: Vec<_> = targets
+            .iter()
+            .map(|t| {
+                let fp = t.control.key.fingerprint();
+                let short = &fp[..8];
+                let label = match t.control.name.as_str() {
+                    "Quoted \"office\"" | "Unsafe\u{202e}name" => short,
+                    other => other.trim(),
+                };
+                json!({"label":label,"detail":format!("Key {short}")})
+            })
+            .collect();
+        assert_eq!(
+            confirm.review.unwrap(),
+            json!({
+                "format":"operator-review/v1", "title":title, "sections":[
+                    {"heading":"Device","entries":[
+                        {"label":"Name","detail":"Example phone"},
+                        {"label":"System","detail":"iOS"},
+                        {"label":"Key","detail":d_short}
+                    ]},
+                    {"heading":"Computers","entries":entries}
+                ]
+            })
+        );
+        assert!(timeout(Duration::from_millis(40), watch.next())
+            .await
+            .is_err());
+        let mut late = t_peer(&rig, &DeviceKeypair::generate().unwrap(), "Late arrival").await;
+        daemon
+            .send(
+                FrameType::Response,
+                0,
+                0,
+                corr,
+                json!({
+                    "op":"operator.confirm", "outcome":"confirmed", "answered_on":"paired_device",
+                    "request_id":"a".repeat(32), "review_digest":"b".repeat(64),
+                    "device": d_key,
+                }),
+            )
+            .await;
+        let reply = daemon.batch_reply().await;
+        let offer = offer_watch(&mut *watch).await;
+        assert_eq!(offer.state, b::BatchState::Offered);
+        assert_eq!(offer.batch_id, reply.batch_id);
+        assert_eq!(
+            reply
+                .targets
+                .iter()
+                .map(|t| t.target_key)
+                .collect::<Vec<_>>(),
+            targets.iter().map(key).collect::<Vec<_>>()
+        );
+        no_frame(&mut late).await;
+        daemon.disconnect().await;
+        rig.shutdown.cancel();
+        assert!(rig.hub.drain(WAIT).await);
+    }
+
+    #[tokio::test]
+    async fn remote_pair_batch_review_unavailable_before_request_refuses_open() {
+        for supported in [false, true] {
+            let rig = Rig::new();
+            let d = d_peer(&rig, &rig.device, true).await;
+            let mut targets = long_targets(&rig).await;
+            let mut daemon = Daemon::open(
+                &rig,
+                &d,
+                if supported {
+                    &["operator.confirm", REVIEW, READY]
+                } else {
+                    &["operator.confirm", READY]
+                },
+            )
+            .await;
+            if supported {
+                daemon.ready(false, false).await;
+            }
+            let refusal = daemon.next().await;
+            assert_eq!(
+                (
+                    refusal.header.ty,
+                    refusal.header.channel,
+                    refusal.header.corr
+                ),
+                (FrameType::Error, ROUTE, OPEN_CORR)
+            );
+            let body: subc_protocol::ErrorBody = serde_json::from_slice(&refusal.body).unwrap();
+            assert_eq!(body.code, "fed_prompt_too_long");
+            assert_eq!(body.message, remote_pairing_batch::PROMPT_TOO_LONG_MESSAGE);
+            for target in &mut targets {
+                no_frame(target).await;
+            }
+            daemon.disconnect().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_pair_batch_review_refusal_or_unbound_response_declines() {
+        for (ty, response) in [
+            (
+                FrameType::Error,
+                json!({"code":"operator_declined", "message":"declined", "detail":{"reason":"person"}}),
+            ),
+            (
+                FrameType::Error,
+                json!({"code":"operator_declined", "message":"declined", "detail":{"reason":"backoff", "retry_after_ms":1000}}),
+            ),
+            (
+                FrameType::Error,
+                json!({"code":"operator_presence_unavailable", "message":"unavailable", "detail":{"reason":"timeout"}}),
+            ),
+            (
+                FrameType::Error,
+                json!({"code":"operator_presence_unavailable", "message":"unavailable", "detail":{"reason":"review_unsupported"}}),
+            ),
+            (
+                FrameType::Response,
+                json!({"op":"operator.confirm", "outcome":"confirmed", "request_id":"a".repeat(32)}),
+            ),
+        ] {
+            let rig = Rig::new();
+            let d = d_peer(&rig, &rig.device, true).await;
+            let mut targets = long_targets(&rig).await;
+            let mut watch = peer(&rig, &d)
+                .watch(&request(OFFER_WATCH, json!({})))
+                .await
+                .unwrap();
+            let mut daemon = Daemon::open(&rig, &d, &["operator.confirm", REVIEW, READY]).await;
+            daemon.ready(true, false).await;
+            let (corr, confirm) = daemon.confirm().await;
+            assert!(confirm.review.is_some());
+            daemon.send(ty, 0, 0, corr, response).await;
+            let reply = daemon.batch_reply().await;
+            assert_declined(&rig, &reply);
+            assert!(timeout(Duration::from_millis(40), watch.next())
+                .await
+                .is_err());
+            for target in &mut targets {
+                no_frame(target).await;
+            }
+            daemon.disconnect().await;
+            rig.shutdown.cancel();
+            assert!(rig.hub.drain(WAIT).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_pair_batch_review_lost_daemon_declines() {
+        let rig = Rig::new();
+        let d = d_peer(&rig, &rig.device, true).await;
+        let mut targets = long_targets(&rig).await;
+        let mut daemon = Daemon::open(&rig, &d, &["operator.confirm", REVIEW, READY]).await;
+        daemon.ready(true, false).await;
+        assert!(daemon.confirm().await.1.review.is_some());
+        let Daemon {
+            stream,
+            module,
+            mut completed,
+        } = daemon;
+        drop(stream);
+        let reply = timeout(WAIT, completed.recv()).await.unwrap().unwrap();
+        assert_declined(&rig, &reply);
+        for target in &mut targets {
+            no_frame(target).await;
+        }
+        timeout(WAIT, module).await.unwrap().unwrap().unwrap();
+        rig.shutdown.cancel();
+        assert!(rig.hub.drain(WAIT).await);
+    }
+
+    #[tokio::test]
+    async fn remote_pair_batch_review_withdrawn_when_calling_route_ends() {
+        let rig = Rig::new();
+        let d = d_peer(&rig, &rig.device, true).await;
+        let mut targets = long_targets(&rig).await;
+        let mut daemon = Daemon::open(&rig, &d, &["operator.confirm", REVIEW, READY]).await;
+        daemon.ready(true, false).await;
+        let (corr, confirm) = daemon.confirm().await;
+        assert!(confirm.review.is_some());
+        daemon
+            .send(FrameType::Goodbye, ROUTE, EPOCH, 0, serde_json::Value::Null)
+            .await;
+        let cancel = daemon.next().await;
+        assert_eq!(
+            (
+                cancel.header.ty,
+                cancel.header.channel,
+                cancel.header.epoch,
+                cancel.header.corr
+            ),
+            (FrameType::Cancel, 0, 0, corr)
+        );
+        let reply = timeout(WAIT, daemon.completed.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_declined(&rig, &reply);
+        for target in &mut targets {
+            no_frame(target).await;
+        }
+        daemon.disconnect().await;
+        rig.shutdown.cancel();
+        assert!(rig.hub.drain(WAIT).await);
+    }
 }
 
 /// The daemon refuses an operator prompt over 200 Unicode scalars. Ordinary
@@ -1348,6 +1889,7 @@ async fn remote_pair_batch_open_reports_app_only() {
         params(&d),
         true,
         |_| async { Err(OperatorConfirmError::PresenceAppOnly) },
+        None,
         std::future::pending(),
     )
     .await;
@@ -1372,6 +1914,7 @@ async fn remote_pair_batch_open_reports_app_only() {
         params(&d),
         true,
         |_| async { Err(OperatorConfirmError::Declined) },
+        None,
         std::future::pending(),
     )
     .await;

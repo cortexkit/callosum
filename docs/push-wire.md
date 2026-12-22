@@ -2590,8 +2590,18 @@ not admit a caller as D.
    A target's name is followed by `(key <8 hex>)` only if another target has the
    same name, ignoring case. A name that isn't display-safe or contains a quote
    is replaced by the first 8 hex digits of its key. The text is for people and
-   can change; `test-vectors/remote-pairing-batch-v1` shows an earlier one.
-  The reply follows the system prompt's answer, including a decline. It has
+    can change; `test-vectors/remote-pairing-batch-v1` shows an earlier one.
+    If the summary exceeds 200 Unicode scalars, C requires a full review
+    (`operator.confirm.review/v1`) instead of a system prompt or typed approval.
+    Before asking, C checks that Alfonso can show a review on this computer or
+    a paired device. The review title and summary are identical:
+    `Give <phone|desktop app> "<D name>" (key <8 hex>) standard access to <N> computers? Each still confirms its vault actions.`
+    The **Device** section gives D's name, system and short key. The **Computers**
+    section lists every frozen target in order, applying the same rules for unsafe
+    or quoted names as the prompt, with a short key beside every name.
+    Once requested, a review refusal, expiry or lost reply ends the batch as
+    declined. If the batch or the calling route ends first, C withdraws the review.
+    The reply follows the prompt or review answer, including a decline. It has
   `{batch_id, device, targets}`; `device` is `{fingerprint, name, class}`
    and each frozen target is `{target_key, name, short_fp}`. The stamped
    shape's reply additionally has `request_id` (echoed), `capability` and
@@ -2599,7 +2609,7 @@ not admit a caller as D.
    The confirming computer holds at most 32 batches in total, counting live
    batches and ended batches still retained for watches. At capacity, a new
    batch is refused with `fed_pairing_busy` before prompting; no batch is evicted.
-   A batch whose local prompt was declined is observable on the local watch
+    A batch whose prompt or review was declined is observable on the local watch
    but not offered to D. After an offer, D can exclude a target with reason
    `declined`; if D accepts no targets, both watches end with outcome `declined`.
 - `callosum.remote_pairing_batch_watch` takes `{batch_id}` and streams C's
@@ -2627,7 +2637,7 @@ with `fed_pairing_not_found`. Open additionally refuses with exactly these codes
 | `fed_operator_typed_confirmation_required` | This platform needs the direct caller to obtain typed approval. |
 | `fed_operator_app_only` | The Locked safety level allows approval only from the Alfonso app (`This computer's safety level allows this change only from the Alfonso app.`); the batch ends declined. |
 | `fed_operator_confirmation_stale` | The typed confirmation expired, was already used, or no longer matches the frozen selection. |
-| `fed_prompt_too_long` | The text that names every target exceeds the daemon's 200 Unicode scalar prompt limit; ordinary names leave room for about five. No prompt or offer was sent. |
+| `fed_prompt_too_long` | The text naming every target exceeds the 200 Unicode scalar prompt limit, and the daemon does not support full review or reports no viewer ready. No prompt or offer was sent. Open Alfonso on this computer or a paired device and try again, or pair one at a time. |
 
 ## Local target discovery: `callosum.push_targets_read`
 

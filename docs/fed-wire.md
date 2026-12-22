@@ -590,12 +590,13 @@ already holds when accepting.
 Bind each child to the batch, D's key and class, T's key and pairing generation,
 and the exact C↔T session. C uses one arbiter for single and batch attempts:
 at most one open attempt (single or batch) for D, and at most three batch
-prompts per D per hour.
+confirmation requests per D per hour, including full reviews.
 
 Before offering the batch or sending anything to a T, C MUST obtain one
-system-prompt approval or, in case (b) on a platform without a system prompt,
-the typed confirmation specified in push-wire's **Local batch management on C**.
-Build the prompt from C's own records, not caller
+system-prompt approval, one full review approval, or, for a list that fits the
+prompt in case (b) on a platform without a system prompt, the typed confirmation
+specified in push-wire's **Local batch management on C**.
+Build the confirmation from C's own records, not caller
 text. Name D with its short fingerprint and every T by name, adding a T's short
 fingerprint if two targets have the same name. Say that each T gives its
 standard access for D's class and that vault actions wait for confirmation on
@@ -604,9 +605,15 @@ unavailable, cancelled, lost or timed-out prompt outside that typed-confirmation
 flow declines the batch without
 opening any child. Approval covers only the named list or a subset, never
 additions or substitutions.
-If the complete summary exceeds the daemon's 200 Unicode scalar limit, C
-refuses `batch_open` with `fed_prompt_too_long` without prompting, offering a
-batch, or opening any child. C does not truncate or split the summary.
+If the complete summary exceeds the daemon's 200 Unicode scalar limit, C MUST
+use the daemon's full review in Alfonso, naming every T in order and showing
+each T's short fingerprint. If the daemon does not support reviews or reports
+no available viewer on C or a paired device, C refuses `batch_open` with
+`fed_prompt_too_long` without prompting, offering a batch, or opening any child.
+C does not truncate or split the list or use typed confirmation in this case.
+Once requested, only a confirmed review approves the batch; a refusal (including
+a viewer becoming unavailable), expiry or lost reply declines it. If the batch
+or calling route ends before an answer, C withdraws the pending review.
 
 After approval, C offers the frozen list. In (a), the app MUST accept only the
 batch tied to the fresh one-use `request_id` from the user's press; `batch_open`

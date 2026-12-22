@@ -5,6 +5,7 @@ use crate::roster::{DeviceClass, LocalTrust, Provenance};
 use b::TargetState;
 use fed_core::remote_pair_batch::{self as b, *};
 use std::{collections::HashSet, sync::atomic::Ordering};
+use subc_protocol::operator_review::{OperatorReview, OperatorReviewEntry, OperatorReviewSection};
 use tokio::sync::{watch, Mutex as AsyncMutex};
 
 #[path = "batch_ceremony.rs"]
@@ -65,44 +66,84 @@ pub(crate) struct Selection {
     targets: Vec<Control>,
     owner: Owner,
     app: Option<(RequestId, Key)>,
+    system: &'static str,
 }
 
 impl Selection {
+    fn confirmation_targets(&self) -> impl Iterator<Item = (String, String)> + '_ {
+        self.targets.iter().map(|t| {
+            let key = t.key.fingerprint();
+            (prompt_name(&t.name, t.key), key[..8].to_owned())
+        })
+    }
+
+    fn confirmation_device(&self) -> (&'static str, String, String) {
+        let kind = match self.class {
+            wire::Class::Phone => "phone",
+            wire::Class::App => "desktop app",
+        };
+        let name = prompt_name(&self.device.name, self.key);
+        (kind, name, self.key.fingerprint()[..8].to_owned())
+    }
+
     /// The confirmation text. It names every computer, in few words, because
     /// a system prompt can't show a long list whole.
     pub(crate) fn summary(&self) -> String {
-        let names: Vec<_> = self
-            .targets
+        let targets: Vec<_> = self.confirmation_targets().collect();
+        let listed: Vec<_> = targets
             .iter()
-            .map(|t| prompt_name(&t.name, t.key))
-            .collect();
-        let listed: Vec<_> = self
-            .targets
-            .iter()
-            .zip(&names)
-            .map(|(t, name)| {
-                let same = |other: &&String| other.to_lowercase() == name.to_lowercase();
-                if names.iter().filter(same).count() > 1 {
-                    format!("\"{name}\" (key {})", &t.key.fingerprint()[..8])
+            .map(|(name, key)| {
+                let folded = name.to_lowercase();
+                if targets
+                    .iter()
+                    .filter(|(other, _)| other.to_lowercase() == folded)
+                    .count()
+                    > 1
+                {
+                    format!("\"{name}\" (key {key})")
                 } else {
                     format!("\"{name}\"")
                 }
             })
             .collect();
-        let kind = match self.class {
-            wire::Class::Phone => "phone",
-            wire::Class::App => "desktop app",
-        };
-        let give = format!(
-            "Give {kind} \"{}\" (key {}) standard access to",
-            prompt_name(&self.device.name, self.key),
-            &self.key.fingerprint()[..8]
-        );
+        let (kind, name, key) = self.confirmation_device();
+        let give = format!("Give {kind} \"{name}\" (key {key}) standard access to");
         if listed.is_empty() {
             return format!("{give} no computers? None is available right now.");
         }
         let computers = listed.join(", ");
         format!("{give}: {computers}? Each still confirms its vault actions.")
+    }
+
+    pub(crate) fn review(&self) -> OperatorReview {
+        let (kind, name, key) = self.confirmation_device();
+        let count = self.targets.len();
+        let title = format!("Give {kind} \"{name}\" (key {key}) standard access to {count} computers? Each still confirms its vault actions.");
+        // Review fields, unlike quoted names in the prompt, cannot have padding.
+        let entry = |label: &str, detail: String| OperatorReviewEntry {
+            label: label.to_owned(),
+            detail: Some(detail),
+        };
+        OperatorReview::new(
+            title,
+            vec![
+                OperatorReviewSection {
+                    heading: "Device".into(),
+                    entries: vec![
+                        entry("Name", name.trim().to_owned()),
+                        entry("System", self.system.to_owned()),
+                        entry("Key", key),
+                    ],
+                },
+                OperatorReviewSection {
+                    heading: "Computers".into(),
+                    entries: self
+                        .confirmation_targets()
+                        .map(|(name, key)| entry(name.trim(), format!("Key {key}")))
+                        .collect(),
+                },
+            ],
+        )
     }
 
     pub(crate) fn typed_binding(&self) -> String {
@@ -374,6 +415,17 @@ fn approved(row: &crate::store::PairedDeviceState) -> bool {
         && row.entry.provenance == Provenance::Local(LocalTrust::Verified)
 }
 
+fn system_name(platform: &str) -> &'static str {
+    match platform {
+        "ios" => "iOS",
+        "android" => "Android",
+        "macos" => "macOS",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        _ => "Unknown",
+    }
+}
+
 impl RemotePairHub {
     pub(crate) async fn select_batch(
         &self,
@@ -476,12 +528,17 @@ impl RemotePairHub {
             wire::Class::Phone => b::Class::Phone,
             wire::Class::App => b::Class::App,
         };
+        let system = registry
+            .iter()
+            .find(|row| row.key == key)
+            .map_or("Unknown", |row| system_name(&row.platform));
         Ok(Selection {
             key,
             class,
             owner,
             app,
             targets,
+            system,
             device: Device {
                 fingerprint: fingerprint(key),
                 name,
@@ -704,6 +761,7 @@ pub(super) async fn check_batch_vectors(hub: &Arc<RemotePairHub>, mut control: C
         owner,
         app,
         targets: vec![control.clone()],
+        system: "Unknown",
         device: Device {
             fingerprint: fingerprint(key),
             name: name.into(),

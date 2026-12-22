@@ -12,8 +12,11 @@ use crate::{
 use fed_core::{identity::PublicKey, remote_pair_batch::*};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::sync::Arc;
-use subc_client_rs::{HandlerOutcome, ModuleHandle, OperatorConfirmError, RequestCtx};
-use subc_protocol::Principal;
+use subc_client_rs::{
+    HandlerOutcome, ModuleHandle, OperatorConfirmError, OperatorReviewError, RequestCtx,
+    RouteHandle,
+};
+use subc_protocol::{operator_review::OperatorReview, Principal};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -64,8 +67,9 @@ pub const OPERATIONS: &[(&str, &str, bool)] = &[
 /// body. Linux has no stamping path and Windows doesn't deliver the stamp by
 /// default, so there the case stays unreachable without this switch.
 pub const LOCAL_APP_ENABLED: bool = true;
-// Match the daemon's operator.confirm limit; every offered name must fit.
+// Match the daemon's limit for a summary-only confirmation.
 const MAX_PROMPT_CHARS: usize = 200;
+pub(crate) const PROMPT_TOO_LONG_MESSAGE: &str = "One confirmation can't name all these computers. Open Alfonso on this computer or on a paired device and try again, or pair with them one at a time.";
 const BAD: &str = "fed_bad_request";
 const DENIED: &str = "fed_not_authorized";
 
@@ -161,6 +165,7 @@ pub async fn handle(
                         .confirm_enrollment(&summary, &ctx.route_handle())
                         .await
                 },
+                handle.map(|handle| (handle, ctx.route_handle())),
                 ctx.cancelled(),
             )
             .await
@@ -226,6 +231,7 @@ pub(crate) async fn open<F, Fut>(
     params: BatchOpenParams,
     enabled: bool,
     prompt: F,
+    reviewer: Option<(&ModuleHandle, RouteHandle)>,
     ended: impl std::future::Future<Output = ()>,
 ) -> HandlerOutcome
 where
@@ -263,16 +269,38 @@ where
     {
         return trust_confirmation::stale();
     }
-    if summary.chars().count() > MAX_PROMPT_CHARS {
-        return crate::sharing::error(
-            "fed_prompt_too_long",
-            "one confirmation can't name all these computers; pair with them one at a time",
-        );
-    }
-    let batch = match hub.begin_batch(selection, typed.is_none()) {
+    tokio::pin!(ended);
+    let review = if summary.chars().count() > MAX_PROMPT_CHARS {
+        let too_long = || crate::sharing::error("fed_prompt_too_long", PROMPT_TOO_LONG_MESSAGE);
+        let Some((handle, route)) =
+            reviewer.filter(|(handle, _)| handle.supports_operator_review())
+        else {
+            return too_long();
+        };
+        let ready = tokio::select! { biased;
+            () = &mut ended => return too_long(),
+            ready = handle.operator_review_ready() => ready,
+        };
+        if !ready.is_ok_and(|ready| ready.desktop || ready.paired_devices) {
+            return too_long();
+        }
+        Some((handle, route, selection.review()))
+    } else {
+        None
+    };
+    let batch = match hub.begin_batch(selection, typed.is_none() || review.is_some()) {
         Ok(batch) => batch,
         Err(code) => return error(code),
     };
+    if let Some((handle, route, review)) = review {
+        let approved = tokio::select! { biased;
+            () = &mut ended => false,
+            () = batch.prompt_ended.cancelled() => false,
+            approved = confirm_review(handle, &route, review) => approved,
+        };
+        hub.answer_batch(&batch, approved).await;
+        return reply(Ok(batch.reply()));
+    }
     let answer = tokio::select! { biased;
         () = ended => Err(OperatorConfirmError::OperationInvalid),
         () = batch.prompt_ended.cancelled() => Err(OperatorConfirmError::OperationInvalid),
@@ -301,6 +329,25 @@ where
     }
     hub.answer_batch(&batch, answer.is_ok()).await;
     reply(Ok(batch.reply()))
+}
+
+async fn confirm_review(
+    handle: &ModuleHandle,
+    route: &RouteHandle,
+    review: OperatorReview,
+) -> bool {
+    // Keep the daemon's enrollment route policy by not declaring a manifest operation.
+    match handle.confirm_operator_review(review, route, None).await {
+        Ok(_) => true,
+        Err(OperatorReviewError::Refused { code, .. }) => {
+            tracing::debug!(code, "batch operator review refused");
+            false
+        }
+        Err(_) => {
+            tracing::debug!("batch operator review did not return a confirmation");
+            false
+        }
+    }
 }
 
 fn offer_caller(
