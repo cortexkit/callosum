@@ -42,6 +42,9 @@ mod lifecycle {
     include!("lifecycle_tests.rs");
 }
 
+#[path = "check_tests.rs"]
+mod check;
+
 #[path = "account_deletion_capabilities_tests.rs"]
 mod account_deletion_capabilities;
 
@@ -677,13 +680,12 @@ async fn leaf_dial_revoked_between_relay_request_and_grant_does_not_redeem() {
     let (relay, mut requests) = relay_control_channel();
     let client = cloud.client(&mirror, &stop);
     let coordinator = ClientCoordinator::new(Arc::clone(&store));
-    let config = LeafDialConfig {
-        identity: Arc::new(cloud.identity.clone()),
-        peer: cloud.peer.public(),
-        device_name: "leaf".into(),
-        direct: vec![],
-        relay: Some((relay, Arc::new(cloud.identity.clone()))),
-    };
+    let mut config = LeafDialConfig::new(
+        Arc::new(cloud.identity.clone()),
+        "leaf".into(),
+        cloud.peer.public(),
+    );
+    config.relay = Some((relay, Arc::new(cloud.identity.clone())));
     let (ready, start_dial) = tokio::sync::oneshot::channel();
     let server = async {
         let mut ws = cloud.accept_hello().await;

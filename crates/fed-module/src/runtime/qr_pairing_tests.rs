@@ -448,6 +448,18 @@ async fn foreign_then_legitimate_preserves_window() {
         RdvPairingConfirmationOutcome::Granted
     );
     phone.result(&fed_core::pairing::granted_frame()).await;
+    // The recorded phone key sorts above the recorded computer key.
+    assert!(fixture.phone > fixture.local.public());
+    let higher_key = format!("QR pairing window {id}: the key of the paired device ");
+    assert_eq!(
+        crate::rdv_control::test_records_since(log_mark)
+            .iter()
+            .filter(|record| record.level == tracing::Level::WARN
+                && record.message.starts_with(&higher_key))
+            .count(),
+        1,
+        "a phone whose key can't open a relay is named once"
+    );
     assert!(crate::rdv_control::test_records_since(log_mark)
         .iter()
         .all(|record| !record.message.contains(&phone.words)));

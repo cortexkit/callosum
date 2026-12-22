@@ -30,13 +30,9 @@ pub(super) fn ordered_keys() -> (DeviceKeypair, DeviceKeypair) {
 }
 
 fn config(leaf: &DeviceKeypair, peer: &DeviceKeypair, direct: Vec<String>) -> LeafDialConfig {
-    LeafDialConfig {
-        identity: Arc::new(leaf.clone()),
-        device_name: "leaf".into(),
-        peer: peer.public(),
-        direct,
-        relay: None,
-    }
+    let mut config = LeafDialConfig::new(Arc::new(leaf.clone()), "leaf".into(), peer.public());
+    config.direct = direct;
+    config
 }
 
 #[tokio::test]

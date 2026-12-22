@@ -1,6 +1,13 @@
-//! Wall-clock timestamps shared by persistence and management callers.
+//! Wall-clock timestamps shared by persistence and management callers, and the
+//! clock that keeps running while the device sleeps.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tokio::time::Instant;
 
 /// Coalesce logs during a persistent failure without changing the retry clock.
@@ -30,6 +37,72 @@ impl FailureLogThrottle {
     pub fn recovered(&mut self) -> Option<u64> {
         self.last_reported.take()?;
         Some(std::mem::take(&mut self.unreported))
+    }
+}
+
+/// A monotonic clock that goes on while the device sleeps.
+///
+/// The standard library's `Instant`, and Tokio's with it, stands still while
+/// an Android phone, an iPhone or a Mac sleeps. Time measured with it can't
+/// tell that a connection has been silent for hours.
+pub trait SleepClock: Send + Sync {
+    /// Time since a fixed point in the past, the same point for every call.
+    fn now(&self) -> Duration;
+}
+
+/// The operating system's sleep-counting clock.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemSleepClock;
+
+impl SleepClock for SystemSleepClock {
+    fn now(&self) -> Duration {
+        #[cfg(unix)]
+        {
+            // On Apple systems and the other Unixes `CLOCK_MONOTONIC` counts
+            // sleep. On Linux and Android only `CLOCK_BOOTTIME` does.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            const CLOCK: rustix::time::ClockId = rustix::time::ClockId::Boottime;
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            const CLOCK: rustix::time::ClockId = rustix::time::ClockId::Monotonic;
+            let now = rustix::time::clock_gettime(CLOCK);
+            Duration::new(
+                u64::try_from(now.tv_sec).unwrap_or(0),
+                u32::try_from(now.tv_nsec).unwrap_or(0),
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            // On Windows `Instant` counts sleep.
+            static START: std::sync::LazyLock<std::time::Instant> =
+                std::sync::LazyLock::new(std::time::Instant::now);
+            START.elapsed()
+        }
+    }
+}
+
+/// When a peer was last heard, on a clock that counts sleep.
+pub struct LastHeard {
+    clock: Arc<dyn SleepClock>,
+    at_ms: AtomicU64,
+}
+
+impl LastHeard {
+    /// Start measuring, with the peer heard just now.
+    pub fn new(clock: Arc<dyn SleepClock>) -> Self {
+        let at_ms = AtomicU64::new(milliseconds(clock.now()));
+        Self { clock, at_ms }
+    }
+
+    /// Record that the peer was heard just now.
+    pub fn touch(&self) {
+        self.at_ms
+            .store(milliseconds(self.clock.now()), Ordering::Relaxed);
+    }
+
+    /// Time since the peer was last heard, sleep included.
+    pub fn age(&self) -> Duration {
+        let now = milliseconds(self.clock.now());
+        Duration::from_millis(now.saturating_sub(self.at_ms.load(Ordering::Relaxed)))
     }
 }
 
@@ -103,6 +176,33 @@ mod tests {
         assert_eq!(throttle.recovered(), Some(1));
         assert_eq!(throttle.recovered(), None);
         assert_eq!(throttle.failed(at(611)), Some(0));
+    }
+
+    #[test]
+    fn last_heard_measures_age_on_the_sleep_counting_clock() {
+        struct Hand(AtomicU64);
+        impl SleepClock for Hand {
+            fn now(&self) -> Duration {
+                Duration::from_secs(self.0.load(Ordering::Relaxed))
+            }
+        }
+        let clock = Arc::new(Hand(AtomicU64::new(50)));
+        let heard = LastHeard::new(clock.clone());
+        assert_eq!(heard.age(), Duration::ZERO);
+        clock.0.store(3_650, Ordering::Relaxed);
+        assert_eq!(heard.age(), Duration::from_secs(3_600));
+        heard.touch();
+        assert_eq!(heard.age(), Duration::ZERO);
+    }
+
+    #[test]
+    fn the_system_sleep_clock_moves_forward() {
+        let first = SystemSleepClock.now();
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_millis(5) {
+            std::hint::spin_loop();
+        }
+        assert!(SystemSleepClock.now() >= first + Duration::from_millis(4));
     }
 
     #[test]

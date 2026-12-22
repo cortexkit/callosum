@@ -5,7 +5,7 @@ use crate::{
 };
 use fed_core::rdv::lower_pubkey_initiates;
 use fed_core::rdv::message::{CandidateKind, MAX_REGISTRY_CAPABILITIES};
-use fed_core::time::now_ms as unix_now_ms;
+use fed_core::time::{now_ms as unix_now_ms, LastHeard, SleepClock, SystemSleepClock};
 
 /// One consistent snapshot of the bearer and its account signing pin.
 pub struct ControlCredential {
@@ -333,6 +333,7 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                         tokio::select! {
                             () = enrollment_changed(enrollment_changes.as_mut()) => continue,
                             () = sleep(PENDING_APPROVAL_POLL_INTERVAL) => continue,
+                            () = relay_requests.check.dial_requested() => continue,
                             () = self.shutdown.cancelled() => return None,
                         }
                     }
@@ -448,6 +449,9 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                 backoff = (backoff * 2).min(CONTROL_BACKOFF_CAP);
                 tokio::select! {
                     () = sleep(wait) => {},
+                    () = relay_requests.check.dial_requested() => {
+                        backoff = CONTROL_BACKOFF_INITIAL;
+                    },
                     () = self.shutdown.cancelled() => return None,
                 }
             }
@@ -692,6 +696,10 @@ pub fn negotiated_rdv_subprotocol(
 pub struct ControlSocketLiveness {
     last_ping_at: Instant,
     last_pong_at: Instant,
+    last_answer: LastHeard,
+    /// The ping of a check an app asked for: its payload, which only the pong
+    /// to this ping carries, and when the answer is late.
+    check: Option<([u8; 16], Instant)>,
 }
 
 impl Default for ControlSocketLiveness {
@@ -702,15 +710,34 @@ impl Default for ControlSocketLiveness {
 
 impl ControlSocketLiveness {
     pub fn new() -> Self {
+        Self::with_clock(Arc::new(SystemSleepClock))
+    }
+
+    fn with_clock(clock: Arc<dyn SleepClock>) -> Self {
         let now = Instant::now();
         Self {
             last_ping_at: now,
             last_pong_at: now,
+            last_answer: LastHeard::new(clock),
+            check: None,
         }
     }
 
-    fn record_pong(&mut self) {
+    fn record_pong(&mut self, payload: &[u8]) {
         self.last_pong_at = Instant::now();
+        // An older pong may have waited in the socket while the device slept.
+        self.check.take_if(|(asked, _)| asked.as_slice() == payload);
+    }
+
+    /// The ping that starts a check, or an error if the connection has been
+    /// silent for too long to bother.
+    fn start_check(&mut self) -> Result<Message, ControlError> {
+        if self.last_answer.age() > ANSWER_STALENESS {
+            return Err(ControlError::ControlPongStale);
+        }
+        let payload = rand::random::<[u8; 16]>();
+        self.check = Some((payload, Instant::now() + CHECK_WAIT));
+        Ok(Message::Ping(payload.to_vec().into()))
     }
 
     // Returns whether this scheduler tick must send a Ping. A Pong only updates
@@ -851,6 +878,7 @@ where
     E: fmt::Display,
 {
     *progress.healthy_since = None;
+    let gate = Arc::clone(&relay_requests.check);
     let result = async {
         if progress.needs_credential_refresh() && progress.refresh_credential(client, credential, claims).await? {
             return Ok(());
@@ -909,7 +937,8 @@ where
         // The first probe is due after the full ping interval, not immediately
         // after authentication.
         heartbeat_tick.tick().await;
-        let mut liveness = ControlSocketLiveness::new();
+        let mut liveness = ControlSocketLiveness::with_clock(Arc::clone(&gate.clock));
+        gate.connected();
         let mut candidate_retry = tokio::time::interval(Duration::from_secs(1));
         candidate_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // The advertiser closes its channel only by dying. Reconnecting cannot
@@ -918,6 +947,7 @@ where
         // last advertisement it received.
         let serving = candidate_updates.is_some();
         let mut candidate_producer_open = serving;
+        let mut checking = false;
         loop {
             // The cursor is seeded by the first signed snapshot. Only start
             // healthy time once its handler has completed successfully.
@@ -931,9 +961,24 @@ where
             if progress.needs_credential_refresh() && progress.refresh_credential(client, credential, claims).await? {
                 return Ok(());
             }
+            if checking && liveness.check.is_none() {
+                checking = false;
+                gate.kept();
+            }
+            let check_deadline = liveness.check.map(|(_, deadline)| deadline);
             let relay_deadline = pending_relay.by_seq.values().map(|(_, _, deadline)| *deadline).min();
             tokio::select! {
                 () = client.shutdown.cancelled() => return Ok(()),
+                () = gate.wanted(), if !checking => {
+                    checking = true;
+                    let ping = liveness.start_check()?;
+                    tokio::time::timeout(CHECK_WAIT, write_control_message(ws, ping))
+                        .await
+                        .map_err(|_| ControlError::ControlPongStale)??;
+                }
+                () = sleep_until(check_deadline.unwrap_or_else(Instant::now)), if check_deadline.is_some() => {
+                    return Err(ControlError::ControlPongStale);
+                }
                 () = sleep_until(barrier_deadline), if state.server_cursor.expected_next.is_none() => {
                     return Err(ControlError::Protocol("registry snapshot timeout".into()));
                 }
@@ -1067,6 +1112,7 @@ where
     // Once the authenticated loop has ended, the socket cannot carry authority
     // updates. Clear Connected before the caller enters reconnect backoff.
     client.host.status(ControlStatus::Unreachable);
+    gate.disconnected();
     result
 }
 
@@ -1087,6 +1133,7 @@ where
         return Ok(false);
     };
     let message = message.map_err(|e| ControlError::Protocol(format!("websocket read: {e}")))?;
+    liveness.last_answer.touch();
     if let Message::Close(Some(frame)) = &message {
         if frame.code == CloseCode::from(4008) {
             tracing::warn!(target: "rdv-control",
@@ -1114,8 +1161,8 @@ where
     }
     let bytes = match message {
         Message::Ping(_) => return Ok(true),
-        Message::Pong(_) => {
-            liveness.record_pong();
+        Message::Pong(payload) => {
+            liveness.record_pong(&payload);
             return Ok(true);
         }
         message => message_bytes(message)?,

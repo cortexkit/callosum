@@ -2,6 +2,7 @@
 
 use std::{future::Future, io, sync::Arc, time::Duration};
 
+use async_trait::async_trait;
 use fed_core::{
     frame::HelloAnnouncement,
     identity::{IdentityProvider, PublicKey},
@@ -75,13 +76,60 @@ pub async fn connect_direct_candidate(
     admitted: impl Future<Output = bool>,
 ) -> Result<(TcpStream, NoiseSession), DialError> {
     let mut stream = connect_direct_socket(address, admitted).await?;
-    let noise = timeout(
-        DIRECT_CANDIDATE_BUDGET,
-        initiate(&mut stream, identity, peer),
-    )
-    .await
-    .map_err(|_| DialError::DirectTimeout)?
-    .map_err(DialError::Noise)?;
+    let noise = authenticate_direct(&mut stream, identity, peer).await?;
+    Ok((stream, noise))
+}
+
+async fn authenticate_direct<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    identity: Arc<dyn IdentityProvider>,
+    peer: PublicKey,
+) -> Result<NoiseSession, DialError> {
+    timeout(DIRECT_CANDIDATE_BUDGET, initiate(stream, identity, peer))
+        .await
+        .map_err(|_| DialError::DirectTimeout)?
+        .map_err(DialError::Noise)
+}
+
+/// A byte stream to a direct address.
+pub(crate) trait DirectIo: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> DirectIo for T {}
+pub(crate) type DirectStream = Box<dyn DirectIo>;
+
+/// How a leaf link reaches a direct address. Tests replace TCP with streams in
+/// memory, because a paused clock runs ahead of real sockets.
+#[async_trait]
+pub(crate) trait DirectConnector: Send + Sync {
+    async fn connect(&self, address: &str) -> io::Result<DirectStream>;
+}
+
+pub(crate) struct TcpConnector;
+
+#[async_trait]
+impl DirectConnector for TcpConnector {
+    async fn connect(&self, address: &str) -> io::Result<DirectStream> {
+        let stream = TcpStream::connect(address).await?;
+        let _ = stream.set_nodelay(true);
+        Ok(Box::new(stream))
+    }
+}
+
+/// [`connect_direct_candidate`] for a leaf link, over its own connector.
+pub(crate) async fn connect_leaf_candidate(
+    connector: &dyn DirectConnector,
+    identity: Arc<dyn IdentityProvider>,
+    peer: PublicKey,
+    address: &str,
+    admitted: impl Future<Output = bool>,
+) -> Result<(DirectStream, NoiseSession), DialError> {
+    if !admitted.await {
+        return Err(DialError::NotAdmitted);
+    }
+    let mut stream = timeout(DIRECT_CANDIDATE_BUDGET, connector.connect(address))
+        .await
+        .map_err(|_| DialError::DirectTimeout)?
+        .map_err(DialError::Connect)?;
+    let noise = authenticate_direct(&mut stream, identity, peer).await?;
     Ok((stream, noise))
 }
 
@@ -108,10 +156,36 @@ pub async fn request_admitted_relay_grant<F: Future<Output = bool>>(
     peer: PublicKey,
     admitted: impl Fn() -> F,
 ) -> Result<RelayGrantTicket, DialError> {
+    admitted_relay_grant(control.request_grant(peer), admitted).await
+}
+
+/// [`request_admitted_relay_grant`] for a leaf link. A request that was on its
+/// way when the account connection broke is made again on the next connection,
+/// within the same time limit.
+pub(crate) async fn request_leaf_relay_grant<F: Future<Output = bool>>(
+    control: &RelayControlHandle,
+    peer: PublicKey,
+    admitted: impl Fn() -> F,
+) -> Result<RelayGrantTicket, DialError> {
+    let grant = async {
+        loop {
+            match control.request_grant(peer).await {
+                Err(RelayControlError::Disconnected) => {}
+                result => return result,
+            }
+        }
+    };
+    admitted_relay_grant(grant, admitted).await
+}
+
+async fn admitted_relay_grant<F: Future<Output = bool>>(
+    grant: impl Future<Output = Result<RelayGrantTicket, RelayControlError>>,
+    admitted: impl Fn() -> F,
+) -> Result<RelayGrantTicket, DialError> {
     if !admitted().await {
         return Err(DialError::NotAdmitted);
     }
-    let ticket = timeout(RELAY_GRANT_BUDGET, control.request_grant(peer))
+    let ticket = timeout(RELAY_GRANT_BUDGET, grant)
         .await
         .map_err(|_| DialError::Grant(RelayControlError::GrantWaitExpired))?
         .map_err(DialError::Grant)?;

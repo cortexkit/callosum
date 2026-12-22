@@ -36,8 +36,12 @@ use tokio::{
     time::timeout,
 };
 
+#[path = "dial/check_now.rs"]
+mod check_now;
 #[path = "dial/ordinary.rs"]
 mod dial_ordinary;
+#[path = "dial/racing.rs"]
+mod racing;
 #[path = "remote_pairing/device.rs"]
 mod remote_pairing_device;
 #[path = "control/scripted_cloud.rs"]
@@ -2370,6 +2374,13 @@ async fn leaf_transport_with_keys(
     )
 }
 
+fn leaf_hello() -> crate::leaf_session::LeafHello {
+    crate::leaf_session::LeafHello {
+        device_name: "leaf".into(),
+        max_body_bytes: fed_core::profile::DEFAULT_MAX_BODY_BYTES,
+    }
+}
+
 fn serving_hello() -> HelloParams {
     let mut hello = hello("server", PEER_INCARNATION, EPOCH, true);
     hello
@@ -2427,7 +2438,7 @@ impl LeafPeer {
         let opened = tokio::spawn(async move {
             if let Some(rekey) = rekey {
                 client
-                    .open_leaf(local, leaf_noise, "leaf".into(), None, None, |driver| {
+                    .open_leaf(local, leaf_noise, leaf_hello(), None, None, |driver| {
                         let _ = rekey.send(driver.rekey_trigger());
                     })
                     .await

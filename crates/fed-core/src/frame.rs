@@ -208,6 +208,12 @@ pub enum FedHeader {
     Keepalive {
         confirmed_watermark: Option<EffectRef>,
         confirmed_effects: Option<Vec<ConfirmedRange>>,
+        /// Asks the receiver to send this value back in `echoed` (fed-wire
+        /// §9, requires `echo-v1`). A malformed value reads as absent.
+        echo: Option<String>,
+        /// Answers the `echo` request that carried this value. A malformed
+        /// value reads as absent.
+        echoed: Option<String>,
     },
     Catalog {
         generation: u64,
@@ -756,6 +762,11 @@ pub fn parse_decimal_version(value: &Value) -> Option<u64> {
     let parsed: u64 = text.parse().ok()?;
     i64::try_from(parsed).ok()?;
     Some(parsed)
+}
+
+/// An echo value on the wire (fed-wire §9): exactly 32 lowercase hex characters.
+pub fn valid_echo_value(text: &str) -> bool {
+    valid_machine_id(text)
 }
 
 /// A machine id on the wire: exactly 32 lowercase hex characters.
@@ -1310,6 +1321,8 @@ pub fn parse_header_for_session(bytes: &[u8], share_v2: bool) -> Result<FedHeade
         "keepalive" => FedHeader::Keepalive {
             confirmed_watermark: optional_effect(obj, "confirmed_watermark")?,
             confirmed_effects: optional_confirmed_effects(obj)?,
+            echo: optional_echo(obj, "echo"),
+            echoed: optional_echo(obj, "echoed"),
         },
         "catalog" => FedHeader::Catalog {
             generation: require_safe_int(obj, "generation")?,
@@ -1917,6 +1930,15 @@ fn require_effect(obj: &Obj, field: &'static str) -> Result<EffectRef, HeaderErr
         incarnation: incarnation.to_string(),
         seq,
     })
+}
+
+/// An echo value, or `None` when it is absent or malformed. A malformed one is
+/// ignored like an unknown member instead of ending the session.
+fn optional_echo(obj: &Obj, field: &'static str) -> Option<String> {
+    obj.get(field)
+        .and_then(Value::as_str)
+        .filter(|value| valid_echo_value(value))
+        .map(str::to_owned)
 }
 
 fn optional_effect(obj: &Obj, field: &'static str) -> Result<Option<EffectRef>, HeaderError> {
@@ -2568,6 +2590,8 @@ mod tests {
             FedHeader::Keepalive {
                 confirmed_watermark: None,
                 confirmed_effects: None,
+                echo: None,
+                echoed: None
             }
         );
         assert!(frames[0].body.is_empty());
@@ -2661,6 +2685,8 @@ mod tests {
             FedHeader::Keepalive {
                 confirmed_watermark: None,
                 confirmed_effects: None,
+                echo: None,
+                echoed: None
             }
         );
         assert_eq!(frames[1].header, FedHeader::Catalog { generation: 7 });
@@ -2895,6 +2921,8 @@ mod tests {
                     seq: 9,
                 }),
                 confirmed_effects: None,
+                echo: None,
+                echoed: None
             }
         );
     }
@@ -3152,6 +3180,8 @@ mod tests {
             FedHeader::Keepalive {
                 confirmed_watermark: None,
                 confirmed_effects: None,
+                echo: None,
+                echoed: None
             }
         );
     }

@@ -473,6 +473,11 @@ impl RemotePairHub {
                     window.binding.confirmer_name.as_str()
                 );
                 tracing::info!(target: "runtime", "{title}");
+                crate::qr_pairing::warn_of_higher_key(
+                    "Remote pairing",
+                    window.row.device.key,
+                    config.keypair.public(),
+                );
                 if let Some(notices) = self.notices.get().cloned() {
                     let key = format!("remote-pair:{}", window.row.device.key.fingerprint());
                     if !self.spawn_tracked(async move {

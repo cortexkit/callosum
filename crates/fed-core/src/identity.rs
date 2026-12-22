@@ -20,6 +20,10 @@ use zeroize::Zeroizing;
 /// Bytes in an X25519 public or private key.
 pub const KEY_LEN: usize = 32;
 
+/// How many private keys key generation draws before it gives up. A working
+/// random source fits an app's rule after 256 tries on average.
+const KEYGEN_TRIES: u32 = 100_000;
+
 /// Bytes in an Ed25519 private seed or public key.
 pub const ED25519_KEY_LEN: usize = 32;
 
@@ -418,6 +422,16 @@ pub struct DeviceKeypair {
     cloud_signing: Option<CloudSigningKeypair>,
 }
 
+fn fill_from_os(private: &mut [u8; KEY_LEN]) -> Result<(), IdentityError> {
+    OsRng
+        .try_fill_bytes(private)
+        .map_err(|_| IdentityError::Keygen)
+}
+
+fn x25519_public(private: &[u8; KEY_LEN]) -> PublicKey {
+    PublicKey(MontgomeryPoint::mul_base_clamped(*private).to_bytes())
+}
+
 impl Clone for DeviceKeypair {
     fn clone(&self) -> Self {
         self.clone_keypair()
@@ -436,16 +450,42 @@ impl DeviceKeypair {
         }
     }
 
-    /// Generate a fresh identity for first-start vault provisioning.
+    /// Generate a fresh identity for a computer, for first-start vault
+    /// provisioning. Its public key never starts with byte `0x00`: those keys
+    /// are left to phones and apps, see [`Self::generate_for_app`].
     pub fn generate() -> Result<Self, IdentityError> {
-        let mut private = Zeroizing::new([0; KEY_LEN]);
-        OsRng
-            .try_fill_bytes(private.as_mut())
-            .map_err(|_| IdentityError::Keygen)?;
-        Ok(Self::from_private(
-            private,
-            Some(CloudSigningKeypair::generate()),
-        ))
+        Self::generate_where(fill_from_os, |public| public.0[0] != 0)
+    }
+
+    /// Generate a fresh identity for a phone or an app that only dials.
+    ///
+    /// Only the device with the lower public key may open a relay, and a
+    /// device that only dials can't accept one opened by the computer. So its
+    /// public key starts with byte `0x00`, which sorts it below every key
+    /// [`Self::generate`] makes for a computer (rdv-wire §6.5.2). Keys that
+    /// were made without this rule stay valid.
+    pub fn generate_for_app() -> Result<Self, IdentityError> {
+        Self::generate_where(fill_from_os, |public| public.0[0] == 0)
+    }
+
+    /// Draw private keys until the public half fits. One key in 256 starts
+    /// with a zero byte, so only a broken random source can use up the tries;
+    /// the bound keeps such a source from hanging a start.
+    fn generate_where(
+        mut fill: impl FnMut(&mut [u8; KEY_LEN]) -> Result<(), IdentityError>,
+        fits: impl Fn(&PublicKey) -> bool,
+    ) -> Result<Self, IdentityError> {
+        for _ in 0..KEYGEN_TRIES {
+            let mut private = Zeroizing::new([0; KEY_LEN]);
+            fill(&mut private)?;
+            if fits(&x25519_public(&private)) {
+                return Ok(Self::from_private(
+                    private,
+                    Some(CloudSigningKeypair::generate()),
+                ));
+            }
+        }
+        Err(IdentityError::Keygen)
     }
 
     pub fn public(&self) -> PublicKey {
@@ -521,7 +561,7 @@ impl DeviceKeypair {
         private: Zeroizing<[u8; KEY_LEN]>,
         cloud_signing: Option<CloudSigningKeypair>,
     ) -> Self {
-        let public = PublicKey(MontgomeryPoint::mul_base_clamped(*private).to_bytes());
+        let public = x25519_public(&private);
         Self {
             private,
             public,
@@ -1162,6 +1202,33 @@ mod tests {
             })
             .collect();
         assert!(leaked_by.is_empty(), "private text echoed by {leaked_by:?}");
+    }
+
+    #[test]
+    fn apps_get_low_keys_and_computers_never_do() {
+        for _ in 0..4 {
+            assert_eq!(DeviceKeypair::generate_for_app().unwrap().public().0[0], 0);
+        }
+        // Enough keys that an unfiltered generator would almost surely draw
+        // one starting with a zero byte.
+        for _ in 0..2_000 {
+            assert_ne!(DeviceKeypair::generate().unwrap().public().0[0], 0);
+        }
+    }
+
+    #[test]
+    fn a_stuck_random_source_ends_key_generation() {
+        let mut draws = 0;
+        let result = DeviceKeypair::generate_where(
+            |private| {
+                draws += 1;
+                private.fill(7);
+                Ok(())
+            },
+            |_| false,
+        );
+        assert!(matches!(result, Err(IdentityError::Keygen)));
+        assert_eq!(draws, KEYGEN_TRIES);
     }
 
     #[test]
