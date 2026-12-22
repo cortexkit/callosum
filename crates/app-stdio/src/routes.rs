@@ -140,17 +140,18 @@ impl Routes {
         // allows only one link for each computer.
         self.computer.send_replace(Computer::Changing);
         let signer = self.identity.clone();
-        let link = self.engine.reconnect_leaf(LeafDialConfig {
-            identity: self.identity.clone(),
-            device_name: self.device_name.get().cloned().unwrap_or_default(),
-            peer: paired.peer,
-            direct: plan.direct.clone(),
-            relay: self
-                .relay
-                .get()
-                .filter(|_| plan.relay)
-                .map(|relay| (relay.clone(), signer as _)),
-        })?;
+        let mut config = LeafDialConfig::new(
+            self.identity.clone(),
+            self.device_name.get().cloned().unwrap_or_default(),
+            paired.peer,
+        );
+        config.direct = plan.direct.clone();
+        config.relay = self
+            .relay
+            .get()
+            .filter(|_| plan.relay)
+            .map(|relay| (relay.clone(), signer as _));
+        let link = self.engine.reconnect_leaf(config)?;
         self.computer.send_replace(Computer::Linked(link));
         paired.plan = Some(plan);
         Ok(())
