@@ -4,6 +4,7 @@ version = "0.15.1"
 edition.workspace = true
 rust-version.workspace = true
 license = "MIT"
+repository = "https://github.com/cortexkit/callosum"
 publish = true
 description = "Client side of callosum's peer protocol, for phones and desktop apps that dial a user's computers without serving requests."
 # Tests read fixtures from the repository's test-vectors folder, which is not

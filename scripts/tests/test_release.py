@@ -262,7 +262,10 @@ printf '%s\\n' 'ck-callosum {version} ({stamp})'
             self.assertNotIn("continue-on-error", steps[i])
             inputs = steps[i]["with"]
             self.assertEqual(inputs["manifest-paths"], "crates/fed-module/Cargo.toml")
-            self.assertEqual(inputs["target"], "${{ matrix.rust_target }}")
+            # Linux is built with Zig for glibc 2.28, and both decide what the notices list.
+            self.assertEqual(inputs["target"],
+                             "${{ matrix.rust_target }}${{ runner.os == 'Linux' && '.2.28' || '' }}")
+            self.assertEqual(inputs["linker"], "${{ runner.os == 'Linux' && 'zig' || '' }}")
             self.assertEqual(inputs["no-default-features"], "true")
             self.assertEqual(inputs["program-name"], "Callosum")
             self.assertNotIn("features", inputs)
