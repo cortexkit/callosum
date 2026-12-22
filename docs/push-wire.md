@@ -251,6 +251,11 @@ The response is a discriminated union, not a shape with nullable fields:
 | `{ state: "no_route", reason: "delivery_fenced" }` | The target has routes, but every one is latched disabled (`delivery_disabled != 0`). A latched route survives a matching fingerprint refresh, so re-registering does not clear it; re-enroll the device instead. |
 | `{ state: "ready", push_seal_pubkey, routes }` | The key and every deliverable `{ environment, platform_token }` route are present. |
 
+`environment` names the platform that issued the token. A reader accepts any
+well-formed name (1–32 of `a-z 0-9 _ -`), so that a new platform's routes don't
+wait for every computer to be updated. Which names exist is the service's
+decision; it refuses others with `bad_environment`.
+
 **`no_route` with a reason and `no_route` without one are different states with
 different repairs**, and the difference is easy to overlook:
 
@@ -3712,7 +3717,8 @@ HTTP client used for the device read.
 
 The local request is `{"method":"callosum.push_submit","params":{...}}`.
 The six common params are `target_x25519_pubkey_hex` (64 lowercase hex),
-`environment` (`sandbox` or `production`), `sealed_payload_base64` (nonempty standard base64,
+`environment` (the route's issuer name, 1–32 of `a-z 0-9 _ -`; today `sandbox`
+or `production`), `sealed_payload_base64` (nonempty standard base64,
 optional padding; decoded, version 2 only, at least 10 and at most 2,105 bytes:
 the version byte, an 8-byte sender key id, then the encapsulated key and
 ciphertext; see §4.1), `kind` (`delivery`, `thread_update`, `room_mention`,

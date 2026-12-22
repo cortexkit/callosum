@@ -12,7 +12,7 @@ fn malformed_hosted_push_device_reply_bodies_are_rejected() {
     let cases = [
         serde_json::json!({"state":"ready", "push_seal_pubkey":"ab", "routes":[{"environment":"production", "platform_token":"token"}]}),
         serde_json::json!({"state":"ready", "push_seal_pubkey":key, "routes":[]}),
-        serde_json::json!({"state":"ready", "push_seal_pubkey":key, "routes":[{"environment":"unknown", "platform_token":"token"}]}),
+        serde_json::json!({"state":"ready", "push_seal_pubkey":key, "routes":[{"environment":"Unknown", "platform_token":"token"}]}),
         serde_json::json!({"state":"ready", "push_seal_pubkey":key, "routes":[{"environment":"sandbox"}]}),
         serde_json::json!({"state":"ready", "push_seal_pubkey":key, "routes":[{"environment":"sandbox", "platform_token":""}]}),
         serde_json::json!({"state":"no_device", "reason":"delivery_fenced"}),
@@ -25,6 +25,17 @@ fn malformed_hosted_push_device_reply_bodies_are_rejected() {
             "accepted malformed reply: {body}"
         );
     }
+}
+
+/// The service may add a platform before this computer is updated. Refusing its
+/// name would hide the device's other routes as well.
+#[test]
+fn a_route_of_a_new_platform_is_kept() {
+    let body = serde_json::json!({"state":"ready", "push_seal_pubkey":"e1".repeat(32), "routes":[
+        {"environment":"production", "platform_token":"token"},
+        {"environment":"new_platform", "platform_token":"token"},
+    ]});
+    validate_push_device_reply(&serde_json::to_vec(&body).unwrap()).unwrap();
 }
 
 #[test]

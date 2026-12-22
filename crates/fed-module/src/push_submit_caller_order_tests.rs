@@ -28,7 +28,7 @@ fn malformed_requests() -> Vec<Value> {
     ];
     for (key, bad_value) in [
         ("target_x25519_pubkey_hex", json!("ab")),
-        ("environment", json!("other")),
+        ("environment", json!("Production")),
         ("sealed_payload_base64", json!("")),
         ("kind", json!("other")),
         ("collapse_id", json!("")),

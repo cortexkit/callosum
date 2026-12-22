@@ -82,6 +82,17 @@ fn validate_confirmation_expiry(
     Ok(())
 }
 
+/// Whether `name` can name the platform that issued a phone's push token (the
+/// route's `environment`). Only the push service knows which issuers exist, and
+/// it refuses others with `bad_environment`. A list here would hide the routes of
+/// a new platform until every computer is updated.
+pub(crate) fn is_token_issuer(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+}
+
 fn request_value(value: &Value, clock: impl FnOnce() -> u64) -> Result<Value, String> {
     if value["method"] != PUSH_SUBMIT_OPERATION {
         return Err("method must be callosum.push_submit".into());
@@ -111,8 +122,8 @@ fn request_value(value: &Value, clock: impl FnOnce() -> u64) -> Result<Value, St
     }
     let string = |key| params[key].as_str().unwrap();
     validate_target_x25519_pubkey_hex(string("target_x25519_pubkey_hex"))?;
-    if !matches!(string("environment"), "sandbox" | "production") {
-        return Err("params.environment must be sandbox or production".into());
+    if !is_token_issuer(string("environment")) {
+        return Err("params.environment must be 1-32 lowercase letters, digits, '_' or '-'".into());
     }
     let encoded = string("sealed_payload_base64");
     // The worker accepts omitted padding and nonzero trailing bits, as atob does.
@@ -579,11 +590,23 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn any_well_formed_token_issuer_reaches_the_push_service() {
+        for issuer in ["sandbox", "production", "fcm", "web_push-2"] {
+            let mut params = params();
+            params["environment"] = json!(issuer);
+            let request = json!({"method": PUSH_SUBMIT_OPERATION, "params": params});
+            assert!(request_value(&request, || 0).is_ok(), "{issuer}");
+        }
+    }
+
     fn invalid() -> Vec<Value> {
         let cases = vec![
             ("target_x25519_pubkey_hex", json!("AB".repeat(32))),
             ("target_x25519_pubkey_hex", json!("ab")),
-            ("environment", json!("other")),
+            ("environment", json!("Production")),
+            ("environment", json!("")),
+            ("environment", json!("x".repeat(33))),
             ("sealed_payload_base64", json!("")),
             ("sealed_payload_base64", json!("AgICAgICAgICAg=")),
             ("sealed_payload_base64", json!("AgICAgICAgIC-_")),
