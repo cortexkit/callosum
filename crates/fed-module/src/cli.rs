@@ -568,6 +568,11 @@ pub(crate) fn render_peer_access(reply: &Value) -> Result<String, CliError> {
     .expect("string write");
     let mut counts = [0_usize; 3];
     let mut total = 0_usize;
+    let mut waiting = [
+        ("release_build_required", 0_usize),
+        ("requires_unavailable", 0),
+        ("module_not_running", 0),
+    ];
     for module in modules {
         let id = module["module"].as_str().ok_or_else(invalid)?;
         let display = module["display_name"].as_str().unwrap_or(id);
@@ -599,7 +604,12 @@ pub(crate) fn render_peer_access(reply: &Value) -> Result<String, CliError> {
             match state {
                 "on" => counts[0] += 1,
                 "off" => counts[1] += 1,
-                "unavailable" => counts[2] += 1,
+                "unavailable" => {
+                    counts[2] += 1;
+                    for (reason, count) in &mut waiting {
+                        *count += usize::from(operation["reason"] == *reason);
+                    }
+                }
                 _ => {}
             }
             total += 1;
@@ -616,6 +626,16 @@ pub(crate) fn render_peer_access(reply: &Value) -> Result<String, CliError> {
         modules.len()
     )
     .expect("string write");
+    for (reason, count) in waiting.into_iter().filter(|(_, count)| *count > 0) {
+        let why = match reason {
+            // The proof belongs to one connection, so even an ordinary phone
+            // shows these as unavailable while it is offline.
+            "release_build_required" => "this phone must be connected with the released app",
+            "requires_unavailable" => "another operation they need isn't available",
+            _ => "their module isn't running",
+        };
+        writeln!(output, "  {count} unavailable: {why}").expect("string write");
+    }
     Ok(output)
 }
 
@@ -2351,6 +2371,30 @@ mod tests {
         assert!(text.contains("empty (Empty) off:"), "{text}");
         assert!(
             text.contains("0 on, 1 off, 3 unavailable (4 operations in 3 modules)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn peer_access_says_why_operations_are_unavailable() {
+        let row = |name: &str, reason: &str| {
+            serde_json::json!({"name":name, "surface":"tool", "state":"unavailable",
+                "source":"declared", "reason":reason})
+        };
+        let mut reply = access_read("0123456789abcdef");
+        reply["modules"] = serde_json::json!([
+            {"module":"m", "display_name":"M", "state":"off", "groups":[], "operations":[
+                row("a", "release_build_required"), row("b", "release_build_required"),
+                row("c", "requires_unavailable"), row("d", "module_not_running")]}
+        ]);
+        let text = render_peer_access(&reply).unwrap();
+        assert!(
+            text.ends_with(
+                "0 on, 0 off, 4 unavailable (4 operations in 1 modules)\n  \
+                 2 unavailable: this phone must be connected with the released app\n  \
+                 1 unavailable: another operation they need isn't available\n  \
+                 1 unavailable: their module isn't running\n"
+            ),
             "{text}"
         );
     }

@@ -1530,6 +1530,38 @@ mod review_requests {
     }
 
     #[tokio::test]
+    async fn remote_pair_batch_review_refused_by_the_locked_level_names_the_app() {
+        let rig = Rig::new();
+        let d = d_peer(&rig, &rig.device, true).await;
+        let mut targets = long_targets(&rig).await;
+        let mut daemon = Daemon::open(&rig, &d, &["operator.confirm", REVIEW, READY]).await;
+        daemon.ready(true, false).await;
+        let (corr, _) = daemon.confirm().await;
+        daemon
+            .send(
+                FrameType::Error,
+                0,
+                0,
+                corr,
+                json!({"code":"dangerous_from_terminal", "message":"refused"}),
+            )
+            .await;
+        let refusal = daemon.next().await;
+        assert_eq!(
+            (refusal.header.ty, refusal.header.corr),
+            (FrameType::Error, OPEN_CORR)
+        );
+        let body: subc_protocol::ErrorBody = serde_json::from_slice(&refusal.body).unwrap();
+        assert_eq!(body.code, "fed_operator_app_only");
+        for target in &mut targets {
+            no_frame(target).await;
+        }
+        daemon.disconnect().await;
+        rig.shutdown.cancel();
+        assert!(rig.hub.drain(WAIT).await);
+    }
+
+    #[tokio::test]
     async fn remote_pair_batch_review_lost_daemon_declines() {
         let rig = Rig::new();
         let d = d_peer(&rig, &rig.device, true).await;

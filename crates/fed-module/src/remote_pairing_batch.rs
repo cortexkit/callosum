@@ -293,13 +293,18 @@ where
         Err(code) => return error(code),
     };
     if let Some((handle, route, review)) = review {
-        let approved = tokio::select! { biased;
-            () = &mut ended => false,
-            () = batch.prompt_ended.cancelled() => false,
-            approved = confirm_review(handle, &route, review) => approved,
+        let answer = tokio::select! { biased;
+            () = &mut ended => ReviewAnswer::Declined,
+            () = batch.prompt_ended.cancelled() => ReviewAnswer::Declined,
+            answer = confirm_review(handle, &route, review) => answer,
         };
-        hub.answer_batch(&batch, approved).await;
-        return reply(Ok(batch.reply()));
+        hub.answer_batch(&batch, answer == ReviewAnswer::Approved)
+            .await;
+        return if answer == ReviewAnswer::AppOnly {
+            crate::sharing::app_only()
+        } else {
+            reply(Ok(batch.reply()))
+        };
     }
     let answer = tokio::select! { biased;
         () = ended => Err(OperatorConfirmError::OperationInvalid),
@@ -331,21 +336,35 @@ where
     reply(Ok(batch.reply()))
 }
 
+#[derive(PartialEq, Eq)]
+enum ReviewAnswer {
+    Approved,
+    Declined,
+    /// The Locked safety level allows this change only from the Alfonso app.
+    AppOnly,
+}
+
 async fn confirm_review(
     handle: &ModuleHandle,
     route: &RouteHandle,
     review: OperatorReview,
-) -> bool {
+) -> ReviewAnswer {
     // Keep the daemon's enrollment route policy by not declaring a manifest operation.
     match handle.confirm_operator_review(review, route, None).await {
-        Ok(_) => true,
+        Ok(_) => ReviewAnswer::Approved,
         Err(OperatorReviewError::Refused { code, .. }) => {
             tracing::debug!(code, "batch operator review refused");
-            false
+            // The daemon's code for this rule on a review. For a plain prompt
+            // it sends the reason `app_only` instead.
+            if code == "dangerous_from_terminal" {
+                ReviewAnswer::AppOnly
+            } else {
+                ReviewAnswer::Declined
+            }
         }
         Err(_) => {
             tracing::debug!("batch operator review did not return a confirmation");
-            false
+            ReviewAnswer::Declined
         }
     }
 }
