@@ -29,7 +29,7 @@ pub(crate) trait PairOps {
     ) -> impl Future<Output = Result<tokio::sync::mpsc::Receiver<Value>, (String, String)>> + Send;
 }
 
-fn ops_error((code, message): (String, String)) -> CliError {
+pub(super) fn ops_error((code, message): (String, String)) -> CliError {
     CliError::new(EXIT_FAILURE, format!("{message} ({code})"))
 }
 
@@ -52,11 +52,13 @@ fn choose(devices: &Value, wanted: &str) -> Result<String, CliError> {
             .as_str()
             .unwrap_or_default()
             .to_string()),
-        [device] => Err(CliError::usage(format!(
-            "{} is {}; only an available computer can be paired",
-            device["name"].as_str().unwrap_or(wanted),
-            device["state"].as_str().unwrap_or("unavailable")
-        ))),
+        [device] => {
+            let name = fed_core::pairing::display_safe(device["name"].as_str().unwrap_or(wanted));
+            let state = device["state"].as_str().unwrap_or("unavailable");
+            Err(CliError::usage(format!(
+                "{name} is {state}; only an available computer can be paired. To pair it again, run ck callosum unpair {name} first."
+            )))
+        }
         several => Err(CliError::usage(format!(
             "{} computers are named {wanted:?}; name one by fingerprint: {}",
             several.len(),
@@ -444,7 +446,10 @@ pub(crate) async fn set_share(
     Ok(())
 }
 
-fn resolve_paired_device<'a>(devices: &'a [Value], wanted: &str) -> Result<&'a Value, CliError> {
+pub(super) fn resolve_paired_device<'a>(
+    devices: &'a [Value],
+    wanted: &str,
+) -> Result<&'a Value, CliError> {
     resolve_device(devices, wanted, "paired device")
 }
 
