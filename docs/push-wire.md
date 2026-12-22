@@ -3605,7 +3605,13 @@ wrapper.
   has seen for this computer and for each peer's unchanged pairing and machine
   id. While `hub.members` names the same current key for a computer as its own
   announcement does, this one included, the earlier keys in that row count too,
-  so records signed before a rotation still verify after a restart. `callosum.fleet_keybook_watch {}`
+  so records signed before a rotation still verify after a restart. The rows also
+  hold the last 16 fleet-record keys that each paired computer announced here,
+  after it is unpaired, paired again or removed from the group too: its
+  removals stay on the hub for good and must still verify. The crate accepts a
+  computer's signature on a revoke only. Don't check results with these rows,
+  because a result from a computer that has left doesn't count.
+  `callosum.fleet_keybook_watch {}`
   sends the same bare object initially and again whenever the book changes.
   The vault keeps its own key book.
 - `callosum.fleet_result_report {record_id, record_digest, seq, state, reason?, superseded_by?}`

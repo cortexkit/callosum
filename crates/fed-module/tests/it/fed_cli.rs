@@ -1040,6 +1040,15 @@ fn seed_full_trust_store(path: &Path) -> TrustFixture {
             ["ab".repeat(32)],
         )
         .unwrap();
+    // Nor the key of a computer that has left, or the permissions it removed
+    // could come back.
+    transaction
+        .execute(
+            "INSERT INTO fleet_record_keys_seen (machine_id, public_key, learned_ms)
+             VALUES (?1, ?2, 18_000)",
+            ["cd".repeat(16), "ef".repeat(32)],
+        )
+        .unwrap();
     transaction.commit().unwrap();
     fixture
 }
@@ -1303,6 +1312,7 @@ fn trust_round_trip_restores_every_trust_and_peer_memory_table() {
         "remote_pair_grants",
         "hub_joined",
         "approval_key_removals",
+        "fleet_record_keys_seen",
     ];
     assert_eq!(
         source_document["tables"].as_object().unwrap().len(),

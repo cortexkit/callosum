@@ -107,7 +107,7 @@ async fn replay_deliver(name: &str, drop_removed: bool) {
             fleet_id: &lease.id,
             machine_id: SELF,
             now_ms: fed_core::time::now_ms(),
-            keys: &keys,
+            keys: &keys.records(),
             first_apply: false,
         };
         assert_eq!(

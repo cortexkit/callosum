@@ -369,7 +369,12 @@ const LEGACY_APPROVAL_KEY_REMOVALS: TrustTableSpec = TrustTableSpec {
 
 #[cfg(test)]
 pub(super) fn remove_paired_device_tables(document: &mut TrustDocument) {
-    for table in ["permission_groups", "paired_devices", "remote_pair_groups"] {
+    for table in [
+        "permission_groups",
+        "paired_devices",
+        "remote_pair_groups",
+        "fleet_record_keys_seen",
+    ] {
         document.tables.remove(table);
     }
 }
@@ -393,6 +398,9 @@ fn trust_tables_at(schema: u32) -> impl Iterator<Item = TrustTableSpec> {
                 )
         })
         .filter(move |spec| schema >= FLEET_CARRIER_SCHEMA || spec.name != "approval_key_removals")
+        .filter(move |spec| {
+            schema >= FLEET_RECORD_KEYS_SEEN_SCHEMA || spec.name != "fleet_record_keys_seen"
+        })
         .chain(
             (APPROVAL_KEY_REMOVALS_SCHEMA..FLEET_CARRIER_SCHEMA)
                 .contains(&schema)

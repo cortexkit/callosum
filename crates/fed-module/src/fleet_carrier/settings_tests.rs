@@ -508,7 +508,7 @@ async fn fleet_carrier_settings_only_publish_changed_verdicts_at_higher_revision
         machine_id: SELF,
         expected_guard: ISSUER_SUBC,
         now_ms: fed_core::time::now_ms().saturating_add(1000),
-        keys: &result_keys,
+        keys: &result_keys.results(),
         record_id: &lookup.id,
         record_digest: &lookup.digest,
     };

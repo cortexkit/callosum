@@ -81,6 +81,12 @@ const ALLOWED: &[(&str, &str)] = &[
         "store_device_class_tests.rs",
         "upgrade_rewrites_a_stored_mac_class_as_computer",
     ),
+    // A migration test that seeds bound machine ids and learned keys with raw
+    // SQL, in the same included file.
+    (
+        "store_device_class_tests.rs",
+        "fleet_record_keys_seen_migration_copies_paired_computers_valid_keys",
+    ),
     // Tests that seed a bound machine id with raw SQL to check that the
     // device-removed event and the remote-provider list carry it. Their files
     // are included from `#[cfg(test)]` modules this per-file scan cannot see.

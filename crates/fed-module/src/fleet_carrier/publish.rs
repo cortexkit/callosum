@@ -6,9 +6,7 @@ use std::{
 };
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use cortexkit_fleet_records::{
-    self as records, fingerprint, result::ResultContext, Kind, Record, Signer,
-};
+use cortexkit_fleet_records::{self as records, fingerprint, Kind, Record, Signer};
 use serde_json::{json, Value};
 use tokio::time::Instant;
 
@@ -329,23 +327,15 @@ impl FleetCarrier {
             {
                 let carrier = self.clone();
                 let fleet = lease.id.clone();
-                let id = pending.id.clone();
                 let key = key.clone();
                 run_blocking("verify fleet result revision", move || {
                     let keys = carrier.book()?;
                     let Some(Record::Result(claim)) = decode_any(&bytes) else {
                         return Ok::<_, String>(0);
                     };
-                    let context = ResultContext {
-                        fleet_id: &fleet,
-                        machine_id: &carrier.machine,
-                        expected_guard: &claim.guard,
-                        record_id: &id,
-                        record_digest: &claim.record_digest,
-                        now_ms: fed_core::time::now_ms(),
-                        keys: &keys,
-                    };
-                    Ok(verify_slot(&key, &bytes, &context).map_or(0, |answer| answer.revision))
+                    let digest = &claim.record_digest;
+                    let previous = verify_slot(&key, &bytes, &keys, &fleet, &claim.guard, digest);
+                    Ok(previous.map_or(0, |answer| answer.revision))
                 })
                 .await
                 .map_err(|error| PublishError::Retry(error.to_string()))?

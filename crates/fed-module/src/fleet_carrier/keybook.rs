@@ -14,23 +14,60 @@ use super::{
 use crate::{
     roster::DeviceClass,
     runtime::{PeerKeys, FLEET_RECORD_KIND},
+    store::FleetRecordKeys,
 };
 
+/// The keys this computer knows. It is not a [`KeyBook`] itself, because
+/// records and results are checked against different computer keys: use
+/// [`Self::records`] or [`Self::results`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct FleetKeyBook {
     pub devices: BTreeMap<String, DeviceKey>,
-    pub computers: BTreeMap<String, BTreeSet<[u8; 32]>>,
+    /// Keys of this computer and of the ones paired with it now.
+    pub computers: FleetRecordKeys,
+    /// Keys that paired computers announced and that are no longer current:
+    /// the computer has left, was paired again, or changed its key.
+    pub departed: FleetRecordKeys,
     pub paired_computers: BTreeSet<String>,
     pub membership: Option<Arc<HubMembers>>,
 }
 
-impl KeyBook for FleetKeyBook {
+/// For grants, removals and settings. A computer's signature counts only on a
+/// removal, which can only take permissions away, so the keys of computers
+/// that have left are safe here, and their old removals still need them.
+#[derive(Clone, Copy)]
+pub(super) struct RecordKeys<'a>(&'a FleetKeyBook);
+
+impl KeyBook for RecordKeys<'_> {
     fn device(&self, fingerprint: &str) -> Option<DeviceKey> {
-        self.devices.get(fingerprint).cloned()
+        self.0.devices.get(fingerprint).cloned()
     }
 
     fn computer(&self, box_id: &str) -> Vec<[u8; 32]> {
-        self.computers
+        let keys: BTreeSet<_> = [&self.0.computers, &self.0.departed]
+            .into_iter()
+            .filter_map(|keys| keys.get(box_id))
+            .flatten()
+            .copied()
+            .collect();
+        keys.into_iter().collect()
+    }
+}
+
+/// For results. What a computer that has left reports about itself no longer
+/// counts, so this has only the current keys.
+#[derive(Clone, Copy)]
+pub(super) struct ResultKeys<'a>(&'a FleetKeyBook);
+
+impl KeyBook for ResultKeys<'_> {
+    /// Only computers sign results.
+    fn device(&self, _: &str) -> Option<DeviceKey> {
+        None
+    }
+
+    fn computer(&self, box_id: &str) -> Vec<[u8; 32]> {
+        self.0
+            .computers
             .get(box_id)
             .into_iter()
             .flatten()
@@ -40,13 +77,36 @@ impl KeyBook for FleetKeyBook {
 }
 
 impl FleetKeyBook {
+    pub(super) fn records(&self) -> RecordKeys<'_> {
+        RecordKeys(self)
+    }
+
+    pub(super) fn results(&self) -> ResultKeys<'_> {
+        ResultKeys(self)
+    }
+
+    /// Add every key ever announced here, leaving out those that are current.
+    /// `machine` is this computer, whose own keys never come from announcements.
+    pub(super) fn add_departed(&mut self, machine: &str, mut seen: FleetRecordKeys) {
+        seen.remove(machine);
+        for (id, keys) in &mut seen {
+            if let Some(current) = self.computers.get(id) {
+                keys.retain(|key| !current.contains(key));
+            }
+        }
+        seen.retain(|_, keys| !keys.is_empty());
+        self.departed = seen;
+    }
+
+    /// The book guards read. They check records with it, never results.
     pub(super) fn wire(&self) -> Value {
         let devices: Vec<_> = self.devices.iter().map(|(fingerprint, key)| {
             let mut row = json!({"fingerprint":fingerprint,"public_key_b64url":URL_SAFE_NO_PAD.encode(&key.public_key),"registered_at_ms":key.registered_at_ms});
             if let Some(removed_after) = key.removed_after { row["removed_after"] = json!(removed_after); }
             row
         }).collect();
-        let computers: Vec<_> = self.computers.iter().map(|(id, keys)| json!({"box_id": id, "public_keys_b64url":keys.iter().map(|key| URL_SAFE_NO_PAD.encode(key)).collect::<Vec<_>>()})).collect();
+        let ids: BTreeSet<_> = self.computers.keys().chain(self.departed.keys()).collect();
+        let computers: Vec<_> = ids.into_iter().map(|id| json!({"box_id": id, "public_keys_b64url":self.records().computer(id).iter().map(|key| URL_SAFE_NO_PAD.encode(key)).collect::<Vec<_>>()})).collect();
         json!({"devices": devices, "computers": computers})
     }
 }
@@ -90,8 +150,15 @@ impl FleetCarrier {
             .and_then(|runtime| runtime.announced_own_keys())
             .as_ref()
             .and_then(verification_key);
+        // Read after the peers. The other way round, a computer that announced
+        // a key and was unpaired between the two reads would be missing.
+        let seen = self
+            .store
+            .fleet_record_keys_seen()
+            .map_err(|e| e.to_string())?;
         let mut book = history.build(&self.machine, peers, own, members);
         book.devices = devices;
+        book.add_departed(&self.machine, seen);
         Ok(book)
     }
 }

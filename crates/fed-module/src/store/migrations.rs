@@ -2062,4 +2062,37 @@ pub(super) const MIGRATIONS: &[Migration] = &[
                 VALUES ('peer_sharing_backup_join_default_v1', 0);
         ",
     },
+    // Every fleet-record key a paired computer announced, by the machine id
+    // bound at its pairing. A removal such a computer signed stays on the hub
+    // for good, so its keys must outlive the pairing. A key is announced only
+    // by a verified computer, so what is stored now can be copied whatever has
+    // become of the pairing since. Unpairing, account removal and re-pairing
+    // never delete rows here.
+    Migration {
+        version: FLEET_RECORD_KEYS_SEEN_SCHEMA,
+        statements: "
+            CREATE TABLE fleet_record_keys_seen (
+                machine_id TEXT NOT NULL
+                    CHECK (length(machine_id) = 32 AND machine_id NOT GLOB '*[^0-9a-f]*'),
+                public_key TEXT NOT NULL
+                    CHECK (length(public_key) = 64 AND public_key NOT GLOB '*[^0-9a-f]*'),
+                learned_ms INTEGER NOT NULL
+                    CHECK (typeof(learned_ms) = 'integer' AND learned_ms >= 0),
+                PRIMARY KEY (machine_id, public_key)
+            );
+            -- OR IGNORE also skips a row that fails a CHECK, so a stored key
+            -- of another length cannot stop the store from opening.
+            INSERT OR IGNORE INTO fleet_record_keys_seen (machine_id, public_key, learned_ms)
+                SELECT roster.peer_machine_id, lower(peer_keys.pub), MAX(peer_keys.updated_at_ms, 0)
+                FROM peer_keys
+                JOIN peer_facts ON peer_facts.peer_pubkey_hex = peer_keys.peer_pubkey_hex
+                JOIN roster ON roster.peer_pubkey_hex = peer_keys.peer_pubkey_hex
+                WHERE peer_keys.kind = 'fleet_record_ed25519'
+                  AND peer_facts.name_withheld = 0
+                  AND roster.device_class = 'computer'
+                  AND roster.peer_machine_id IS NOT NULL
+                  AND roster.peer_machine_id IS NOT
+                      (SELECT machine_id FROM fed_identity WHERE id = 0);
+        ",
+    },
 ];

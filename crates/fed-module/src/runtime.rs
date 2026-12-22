@@ -2701,6 +2701,7 @@ source_files!(
         "runtime/subscriptions.rs",
     ],
     tests: [
+        "fleet_carrier/departed_tests.rs",
         "fleet_carrier/membership_tests.rs",
         "fleet_carrier/status_vectors_tests.rs",
         "fleet_carrier/publish_tests.rs",

@@ -51,7 +51,80 @@ pub(crate) struct FleetPublication {
     pub floor: u64,
 }
 
+/// How many announced keys are kept for one computer.
+const FLEET_KEYS_PER_COMPUTER: i64 = 16;
+
+/// A machine id's announced fleet-record keys.
+pub(crate) type FleetRecordKeys = BTreeMap<String, BTreeSet<[u8; 32]>>;
+
+fn fleet_record_key(public: &str) -> Option<[u8; 32]> {
+    hex::decode(public).ok()?.try_into().ok()
+}
+
+/// Remember a fleet-record key that a paired computer announced, so that the
+/// removals it signed still verify after it has left. The caller has checked
+/// that the peer is a verified computer and that `machine_id` is the one bound
+/// at its pairing. `announced_anew` makes a key that is already known the
+/// newest again. Returns whether a row changed.
+pub(super) fn record_fleet_key_seen(
+    tx: &rusqlite::Transaction<'_>,
+    machine_id: &str,
+    public: &str,
+    now_ms: i64,
+    announced_anew: bool,
+) -> rusqlite::Result<bool> {
+    let Some(key) = fleet_record_key(public).map(hex::encode) else {
+        return Ok(false);
+    };
+    let own: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM fed_identity WHERE id = 0 AND machine_id = ?1)",
+        [machine_id],
+        |row| row.get(0),
+    )?;
+    if own {
+        return Ok(false);
+    }
+    // After the clock is set back, a new key must still not count as older
+    // than the ones before it. Its time is at least theirs, and a replaced row
+    // also gets the highest row id, which decides between equal times.
+    let on_conflict = if announced_anew { "REPLACE" } else { "IGNORE" };
+    let changed = tx.execute(
+        &format!(
+            "INSERT OR {on_conflict} INTO fleet_record_keys_seen (machine_id, public_key, learned_ms)
+             VALUES (?1, ?2, MAX(?3, COALESCE(
+                 (SELECT MAX(learned_ms) FROM fleet_record_keys_seen WHERE machine_id = ?1), 0)))"
+        ),
+        rusqlite::params![machine_id, key, now_ms],
+    )? != 0;
+    if changed {
+        tx.execute(
+            "DELETE FROM fleet_record_keys_seen WHERE machine_id = ?1 AND public_key NOT IN (
+                 SELECT public_key FROM fleet_record_keys_seen WHERE machine_id = ?1
+                 ORDER BY learned_ms DESC, rowid DESC LIMIT ?2)",
+            rusqlite::params![machine_id, FLEET_KEYS_PER_COMPUTER],
+        )?;
+    }
+    Ok(changed)
+}
+
 impl FedStore {
+    /// Every fleet-record key a paired computer ever announced here, including
+    /// those of computers that have left since.
+    pub(crate) fn fleet_record_keys_seen(&self) -> Result<FleetRecordKeys, StoreError> {
+        self.store.with_read(|conn| {
+            let mut keys = FleetRecordKeys::new();
+            let mut query =
+                conn.prepare_cached("SELECT machine_id, public_key FROM fleet_record_keys_seen")?;
+            let mut rows = query.query([])?;
+            while let Some(row) = rows.next()? {
+                if let Some(key) = fleet_record_key(row.get_ref(1)?.as_str()?) {
+                    keys.entry(row.get(0)?).or_default().insert(key);
+                }
+            }
+            Ok(keys)
+        })
+    }
+
     /// Occupy the store's writer while `hold` runs.
     #[cfg(test)]
     pub(crate) fn hold_writer_for_test(&self, hold: impl FnOnce()) -> Result<(), StoreError> {
