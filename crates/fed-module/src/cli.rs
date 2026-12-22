@@ -34,6 +34,7 @@ mod secret_ops;
 use enrollment::{enrollment_key_path, enrollment_transition_path, push_seal_key_path};
 pub(crate) mod qr_pair;
 pub(crate) mod unpair;
+mod unpair_device;
 
 #[cfg(test)]
 use crate::rdv_control::{write_credential, DeviceJoinedNotice, RendezvousCredential};
@@ -153,6 +154,7 @@ fn dispatch(args: &[OsString], json: bool) -> Result<(), CliError> {
         "vault-hold" => remote_pair_ops::run_vault_hold(args),
         "share" => computer_pair::run_share(args),
         "hub" => computer_pair::run_hub(args, json),
+        "unpair" => unpair_device::run(args, json),
         "join" => join::run(args),
         "rename" => join::run_rename(args),
         "roster" => cmd_roster(args),
@@ -1346,8 +1348,9 @@ fn cmd_roster_retire(args: &[OsString]) -> Result<(), CliError> {
         RosterRetirementOutcome::StillConfigured => Err(CliError::new(
             EXIT_FAILURE,
             format!(
-                "refusing to retire {} because it is still a configured device; use the device's unpair operation",
-                peer.to_hex()
+                "refusing to retire {} because it is still a configured device; run ck callosum unpair {} first",
+                peer.to_hex(),
+                peer.fingerprint()
             ),
         )),
     }

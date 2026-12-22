@@ -32,6 +32,7 @@ impl Help {
                 | "join cancel"
                 | "rename"
                 | "peer access"
+                | "unpair"
         )
     }
 
@@ -43,6 +44,8 @@ impl Help {
                 println!("  --json                  Print the daemon's reply as JSON.");
             } else if self.path == "devices list" {
                 println!("  --json                  Print JSON instead of the text listing.");
+            } else if self.path == "unpair" {
+                println!("  --json                  Print JSON instead of text (does not skip confirmation).");
             } else {
                 println!("  --json                  Print JSON (already the default).");
             }
@@ -160,6 +163,19 @@ Approve QR pairing through the local daemon after entering the four words.
 
 Turn access to a named share on or off for a paired device.
 A unique paired device name can be used instead of the fingerprint."),
+        ("unpair", _) => ("unpair", " <device> [--yes] [--json]
+
+Unpair a paired computer, phone, simulator or desktop app from this computer.
+The device stays in your account, but this computer and the device no longer
+trust each other from this side. On a computer, unpair this computer there too
+or pair them again. Unpairing only takes access away, so it does not ask you to
+verify it's you.
+
+  <device>                Name or 32-character fingerprint of a paired device.
+  --yes                   Skip the 'Type yes to unpair:' question. Required when
+                          standard input is not a terminal.
+  --json                  Print {\"fingerprint\",\"name\"} as JSON instead of text;
+                          still asks for 'yes' unless --yes is also given."),
         ("peer", "set-profile") => ("peer set-profile", " --peer <name> --profile <name>
 
 Widening a paired device's access requires approval through the local daemon.
@@ -217,7 +233,8 @@ Show devices on the trust roster and whether they are configured here.
   --store <store-path>    Use this store instead of the default."),
         ("roster", "retire") => ("roster retire", " --pubkey <hex> --expect-version <n> [--store <store-path>]
 
-Retire a device that is no longer configured here.
+Retire a device that is no longer configured here. A device that is still
+configured is refused; run ck callosum unpair <device> for it instead.
 
   --pubkey <hex>          Select the device by its public key in hexadecimal.
   --expect-version <n>   Require the roster version shown by roster list.
@@ -355,6 +372,7 @@ Commands:
   roster        View or update the device trust roster.
   share         Turn a named share on or off for a paired device.
   trust         Save or restore trust settings.
+  unpair        Unpair a device from this computer.
   vault-hold    Manage vault access for a remotely paired phone or desktop app.
   withdraw      Withdraw this computer's pending enrollment.
 

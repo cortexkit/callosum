@@ -174,9 +174,21 @@ the one in front of you. The two computers must already be paired.
 
 ### Remove a device
 
-- **Unpair a computer here.** In the desktop app, open **Computers**, expand
-  the computer, and press **Unpair**, then **Press again to unpair**. This
-  removes the computer from this computer's device settings and its trust.
+- **Unpair a device here.** From the terminal, run `ck callosum unpair
+  <device>` with a paired computer's, phone's, simulator's or desktop app's
+  name or 32-character fingerprint. If two devices share a name, pass the
+  fingerprint. It shows the device's name, kind and fingerprint and explains
+  what happens, then asks `Type yes to unpair:`. Type `yes` to go ahead; any
+  other answer leaves everything unchanged. `--yes` skips the question and
+  is required without a terminal. `--json` prints
+  `{"fingerprint","name"}` and still asks unless `--yes` is also given.
+  Unpairing doesn't ask you to verify it's you. It removes the device from
+  this computer's device settings and trust here, so this computer and the
+  device no longer trust each other from this side, but the device stays in
+  your account. If the device isn't paired any more, it still ends well and
+  says so. On an unpaired computer, unpair this one there too, or pair them
+  again. In the desktop app, open **Computers**, expand the computer, and
+  press **Unpair**, then **Press again to unpair**.
 - **Remove a device from your account.** First run `ck callosum devices list` to
   see the devices in your account, as this computer last heard. Then run `ck
   callosum devices remove <device>` with a device's name from that list; its
@@ -691,6 +703,12 @@ You can also run each command as `ck-callosum <command>`, for example when
   pairing use this computer's Credential Vault.
 - `ck callosum share <fingerprint> <module>/<share> on|off`: turns a sharing
   switch on or off for a paired computer.
+- `ck callosum unpair <device> [--yes] [--json]`: unpairs a paired computer,
+  phone, simulator or desktop app from this computer, after you type `yes`.
+  `<device>` is a name or 32-character fingerprint. `--yes` skips the question
+  and is required without a terminal. `--json` prints
+  `{"fingerprint","name"}` and still asks unless `--yes` is also given. It
+  doesn't ask you to verify it's you, and the device stays in your account.
 - `ck callosum hub show`: shows the message hub and any conflict.
 - `ck callosum hub set <name or fingerprint|self>`: chooses the message hub.
 - `ck callosum hub clear`: stops using a message hub.
@@ -715,7 +733,9 @@ You can also run each command as `ck-callosum <command>`, for example when
 - `ck callosum roster list`: lists the device keys this
   computer trusts.
 - `ck callosum roster retire --pubkey <hex> --expect-version <n>`:
-  removes trust from an old key that's no longer a configured device.
+  removes trust from an old key that's no longer a configured device. A
+  device that is still configured is refused; use `ck callosum unpair` for
+  it instead.
 - `ck callosum roster set-class <device> phone|sim|app|computer`:
   gives a type to a device that has none, with your approval.
 - `ck callosum trust export <backup path>`: saves the trusted-device records from the

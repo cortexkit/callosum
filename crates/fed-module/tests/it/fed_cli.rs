@@ -118,6 +118,7 @@ fn help_at_every_command_level_without_a_store() {
                 "roster",
                 "share",
                 "trust",
+                "unpair",
                 "vault-hold",
                 "withdraw",
                 "paired computers and phones",
@@ -248,6 +249,10 @@ fn help_at_every_command_level_without_a_store() {
                 "share <fingerprint> <module>/<share> on|off",
                 "A unique paired device name",
             ],
+        ),
+        (
+            "unpair",
+            &["<device>", "--yes", "--json", "stays in your account"],
         ),
         ("trust", &["export", "import"]),
         ("trust export", &["<out.json>"]),
@@ -571,6 +576,8 @@ fn argument_errors_name_the_problem_and_point_to_level_help() {
         ),
         (&["roster", "--bogus"], "--bogus", " roster"),
         (&["share"], "<fingerprint>", " share"),
+        (&["unpair"], "<device>", " unpair"),
+        (&["unpair", "Box", "--bogus"], "--bogus", " unpair"),
         (&["trust", "export", "--bogus"], "--bogus", " trust export"),
         (
             &["trust", "import", "trust.json"],
@@ -590,6 +597,75 @@ fn argument_errors_name_the_problem_and_point_to_level_help() {
             "{args:?}: {stderr}"
         );
     }
+}
+
+#[test]
+fn unpair_help_and_no_terminal_behaviour() {
+    for flag in ["--help", "-h"] {
+        let output = cli_command().args(["unpair", flag]).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            stdout.starts_with("usage: ck callosum unpair <device>")
+                && stdout.contains("--yes")
+                && stdout.contains("--json")
+                && stdout.contains("{\"fingerprint\",\"name\"}")
+                && stdout.contains("stays in your account"),
+            "{stdout}"
+        );
+    }
+    let top = cli_command().arg("--help").output().unwrap();
+    assert!(String::from_utf8_lossy(&top.stdout).contains("unpair"));
+
+    // Closed stdin (not a terminal) refuses and names --yes without reaching a daemon.
+    for args in [
+        &["unpair", "Office Mac"][..],
+        &["unpair", "Office Mac", "--json"][..],
+    ] {
+        let output = cli_command()
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--yes") && stderr.contains("terminal"),
+            "{stderr}"
+        );
+    }
+
+    // Even piped "yes" on non-terminal stdin is refused without --yes.
+    let mut child = cli_command()
+        .args(["unpair", "Office Mac"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    if let Some(mut stdin) = child.stdin.take() {
+        // The child may exit before reading; a closed pipe is expected too.
+        let _ = stdin.write_all(b"yes\n");
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--yes"));
+
+    // With --yes the terminal gate is skipped, so it goes on to reach for the
+    // daemon (absent here) instead of refusing for lack of a terminal.
+    let output = cli_command()
+        .args(["unpair", "Office Mac", "--yes"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("pass --yes to unpair without a terminal"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -3181,7 +3257,9 @@ fn fed_cli_roster_lists_and_retires_a_pinned_unconfigured_peer() {
     assert_eq!(still_configured.status.code(), Some(1));
     let message = String::from_utf8_lossy(&still_configured.stderr);
     assert!(
-        message.contains("still a configured device") && message.contains("unpair"),
+        message.contains("still a configured device")
+            && message.contains("unpair")
+            && message.contains("ck callosum unpair"),
         "{message}"
     );
 

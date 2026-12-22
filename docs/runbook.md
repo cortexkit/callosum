@@ -127,10 +127,10 @@ and commands such as `add-peer` and `roster retire`, pass `--store` where
 supported, or set `FED_STORE_PATH` to the daemon's managed `store.db`. The CLI
 does not create or migrate the store.
 
-QR pairing and attestation, `roster set-class`, `peer set-profile`, and
-`expose add` and `expose remove` use the running local daemon's store. They no
-longer accept `--store`: remove it from old scripts and use the daemon that
-owns the store you mean to edit. Where an edit needs approval, verify it's you
+QR pairing and attestation, `roster set-class`, `peer set-profile`,
+`expose add` and `expose remove`, `share` and `unpair` use the running local
+daemon's store. They no longer accept `--store`: remove it from old scripts and
+use the daemon that owns the store you mean to edit. Where an edit needs approval, verify it's you
 when the daemon asks: Touch ID or password on macOS, Windows Hello on Windows,
 and polkit or a typed confirmation in the terminal on Linux.
 
@@ -155,6 +155,22 @@ computer to take part. It then shows a comparison code and asks
 `Do they match? [y/n]:`. Answer `y` only if the code matches the one on the
 other computer. After a successful pairing, the new computer can use nothing
 here until a sharing switch is on (see "Enable a sharing switch").
+
+### Unpair a device
+
+```sh
+ck callosum unpair <name or fingerprint> [--yes] [--json]
+```
+
+This works through the local subc daemon for a paired computer, phone,
+simulator or desktop app, without the desktop app. It shows the device and
+asks you to type `yes`; it does not ask you to verify it's you. `--yes`
+skips the question and is required without a terminal. `--json` prints
+`{"fingerprint","name"}` and still asks unless `--yes` is also given.
+Unpairing ends only this computer's side: the device stays in your account,
+so on another computer run `ck callosum unpair` for this one too, or pair
+them again. Use `ck callosum roster retire` (see "Retire the old key after
+re-keying") only for a key that is no longer configured here.
 
 ### Pair a phone with a QR code
 
@@ -1015,8 +1031,11 @@ and the peer receives `fed_suspended`.
 
 ### Do this
 
-1. Unpair the old device. If its machine ID is still bound to an old roster
-   row, retire that row before pairing the new computer.
+1. Unpair the old device with `ck callosum unpair <name or fingerprint>`
+   (add `--yes` without a terminal). Unpairing removes the device from this
+   computer's device settings and retires its roster row together. If its
+   machine ID is still bound to an old roster row afterwards, retire that
+   row before pairing the new computer.
 2. Pair the new device: use `ck callosum pair --computer <name or fingerprint>`
    for another computer, or `ck callosum pair --qr --class phone`
    for a phone, with `--group <group>` if it had a permission group. Compare what both devices show and approve the pairing through
@@ -1030,9 +1049,11 @@ store and migrate again.
 
 ### Retire the old key after re-keying
 
-Unpairing already retires the old key. If the key remains only on the roster,
-list and retire it explicitly. Both commands use `--store`, else
-`FED_STORE_PATH`, else the daemon store.
+Unpairing already retires the old key. For a device that is still paired here,
+run `ck callosum unpair <name or fingerprint>` instead: `roster retire` refuses
+a configured device. If the key remains only on the roster, list and retire it
+with `roster list` and `roster retire` below. Those two commands use `--store`,
+else `FED_STORE_PATH`, else the daemon store.
 
 ```
 ck callosum roster list --store <store.db>
