@@ -1778,7 +1778,7 @@ impl CliError {
         Self {
             exit_code: EXIT_FAILURE,
             message: format!(
-                "account_key_mismatch: this computer pins account key {expected:?}, but enrollment returned {actual:?}; enrollment cannot reset the pin. If this computer is signed out and you reset the account, run `ck callosum join accept-new-key` and enroll again. If you did not reset it, stop and ask for help. There is no command yet for a computer that is still signed in."
+                "account_key_mismatch: this computer pins account key {expected:?}, but enrollment returned {actual:?}; enrollment cannot reset the pin. If this computer is signed out and you reset the account, run `ck callosum join accept-new-key`, then repeat this command. If you did not reset it, stop and ask for help. There is no command yet for a computer that is still signed in."
             ),
             kind: CliErrorKind::AccountKeyMismatch,
         }

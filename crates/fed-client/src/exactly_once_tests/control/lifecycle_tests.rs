@@ -1,5 +1,6 @@
 use super::*;
 use cortexkit_fed_client::control::{ControlHooks, ControlStatus};
+use cortexkit_fed_client::renewal::TerminalReason;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -311,4 +312,116 @@ async fn control_outbox_uses_a_slow_idle_poll() {
     .await
     .unwrap();
     assert!(result.is_ok(), "{result:?}");
+}
+
+/// Answers every challenge as the service does for a removed device.
+struct RemovedDevice(mpsc::UnboundedSender<bool>);
+
+#[async_trait::async_trait]
+impl RenewalHttp for RemovedDevice {
+    async fn post(
+        &self,
+        _: &str,
+        _: &str,
+        body: Option<RenewRequest>,
+    ) -> Result<HttpReply, TransportFailure> {
+        self.0.send(body.is_some()).unwrap();
+        Ok(HttpReply {
+            status: 401,
+            retry_after_s: None,
+            body: br#"{"error":"device_removed"}"#.to_vec(),
+        })
+    }
+}
+
+#[derive(Default)]
+struct IgnoresRemoval(Mutex<Vec<(String, TerminalReason)>>);
+
+#[async_trait::async_trait]
+impl ControlHooks for IgnoresRemoval {
+    type Candidates = ();
+
+    async fn apply_registry(
+        &self,
+        _: Option<&str>,
+        _: PublicKey,
+        _: RegistryUpdate,
+    ) -> Result<(), ControlError> {
+        Ok(())
+    }
+
+    async fn terminal(&self, account: &str, reason: TerminalReason) -> bool {
+        self.0.lock().unwrap().push((account.to_owned(), reason));
+        false
+    }
+
+    async fn before_relay_open(&self, _: PublicKey) -> Result<(), RelayControlError> {
+        Ok(())
+    }
+}
+
+/// A host that doesn't sign out keeps dialing, as it did before removals were
+/// reported, and hears about the removal only once.
+#[tokio::test]
+#[allow(clippy::result_large_err)] // The handshake callback uses tungstenite's HTTP error type.
+async fn a_host_that_ignores_a_removal_hears_of_it_once_and_keeps_dialing() {
+    let cloud = CloudScript::new().await;
+    let stop = CancellationToken::new();
+    let store = Arc::new(RenewingCredentials(
+        Mutex::new(cloud.bearer(RENEW_ACCOUNT)),
+        cloud.account_key.pin(),
+        Mutex::default(),
+        Mutex::default(),
+        Mutex::default(),
+    ));
+    let (asked, mut checks) = mpsc::unbounded_channel();
+    let renewal = Renewal::new(
+        store.clone(),
+        Arc::new(cloud.identity.clone()),
+        Arc::new(cloud.identity.clone()),
+        &cloud.config.control_url,
+        Arc::new(RemovedDevice(asked)),
+        Arc::new(FixedRenewalClock),
+    );
+    let host = IgnoresRemoval::default();
+    let client = ControlClient::new(
+        &cloud.config,
+        &cloud.identity,
+        &cloud.identity,
+        store,
+        &host,
+        &stop,
+    );
+    let (_relay, mut requests) = relay_control_channel();
+    let server = async {
+        for _ in 0..3 {
+            let (socket, _) = cloud.listener.accept().await.unwrap();
+            let _ = accept_hdr_async(socket, |_: &Request, _: Response| {
+                Err(tokio_tungstenite::tungstenite::http::Response::builder()
+                    .status(401)
+                    .body(Some(r#"{"error":"revoked"}"#.into()))
+                    .unwrap())
+            })
+            .await;
+        }
+        stop.cancel();
+    };
+    timeout(GUARD, async {
+        tokio::join!(client.run(&renewal, &mut requests, None), server);
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        *host.0.lock().unwrap(),
+        [(RENEW_ACCOUNT.to_owned(), TerminalReason::DeviceRemoved)]
+    );
+    assert_eq!(
+        checks.try_recv(),
+        Ok(false),
+        "the check asks for a challenge and sends no proof"
+    );
+    assert!(
+        checks.try_recv().is_err(),
+        "a known removal isn't checked again"
+    );
 }

@@ -835,6 +835,292 @@ async fn account_deletion_signs_out_parks_and_wakes_on_new_join() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+fn device_token(device: &DeviceKeypair, account: &str, token_id: &str) -> String {
+    let claims = serde_json::json!({
+        "account_id": account, "x25519_pubkey_hex": device.public().to_hex(),
+        "token_id": token_id, "token_version": "1",
+        "expires_at_ms": (real_now_ms() + 60 * 86_400_000).to_string(),
+    });
+    format!(
+        "{}.seal",
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
+    )
+}
+
+const REMOVED_ACCOUNT: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+const FIRST_SIGN_IN: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
+const SECOND_SIGN_IN: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAX";
+
+struct SignedInControl {
+    listener: TcpListener,
+    root: PathBuf,
+    shared: Arc<Shared>,
+    http: Arc<crate::rdv_renew::tests::FakeHttp>,
+    task: tokio::task::JoinHandle<()>,
+    token: String,
+    pin: AccountSigningKeyPin,
+}
+
+/// Control running with a sign-in; the test plays the service.
+async fn start_signed_in_control(tag: &str) -> SignedInControl {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (root, shared, runtime) = test_runtime_with_control(tag, listener.local_addr().unwrap());
+    let pin = AccountSigningKeyPair::from_seed("removal-test", [24; 32]).pin();
+    let token = device_token(&shared.keypair, REMOVED_ACCOUNT, FIRST_SIGN_IN);
+    let secrets = shared.secrets().unwrap();
+    secrets.publish_sign_in(token.clone(), pin.clone()).unwrap();
+    let http = Arc::new(crate::rdv_renew::tests::FakeHttp::new());
+    let renewal = Arc::new(crate::rdv_renew::with_transport(
+        secrets,
+        &shared.profile.rendezvous.as_ref().unwrap().control_url,
+        http.clone(),
+        Arc::new(RealClock),
+    ));
+    let (_relay, requests) = crate::rdv_relay::relay_control_channel();
+    let (_sender, updates) = watch::channel(CandidateSet::empty());
+    let task =
+        spawn_control_client_with_renewal(Arc::clone(&shared), runtime, requests, updates, renewal)
+            .unwrap();
+    SignedInControl {
+        listener,
+        root,
+        shared,
+        http,
+        task,
+        token,
+        pin,
+    }
+}
+
+impl SignedInControl {
+    async fn accept(&self) -> tokio::net::TcpStream {
+        timeout(Duration::from_secs(30), self.listener.accept())
+            .await
+            .expect("control must dial")
+            .unwrap()
+            .0
+    }
+
+    async fn close_revoked(socket: tokio::net::TcpStream) {
+        let mut ws = accept_hdr_async(socket, negotiate_rdv_subprotocol)
+            .await
+            .unwrap();
+        ws.send(Message::Close(Some(CloseFrame {
+            code: CloseCode::from(4001),
+            reason: "revoked".into(),
+        })))
+        .await
+        .unwrap();
+        // Keep the socket until the client has read the close frame.
+        while let Ok(Some(Ok(_))) = timeout(Duration::from_secs(5), ws.next()).await {}
+    }
+
+    async fn asked(&self, times: usize) {
+        timeout(Duration::from_secs(30), async {
+            while self.http.count() < times {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a refused connection must start a credential check");
+    }
+
+    fn answer(&self, status: u16, code: &str) {
+        self.http.push(Ok(crate::rdv_renew::tests::reply(
+            status,
+            serde_json::json!({ "error": code }),
+        )));
+    }
+
+    async fn stop(self) {
+        self.shared.shutdown.cancel();
+        timeout(Duration::from_secs(30), self.task)
+            .await
+            .unwrap()
+            .unwrap();
+        drop((self.listener, self.shared));
+        std::fs::remove_dir_all(self.root).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_computer_removed_while_connected_signs_out_and_waits_for_the_next_sign_in() {
+    let mark = install_test_logger();
+    let control = start_signed_in_control("removed-while-connected").await;
+    let secrets = control.shared.secrets().unwrap();
+    control.answer(401, "device_removed");
+    SignedInControl::close_revoked(control.accept().await).await;
+    timeout(Duration::from_secs(30), async {
+        while control.shared.health.snapshot()["rendezvous"] != "device_removed" {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the removal must reach health");
+    assert_eq!(control.http.count(), 1, "one check for one refusal");
+    assert_eq!(
+        secrets
+            .optional_authentication_credential()
+            .unwrap()
+            .map(|_| ()),
+        None
+    );
+    assert!(!control.root.join("device-token.json").exists());
+    let record = control
+        .shared
+        .store
+        .enrollment_field("removed_from_account")
+        .unwrap()
+        .unwrap();
+    assert_eq!(record["account_id"], REMOVED_ACCOUNT);
+    let (status, summary, metrics) = control.shared.health.report_async().await;
+    assert_eq!(status, subc_protocol::session::HealthStatus::Ok);
+    assert_eq!(metrics["account"], "device_removed");
+    assert_eq!(
+        summary.as_deref(),
+        Some("This computer was removed from your account. To add it again, run ck account login.")
+    );
+    assert!(test_records_since(mark).iter().any(|record| {
+        record.level == tracing::Level::INFO
+            && record
+                .message
+                .starts_with("This computer was removed from your account")
+    }));
+    assert!(
+        timeout(Duration::from_millis(1300), control.listener.accept())
+            .await
+            .is_err(),
+        "a removed computer must not dial again after the first backoff"
+    );
+
+    // The same account may come back, and nothing about the old sign-in may end the new one.
+    let next = device_token(&control.shared.keypair, REMOVED_ACCOUNT, SECOND_SIGN_IN);
+    secrets
+        .publish_sign_in(next.clone(), control.pin.clone())
+        .unwrap();
+    assert_eq!(secrets.signed_out().unwrap(), None);
+    let socket = control.accept().await;
+    assert!(!secrets.sign_out_computer(
+        &control.token,
+        crate::secret_source::SignedOut::DeviceRemoved
+    ));
+    assert_eq!(secrets.token().unwrap(), next);
+    drop((socket, secrets));
+    control.stop().await;
+}
+
+#[tokio::test]
+async fn a_late_4001_of_an_old_sign_in_leaves_the_new_one_alone() {
+    for account in [REMOVED_ACCOUNT, "01KDY02188DE1E710000000099"] {
+        let control = start_signed_in_control("late-4001").await;
+        let secrets = control.shared.secrets().unwrap();
+        let old = control.accept().await;
+        let next = device_token(&control.shared.keypair, account, SECOND_SIGN_IN);
+        secrets
+            .publish_sign_in(next.clone(), control.pin.clone())
+            .unwrap();
+        SignedInControl::close_revoked(old).await;
+        // The new sign-in dials by itself. `FakeHttp` has no reply, so a check would panic.
+        let socket = control.accept().await;
+        assert_eq!(control.http.count(), 0);
+        assert_eq!(secrets.token().unwrap(), next);
+        assert_eq!(secrets.signed_out().unwrap(), None);
+        drop((socket, secrets));
+        control.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_replaced_token_is_checked_once_per_refusal_and_kept() {
+    let control = start_signed_in_control("replaced-token").await;
+    let secrets = control.shared.secrets().unwrap();
+    for refusals in 1..=2 {
+        control.answer(401, "revoked");
+        SignedInControl::close_revoked(control.accept().await).await;
+        control.asked(refusals).await;
+    }
+    // No answer starts the renewal backoff, so the refusal after it doesn't ask again.
+    control.http.push(Err(
+        cortexkit_fed_client::renewal::TransportFailure::Timeout,
+    ));
+    for _ in 0..2 {
+        SignedInControl::close_revoked(control.accept().await).await;
+    }
+    let socket = control.accept().await;
+    assert_eq!(control.http.count(), 3);
+    assert_eq!(secrets.token().unwrap(), control.token);
+    assert_eq!(secrets.signed_out().unwrap(), None);
+    assert!(control.root.join("device-token.json").exists());
+    drop((socket, secrets));
+    control.stop().await;
+}
+
+#[test]
+fn an_interrupted_sign_out_is_finished_at_the_next_start() {
+    use crate::secret_source::{SecretSource, SignedOut};
+    let h = crate::rdv_renew::tests::Harness::new(60 * 86_400_000);
+    let token = h.original.device_token.clone();
+    let pin = h.original.account_signing_key.clone();
+    h.secrets
+        .publish_sign_in(token.clone(), pin.clone())
+        .unwrap();
+    // A copy keeps the owner-only permissions that opening the file requires.
+    let bearer = h.path.with_extension("bearer");
+    std::fs::copy(&h.path, &bearer).unwrap();
+    let account = h.secrets.account_id().unwrap().unwrap();
+    assert!(h
+        .secrets
+        .sign_out_computer(&token, SignedOut::DeviceRemoved));
+    // The record was written and the bearer not yet removed when the process died.
+    std::fs::copy(&bearer, &h.path).unwrap();
+    let store = h.secrets.store_for_test();
+    let reopened = SecretSource::from_keypair(h.keypair.clone(), store.clone());
+    reopened.initialize_credential(&h.path).unwrap();
+    assert!(!h.path.exists());
+    assert!(!reopened.sign_in_recorded().unwrap());
+    assert_eq!(
+        reopened.signed_out().unwrap(),
+        Some(SignedOut::DeviceRemoved)
+    );
+    assert_eq!(
+        reopened.signed_out_key().unwrap(),
+        Some((account, pin.clone()))
+    );
+    // The next sign-in clears the record, and a restart keeps that sign-in.
+    reopened.publish_sign_in(token.clone(), pin).unwrap();
+    let again = SecretSource::from_keypair(h.keypair.clone(), store);
+    again.initialize_credential(&h.path).unwrap();
+    assert_eq!(again.signed_out().unwrap(), None);
+    assert_eq!(again.token().unwrap(), token);
+}
+
+/// Without the record, a missing bearer would look lost and block every join.
+#[test]
+fn a_sign_out_that_cannot_be_recorded_keeps_the_bearer() {
+    let h = crate::rdv_renew::tests::Harness::new(60 * 86_400_000);
+    let token = h.original.device_token.clone();
+    let store = h.secrets.store_for_test();
+    store
+        .observe_sql_for_test(|context| match context.action {
+            rusqlite::hooks::AuthAction::Insert {
+                table_name: "fed_enrollment_state",
+            } => rusqlite::hooks::Authorization::Deny,
+            _ => rusqlite::hooks::Authorization::Allow,
+        })
+        .unwrap();
+    assert!(h
+        .secrets
+        .sign_out_computer(&token, crate::secret_source::SignedOut::DeviceRemoved));
+    store
+        .observe_sql_for_test(|_| rusqlite::hooks::Authorization::Allow)
+        .unwrap();
+    assert!(!h.secrets.sign_in_recorded().unwrap());
+    assert!(h.path.exists());
+    let reopened = crate::secret_source::SecretSource::from_keypair(h.keypair.clone(), store);
+    reopened.initialize_credential(&h.path).unwrap();
+    assert_eq!(reopened.token().unwrap(), token);
+}
+
 #[test]
 fn bad_frame_signature_counts_towards_refused_health() {
     let key = AccountSigningKeyPair::from_seed("account-test", [15; 32]);

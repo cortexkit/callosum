@@ -182,8 +182,14 @@ lockout:
   cuts both ways);
 - it surfaces the condition loudly;
 - it leaves the lockout only through a fresh interactive login plus an
-  explicit local reset of the pinned account key. Callosum has no command for
-  that reset yet, and enrollment never resets the pin.
+  explicit local reset of the pinned account key. Enrollment never resets the
+  pin by itself.
+
+A computer that was signed out because it was removed, or because its sign-in
+expired, keeps the pin of that account (§3.3). If it joins the same account
+again and the key differs, the join is refused. The person can then accept the
+new key with `ck callosum join accept-new-key`, after verifying that it's them.
+Callosum has no command yet for a computer that is still signed in.
 
 The cloud can therefore force a device offline from discovery, which was always
 within its power as denial of service. It can never use a key swap to steer a
@@ -395,6 +401,8 @@ Local time is only a scheduling hint; the service accepts or refuses the proof.
   `account_not_active` (403), and the challenge-step bearer errors
   `auth_failed` and `revoked` (401) stop automatic renewal for that credential
   and log the code once at ERROR.
+- `device_removed` also proves a removal. A computer then enters the
+  removed-device state below.
 - `account_deleted` (403, either step) means the account no longer exists
   (§5.8). It stops renewal and enters the account-deleted state below, not an
   error.
@@ -418,8 +426,8 @@ the current credential for each request.
 and control close `4003 device_token_expired`, enter credential-expired
 recovery: try renewal, and resume dialing on success. Only a terminal refusal
 falls back to waiting for the credential to be replaced by hand; retryable
-failures keep retrying. Other 4003 reasons and `4001 revoked` keep their
-previous behaviour. This expiry extension is distinct from revocation or
+failures keep retrying. Other 4003 reasons keep their previous behaviour, and
+`4001 revoked` starts a check (see "Removed device"). This expiry extension is distinct from revocation or
 rotation: the old token remains valid until its original expiry.
 
 **Deleted account.** HTTP 403 `account_deleted` on the control upgrade or on
@@ -430,6 +438,35 @@ rather than failed, and keeps every local record (paired devices, their
 access, its keys). It is never the account-key mismatch lockout, and it is
 never retried. A later join to an account replaces the stored account and its
 signing-key pin.
+
+**Removed device.** A computer that was removed from its account signs itself
+out, much as it does when the account is deleted. It discards its device token,
+stops dialing and renewing, and reports itself signed out rather than failed. It
+keeps its keys, its paired devices and their access.
+
+Two things prove a removal:
+
+- the computer removed itself, and the service answered `removed`;
+- the renewal challenge answers `device_removed`.
+
+Control close `4001 revoked`, HTTP 401 on the control upgrade and a renewal
+answer `revoked` do not prove it: a replaced token gets the same answers. After
+such a refused connection the client asks for one renewal challenge, and does not
+use it. It asks at most once per refused attempt, inside the normal reconnect and
+renewal backoff. Any answer other than `device_removed` or `account_deleted`
+changes nothing. The same check follows a self-removal that is still `retiring`.
+
+A computer may have been off when it was removed. So when a person joins it to an
+account and it still has a token, it asks once before it answers. In this case
+only, `device_token_expired` also ends the old sign-in, because the service
+refuses an expired token before it looks at the device. That is recorded as an
+expired sign-in, not as a removal.
+
+The computer may join the same account again, with the same keys. The service
+treats that as a first contact (§3.2). The computer remembers the account's
+signing key until its next sign-in and refuses another key for the same account
+(§2.2). A sign-in installed in the meantime is never ended by an answer about the
+old one, even in the same account.
 
 **Vectors.** The test `rdv_renew::tests::cloud_vendored_renewal_vectors` runs
 the client's production exchange, transcript and signature builder, HTTP
@@ -463,6 +500,11 @@ atomically:
   (§7.5). Pipes MUST close within 5 s of the push.
 
 There is never a window in which two tokens are valid.
+
+The close code is the same for a removal and a rotation, so the client asks the
+service which of the two it was. A removed computer signs itself out and can join
+an account again (§3.3, "Removed device"). After a rotation it keeps its
+credential until it is replaced.
 
 ### 3.5 Updating capabilities
 
