@@ -335,7 +335,7 @@ POST /v1/device/enroll             (JWT + proofs)   → device record + token
 
 The response is a success union, not an always-present device token. The other
 HTTP 200 variant is exactly `{status:"pending",enrollment:EnrollmentView,
-enrollment_token:"<opaque>",retry_after_s:60}` (§3.6). Readers continue to
+enrollment_token:"<opaque>",retry_after_s:5}` (§3.6). Readers continue to
 accept an active response without `status` and `enrollment_id`, as sent before
 approval was enforced. They MUST NOT interpret a pending response as an empty or
 missing device credential. The signed HTTP snapshot is unchanged: its payload
@@ -515,9 +515,11 @@ accepted at `/v1/ws`.
   the credential, using a unique temporary file in the same directory, then
   sync and rename. Do not write a device credential while pending.
 - Foreground `ck callosum enroll` prints the locally derived code and asks the
-  person to approve on another device. It polls every 60 s with ±20% jitter,
-  backs off repeated transport failures up to 300 s, and honors the
-  `Retry-After` floor. Ctrl-C leaves custody intact, and a later
+  person to approve on another device. It polls again after the wait that the
+  service names in `retry_after_s` or `Retry-After`: 5 s while the enrollment is
+  younger than ten minutes, then 60 s. Without one it waits 60 s with ±20%
+  jitter. After transport failures it waits 10 s, then twice as long each time,
+  up to 300 s. Ctrl-C leaves custody intact, and a later
   `ck callosum enroll --resume` resumes without a human login.
 - Record when the current bearer was received and refresh after six days of
   uninterrupted waiting, or after the service refuses an expired status
@@ -634,7 +636,7 @@ ordinary enrollment and from device-token renewal.
 
 | Method and path | Auth | Exact request JSON | Exact success JSON |
 |---|---|---|---|
-| GET `/v1/device/enrollments/:id` | E | No body | `{"enrollment":<EnrollmentView>,"retry_after_s":60}` |
+| GET `/v1/device/enrollments/:id` | E | No body | `{"enrollment":<EnrollmentView>,"retry_after_s":5}` |
 | POST `/v1/device/enrollments/:id/proof/challenge` | E; expiry tolerated only for refresh | `{"purpose":"<collect, refresh or withdraw>"}` | `<PossessionChallenge>` |
 | POST `/v1/device/enrollments/:id/collect` | E + P | `{"challenge_id":"<ULID>","ed25519_sig_hex":"<128-hex>"}` | Active enrollment union variant (§3.3) |
 | POST `/v1/device/enrollments/:id/refresh` | E, expiry tolerated + P | `{"challenge_id":"<ULID>","ed25519_sig_hex":"<128-hex>"}` | `{"enrollment_token":"<opaque>","expires_at_ms":"<ms>"}` |

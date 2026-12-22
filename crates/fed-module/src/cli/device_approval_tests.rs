@@ -1394,11 +1394,14 @@ fn withdraw_uses_verified_owner_p_proof_and_deletes_token() {
 }
 
 #[test]
-fn retry_after_overrides_polling_floor_and_transport_errors_back_off() {
+fn the_service_sets_the_wait_and_transport_errors_back_off() {
+    assert_eq!(delay(0, 0, 48), Duration::from_secs(48));
+    assert_eq!(delay(0, 5, 60), Duration::from_secs(5));
     assert_eq!(delay(0, 90, 48), Duration::from_secs(90));
-    assert_eq!(delay(1, 0, 60), Duration::from_secs(120));
-    assert_eq!(delay(2, 0, 60), Duration::from_secs(240));
-    assert_eq!(delay(3, 0, 60), Duration::from_secs(300));
+    assert_eq!(delay(1, 0, 60), Duration::from_secs(10));
+    assert_eq!(delay(2, 0, 60), Duration::from_secs(20));
+    assert_eq!(delay(6, 0, 60), Duration::from_secs(300));
+    assert_eq!(delay(1, 90, 60), Duration::from_secs(90));
     assert_eq!(delay(30, 600, 60), Duration::from_secs(600));
     let dir = Dir::new();
     let device = DeviceKeypair::generate().unwrap();
@@ -1427,7 +1430,7 @@ fn retry_after_overrides_polling_floor_and_transport_errors_back_off() {
         sleeps,
         vec![
             Duration::from_secs(100),
-            Duration::from_secs(120),
+            Duration::from_secs(10),
             Duration::from_secs(420)
         ]
     );

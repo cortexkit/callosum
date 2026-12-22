@@ -1093,11 +1093,7 @@ impl EnrollmentClient {
                 }
                 other => other?,
             };
-        let retry = if pending.enrollment.is_computer_pair() {
-            reply.retry.max(reply.value.retry_after_s)
-        } else {
-            reply.retry
-        };
+        let retry = reply.retry.max(reply.value.retry_after_s);
         let view = reply.value.enrollment;
         if view.account != pending.enrollment.account
             || view.enrollment_id != pending.enrollment.enrollment_id
@@ -1206,13 +1202,16 @@ fn jitter() -> u64 {
     rand::random_range(48..=72)
 }
 
+/// The wait before the next poll. `retry` is what the service asked for, or 0. A person often
+/// approves within a minute and then watches the new device, so while the service answers, its
+/// own short wait counts, and a lost connection is tried again soon.
 fn delay(errors: u32, retry: u64, jittered: u64) -> Duration {
-    let normal = if errors == 0 {
-        jittered
-    } else {
-        (60u64.saturating_mul(1u64 << errors.min(3))).min(300)
+    let own = match (errors, retry) {
+        (0, 0) => jittered,
+        (0, _) => 0,
+        _ => (10u64 << (errors - 1).min(5)).min(300),
     };
-    Duration::from_secs(normal.max(retry))
+    Duration::from_secs(own.max(retry))
 }
 
 fn retry_delay(error: &EnrollmentError, errors: &mut u32) -> Option<Duration> {

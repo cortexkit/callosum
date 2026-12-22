@@ -1500,13 +1500,13 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         }.items()
     },
     "test-vectors/device-approval-server/enroll-flow.json": {
-        "sha256": "8556df675150789cf3139df97206e5e23171e00aaf59a2aaea25636b321c24f1",
-        "source_repo": "cortexkit-cloud (enroll-flow-vectors-v1)",
+        "sha256": "e3abfd990041b596c6f2080866be401a5272a610b21646f4e95435e3219b8c06",
+        "source_repo": "cortexkit-cloud (7a1dd2b8)",
         "source_path": "test-vectors/device-approval-server/enroll-flow.json",
     },
     "test-vectors/device-approval-pair/SHA256SUMS": {
-        "sha256": "da71faf26a109c564d48ef16b3b117148543972fcc710c65c1e4e1b0cd044940",
-        "source_repo": "cortexkit-cloud (device-approval-pair-vectors-v3)",
+        "sha256": "44d1b0ec85861337730af5e34922c87d39ed8c8ccf253d1f5c754ceb9ba02229",
+        "source_repo": "cortexkit-cloud (7a1dd2b8)",
         "source_path": "test-vectors/device-approval-pair/SHA256SUMS",
     },
     "test-vectors/device-approval-pair/README.md": {
@@ -1515,8 +1515,8 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "test-vectors/device-approval-pair/README.md",
     },
     "test-vectors/device-approval-pair/pair-flow.json": {
-        "sha256": "c60a517ef131fee711f3a138aedeb9853b4accbb5f32e60dfef5d7ca94c0817d",
-        "source_repo": "cortexkit-cloud (device-approval-pair-vectors-v2)",
+        "sha256": "01de8f1c51113d76ef796216cfe44774e91929926097b42e791939cea23b2a17",
+        "source_repo": "cortexkit-cloud (7a1dd2b8)",
         "source_path": "test-vectors/device-approval-pair/pair-flow.json",
     },
     "test-vectors/device-approval-pair/pair-actions.json": {
