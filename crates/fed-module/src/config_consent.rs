@@ -36,6 +36,7 @@ use cortexkit_store::StoreError;
 use fed_core::identity::PublicKey;
 use serde_json::{json, Map, Value};
 use subc_protocol::consent::{ConsentDecision, ConsentRequest, ConsentResponse, CONSENT_V1};
+use subc_protocol::error_codes;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -138,6 +139,20 @@ impl ServiceError {
         self.code
             .as_deref()
             .is_some_and(|code| FINAL_CARD_CODES.contains(&code))
+    }
+
+    /// Whether the module may have done what was asked. A lost route or a
+    /// timeout carries a code when the daemon reported it and none when the
+    /// client saw it first. Any other code is a definite refusal.
+    fn leaves_outcome_unknown(&self) -> bool {
+        self.code.as_deref().is_none_or(|code| {
+            matches!(
+                code,
+                error_codes::UNKNOWN_CHANNEL
+                    | error_codes::STALE_ROUTE_EPOCH
+                    | error_codes::MODULE_TIMEOUT
+            )
+        })
     }
 }
 
@@ -242,6 +257,27 @@ pub fn reply_result(reply: &[u8]) -> Result<Value, ServiceError> {
         Some(result) if !result.is_null() => Ok(result),
         _ => Err(malformed()),
     }
+}
+
+/// A card Approvals confirmed.
+struct FiledCard {
+    elicitation_id: String,
+    filed_at_ms: u64,
+    expires_at_ms: u64,
+}
+
+#[derive(Debug)]
+enum FilingFailure {
+    /// Approvals refused the filing, so there is no card.
+    Refused,
+    /// The reply was lost or unreadable, so there may be one.
+    Unconfirmed,
+}
+
+fn lifetime_ms(remaining: Duration) -> u64 {
+    u64::try_from(remaining.as_millis())
+        .unwrap_or(u64::MAX)
+        .clamp(1, MAX_BUDGET.as_millis() as u64)
 }
 
 /// How a wait on the card ended.
@@ -366,43 +402,43 @@ impl ConsentHandler {
                 "no available approval surface has an eligible key; the request cannot be raised");
             return ConsentReply::unavailable("no available approval surface has an eligible key");
         }
-        let expires_in_ms = u64::try_from(budget.as_millis())
-            .unwrap_or(u64::MAX)
-            .clamp(1, MAX_BUDGET.as_millis() as u64);
         let correlation = hex::encode(rand::random::<[u8; 16]>());
-        let filed_at_ms = (self.clock)();
-        let params = match filing_params(&request, &correlation, expires_in_ms) {
+        let mut params = match filing_params(&request, &correlation, lifetime_ms(budget)) {
             Ok(params) => params,
             Err(reply) => return reply,
         };
+        // Approvals returns the pending card for a repeated key. The key is
+        // separate from the correlation, which only the binding may carry.
+        params["dedup_key"] = json!(hex::encode(rand::random::<[u8; 16]>()));
         // The filing is not raced against a cancel: a card whose filing was
         // abandoned mid-call might exist without an id to withdraw it by.
-        let filed = self
-            .cingulate
-            .call("consent.request", params, CALL_TIMEOUT)
-            .await;
-        let elicitation_id = match filed {
-            Ok(result) => match result["elicitation_id"].as_str() {
-                Some(id) if !id.is_empty() => id.to_string(),
-                _ => {
-                    tracing::warn!(target: "consent", "Cingulate's filing reply has no card id");
-                    return ConsentReply::unavailable("the approval card could not be filed");
+        let mut filed = self.file_card(&params).await;
+        if matches!(filed, Err(FilingFailure::Unconfirmed)) {
+            // The card may already be on people's screens. File it again to
+            // learn its id, even after a cancel or at the end of the budget:
+            // without the id it stays answerable with nobody listening.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            params["expires_in_ms"] = json!(lifetime_ms(remaining));
+            filed = self.file_card(&params).await;
+        }
+        let filed = match filed {
+            Ok(filed) => filed,
+            Err(failure) => {
+                if matches!(failure, FilingFailure::Unconfirmed) {
+                    tracing::warn!(target: "consent",
+                        "the approval card could not be confirmed; it may stay open until it expires");
                 }
-            },
-            Err(error) => {
-                tracing::warn!(target: "consent",
-                    code = error.code.as_deref().unwrap_or("none"),
-                    "Cingulate refused the approval card");
                 return ConsentReply::unavailable("the approval card could not be filed");
             }
         };
+        let elicitation_id = filed.elicitation_id;
         let card = CardBinding {
             elicitation_id: elicitation_id.clone(),
             round: 0,
             plan_digest: request.plan_digest.as_str().to_string(),
             base_revision: request.base_revision.to_string(),
-            filed_at_ms,
-            expires_at_ms: filed_at_ms.saturating_add(expires_in_ms),
+            filed_at_ms: filed.filed_at_ms,
+            expires_at_ms: filed.expires_at_ms,
         };
         let settled = tokio::select! {
             biased;
@@ -419,6 +455,42 @@ impl ConsentHandler {
             Settled::Approved | Settled::Cancelled | Settled::Expired => {
                 self.withdraw(&elicitation_id).await;
                 ConsentReply::declined(&request)
+            }
+        }
+    }
+
+    /// File the card once. A repeat of a filing whose reply was lost restarts
+    /// the card's lifetime, so its times come from the filing that answered.
+    async fn file_card(&self, params: &Value) -> Result<FiledCard, FilingFailure> {
+        let filed_at_ms = (self.clock)();
+        let lifetime_ms = params["expires_in_ms"].as_u64().unwrap_or(0);
+        match self
+            .cingulate
+            .call("consent.request", params.clone(), CALL_TIMEOUT)
+            .await
+        {
+            Ok(result) => match result["elicitation_id"].as_str() {
+                Some(id) if !id.is_empty() => Ok(FiledCard {
+                    elicitation_id: id.to_string(),
+                    filed_at_ms,
+                    expires_at_ms: filed_at_ms.saturating_add(lifetime_ms),
+                }),
+                _ => {
+                    tracing::warn!(target: "consent", "Cingulate's filing reply has no card id");
+                    Err(FilingFailure::Unconfirmed)
+                }
+            },
+            Err(error) => {
+                let failure = if error.leaves_outcome_unknown() {
+                    FilingFailure::Unconfirmed
+                } else {
+                    FilingFailure::Refused
+                };
+                tracing::warn!(target: "consent",
+                    code = error.code.as_deref().unwrap_or("none"),
+                    ?failure,
+                    "the approval card was not filed");
+                Err(failure)
             }
         }
     }
