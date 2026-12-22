@@ -360,7 +360,7 @@ async fn a_draining_module_end_still_yields_to_revocation_rotation_and_close() {
                 .authority
                 .change(|authority| authority.static_expose = Arc::from([])),
             END_ROTATING => fixture.relay.end_all(END_ROTATING).await,
-            _ => fixture.relay.close_session().await,
+            _ => fixture.relay.close_session(false).await,
         }
         let ended = (DECISION_ENDED.to_string(), Some(trigger.to_string()));
         if trigger == END_SESSION_CLOSED {

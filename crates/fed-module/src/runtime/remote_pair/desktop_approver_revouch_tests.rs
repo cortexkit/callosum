@@ -112,7 +112,7 @@ async fn desktop_approver_revouch_vectors_match_production() {
                     Some(1),
                     "Alfonso Desktop",
                     br#"{"method":"callosum.consent_key_status","params":{}}"#,
-                    &NoopNotices,
+                    std::sync::Arc::new(NoopNotices),
                     None,
                 )
                 .await;

@@ -2861,8 +2861,8 @@ key was deleted, or `{"state":"none"}` if the pairing already held no key. A
 retry of the same effect replays the recorded reply. After removal, status
 returns `none` and the app's `approval_key_fingerprint` disappears from the
 `claustrum` projection of `paired_devices_read` and `paired_devices_watch`.
-The paired-device watch is notified of that change. Phone rows never include
-this field. Production samples are in `test-vectors/desktop-approver-v2.2/`.
+The paired-device watch is notified of that change. A phone's row loses its
+approval-key members in the same way. Production samples are in `test-vectors/desktop-approver-v2.2/`.
 
 For `consent/v1`, Connected Devices can file a `config_plan` card when a phone
 has a key registered with release-build proof (fed-wire.md §3.6.1), or a paired
@@ -2920,7 +2920,10 @@ The device must be a release-proven phone or an app in the current roster.
 Both need a key registered for that pairing; a device without one returns
 `unavailable` with `no_key`. App routes do not carry a production build stamp.
 Until the presence registry is ready, Connected Devices replies `unavailable`
-with reason `not_ready`.
+with reason `not_ready`. It gives the same reply to every new presence or review
+request once the daemon has announced that it will stop Connected Devices, and
+sends no notice or alert for it. Requests that are already open can still be
+answered; fed-wire.md §8.7 and §8.9 have the rules.
 
 `callosum.presence_watch {}` is a live watch for requests sent to this device.
 A newly opened watch first sends every request still open for this device.
@@ -2938,6 +2941,12 @@ ends, the watch sends `{"request_id":"<32 hex>","ended":"answered"}`; `ended` ca
 also be `expired` or `withdrawn`. The watch stays open for other requests.
 Removing the pairing's key ends its open requests as `withdrawn` on the device
 watch and `unavailable` with reason `no_key` to the daemon.
+Replacing the key ends the device's open presence watches as `lagged`.
+Registering a key again after a removal ends those that opted in to any-device
+notices or reviews, because the removal cleared the opt-in. Open the watch
+again: a request for this device stays open, is replayed there, and is answered
+with the new key.
+Registering the key the pairing already has changes nothing.
 
 After the device verifies the person, it calls `callosum.presence_answer` with
 `{request_id, statement, signature}`. The `statement` is exact RFC 8785 canonical
@@ -2968,14 +2977,17 @@ different decision gets `fed_presence_already_answered`. Each answer is audited
 separately, without recording the statement or signature.
 
 A missing request, or one for another device or pairing, gets
-`fed_presence_unknown`. A recent expired request gets `fed_presence_expired`
+`fed_presence_unknown`. If the computer cannot read its own records to check an
+answer or a status query, it answers `fed_internal` instead: the request may
+still be open, and the same answer can be sent again. A recent expired request gets `fed_presence_expired`
 only on the request's device and current pairing. `fed_presence_bad_statement`
 has `detail.reason`: `members` for the wrong shape or member types, `value`
 for incorrect values, `canonical` for noncanonical JSON, or `signature` when
 the signature cannot be verified. For the request, an approval means `verified`
 and a signed or unsigned decline means `declined`. If it cannot be shown, the
 result is `unavailable` with `not_release_proven`, `no_key`, `not_connected`,
-`bad_request`, or `busy` (eight requests are already pending for the device).
+`bad_request`, `busy` (eight requests are already pending for the device), or
+`internal` (the device's records could not be read).
 Expiry returns `unavailable` with `timed_out`. See `test-vectors/presence-v1/`
 and `test-vectors/desktop-approver-v2.5/` for production-generated examples.
 
@@ -3013,15 +3025,29 @@ record or a Desktop with a confirmed key. The computer returns `unavailable`
 with `not_connected` immediately if there is no such device. Otherwise, it
 notifies eligible devices with open opted-in watches and holds the request
 until `expires_at_ms` even when no watch is open. Disconnecting the last watch
-does not end the hold. A new request past 32 holds returns `unavailable` with
-`busy`; holds do not survive a computer process restart.
+does not end the hold. The daemon can have at most 16 requests open with
+Connected Devices at once, counting held any-device requests, device-route
+requests and settings approvals together: the client library answers the next
+one with the error `resource_exhausted`. Connected Devices' own limit is higher
+and applies if that one is raised: a new request past 32 holds returns
+`unavailable` with `busy`. Holds do not survive a computer process restart.
 
 At the start of the hold, Connected Devices asks Agent Coordination
 (`prefrontal`) to send one plain "A confirmation is waiting" alert to each
 eligible opted-in phone that did not get the watch notice. Desktops do not get
-this alert. A phone whose watch closes later does not get another chance at an
-alert for the same request. The alert is only a hint to reconnect: it has no
-request summary or approval action.
+this alert. The alert is only a hint to reconnect: it has no request summary or
+approval action.
+
+A phone that was sent the request can still get the alert later, if its
+connection is lost (no authenticated traffic for three keepalive intervals, or a
+transport error) while the request is unanswered: it may never have shown the
+request. The alert goes out when the computer notices the loss, with the
+request's original expiry. Each phone gets at most one alert per request, so a
+person can be alerted about a request they already saw. None is sent when the
+phone unsubscribed or said goodbye, when Connected Devices itself ended the
+watch or the session, when another live watch of that phone was sent the
+request, when the phone's pairing, key or opt-in has changed, when less than
+ten seconds are left, or during a daemon drain.
 
 Connected Devices calls `push.confirmation_waiting` on its own local management
 route (`reserved:callosum`), not through a paired device's route. It sends the
@@ -3051,10 +3077,16 @@ The daemon gets `verified` or `declined` and the answering fingerprint in
 `{}`. A late answer from another participant gets `fed_presence_already_answered`.
 
 A daemon cancellation or loss of the daemon request sends `withdrawn` to every
-participant; expiry sends `expired`. Removing a pairing's approval key withdraws
-that pairing's notice but does not settle the request on the other devices.
+participant; expiry sends `expired`. Removing or replacing a pairing's approval
+key withdraws that pairing's notice but does not settle the request on the other
+devices. A device with a new key joins only requests that start after it.
 A lost watch, closing a prompt, cancelling an OS prompt, or failing to unlock
 is not an answer.
+An answer does not need an open watch. It counts if the device was sent the
+request, even if its watch has closed since, as long as its pairing, key and
+opt-in are unchanged. A device that was never sent the request, opted out,
+lost its key or replaced it gets `fed_presence_unknown`. The same holds for an
+answer to a full review.
 Clients close the prompt permanently for `fed_presence_already_answered`,
 `fed_presence_expired`, and `fed_presence_unknown`. A `fed_presence_bad_statement`
 rejects only that answer. While the request is still open, the device may
@@ -3711,3 +3743,4 @@ the test-vector set that publishes them.
 | Waiting calls retired | Removed waiting calls, their result notices and the `deferred-v1` feature, and removed callosum's tool-provider operations (`role.describe`, `tool.catalog`) and the `federation_call_*` tools. |
 | `push-submit-vectors-v3.3` | Added the fixed `confirmation_waiting` alert with a required expiry; its silent withdrawal can be sent after the deadline. |
 | Reviewed phone operations | Added a built-in declaration for `mcp-stdio-adapter`'s `connectors.list` query and `connectors.watch` watch, available to release-proven phones under the usual per-device switches and declaration checks. |
+| Late confirmation alert | A phone whose connection is lost before it answers a shared confirmation or review gets its one `push.confirmation_waiting` alert when the loss is noticed. Before, a notice handed to a dead connection counted as delivered and the phone got no alert. No new wire vocabulary. |

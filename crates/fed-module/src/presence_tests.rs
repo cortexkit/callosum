@@ -54,6 +54,7 @@ impl Fixture {
                 Arc::new(FedStore::open(&descriptor).unwrap()),
                 PublicKey::from_hex(COMPUTER).unwrap(),
                 None,
+                ServingDrain::new(),
                 move |_| proof_check.load(Ordering::Acquire),
             ),
             proof,
@@ -189,6 +190,16 @@ async fn notice(watch: &mut dyn ModuleWatch) -> Value {
 
 async fn reply(task: tokio::task::JoinHandle<PresenceReply>) -> PresenceReply {
     tokio::time::timeout(WAIT, task).await.unwrap().unwrap()
+}
+
+/// A settled request replies before its audit row is written. Wait for the
+/// rows of every request that has replied; none may still be open.
+async fn audits_written(registry: &PresenceRegistry) {
+    registry.tasks.close();
+    tokio::time::timeout(WAIT, registry.tasks.wait())
+        .await
+        .expect("a presence request never finished");
+    registry.tasks.reopen();
 }
 
 pub(crate) fn unsigned(notice: &Value) -> Value {
@@ -1748,6 +1759,7 @@ async fn presence_hold_remembered_opt_in_survives_restart_but_not_approval_key_c
         Arc::clone(&g.f.registry.store),
         PublicKey::from_hex(COMPUTER).unwrap(),
         None,
+        ServingDrain::new(),
         move |_| proof.load(Ordering::Acquire),
     );
     let cancel = CancellationToken::new();
@@ -2240,6 +2252,7 @@ async fn presence_any_racing_approvals_settle_once_and_audit_the_winner() {
     assert_any_reply(any_reply(task).await, PresenceOutcome::Verified, g.f.phone);
     assert_eq!(notice(&mut *phone).await["ended"], "answered");
     assert_eq!(notice(&mut *app).await["ended"], "withdrawn");
+    audits_written(&g.f.registry).await;
     let rows = audit_cli_rows(&g.f.root.join("store.db")).unwrap();
     let rows: Vec<_> = rows
         .iter()
@@ -2270,7 +2283,7 @@ async fn presence_any_late_join_disconnect_and_key_removal_are_not_answers() {
     let on_app = any_notice(&mut task, &mut *app).await;
     assert_eq!(on_app["request_id"], on_phone["request_id"]);
     drop(app);
-    assert_eq!(g.answer_app(unsigned(&on_app)).await["code"], UNKNOWN);
+    assert!(!task.is_finished(), "a closed watch is not an answer");
     let mut app = g.watch(g.app, true).await;
     assert_eq!(any_notice(&mut task, &mut *app).await, on_app);
     assert_eq!(g.f.registry.remove_key(g.app, 2).await.unwrap(), Some(true));
@@ -2308,6 +2321,7 @@ async fn presence_any_checks_recorded_proof_key_and_opt_in_at_request_time() {
     assert_eq!(no_release.reply, unavailable("not_connected"));
     assert_eq!(no_release.device, None);
     assert_eq!(no_release.devices_reached, 0);
+    audits_written(&g.f.registry).await;
     let rows = audit_cli_rows(&g.f.root.join("store.db")).unwrap();
     let row = rows
         .iter()
@@ -2649,6 +2663,7 @@ async fn presence_answer_approval_retries_but_completes_only_once() {
         f.answer_as(other, Some(1), unsigned(&initial)).await["code"],
         "fed_presence_unknown"
     );
+    audits_written(&f.registry).await;
     let rows = audit_cli_rows(&f.root.join("store.db")).unwrap();
     let rows: Vec<_> = rows
         .iter()
@@ -3055,4 +3070,658 @@ async fn presence_vectors_production_matches_published_samples() {
             .join("../../test-vectors/presence-v1/cases.json");
         assert_eq!(std::fs::read(path).unwrap(), bytes.as_bytes());
     }
+}
+
+/// Make every read of the approval keys fail while this is held.
+struct BrokenKeyReads<'a>(&'a Fixture);
+
+impl<'a> BrokenKeyReads<'a> {
+    fn new(f: &'a Fixture) -> Self {
+        Self::rename(f, "consent_keys", "consent_keys_away");
+        Self(f)
+    }
+
+    fn rename(f: &Fixture, from: &str, to: &str) {
+        rusqlite::Connection::open(f.root.join("store.db"))
+            .unwrap()
+            .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .unwrap();
+    }
+}
+
+impl Drop for BrokenKeyReads<'_> {
+    fn drop(&mut self) {
+        Self::rename(self.0, "consent_keys_away", "consent_keys");
+    }
+}
+
+fn answer_body(params: &Value) -> Vec<u8> {
+    serde_json::to_vec(&json!({"method": ANSWER, "params": params})).unwrap()
+}
+
+#[tokio::test]
+async fn presence_failed_store_read_is_never_a_final_answer() {
+    let g = AnyFixture::new();
+    let registry = &g.f.registry;
+    let mut watch = g.watch(g.f.phone, true).await;
+    let mut task = g.start(101, CancellationToken::new());
+    let shown = any_notice(&mut task, &mut *watch).await;
+    let approval = signed(&shown, Answer::Approve, &g.f.key);
+
+    let broken = BrokenKeyReads::new(&g.f);
+    let answered = registry
+        .serve_answer(g.f.phone, Some(1), &answer_body(&approval))
+        .await;
+    assert!(
+        matches!(answered, DispatchOutcome::Internal(_)),
+        "{answered:?}"
+    );
+    let status = registry
+        .serve_request_status(
+            g.f.phone,
+            Some(1),
+            &serde_json::to_vec(&status_call(&shown["request_ref"])).unwrap(),
+        )
+        .await;
+    assert!(matches!(status, DispatchOutcome::Internal(_)), "{status:?}");
+    let reopened = registry
+        .watch_opts(g.f.phone, Some(1), any_options(true))
+        .await;
+    assert_eq!(reopened.err(), Some(FED_TARGET_UNAVAILABLE));
+    assert_eq!(
+        registry
+            .request(g.f.req(102), CancellationToken::new())
+            .await,
+        unavailable("internal")
+    );
+    drop(broken);
+
+    assert_eq!(g.f.answer(approval).await, json!({}));
+    assert_any_reply(any_reply(task).await, PresenceOutcome::Verified, g.f.phone);
+}
+
+/// Hold the store's only connection until this is dropped.
+struct StoreStall {
+    release: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StoreStall {
+    fn new(store: &Arc<FedStore>) -> Self {
+        let (entered, holding) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let store = Arc::clone(store);
+        let thread = std::thread::spawn(move || {
+            // The removal asks this inside its transaction, and an answer of
+            // "no longer live" leaves the store unchanged.
+            let removed = store.local_approval_key_remove(|| {
+                entered.send(()).unwrap();
+                let _ = released.recv();
+                false
+            });
+            assert_eq!(removed.unwrap(), None);
+        });
+        holding.recv().unwrap();
+        Self {
+            release: Some(release),
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for StoreStall {
+    fn drop(&mut self) {
+        drop(self.release.take());
+        let _ = self.thread.take().unwrap().join();
+    }
+}
+
+#[tokio::test]
+async fn presence_store_stall_during_an_answer_leaves_the_state_free() {
+    let g = AnyFixture::new();
+    let mut watch = g.watch(g.f.phone, true).await;
+    let mut task = g.start(103, CancellationToken::new());
+    let shown = any_notice(&mut task, &mut *watch).await;
+    let body = answer_body(&signed(&shown, Answer::Approve, &g.f.key));
+
+    let stall = StoreStall::new(&g.f.registry.store);
+    let (registry, phone) = (Arc::clone(&g.f.registry), g.f.phone);
+    let answer = tokio::spawn(async move { registry.serve_answer(phone, Some(1), &body).await });
+    tokio::time::timeout(WAIT, async {
+        while g.f.registry.key_gate.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the answer never started");
+    for _ in 0..50 {
+        assert!(
+            g.f.registry.state.try_lock().is_ok(),
+            "an answer waiting for the store holds the presence state"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(!answer.is_finished());
+    drop(stall);
+    assert!(matches!(
+        tokio::time::timeout(WAIT, answer).await.unwrap().unwrap(),
+        DispatchOutcome::Response { .. }
+    ));
+    assert_any_reply(any_reply(task).await, PresenceOutcome::Verified, g.f.phone);
+}
+
+/// Submit `params`, close `watch` while the answer still waits to be checked,
+/// and return the reply.
+async fn answer_then_close(g: &AnyFixture, params: Value, watch: Box<dyn ModuleWatch>) -> Value {
+    use std::{future::Future, task::Poll};
+
+    let gate = g.f.registry.key_gate.lock().await;
+    let mut answer = std::pin::pin!(g.f.answer(params));
+    std::future::poll_fn(|cx| {
+        assert!(answer.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    drop(watch);
+    drop(gate);
+    tokio::time::timeout(WAIT, answer).await.unwrap()
+}
+
+#[tokio::test]
+async fn presence_any_answer_sent_before_the_watch_closes_still_counts() {
+    let g = AnyFixture::new();
+    for (id, decision, outcome) in [
+        (111, Answer::Approve, PresenceOutcome::Verified),
+        (112, Answer::Decline, PresenceOutcome::Declined),
+    ] {
+        let mut watch = g.watch(g.f.phone, true).await;
+        let mut task = g.start(id, CancellationToken::new());
+        let shown = any_notice(&mut task, &mut *watch).await;
+        let params = match decision {
+            Answer::Approve => signed(&shown, decision, &g.f.key),
+            Answer::Decline => unsigned(&shown),
+        };
+        assert_eq!(answer_then_close(&g, params, watch).await, json!({}));
+        assert_any_reply(any_reply(task).await, outcome, g.f.phone);
+    }
+
+    // Another request started after the watch closed must not lose the answer.
+    let mut watch = g.watch(g.f.phone, true).await;
+    let mut task = g.start(113, CancellationToken::new());
+    let shown = any_notice(&mut task, &mut *watch).await;
+    drop(watch);
+    let cancel = CancellationToken::new();
+    let later = g.start(114, cancel.clone());
+    wait_for_hold(&g, 114, &later).await;
+    let approval = signed(&shown, Answer::Approve, &g.f.key);
+    assert_eq!(g.f.answer(approval).await, json!({}));
+    assert_any_reply(any_reply(task).await, PresenceOutcome::Verified, g.f.phone);
+    cancel.cancel();
+    any_reply(later).await;
+}
+
+#[tokio::test]
+async fn presence_review_answer_sent_before_the_watch_closes_still_counts() {
+    let mut g = AnyFixture::new();
+    Arc::get_mut(&mut g.f.registry).unwrap().now_ms = || REVIEW_TEST_NOW;
+    let mut watch = review_watch(&g, g.f.phone, REVIEW_TEST_CAP).await;
+    let task = start_review(
+        &g,
+        review_request(115, None, None),
+        CancellationToken::new(),
+    );
+    let shown = notice(&mut *watch).await;
+    let approval = signed(&shown, Answer::Approve, &g.f.key);
+    assert_eq!(answer_then_close(&g, approval, watch).await, json!({}));
+    let settled = join_review(task).await;
+    assert_eq!(settled["outcome"], "verified");
+    assert_eq!(settled["device"], g.f.phone.fingerprint());
+
+    // A device that opted out of reviews since is refused.
+    let mut watch = review_watch(&g, g.f.phone, REVIEW_TEST_CAP).await;
+    let cancel = CancellationToken::new();
+    let task = start_review(&g, review_request(116, None, None), cancel.clone());
+    let shown = notice(&mut *watch).await;
+    drop(watch);
+    drop(g.watch(g.f.phone, true).await);
+    let approval = signed(&shown, Answer::Approve, &g.f.key);
+    assert_eq!(g.f.answer(approval).await["code"], UNKNOWN);
+    cancel.cancel();
+    assert_eq!(join_review(task).await["reason"], "withdrawn");
+}
+
+#[tokio::test]
+async fn presence_any_refuses_a_device_that_never_saw_the_request_or_opted_out() {
+    let g = AnyFixture::new();
+    g.vouch_p256();
+    drop(g.watch(g.app, true).await);
+    let mut watch = g.watch(g.f.phone, true).await;
+    let cancel = CancellationToken::new();
+    let mut task = g.start(117, cancel.clone());
+    let on_phone = any_notice(&mut task, &mut *watch).await;
+
+    // The desktop may join this request, but no notice has reached it yet.
+    let mut on_app = on_phone.clone();
+    on_app["device_fingerprint"] = g.app.fingerprint().into();
+    on_app["pairing_id"] = format!("{INCARNATION}:2").into();
+    for params in [
+        signed(&on_app, Answer::Approve, &g.app_key),
+        unsigned(&on_app),
+    ] {
+        assert_eq!(g.answer_app(params).await["code"], UNKNOWN);
+    }
+
+    drop(watch);
+    drop(g.watch(g.f.phone, false).await);
+    let approval = signed(&on_phone, Answer::Approve, &g.f.key);
+    assert_eq!(g.f.answer(approval).await["code"], UNKNOWN);
+    assert!(!task.is_finished());
+    cancel.cancel();
+    assert_eq!(any_reply(task).await.reply, unavailable("withdrawn"));
+}
+
+struct SilentNotices;
+
+#[async_trait::async_trait]
+impl crate::config_consent::ModuleService for SilentNotices {
+    async fn call(
+        &self,
+        _: &str,
+        _: Value,
+        _: Duration,
+    ) -> Result<Value, crate::config_consent::ServiceError> {
+        Ok(json!({}))
+    }
+}
+
+/// Register the phone's key the way its own session does.
+async fn register_over_session(g: &AnyFixture, key: &SigningKey) -> Value {
+    let keys = crate::consent_key::ConsentKeys::new(
+        Arc::clone(&g.f.registry.store),
+        PublicKey::from_hex(COMPUTER).unwrap(),
+    );
+    let point = key.verifying_key().to_encoded_point(false);
+    let body = json!({
+        "method": crate::consent_key::REGISTER_OPERATION,
+        "params": {"public_key": URL_SAFE_NO_PAD.encode(point.as_bytes())},
+    });
+    match keys
+        .serve(
+            g.f.phone,
+            Some(1),
+            "Test iPhone",
+            &serde_json::to_vec(&body).unwrap(),
+            Arc::new(SilentNotices),
+            Some(&g.f.registry),
+        )
+        .await
+    {
+        DispatchOutcome::Response { body, .. } => serde_json::from_slice(&body).unwrap(),
+        other => panic!("registration failed: {other:?}"),
+    }
+}
+
+/// The watch ends after its last notice and reports backpressure. The app sees
+/// that as `lagged`, which tells it to open the watch again.
+async fn assert_watch_ended(watch: &mut dyn ModuleWatch) {
+    let next = tokio::time::timeout(WAIT, watch.next()).await.unwrap();
+    assert!(next.is_none(), "the watch is still open");
+    assert!(matches!(watch.closed().await, ModuleWatchEnd::Backpressure));
+}
+
+#[tokio::test]
+async fn presence_any_replaced_key_withdraws_and_ends_the_open_watch() {
+    let g = AnyFixture::new();
+    g.vouch_p256();
+    let mut phone = g.watch(g.f.phone, true).await;
+    let mut app = g.watch(g.app, true).await;
+    let mut task = g.start(121, CancellationToken::new());
+    let on_phone = any_notice(&mut task, &mut *phone).await;
+    let on_app = any_notice(&mut task, &mut *app).await;
+
+    let repeated = register_over_session(&g, &g.f.key).await;
+    assert_eq!(repeated["state"], "already_registered");
+    no_presence_notice(&mut *phone).await;
+
+    let replacement = SigningKey::from_slice(&[0x5c; 32]).unwrap();
+    let replaced = register_over_session(&g, &replacement).await;
+    assert_eq!(replaced["state"], "replaced");
+    assert_eq!(
+        notice(&mut *phone).await,
+        json!({"request_id":on_phone["request_id"],"request_ref":on_phone["request_ref"],"ended":"withdrawn"})
+    );
+    assert_watch_ended(&mut *phone).await;
+    for key in [&g.f.key, &replacement] {
+        let late = g.f.answer(signed(&on_phone, Answer::Approve, key)).await;
+        assert_eq!(late["code"], UNKNOWN);
+    }
+    assert!(!task.is_finished());
+
+    let mut phone = g.watch(g.f.phone, true).await;
+    no_presence_notice(&mut *phone).await;
+    assert_eq!(g.answer_app(unsigned(&on_app)).await, json!({}));
+    assert_any_reply(any_reply(task).await, PresenceOutcome::Declined, g.app);
+    let mut next = g.start(122, CancellationToken::new());
+    let shown = any_notice(&mut next, &mut *phone).await;
+    let approval = signed(&shown, Answer::Approve, &replacement);
+    assert_eq!(g.f.answer(approval).await, json!({}));
+    assert_any_reply(any_reply(next).await, PresenceOutcome::Verified, g.f.phone);
+}
+
+#[tokio::test]
+async fn presence_replaced_key_answers_a_request_already_open_for_that_device() {
+    let g = AnyFixture::new();
+    let mut watch = g.watch(g.f.phone, true).await;
+    let task = g.f.start(g.f.req(123), CancellationToken::new());
+    let shown = notice(&mut *watch).await;
+    let replacement = SigningKey::from_slice(&[0x5c; 32]).unwrap();
+    register_over_session(&g, &replacement).await;
+    assert_watch_ended(&mut *watch).await;
+    assert!(!task.is_finished());
+
+    let mut watch = g.watch(g.f.phone, true).await;
+    assert_eq!(notice(&mut *watch).await, shown);
+    let old_key = g.f.answer(signed(&shown, Answer::Approve, &g.f.key)).await;
+    assert_eq!(old_key["detail"]["reason"], "signature");
+    let approval = signed(&shown, Answer::Approve, &replacement);
+    assert_eq!(g.f.answer(approval).await, json!({}));
+    assert_eq!(reply(task).await.outcome, PresenceOutcome::Verified);
+}
+
+#[tokio::test]
+async fn presence_key_registered_again_after_removal_ends_the_silenced_watch() {
+    let g = AnyFixture::new();
+    let mut watch = g.watch(g.f.phone, true).await;
+    let removed = g.f.registry.remove_key(g.f.phone, 1).await.unwrap();
+    assert_eq!(removed, Some(true));
+    no_presence_notice(&mut *watch).await;
+    let state = register_over_session(&g, &g.f.key).await;
+    assert_eq!(state["state"], "registered");
+    assert_watch_ended(&mut *watch).await;
+
+    // A pairing's first key leaves alone a watch that opened before it.
+    assert_eq!(
+        g.f.registry.remove_key(g.f.phone, 1).await.unwrap(),
+        Some(true)
+    );
+    let mut watch = g.watch(g.f.phone, true).await;
+    register_over_session(&g, &g.f.key).await;
+    let mut task = g.start(124, CancellationToken::new());
+    let shown = any_notice(&mut task, &mut *watch).await;
+    assert_eq!(g.f.answer(unsigned(&shown)).await, json!({}));
+    any_reply(task).await;
+}
+
+fn presence_rows(f: &Fixture) -> Vec<Option<String>> {
+    audit_cli_rows(&f.root.join("store.db"))
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.tool == "presence_request")
+        .map(|row| row.outcome)
+        .collect()
+}
+
+#[tokio::test]
+async fn presence_requests_during_a_drain_are_refused_without_an_alert() {
+    let mut g = AnyFixture::new();
+    let mut calls = AlertCalls::install(&mut g, WaitingReply::Sent, 8);
+    Arc::get_mut(&mut g.f.registry).unwrap().now_ms = || REVIEW_TEST_NOW;
+    // The phone opted in to everything and is away, so each shared request
+    // would be held and alerted for.
+    let options = watch_params(
+        &json!({"any_device": true, "reviews": true}),
+        REVIEW_TEST_CAP,
+    );
+    let watch = g.f.registry.watch_opts(g.f.phone, Some(1), options).await;
+    drop(watch.unwrap());
+    assert!(g.f.registry.drain.begin_draining());
+
+    let cancel = CancellationToken::new();
+    let shared = any_reply(g.start(171, cancel.clone())).await;
+    assert_eq!(shared.reply, unavailable("not_ready"));
+    let review = start_review(&g, review_request(172, None, None), cancel.clone());
+    assert_eq!(join_review(review).await["reason"], "not_ready");
+    let device = g.f.registry.request(g.f.req(173), cancel).await;
+    assert_eq!(device, unavailable("not_ready"));
+    calls.no_more().await;
+}
+
+#[tokio::test]
+async fn presence_settled_request_replies_before_its_audit_row() {
+    let f = Fixture::new();
+    f.register(&f.key);
+    let mut watch = f.watch().await;
+    let cancel = CancellationToken::new();
+    let task = f.start(f.req(131), cancel.clone());
+    notice(&mut *watch).await;
+
+    let stall = StoreStall::new(&f.registry.store);
+    cancel.cancel();
+    assert_eq!(reply(task).await, unavailable("withdrawn"));
+    assert!(presence_rows(&f).is_empty());
+    // Shutdown waits for the row the reply did not wait for.
+    let registry = Arc::clone(&f.registry);
+    let mut drain = tokio::spawn(async move { registry.drain(WAIT).await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut drain)
+            .await
+            .is_err(),
+        "shutdown left the audit row behind"
+    );
+    drop(stall);
+    assert!(tokio::time::timeout(WAIT, drain).await.unwrap().unwrap());
+    assert_eq!(presence_rows(&f), [Some("unavailable".to_owned())]);
+}
+
+#[tokio::test]
+async fn presence_drain_withdraws_open_requests_and_writes_their_rows() {
+    let f = Fixture::new();
+    f.register(&f.key);
+    let mut watch = f.watch().await;
+    let task = f.start(f.req(132), CancellationToken::new());
+    notice(&mut *watch).await;
+    assert!(f.registry.drain(WAIT).await);
+    assert_eq!(reply(task).await, unavailable("withdrawn"));
+    assert_eq!(notice(&mut *watch).await["ended"], "withdrawn");
+    assert_eq!(presence_rows(&f), [Some("unavailable".to_owned())]);
+}
+
+/// Wait until the registry has handled a watch it was told was lost.
+async fn loss_handled(g: &AnyFixture) {
+    // The handling starts by taking the key gate, which is first come, first
+    // served, and holds it until any alert has been started.
+    tokio::task::yield_now().await;
+    drop(g.f.registry.key_gate.lock().await);
+}
+
+#[tokio::test]
+async fn presence_alert_follows_a_lost_connection_exactly_once() {
+    let mut g = AnyFixture::new();
+    let mut calls = AlertCalls::install(&mut g, WaitingReply::Sent, 8);
+    let mut watch = g.watch(g.f.phone, true).await;
+    let cancel = CancellationToken::new();
+    let mut task = g.start(141, cancel.clone());
+    let shown = any_notice(&mut task, &mut *watch).await;
+    calls.no_more().await;
+
+    watch.session_lost();
+    drop(watch);
+    let (waiting, _, _) = calls.next("push.confirmation_waiting").await;
+    assert_eq!(waiting["device"], g.f.phone.fingerprint());
+    for member in ["request_ref", "computer", "computer_name", "expires_at_ms"] {
+        assert_eq!(waiting[member], shown[member], "{member}");
+    }
+
+    // One alert per phone and request, however often the connection drops.
+    let mut again = g.watch(g.f.phone, true).await;
+    assert_eq!(any_notice(&mut task, &mut *again).await, shown);
+    again.session_lost();
+    loss_handled(&g).await;
+    calls.no_more().await;
+
+    cancel.cancel();
+    assert_eq!(any_reply(task).await.reply, unavailable("withdrawn"));
+    let (ended, _, _) = calls.next("push.confirmation_ended").await;
+    assert_alert_ended(&waiting, &ended);
+    calls.no_more().await;
+}
+
+#[tokio::test]
+async fn presence_alert_after_a_loss_waits_for_the_last_watch() {
+    let mut g = AnyFixture::new();
+    let mut calls = AlertCalls::install(&mut g, WaitingReply::Sent, 8);
+    let mut old = g.watch(g.f.phone, true).await;
+    let mut task = g.start(142, CancellationToken::new());
+    let shown = any_notice(&mut task, &mut *old).await;
+    // The phone reconnected before the loss of its old connection was noticed.
+    let mut new = g.watch(g.f.phone, true).await;
+    assert_eq!(any_notice(&mut task, &mut *new).await, shown);
+    old.session_lost();
+    loss_handled(&g).await;
+    calls.no_more().await;
+
+    new.session_lost();
+    let (waiting, _, _) = calls.next("push.confirmation_waiting").await;
+    assert_eq!(waiting["request_ref"], shown["request_ref"]);
+    assert_eq!(g.f.answer(unsigned(&shown)).await, json!({}));
+    any_reply(task).await;
+    let (ended, _, _) = calls.next("push.confirmation_ended").await;
+    assert_alert_ended(&waiting, &ended);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum NoLateAlert {
+    Unsubscribed,
+    Desktop,
+    OptedOut,
+    AlreadyAlerted,
+    NearlyExpired,
+    Draining,
+}
+
+/// Lose a watch that was sent a request in a case that sends no late alert.
+async fn no_late_alert(case: NoLateAlert) {
+    let mut g = AnyFixture::new();
+    let mut calls = AlertCalls::install(&mut g, WaitingReply::Sent, 8);
+    g.vouch_p256();
+    let device = match case {
+        NoLateAlert::Desktop => g.app,
+        _ => g.f.phone,
+    };
+    let mut watch = g.watch(device, true).await;
+    let mut request = g.daemon_request(150, ANY_NAME);
+    if case == NoLateAlert::NearlyExpired {
+        let left = LATE_ALERT_MIN_LEFT - Duration::from_secs(1);
+        request.expires_at_ms = fed_core::time::now_ms() + left.as_millis() as u64;
+    }
+    if case == NoLateAlert::AlreadyAlerted {
+        watch.unsubscribe();
+    }
+    let registry = Arc::clone(&g.f.registry);
+    let cancel = CancellationToken::new();
+    let hold = cancel.clone();
+    let mut task = tokio::spawn(async move {
+        registry
+            .request_inner(Request::AnyDevice(request), hold)
+            .await
+    });
+    if case == NoLateAlert::AlreadyAlerted {
+        calls.next("push.confirmation_waiting").await;
+        watch = g.watch(device, true).await;
+    }
+    any_notice(&mut task, &mut *watch).await;
+    match case {
+        NoLateAlert::Unsubscribed => watch.unsubscribe(),
+        NoLateAlert::OptedOut => drop(g.watch(device, false).await),
+        NoLateAlert::Draining => assert!(g.f.registry.drain.begin_draining()),
+        _ => {}
+    }
+    if case != NoLateAlert::Unsubscribed {
+        watch.session_lost();
+    }
+    drop(watch);
+    loss_handled(&g).await;
+    calls.no_more().await;
+    cancel.cancel();
+    any_reply(task).await;
+    if case == NoLateAlert::AlreadyAlerted {
+        calls.next("push.confirmation_ended").await;
+    }
+    calls.no_more().await;
+}
+
+#[tokio::test]
+async fn presence_no_late_alert_after_unsubscribe() {
+    no_late_alert(NoLateAlert::Unsubscribed).await;
+}
+
+#[tokio::test]
+async fn presence_no_late_alert_after_an_answer() {
+    use futures_util::FutureExt;
+
+    let mut g = AnyFixture::new();
+    let mut calls = AlertCalls::install(&mut g, WaitingReply::Sent, 8);
+    let mut watch = g.watch(g.f.phone, true).await;
+    let mut task = g.start(151, CancellationToken::new());
+    let shown = any_notice(&mut task, &mut *watch).await;
+
+    // The answer arrived first and still waits to be checked when the loss is
+    // noticed. The alert must wait for it, and then finds nothing to send.
+    let gate = g.f.registry.key_gate.lock().await;
+    let mut answer = std::pin::pin!(g.f.answer(unsigned(&shown)));
+    assert!(answer.as_mut().now_or_never().is_none());
+    watch.session_lost();
+    drop(watch);
+    calls.no_more().await;
+    drop(gate);
+    assert_eq!(answer.await, json!({}));
+    any_reply(task).await;
+    loss_handled(&g).await;
+    calls.no_more().await;
+}
+
+#[tokio::test]
+async fn presence_no_late_alert_for_a_desktop() {
+    no_late_alert(NoLateAlert::Desktop).await;
+}
+
+#[tokio::test]
+async fn presence_no_late_alert_after_opting_out() {
+    no_late_alert(NoLateAlert::OptedOut).await;
+}
+
+#[tokio::test]
+async fn presence_no_second_alert_after_the_first() {
+    no_late_alert(NoLateAlert::AlreadyAlerted).await;
+}
+
+#[tokio::test]
+async fn presence_no_late_alert_just_before_expiry() {
+    no_late_alert(NoLateAlert::NearlyExpired).await;
+}
+
+#[tokio::test]
+async fn presence_no_late_alert_during_a_drain() {
+    no_late_alert(NoLateAlert::Draining).await;
+}
+
+#[tokio::test]
+async fn presence_alert_follows_a_lost_connection_during_a_review() {
+    let mut g = AnyFixture::new();
+    let mut calls = AlertCalls::install(&mut g, WaitingReply::Sent, 8);
+    Arc::get_mut(&mut g.f.registry).unwrap().now_ms = || REVIEW_TEST_NOW;
+    let mut watch = review_watch(&g, g.f.phone, REVIEW_TEST_CAP).await;
+    let cancel = CancellationToken::new();
+    let task = start_review(&g, review_request(160, None, None), cancel.clone());
+    let shown = notice(&mut *watch).await;
+    watch.session_lost();
+    let (waiting, bytes, _) = calls.next("push.confirmation_waiting").await;
+    assert_eq!(waiting["request_ref"], shown["request_ref"]);
+    assert_eq!(waiting["expires_at_ms"], REVIEW_TEST_EXPIRES);
+    let summary = shown["summary"].as_str().unwrap();
+    assert!(!String::from_utf8(bytes).unwrap().contains(summary));
+    cancel.cancel();
+    join_review(task).await;
+    let (ended, _, _) = calls.next("push.confirmation_ended").await;
+    assert_alert_ended(&waiting, &ended);
 }

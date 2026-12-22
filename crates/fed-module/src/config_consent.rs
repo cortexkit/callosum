@@ -32,9 +32,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use cortexkit_store::StoreError;
 use fed_core::identity::PublicKey;
 use serde_json::{json, Map, Value};
 use subc_protocol::consent::{ConsentDecision, ConsentRequest, ConsentResponse, CONSENT_V1};
+use subc_protocol::error_codes;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -84,6 +86,15 @@ const AWAIT_MARGIN: Duration = Duration::from_secs(5);
 /// before its wait bound, so a failing Cingulate is not called in a tight loop.
 const RETRY_PAUSE: Duration = Duration::from_secs(1);
 
+/// After one of these Approvals never answers for the card again, so neither a
+/// wait on it nor a report about it is repeated.
+const FINAL_CARD_CODES: [&str; 4] = [
+    "elicitation_expired",
+    "elicitation_not_found",
+    "elicitation_requester_refused",
+    "elicitation_invalid_request",
+];
+
 /// The HELLO `control_ops` callosum adds beyond the SDK's own, given whether
 /// `consent/v1` is served. The SDK adapter passes [`CONSENT_V1_SERVED`].
 pub fn extra_control_ops(consent_served: bool) -> Vec<&'static str> {
@@ -121,6 +132,28 @@ impl ConsentReply {
 pub struct ServiceError {
     pub code: Option<String>,
     pub message: String,
+}
+
+impl ServiceError {
+    fn ends_card(&self) -> bool {
+        self.code
+            .as_deref()
+            .is_some_and(|code| FINAL_CARD_CODES.contains(&code))
+    }
+
+    /// Whether the module may have done what was asked. A lost route or a
+    /// timeout carries a code when the daemon reported it and none when the
+    /// client saw it first. Any other code is a definite refusal.
+    fn leaves_outcome_unknown(&self) -> bool {
+        self.code.as_deref().is_none_or(|code| {
+            matches!(
+                code,
+                error_codes::UNKNOWN_CHANNEL
+                    | error_codes::STALE_ROUTE_EPOCH
+                    | error_codes::MODULE_TIMEOUT
+            )
+        })
+    }
 }
 
 /// One management call to another local module, as callosum. Production
@@ -224,6 +257,27 @@ pub fn reply_result(reply: &[u8]) -> Result<Value, ServiceError> {
         Some(result) if !result.is_null() => Ok(result),
         _ => Err(malformed()),
     }
+}
+
+/// A card Approvals confirmed.
+struct FiledCard {
+    elicitation_id: String,
+    filed_at_ms: u64,
+    expires_at_ms: u64,
+}
+
+#[derive(Debug)]
+enum FilingFailure {
+    /// Approvals refused the filing, so there is no card.
+    Refused,
+    /// The reply was lost or unreadable, so there may be one.
+    Unconfirmed,
+}
+
+fn lifetime_ms(remaining: Duration) -> u64 {
+    u64::try_from(remaining.as_millis())
+        .unwrap_or(u64::MAX)
+        .clamp(1, MAX_BUDGET.as_millis() as u64)
 }
 
 /// How a wait on the card ended.
@@ -348,43 +402,43 @@ impl ConsentHandler {
                 "no available approval surface has an eligible key; the request cannot be raised");
             return ConsentReply::unavailable("no available approval surface has an eligible key");
         }
-        let expires_in_ms = u64::try_from(budget.as_millis())
-            .unwrap_or(u64::MAX)
-            .clamp(1, MAX_BUDGET.as_millis() as u64);
         let correlation = hex::encode(rand::random::<[u8; 16]>());
-        let filed_at_ms = (self.clock)();
-        let params = match filing_params(&request, &correlation, expires_in_ms) {
+        let mut params = match filing_params(&request, &correlation, lifetime_ms(budget)) {
             Ok(params) => params,
             Err(reply) => return reply,
         };
+        // Approvals returns the pending card for a repeated key. The key is
+        // separate from the correlation, which only the binding may carry.
+        params["dedup_key"] = json!(hex::encode(rand::random::<[u8; 16]>()));
         // The filing is not raced against a cancel: a card whose filing was
         // abandoned mid-call might exist without an id to withdraw it by.
-        let filed = self
-            .cingulate
-            .call("consent.request", params, CALL_TIMEOUT)
-            .await;
-        let elicitation_id = match filed {
-            Ok(result) => match result["elicitation_id"].as_str() {
-                Some(id) if !id.is_empty() => id.to_string(),
-                _ => {
-                    tracing::warn!(target: "consent", "Cingulate's filing reply has no card id");
-                    return ConsentReply::unavailable("the approval card could not be filed");
+        let mut filed = self.file_card(&params).await;
+        if matches!(filed, Err(FilingFailure::Unconfirmed)) {
+            // The card may already be on people's screens. File it again to
+            // learn its id, even after a cancel or at the end of the budget:
+            // without the id it stays answerable with nobody listening.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            params["expires_in_ms"] = json!(lifetime_ms(remaining));
+            filed = self.file_card(&params).await;
+        }
+        let filed = match filed {
+            Ok(filed) => filed,
+            Err(failure) => {
+                if matches!(failure, FilingFailure::Unconfirmed) {
+                    tracing::warn!(target: "consent",
+                        "the approval card could not be confirmed; it may stay open until it expires");
                 }
-            },
-            Err(error) => {
-                tracing::warn!(target: "consent",
-                    code = error.code.as_deref().unwrap_or("none"),
-                    "Cingulate refused the approval card");
                 return ConsentReply::unavailable("the approval card could not be filed");
             }
         };
+        let elicitation_id = filed.elicitation_id;
         let card = CardBinding {
             elicitation_id: elicitation_id.clone(),
             round: 0,
             plan_digest: request.plan_digest.as_str().to_string(),
             base_revision: request.base_revision.to_string(),
-            filed_at_ms,
-            expires_at_ms: filed_at_ms.saturating_add(expires_in_ms),
+            filed_at_ms: filed.filed_at_ms,
+            expires_at_ms: filed.expires_at_ms,
         };
         let settled = tokio::select! {
             biased;
@@ -401,6 +455,42 @@ impl ConsentHandler {
             Settled::Approved | Settled::Cancelled | Settled::Expired => {
                 self.withdraw(&elicitation_id).await;
                 ConsentReply::declined(&request)
+            }
+        }
+    }
+
+    /// File the card once. A repeat of a filing whose reply was lost restarts
+    /// the card's lifetime, so its times come from the filing that answered.
+    async fn file_card(&self, params: &Value) -> Result<FiledCard, FilingFailure> {
+        let filed_at_ms = (self.clock)();
+        let lifetime_ms = params["expires_in_ms"].as_u64().unwrap_or(0);
+        match self
+            .cingulate
+            .call("consent.request", params.clone(), CALL_TIMEOUT)
+            .await
+        {
+            Ok(result) => match result["elicitation_id"].as_str() {
+                Some(id) if !id.is_empty() => Ok(FiledCard {
+                    elicitation_id: id.to_string(),
+                    filed_at_ms,
+                    expires_at_ms: filed_at_ms.saturating_add(lifetime_ms),
+                }),
+                _ => {
+                    tracing::warn!(target: "consent", "Cingulate's filing reply has no card id");
+                    Err(FilingFailure::Unconfirmed)
+                }
+            },
+            Err(error) => {
+                let failure = if error.leaves_outcome_unknown() {
+                    FilingFailure::Unconfirmed
+                } else {
+                    FilingFailure::Refused
+                };
+                tracing::warn!(target: "consent",
+                    code = error.code.as_deref().unwrap_or("none"),
+                    ?failure,
+                    "the approval card was not filed");
+                Err(failure)
             }
         }
     }
@@ -434,6 +524,14 @@ impl ConsentHandler {
                 .await
             {
                 Ok(record) => record,
+                Err(error) if error.ends_card() => {
+                    // The daemon knows only approved and declined, so this
+                    // line is the only place that says nobody declined.
+                    tracing::warn!(target: "consent",
+                        code = error.code.as_deref().unwrap_or("none"),
+                        "the approval card can no longer be answered; declining the settings change");
+                    return Settled::Declined;
+                }
                 Err(error) => {
                     tracing::debug!(target: "consent",
                         code = error.code.as_deref().unwrap_or("none"),
@@ -496,15 +594,7 @@ impl ConsentHandler {
                 Ok(_) => unconfirmed_report = None,
                 Err(error) => {
                     let code = error.code.as_deref();
-                    if matches!(
-                        code,
-                        Some(
-                            "elicitation_expired"
-                                | "elicitation_not_found"
-                                | "elicitation_requester_refused"
-                                | "elicitation_invalid_request"
-                        )
-                    ) {
+                    if error.ends_card() {
                         tracing::warn!(target: "consent", code,
                             "could not reopen the approval card after a refused approval");
                         return Settled::Declined;
@@ -1024,62 +1114,77 @@ impl StoreDirectory {
         Self { store }
     }
 
-    fn current_pairing(&self, peer: PublicKey, class: DeviceClass) -> Option<String> {
-        let state = match self.store.paired_device_snapshot(peer) {
-            Ok(state) => state?,
-            Err(error) => {
-                tracing::warn!(target: "consent", "pairing read failed: {error}");
-                return None;
-            }
-        };
-        (state.entry.effective_verified()
-            && !state.tombstoned
-            && state.entry.device_class == Some(class))
-        .then(|| crate::store::pairing_id(self.store.incarnation(), state.ceremony_counter))
+    fn current_pairing(
+        &self,
+        peer: PublicKey,
+        class: DeviceClass,
+    ) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .store
+            .paired_device_snapshot(peer)?
+            .filter(|state| {
+                state.entry.effective_verified()
+                    && !state.tombstoned
+                    && state.entry.device_class == Some(class)
+            })
+            .map(|state| {
+                crate::store::pairing_id(self.store.incarnation(), state.ceremony_counter)
+            }))
     }
-    fn current_device(&self, device_fingerprint: &str, class: DeviceClass) -> Option<CurrentPhone> {
-        let entries = match self.store.roster_entries() {
-            Ok(entries) => entries,
-            Err(error) => {
-                tracing::warn!(target: "consent", "roster read failed: {error}");
-                return None;
-            }
-        };
-        let peer = entries
+
+    /// The current pairing of the device with this fingerprint and class. A
+    /// caller that must tell "no such device" from "could not read" uses this
+    /// rather than the [`PhoneDirectory`] lookups.
+    pub(crate) fn find_device(
+        &self,
+        device_fingerprint: &str,
+        class: DeviceClass,
+    ) -> Result<Option<CurrentPhone>, StoreError> {
+        let Some(peer) = self
+            .store
+            .roster_entries()?
             .into_iter()
             .map(|(peer, _)| peer)
-            .find(|peer| peer.fingerprint() == device_fingerprint)?;
-        let pairing_id = self.current_pairing(peer, class)?;
-        Some(CurrentPhone { peer, pairing_id })
+            .find(|peer| peer.fingerprint() == device_fingerprint)
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .current_pairing(peer, class)?
+            .map(|pairing_id| CurrentPhone { peer, pairing_id }))
     }
+}
+
+/// The settings checks refuse an approval whose device or key cannot be read,
+/// so a failed read is logged here and counts as nothing found.
+fn found_or_logged<T>(what: &str, read: Result<Option<T>, StoreError>) -> Option<T> {
+    read.unwrap_or_else(|error| {
+        tracing::warn!(target: "consent", "{what} read failed: {error}");
+        None
+    })
 }
 
 impl PhoneDirectory for StoreDirectory {
     fn current_phone(&self, device_fingerprint: &str) -> Option<CurrentPhone> {
-        self.current_device(device_fingerprint, DeviceClass::Phone)
+        found_or_logged(
+            "pairing",
+            self.find_device(device_fingerprint, DeviceClass::Phone),
+        )
     }
 
     fn current_app(&self, device_fingerprint: &str) -> Option<CurrentPhone> {
-        self.current_device(device_fingerprint, DeviceClass::App)
+        found_or_logged(
+            "pairing",
+            self.find_device(device_fingerprint, DeviceClass::App),
+        )
     }
 
     fn approval_key(&self, peer: PublicKey, pairing_id: &str) -> Option<ApprovalKey> {
-        match self.store.consent_key(peer, pairing_id) {
-            Ok(key) => key,
-            Err(error) => {
-                tracing::warn!(target: "consent", "consent key read failed: {error}");
-                None
-            }
-        }
+        found_or_logged("consent key", self.store.consent_key(peer, pairing_id))
     }
+
     fn local_approval_key(&self) -> Option<ApprovalKey> {
-        match self.store.local_approval_key() {
-            Ok(row) => row.map(|row| row.key),
-            Err(error) => {
-                tracing::warn!(target: "consent", "local approval key read failed: {error}");
-                None
-            }
-        }
+        found_or_logged("local approval key", self.store.local_approval_key()).map(|row| row.key)
     }
 
     fn any_current_key(&self, local_supported: bool) -> bool {
@@ -1088,10 +1193,12 @@ impl PhoneDirectory for StoreDirectory {
         }
         match self.store.consent_key_owners() {
             Ok(owners) => owners.into_iter().any(|(peer, pairing)| {
-                let is_phone =
-                    self.current_pairing(peer, DeviceClass::Phone).as_deref() == Some(&pairing);
-                let is_app = !is_phone
-                    && self.current_pairing(peer, DeviceClass::App).as_deref() == Some(&pairing);
+                let paired_as = |class| {
+                    found_or_logged("pairing", self.current_pairing(peer, class)).as_deref()
+                        == Some(&pairing)
+                };
+                let is_phone = paired_as(DeviceClass::Phone);
+                let is_app = !is_phone && paired_as(DeviceClass::App);
                 (is_phone || is_app)
                     && self
                         .approval_key(peer, &pairing)

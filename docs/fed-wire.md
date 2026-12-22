@@ -1462,6 +1462,14 @@ merely admission decisions. Precisely:
   already went out, or the session is gone, nothing more is sent.
 - The origin side SHOULD apply the peer's advertised limit locally (refuse or queue
   at its own edge) so `fed_busy` is the exception, not the regulator.
+- **Daemon drain.** From the moment the serving side's daemon announces that it
+  will stop the module, a new `call` is refused with a zero-dispatch `fed_busy`.
+  Ledgered calls already admitted finish, and the daemon waits for them up to its
+  own limit. One of them can itself be waiting for a person's confirmation on the
+  calling device, so two operations that start no module work are still served,
+  and don't count as work the drain waits for: `callosum.presence_answer`, sent as
+  a query or as a mutation, and `callosum.presence_request_status`. §8.9 has the
+  matching rule for the presence watch.
 
 ### 8.8 The effect ledger
 
@@ -1774,7 +1782,7 @@ The serving side pins a daemon-backed watch open to the same catalog entry it ch
 | # | check | refusal code |
 |---|---|---|
 | 1 | the peer is verified (the current authority, as for calls) | `fed_not_exposed` |
-| 2 | the serving side's membership gate is open, no daemon drain is latched, no rotation drain (§3.5) is under way, and the session is not closing | `fed_target_unavailable` |
+| 2 | the serving side's membership gate is open, no daemon drain is latched (a new presence watch is refused too), no rotation drain (§3.5) is under way, and the session is not closing | `fed_target_unavailable` |
 | 3 | the peer holds no sharing approval for `module` whose switches are not known yet (as for calls, §8.3); an `op` on the never-federate list skips this row and is refused at row 7 | `fed_target_unavailable` |
 | 4 | `module` is configured for the peer | `fed_unknown_module` |
 | 5 | a local catalog is held and lists the module | `fed_target_unavailable` |
@@ -1825,11 +1833,11 @@ Notices the serving side wrote before it read the `unsubscribe` may still arrive
 | `not_exposed` | an authority or catalog change took exposure away: a profile reload, an org-grant reconcile, the operator turning a sharing switch off, a module's sharing declaration no longer including the operation, or a catalog change after which the operation is no longer a watch |
 | `revoked` | the peer lost standing while its session stays up: it is no longer verified, its membership was softly downgraded so it admits no new work, or its device class changed |
 | `rotating` | session key rotation (§3.5): every subscription ends before the rotation drain starts |
-| `draining` | the serving side's daemon announced a drain |
+| `draining` | the serving side's daemon announced a drain. A `callosum.presence_watch` that is already open stays open while a confirmation request for that one device is unanswered, and ends `draining` as soon as none is. |
 
 - **Session gone.** When the session itself ends, its subscriptions end without any frame. A session ends on transport close, staleness (§9), a §12 violation, a bye, the peer's removal from the account (a tombstone) or a hard membership fence (its organization membership revoked outright), peer removal, or a key change (§13). Pending slots are freed immediately and no further module request starts. The serving side still unsubscribes every module side it started. Nothing persists across sessions: the origin resubscribes on its next session, sending its cursor again.
 - **Origin guidance (non-normative).** After `lagged`, `module_restarted` or a session loss, an origin SHOULD do one full read of the data before it resubscribes, rather than subscribing twice in a row.
-- Subscriptions don't count as busy work: they hold no §8.7 permit, and they never hold a daemon drain or a rotation drain open.
+- Subscriptions don't count as busy work: they hold no §8.7 permit, and they never hold a daemon drain or a rotation drain open. A presence watch that outlives the drain notice doesn't either: it stays for a request that an admitted call may be waiting for, and ends with it.
 
 **Audit and observability (serving side).** Following §8.4, the serving side appends an audit row when a subscription opens (`subscription_opened`), is refused (`subscription_refused`, with the code as its outcome) and ends (`subscription_ended`, with the reason as its outcome and the subscription's duration). The row's sequence number is the subscription `id`, and its tool name is the operation. `open` and `subscription_refused` reach the wire only after their row is written. Bodies are never recorded, and notices are neither logged nor audited. A subscription ended because its session is gone is recorded with the reason `session_closed`, which never appears on the wire. Callosum's health reports, per peer, the live subscription count and process-lifetime counts of `lagged` and `module_restarted` ends.
 
@@ -2447,3 +2455,4 @@ Numbered revisions are listed in order. Later amendments were named by the hello
 | `approval-key-v1` | Added computer-to-computer desktop approval-key vouches and results (§3.10, §5.1, §6) and app approval operation admission (§8.3). |
 | `approval-key-rsa-v1` | Added the negotiated RSA-2048 SPKI key form for app approval-key vouches (§3.10, §6), leaving P-256 vouches and frame members unchanged. |
 | `deferred-v1` retired | Removed deferred calls: callosum no longer offers or negotiates `deferred-v1`, and a call still marked `deferred` is answered as §6 and §8.11 describe. |
+| Daemon drain | Stated how a daemon drain treats calls (§8.7), and let `callosum.presence_answer`, `callosum.presence_request_status` and an open presence watch with an unanswered request for its device through it (§8.7, §8.9). An admitted change can be waiting for that answer, and refusing it held the drain open until its limit. No new wire vocabulary. |

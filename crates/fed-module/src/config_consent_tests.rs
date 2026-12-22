@@ -731,6 +731,19 @@ fn desktop_statement(card: &CardBinding) -> Vec<u8> {
     .unwrap()
 }
 
+/// The published filing samples predate the dedup key, so check it here and
+/// compare the rest of the filing with them.
+fn remove_dedup_key(filing: &mut Value) {
+    let key = filing.as_object_mut().unwrap().remove("dedup_key");
+    let key = key.expect("the filing has no dedup key");
+    let key = key.as_str().unwrap();
+    assert_eq!(key.len(), 32);
+    assert!(key
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    assert_ne!(filing["binding"]["correlation"], key);
+}
+
 fn sample_card(card: &CardBinding, filing: Value) -> Value {
     assert!(filing["config_plan"].get("other_sections").is_none());
     json!({
@@ -965,6 +978,7 @@ async fn desktop_filing(with_key: bool) -> Value {
         let mut filing = cingulate.params("consent.request").pop().unwrap();
         let correlation = filing["binding"]["correlation"].as_str().unwrap();
         assert_eq!(hex::decode(correlation).unwrap().len(), 16);
+        remove_dedup_key(&mut filing);
         filing["binding"]["correlation"] = json!(SAMPLE_CORRELATION);
         (Some(sample_card(&card, filing)), "approved")
     } else {
@@ -1421,6 +1435,7 @@ async fn local_filing(supports_local: bool) -> Value {
         let mut filing = cingulate.params("consent.request").pop().unwrap();
         let correlation = filing["binding"]["correlation"].as_str().unwrap();
         assert_eq!(hex::decode(correlation).unwrap().len(), 16);
+        remove_dedup_key(&mut filing);
         filing["binding"]["correlation"] = json!(SAMPLE_CORRELATION);
         (Some(sample_card(&card, filing)), "declined")
     } else {
@@ -2807,4 +2822,193 @@ async fn the_control_request_hook_decodes_serves_and_encodes() {
     .serve_control_request(json!({"protocol": "consent/v1"}), CancellationToken::new())
     .await;
     assert_eq!(undecodable.unwrap_err().0, "invalid_request");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_await_for_a_card_that_is_gone_ends_at_once() {
+    for code in FINAL_CARD_CODES {
+        let cingulate = FakeCingulate::new(move |method, _, _| match method {
+            "consent.request" => filed(),
+            "consent.await" => Reply::Now(Err(ServiceError {
+                code: Some(code.into()),
+                message: "no such card".into(),
+            })),
+            other => panic!("unexpected {other}"),
+        });
+        let request = request();
+        let started = Instant::now();
+        let reply = handler(Arc::clone(&cingulate), true)
+            .handle(request.clone(), BUDGET, CancellationToken::new())
+            .await;
+        assert_eq!(reply, declined(&request), "{code}");
+        assert_eq!(cingulate.params("consent.await").len(), 1, "{code}");
+        assert_eq!(started.elapsed(), Duration::ZERO, "{code}");
+    }
+}
+
+fn lost_reply(code: Option<&str>) -> Reply {
+    Reply::Now(Err(ServiceError {
+        code: code.map(str::to_owned),
+        message: "the filing's reply was lost".into(),
+    }))
+}
+
+/// Both filings carried the same key and binding, so they name one card.
+fn assert_filed_twice(cingulate: &FakeCingulate) -> [Value; 2] {
+    let filings: [Value; 2] = cingulate
+        .params("consent.request")
+        .try_into()
+        .expect("two filings");
+    for filing in &filings {
+        remove_dedup_key(&mut filing.clone());
+    }
+    let [first, second] = &filings;
+    assert_eq!(first["dedup_key"], second["dedup_key"]);
+    assert_eq!(first["binding"], second["binding"]);
+    assert_eq!(first["config_plan"], second["config_plan"]);
+    filings
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unconfirmed_filing_is_repeated_and_its_card_awaited() {
+    for code in [
+        None,
+        Some(error_codes::UNKNOWN_CHANNEL),
+        Some(error_codes::MODULE_TIMEOUT),
+    ] {
+        let start = Instant::now();
+        // The card's times must come from the repeat. An approval dated by
+        // the first filing would already look too old.
+        static CLOCK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        CLOCK_MS.store(NOW_MS, std::sync::atomic::Ordering::Relaxed);
+        let mut filings = 0;
+        let cingulate = FakeCingulate::new(move |method, _, filing| match method {
+            "consent.request" => {
+                filings += 1;
+                if filings == 1 {
+                    CLOCK_MS.store(NOW_MS + 60_000, std::sync::atomic::Ordering::Relaxed);
+                    lost_reply(code)
+                } else {
+                    filed()
+                }
+            }
+            "consent.await" => {
+                // Dated after the first filing's own lifetime.
+                let signed = statement(filing, |s| {
+                    s.issued_at_ms = (NOW_MS + 60_000 + 300_000 + CLOCK_SKEW_MS).to_string();
+                });
+                Reply::Now(Ok(answered(1, "approve", Some(signed))))
+            }
+            other => panic!("unexpected {other}"),
+        });
+        let request = request();
+        let reply = handler(Arc::clone(&cingulate), true)
+            .with_clock(|| CLOCK_MS.load(std::sync::atomic::Ordering::Relaxed))
+            .handle(request.clone(), BUDGET, CancellationToken::new())
+            .await;
+        assert_eq!(reply, approved(&request), "{code:?}");
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_filed_twice(&cingulate);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_card_learned_too_late_is_withdrawn() {
+    for cancelled in [true, false] {
+        let cancel = CancellationToken::new();
+        let daemon = cancel.clone();
+        let mut filings = 0;
+        let cingulate = FakeCingulate::new(move |method, _, _| match method {
+            "consent.request" => {
+                filings += 1;
+                if filings == 1 {
+                    if cancelled {
+                        daemon.cancel();
+                    }
+                    lost_reply(None)
+                } else {
+                    filed()
+                }
+            }
+            "consent.await" => Reply::Hang,
+            "consent.withdraw" => Reply::Now(Ok(json!({"state": "withdrawn"}))),
+            other => panic!("unexpected {other}"),
+        });
+        let request = request();
+        let budget = if cancelled { BUDGET } else { Duration::ZERO };
+        let reply = handler(Arc::clone(&cingulate), true)
+            .handle(request.clone(), budget, cancel)
+            .await;
+        assert_eq!(reply, declined(&request));
+        assert_filed_twice(&cingulate);
+        assert_eq!(
+            cingulate.params("consent.withdraw"),
+            [json!({"elicitation_id": "el_1"})]
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_filing_is_repeated_once_and_never_after_a_refusal() {
+    for (code, attempts) in [(None, 2), (Some("elicitation_requester_refused"), 1)] {
+        let cingulate = FakeCingulate::new(move |method, _, _| match method {
+            "consent.request" => lost_reply(code),
+            other => panic!("unexpected {other}"),
+        });
+        let reply = handler(Arc::clone(&cingulate), true)
+            .handle(request(), BUDGET, CancellationToken::new())
+            .await;
+        let ConsentReply::Error { code, .. } = reply else {
+            panic!("expected unavailable, got {reply:?}");
+        };
+        assert_eq!(code, SURFACE_UNAVAILABLE);
+        assert_eq!(cingulate.params("consent.request").len(), attempts);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_repeated_filing_asks_only_for_the_time_that_is_left() {
+    struct SlowFiling(Arc<FakeCingulate>);
+
+    #[async_trait::async_trait]
+    impl ModuleService for SlowFiling {
+        async fn call(
+            &self,
+            method: &str,
+            params: Value,
+            timeout: Duration,
+        ) -> Result<Value, ServiceError> {
+            if method == "consent.request" {
+                tokio::time::sleep(timeout).await;
+            }
+            self.0.call(method, params, timeout).await
+        }
+    }
+
+    let mut filings = 0;
+    let cingulate = FakeCingulate::new(move |method, _, _| match method {
+        "consent.request" => {
+            filings += 1;
+            if filings == 1 {
+                lost_reply(None)
+            } else {
+                filed()
+            }
+        }
+        "consent.await" => Reply::Now(Ok(answered(1, "decline", None))),
+        other => panic!("unexpected {other}"),
+    });
+    let request = request();
+    let reply = ConsentHandler::new(
+        Arc::new(SlowFiling(Arc::clone(&cingulate))),
+        Arc::new(Directory { key: true }),
+        PublicKey::from_hex(COMPUTER_HEX).unwrap(),
+    )
+    .with_clock(now)
+    .handle(request.clone(), BUDGET, CancellationToken::new())
+    .await;
+    assert_eq!(reply, declined(&request));
+    let [first, second] = assert_filed_twice(&cingulate);
+    assert_eq!(first["expires_in_ms"], 300_000);
+    assert_eq!(second["expires_in_ms"], 290_000);
 }
