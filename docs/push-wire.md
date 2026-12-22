@@ -3046,6 +3046,11 @@ one with the error `resource_exhausted`. Connected Devices' own limit is higher
 and applies if that one is raised: a new request past 32 holds returns
 `unavailable` with `busy`. Holds do not survive a computer process restart.
 
+When an any-device request is answered, only the device whose answer counted is
+told `answered`, usually just before the reply to its `callosum.presence_answer`.
+Every other device, and all of them if this computer's own prompt was answered
+first, gets `withdrawn`.
+
 At the start of the hold, Connected Devices asks Agent Coordination
 (`prefrontal`) to send one plain "A confirmation is waiting" alert to each
 eligible opted-in phone that did not get the watch notice. Desktops do not get
