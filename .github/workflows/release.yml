@@ -15,7 +15,7 @@ concurrency:
 
 env:
   # Set to the oldest public core daemon that can run this release.
-  CALLOSUM_REQUIRES_CORE: ''
+  CALLOSUM_REQUIRES_CORE: '0.25.12'
 
 jobs:
   verify:
