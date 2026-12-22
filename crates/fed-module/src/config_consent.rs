@@ -755,6 +755,15 @@ fn build_filing(
         value_bounds(row)?;
     }
     let mut other_sections = Map::new();
+    // The card's setting rows have no place for a reason.
+    let reasons: Vec<&Vec<String>> = changeset
+        .fields
+        .iter()
+        .map(|field| &field.reasons)
+        .collect();
+    if reasons.iter().any(|reasons| !reasons.is_empty()) {
+        other_sections.insert("field_reasons".into(), json!(reasons));
+    }
     let apply = apply_section(&changeset.apply_plan, &mut other_sections)?;
     let mut plan = json!({
         "plan_digest": request.plan_digest.as_str(),
@@ -796,6 +805,9 @@ fn build_filing(
         policy.as_object_mut().ok_or(())?.remove("path");
         policy["kind"] = json!(kind);
         sanitise_values(&mut policy)?;
+        if matches!(kind, "subc_jsonc" | "declaration") {
+            show_only_differences(&mut policy);
+        }
         value_bounds(&policy)?;
         if kind == "subc_jsonc" {
             fits(policy.get("module_id").is_none())?;
@@ -831,6 +843,7 @@ fn build_filing(
         let mut programs = Vec::new();
         let mut entry = json!({"module_id": module_id});
         let mut unknown = manifest["origin"] == "development";
+        let mut entry_shown = false;
         if let Some(origin) = manifest.get("origin") {
             text(origin, 64)?;
             entry["origin"] = origin.clone();
@@ -850,7 +863,11 @@ fn build_filing(
                 }
                 continue;
             }
-            if let Some(input) = key.strip_prefix("program:") {
+            if key == "entry"
+                && core_file_row_shows_entry(&changeset.policy_changes, module_id, value)
+            {
+                entry_shown = true;
+            } else if let Some(input) = key.strip_prefix("program:") {
                 text(&json!(input), 1024)?;
                 let mut program = value.clone();
                 sanitise_values(&mut program)?;
@@ -865,6 +882,8 @@ fn build_filing(
         fits(programs.len() <= 16)?;
         if unknown {
             unknown_manifests.insert(module_id.clone(), manifest.clone());
+        } else if entry_shown && programs.is_empty() && closed(manifest, &["origin", "entry"]) {
+            // The row for the core service's file already shows all of it.
         } else {
             fits(
                 !programs.is_empty()
@@ -901,6 +920,32 @@ fn build_filing(
     Ok(params)
 }
 
+/// The `apply_plan` members this function puts on the card, or into the unknown
+/// content when it can't read them.
+const APPLY_PLAN_SHOWN: [&str; 5] = [
+    "operation",
+    "rollback_to",
+    "module_transitions",
+    "review",
+    "rollback_programs",
+];
+
+/// The `apply_plan` members the daemon uses to apply the plan safely. What they
+/// refer to is in the setting rows, policy rows and affected projects already:
+/// digests of the reviewed inputs, projects and shared values, and which bytes
+/// go into which settings file. Any other member (`project_file_approvals`,
+/// `level_plan` and `replaces_invalid_layer`, for example) says something that
+/// a person must see, so it stays unknown content until the card has a place for it.
+const APPLY_PLAN_BOOKKEEPING: [&str; 7] = [
+    "previous",
+    "snapshot",
+    "reviewed_programs",
+    "edit_plan",
+    "tuple_targets",
+    "project_approval_digests",
+    "fleet_records",
+];
+
 fn apply_section(value: &Value, other: &mut Map<String, Value>) -> FilingResult<Value> {
     let object = value.as_object().ok_or(())?;
     fits(matches!(
@@ -915,22 +960,20 @@ fn apply_section(value: &Value, other: &mut Map<String, Value>) -> FilingResult<
     };
     let mut unknown = Map::new();
     for (key, value) in object {
-        if ![
-            "operation",
-            "rollback_to",
-            "module_transitions",
-            "review",
-            "rollback_programs",
-            "reviewed_programs",
-            "previous",
-            "snapshot",
-        ]
-        .contains(&key.as_str())
+        if !APPLY_PLAN_SHOWN.contains(&key.as_str())
+            && !APPLY_PLAN_BOOKKEEPING.contains(&key.as_str())
         {
             unknown.insert(key.clone(), value.clone());
         }
     }
-    let review = match &value["review"] {
+    let mut review = value["review"].clone();
+    if let Some(members) = review.as_object_mut() {
+        // The digest of the project list that an edit was planned against.
+        if members.remove("edit_registry").is_some() && members.is_empty() {
+            review = Value::Null;
+        }
+    }
+    let review = match &review {
         Value::Null => Value::Null,
         review if review == &json!({"supervisor_reconcile": true}) => review.clone(),
         review => {
@@ -1082,6 +1125,76 @@ fn recorded_value(value: &Value) -> Value {
         }
         other => other.clone(),
     }
+}
+
+/// The daemon sends the whole core service file or module declaration on both
+/// sides, often larger than a card value may be. Keep only what differs, and
+/// say so on the card.
+fn show_only_differences(policy: &mut Value) {
+    let (old, new) = differences(&policy["old"], &policy["new"]);
+    if old == policy["old"] && new == policy["new"] {
+        return;
+    }
+    let note = if old == new {
+        "No value in it changes."
+    } else {
+        "Only what differs is shown. Everything else in it stays the same."
+    };
+    policy["old"] = old;
+    policy["new"] = new;
+    policy["reason"] = match policy.get("reason").and_then(Value::as_str) {
+        Some(reason) => json!(format!("{reason}\n{note}")),
+        None => json!(note),
+    };
+}
+
+/// The members that differ, in their original nesting. A value that isn't an
+/// object on both sides is kept whole. So is a redaction record, whose
+/// `redacted` mark must stay with its digest.
+fn differences(old: &Value, new: &Value) -> (Value, Value) {
+    fn members(value: &Value) -> Option<&Map<String, Value>> {
+        value
+            .as_object()
+            .filter(|object| !object.contains_key("redacted"))
+    }
+    let (Some(old_members), Some(new_members)) = (members(old), members(new)) else {
+        return (old.clone(), new.clone());
+    };
+    let (mut only_old, mut only_new) = (Map::new(), Map::new());
+    for (key, value) in old_members {
+        match new_members.get(key) {
+            Some(other) if other == value => {}
+            Some(other) => {
+                let (value, other) = differences(value, other);
+                only_old.insert(key.clone(), value);
+                only_new.insert(key.clone(), other);
+            }
+            None => {
+                only_old.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    for (key, value) in new_members {
+        if !old_members.contains_key(key) {
+            only_new.insert(key.clone(), value.clone());
+        }
+    }
+    (Value::Object(only_old), Value::Object(only_new))
+}
+
+/// A changed module entry reaches the plan twice: inside the core service's
+/// file and again as the module's `entry`. The second copy needs no row of its
+/// own only while it is exactly what the file row shows.
+fn core_file_row_shows_entry(policies: &[Value], module_id: &str, entry: &Value) -> bool {
+    closed(entry, &["old", "new"])
+        && policies
+            .iter()
+            .filter(|row| row["path"] == "subc.jsonc")
+            .any(|row| {
+                ["old", "new"].iter().all(|side| {
+                    recorded_value(&row[side])["modules"][module_id] == recorded_value(&entry[side])
+                })
+            })
 }
 
 /// One plan field change as a card row. A recorded value shows as the value

@@ -2914,6 +2914,23 @@ advertises `config-plan-local/v1` in its live catalog. If none of these keys
 can answer, Connected Devices returns `approval_surface_unavailable` to the
 daemon without filing a card.
 
+The daemon's plan carries the core service's settings file, and a module's
+settings declaration, as whole documents before and after the change. In the
+card's `policy_changes` rows of kind `subc_jsonc` and `declaration`, `old` and
+`new` hold only the members that differ, in their original nesting. A member on
+one side only was added or removed. An array, a hidden value or any other value
+that isn't an object on both sides is shown whole. When members were left out,
+`reason` says so, on its own line after any reason the daemon gave. If nothing
+differs, both sides are `{}`. A row is still limited to 4,096 bytes per side; a
+change beyond that files no card and returns `approval_surface_unavailable`.
+The plan repeats a changed module entry of that file under `launch_manifests`;
+the card leaves out that copy when the `subc_jsonc` row shows the same change.
+It also leaves out the `apply_plan` members that only help the daemon apply the
+plan safely: `previous`, `snapshot`, `reviewed_programs`, `edit_plan`,
+`tuple_targets`, `project_approval_digests`, `fleet_records` and
+`review.edit_registry`. Every other member that the card has no place for goes into
+`other_sections`, and an answering app offers only Decline for such a card.
+
 For a paired config-plan approval the answering device signs JCS canonical JSON with
 exactly these ten string members: `v: "ck-config-consent/v3"`, `computer`,
 `device_fingerprint`, `pairing_id`, `elicitation_id`, `plan_digest`,
@@ -2955,8 +2972,8 @@ Devices checks that the route matches the signed version and that a paired
 answer's device equals its signed `device_fingerprint`. A mismatch is reported
 as an unverified approval. See `test-vectors/config-consent-vectors-v8.0/` for
 examples. `test-vectors/config-consent-vectors-v8.1/` adds cards for a module
-restart, for changes that wait for the core service to restart, and for a hidden
-value.
+restart, for changes that wait for the core service to restart, for a hidden
+value and for two settings edited at once.
 
 Connected Devices advertises `presence-request/v1`. The daemon sends it a
 `presence.request` to verify the person on the device that opened the route.

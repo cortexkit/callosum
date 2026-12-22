@@ -1706,6 +1706,41 @@ fn credential_plan() -> Value {
     )
 }
 
+/// The plan for two settings edited at once, for example from a terminal. The
+/// daemon adds the file it will write.
+fn two_edits_plan() -> Value {
+    use subc_config::{ApplyKind, FieldChange, RecordedValue};
+    let limit = |description| json!({"type": "integer", "description": description, "default": 1});
+    let mut plan = settings_file_plan(
+        json!({"limit": limit("Limit"), "second_limit": limit("Second limit")}),
+        &json!({"limit": 1, "second_limit": 1}),
+        &json!({"limit": 4, "second_limit": 9}),
+        FieldChange::new(
+            "demo",
+            "/limit",
+            RecordedValue::new(json!(1)),
+            RecordedValue::new(json!(4)),
+            ApplyKind::Live,
+        ),
+    );
+    let changeset = &mut plan["changeset"];
+    let mut second = changeset["fields"][0].clone();
+    second["path"] = json!("/second_limit");
+    second["new"]["value"] = json!(9);
+    changeset["fields"].as_array_mut().unwrap().push(second);
+    changeset["apply_plan"]["edit_plan"] = json!({
+        "unstamped": false,
+        "write_back": [{
+            "module_id": "demo",
+            "path": "/home/example/cortexkit/demo.jsonc",
+            "expected": present(),
+            "plan_time_digest": placeholder_digest(),
+            "candidate_digest": placeholder_digest(),
+        }],
+    });
+    plan
+}
+
 /// The plan for a changed core service file. The daemon puts the whole file on
 /// both sides and names no module.
 fn core_port_plan() -> Value {
@@ -1820,6 +1855,19 @@ async fn module_restart_case() -> Value {
     case
 }
 
+async fn two_edits_case() -> Value {
+    let case = restart_or_hidden_case("two_settings_edited", two_edits_plan()).await;
+    let plan = card_plan(&case);
+    let rows = plan["changes"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        [&rows[0]["path"], &rows[1]["path"]],
+        ["/limit", "/second_limit"]
+    );
+    assert!(plan.get("other_sections").is_none());
+    case
+}
+
 async fn waits_for_core_restart_case() -> Value {
     let case = restart_or_hidden_case(
         "module_setting_waits_for_core_restart",
@@ -1849,8 +1897,8 @@ async fn core_port_case() -> Value {
     let policy = &plan["policy_changes"][0];
     assert_eq!(policy["kind"], "subc_jsonc");
     assert_eq!(
-        [&policy["old"]["port"], &policy["new"]["port"]],
-        [4100, 4200]
+        [&policy["old"], &policy["new"]],
+        [&json!({"port": 4100}), &json!({"port": 4200})]
     );
     assert!(!plan.to_string().contains("restart"));
     case
@@ -1891,6 +1939,7 @@ async fn restart_and_hidden_config_consent_vectors_match_production() {
             waits_for_core_restart_case().await,
             core_port_case().await,
             credential_case().await,
+            two_edits_case().await,
         ],
     });
     let cases = format!("{}\n", serde_json::to_string_pretty(&generated).unwrap());
@@ -2431,6 +2480,250 @@ fn commit_material_is_omitted_and_unknown_content_is_preserved() {
         filing["config_plan"]["other_sections"]["launch_manifests"],
         json!(development.plan.changeset.launch_manifests)
     );
+}
+
+/// Every member the daemon adds to an `apply_plan` besides the shown ones, with
+/// the shape of its published samples. The first group must not stop a person
+/// from approving; the second says something the card can't show yet.
+#[test]
+fn only_apply_plan_members_a_person_must_see_make_a_card_decline_only() {
+    let digest = "sha256:aaaa";
+    let file = json!({"module_id": "example-module", "path": "/home/example/example-module.jsonc",
+        "expected": {"state": "present", "digest": digest}, "plan_time_digest": digest,
+        "candidate_digest": digest, "note": "the file has edits that aren't approved yet"});
+    let with = |member: &str, value: &Value| {
+        let request = changed_request(|plan| {
+            plan["changeset"]["apply_plan"][member] = value.clone();
+        });
+        filing_params(&request, "c", 300_000).unwrap()["config_plan"].clone()
+    };
+    let bare = filing_params(&changed_request(|_| {}), "c", 300_000).unwrap();
+    let shown = |mut plan: Value| {
+        plan.as_object_mut().unwrap().remove("plan_digest");
+        plan
+    };
+    for (member, value) in [
+        (
+            "edit_plan",
+            json!({"unstamped": false, "write_back": [file]}),
+        ),
+        (
+            "review",
+            json!({"edit_registry": {"example-module": digest}}),
+        ),
+        (
+            "tuple_targets",
+            json!([{"module": "example-module", "project": "p"}]),
+        ),
+        (
+            "project_approval_digests",
+            json!({"example-module": {"p": digest}}),
+        ),
+        (
+            "fleet_records",
+            json!([{"record_id": "c", "generation": 3, "applies": true}]),
+        ),
+    ] {
+        assert_eq!(
+            shown(with(member, &value)),
+            shown(bare["config_plan"].clone()),
+            "{member}"
+        );
+    }
+    for (member, value) in [
+        ("project_file_approvals", json!([{"operation": "adopt"}])),
+        ("level_plan", json!("locked")),
+        ("replaces_invalid_layer", json!({"module_id": "subc"})),
+        ("edit_refusals", json!([{"code": "value_invalid"}])),
+        ("project_refusals", json!([{"code": "value_invalid"}])),
+        ("stamp_refusals", json!([{"code": "value_invalid"}])),
+        ("rollback_refusals", json!([{"code": "value_invalid"}])),
+        ("review", json!({"development_widening": true})),
+    ] {
+        assert_eq!(
+            with(member, &value)["other_sections"]["apply_plan"][member],
+            value,
+            "{member}"
+        );
+    }
+}
+
+#[test]
+fn a_setting_row_with_a_reason_is_decline_only() {
+    let request = changed_request(|plan| {
+        plan["changeset"]["fields"][0]["reasons"] = json!(["Lets the module read more"]);
+    });
+    let filing = filing_params(&request, "c", 300_000).unwrap();
+    assert_eq!(
+        filing["config_plan"]["other_sections"]["field_reasons"],
+        json!([["Lets the module read more"]])
+    );
+}
+
+/// A change to the core service's file as the daemon plans it: the whole file
+/// on both sides, and each changed module entry a second time.
+fn core_file_request(old: &Value, new: &Value) -> ConsentRequest {
+    let recorded = |value: &Value| json!({"kind": "value", "value": value});
+    changed_request(|plan| {
+        let c = &mut plan["changeset"];
+        c["fields"] = json!([]);
+        c["policy_changes"] =
+            json!([{"path": "subc.jsonc", "old": recorded(old), "new": recorded(new)}]);
+        let mut manifests = Map::new();
+        for side in [old, new] {
+            for module in side["modules"].as_object().unwrap().keys() {
+                let entry = |file: &Value| match &file["modules"][module] {
+                    Value::Null => Value::Null,
+                    entry => recorded(entry),
+                };
+                if entry(old) != entry(new) {
+                    manifests.insert(
+                        module.clone(),
+                        json!({"origin": "other", "entry": {"old": entry(old), "new": entry(new)}}),
+                    );
+                }
+            }
+        }
+        c["launch_manifests"] = json!(manifests);
+    })
+}
+
+/// A core service file too large for a card value, like a computer in use has.
+fn large_core_file() -> Value {
+    let modules: Map<String, Value> = (0..40)
+        .map(|n| {
+            (
+                format!("module-{n}"),
+                json!({"program": format!("/opt/example/{n}/{}", "p".repeat(80)),
+                       "env": {"MODE": "plain", "LEVEL": n}}),
+            )
+        })
+        .collect();
+    let file = json!({"version": 1, "port": 4100, "modules": modules});
+    assert!(file.to_string().len() > 4096);
+    file
+}
+
+#[test]
+fn a_large_core_file_change_files_a_card_with_only_the_differences() {
+    let old = large_core_file();
+    let mut new = old.clone();
+    new["port"] = json!(4200);
+    new["modules"]["module-3"]["env"]["MODE"] = json!("loud");
+    new["modules"]["module-3"]["env"]["EXTRA"] = json!("1");
+    new["modules"].as_object_mut().unwrap().remove("module-5");
+    new["modules"]["added"] = json!({"program": "/opt/example/added"});
+    let filing = filing_params(&core_file_request(&old, &new), "c", 300_000).unwrap();
+    let plan = &filing["config_plan"];
+    assert_eq!(
+        plan["policy_changes"],
+        json!([{
+            "kind": "subc_jsonc",
+            "old": {"port": 4100, "modules": {
+                "module-3": {"env": {"MODE": "plain"}},
+                "module-5": old["modules"]["module-5"],
+            }},
+            "new": {"port": 4200, "modules": {
+                "module-3": {"env": {"MODE": "loud", "EXTRA": "1"}},
+                "added": {"program": "/opt/example/added"},
+            }},
+            "reason": "Only what differs is shown. Everything else in it stays the same.",
+        }])
+    );
+    // The changed module entries are part of that row already.
+    assert!(plan.get("launch_manifests").is_none());
+    assert!(plan.get("other_sections").is_none());
+}
+
+#[test]
+fn a_core_file_edit_without_a_changed_value_says_so() {
+    let file = large_core_file();
+    let filing = filing_params(&core_file_request(&file, &file), "c", 300_000).unwrap();
+    assert_eq!(
+        filing["config_plan"]["policy_changes"],
+        json!([{"kind": "subc_jsonc", "old": {}, "new": {}, "reason": "No value in it changes."}])
+    );
+}
+
+#[test]
+fn a_changed_declaration_shows_its_differences_and_keeps_the_daemons_reason() {
+    let schema = |limit: Value| {
+        json!({"op": "config.declare", "schema": {"properties": {
+            "limit": limit, "other": {"description": "o".repeat(5000)},
+        }}})
+    };
+    let request = changed_request(|plan| {
+        plan["changeset"]["policy_changes"] = json!([{
+            "path": "declaration", "module_id": "example-module", "reason": "Updated module",
+            "old": schema(json!({"enum": [1, 2]})), "new": schema(json!({"enum": [1, 2, 3]})),
+        }]);
+    });
+    let filing = filing_params(&request, "c", 300_000).unwrap();
+    assert_eq!(
+        filing["config_plan"]["policy_changes"][0],
+        json!({
+            "kind": "declaration", "module_id": "example-module",
+            "old": {"schema": {"properties": {"limit": {"enum": [1, 2]}}}},
+            "new": {"schema": {"properties": {"limit": {"enum": [1, 2, 3]}}}},
+            "reason": "Updated module\nOnly what differs is shown. Everything else in it stays the same.",
+        })
+    );
+}
+
+#[test]
+fn a_hidden_value_in_the_core_file_keeps_its_whole_redaction_record() {
+    let file = |digest: &str| {
+        let mut file = large_core_file();
+        file["modules"]["module-1"]["env"]["TOKEN"] =
+            json!({"kind": "redacted", "digest": digest, "redacted": true});
+        file
+    };
+    let filing = filing_params(
+        &core_file_request(&file("sha256:a"), &file("sha256:b")),
+        "c",
+        300_000,
+    )
+    .unwrap();
+    let row = &filing["config_plan"]["policy_changes"][0];
+    for (side, digest) in [("old", "sha256:a"), ("new", "sha256:b")] {
+        assert_eq!(
+            row[side],
+            json!({"modules": {"module-1": {"env": {
+                "TOKEN": {"kind": "redacted", "digest": digest, "redacted": true}
+            }}}})
+        );
+    }
+}
+
+/// A module entry may leave the unknown sections only when the row for the core
+/// service's file shows exactly the same change.
+#[test]
+fn a_module_entry_the_file_row_does_not_show_stays_decline_only() {
+    let old = large_core_file();
+    let mut new = old.clone();
+    new["modules"]["module-3"]["env"]["MODE"] = json!("loud");
+    let changes: [fn(&mut Value); 4] = [
+        |c| {
+            c["policy_changes"] =
+                json!([{"path": "reviewed_program", "module_id": "m", "old": null, "new": "x"}])
+        },
+        |c| {
+            c["launch_manifests"]["module-3"]["entry"]["new"]["value"]["env"]["MODE"] =
+                json!("other")
+        },
+        |c| c["launch_manifests"]["module-3"]["entry"]["future"] = json!(true),
+        |c| c["launch_manifests"]["module-3"]["origin"] = json!("development"),
+    ];
+    for change in changes {
+        let mut plan = serde_json::to_value(core_file_request(&old, &new).plan).unwrap();
+        change(&mut plan["changeset"]);
+        let request = ConsentRequest::new(serde_json::from_value(plan).unwrap()).unwrap();
+        let filing = filing_params(&request, "c", 300_000).unwrap();
+        assert_eq!(
+            filing["config_plan"]["other_sections"]["launch_manifests"],
+            json!(request.plan.changeset.launch_manifests)
+        );
+    }
 }
 
 #[test]
