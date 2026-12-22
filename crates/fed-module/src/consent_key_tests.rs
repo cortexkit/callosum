@@ -79,7 +79,7 @@ impl Fixture {
         value
     }
 
-    async fn call(&self, body: Value, notices: &Notices) -> (bool, Value) {
+    async fn call(&self, body: Value, notices: &Arc<Notices>) -> (bool, Value) {
         let outcome = self
             .keys
             .serve(
@@ -90,7 +90,7 @@ impl Fixture {
                     .and_then(|counter| counter.try_into().ok()),
                 "Test iPhone",
                 &serde_json::to_vec(&body).unwrap(),
-                notices,
+                Arc::clone(notices) as Arc<dyn ModuleService>,
                 None,
             )
             .await;
@@ -159,7 +159,7 @@ fn status() -> Value {
 #[tokio::test]
 async fn status_reply_builds_a_statement_the_verifier_accepts() {
     let fixture = Fixture::new("round-trip");
-    let notices = Notices::default();
+    let notices = Arc::<Notices>::default();
     let key = SigningKey::from_slice(&[0x5a; 32]).unwrap();
     assert!(fixture.call(register(&public_key(0x5a)), &notices).await.0);
     let (ok, reply) = fixture.call(status(), &notices).await;
@@ -210,7 +210,7 @@ async fn status_reply_builds_a_statement_the_verifier_accepts() {
 #[tokio::test]
 async fn vectors_match_production() {
     let fixture = Fixture::new("vectors");
-    let notices = Notices::default();
+    let notices = Arc::<Notices>::default();
     let mut cases = Vec::new();
     for (name, request) in [
         ("status_none", status()),
@@ -304,7 +304,7 @@ fn normalize_fleet_time(reply: &mut Value, synthetic_ms: u64) {
 #[tokio::test]
 async fn register_then_status_reports_the_fingerprint() {
     let fixture = Fixture::new("register");
-    let notices = Notices::default();
+    let notices = Arc::<Notices>::default();
     assert_eq!(
         fixture.call(status(), &notices).await,
         (true, fixture.reply(json!({"state": "none"})))
@@ -344,7 +344,7 @@ async fn register_then_status_reports_the_fingerprint() {
 #[tokio::test]
 async fn a_replacement_is_kept_and_announced() {
     let fixture = Fixture::new("replace");
-    let notices = Notices::default();
+    let notices = Arc::<Notices>::default();
     fixture.call(register(&public_key(1)), &notices).await;
     let replacement = public_key(2);
     assert_eq!(
@@ -372,10 +372,10 @@ async fn a_replacement_is_kept_and_announced() {
 #[tokio::test]
 async fn a_failed_notice_never_undoes_the_replacement() {
     let fixture = Fixture::new("notice-fails");
-    let notices = Notices {
+    let notices = Arc::new(Notices {
         fail: true,
         ..Notices::default()
-    };
+    });
     fixture.call(register(&public_key(1)), &notices).await;
     let replacement = public_key(2);
     assert!(fixture.call(register(&replacement), &notices).await.0);
@@ -397,7 +397,7 @@ async fn a_failed_notice_never_undoes_the_replacement() {
 #[tokio::test]
 async fn malformed_keys_and_params_are_refused_and_change_nothing() {
     let fixture = Fixture::new("invalid");
-    let notices = Notices::default();
+    let notices = Arc::<Notices>::default();
     let key = public_key(1);
     let compressed =
         VerifyingKey::from(&SigningKey::from_slice(&[1; 32]).unwrap()).to_encoded_point(true);
@@ -420,7 +420,7 @@ async fn malformed_keys_and_params_are_refused_and_change_nothing() {
 #[tokio::test]
 async fn a_phone_without_a_pairing_has_no_success_reply() {
     let fixture = Fixture::new("unpaired");
-    let notices = Notices::default();
+    let notices = Arc::<Notices>::default();
     fixture.store.roster_delete(fixture.phone).unwrap();
     for request in [status(), register(&public_key(1))] {
         let (ok, reply) = fixture.call(request, &notices).await;
@@ -589,7 +589,7 @@ fn only_the_fixed_list_skips_exposure_in_the_forwarder() {
 #[tokio::test]
 async fn desktop_app_status_vectors_match_production() {
     let fixture = Fixture::new("desktop-vectors");
-    let notices = Notices::default();
+    let notices = Arc::<Notices>::default();
     let mut cases = Vec::new();
     for (name, request) in [
         ("status_none", status()),
@@ -802,7 +802,7 @@ async fn desktop_app_status_vectors_match_production() {
 }
 
 impl Fixture {
-    async fn app_call(&self, app: PublicKey, notices: &Notices) -> (bool, Value) {
+    async fn app_call(&self, app: PublicKey, notices: &Arc<Notices>) -> (bool, Value) {
         let outcome = self
             .keys
             .serve(
@@ -813,7 +813,7 @@ impl Fixture {
                     .and_then(|counter| counter.try_into().ok()),
                 "Alfonso Desktop",
                 &serde_json::to_vec(&status()).unwrap(),
-                notices,
+                Arc::clone(notices) as Arc<dyn ModuleService>,
                 None,
             )
             .await;
@@ -825,4 +825,56 @@ impl Fixture {
             other => panic!("unexpected app status outcome {other:?}"),
         }
     }
+}
+
+/// Core's notice route while Core is not answering.
+struct StuckNotices(tokio::sync::mpsc::UnboundedSender<Value>);
+
+#[async_trait::async_trait]
+impl ModuleService for StuckNotices {
+    async fn call(&self, _: &str, params: Value, _: Duration) -> Result<Value, ServiceError> {
+        self.0.send(params).unwrap();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn a_replacement_is_answered_before_its_notice_posts() {
+    let fixture = Fixture::new("notice-hangs");
+    let presence = PresenceRegistry::new(
+        Arc::clone(&fixture.store),
+        PublicKey::from_hex(COMPUTER_HEX).unwrap(),
+        None,
+        |_| true,
+    );
+    let (posted, mut notices) = tokio::sync::mpsc::unbounded_channel();
+    let stuck = Arc::new(StuckNotices(posted));
+    for (seed, state) in [(1, "registered"), (2, "replaced")] {
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(30),
+            fixture.keys.serve(
+                fixture.phone,
+                Some(1),
+                "Test iPhone",
+                &serde_json::to_vec(&register(&public_key(seed))).unwrap(),
+                stuck.clone(),
+                Some(&presence),
+            ),
+        )
+        .await
+        .expect("the reply waited for the notice");
+        let DispatchOutcome::Response { body, .. } = outcome else {
+            panic!("unexpected outcome {outcome:?}");
+        };
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reply["state"], state);
+    }
+    let notice = tokio::time::timeout(Duration::from_secs(30), notices.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        notice["key"],
+        format!("consent-key:{}", fixture.phone.fingerprint())
+    );
 }

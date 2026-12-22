@@ -997,6 +997,14 @@ impl PresenceRegistry {
             .is_ok()
     }
 
+    /// Run `work` in the background, where shutdown waits for it.
+    pub(crate) fn spawn_tracked(
+        &self,
+        work: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        self.tasks.spawn(work);
+    }
+
     fn request_ref(&self, id: &str) -> String {
         use aws_lc_rs::hmac;
         let key = hmac::Key::new(hmac::HMAC_SHA256, &self.request_ref_key);

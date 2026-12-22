@@ -3349,7 +3349,7 @@ async fn register_over_session(g: &AnyFixture, key: &SigningKey) -> Value {
             Some(1),
             "Test iPhone",
             &serde_json::to_vec(&body).unwrap(),
-            &SilentNotices,
+            Arc::new(SilentNotices),
             Some(&g.f.registry),
         )
         .await

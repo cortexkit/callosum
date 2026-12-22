@@ -166,7 +166,7 @@ impl ConsentKeys {
         pairing_counter: Option<u64>,
         peer_name: &str,
         body: &[u8],
-        notices: &dyn ModuleService,
+        notices: Arc<dyn ModuleService>,
         presence: Option<&Arc<PresenceRegistry>>,
     ) -> DispatchOutcome {
         let Ok(request) = serde_json::from_slice::<Value>(body) else {
@@ -193,7 +193,7 @@ impl ConsentKeys {
         pairing_counter: u64,
         peer_name: &str,
         params: &Value,
-        notices: &dyn ModuleService,
+        notices: Arc<dyn ModuleService>,
         presence: Option<&Arc<PresenceRegistry>>,
     ) -> DispatchOutcome {
         let Some(params) = params.as_object().filter(|params| params.len() == 1) else {
@@ -247,7 +247,16 @@ impl ConsentKeys {
         tracing::info!(target: "consent",
             "phone {} {state} an approval key", &peer.fingerprint()[..8]);
         if outcome == ConsentKeyRegistration::Replaced {
-            post_replacement_notice(notices, peer, peer_name).await;
+            let peer_name = peer_name.to_owned();
+            let notice = async move {
+                post_replacement_notice(notices.as_ref(), peer, &peer_name).await;
+            };
+            // The key is stored, and the phone may need it for a prompt that
+            // is on its screen now. Don't make it wait for the notice.
+            match presence {
+                Some(presence) => presence.spawn_tracked(notice),
+                None => notice.await,
+            }
         }
         respond(json!({
             "state": state,

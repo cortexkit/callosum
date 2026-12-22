@@ -2909,16 +2909,16 @@ impl PeerDispatch {
         if framed {
             return DispatchOutcome::NotExposed;
         }
-        let notices = crate::config_consent::ManagementService::new(
+        let notices = Arc::new(crate::config_consent::ManagementService::new(
             Arc::clone(&self.inner) as Arc<dyn LocalManagementCall>,
             "prefrontal",
-        );
+        ));
         keys.serve(
             peer,
             self.pairing_counter,
             &self.peer_name,
             body,
-            &notices,
+            notices,
             self.inner.presence(),
         )
         .await

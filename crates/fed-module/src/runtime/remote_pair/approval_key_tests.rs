@@ -603,7 +603,7 @@ async fn remote_cases() -> Value {
             Some(1),
             "Alfonso Desktop",
             br#"{"method":"callosum.consent_key_status","params":{}}"#,
-            posted.as_ref(),
+            posted.clone(),
             None,
         )
         .await;
