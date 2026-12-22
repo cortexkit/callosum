@@ -1,0 +1,2025 @@
+{
+  "filings": [
+    {
+      "method": "consent.request",
+      "name": "files-null",
+      "params": {
+        "binding": {
+          "correlation": "fake-correlation"
+        },
+        "config_plan": {
+          "apply": {
+            "modules": [],
+            "operation": "change",
+            "review": null,
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": true,
+              "new_source": "project",
+              "old": false,
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project"
+            }
+          ],
+          "files": null,
+          "plan_digest": "sha256:abababababababababababababababababababababababababababababababab",
+          "replaces_unreadable_settings": {
+            "message": "The settings file isn't valid JSON: expected a comma on line 3.",
+            "module_id": "example-module",
+            "path": "/home/example/.config/example/settings.jsonc"
+          },
+          "safety_level": {
+            "new": "locked",
+            "old": "balanced"
+          }
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      },
+      "reply": {
+        "error": {
+          "code": "elicitation_invalid_request",
+          "message": "config_plan.files must be an array"
+        }
+      }
+    },
+    {
+      "method": "consent.request",
+      "name": "files-empty",
+      "params": {
+        "binding": {
+          "correlation": "fake-correlation"
+        },
+        "config_plan": {
+          "apply": {
+            "modules": [],
+            "operation": "change",
+            "review": null,
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": true,
+              "new_source": "project",
+              "old": false,
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project"
+            }
+          ],
+          "files": [],
+          "plan_digest": "sha256:abababababababababababababababababababababababababababababababab",
+          "replaces_unreadable_settings": {
+            "message": "The settings file isn't valid JSON: expected a comma on line 3.",
+            "module_id": "example-module",
+            "path": "/home/example/.config/example/settings.jsonc"
+          },
+          "safety_level": {
+            "new": "locked",
+            "old": "balanced"
+          }
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      },
+      "reply": {
+        "error": {
+          "code": "elicitation_invalid_request",
+          "message": "config_plan.files must contain 1..=64 rows"
+        }
+      }
+    },
+    {
+      "method": "consent.request",
+      "name": "files-65-rows",
+      "params": {
+        "binding": {
+          "correlation": "fake-correlation"
+        },
+        "config_plan": {
+          "apply": {
+            "modules": [],
+            "operation": "change",
+            "review": null,
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": true,
+              "new_source": "project",
+              "old": false,
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project"
+            }
+          ],
+          "files": [
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-0"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-1"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-2"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-3"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-4"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-5"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-6"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-7"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-8"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-9"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-10"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-11"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-12"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-13"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-14"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-15"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-16"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-17"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-18"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-19"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-20"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-21"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-22"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-23"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-24"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-25"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-26"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-27"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-28"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-29"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-30"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-31"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-32"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-33"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-34"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-35"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-36"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-37"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-38"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-39"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-40"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-41"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-42"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-43"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-44"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-45"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-46"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-47"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-48"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-49"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-50"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-51"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-52"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-53"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-54"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-55"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-56"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-57"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-58"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-59"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-60"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-61"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-62"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-63"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project-64"
+            }
+          ],
+          "plan_digest": "sha256:abababababababababababababababababababababababababababababababab",
+          "replaces_unreadable_settings": {
+            "message": "The settings file isn't valid JSON: expected a comma on line 3.",
+            "module_id": "example-module",
+            "path": "/home/example/.config/example/settings.jsonc"
+          },
+          "safety_level": {
+            "new": "locked",
+            "old": "balanced"
+          }
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      },
+      "reply": {
+        "error": {
+          "code": "elicitation_invalid_request",
+          "message": "config_plan.files must contain 1..=64 rows"
+        }
+      }
+    },
+    {
+      "method": "consent.request",
+      "name": "files-repeated",
+      "params": {
+        "binding": {
+          "correlation": "fake-correlation"
+        },
+        "config_plan": {
+          "apply": {
+            "modules": [],
+            "operation": "change",
+            "review": null,
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": true,
+              "new_source": "project",
+              "old": false,
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project"
+            }
+          ],
+          "files": [
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project"
+            }
+          ],
+          "plan_digest": "sha256:abababababababababababababababababababababababababababababababab",
+          "replaces_unreadable_settings": {
+            "message": "The settings file isn't valid JSON: expected a comma on line 3.",
+            "module_id": "example-module",
+            "path": "/home/example/.config/example/settings.jsonc"
+          },
+          "safety_level": {
+            "new": "locked",
+            "old": "balanced"
+          }
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      },
+      "reply": {
+        "error": {
+          "code": "elicitation_invalid_request",
+          "message": "config_plan.files must be unique by module_id, scope, scope_id, folder and file"
+        }
+      }
+    },
+    {
+      "method": "consent.request",
+      "name": "files-missing-folder",
+      "params": {
+        "binding": {
+          "correlation": "fake-correlation"
+        },
+        "config_plan": {
+          "apply": {
+            "modules": [],
+            "operation": "change",
+            "review": null,
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": true,
+              "new_source": "project",
+              "old": false,
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project"
+            }
+          ],
+          "files": [
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos",
+              "module_id": "example-module",
+              "operation": "adopt",
+              "scope": "workspace",
+              "scope_id": "example-workspace"
+            },
+            {
+              "file": ".cortexkit/another-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "another-module",
+              "operation": "removed",
+              "scope": "project",
+              "scope_id": "example-project"
+            }
+          ],
+          "plan_digest": "sha256:abababababababababababababababababababababababababababababababab",
+          "replaces_unreadable_settings": {
+            "message": "The settings file isn't valid JSON: expected a comma on line 3.",
+            "module_id": "example-module",
+            "path": "/home/example/.config/example/settings.jsonc"
+          },
+          "safety_level": {
+            "new": "locked",
+            "old": "balanced"
+          }
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      },
+      "reply": {
+        "error": {
+          "code": "elicitation_invalid_request",
+          "message": "config_plan.files.folder must be a string"
+        }
+      }
+    },
+    {
+      "method": "consent.request",
+      "name": "files-unknown-member",
+      "params": {
+        "binding": {
+          "correlation": "fake-correlation"
+        },
+        "config_plan": {
+          "apply": {
+            "modules": [],
+            "operation": "change",
+            "review": null,
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": true,
+              "new_source": "project",
+              "old": false,
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project"
+            }
+          ],
+          "files": [
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "reason": "example",
+              "scope": "project",
+              "scope_id": "example-project"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos",
+              "module_id": "example-module",
+              "operation": "adopt",
+              "scope": "workspace",
+              "scope_id": "example-workspace"
+            },
+            {
+              "file": ".cortexkit/another-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "another-module",
+              "operation": "removed",
+              "scope": "project",
+              "scope_id": "example-project"
+            }
+          ],
+          "plan_digest": "sha256:abababababababababababababababababababababababababababababababab",
+          "replaces_unreadable_settings": {
+            "message": "The settings file isn't valid JSON: expected a comma on line 3.",
+            "module_id": "example-module",
+            "path": "/home/example/.config/example/settings.jsonc"
+          },
+          "safety_level": {
+            "new": "locked",
+            "old": "balanced"
+          }
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      },
+      "reply": {
+        "error": {
+          "code": "elicitation_invalid_request",
+          "message": "config_plan.files has invalid fields"
+        }
+      }
+    },
+    {
+      "method": "consent.request",
+      "name": "files-unknown-operation",
+      "params": {
+        "binding": {
+          "correlation": "fake-correlation"
+        },
+        "config_plan": {
+          "apply": {
+            "modules": [],
+            "operation": "change",
+            "review": null,
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": true,
+              "new_source": "project",
+              "old": false,
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project"
+            }
+          ],
+          "files": [
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "delete",
+              "scope": "project",
+              "scope_id": "example-project"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos",
+              "module_id": "example-module",
+              "operation": "adopt",
+              "scope": "workspace",
+              "scope_id": "example-workspace"
+            },
+            {
+              "file": ".cortexkit/another-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "another-module",
+              "operation": "removed",
+              "scope": "project",
+              "scope_id": "example-project"
+            }
+          ],
+          "plan_digest": "sha256:abababababababababababababababababababababababababababababababab",
+          "replaces_unreadable_settings": {
+            "message": "The settings file isn't valid JSON: expected a comma on line 3.",
+            "module_id": "example-module",
+            "path": "/home/example/.config/example/settings.jsonc"
+          },
+          "safety_level": {
+            "new": "locked",
+            "old": "balanced"
+          }
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      },
+      "reply": {
+        "error": {
+          "code": "elicitation_invalid_request",
+          "message": "config_plan.files.operation has invalid fields"
+        }
+      }
+    },
+    {
+      "method": "consent.request",
+      "name": "files-unknown-scope",
+      "params": {
+        "binding": {
+          "correlation": "fake-correlation"
+        },
+        "config_plan": {
+          "apply": {
+            "modules": [],
+            "operation": "change",
+            "review": null,
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": true,
+              "new_source": "project",
+              "old": false,
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project"
+            }
+          ],
+          "files": [
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "computer",
+              "scope_id": "example-project"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos",
+              "module_id": "example-module",
+              "operation": "adopt",
+              "scope": "workspace",
+              "scope_id": "example-workspace"
+            },
+            {
+              "file": ".cortexkit/another-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "another-module",
+              "operation": "removed",
+              "scope": "project",
+              "scope_id": "example-project"
+            }
+          ],
+          "plan_digest": "sha256:abababababababababababababababababababababababababababababababab",
+          "replaces_unreadable_settings": {
+            "message": "The settings file isn't valid JSON: expected a comma on line 3.",
+            "module_id": "example-module",
+            "path": "/home/example/.config/example/settings.jsonc"
+          },
+          "safety_level": {
+            "new": "locked",
+            "old": "balanced"
+          }
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      },
+      "reply": {
+        "error": {
+          "code": "elicitation_invalid_request",
+          "message": "config_plan.files.scope has invalid fields"
+        }
+      }
+    },
+    {
+      "method": "consent.request",
+      "name": "files-absolute-file",
+      "params": {
+        "binding": {
+          "correlation": "fake-correlation"
+        },
+        "config_plan": {
+          "apply": {
+            "modules": [],
+            "operation": "change",
+            "review": null,
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": true,
+              "new_source": "project",
+              "old": false,
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project"
+            }
+          ],
+          "files": [
+            {
+              "file": "/etc/example.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos",
+              "module_id": "example-module",
+              "operation": "adopt",
+              "scope": "workspace",
+              "scope_id": "example-workspace"
+            },
+            {
+              "file": ".cortexkit/another-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "another-module",
+              "operation": "removed",
+              "scope": "project",
+              "scope_id": "example-project"
+            }
+          ],
+          "plan_digest": "sha256:abababababababababababababababababababababababababababababababab",
+          "replaces_unreadable_settings": {
+            "message": "The settings file isn't valid JSON: expected a comma on line 3.",
+            "module_id": "example-module",
+            "path": "/home/example/.config/example/settings.jsonc"
+          },
+          "safety_level": {
+            "new": "locked",
+            "old": "balanced"
+          }
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      },
+      "reply": {
+        "error": {
+          "code": "elicitation_invalid_request",
+          "message": "config_plan.files.file must be relative to folder, without empty, . or .. segments"
+        }
+      }
+    },
+    {
+      "method": "consent.request",
+      "name": "files-drive-letter",
+      "params": {
+        "binding": {
+          "correlation": "fake-correlation"
+        },
+        "config_plan": {
+          "apply": {
+            "modules": [],
+            "operation": "change",
+            "review": null,
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": true,
+              "new_source": "project",
+              "old": false,
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project"
+            }
+          ],
+          "files": [
+            {
+              "file": "C:\\example.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos",
+              "module_id": "example-module",
+              "operation": "adopt",
+              "scope": "workspace",
+              "scope_id": "example-workspace"
+            },
+            {
+              "file": ".cortexkit/another-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "another-module",
+              "operation": "removed",
+              "scope": "project",
+              "scope_id": "example-project"
+            }
+          ],
+          "plan_digest": "sha256:abababababababababababababababababababababababababababababababab",
+          "replaces_unreadable_settings": {
+            "message": "The settings file isn't valid JSON: expected a comma on line 3.",
+            "module_id": "example-module",
+            "path": "/home/example/.config/example/settings.jsonc"
+          },
+          "safety_level": {
+            "new": "locked",
+            "old": "balanced"
+          }
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      },
+      "reply": {
+        "error": {
+          "code": "elicitation_invalid_request",
+          "message": "config_plan.files.file must be relative to folder, without empty, . or .. segments"
+        }
+      }
+    },
+    {
+      "method": "consent.request",
+      "name": "files-parent-segment",
+      "params": {
+        "binding": {
+          "correlation": "fake-correlation"
+        },
+        "config_plan": {
+          "apply": {
+            "modules": [],
+            "operation": "change",
+            "review": null,
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": true,
+              "new_source": "project",
+              "old": false,
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project"
+            }
+          ],
+          "files": [
+            {
+              "file": "../example.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos",
+              "module_id": "example-module",
+              "operation": "adopt",
+              "scope": "workspace",
+              "scope_id": "example-workspace"
+            },
+            {
+              "file": ".cortexkit/another-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "another-module",
+              "operation": "removed",
+              "scope": "project",
+              "scope_id": "example-project"
+            }
+          ],
+          "plan_digest": "sha256:abababababababababababababababababababababababababababababababab",
+          "replaces_unreadable_settings": {
+            "message": "The settings file isn't valid JSON: expected a comma on line 3.",
+            "module_id": "example-module",
+            "path": "/home/example/.config/example/settings.jsonc"
+          },
+          "safety_level": {
+            "new": "locked",
+            "old": "balanced"
+          }
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      },
+      "reply": {
+        "error": {
+          "code": "elicitation_invalid_request",
+          "message": "config_plan.files.file must be relative to folder, without empty, . or .. segments"
+        }
+      }
+    },
+    {
+      "method": "consent.request",
+      "name": "files-hidden-character",
+      "params": {
+        "binding": {
+          "correlation": "fake-correlation"
+        },
+        "config_plan": {
+          "apply": {
+            "modules": [],
+            "operation": "change",
+            "review": null,
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": true,
+              "new_source": "project",
+              "old": false,
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project"
+            }
+          ],
+          "files": [
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/‮repos",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos",
+              "module_id": "example-module",
+              "operation": "adopt",
+              "scope": "workspace",
+              "scope_id": "example-workspace"
+            },
+            {
+              "file": ".cortexkit/another-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "another-module",
+              "operation": "removed",
+              "scope": "project",
+              "scope_id": "example-project"
+            }
+          ],
+          "plan_digest": "sha256:abababababababababababababababababababababababababababababababab",
+          "replaces_unreadable_settings": {
+            "message": "The settings file isn't valid JSON: expected a comma on line 3.",
+            "module_id": "example-module",
+            "path": "/home/example/.config/example/settings.jsonc"
+          },
+          "safety_level": {
+            "new": "locked",
+            "old": "balanced"
+          }
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      },
+      "reply": {
+        "error": {
+          "code": "elicitation_invalid_request",
+          "message": "config_plan.files.folder must be one line without control or invisible formatting characters"
+        }
+      }
+    },
+    {
+      "method": "consent.request",
+      "name": "safety-level-null",
+      "params": {
+        "binding": {
+          "correlation": "fake-correlation"
+        },
+        "config_plan": {
+          "apply": {
+            "modules": [],
+            "operation": "change",
+            "review": null,
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": true,
+              "new_source": "project",
+              "old": false,
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project"
+            }
+          ],
+          "files": [
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos",
+              "module_id": "example-module",
+              "operation": "adopt",
+              "scope": "workspace",
+              "scope_id": "example-workspace"
+            },
+            {
+              "file": ".cortexkit/another-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "another-module",
+              "operation": "removed",
+              "scope": "project",
+              "scope_id": "example-project"
+            }
+          ],
+          "plan_digest": "sha256:abababababababababababababababababababababababababababababababab",
+          "replaces_unreadable_settings": {
+            "message": "The settings file isn't valid JSON: expected a comma on line 3.",
+            "module_id": "example-module",
+            "path": "/home/example/.config/example/settings.jsonc"
+          },
+          "safety_level": null
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      },
+      "reply": {
+        "error": {
+          "code": "elicitation_invalid_request",
+          "message": "config_plan.safety_level must be an object"
+        }
+      }
+    },
+    {
+      "method": "consent.request",
+      "name": "safety-level-unknown",
+      "params": {
+        "binding": {
+          "correlation": "fake-correlation"
+        },
+        "config_plan": {
+          "apply": {
+            "modules": [],
+            "operation": "change",
+            "review": null,
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": true,
+              "new_source": "project",
+              "old": false,
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project"
+            }
+          ],
+          "files": [
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos",
+              "module_id": "example-module",
+              "operation": "adopt",
+              "scope": "workspace",
+              "scope_id": "example-workspace"
+            },
+            {
+              "file": ".cortexkit/another-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "another-module",
+              "operation": "removed",
+              "scope": "project",
+              "scope_id": "example-project"
+            }
+          ],
+          "plan_digest": "sha256:abababababababababababababababababababababababababababababababab",
+          "replaces_unreadable_settings": {
+            "message": "The settings file isn't valid JSON: expected a comma on line 3.",
+            "module_id": "example-module",
+            "path": "/home/example/.config/example/settings.jsonc"
+          },
+          "safety_level": {
+            "new": "strict",
+            "old": "balanced"
+          }
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      },
+      "reply": {
+        "error": {
+          "code": "elicitation_invalid_request",
+          "message": "config_plan.safety_level.new has invalid fields"
+        }
+      }
+    },
+    {
+      "method": "consent.request",
+      "name": "safety-level-new-custom",
+      "params": {
+        "binding": {
+          "correlation": "fake-correlation"
+        },
+        "config_plan": {
+          "apply": {
+            "modules": [],
+            "operation": "change",
+            "review": null,
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": true,
+              "new_source": "project",
+              "old": false,
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project"
+            }
+          ],
+          "files": [
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos",
+              "module_id": "example-module",
+              "operation": "adopt",
+              "scope": "workspace",
+              "scope_id": "example-workspace"
+            },
+            {
+              "file": ".cortexkit/another-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "another-module",
+              "operation": "removed",
+              "scope": "project",
+              "scope_id": "example-project"
+            }
+          ],
+          "plan_digest": "sha256:abababababababababababababababababababababababababababababababab",
+          "replaces_unreadable_settings": {
+            "message": "The settings file isn't valid JSON: expected a comma on line 3.",
+            "module_id": "example-module",
+            "path": "/home/example/.config/example/settings.jsonc"
+          },
+          "safety_level": {
+            "new": "custom",
+            "old": "balanced"
+          }
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      },
+      "reply": {
+        "error": {
+          "code": "elicitation_invalid_request",
+          "message": "config_plan.safety_level.new has invalid fields"
+        }
+      }
+    },
+    {
+      "method": "consent.request",
+      "name": "safety-level-without-old",
+      "params": {
+        "binding": {
+          "correlation": "fake-correlation"
+        },
+        "config_plan": {
+          "apply": {
+            "modules": [],
+            "operation": "change",
+            "review": null,
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": true,
+              "new_source": "project",
+              "old": false,
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project"
+            }
+          ],
+          "files": [
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos",
+              "module_id": "example-module",
+              "operation": "adopt",
+              "scope": "workspace",
+              "scope_id": "example-workspace"
+            },
+            {
+              "file": ".cortexkit/another-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "another-module",
+              "operation": "removed",
+              "scope": "project",
+              "scope_id": "example-project"
+            }
+          ],
+          "plan_digest": "sha256:abababababababababababababababababababababababababababababababab",
+          "replaces_unreadable_settings": {
+            "message": "The settings file isn't valid JSON: expected a comma on line 3.",
+            "module_id": "example-module",
+            "path": "/home/example/.config/example/settings.jsonc"
+          },
+          "safety_level": {
+            "new": "locked"
+          }
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      },
+      "reply": {
+        "error": {
+          "code": "elicitation_invalid_request",
+          "message": "config_plan.safety_level.old is required"
+        }
+      }
+    },
+    {
+      "method": "consent.request",
+      "name": "safety-level-only",
+      "params": {
+        "binding": {
+          "correlation": "fake-correlation"
+        },
+        "config_plan": {
+          "apply": {
+            "modules": [],
+            "operation": "change",
+            "review": null,
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [],
+          "plan_digest": "sha256:abababababababababababababababababababababababababababababababab",
+          "safety_level": {
+            "new": "locked",
+            "old": "balanced"
+          }
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      },
+      "reply": {
+        "error": {
+          "code": "elicitation_invalid_request",
+          "message": "config_plan must contain at least one row across changes, policy_changes and launch_manifests"
+        }
+      }
+    },
+    {
+      "method": "consent.request",
+      "name": "replaces-unreadable-settings-null",
+      "params": {
+        "binding": {
+          "correlation": "fake-correlation"
+        },
+        "config_plan": {
+          "apply": {
+            "modules": [],
+            "operation": "change",
+            "review": null,
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": true,
+              "new_source": "project",
+              "old": false,
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project"
+            }
+          ],
+          "files": [
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos",
+              "module_id": "example-module",
+              "operation": "adopt",
+              "scope": "workspace",
+              "scope_id": "example-workspace"
+            },
+            {
+              "file": ".cortexkit/another-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "another-module",
+              "operation": "removed",
+              "scope": "project",
+              "scope_id": "example-project"
+            }
+          ],
+          "plan_digest": "sha256:abababababababababababababababababababababababababababababababab",
+          "replaces_unreadable_settings": null,
+          "safety_level": {
+            "new": "locked",
+            "old": "balanced"
+          }
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      },
+      "reply": {
+        "error": {
+          "code": "elicitation_invalid_request",
+          "message": "config_plan.replaces_unreadable_settings must be an object"
+        }
+      }
+    },
+    {
+      "method": "consent.request",
+      "name": "replaces-unreadable-settings-path-null",
+      "params": {
+        "binding": {
+          "correlation": "fake-correlation"
+        },
+        "config_plan": {
+          "apply": {
+            "modules": [],
+            "operation": "change",
+            "review": null,
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": true,
+              "new_source": "project",
+              "old": false,
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project"
+            }
+          ],
+          "files": [
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos",
+              "module_id": "example-module",
+              "operation": "adopt",
+              "scope": "workspace",
+              "scope_id": "example-workspace"
+            },
+            {
+              "file": ".cortexkit/another-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "another-module",
+              "operation": "removed",
+              "scope": "project",
+              "scope_id": "example-project"
+            }
+          ],
+          "plan_digest": "sha256:abababababababababababababababababababababababababababababababab",
+          "replaces_unreadable_settings": {
+            "message": "The settings file isn't valid JSON: expected a comma on line 3.",
+            "module_id": "example-module",
+            "path": null
+          },
+          "safety_level": {
+            "new": "locked",
+            "old": "balanced"
+          }
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      },
+      "reply": {
+        "error": {
+          "code": "elicitation_invalid_request",
+          "message": "config_plan.replaces_unreadable_settings.path must be a string"
+        }
+      }
+    },
+    {
+      "method": "consent.request",
+      "name": "replaces-unreadable-settings-two-line-message",
+      "params": {
+        "binding": {
+          "correlation": "fake-correlation"
+        },
+        "config_plan": {
+          "apply": {
+            "modules": [],
+            "operation": "change",
+            "review": null,
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": true,
+              "new_source": "project",
+              "old": false,
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project"
+            }
+          ],
+          "files": [
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos",
+              "module_id": "example-module",
+              "operation": "adopt",
+              "scope": "workspace",
+              "scope_id": "example-workspace"
+            },
+            {
+              "file": ".cortexkit/another-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "another-module",
+              "operation": "removed",
+              "scope": "project",
+              "scope_id": "example-project"
+            }
+          ],
+          "plan_digest": "sha256:abababababababababababababababababababababababababababababababab",
+          "replaces_unreadable_settings": {
+            "message": "line one\nline two",
+            "module_id": "example-module",
+            "path": "/home/example/.config/example/settings.jsonc"
+          },
+          "safety_level": {
+            "new": "locked",
+            "old": "balanced"
+          }
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      },
+      "reply": {
+        "error": {
+          "code": "elicitation_invalid_request",
+          "message": "config_plan.replaces_unreadable_settings.message must be one line without control or invisible formatting characters"
+        }
+      }
+    },
+    {
+      "method": "consent.request",
+      "name": "replaces-unreadable-settings-513-byte-message",
+      "params": {
+        "binding": {
+          "correlation": "fake-correlation"
+        },
+        "config_plan": {
+          "apply": {
+            "modules": [],
+            "operation": "change",
+            "review": null,
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": true,
+              "new_source": "project",
+              "old": false,
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project"
+            }
+          ],
+          "files": [
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos",
+              "module_id": "example-module",
+              "operation": "adopt",
+              "scope": "workspace",
+              "scope_id": "example-workspace"
+            },
+            {
+              "file": ".cortexkit/another-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "another-module",
+              "operation": "removed",
+              "scope": "project",
+              "scope_id": "example-project"
+            }
+          ],
+          "plan_digest": "sha256:abababababababababababababababababababababababababababababababab",
+          "replaces_unreadable_settings": {
+            "message": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "module_id": "example-module",
+            "path": "/home/example/.config/example/settings.jsonc"
+          },
+          "safety_level": {
+            "new": "locked",
+            "old": "balanced"
+          }
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      },
+      "reply": {
+        "error": {
+          "code": "elicitation_invalid_request",
+          "message": "config_plan.replaces_unreadable_settings.message must be 1..=512 UTF-8 bytes"
+        }
+      }
+    },
+    {
+      "method": "consent.request",
+      "name": "other-sections-not-shown",
+      "params": {
+        "binding": {
+          "correlation": "fake-correlation"
+        },
+        "config_plan": {
+          "apply": {
+            "modules": [],
+            "operation": "change",
+            "review": null,
+            "rollback_to": null
+          },
+          "base_revision": "42",
+          "changes": [
+            {
+              "apply": "live",
+              "module_id": "example-module",
+              "new": true,
+              "new_source": "project",
+              "old": false,
+              "old_source": "default",
+              "path": "settings.enabled",
+              "project_id": "example-project"
+            }
+          ],
+          "files": [
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "example-module",
+              "operation": "write",
+              "scope": "project",
+              "scope_id": "example-project"
+            },
+            {
+              "file": ".cortexkit/example-module.jsonc",
+              "folder": "/home/example/repos",
+              "module_id": "example-module",
+              "operation": "adopt",
+              "scope": "workspace",
+              "scope_id": "example-workspace"
+            },
+            {
+              "file": ".cortexkit/another-module.jsonc",
+              "folder": "/home/example/repos/project",
+              "module_id": "another-module",
+              "operation": "removed",
+              "scope": "project",
+              "scope_id": "example-project"
+            }
+          ],
+          "other_sections": {
+            "not_shown": [
+              "files"
+            ]
+          },
+          "plan_digest": "sha256:abababababababababababababababababababababababababababababababab",
+          "replaces_unreadable_settings": {
+            "message": "The settings file isn't valid JSON: expected a comma on line 3.",
+            "module_id": "example-module",
+            "path": "/home/example/.config/example/settings.jsonc"
+          },
+          "safety_level": {
+            "new": "locked",
+            "old": "balanced"
+          }
+        },
+        "expires_in_ms": 300000,
+        "kind": "config_plan"
+      },
+      "reply": {
+        "error": {
+          "code": "elicitation_invalid_request",
+          "message": "config_plan.other_sections.not_shown is reserved for Approvals"
+        }
+      }
+    }
+  ]
+}

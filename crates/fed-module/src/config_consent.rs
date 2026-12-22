@@ -75,6 +75,7 @@ pub const MAX_OPEN_REQUESTS: usize = 4;
 /// The module that holds the cards.
 const CINGULATE: &str = "cingulate";
 const LOCAL_CONFIG_PLAN_CAPABILITY: &str = "config-plan-local/v1";
+const CONFIG_PLAN_FILES_CAPABILITY: &str = "config-plan-files/v1";
 
 /// Bound on one filing, report or withdrawal call.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -156,13 +157,23 @@ impl ServiceError {
     }
 }
 
+/// What the running Approvals can do with a `config_plan` card, from one read
+/// of its live catalog entry. An unreadable catalog counts as neither.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConfigPlanSupport {
+    /// It can route a local Desktop answer.
+    pub local_answers: bool,
+    /// It accepts `files`, `safety_level` and `replaces_unreadable_settings`.
+    pub files: bool,
+}
+
 /// One management call to another local module, as callosum. Production
 /// uses [`ManagementService`]; tests script the replies.
 #[async_trait::async_trait]
 pub trait ModuleService: Send + Sync {
-    /// Whether this Approvals registration can route a local Desktop answer.
-    async fn supports_local_config_plan(&self) -> bool {
-        false
+    /// What this Approvals registration supports on a `config_plan` card.
+    async fn config_plan_support(&self) -> ConfigPlanSupport {
+        ConfigPlanSupport::default()
     }
 
     /// Call `method` with `params` and return the reply's `result`.
@@ -204,14 +215,19 @@ impl ManagementService {
 
 #[async_trait::async_trait]
 impl ModuleService for ManagementService {
-    async fn supports_local_config_plan(&self) -> bool {
-        match &self.catalog {
-            Some(catalog) => {
-                catalog
-                    .running_module_provides(self.module, LOCAL_CONFIG_PLAN_CAPABILITY)
-                    .await
-            }
-            None => false,
+    async fn config_plan_support(&self) -> ConfigPlanSupport {
+        let Some(catalog) = &self.catalog else {
+            return ConfigPlanSupport::default();
+        };
+        let [local_answers, files] = catalog
+            .running_module_provides(
+                self.module,
+                [LOCAL_CONFIG_PLAN_CAPABILITY, CONFIG_PLAN_FILES_CAPABILITY],
+            )
+            .await;
+        ConfigPlanSupport {
+            local_answers,
+            files,
         }
     }
 
@@ -384,29 +400,32 @@ impl ConsentHandler {
             })
             .await
             .unwrap_or_default();
-        // Only a local-only filing needs a live capability read. The key may
-        // have been removed while that read was in flight, so check again.
-        let any_key = paired_key
-            || if local_candidate && self.cingulate.supports_local_config_plan().await {
-                let directory = Arc::clone(&self.directory);
-                crate::blocking::run_blocking("consent key check", move || {
-                    directory.any_current_key(true)
-                })
-                .await
-                .unwrap_or(false)
-            } else {
-                false
-            };
+        // A live capability read is needed only for a local-only filing and for
+        // a plan with something that Approvals may not accept yet. One read
+        // answers both. The key may have been removed while that read was in
+        // flight, so check again.
+        let mut support = ConfigPlanSupport::default();
+        let mut any_key = paired_key;
+        if local_candidate || (paired_key && has_plan_facts(&request.plan.changeset.apply_plan)) {
+            support = self.cingulate.config_plan_support().await;
+            let directory = Arc::clone(&self.directory);
+            any_key = crate::blocking::run_blocking("consent key check", move || {
+                directory.any_current_key(support.local_answers)
+            })
+            .await
+            .unwrap_or(false);
+        }
         if !any_key {
             tracing::info!(target: "consent",
                 "no available approval surface has an eligible key; the request cannot be raised");
             return ConsentReply::unavailable("no available approval surface has an eligible key");
         }
         let correlation = hex::encode(rand::random::<[u8; 16]>());
-        let mut params = match filing_params(&request, &correlation, lifetime_ms(budget)) {
-            Ok(params) => params,
-            Err(reply) => return reply,
-        };
+        let mut params =
+            match filing_params(&request, &correlation, lifetime_ms(budget), support.files) {
+                Ok(params) => params,
+                Err(reply) => return reply,
+            };
         // Approvals returns the pending card for a repeated key. The key is
         // separate from the correlation, which only the binding may carry.
         params["dedup_key"] = json!(hex::encode(rand::random::<[u8; 16]>()));
@@ -686,12 +705,15 @@ impl ConsentHandler {
 /// The `consent.request` params for one plan: Cingulate's closed
 /// `config_plan` filing. Unknown content stays visible and Decline-only;
 /// content exceeding the card's bounds is never filed or truncated.
+/// `files_supported` says whether Approvals provides `config-plan-files/v1`;
+/// without it, what only that capability allows stays unknown content.
 pub fn filing_params(
     request: &ConsentRequest,
     correlation: &str,
     expires_in_ms: u64,
+    files_supported: bool,
 ) -> Result<Value, ConsentReply> {
-    build_filing(request, correlation, expires_in_ms).map_err(|()| {
+    build_filing(request, correlation, expires_in_ms, files_supported).map_err(|()| {
         ConsentReply::unavailable("the plan exceeds or does not fit the approval card")
     })
 }
@@ -720,6 +742,30 @@ fn closed(value: &Value, members: &[&str]) -> bool {
         .is_some_and(|object| object.keys().all(|key| members.contains(&key.as_str())))
 }
 
+/// Text that a person decides by: nothing in it may be hidden or reordered.
+fn visible_text(value: &Value, max: usize) -> FilingResult<()> {
+    text(value, max)?;
+    fits(
+        value
+            .as_str()
+            .is_some_and(|s| fed_core::pairing::display_safe(s) == s),
+    )
+}
+
+/// A path below its folder, whichever separator the computer uses. A leading or
+/// trailing separator leaves an empty part.
+fn relative_path(value: &Value) -> FilingResult<()> {
+    visible_text(value, 1024)?;
+    let path = value.as_str().ok_or(())?;
+    let drive = path.as_bytes().get(1) == Some(&b':') && path.as_bytes()[0].is_ascii_alphabetic();
+    fits(
+        !drive
+            && path
+                .split(['/', '\\'])
+                .all(|part| !matches!(part, "" | "." | "..")),
+    )
+}
+
 fn decimal(value: &Value) -> FilingResult<String> {
     if let Some(n) = value.as_u64() {
         return Ok(n.to_string());
@@ -733,6 +779,7 @@ fn build_filing(
     request: &ConsentRequest,
     correlation: &str,
     expires_in_ms: u64,
+    files_supported: bool,
 ) -> FilingResult<Value> {
     let base_revision = request.base_revision.to_string();
     let changeset = &request.plan.changeset;
@@ -764,7 +811,12 @@ fn build_filing(
     if reasons.iter().any(|reasons| !reasons.is_empty()) {
         other_sections.insert("field_reasons".into(), json!(reasons));
     }
-    let apply = apply_section(&changeset.apply_plan, &mut other_sections)?;
+    let facts = if files_supported {
+        plan_facts(&changeset.apply_plan)?
+    } else {
+        PlanFacts::default()
+    };
+    let apply = apply_section(&changeset.apply_plan, &facts.read, &mut other_sections)?;
     let mut plan = json!({
         "plan_digest": request.plan_digest.as_str(),
         "base_revision": base_revision,
@@ -900,7 +952,18 @@ fn build_filing(
     if !unknown_manifests.is_empty() {
         other_sections.insert("launch_manifests".into(), json!(unknown_manifests));
     }
-    fits(!changes.is_empty() || !policies.is_empty() || !manifests.is_empty())?;
+    // A changed safety level alone isn't content: it only names the settings
+    // that the other rows show.
+    fits(
+        !changes.is_empty()
+            || !policies.is_empty()
+            || !manifests.is_empty()
+            || facts.card.contains_key("files")
+            || facts.card.contains_key("replaces_unreadable_settings"),
+    )?;
+    for (member, value) in facts.card {
+        plan[member] = value;
+    }
     if !other_sections.is_empty() {
         plan["other_sections"] = Value::Object(other_sections);
         json_fits(&plan["other_sections"], 16_384)?;
@@ -933,9 +996,8 @@ const APPLY_PLAN_SHOWN: [&str; 5] = [
 /// The `apply_plan` members the daemon uses to apply the plan safely. What they
 /// refer to is in the setting rows, policy rows and affected projects already:
 /// digests of the reviewed inputs, projects and shared values, and which bytes
-/// go into which settings file. Any other member (`project_file_approvals`,
-/// `level_plan` and `replaces_invalid_layer`, for example) says something that
-/// a person must see, so it stays unknown content until the card has a place for it.
+/// go into which settings file. Any other member says something that a person
+/// must see, so it stays unknown content unless [`plan_facts`] can show it.
 const APPLY_PLAN_BOOKKEEPING: [&str; 7] = [
     "previous",
     "snapshot",
@@ -946,7 +1008,173 @@ const APPLY_PLAN_BOOKKEEPING: [&str; 7] = [
     "fleet_records",
 ];
 
-fn apply_section(value: &Value, other: &mut Map<String, Value>) -> FilingResult<Value> {
+const PROJECT_FILE_APPROVALS: &str = "project_file_approvals";
+const LEVEL_PLAN: &str = "level_plan";
+const LEVEL_PLAN_FROM: &str = "level_plan_from";
+const REPLACES_INVALID_LAYER: &str = "replaces_invalid_layer";
+
+/// The daemon's names for the four safety levels.
+const SAFETY_LEVELS: [&str; 4] = ["open", "balanced", "careful", "locked"];
+
+/// What [`plan_facts`] found in an `apply_plan`.
+#[derive(Default)]
+struct PlanFacts {
+    /// The members for the card.
+    card: Map<String, Value>,
+    /// The `apply_plan` members they came from. The rest stays unknown content.
+    read: Vec<&'static str>,
+}
+
+/// Whether the plan has a member that only [`plan_facts`] can show.
+fn has_plan_facts(apply_plan: &Value) -> bool {
+    [PROJECT_FILE_APPROVALS, LEVEL_PLAN, REPLACES_INVALID_LAYER]
+        .iter()
+        .any(|member| apply_plan.get(member).is_some())
+}
+
+/// The accepted workspace and project files, the changed safety level and the
+/// replaced settings file, for an Approvals that provides
+/// `config-plan-files/v1`. A member of another shape is left out here, and a
+/// member that breaks a bound of the card fails the filing.
+fn plan_facts(apply_plan: &Value) -> FilingResult<PlanFacts> {
+    let mut facts = PlanFacts::default();
+    if let Some(approvals) = apply_plan.get(PROJECT_FILE_APPROVALS) {
+        if let Some(files) = known_files(approvals) {
+            let mut seen = std::collections::HashSet::new();
+            for file in &files {
+                // A project can have several folders, so a file moved between
+                // two of them has one row for each.
+                fits(
+                    seen.insert(
+                        ["module_id", "scope", "scope_id", "folder", "file"]
+                            .map(|member| file[member].as_str()),
+                    ),
+                )?;
+                text(&file["module_id"], 128)?;
+                text(&file["scope_id"], 128)?;
+                visible_text(&file["folder"], 1024)?;
+                relative_path(&file["file"])?;
+            }
+            if !files.is_empty() {
+                facts.card.insert("files".into(), json!(files));
+            }
+            facts.read.push(PROJECT_FILE_APPROVALS);
+        }
+    }
+    if let Some(level) = apply_plan
+        .get(LEVEL_PLAN)
+        .and_then(|new| known_level(new, apply_plan.get(LEVEL_PLAN_FROM)))
+    {
+        facts.card.insert("safety_level".into(), level);
+        facts.read.extend([LEVEL_PLAN, LEVEL_PLAN_FROM]);
+    }
+    if let Some(replaced) = apply_plan.get(REPLACES_INVALID_LAYER) {
+        if closed(replaced, &["module_id", "file_error"])
+            && replaced["module_id"].is_string()
+            && replaced["file_error"].is_string()
+        {
+            text(&replaced["module_id"], 128)?;
+            visible_text(&replaced["file_error"], 512)?;
+            facts.card.insert(
+                "replaces_unreadable_settings".into(),
+                json!({"module_id": replaced["module_id"], "message": replaced["file_error"]}),
+            );
+            facts.read.push(REPLACES_INVALID_LAYER);
+        }
+    }
+    Ok(facts)
+}
+
+/// One card row for each entry, or `None` when the list is longer than a card
+/// allows or any entry isn't fully understood.
+fn known_files(approvals: &Value) -> Option<Vec<Value>> {
+    let approvals = approvals.as_array().filter(|list| list.len() <= 64)?;
+    approvals.iter().map(known_file).collect()
+}
+
+fn known_file(approval: &Value) -> Option<Value> {
+    let operation = match (
+        approval["operation"].as_str()?,
+        approval.get("candidate_digest")?,
+    ) {
+        ("write", Value::String(_)) => "write",
+        ("adopt", Value::String(_)) => "adopt",
+        // The person deleted the approved file, and the plan accepts that.
+        ("adopt", Value::Null) => "removed",
+        _ => return None,
+    };
+    // `missing_approved` is true when the file of an approved write was deleted
+    // from disk. The setting still takes effect, but the daemon won't create
+    // the file again. The card has no words for that, so the plan stays
+    // Decline-only.
+    if !matches!(
+        approval.get("missing_approved"),
+        None | Some(Value::Bool(false))
+    ) {
+        return None;
+    }
+    let target = &approval["target"];
+    let scope = target["layer"].as_str()?;
+    let scope_id = match scope {
+        "workspace" => "workspace_id",
+        "project" => "project_id",
+        _ => return None,
+    };
+    let known = closed(
+        approval,
+        &[
+            "operation",
+            "target",
+            "candidate_digest",
+            "expected",
+            "missing_approved",
+        ],
+    ) && closed(
+        target,
+        &[
+            "module",
+            "layer",
+            scope_id,
+            "registry_revision",
+            "root",
+            "root_identity",
+            "relative_path",
+        ],
+    ) && ["module", scope_id, "root", "relative_path"]
+        .iter()
+        .all(|member| target[*member].is_string());
+    known.then(|| {
+        json!({
+            "module_id": target["module"],
+            "operation": operation,
+            "scope": scope,
+            "scope_id": target[scope_id],
+            "folder": target["root"],
+            "file": target["relative_path"],
+        })
+    })
+}
+
+/// The new safety level with the one before it, which is null when the daemon
+/// doesn't name it. Settings that match no level are `custom`, which can only
+/// be the old one.
+fn known_level(new: &Value, old: Option<&Value>) -> Option<Value> {
+    let known = SAFETY_LEVELS.contains(&new.as_str()?)
+        && match old {
+            None => true,
+            Some(old) => old
+                .as_str()
+                .is_some_and(|old| old == "custom" || SAFETY_LEVELS.contains(&old)),
+        };
+    known.then(|| json!({"old": old, "new": new}))
+}
+
+/// `read` names the members that [`plan_facts`] already put on the card.
+fn apply_section(
+    value: &Value,
+    read: &[&str],
+    other: &mut Map<String, Value>,
+) -> FilingResult<Value> {
     let object = value.as_object().ok_or(())?;
     fits(matches!(
         value["operation"].as_str(),
@@ -962,6 +1190,7 @@ fn apply_section(value: &Value, other: &mut Map<String, Value>) -> FilingResult<
     for (key, value) in object {
         if !APPLY_PLAN_SHOWN.contains(&key.as_str())
             && !APPLY_PLAN_BOOKKEEPING.contains(&key.as_str())
+            && !read.contains(&key.as_str())
         {
             unknown.insert(key.clone(), value.clone());
         }
