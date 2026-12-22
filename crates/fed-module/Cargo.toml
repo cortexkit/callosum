@@ -55,7 +55,7 @@ rand = { workspace = true }
 cortexkit-store = { workspace = true }
 cortexkit-store-types = { workspace = true }
 cortexkit-log = { workspace = true }
-cortexkit-doctor = "=0.4.2"
+cortexkit-doctor = "=0.6.1"
 cortexkit-lease = { workspace = true }
 cortexkit-claustrum-client = { workspace = true, features = ["consumer"] }
 cortexkit-bus-client = { workspace = true }
@@ -124,8 +124,8 @@ netlink-packet-route = "0.17.1"
 winnet = { path = "../winnet" }
 
 [dev-dependencies]
-cortexkit-doctor-conformance = "=0.4.2"
-cortexkit-log-manifest = "=0.3.1"
+cortexkit-doctor-conformance = "=0.6.1"
+cortexkit-log-manifest = "=0.3.4"
 cortexkit-fleet-records = { version = "=0.2.0", features = ["test-vectors"] }
 subc-config = "0.2"
 # The integration tests run the `ck-callosum` binary with the
