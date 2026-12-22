@@ -63,6 +63,18 @@ impl FedStore {
         })
     }
 
+    /// How many container and answer rows the store holds.
+    #[cfg(test)]
+    pub(crate) fn fleet_row_counts(&self) -> Result<(i64, i64), StoreError> {
+        self.store.with_conn(|conn| {
+            conn.query_row(
+                "SELECT (SELECT COUNT(*) FROM fleet_containers_seen), (SELECT COUNT(*) FROM fleet_answers)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+    }
+
     /// Save what checking containers found, in one transaction. A refused
     /// container gets no row of its own, or anyone who can write the hub could
     /// grow this table; it only updates the row of one accepted earlier.
@@ -131,6 +143,44 @@ impl FedStore {
                 answered,
                 delivered,
             })
+        })
+    }
+
+    /// Delete the rows of containers the hub no longer holds, given every one
+    /// it does hold. A container handed to a guard keeps its row until the
+    /// guard has answered and the answer is published. The answer about a
+    /// setting that was replaced goes too; a setting changes often and never
+    /// comes back. Answers about grants and revokes stay, with the revision
+    /// their next publication has to exceed, because a guard can publish those
+    /// records again.
+    pub(crate) fn fleet_prune(&self, fleet: &str, live: &[&str]) -> Result<(), StoreError> {
+        let live = serde_json::to_string(live).expect("hashes serialize");
+        self.store.with_conn(|conn| {
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            tx.execute(
+                "DELETE FROM fleet_answers AS a WHERE fleet_id = ?1
+                   AND EXISTS (SELECT 1 FROM fleet_containers_seen s WHERE s.fleet_id = ?1
+                       AND s.record_id = a.record_id AND s.record_digest = a.record_digest
+                       AND s.bucket_key LIKE 'setting.%')
+                   AND NOT EXISTS (SELECT 1 FROM fleet_containers_seen s WHERE s.fleet_id = ?1
+                       AND s.record_id = a.record_id AND s.record_digest = a.record_digest
+                       AND s.container_hash IN (SELECT value FROM json_each(?2)))
+                   AND NOT EXISTS (SELECT 1 FROM fleet_outbox o WHERE o.fleet_id = ?1 AND o.kind = 'answer'
+                       AND o.record_id = a.record_id AND o.record_digest = a.record_digest)",
+                [fleet, live.as_str()],
+            )?;
+            tx.execute(
+                "DELETE FROM fleet_containers_seen AS s WHERE fleet_id = ?1
+                   AND outcome != 'published_local'
+                   AND container_hash NOT IN (SELECT value FROM json_each(?2))
+                   AND NOT EXISTS (SELECT 1 FROM fleet_outbox o WHERE o.fleet_id = ?1 AND o.kind = 'answer'
+                       AND o.record_id = s.record_id AND o.record_digest = s.record_digest)
+                   AND (delivered_to IS NULL OR bucket_key LIKE 'setting.%'
+                       OR EXISTS (SELECT 1 FROM fleet_answers a WHERE a.fleet_id = ?1
+                           AND a.record_id = s.record_id AND a.record_digest = s.record_digest))",
+                [fleet, live.as_str()],
+            )?;
+            tx.commit()
         })
     }
 
@@ -391,13 +441,18 @@ impl FedStore {
         })
     }
 
-    pub(crate) fn fleet_drop_other_outboxes(&self, fleet: Option<&str>) -> Result<(), StoreError> {
+    /// Forget every fleet but `fleet`. Rejoining one starts from the hub and
+    /// the guards again, and a result's revision continues from its hub slot.
+    pub(crate) fn fleet_drop_others(&self, fleet: Option<&str>) -> Result<(), StoreError> {
         self.store.with_conn(|conn| {
-            conn.execute(
-                "DELETE FROM fleet_outbox WHERE ?1 IS NULL OR fleet_id != ?1",
-                [fleet],
-            )?;
-            Ok(())
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            for table in ["fleet_outbox", "fleet_answers", "fleet_containers_seen"] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE ?1 IS NULL OR fleet_id != ?1"),
+                    [fleet],
+                )?;
+            }
+            tx.commit()
         })
     }
 }

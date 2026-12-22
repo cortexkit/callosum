@@ -3,6 +3,7 @@ use std::sync::atomic::Ordering::SeqCst;
 use tokio::time::Instant;
 
 use super::{
+    inventory::Inventory,
     status_vectors_tests::{grant, revoke, stage_record},
     *,
 };
@@ -325,4 +326,122 @@ async fn fleet_carrier_reads_no_hub_key_for_held_records_the_hub_still_has() {
     );
     stop.cancel();
     run.await.unwrap();
+}
+
+#[tokio::test]
+async fn fleet_carrier_rows_stay_bounded_as_settings_are_replaced_and_junk_arrives() {
+    use super::settings_tests::{fixture, setting, Daemon};
+    use subc_protocol::fleet_settings::FLEET_DELIVER_OP;
+
+    let (fixture, device) = fixture(Arc::new(Daemon::new(&[FLEET_DELIVER_OP])));
+    let carrier = &fixture.carrier;
+    let lease = carrier.active().unwrap();
+    let signer = MemorySigner(SigningKey::from_bytes(&[40; 32]));
+    install_self_key(carrier, &signer.0);
+    let guards = fixture.guards.borrow().clone();
+    let mut inventory = Inventory::default();
+    inventory.load(&lease, Vec::new());
+    let publish_all = || async {
+        for pending in carrier.store.fleet_publications(FLEET).unwrap() {
+            carrier
+                .publish_one(&lease, fixture.bucket.as_ref(), &signer, &pending)
+                .await
+                .unwrap();
+        }
+    };
+    let mut lookups = Vec::new();
+    for n in 1..=100 {
+        let (entry, lookup) = setting(&device, n, 1);
+        lookups.push(lookup);
+        inventory.apply(entry);
+        // Junk under a new key each time, deleted again before the next.
+        for (n, bytes) in [(n - 1, None), (n, Some(format!("junk {n}").into_bytes()))] {
+            inventory.apply(BucketEntry {
+                key: format!("grant.{n:032x}"),
+                revision: 1,
+                bytes,
+            });
+        }
+        inventory.apply(BucketEntry {
+            key: "setting.junk".into(),
+            revision: 1,
+            bytes: Some(format!("junk {n}").into_bytes()),
+        });
+        let book = carrier.book().unwrap();
+        let sweep = carrier
+            .sweep(&lease, &guards, &mut inventory, book)
+            .unwrap();
+        carrier
+            .deliver_settings(&lease, sweep.settings)
+            .await
+            .unwrap();
+        // The answer about the 50th is still unpublished when it is replaced.
+        if n != 50 {
+            publish_all().await;
+        }
+        let kept = |lookup: &Lookup| {
+            carrier
+                .store
+                .fleet_answer(FLEET, &lookup.id, &lookup.digest)
+                .unwrap()
+                .is_some()
+        };
+        assert!(kept(&lookups[n as usize - 1]));
+        if n == 51 {
+            assert!(kept(&lookups[49]), "an unpublished answer is kept");
+        }
+        let (seen, answers) = carrier.store.fleet_row_counts().unwrap();
+        assert!(
+            seen <= 2 && answers <= 2,
+            "{seen} container rows and {answers} answers after {n} changes"
+        );
+        assert_eq!(inventory.len(), 3, "one setting and two junk containers");
+    }
+    assert_eq!(carrier.dropped_containers(), 200);
+
+    // A grant the hub no longer holds keeps its answer, and with it the
+    // revision its next result has to exceed.
+    let record = grant(7, &[SELF], ISSUER);
+    let canonical = record.canonical_bytes().unwrap();
+    stage_record(&fixture, &record, &device);
+    let staged = {
+        let entries = fixture.bucket.entries.lock().unwrap();
+        let grant = entries
+            .values()
+            .find(|entry| entry.key.starts_with("grant."));
+        grant.unwrap().clone()
+    };
+    let hash = fingerprint(staged.bytes.as_ref().unwrap());
+    let book = carrier.book().unwrap();
+    inventory.load(&lease, vec![staged]);
+    carrier
+        .sweep(&lease, &guards, &mut inventory, book.clone())
+        .unwrap();
+    let guard = guards[ISSUER].clone();
+    carrier
+        .store
+        .fleet_delivered(FLEET, &hash, &guard.token(), 1)
+        .unwrap();
+    inventory.load(&lease, Vec::new());
+    carrier
+        .sweep(&lease, &guards, &mut inventory, book.clone())
+        .unwrap();
+    // The guard can still report on it: its delivery is not forgotten.
+    carrier
+        .report(&lease, &guard, report(&record, 1, State::Applied))
+        .await
+        .unwrap();
+    publish_all().await;
+    inventory.load(&lease, Vec::new());
+    carrier
+        .sweep(&lease, &guards, &mut inventory, book)
+        .unwrap();
+    assert_eq!(carrier.store.fleet_row_counts().unwrap(), (0, 1));
+    assert!(carrier
+        .store
+        .fleet_answer(FLEET, &id(&record), &fingerprint(&canonical))
+        .unwrap()
+        .is_some());
+    assert!(carrier.set_fleet(Ok(Some("another-fleet".into()))));
+    assert_eq!(carrier.store.fleet_row_counts().unwrap(), (0, 0));
 }

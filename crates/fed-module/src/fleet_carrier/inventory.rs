@@ -60,6 +60,12 @@ struct Slot {
     recorded: Option<&'static str>,
 }
 
+impl Slot {
+    fn rejected(&self) -> bool {
+        self.checked.as_ref().is_some_and(|check| check.rejected)
+    }
+}
+
 /// Every container of one fleet's record bucket, by key. A grant or revoke key
 /// can hold several, because a broken copy written over a genuine record must
 /// not hide it. A setting key holds only its latest value.
@@ -70,6 +76,8 @@ pub(super) struct Inventory {
     generation: u64,
     slots: BTreeMap<String, Vec<Slot>>,
     book: FleetKeyBook,
+    /// Containers left the inventory since their store rows were last pruned.
+    prune: bool,
 }
 
 impl Inventory {
@@ -114,15 +122,22 @@ impl Inventory {
                 })
             });
         }
+        self.prune = true;
     }
 
     /// Follow one change after the cut.
     pub(super) fn apply(&mut self, entry: BucketEntry) {
         let setting = entry.key.starts_with("setting.");
         let Some(bytes) = entry.bytes else {
-            // A grant or revoke stays valid when its key is deleted.
-            if setting {
-                self.slots.remove(&entry.key);
+            // A grant or revoke stays valid when its key is deleted, but a
+            // refused container is of no more use. Keeping those would let
+            // anyone who can write the hub grow this map.
+            if let Some(slots) = self.slots.get_mut(&entry.key) {
+                slots.retain(|slot| !setting && !slot.rejected());
+                if slots.is_empty() {
+                    self.slots.remove(&entry.key);
+                }
+                self.prune = true;
             }
             return;
         };
@@ -137,11 +152,13 @@ impl Inventory {
         // The value that replaces a setting from the cut takes its place, so a
         // guard is caught up only after answering the current one.
         let in_cut = setting && slots.iter().any(|slot| slot.in_cut);
+        let before = slots.len();
         if setting {
             slots.clear();
         } else {
-            slots.retain(|slot| slot.checked.as_ref().is_none_or(|check| !check.rejected));
+            slots.retain(|slot| !slot.rejected());
         }
+        self.prune |= slots.len() != before;
         slots.push(Slot {
             bytes,
             hash,
@@ -149,6 +166,12 @@ impl Inventory {
             checked: None,
             recorded: None,
         });
+    }
+
+    /// How many containers are kept.
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.slots.values().map(Vec::len).sum()
     }
 
     fn use_book(&mut self, book: FleetKeyBook) {
@@ -355,8 +378,8 @@ impl FleetCarrier {
         })
     }
 
-    /// Save outcomes the store doesn't hold yet. Returns whether a status can
-    /// have changed.
+    /// Save outcomes the store doesn't hold yet, and drop the rows of
+    /// containers that left the hub. Returns whether a status can have changed.
     fn record_checks(&self, lease: &FleetLease, inventory: &mut Inventory) -> Result<bool, String> {
         let unrecorded = |slot: &&Slot| slot.checked.as_ref().map(|c| c.outcome) != slot.recorded;
         let mut dropped = 0;
@@ -391,6 +414,18 @@ impl FleetCarrier {
             slot.recorded = slot.checked.as_ref().map(|checked| checked.outcome);
         }
         self.dropped.fetch_add(dropped, Ordering::Relaxed);
+        if inventory.prune {
+            let live: Vec<_> = inventory
+                .slots
+                .values()
+                .flatten()
+                .map(|slot| slot.hash.as_str())
+                .collect();
+            self.store
+                .fleet_prune(&lease.id, &live)
+                .map_err(|error| error.to_string())?;
+            inventory.prune = false;
+        }
         Ok(changed)
     }
 

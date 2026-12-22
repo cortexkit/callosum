@@ -111,9 +111,9 @@ impl FleetCarrier {
             old.cancelled.cancel();
             self.current.send_replace(None);
         }
-        let fenced = self.store.fleet_drop_other_outboxes(current.as_deref());
+        let fenced = self.store.fleet_drop_others(current.as_deref());
         if let Err(error) = &fenced {
-            tracing::warn!(target: "runtime", %error, "could not fence the old fleet's outbox");
+            tracing::warn!(target: "runtime", %error, "could not clear the old fleet's rows");
         } else {
             *generation = generation.wrapping_add(1);
             self.current.send_replace(current.map(|id| FleetLease {
