@@ -1587,6 +1587,31 @@ queries marked `watch` in the current local catalog; it is omitted when no
 successful catalog is available, rather than inventing a zero. There is no
 existing aggregate relay-connection source, so `relay_connected` is omitted.
 
+`self.local_network` is `"refused"` while macOS refuses `ck-callosum` the local
+network (System Settings, Privacy & Security, Local Network). This computer
+then can't announce itself, use the router or connect directly to another
+computer; incoming connections still work, so health stays as it is. The
+member is optional and never has another value:
+
+- It appears once every send to the local network has failed with "No route to
+  host" (`EHOSTUNREACH`) for at least one minute without a break. Sends fail in
+  the same way while macOS's own question is still on the screen.
+- It disappears with the first send that works. That is about 30 seconds after
+  the person allows it at most, or a little longer if a router search runs just
+  then.
+- It is absent in every other case: allowed, not tried, no private address on
+  Wi-Fi or Ethernet, or a send that failed in another way. Absent therefore
+  means "nothing to show", not "allowed".
+- It is always absent on Windows and Linux, which have no such state that
+  Callosum could read today.
+
+Callosum finds out by sending an empty DNS query header (12 zero bytes) to
+`224.0.0.251:5353`, every 30 seconds while the answer is unknown or refused and
+every ten minutes after a send that worked. It sends this only while the mDNS
+announcement or router port mapping is running, so the check itself never makes
+macOS ask. Reading the inventory sends nothing. See the
+[samples](../test-vectors/devices-local-network-v1/README.md).
+
 `self.expose_profiles` is ordered by profile name and reflects the latest profile
 successfully accepted by the live exposure applier, not just the boot-time
 profile or an edit that has not yet been applied. `operation_count` is the number
@@ -1935,7 +1960,8 @@ snapshot when a device appears or leaves, or when any device's `trust`,
 `tunnel`, `carrier`, `release_build`, `name`, `device_class`, `shares`, `platform`,
 `pairing` or `hub_conflict`, or the top-level `hub`, `unpaired_hub` or `self`, has
 changed since the last notice. When a conflict ends, the next snapshot omits
-its `hub_conflict` member. Changes to only
+its `hub_conflict` member. When macOS's refusal of the local network appears or
+ends, the next snapshot adds or omits `self.local_network`. Changes to only
 `since_unix_ms`, `last_seen_unix_ms` or `subscriptions_live` send nothing on
 their own, but every notice carries their current values. Notices are at
 least one second apart, so changes inside that second arrive as one
@@ -3832,3 +3858,4 @@ the test-vector set that publishes them.
 | Late confirmation alert | A phone whose connection is lost before it answers a shared confirmation or review gets its one `push.confirmation_waiting` alert when the loss is noticed. Before, a notice handed to a dead connection counted as delivered and the phone got no alert. No new wire vocabulary. |
 | Shared reviews nobody can show | An any-device review that finds a connected device, but none that can show it, is now answered `review_unsupported` instead of `not_connected`, as for a review sent to one device. |
 | `computers-read-v1.3`, `computer-pairing-ops-v8` | Added Engram-only pairing and account facts to `callosum.computers_read` and the computer-only automatic `engram/backup-join` share. Existing computer lookup callers keep the same replies. |
+| `devices-local-network-v1` | Added the optional `self.local_network` member of `callosum.devices_read` and `callosum.devices_watch`, which says that macOS refuses `ck-callosum` the local network. |

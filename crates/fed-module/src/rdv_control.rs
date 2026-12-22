@@ -49,6 +49,9 @@ mod test_adapters;
 
 #[path = "rdv_control/device_notices.rs"]
 mod device_notices;
+#[path = "rdv_control/local_network_refusal.rs"]
+mod local_network_refusal;
+use local_network_refusal::{LocalNetworkRefusal, LocalSender};
 
 const CAPABILITIES_UPDATE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEVICE_APPROVAL_CAPABILITY: &str = "device-approval-v1";

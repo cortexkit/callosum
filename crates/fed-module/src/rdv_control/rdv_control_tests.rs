@@ -1848,6 +1848,17 @@ fn test_runtime_with_identity(
     control_address: Option<std::net::SocketAddr>,
     keypair: Arc<DeviceKeypair>,
 ) -> (PathBuf, Arc<Shared>, Arc<RendezvousRuntime>) {
+    test_runtime_with_profile(tag, peer, control_address, keypair, &[])
+}
+
+/// `network` turns members of the profile, such as `mdns_advertise`, on or off.
+fn test_runtime_with_profile(
+    tag: &str,
+    peer: Option<(PublicKey, bool)>,
+    control_address: Option<std::net::SocketAddr>,
+    keypair: Arc<DeviceKeypair>,
+    network: &[(&str, bool)],
+) -> (PathBuf, Arc<Shared>, Arc<RendezvousRuntime>) {
     let root = std::env::temp_dir().join(format!(
         "fed-rdv-control-{tag}-{}-{}",
         std::process::id(),
@@ -1882,6 +1893,9 @@ fn test_runtime_with_identity(
             "allow_insecure_relay": true,
             "device_token_path": root.join("device-token.json"),
         });
+    }
+    for (member, on) in network {
+        profile_raw[*member] = serde_json::json!(on);
     }
     let profile_raw = profile_raw.to_string();
     let profile = Profile::parse(&profile_raw, keypair.public()).unwrap();
