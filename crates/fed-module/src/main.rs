@@ -1193,7 +1193,6 @@ async fn run_module(
     });
     // Health degrades while this store's audit rows go unrecorded.
     health.attach_audit_store(&store);
-    health.attach_dispatch(&shared.dispatch);
 
     handler_state.set_startup_stage(Some(("catalog", "Waiting for the local module catalog")));
     if !shared

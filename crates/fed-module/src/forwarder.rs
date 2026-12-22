@@ -12419,6 +12419,55 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn slow_pin_probe_returns_retryable_refusal_and_records_no_dispatch() {
+        let (consumer, mut daemon, late_answer) =
+            crate::subc::scripted_daemon::start_with_slow_pin_answer("slow-pin-mutation").await;
+        assert!(consumer.supports_target_pins());
+        let dispatch = Arc::new(crate::subc::PeerDispatch::new(
+            consumer,
+            subc_protocol::BindIdentity::new("fed", "slow-pin-mutation"),
+        ));
+        let (store, dir) = temp_store("slow-pin-mutation");
+        let admission = Arc::new(LedgerAdmission::new(
+            Arc::clone(&store),
+            64,
+            u64::MAX,
+            EffectRegistry::new(),
+        ));
+        let (fwd, mut rx, _, _catalog) = catalog_forwarder(
+            dispatch,
+            admission,
+            Arc::clone(&store),
+            4,
+            true,
+            tool_catalog(1, WireExecutionMode::Mutating),
+        );
+        let profile = test_peer();
+        fwd.on_call(
+            &profile.peers[0],
+            effects_call(1, "stub", "stub_echo", true),
+        )
+        .await;
+        let refusal = tokio::select! {
+            biased;
+            frame = daemon.next_of(subc_protocol::FrameType::Request) => {
+                panic!("the call must not send route.open or a module request: {frame:?}");
+            }
+            refusal = recv_frame(&mut rx, "slow pin refusal") => refusal,
+        };
+        assert_eq!(error_code(&refusal), "fed_target_unavailable");
+        assert_eq!(
+            store.ledger_lookup("fp", &effect(1)).unwrap(),
+            LedgerAnswer::NotDispatched,
+        );
+        tokio::time::timeout(TEST_EVENT_DEADLINE, late_answer)
+            .await
+            .expect("the forwarded call asked for the consumer's first description")
+            .unwrap();
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     // These labels drive the same already-classified fake outcome. This test
     // pins downstream persistence and replay fences, not SDK classification.
     #[tokio::test]

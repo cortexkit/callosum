@@ -1797,11 +1797,6 @@ pub struct PeerDispatch {
 /// The shared consumer connection behind every [`PeerDispatch`].
 pub struct ConsumerDispatchShared {
     target_pins: std::sync::atomic::AtomicBool,
-    /// The consumer connection (by its epoch) on which the SDK refuses pinned
-    /// calls although the daemon supports them; 0 when there is none. The SDK
-    /// asks the daemon once per connection and keeps a missed answer as "not
-    /// supported", so the refusals last until that connection is replaced.
-    pins_refused_epoch: std::sync::atomic::AtomicU64,
     pub(crate) catalog_refresh_requested: tokio::sync::Notify,
     pub(crate) remote_provider_registrations: crate::runtime::remote_providers::Registrations,
     pub(crate) federated_scopes:
@@ -2717,7 +2712,6 @@ impl ConsumerDispatchShared {
             SubcConsumer::connect(connection_file_path, ConsumerOptions::default()).await?;
         Ok(Arc::new(Self {
             target_pins: Default::default(),
-            pins_refused_epoch: Default::default(),
             catalog_refresh_requested: tokio::sync::Notify::new(),
             consumer: Some(Arc::new(consumer)),
             remote_provider_registrations: Default::default(),
@@ -2771,26 +2765,6 @@ impl ConsumerDispatchShared {
                 return;
             }
             delay = (delay * 2).min(MAX_RETRY);
-        }
-    }
-
-    /// Whether every forwarded call is being refused on the current consumer
-    /// connection because the SDK never learned that the daemon supports pins.
-    pub(crate) fn forwarding_blocked(&self) -> bool {
-        let refused = self
-            .pins_refused_epoch
-            .load(std::sync::atomic::Ordering::Acquire);
-        refused != 0
-            && self
-                .consumer()
-                .is_some_and(|consumer| consumer.current_epoch() == refused)
-    }
-
-    /// A pinned call got through, so this connection does support pins.
-    fn observe_target_pin_accepted(&self) {
-        use std::sync::atomic::Ordering;
-        if self.pins_refused_epoch.load(Ordering::Acquire) != 0 {
-            self.pins_refused_epoch.store(0, Ordering::Release);
         }
     }
 
@@ -2898,7 +2872,6 @@ impl ConsumerDispatchShared {
     pub(crate) fn disconnected() -> Arc<Self> {
         Arc::new(Self {
             target_pins: Default::default(),
-            pins_refused_epoch: Default::default(),
             catalog_refresh_requested: tokio::sync::Notify::new(),
             consumer: None,
             remote_provider_registrations: Default::default(),
@@ -3255,8 +3228,7 @@ impl ConsumerDispatchShared {
                 },
             )
             .await
-            .inspect(|_| self.observe_target_pin_accepted())
-            .inspect_err(|error| self.observe_target_pin_refusal(error))
+            .inspect_err(|error| self.refresh_catalog_if_target_changed(error))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3279,7 +3251,6 @@ impl ConsumerDispatchShared {
             consumer
                 .open_route_with_target_pin(target, identity, pin, opts)
                 .await
-                .inspect(|_| self.observe_target_pin_accepted())
         } else {
             match opts.scope.clone() {
                 Some(scope) => {
@@ -3291,7 +3262,7 @@ impl ConsumerDispatchShared {
             }
         }
         .map_err(|error| {
-            self.observe_target_pin_refusal(&error);
+            self.refresh_catalog_if_target_changed(&error);
             let hint = error.route_open_refusal().and_then(host_refusal_hint);
             (error.to_string(), hint)
         })?;
@@ -3309,24 +3280,11 @@ impl ConsumerDispatchShared {
         Ok(opened)
     }
 
-    fn observe_target_pin_refusal(&self, error: &CallError) {
-        use subc_client_rs::NotSentCause;
-        if !matches!(error, CallError::NotSent(_)) {
-            return;
-        }
-        let unsupported = error.not_sent_cause() == Some(NotSentCause::RouteTargetPinUnsupported);
-        if unsupported || error.code() == Some(subc_protocol::error_codes::TARGET_CHANGED) {
+    fn refresh_catalog_if_target_changed(&self, error: &CallError) {
+        if matches!(error, CallError::NotSent(_))
+            && error.code() == Some(subc_protocol::error_codes::TARGET_CHANGED)
+        {
             self.catalog_refresh_requested.notify_one();
-        }
-        if unsupported && self.supports_target_pins() {
-            let epoch = self.consumer().map_or(0, SubcConsumer::current_epoch);
-            let previous = self
-                .pins_refused_epoch
-                .swap(epoch, std::sync::atomic::Ordering::AcqRel);
-            if previous != epoch {
-                tracing::error!(target: "subc",
-                    "the subc connection missed the daemon's capability answer, so every call from a paired device is refused until that connection is replaced");
-            }
         }
     }
 
@@ -4440,9 +4398,6 @@ impl LocalDispatch for PeerDispatch {
         };
         let outcome = match reply {
             Ok(reply) => {
-                if target_pin.is_some() {
-                    self.inner.observe_target_pin_accepted();
-                }
                 let binary = reply.is_binary();
                 DispatchOutcome::Response {
                     body: reply.into_body(),
@@ -4450,7 +4405,7 @@ impl LocalDispatch for PeerDispatch {
                 }
             }
             Err(error) => {
-                self.inner.observe_target_pin_refusal(&error);
+                self.inner.refresh_catalog_if_target_changed(&error);
                 classify_call_error(error)
             }
         };
@@ -5315,6 +5270,8 @@ pub(crate) mod scripted_daemon {
 
     use super::ConsumerDispatchShared;
 
+    type OutgoingFrame = (Frame, Option<tokio::sync::oneshot::Sender<()>>);
+
     const KEY: [u8; connection_file::MIN_KEY_LEN] = [7; connection_file::MIN_KEY_LEN];
     const DAEMON_ID: [u8; connection_file::DAEMON_ID_LEN] = [0; connection_file::DAEMON_ID_LEN];
     /// The first route channel this stand-in hands out; later opens count up.
@@ -5323,7 +5280,7 @@ pub(crate) mod scripted_daemon {
 
     pub(crate) struct ScriptedDaemon {
         received: mpsc::UnboundedReceiver<Frame>,
-        send: mpsc::UnboundedSender<Frame>,
+        send: mpsc::UnboundedSender<OutgoingFrame>,
         dir: PathBuf,
     }
 
@@ -5358,23 +5315,22 @@ pub(crate) mod scripted_daemon {
         target_pins: bool,
     ) -> (Arc<ConsumerDispatchShared>, ScriptedDaemon) {
         let version = if target_pins { "0.58.3" } else { "0.39.0" };
-        start_with_capabilities(
-            label,
-            accept_route_opens,
-            version,
-            Some(target_pins),
-            target_pins,
-        )
-        .await
+        start_with_capabilities(label, accept_route_opens, version, Some(target_pins), None).await
     }
 
-    /// A daemon that supports pins, whose answer the consumer's own connection
-    /// missed. The SDK keeps a missed answer as "not supported", so answering
-    /// that connection without the capability leaves it in the same state.
-    pub(crate) async fn start_with_missed_pin_answer(
+    /// Delay only the SDK connection's first description past its probe
+    /// deadline. The separate startup probe and later descriptions still answer.
+    pub(crate) async fn start_with_slow_pin_answer(
         label: &str,
-    ) -> (Arc<ConsumerDispatchShared>, ScriptedDaemon) {
-        start_with_capabilities(label, true, "0.58.3", Some(true), false).await
+    ) -> (
+        Arc<ConsumerDispatchShared>,
+        ScriptedDaemon,
+        tokio::sync::oneshot::Receiver<()>,
+    ) {
+        let (answered, answer) = tokio::sync::oneshot::channel();
+        let (dispatch, daemon) =
+            start_with_capabilities(label, false, "0.58.3", Some(true), Some(answered)).await;
+        (dispatch, daemon, answer)
     }
 
     async fn start_with_route_opens(
@@ -5390,7 +5346,7 @@ pub(crate) mod scripted_daemon {
         accept_route_opens: bool,
         daemon_version: &str,
     ) -> (Arc<ConsumerDispatchShared>, ScriptedDaemon) {
-        start_with_capabilities(label, accept_route_opens, daemon_version, None, false).await
+        start_with_capabilities(label, accept_route_opens, daemon_version, None, None).await
     }
 
     async fn start_with_capabilities(
@@ -5398,7 +5354,7 @@ pub(crate) mod scripted_daemon {
         accept_route_opens: bool,
         daemon_version: &str,
         target_pins: Option<bool>,
-        consumer_pins: bool,
+        mut slow_answer: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> (Arc<ConsumerDispatchShared>, ScriptedDaemon) {
         static NEXT_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -5414,7 +5370,7 @@ pub(crate) mod scripted_daemon {
         let connection_path = write_connection_file(&dir, address, daemon_version);
 
         let (received_tx, received) = mpsc::unbounded_channel();
-        let (send, mut outgoing) = mpsc::unbounded_channel::<Frame>();
+        let (send, mut outgoing) = mpsc::unbounded_channel::<OutgoingFrame>();
         let replies = send.clone();
         tokio::spawn(async move {
             let stream = authenticated(&listener).await;
@@ -5431,9 +5387,12 @@ pub(crate) mod scripted_daemon {
             }
             let (mut reader, mut writer) = stream.into_split();
             tokio::spawn(async move {
-                while let Some(frame) = outgoing.recv().await {
+                while let Some((frame, written)) = outgoing.recv().await {
                     if write_frame(&mut writer, &frame).await.is_err() {
                         return;
+                    }
+                    if let Some(written) = written {
+                        let _ = written.send(());
                     }
                 }
             });
@@ -5442,11 +5401,16 @@ pub(crate) mod scripted_daemon {
                 let header = frame.header;
                 if header.channel == 0 && header.ty == FrameType::Ping {
                     let pong = reply(FrameType::Pong, 0, 0, header.corr, Vec::new());
-                    let _ = replies.send(pong);
+                    let _ = replies.send((pong, None));
                     continue;
                 }
-                if let Some(description) = server_description(&frame, consumer_pins) {
-                    let _ = replies.send(description);
+                if let Some(description) = server_description(&frame, target_pins.unwrap_or(false))
+                {
+                    let written = slow_answer.take();
+                    if written.is_some() {
+                        tokio::time::sleep(Duration::from_millis(2500)).await;
+                    }
+                    let _ = replies.send((description, written));
                     continue;
                 }
                 if accept_route_opens && header.channel == 0 && header.ty == FrameType::Request {
@@ -5461,7 +5425,8 @@ pub(crate) mod scripted_daemon {
                         })
                         .unwrap();
                         next_channel += 1;
-                        let _ = replies.send(reply(FrameType::Response, 0, 0, header.corr, body));
+                        let _ = replies
+                            .send((reply(FrameType::Response, 0, 0, header.corr, body), None));
                         continue;
                     }
                 }
@@ -5646,7 +5611,7 @@ pub(crate) mod scripted_daemon {
         /// Write `frame` to the consumer.
         pub(crate) fn send(&self, frame: Frame) {
             self.send
-                .send(frame)
+                .send((frame, None))
                 .expect("the scripted daemon's writer is gone");
         }
     }
@@ -5655,51 +5620,95 @@ pub(crate) mod scripted_daemon {
 #[cfg(test)]
 pub(crate) mod tests {
     #[tokio::test]
-    async fn missed_pin_answer_degrades_health_until_the_connection_is_replaced() {
-        let (dispatch, _daemon) =
-            scripted_daemon::start_with_missed_pin_answer("missed-pin-answer").await;
-        let health = Arc::new(crate::runtime::HealthState::default());
-        health.attach_dispatch(&dispatch);
-        assert!(!dispatch.forwarding_blocked());
-        let peer = PeerDispatch::new(Arc::clone(&dispatch), BindIdentity::new("fed", "missed"));
-        let outcome = peer
-            .call_prepared(
-                &fed_core::frame::EffectRef {
-                    incarnation: "test".into(),
-                    seq: 1,
-                },
-                "stub",
-                "read",
-                CallSurfaceKind::Tool,
-                br#"{"name":"read","arguments":{}}"#.to_vec(),
-                false,
-                crate::forwarder::PreparedDispatch {
-                    relay_target: Some(RelayTarget::Pinned(RouteTargetPin {
-                        incarnation: "daemon".into(),
-                        spawn: 1,
-                    })),
-                    ..Default::default()
-                },
-            )
-            .await;
+    async fn pinned_call_reaches_module_after_a_slow_pin_answer() {
+        let (dispatch, mut daemon, late_answer) =
+            scripted_daemon::start_with_slow_pin_answer("slow-pin-answer").await;
+        assert!(dispatch.supports_target_pins());
+        let peer = PeerDispatch::new(Arc::clone(&dispatch), BindIdentity::new("fed", "slow"));
+        let pin = RouteTargetPin {
+            incarnation: "daemon".into(),
+            spawn: 1,
+        };
+        let body = br#"{"name":"read","arguments":{}}"#;
+        let call = |seq| {
+            let prepared = crate::forwarder::PreparedDispatch {
+                relay_target: Some(RelayTarget::Pinned(pin.clone())),
+                ..Default::default()
+            };
+            let peer = &peer;
+            async move {
+                peer.call_prepared(
+                    &fed_core::frame::EffectRef {
+                        incarnation: "test".into(),
+                        seq,
+                    },
+                    "stub",
+                    "read",
+                    CallSurfaceKind::Tool,
+                    body.to_vec(),
+                    false,
+                    prepared,
+                )
+                .await
+            }
+        };
+
+        let first = timeout(Duration::from_secs(30), call(1)).await.unwrap();
         assert!(
-            matches!(outcome, DispatchOutcome::NotDispatched(..)),
+            matches!(first, DispatchOutcome::NotDispatched(..)),
+            "{first:?}"
+        );
+        timeout(Duration::from_secs(30), late_answer)
+            .await
+            .expect("the first description is written after its deadline")
+            .unwrap();
+
+        let second = call(2);
+        tokio::pin!(second);
+        let open = tokio::select! {
+            frame = daemon.next_of(FrameType::Request) => frame,
+            outcome = &mut second => panic!("the next pinned call did not open a route: {outcome:?}"),
+        };
+        assert_eq!(open.header.channel, 0);
+        let open_body: serde_json::Value = serde_json::from_slice(&open.body).unwrap();
+        assert_eq!(open_body["op"], "route.open");
+        assert_eq!(
+            open_body["expect_target"],
+            serde_json::to_value(pin).unwrap()
+        );
+        let channel = scripted_daemon::FIRST_ROUTE_CHANNEL;
+        let epoch = scripted_daemon::ROUTE_EPOCH;
+        daemon.send(scripted_daemon::reply(
+            FrameType::Response,
+            0,
+            0,
+            open.header.corr,
+            serde_json::to_vec(&subc_control::ClientControlResponse::RouteOpen {
+                route_channel: channel,
+                route_epoch: epoch,
+                request_window: None,
+                watch_window: None,
+            })
+            .unwrap(),
+        ));
+        let request = tokio::select! {
+            frame = daemon.next_of(FrameType::Request) => frame,
+            outcome = &mut second => panic!("the next pinned call did not reach the module: {outcome:?}"),
+        };
+        assert_eq!(request.header.channel, channel);
+        assert_eq!(request.body, body);
+        daemon.send(scripted_daemon::reply(
+            FrameType::Response,
+            channel,
+            epoch,
+            request.header.corr,
+            b"{}".to_vec(),
+        ));
+        let outcome = timeout(Duration::from_secs(30), second).await.unwrap();
+        assert!(
+            matches!(outcome, DispatchOutcome::Response { .. }),
             "{outcome:?}"
         );
-        assert!(dispatch.forwarding_blocked());
-        let (_, summary, _) = health.report_async().await;
-        assert_eq!(
-            summary.as_deref(),
-            Some("Paired devices can't use this computer; restart Connected Devices to fix it")
-        );
-
-        // The refusals belong to one connection. A later one asks again.
-        let refused = dispatch.consumer().unwrap().current_epoch();
-        dispatch
-            .pins_refused_epoch
-            .store(refused + 1, std::sync::atomic::Ordering::Release);
-        assert!(!dispatch.forwarding_blocked());
-        assert_eq!(health.report_async().await.1, None);
     }
 
     #[tokio::test]
