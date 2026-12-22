@@ -228,7 +228,7 @@ async fn refused_probe_connection_is_still_a_miss() {
 async fn unreadable_list_after_a_successful_add_keeps_the_requested_port() {
     let mut router = FakeRouter::listing([]);
     router.list_error = Some("SOAP transport failed".into());
-    let result = map_tcp_keeping_port(&router, 7841, our_addr(), MAPPING_LEASE, &mut None).await;
+    let result = map_default_port(&router).await;
     assert_eq!(result, Ok(7841));
     assert!(
         router.removed.lock().unwrap().is_empty(),
@@ -317,7 +317,7 @@ async fn fallback_port_zero_is_refused() {
         "refused".into(),
     ))]));
     router.any_port_result = Ok(0);
-    let result = map_tcp_keeping_port(&router, 7841, our_addr(), MAPPING_LEASE, &mut None).await;
+    let result = map_default_port(&router).await;
     assert!(
         result.as_ref().is_err_and(|error| error.contains("port 0")),
         "{result:?}"
@@ -333,7 +333,7 @@ async fn fallback_port_is_verified_against_the_list() {
         "refused".into(),
     ))]));
     router.unlisted_adds = true;
-    let result = map_tcp_keeping_port(&router, 7841, our_addr(), MAPPING_LEASE, &mut None).await;
+    let result = map_default_port(&router).await;
     assert!(
         result.is_err(),
         "an unlisted fallback port must not be used: {result:?}"
@@ -343,7 +343,7 @@ async fn fallback_port_is_verified_against_the_list() {
     let router = FakeRouter::listing([]);
     *router.add_results.lock().unwrap() =
         VecDeque::from([Err(PreferredPortRefusal::Other("refused".into()))]);
-    let result = map_tcp_keeping_port(&router, 7841, our_addr(), MAPPING_LEASE, &mut None).await;
+    let result = map_default_port(&router).await;
     assert_eq!(result, Ok(61214));
 }
 
@@ -354,7 +354,7 @@ async fn permanent_lease_only_router_is_retried_with_lease_zero() {
     let router = FakeRouter::listing([]);
     *router.add_results.lock().unwrap() =
         VecDeque::from([Err(PreferredPortRefusal::PermanentLeaseOnly("725".into()))]);
-    let result = map_tcp_keeping_port(&router, 7841, our_addr(), MAPPING_LEASE, &mut None).await;
+    let result = map_default_port(&router).await;
     assert_eq!(result, Ok(7841));
     assert_eq!(
         *router.add_leases.lock().unwrap(),

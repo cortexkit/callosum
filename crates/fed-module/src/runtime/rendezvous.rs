@@ -714,9 +714,10 @@ impl AcceptRouter {
         &self,
         stream: TcpStream,
         session: NoiseSession,
+        outside: Option<OutsideSession>,
         handoff: Arc<super::listener::ListenerHandoff>,
     ) {
-        drop(self.route_task_with_handoff(stream, session, Some(handoff)));
+        drop(self.route_task_with_handoff(stream, session, outside, Some(handoff)));
     }
 
     pub(super) fn route_task(
@@ -724,13 +725,14 @@ impl AcceptRouter {
         stream: TcpStream,
         session: NoiseSession,
     ) -> crate::blocking::BlockingTask<()> {
-        self.route_task_with_handoff(stream, session, None)
+        self.route_task_with_handoff(stream, session, None, None)
     }
 
     fn route_task_with_handoff(
         &self,
         stream: TcpStream,
         session: NoiseSession,
+        outside: Option<OutsideSession>,
         handoff: Option<Arc<super::listener::ListenerHandoff>>,
     ) -> crate::blocking::BlockingTask<()> {
         // Each routing job holds the socket until its durable checks finish. If
@@ -751,7 +753,7 @@ impl AcceptRouter {
         let router = self.clone();
         crate::blocking::start_blocking("accepted socket routing", move || {
             let _permit = permit;
-            router.route_checked_with_handoff(stream, session, handoff.as_deref());
+            router.route_checked_with_handoff(stream, session, outside, handoff.as_deref());
         })
     }
 
@@ -781,13 +783,14 @@ impl AcceptRouter {
 
     #[cfg(test)]
     pub(super) fn route_checked(&self, stream: TcpStream, session: NoiseSession) {
-        self.route_checked_with_handoff(stream, session, None);
+        self.route_checked_with_handoff(stream, session, None, None);
     }
 
     fn route_checked_with_handoff(
         &self,
         stream: TcpStream,
         session: NoiseSession,
+        outside: Option<OutsideSession>,
         handoff: Option<&super::listener::ListenerHandoff>,
     ) {
         let remote_endpoint = stream
@@ -873,7 +876,8 @@ impl AcceptRouter {
             // an unbounded backlog of authenticated sockets. The dropped socket
             // is logged because it had already completed Noise authentication.
             let send = || {
-                tx.try_send((Box::new(stream), session, remote_endpoint))
+                let stream = Box::new(CountedStream::new(stream, outside));
+                tx.try_send((stream, session, remote_endpoint))
                     .err()
                     .map(|error| match error {
                         mpsc::error::TrySendError::Full(_) => "its accept queue was full",

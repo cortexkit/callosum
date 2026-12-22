@@ -1,12 +1,20 @@
-//! Listener-side attribution for externally requested WAN reachability probes.
+//! What the listener tells the WAN mapping lifecycle: whether an externally
+//! requested reachability probe arrived, and whether a device is connected from
+//! outside through the router's port mapping.
 
 use std::{
     future::Future,
     io,
+    net::{IpAddr, SocketAddr},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     task::{Context, Poll},
 };
+
+use fed_core::rdv::is_global_unicast;
 
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
@@ -24,11 +32,114 @@ struct ArmedProbe {
     tx: oneshot::Sender<()>,
 }
 
-/// One serialized reachability attribution slot shared by a listener and its
-/// mapping lifecycle.
+/// Shared by a listener and its mapping lifecycle: one serialized reachability
+/// attribution slot, and the count of sessions that use the mapping.
 #[derive(Clone, Default)]
 pub struct ProbeWatch {
     armed: Arc<Mutex<Option<ArmedProbe>>>,
+    outside: OutsideSessions,
+}
+
+/// Counts the live inbound sessions that came in from outside through the
+/// router's port mapping. Deleting the mapping can cut each of them.
+#[derive(Clone, Default)]
+pub(crate) struct OutsideSessions {
+    live: Arc<AtomicUsize>,
+    /// Listener tests can only connect over loopback.
+    #[cfg(test)]
+    count_loopback: bool,
+}
+
+/// One counted session; dropping it ends the count.
+pub(crate) struct OutsideSession {
+    live: Arc<AtomicUsize>,
+}
+
+impl OutsideSessions {
+    /// Count a session from `remote` if it came through the mapping. The
+    /// mapping forwards IPv4 only, so that is a public IPv4 address, also when
+    /// a dual-stack listener reports it as an IPv4-mapped IPv6 address. A
+    /// public IPv6 address doesn't count: devices on the local network have
+    /// one too, and it never passes through the mapping.
+    pub(crate) fn enter(&self, remote: SocketAddr) -> Option<OutsideSession> {
+        let ip = remote.ip().to_canonical();
+        let outside = matches!(ip, IpAddr::V4(_)) && is_global_unicast(ip);
+        #[cfg(test)]
+        let outside = outside || (self.count_loopback && ip.is_loopback());
+        if !outside {
+            return None;
+        }
+        self.live.fetch_add(1, Ordering::SeqCst);
+        Some(OutsideSession {
+            live: Arc::clone(&self.live),
+        })
+    }
+
+    pub(crate) fn any(&self) -> bool {
+        self.live.load(Ordering::SeqCst) > 0
+    }
+}
+
+impl Drop for OutsideSession {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A session's stream together with its place in [`OutsideSessions`], so the
+/// session counts exactly as long as its connection is open.
+pub(crate) struct CountedStream<S> {
+    inner: S,
+    _outside: Option<OutsideSession>,
+}
+
+impl<S> CountedStream<S> {
+    pub(crate) fn new(inner: S, outside: Option<OutsideSession>) -> Self {
+        Self {
+            inner,
+            _outside: outside,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for CountedStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for CountedStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, bytes)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 /// One armed attribution window. Awaiting it resolves when the listener sees
@@ -64,6 +175,22 @@ impl Drop for ProbeArm {
 }
 
 impl ProbeWatch {
+    /// A watch whose listener counts loopback connections as outside ones.
+    #[cfg(test)]
+    pub(crate) fn counting_loopback() -> Self {
+        Self {
+            outside: OutsideSessions {
+                count_loopback: true,
+                ..OutsideSessions::default()
+            },
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn outside_sessions(&self) -> &OutsideSessions {
+        &self.outside
+    }
+
     /// Arms one nonce. A listener cannot attribute overlapping probe windows.
     /// The window stays open until the returned arm is dropped or the
     /// matching knock arrives.
@@ -223,5 +350,29 @@ mod tests {
         assert!(watch.arm(second, now).is_err());
         watch.disarm(&first);
         assert!(watch.arm(second, now).is_ok());
+    }
+
+    #[test]
+    fn only_public_ipv4_sessions_count_and_only_while_they_live() {
+        let sessions = OutsideSessions::default();
+        for local in [
+            "192.168.3.9:50000",
+            "10.0.0.9:50000",
+            "100.64.3.4:50000",
+            "127.0.0.1:50000",
+            "[::ffff:192.168.3.9]:50000",
+            "[fe80::1]:50000",
+            "[2a00:1450:4001:81b::200e]:50000",
+        ] {
+            let session = sessions.enter(local.parse().unwrap());
+            assert!(session.is_none() && !sessions.any(), "{local}");
+        }
+        let first = sessions.enter("8.8.8.8:50000".parse().unwrap());
+        let second = sessions.enter("[::ffff:8.8.4.4]:50000".parse().unwrap());
+        assert!(first.is_some() && second.is_some() && sessions.any());
+        drop(first);
+        assert!(sessions.any());
+        drop(CountedStream::new((), second));
+        assert!(!sessions.any());
     }
 }

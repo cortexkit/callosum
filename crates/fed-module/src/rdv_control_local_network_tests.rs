@@ -47,10 +47,12 @@ impl IgdPortMapper for RecordingIgd {
         &mut self,
         requested_external_port: u16,
         _internal_addr: SocketAddr,
-        _lease: Duration,
-    ) -> Result<u16, String> {
+        _policy: crate::wan_mapping::RenewalPolicy,
+    ) -> Result<crate::wan_mapping::MapOutcome, String> {
         note(&self.0, format!("map {requested_external_port}"));
-        Ok(requested_external_port)
+        Ok(crate::wan_mapping::MapOutcome::mapped(
+            requested_external_port,
+        ))
     }
     async fn release_own_tcp(
         &mut self,

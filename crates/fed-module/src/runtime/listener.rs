@@ -286,34 +286,42 @@ pub(super) async fn run_listener_with_pairing_limits(
             // failures are conspicuous; malformed traffic remains debug-only.
             match result {
                 Ok(Ok(Some((stream, session)))) => {
+                    // Held for as long as the connection, so the router's port
+                    // mapping isn't replaced under a device that uses it.
+                    let outside = probe_watch.outside_sessions().enter(addr);
                     let _ = handoff.if_open(|| if let Some(accepted) = session.remote_pairing {
                         drop(_permit);
                         drop(source_slot);
                         let hub = Arc::clone(&remote_pairing);
                         remote_pairing.spawn_tracked(async move {
+                            let _outside = outside;
                             hub.run_accepted(stream, session.noise, accepted).await;
                         });
                     } else if let Some(accepted) = session.cpair {
                         // Tracked by the hub, so shutdown drains it; the
                         // session itself watches its window's cancellation.
                         let hub = Arc::clone(&cpair);
-                        cpair.spawn_tracked(crate::cpair_runtime::run_accepted(
-                            hub,
-                            stream,
-                            session.noise,
-                            accepted,
-                        ));
+                        cpair.spawn_tracked(async move {
+                            let _outside = outside;
+                            crate::cpair_runtime::run_accepted(hub, stream, session.noise, accepted)
+                                .await;
+                        });
                     } else if let Some(pending) = session.pending {
                         let store = router.inner.store.clone();
-                        tokio::spawn(crate::qr_pairing::quarantine(
-                            stream,
-                            session.noise,
-                            pending,
-                            store,
-                            Arc::clone(&router.inner.grant_publisher),
-                        ));
+                        let publisher = Arc::clone(&router.inner.grant_publisher);
+                        tokio::spawn(async move {
+                            let _outside = outside;
+                            crate::qr_pairing::quarantine(
+                                stream,
+                                session.noise,
+                                pending,
+                                store,
+                                publisher,
+                            )
+                            .await;
+                        });
                     } else {
-                        router.route_from_listener(stream.into_inner(), session.noise, Arc::clone(&handoff));
+                        router.route_from_listener(stream.into_inner(), session.noise, outside, Arc::clone(&handoff));
                     });
                 }
                 Ok(Ok(None)) => {

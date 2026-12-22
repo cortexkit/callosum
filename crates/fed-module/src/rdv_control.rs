@@ -200,7 +200,7 @@ pub mod test_log {
     }
 
     #[cfg(test)]
-    pub(super) fn scoped_test_logger() -> (
+    pub(crate) fn scoped_test_logger() -> (
         tracing::subscriber::DefaultGuard,
         Arc<Mutex<Vec<TestLogRecord>>>,
     ) {

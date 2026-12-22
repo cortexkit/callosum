@@ -293,12 +293,36 @@ the relay.
 When a device is paired, the computer listens for connections and router port
 mapping is on, Connected Devices asks your router to forward the listening
 port to it, using UPnP. It then checks from the CortexKit cloud that the port
-really is reachable before it shares the public address with your devices. The
-mapping lasts one hour and is renewed every 30 minutes. Connected Devices
-removes it when the computer shuts down or changes network, when you remove
-the last paired device, and when the reachability check fails. If your router
-doesn't support UPnP, your devices still connect on the local network or
-through the relay.
+really is reachable before it shares the public address with your devices. If
+your router doesn't support UPnP, your devices still connect on the local
+network or through the relay.
+
+The mapping lasts one hour and is renewed every 30 minutes. Some routers don't
+renew a mapping: it has to be removed and added again, which can drop every
+device that is connected through it. On such a router Connected Devices:
+
+- asks for 24 hours instead, and renews after 12 hours. If the router refuses
+  24 hours, it stays at one hour.
+- waits with the renewal while a device is connected from outside your home
+  through the mapping. It renews when that device disconnects, and at the
+  latest 30 minutes before the mapping ends (10 minutes for a one-hour
+  mapping).
+
+After each restart and on each new network, it first tries one hour again to
+find out whether the router renews a mapping.
+
+Connected Devices removes the mapping when it stops, when the computer changes
+network or gets a new local address, when you turn port mapping off or remove
+the last paired device, and when the reachability check fails.
+
+After a crash or power loss, or when the computer leaves your network before it
+can remove the mapping, the mapping stays on the router. The next start reuses
+it if the computer still has the same local address. If the address has
+changed after a crash, Connected Devices leaves the old mapping alone, because
+it could belong to another of your computers. The router drops a forgotten
+mapping when it ends: up to 24 hours later, or up to one hour on a router that
+renews mappings. A few routers only offer mappings without an end. There an old
+one stays until you remove it in the router's settings.
 
 ### Platform differences
 

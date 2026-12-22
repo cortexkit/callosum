@@ -69,6 +69,54 @@
         );
     }
 
+    /// The stream the listener hands to the peer runtime counts as an outside
+    /// session for exactly as long as the runtime keeps it.
+    #[cfg(test)]
+    #[tokio::test]
+    async fn an_accepted_outside_session_counts_until_its_stream_is_dropped() {
+        let peer = DeviceKeypair::generate().unwrap();
+        let listener_key = Arc::new(DeviceKeypair::generate().unwrap());
+        let (root, store) = store_with_reenrolled_peer("listener-outside-count", peer.public());
+        store
+            .roster_commit(peer.public(), RosterEntry::local(LocalTrust::Verified, 1))
+            .unwrap();
+        let router = Arc::new(AcceptRouter::new(store));
+        let (tx, mut rx) = mpsc::channel(1);
+        router.register(peer.public(), tx);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let listener_public = listener_key.public();
+        let shutdown = CancellationToken::new();
+        let watch = ProbeWatch::counting_loopback();
+        let running = tokio::spawn(run_listener(
+            listener,
+            listener_key,
+            vec![peer.public()],
+            router,
+            watch.clone(),
+            shutdown.clone(),
+            Arc::new(HealthState::default()),
+        ));
+        assert!(!watch.outside_sessions().any());
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let _noise = initiate(&mut stream, Arc::new(peer), listener_public)
+            .await
+            .unwrap();
+        let (accepted, _, _) = timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(watch.outside_sessions().any());
+        drop(accepted);
+        assert!(!watch.outside_sessions().any());
+        shutdown.cancel();
+        timeout(Duration::from_secs(30), running)
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::remove_dir_all(root).ok();
+    }
+
     #[cfg(test)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn accept_store_wait_does_not_block_async_heartbeat() {

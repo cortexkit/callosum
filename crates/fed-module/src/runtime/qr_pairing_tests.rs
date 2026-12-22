@@ -173,6 +173,19 @@ impl Fixture {
         tokio::task::JoinHandle<()>,
         Arc<AcceptRouter>,
     ) {
+        self.listener_with(limits, ProbeWatch::default()).await
+    }
+
+    async fn listener_with(
+        &self,
+        limits: TrialLimits,
+        probe_watch: ProbeWatch,
+    ) -> (
+        SocketAddr,
+        CancellationToken,
+        tokio::task::JoinHandle<()>,
+        Arc<AcceptRouter>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let router = Arc::new(AcceptRouter::new(self.store.clone()));
@@ -182,7 +195,7 @@ impl Fixture {
             self.local.clone(),
             vec![],
             router.clone(),
-            ProbeWatch::default(),
+            probe_watch,
             shutdown.clone(),
             Arc::new(limits),
             Arc::new(HealthState::default()),
@@ -631,6 +644,33 @@ async fn quarantine_drops_phone_frames_without_routing_or_extending_deadline() {
         RdvPairingConfirmationOutcome::Granted
     );
     phone.result(&fed_core::pairing::granted_frame()).await;
+    shutdown.cancel();
+    task.await.unwrap();
+}
+
+/// A phone that pairs from outside holds back the replacement of the router's
+/// port mapping like a paired one, until its connection ends.
+#[tokio::test]
+async fn an_outside_pairing_session_counts_until_it_ends() {
+    let fixture = Fixture::new();
+    let id = fixture.open();
+    let watch = ProbeWatch::counting_loopback();
+    let (addr, shutdown, task, _) = fixture
+        .listener_with(TrialLimits::default(), watch.clone())
+        .await;
+    let mut phone = Phone::dial(&fixture, addr).await;
+    fixture.pending(id).await;
+    assert!(watch.outside_sessions().any());
+    qr_cli_decline(&fixture.path, id, now_ms()).unwrap();
+    phone.result(&fed_core::pairing::declined_frame()).await;
+    drop(phone);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while watch.outside_sessions().any() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("an ended pairing session must stop counting");
     shutdown.cancel();
     task.await.unwrap();
 }
