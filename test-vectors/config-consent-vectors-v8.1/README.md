@@ -1,4 +1,4 @@
-# Config consent v8.1: restarts, hidden values and edits
+# Config consent v8.1: restarts, hidden values, edits and settings files
 
 `cases.json` shows what Approvals receives for settings changes other than the
 simplest one. The v8.0 folder has only cards whose `apply` part names no module.
@@ -18,6 +18,16 @@ synthetic.
   the old and the new value are marked as hidden.
 - `two_settings_edited`: `/limit` and `/second_limit` of `example-module` change
   in one step, for example from a terminal.
+- `project_file_written`: `/limit` of `example-module` changes from 5 to 8 for
+  one project, and CortexKit writes it to that project's settings file.
+- `workspace_file_accepted`: someone added a settings file to a workspace, and
+  approving accepts it as it is. No setting changes, so there is no setting row.
+- `project_file_removed`: someone deleted a project's settings file, and
+  approving accepts that it's gone. No setting changes here either.
+- `safety_level_locked`: the safety level becomes `locked`, which changes two
+  settings of the core service. The plan doesn't say which level it was before.
+- `unreadable_settings_replaced`: `/routine_actions` of the core service
+  changes. Its settings file can't be read, so the change replaces the file.
 
 ## Reading a case
 
@@ -48,6 +58,12 @@ secret itself. Comparing the two digests shows whether the reference changed. A
 secret typed directly into a credential setting never gets a card: the daemon
 refuses the file with `value_invalid`.
 
+The members `files`, `safety_level` and `replaces_unreadable_settings` are sent
+only to an Approvals that provides `config-plan-files/v1`, as in these samples.
+Without it, the daemon's own members are in `other_sections.apply_plan`. In
+`files`, the operation `removed` is the daemon's `adopt` with a null
+`candidate_digest`. The core service's own settings have the module id `daemon`.
+
 ## Where the daemon requests come from
 
 The requests are derived from the daemon's source and published samples at
@@ -66,6 +82,19 @@ repository, not recorded from a running daemon.
 - `two_settings_edited` adds a second setting row and the `edit_plan` member of
   `vectors/config-settings-v1/plan-edit.json`. That member says which settings
   file the daemon writes; the card leaves it out because the rows show the change.
+- The three cases with a settings file of a workspace or project follow two
+  samples in `vectors/config-settings-v1/`:
+  `project-plan-edit-project-remove.json` (a written file) and
+  `project-plan-capture.json` (an accepted file). For a deleted file,
+  `ProjectFileApproval` in
+  `crates/subc-daemon/src/config_store/records/project_files.rs` gives the null
+  digest.
+- `safety_level_locked` follows
+  `vectors/config-settings-v1/plan-level-stamped.json`, with four of the six
+  core service settings already at their new values.
+- `unreadable_settings_replaced` adds `replaces_invalid_layer` as in
+  `crates/subc-daemon/src/config_gate/mod.rs`. Its sentence is the one in
+  `vectors/config-settings-v1/show.file-error.reply.json`.
 - `credential_reference` follows `recorded_leaf` in
   `crates/subc-daemon/src/config_gate/review.rs` and `RecordedValue` in
   `crates/subc-config/src/records.rs`.

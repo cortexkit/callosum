@@ -896,6 +896,7 @@ fn desktop_case(case: DesktopCase) -> Value {
             &request,
             SAMPLE_CORRELATION,
             card.expires_at_ms - card.filed_at_ms,
+            false,
         )
         .expect("the synthetic settings request fits the card");
         sample_card(&card, filing)
@@ -1097,6 +1098,7 @@ fn local_sample_card(request: &ConsentRequest, card: &CardBinding) -> Value {
         request,
         SAMPLE_CORRELATION,
         card.expires_at_ms - card.filed_at_ms,
+        false,
     )
     .expect("the synthetic settings request fits the card");
     sample_card(card, filing)
@@ -1765,6 +1767,182 @@ fn core_port_plan() -> Value {
     plan
 }
 
+/// One `project_file_approvals` entry as the daemon writes it. `digest` is of
+/// the file's text, or `None` when the person deleted the file.
+fn file_approval(operation: &str, layer: &str, digest: Option<&[u8]>) -> Value {
+    let mut target = json!({
+        "layer": layer,
+        "module": "demo",
+        "registry_revision": placeholder_digest(),
+        "relative_path": ".cortexkit/demo.jsonc",
+        "root": format!("/home/example/repos/{layer}"),
+        "root_identity": {"platform": "unix", "device": "1", "inode": "1"},
+    });
+    target[format!("{layer}_id")] = json!(format!("example-{layer}"));
+    let mut approval = json!({
+        "operation": operation,
+        "target": target,
+        "candidate_digest": digest.map(subc_config::raw_digest),
+    });
+    if operation == "write" {
+        approval["missing_approved"] = json!(false);
+        approval["expected"] = json!({
+            "state": "present",
+            "digest": subc_config::raw_digest(br#"{"limit":5}"#),
+            "identity": {"platform": "unix", "device": "1", "inode": "1"},
+        });
+    }
+    approval
+}
+
+/// The plan for one approved workspace or project settings file.
+fn project_file_plan(approval: Value) -> Value {
+    let mut schema = demo_schema(json!({
+        "limit": {"type": "integer", "description": "Limit", "default": 1}
+    }));
+    schema["x-ck-layers"] = json!(["user", "workspace", "project"]);
+    subc_config::Schema::new(schema.clone()).unwrap();
+    let mut previous = daemon_snapshot(&demo_daemon_file(), &schema, &json!({"limit": 2}));
+    let mut snapshot = previous.clone();
+    let target = &approval["target"];
+    let path = format!(
+        "{}/{}",
+        target["root"].as_str().unwrap(),
+        target["relative_path"].as_str().unwrap()
+    );
+    let file_key = json!({"ProjectFile": {"module": "demo", "path": path}}).to_string();
+    let tuple_key =
+        json!({"ProjectTuple": {"module": "demo", "project": "example-project"}}).to_string();
+    let captured = |state: Value| json!({"kind": "value", "value": {"state": state, "value": {"kind": "value", "value": null}}});
+    let removed = approval["candidate_digest"].is_null();
+    // A file that is written or removed was approved before.
+    if removed || approval["operation"] == "write" {
+        previous[&file_key] = captured(present());
+        previous[&tuple_key] = captured(present());
+    }
+    snapshot[&file_key] = captured(if removed {
+        json!({"state": "absent"})
+    } else {
+        present()
+    });
+    snapshot[&tuple_key] = captured(present());
+
+    let mut plan = daemon_plan(previous, snapshot);
+    for input in [
+        "module:\"demo\"",
+        "project_tuple:[\"demo\",\"example-project\"]",
+    ] {
+        plan["input_vector"]["inputs"][input] = present();
+    }
+    plan["changeset"]["affected_projects"] = json!(["example-project"]);
+    let apply = &mut plan["changeset"]["apply_plan"];
+    apply["tuple_targets"] = json!([{"module": "demo", "project": "example-project"}]);
+    apply["project_approval_digests"] = json!({"demo": {"example-project": placeholder_digest()}});
+    apply["project_file_approvals"] = json!([approval]);
+    plan
+}
+
+fn project_write_plan() -> Value {
+    use subc_config::{ApplyKind, FieldChange, Layer, RecordedValue};
+    let mut plan = project_file_plan(file_approval("write", "project", Some(br#"{"limit":8}"#)));
+    let mut field = FieldChange::new(
+        "demo",
+        "/limit",
+        RecordedValue::new(json!(5)),
+        RecordedValue::new(json!(8)),
+        ApplyKind::Live,
+    );
+    field.project_id = Some("example-project".into());
+    field.old_source = Layer::Project;
+    field.new_source = Layer::Project;
+    plan["changeset"]["fields"] = json!([field]);
+    let apply = &mut plan["changeset"]["apply_plan"];
+    apply["edit_plan"] = json!({"unstamped": false, "write_back": []});
+    apply["review"] = json!({"edit_registry": {"demo": placeholder_digest()}});
+    plan
+}
+
+/// The plan for changed settings of the core service itself. `rows` are the
+/// changed settings, from their defaults, and `kept` what the file has besides.
+fn core_settings_plan(rows: &[(&str, Value, Value)], kept: &Value) -> Value {
+    use subc_config::{ApplyKind, FieldChange, Layer, RecordedValue};
+    let schema = demo_schema(json!({
+        "limit": {"type": "integer", "description": "Limit", "default": 1}
+    }));
+    let mut previous = daemon_snapshot(&demo_daemon_file(), &schema, &json!({"limit": 1}));
+    let mut snapshot = previous.clone();
+    let path = "/home/example/cortexkit/daemon.jsonc";
+    let layer_key = json!({"Layer": {"module": "daemon", "path": path}}).to_string();
+    let captured = |layer: &Value| json!({"kind": "value", "value": {"state": present(), "value": {"kind": "value", "value": layer}}});
+    if kept != &json!({}) {
+        previous[&layer_key] = captured(kept);
+    }
+    let mut layer = kept.clone();
+    let mut fields = Vec::new();
+    for (name, old, new) in rows {
+        layer[*name] = new.clone();
+        let mut field = FieldChange::new(
+            "daemon",
+            format!("/{name}"),
+            RecordedValue::new(old.clone()),
+            RecordedValue::new(new.clone()),
+            ApplyKind::Live,
+        );
+        field.old_source = Layer::Default;
+        field.new_source = Layer::User;
+        fields.push(field);
+    }
+    snapshot[&layer_key] = captured(&layer);
+    let mut plan = daemon_plan(previous, snapshot);
+    plan["input_vector"]["inputs"]["module:\"daemon\""] = present();
+    plan["changeset"]["fields"] = json!(fields);
+    plan["changeset"]["apply_plan"]["edit_plan"] = json!({
+        "unstamped": false,
+        "write_back": [{
+            "module_id": "daemon",
+            "path": path,
+            "expected": present(),
+            "plan_time_digest": placeholder_digest(),
+            "candidate_digest": placeholder_digest(),
+        }],
+    });
+    plan
+}
+
+fn safety_level_plan() -> Value {
+    let mut plan = core_settings_plan(
+        &[
+            ("confirm_module_control", json!(false), json!(true)),
+            (
+                "settings_changes",
+                json!("prompt_loosening"),
+                json!("prompt_always"),
+            ),
+        ],
+        &json!({
+            "confirm_update_undo": true,
+            "dangerous_from_terminal": "refuse",
+            "routine_actions": "prompt",
+            "screen_reader_actions": "check_each_action",
+        }),
+    );
+    plan["changeset"]["apply_plan"]["level_plan"] = json!("locked");
+    plan
+}
+
+const UNREADABLE_SETTINGS_MESSAGE: &str =
+    "configuration must be JSON with unique keys and lossless finite numbers";
+
+fn unreadable_settings_plan() -> Value {
+    let mut plan = core_settings_plan(
+        &[("routine_actions", json!("app_only"), json!("prompt"))],
+        &json!({}),
+    );
+    plan["changeset"]["apply_plan"]["replaces_invalid_layer"] =
+        json!({"module_id": "daemon", "file_error": UNREADABLE_SETTINGS_MESSAGE});
+    plan
+}
+
 fn daemon_request(plan: Value) -> ConsentRequest {
     ConsentRequest::new(serde_json::from_value(plan).unwrap()).unwrap()
 }
@@ -1804,7 +1982,11 @@ async fn restart_or_hidden_case(name: &str, mut plan: Value) -> Value {
     });
     let (approvals, serving) = running_approvals(
         cingulate.clone(),
-        vec!["consent/v1".into(), "config-plan-local/v1".into()],
+        vec![
+            "consent/v1".into(),
+            "config-plan-local/v1".into(),
+            "config-plan-files/v1".into(),
+        ],
     )
     .await;
     let reply = local_handler(approvals, &fixture)
@@ -1919,6 +2101,77 @@ async fn credential_case() -> Value {
     case
 }
 
+/// The card for one workspace or project settings file.
+async fn project_file_case(name: &str, plan: Value, operation: &str, scope: &str) -> Value {
+    let case = restart_or_hidden_case(name, plan).await;
+    let plan = card_plan(&case);
+    assert_eq!(
+        plan["files"],
+        json!([{
+            "module_id": "example-module",
+            "operation": operation,
+            "scope": scope,
+            "scope_id": format!("example-{scope}"),
+            "folder": format!("/home/example/repos/{scope}"),
+            "file": ".cortexkit/example-module.jsonc",
+        }]),
+        "{name}"
+    );
+    assert_eq!(plan["affected_projects"], json!(["example-project"]));
+    assert!(plan.get("other_sections").is_none(), "{name}");
+    case
+}
+
+async fn project_file_written_case() -> Value {
+    let case = project_file_case(
+        "project_file_written",
+        project_write_plan(),
+        "write",
+        "project",
+    )
+    .await;
+    let row = &card_plan(&case)["changes"][0];
+    assert_eq!([&row["old"], &row["new"]], [&json!(5), &json!(8)]);
+    assert_eq!(row["project_id"], "example-project");
+    case
+}
+
+async fn workspace_file_accepted_case() -> Value {
+    let plan = project_file_plan(file_approval("adopt", "workspace", Some(b"{}\n")));
+    let case = project_file_case("workspace_file_accepted", plan, "adopt", "workspace").await;
+    assert_eq!(card_plan(&case)["changes"], json!([]));
+    case
+}
+
+async fn project_file_removed_case() -> Value {
+    let plan = project_file_plan(file_approval("adopt", "project", None));
+    let case = project_file_case("project_file_removed", plan, "removed", "project").await;
+    assert_eq!(card_plan(&case)["changes"], json!([]));
+    case
+}
+
+async fn safety_level_case() -> Value {
+    let case = restart_or_hidden_case("safety_level_locked", safety_level_plan()).await;
+    let plan = card_plan(&case);
+    assert_eq!(plan["safety_level"], json!({"old": null, "new": "locked"}));
+    assert_eq!(plan["changes"].as_array().unwrap().len(), 2);
+    assert!(plan.get("other_sections").is_none());
+    case
+}
+
+async fn unreadable_settings_case() -> Value {
+    let case =
+        restart_or_hidden_case("unreadable_settings_replaced", unreadable_settings_plan()).await;
+    let plan = card_plan(&case);
+    assert_eq!(
+        plan["replaces_unreadable_settings"],
+        json!({"module_id": "daemon", "message": UNREADABLE_SETTINGS_MESSAGE})
+    );
+    assert_eq!(plan["changes"].as_array().unwrap().len(), 1);
+    assert!(plan.get("other_sections").is_none());
+    case
+}
+
 #[tokio::test]
 async fn restart_and_hidden_config_consent_vectors_match_production() {
     use sha2::Digest;
@@ -1940,6 +2193,11 @@ async fn restart_and_hidden_config_consent_vectors_match_production() {
             core_port_case().await,
             credential_case().await,
             two_edits_case().await,
+            project_file_written_case().await,
+            workspace_file_accepted_case().await,
+            project_file_removed_case().await,
+            safety_level_case().await,
+            unreadable_settings_case().await,
         ],
     });
     let cases = format!("{}\n", serde_json::to_string_pretty(&generated).unwrap());
@@ -2188,7 +2446,7 @@ fn the_daemons_goldens_decode_through_the_shared_types() {
 #[test]
 fn the_filing_matches_cingulates_closed_config_plan_shape() {
     let sample = vector("config-plan-v2/filing.json");
-    let filing = filing_params(&request(), &"a".repeat(32), 300_000).unwrap();
+    let filing = filing_params(&request(), &"a".repeat(32), 300_000, false).unwrap();
     let keys = |value: &Value| {
         let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
         keys.sort();
@@ -2309,7 +2567,7 @@ fn typed_filings_match_cingulates_published_samples() {
     ] {
         let sample = vector(&format!("config-plan-v2/{name}.json"));
         let request = sample_request(name);
-        let filing = filing_params(&request, "fake-correlation", 300_000).unwrap();
+        let filing = filing_params(&request, "fake-correlation", 300_000, false).unwrap();
         let mut expected = sample["params"]["config_plan"].clone();
         expected["plan_digest"] = json!(request.plan_digest.as_str());
         expected["base_revision"] = json!(request.base_revision.to_string());
@@ -2399,7 +2657,7 @@ fn typed_filings_match_cingulates_v3_published_samples() {
     ] {
         let sample = vector(&format!("config-plan-v3/{name}.json"));
         let request = v3_sample_request(name);
-        let filing = filing_params(&request, "fake-correlation", 300_000).unwrap();
+        let filing = filing_params(&request, "fake-correlation", 300_000, false).unwrap();
         let mut expected = sample["params"]["config_plan"].clone();
         expected["plan_digest"] = json!(request.plan_digest.as_str());
         expected["base_revision"] = json!(request.base_revision.to_string());
@@ -2426,7 +2684,7 @@ fn known_values_share_the_recorded_value_sanitiser_and_optional_reason() {
             "origin":"other", "program:bin/tool":{"old":{"kind":"value", "value":null}, "new":{"kind":"value", "value":"bin/tool"}}
         }});
     });
-    let filing = filing_params(&request, "c", 300_000).unwrap();
+    let filing = filing_params(&request, "c", 300_000, false).unwrap();
     let policies = &filing["config_plan"]["policy_changes"];
     assert_eq!(
         policies[0],
@@ -2456,7 +2714,7 @@ fn commit_material_is_omitted_and_unknown_content_is_preserved() {
     c["launch_manifests"]["example-module"]["future_member"] = json!({"keep":true});
     let expected_manifest = c["launch_manifests"].clone();
     let request = ConsentRequest::new(serde_json::from_value(plan).unwrap()).unwrap();
-    let filing = filing_params(&request, "c", 300_000).unwrap();
+    let filing = filing_params(&request, "c", 300_000, false).unwrap();
     let card = &filing["config_plan"];
     assert_eq!(
         card["other_sections"],
@@ -2475,7 +2733,7 @@ fn commit_material_is_omitted_and_unknown_content_is_preserved() {
     let development = changed_request(|plan| {
         plan["changeset"]["launch_manifests"] = json!({"example-module":{"origin":"development", "program:bin/tool":{"old":null, "new":"bin/tool"}}});
     });
-    let filing = filing_params(&development, "c", 300_000).unwrap();
+    let filing = filing_params(&development, "c", 300_000, false).unwrap();
     assert_eq!(
         filing["config_plan"]["other_sections"]["launch_manifests"],
         json!(development.plan.changeset.launch_manifests)
@@ -2484,7 +2742,8 @@ fn commit_material_is_omitted_and_unknown_content_is_preserved() {
 
 /// Every member the daemon adds to an `apply_plan` besides the shown ones, with
 /// the shape of its published samples. The first group must not stop a person
-/// from approving; the second says something the card can't show yet.
+/// from approving; the second says something that the card can't show, or that
+/// this Approvals doesn't accept.
 #[test]
 fn only_apply_plan_members_a_person_must_see_make_a_card_decline_only() {
     let digest = "sha256:aaaa";
@@ -2495,9 +2754,9 @@ fn only_apply_plan_members_a_person_must_see_make_a_card_decline_only() {
         let request = changed_request(|plan| {
             plan["changeset"]["apply_plan"][member] = value.clone();
         });
-        filing_params(&request, "c", 300_000).unwrap()["config_plan"].clone()
+        filing_params(&request, "c", 300_000, false).unwrap()["config_plan"].clone()
     };
-    let bare = filing_params(&changed_request(|_| {}), "c", 300_000).unwrap();
+    let bare = filing_params(&changed_request(|_| {}), "c", 300_000, false).unwrap();
     let shown = |mut plan: Value| {
         plan.as_object_mut().unwrap().remove("plan_digest");
         plan
@@ -2548,12 +2807,405 @@ fn only_apply_plan_members_a_person_must_see_make_a_card_decline_only() {
     }
 }
 
+/// A plan whose `apply_plan` has all three members that need
+/// `config-plan-files/v1`.
+fn plan_facts_request() -> ConsentRequest {
+    changed_request(|plan| {
+        plan["changeset"]["policy_changes"] = json!([]);
+        let apply = &mut plan["changeset"]["apply_plan"];
+        apply["project_file_approvals"] = json!([
+            file_approval("write", "project", Some(b"{}")),
+            file_approval("adopt", "workspace", Some(b"{}")),
+            file_approval("adopt", "project", None),
+        ]);
+        apply["level_plan"] = json!("careful");
+        apply["replaces_invalid_layer"] =
+            json!({"module_id": "daemon", "file_error": UNREADABLE_SETTINGS_MESSAGE});
+    })
+}
+
+fn assert_plan_facts_shown(card: &Value) {
+    let file = |operation: &str, scope: &str| {
+        json!({
+            "module_id": "demo", "operation": operation,
+            "scope": scope, "scope_id": format!("example-{scope}"),
+            "folder": format!("/home/example/repos/{scope}"), "file": ".cortexkit/demo.jsonc",
+        })
+    };
+    assert_eq!(
+        card["files"],
+        json!([
+            file("write", "project"),
+            file("adopt", "workspace"),
+            file("removed", "project"),
+        ])
+    );
+    assert_eq!(card["safety_level"], json!({"old": null, "new": "careful"}));
+    assert_eq!(
+        card["replaces_unreadable_settings"],
+        json!({"module_id": "daemon", "message": UNREADABLE_SETTINGS_MESSAGE})
+    );
+    assert!(card.get("other_sections").is_none());
+}
+
+fn assert_plan_facts_unknown(card: &Value, request: &ConsentRequest) {
+    for member in ["files", "safety_level", "replaces_unreadable_settings"] {
+        assert!(card.get(member).is_none(), "{member}");
+    }
+    let apply = &request.plan.changeset.apply_plan;
+    assert_eq!(
+        card["other_sections"],
+        json!({"apply_plan": {
+            "project_file_approvals": apply["project_file_approvals"],
+            "level_plan": apply["level_plan"],
+            "replaces_invalid_layer": apply["replaces_invalid_layer"],
+        }})
+    );
+}
+
+/// The card filed for a phone with a key, or the error code.
+async fn paired_filing(
+    approvals: Arc<dyn ModuleService>,
+    cingulate: &FakeCingulate,
+    request: ConsentRequest,
+) -> Result<Value, &'static str> {
+    let reply = ConsentHandler::new(
+        approvals,
+        Arc::new(Directory { key: true }),
+        PublicKey::from_hex(COMPUTER_HEX).unwrap(),
+    )
+    .with_clock(now)
+    .handle(request, BUDGET, CancellationToken::new())
+    .await;
+    match reply {
+        ConsentReply::Error { code, .. } => {
+            assert!(cingulate.methods().is_empty());
+            Err(code)
+        }
+        ConsentReply::Response(_) => {
+            Ok(cingulate.params("consent.request").pop().unwrap()["config_plan"].clone())
+        }
+    }
+}
+
+fn declining_cingulate() -> Arc<FakeCingulate> {
+    FakeCingulate::new(|method, _, _| match method {
+        "consent.request" => filed(),
+        "consent.await" => Reply::Now(Ok(answered(1, "decline", None))),
+        other => panic!("unexpected {other}"),
+    })
+}
+
+#[tokio::test]
+async fn plan_facts_are_sent_only_to_an_approvals_that_provides_the_capability() {
+    for (capability, shown) in [
+        ("config-plan-files/v1", true),
+        ("config-plan-files/v2", false),
+        ("config-plan-local/v1", false),
+    ] {
+        let cingulate = declining_cingulate();
+        let (approvals, serving) =
+            running_approvals(Arc::clone(&cingulate), vec![capability.to_owned()]).await;
+        let request = plan_facts_request();
+        let card = paired_filing(approvals, &cingulate, request.clone())
+            .await
+            .unwrap();
+        serving.await.unwrap();
+        if shown {
+            assert_plan_facts_shown(&card);
+        } else {
+            assert_plan_facts_unknown(&card, &request);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unreachable_catalog_counts_as_without_the_capability() {
+    let cingulate = declining_cingulate();
+    let approvals = Arc::new(ManagementService::cingulate(
+        cingulate.clone(),
+        CatalogClient::new(Path::new("missing-connection.json")),
+    ));
+    let request = plan_facts_request();
+    let card = paired_filing(approvals, &cingulate, request.clone())
+        .await
+        .unwrap();
+    assert_plan_facts_unknown(&card, &request);
+}
+
+#[tokio::test]
+async fn a_plan_without_these_facts_reads_no_catalog_for_a_paired_key() {
+    struct NoCatalog(Arc<FakeCingulate>);
+
+    #[async_trait::async_trait]
+    impl ModuleService for NoCatalog {
+        async fn config_plan_support(&self) -> ConfigPlanSupport {
+            panic!("the plan has nothing that needs a capability");
+        }
+
+        async fn call(
+            &self,
+            method: &str,
+            params: Value,
+            timeout: Duration,
+        ) -> Result<Value, ServiceError> {
+            self.0.call(method, params, timeout).await
+        }
+    }
+
+    let cingulate = declining_cingulate();
+    let approvals = Arc::new(NoCatalog(Arc::clone(&cingulate)));
+    paired_filing(approvals, &cingulate, request())
+        .await
+        .unwrap();
+}
+
+/// A complete entry, short enough for 65 of them to fit in `other_sections`.
+fn short_file_approval() -> Value {
+    json!({"operation": "adopt", "candidate_digest": "d", "target": {
+        "module": "m", "layer": "project", "project_id": "p", "root": "/r", "relative_path": "f",
+    }})
+}
+
+/// `plan_facts_request` with one `apply_plan` member changed.
+fn changed_plan_facts(change: impl FnOnce(&mut Value)) -> ConsentRequest {
+    let mut plan = serde_json::to_value(plan_facts_request().plan).unwrap();
+    change(&mut plan["changeset"]["apply_plan"]);
+    ConsentRequest::new(serde_json::from_value(plan).unwrap()).unwrap()
+}
+
+#[test]
+fn plan_facts_of_an_unknown_shape_stay_whole_in_the_unknown_content() {
+    type Change = fn(&mut Value);
+    let file_changes: [(&str, Change); 12] = [
+        ("operation", |f| f[1]["operation"] = json!("delete")),
+        ("no operation", |f| {
+            f[1].as_object_mut().unwrap().remove("operation");
+        }),
+        ("layer", |f| f[0]["target"]["layer"] = json!("user")),
+        ("unknown member", |f| f[2]["note"] = json!("x")),
+        ("unknown target member", |f| {
+            f[2]["target"]["note"] = json!("x")
+        }),
+        ("both scope ids", |f| {
+            f[0]["target"]["workspace_id"] = json!("w")
+        }),
+        ("no scope id", |f| {
+            f[0]["target"].as_object_mut().unwrap().remove("project_id");
+        }),
+        ("deleted before a write", |f| {
+            f[0]["missing_approved"] = json!(true)
+        }),
+        ("write without a digest", |f| {
+            f[0]["candidate_digest"] = Value::Null
+        }),
+        ("no digest member", |f| {
+            f[2].as_object_mut().unwrap().remove("candidate_digest");
+        }),
+        ("65 files", |f| *f = json!(vec![short_file_approval(); 65])),
+        ("no list", |f| *f = f[0].clone()),
+    ];
+    let level_changes: [(&str, Change); 4] = [
+        ("level", |l| *l = json!("paranoid")),
+        ("new custom level", |l| *l = json!("custom")),
+        ("null level", |l| *l = Value::Null),
+        ("level object", |l| {
+            *l = json!({"from": "open", "to": "locked"})
+        }),
+    ];
+    let replaced_changes: [(&str, Change); 3] = [
+        ("replaced member", |r| r["path"] = json!("/x")),
+        ("no sentence", |r| {
+            r.as_object_mut().unwrap().remove("file_error");
+        }),
+        ("structured error", |r| {
+            r["file_error"] = json!({"message": "x"})
+        }),
+    ];
+    for (member, card_member, changes) in [
+        ("project_file_approvals", "files", &file_changes[..]),
+        ("level_plan", "safety_level", &level_changes[..]),
+        (
+            "replaces_invalid_layer",
+            "replaces_unreadable_settings",
+            &replaced_changes[..],
+        ),
+    ] {
+        for (name, change) in changes {
+            let request = changed_plan_facts(|apply| change(&mut apply[member]));
+            let card = &filing_params(&request, "c", 300_000, true).unwrap()["config_plan"];
+            assert!(card.get(card_member).is_none(), "{name}");
+            // Only this member is unknown; the other two are still shown.
+            assert_eq!(
+                card["other_sections"],
+                json!({"apply_plan": {member: request.plan.changeset.apply_plan[member]}}),
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_safety_level_names_the_old_one_when_the_daemon_does() {
+    for old in ["open", "balanced", "careful", "locked", "custom"] {
+        let request = changed_plan_facts(|apply| apply["level_plan_from"] = json!(old));
+        let filing = filing_params(&request, "c", 300_000, true).unwrap();
+        let card = &filing["config_plan"];
+        assert_eq!(card["safety_level"], json!({"old": old, "new": "careful"}));
+        assert!(card.get("other_sections").is_none());
+        // Without the capability, both members stay where they were.
+        let filing = filing_params(&request, "c", 300_000, false).unwrap();
+        let unknown = &filing["config_plan"]["other_sections"]["apply_plan"];
+        assert_eq!(unknown["level_plan"], "careful");
+        assert_eq!(unknown["level_plan_from"], old);
+    }
+}
+
+#[test]
+fn an_old_safety_level_that_does_not_fit_keeps_both_members_unknown() {
+    for (new, old) in [
+        (Some("careful"), json!("paranoid")),
+        (Some("careful"), Value::Null),
+        (Some("careful"), json!({"level": "open"})),
+        (Some("custom"), json!("open")),
+        (None, json!("open")),
+    ] {
+        let request = changed_plan_facts(|apply| {
+            apply["level_plan_from"] = old.clone();
+            match new {
+                Some(new) => apply["level_plan"] = json!(new),
+                None => {
+                    apply.as_object_mut().unwrap().remove("level_plan");
+                }
+            }
+        });
+        let filing = filing_params(&request, "c", 300_000, true).unwrap();
+        let card = &filing["config_plan"];
+        assert!(card.get("safety_level").is_none(), "{new:?} {old}");
+        let mut unknown = json!({"level_plan_from": old});
+        if let Some(new) = new {
+            unknown["level_plan"] = json!(new);
+        }
+        assert_eq!(card["other_sections"], json!({"apply_plan": unknown}));
+    }
+}
+
+#[tokio::test]
+async fn plan_facts_that_break_a_bound_file_no_card() {
+    const FILE: &str = "/project_file_approvals/0/target/relative_path";
+    const ROOT: &str = "/project_file_approvals/0/target/root";
+    const MESSAGE: &str = "/replaces_invalid_layer/file_error";
+    let mut cases = Vec::new();
+    for (path, max) in [
+        ("/project_file_approvals/0/target/module", 128),
+        ("/project_file_approvals/0/target/project_id", 128),
+        ("/project_file_approvals/1/target/workspace_id", 128),
+        (ROOT, 1024),
+        (FILE, 1024),
+        ("/replaces_invalid_layer/module_id", 128),
+        (MESSAGE, 512),
+    ] {
+        let at_bound = changed_plan_facts(|apply| {
+            *apply.pointer_mut(path).unwrap() = json!("x".repeat(max));
+        });
+        assert!(
+            filing_params(&at_bound, "c", 300_000, true).is_ok(),
+            "{path}"
+        );
+        cases.push((path, "x".repeat(max + 1)));
+        cases.push((path, String::new()));
+    }
+    // A control character, a zero-width space, a direction override and the
+    // two Unicode separators.
+    for hidden in [
+        '\n', '\u{7f}', '\u{200b}', '\u{202e}', '\u{2028}', '\u{2029}',
+    ] {
+        for path in [ROOT, FILE, MESSAGE] {
+            cases.push((path, format!("a{hidden}b")));
+        }
+    }
+    for file in [
+        "..",
+        "../a.jsonc",
+        "a/../b.jsonc",
+        "a\\..\\b.jsonc",
+        "a/..",
+        "/etc/a.jsonc",
+        "\\a.jsonc",
+        "C:\\a.jsonc",
+        "C:a.jsonc",
+    ] {
+        cases.push((FILE, file.to_owned()));
+    }
+    for (path, value) in cases {
+        let request = changed_plan_facts(|apply| {
+            *apply.pointer_mut(path).unwrap() = json!(value);
+        });
+        assert!(
+            filing_params(&request, "c", 300_000, true).is_err(),
+            "{path} {value:?}"
+        );
+    }
+    // A name with dots in it isn't a step up.
+    let dotted = changed_plan_facts(|apply| *apply.pointer_mut(FILE).unwrap() = json!("a..b/c"));
+    assert!(filing_params(&dotted, "c", 300_000, true).is_ok());
+
+    let cingulate = FakeCingulate::new(|method, _, _| panic!("unexpected {method}"));
+    let (approvals, serving) = running_approvals(
+        Arc::clone(&cingulate),
+        vec!["config-plan-files/v1".to_owned()],
+    )
+    .await;
+    let request =
+        changed_plan_facts(|apply| *apply.pointer_mut(FILE).unwrap() = json!("../a.jsonc"));
+    assert_eq!(
+        paired_filing(approvals, &cingulate, request).await,
+        Err(SURFACE_UNAVAILABLE)
+    );
+    serving.await.unwrap();
+}
+
+#[test]
+fn files_or_a_replaced_file_are_content_and_a_safety_level_alone_is_not() {
+    let only = |member: &str, value: Value| {
+        let request = changed_request(|plan| {
+            plan["changeset"]["fields"] = json!([]);
+            plan["changeset"]["policy_changes"] = json!([]);
+            plan["changeset"]["apply_plan"][member] = value;
+        });
+        // Without the capability these are unknown content, which never made a card.
+        assert!(filing_params(&request, "c", 300_000, false).is_err());
+        filing_params(&request, "c", 300_000, true)
+    };
+    let approvals = json!(vec![short_file_approval(); 64]);
+    let filing = only("project_file_approvals", approvals).unwrap();
+    assert_eq!(filing["config_plan"]["files"].as_array().unwrap().len(), 64);
+    assert_eq!(filing["config_plan"]["changes"], json!([]));
+    let replaced = json!({"module_id": "daemon", "file_error": UNREADABLE_SETTINGS_MESSAGE});
+    assert!(only("replaces_invalid_layer", replaced).is_ok());
+    assert!(only("level_plan", json!("locked")).is_err());
+    assert!(only("project_file_approvals", json!([])).is_err());
+
+    // Entries of the usual length are too long together for `other_sections`,
+    // so a longer list usually gets no card at all.
+    let long = changed_plan_facts(|apply| {
+        apply["project_file_approvals"] =
+            json!(vec![file_approval("adopt", "project", Some(b"{}")); 65]);
+    });
+    assert!(filing_params(&long, "c", 300_000, true).is_err());
+
+    let empty = changed_plan_facts(|apply| apply["project_file_approvals"] = json!([]));
+    let filing = filing_params(&empty, "c", 300_000, true).unwrap();
+    assert!(filing["config_plan"].get("files").is_none());
+    assert!(filing["config_plan"].get("other_sections").is_none());
+}
+
 #[test]
 fn a_setting_row_with_a_reason_is_decline_only() {
     let request = changed_request(|plan| {
         plan["changeset"]["fields"][0]["reasons"] = json!(["Lets the module read more"]);
     });
-    let filing = filing_params(&request, "c", 300_000).unwrap();
+    let filing = filing_params(&request, "c", 300_000, false).unwrap();
     assert_eq!(
         filing["config_plan"]["other_sections"]["field_reasons"],
         json!([["Lets the module read more"]])
@@ -2613,7 +3265,7 @@ fn a_large_core_file_change_files_a_card_with_only_the_differences() {
     new["modules"]["module-3"]["env"]["EXTRA"] = json!("1");
     new["modules"].as_object_mut().unwrap().remove("module-5");
     new["modules"]["added"] = json!({"program": "/opt/example/added"});
-    let filing = filing_params(&core_file_request(&old, &new), "c", 300_000).unwrap();
+    let filing = filing_params(&core_file_request(&old, &new), "c", 300_000, false).unwrap();
     let plan = &filing["config_plan"];
     assert_eq!(
         plan["policy_changes"],
@@ -2638,7 +3290,7 @@ fn a_large_core_file_change_files_a_card_with_only_the_differences() {
 #[test]
 fn a_core_file_edit_without_a_changed_value_says_so() {
     let file = large_core_file();
-    let filing = filing_params(&core_file_request(&file, &file), "c", 300_000).unwrap();
+    let filing = filing_params(&core_file_request(&file, &file), "c", 300_000, false).unwrap();
     assert_eq!(
         filing["config_plan"]["policy_changes"],
         json!([{"kind": "subc_jsonc", "old": {}, "new": {}, "reason": "No value in it changes."}])
@@ -2658,7 +3310,7 @@ fn a_changed_declaration_shows_its_differences_and_keeps_the_daemons_reason() {
             "old": schema(json!({"enum": [1, 2]})), "new": schema(json!({"enum": [1, 2, 3]})),
         }]);
     });
-    let filing = filing_params(&request, "c", 300_000).unwrap();
+    let filing = filing_params(&request, "c", 300_000, false).unwrap();
     assert_eq!(
         filing["config_plan"]["policy_changes"][0],
         json!({
@@ -2682,6 +3334,7 @@ fn a_hidden_value_in_the_core_file_keeps_its_whole_redaction_record() {
         &core_file_request(&file("sha256:a"), &file("sha256:b")),
         "c",
         300_000,
+        false,
     )
     .unwrap();
     let row = &filing["config_plan"]["policy_changes"][0];
@@ -2718,7 +3371,7 @@ fn a_module_entry_the_file_row_does_not_show_stays_decline_only() {
         let mut plan = serde_json::to_value(core_file_request(&old, &new).plan).unwrap();
         change(&mut plan["changeset"]);
         let request = ConsentRequest::new(serde_json::from_value(plan).unwrap()).unwrap();
-        let filing = filing_params(&request, "c", 300_000).unwrap();
+        let filing = filing_params(&request, "c", 300_000, false).unwrap();
         assert_eq!(
             filing["config_plan"]["other_sections"]["launch_manifests"],
             json!(request.plan.changeset.launch_manifests)
@@ -2744,7 +3397,7 @@ fn apply_modules_are_sorted_and_all_known_transitions_are_typed() {
     }
     plan["changeset"]["apply_plan"]["module_transitions"] = json!(modules);
     let request = ConsentRequest::new(serde_json::from_value(plan).unwrap()).unwrap();
-    let filing = filing_params(&request, "c", 300_000).unwrap();
+    let filing = filing_params(&request, "c", 300_000, false).unwrap();
     let modules = filing["config_plan"]["apply"]["modules"]
         .as_array()
         .unwrap();
@@ -2769,7 +3422,7 @@ fn route_rebind_is_a_typed_transition() {
             "deferred_live_fields":[], "explanation":"Rebind the module routes."
         }});
     });
-    let filing = filing_params(&request, "c", 300_000).unwrap();
+    let filing = filing_params(&request, "c", 300_000, false).unwrap();
     assert_eq!(
         filing["config_plan"]["apply"]["modules"],
         json!([{
@@ -2797,7 +3450,7 @@ fn launch_flags_are_true_only_and_unknown_entries_stay_whole() {
                 }
                 plan["changeset"]["launch_manifests"] = json!({"example-module":manifest});
             });
-            let filing = filing_params(&request, "c", 300_000).unwrap();
+            let filing = filing_params(&request, "c", 300_000, false).unwrap();
             let entry = &filing["config_plan"]["launch_manifests"][0];
             let mut expected = json!({"module_id":"example-module", "programs":[], flag:true});
             if let Some(origin) = origin {
@@ -2820,7 +3473,7 @@ fn launch_flags_are_true_only_and_unknown_entries_stay_whole() {
                     flag:value, "program:bin/tool":{"old":null,"new":"bin/tool"}
                 }});
             });
-            let filing = filing_params(&request, "c", 300_000).unwrap();
+            let filing = filing_params(&request, "c", 300_000, false).unwrap();
             assert!(filing["config_plan"].get("launch_manifests").is_none());
             assert_eq!(
                 filing["config_plan"]["other_sections"]["launch_manifests"],
@@ -2837,7 +3490,7 @@ fn launch_flags_are_true_only_and_unknown_entries_stay_whole() {
                 .extend(extra.as_object().unwrap().clone());
             plan["changeset"]["launch_manifests"] = json!({"example-module":manifest});
         });
-        let filing = filing_params(&request, "c", 300_000).unwrap();
+        let filing = filing_params(&request, "c", 300_000, false).unwrap();
         assert!(filing["config_plan"].get("launch_manifests").is_none());
         assert_eq!(
             filing["config_plan"]["other_sections"]["launch_manifests"],
@@ -2849,7 +3502,7 @@ fn launch_flags_are_true_only_and_unknown_entries_stay_whole() {
             "program:bin/tool":{"old":null,"new":"bin/tool"}
         }});
     });
-    let filing = filing_params(&request, "c", 300_000).unwrap();
+    let filing = filing_params(&request, "c", 300_000, false).unwrap();
     assert_eq!(
         filing["config_plan"]["launch_manifests"][0],
         json!({
@@ -2864,7 +3517,7 @@ fn launch_flags_are_true_only_and_unknown_entries_stay_whole() {
         manifest.insert("program_changed_since_active".into(), json!(true));
         plan["changeset"]["launch_manifests"] = json!({"example-module":manifest});
     });
-    let filing = filing_params(&request, "c", 300_000).unwrap();
+    let filing = filing_params(&request, "c", 300_000, false).unwrap();
     let entry = &filing["config_plan"]["launch_manifests"][0];
     assert_eq!(entry["programs"].as_array().unwrap().len(), 16);
     assert_eq!(entry["origin"], json!("x".repeat(64)));
@@ -2879,7 +3532,7 @@ fn rollback_programs_share_value_sanitising_and_preserve_unknown_content() {
     row["approved_then"] = json!({"kind":"value","value":false});
     row["on_disk_now"] = json!({"redacted":true});
     let request = ConsentRequest::new(serde_json::from_value(plan).unwrap()).unwrap();
-    let filing = filing_params(&request, "c", 300_000).unwrap();
+    let filing = filing_params(&request, "c", 300_000, false).unwrap();
     assert_eq!(
         filing["config_plan"]["apply"]["rollback_programs"],
         json!([{
@@ -2901,7 +3554,7 @@ fn rollback_programs_share_value_sanitising_and_preserve_unknown_content() {
         }
         let raw = apply["rollback_programs"].clone();
         let request = ConsentRequest::new(serde_json::from_value(plan).unwrap()).unwrap();
-        let filing = filing_params(&request, "c", 300_000).unwrap();
+        let filing = filing_params(&request, "c", 300_000, false).unwrap();
         assert!(filing["config_plan"]["apply"]
             .get("rollback_programs")
             .is_none());
@@ -2917,7 +3570,7 @@ fn rollback_programs_share_value_sanitising_and_preserve_unknown_content() {
         row["on_disk_now"] = json!("x".repeat(4094));
         plan["changeset"]["apply_plan"]["rollback_programs"] = json!(vec![row; count]);
         let request = ConsentRequest::new(serde_json::from_value(plan).unwrap()).unwrap();
-        let filing = filing_params(&request, "c", 300_000).unwrap();
+        let filing = filing_params(&request, "c", 300_000, false).unwrap();
         assert_eq!(
             filing["config_plan"]["apply"]["rollback_programs"]
                 .as_array()
@@ -3096,14 +3749,17 @@ async fn every_card_cap_is_checked_before_filing() {
             .pointer_mut(path)
             .unwrap_or_else(|| panic!("missing {path}")) = value;
         let request = ConsentRequest::new(serde_json::from_value(plan).unwrap()).unwrap();
-        assert!(filing_params(&request, "c", 300_000).is_err(), "{path}");
+        assert!(
+            filing_params(&request, "c", 300_000, false).is_err(),
+            "{path}"
+        );
         assert_unfileable(request).await;
     }
     let unknown = changed_request(|plan| {
         plan["changeset"]["apply_plan"]["future"] = json!("x".repeat(16_384))
     });
     assert_unfileable(unknown).await;
-    assert!(filing_params(&request(), &"x".repeat(4096), 300_000).is_err());
+    assert!(filing_params(&request(), &"x".repeat(4096), 300_000, false).is_err());
 }
 
 #[tokio::test]
@@ -3284,7 +3940,7 @@ fn filing_vectors_match_production() {
     .into_iter()
     .map(|name| {
         let request = v3_sample_request(name);
-        let params = filing_params(&request, "fake-correlation", 300_000).unwrap();
+        let params = filing_params(&request, "fake-correlation", 300_000, false).unwrap();
         json!({"name":name, "daemon_plan":request.plan, "params":params})
     })
     .collect();
@@ -3297,7 +3953,7 @@ fn filing_vectors_match_production() {
         "number-layout",
     ] {
         let request = value_shape_request(name);
-        let params = filing_params(&request, "fake-correlation", 300_000).unwrap();
+        let params = filing_params(&request, "fake-correlation", 300_000, false).unwrap();
         cases.push(json!({"name":name, "daemon_plan":request.plan, "params":params}));
     }
     let mut display = Map::new();

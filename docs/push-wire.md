@@ -3072,6 +3072,49 @@ plan safely: `previous`, `snapshot`, `reviewed_programs`, `edit_plan`,
 `review.edit_registry`. Every other member that the card has no place for goes into
 `other_sections`, and an answering app offers only Decline for such a card.
 
+Three members of `config_plan` come from `apply_plan` members that used to stay in
+`other_sections.apply_plan` in every case. Connected Devices sends them only if
+Approvals provides `config-plan-files/v1` in its live catalog entry. Otherwise,
+or when the catalog can't be read, they stay in `other_sections.apply_plan`
+under the daemon's names.
+
+```json
+"files": [{"module_id": "aft", "operation": "write", "scope": "project", "scope_id": "<project id>", "folder": "/home/example/repos/project", "file": ".cortexkit/aft.jsonc"}],
+"safety_level": {"old": null, "new": "locked"},
+"replaces_unreadable_settings": {"module_id": "daemon", "message": "<the service's sentence>"}
+```
+
+- `files`, from `project_file_approvals`, has 1 to 64 entries, one for each
+  workspace or project settings file that the plan approves. `operation` is
+  `write` when CortexKit writes the file, `adopt` when the file on disk is
+  accepted as it is, and `removed` when the person deleted the file and the plan
+  accepts that. The daemon sends the last one as `adopt` with a null
+  `candidate_digest`. `scope` is `workspace` or `project`, `scope_id` is that
+  workspace's or project's id, and `file` is relative to `folder`. If any entry
+  has an unknown member, operation or layer, or the list has more than 64
+  entries, the whole list stays in `other_sections`. So does a list with a
+  `write` whose `missing_approved` is true: the approved file was deleted from
+  disk, and the daemon applies the setting without creating the file again,
+  which the card can't say.
+- `safety_level`, from `level_plan`, has the new level in `new`: `open`,
+  `balanced`, `careful` or `locked`. `old` is the level before, from
+  `level_plan_from`: one of the same four, or `custom` when the settings matched
+  no level. It is null when the daemon doesn't send `level_plan_from`. If either
+  has another value, or `level_plan_from` comes alone, both stay in
+  `other_sections`.
+- `replaces_unreadable_settings`, from `replaces_invalid_layer`, says that the
+  settings file of `module_id` can't be read and that this change replaces it.
+  `message` is the daemon's reason. It never repeats a value or a line of the
+  file.
+
+`module_id` and `scope_id` are at most 128 bytes, `folder` and `file` 1,024, and
+`message` 512; none is empty. `folder`, `file` and `message` have no control or
+invisible characters, and `file` has no `..` part. For a plan beyond one of these
+limits, Connected Devices files no card and returns
+`approval_surface_unavailable`. A card can have
+`files` or `replaces_unreadable_settings` as its only content, but not
+`safety_level`.
+
 For a paired config-plan approval the answering device signs JCS canonical JSON with
 exactly these ten string members: `v: "ck-config-consent/v3"`, `computer`,
 `device_fingerprint`, `pairing_id`, `elicitation_id`, `plan_digest`,
@@ -3114,7 +3157,8 @@ answer's device equals its signed `device_fingerprint`. A mismatch is reported
 as an unverified approval. See `test-vectors/config-consent-vectors-v8.0/` for
 examples. `test-vectors/config-consent-vectors-v8.1/` adds cards for a module
 restart, for changes that wait for the core service to restart, for a hidden
-value and for two settings edited at once.
+value, for two settings edited at once, for workspace and project settings files,
+for a changed safety level and for a replaced settings file.
 
 Connected Devices advertises `presence-request/v1`. The daemon sends it a
 `presence.request` to verify the person on the device that opened the route.

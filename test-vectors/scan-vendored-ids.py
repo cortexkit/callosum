@@ -2426,6 +2426,8 @@ SCOPED_SCENARIO_IDS = {
     "test-vectors/framed-body-v1/manifest-unknown-operation.json": {"upload"},
     "test-vectors/framed-body-v1/manifest-watch-payload.json": {"upload"},
     "test-vectors/framed-body-v1/manifest-zero-payload-limit.json": {"upload"},
+    # The core service lists its own settings under the module id `daemon`.
+    "test-vectors/config-consent-vectors-v8.1/cases.json": {"daemon"},
     # The inventory harness's fixed phone profile exposes the synthetic module `remote`.
     "test-vectors/declared-operations-v1/cases.json": {"remote"},
     # The peer-session harness declares switches for its synthetic Notes module.
