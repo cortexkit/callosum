@@ -111,9 +111,14 @@ pub async fn update_device_capabilities(
 }
 
 fn capabilities_url(control_url: &str) -> Result<Url, CapabilitiesError> {
-    let mut url = Url::parse(control_url).map_err(|_| CapabilitiesError::Transport)?;
+    device_route_url(control_url, "/v1/device/capabilities").ok_or(CapabilitiesError::Transport)
+}
+
+/// The address of a device route on the service that also holds the control connection.
+pub(crate) fn device_route_url(control_url: &str, path: &str) -> Option<Url> {
+    let mut url = Url::parse(control_url).ok()?;
     if !url.username().is_empty() || url.password().is_some() {
-        return Err(CapabilitiesError::Transport);
+        return None;
     }
     let scheme = match url.scheme() {
         "wss" => "https",
@@ -124,14 +129,13 @@ fn capabilities_url(control_url: &str) -> Result<Url, CapabilitiesError> {
         {
             "http"
         }
-        _ => return Err(CapabilitiesError::Transport),
+        _ => return None,
     };
-    url.set_scheme(scheme)
-        .map_err(|_| CapabilitiesError::Transport)?;
-    url.set_path("/v1/device/capabilities");
+    url.set_scheme(scheme).ok()?;
+    url.set_path(path);
     url.set_query(None);
     url.set_fragment(None);
-    Ok(url)
+    Some(url)
 }
 
 fn parse_reply(status: u16, body: &[u8]) -> Result<(), CapabilitiesError> {

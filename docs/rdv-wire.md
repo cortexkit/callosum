@@ -775,6 +775,86 @@ operation. Machine routes and phone P-256 action-key registration are separate
 clients; this computer client does not implement them. Only builds that
 implement §5.7 advertise the control-notice capability.
 
+**Refusals of each route.** A code belongs to a route. A client treats a code
+that its route's rows don't list, or a listed code with another status, as an
+unreadable answer, never as a known refusal. After a signed request such an
+answer leaves the outcome open: the client reads the list again.
+
+Every route can answer 400 `invalid_request`, 403 `account_not_active` (except
+the self-removal challenge), 403 `account_deleted`, 429 `rate_limited` and 503
+`approval_unavailable`. Every POST can also answer 413 `payload_too_large`.
+Two of these need care:
+
+- `rate_limited`: the service sends it today on the registration, the
+  self-removal challenge, the possession challenges, and wherever an answer of
+  a device or phone is signed. The recorded phone set lists it for every route,
+  so clients accept it everywhere.
+- `approval_unavailable` after a signed request leaves the outcome open too: the
+  decision may be stored although a later step failed.
+
+The credential is checked first. A device bearer gets 401
+`device_token_expired`, 401 `revoked` or 401 `auth_failed`; the last two carry
+one more member, a text `message`, which clients ignore. An enrollment bearer
+gets 401 `auth_failed`. The two self-removal routes take no bearer. A client
+that sends no readable bearer at all also gets `auth_failed` with a `message`.
+
+The table lists what each route can answer beyond that:
+
+| Route | Step | 401 | 403 | 404 | 409 | 429 | 503 |
+|---|---|---|---|---|---|---|---|
+| `GET /v1/device/approvals`, `/v1/device/removals`, `/v1/device/merges` | list | `approver_removed` | | | `approver_changed` | | |
+| `/v1/device/approvals/:id` | challenge | `approver_removed` | `device_approval_required` | `enrollment_not_found` | `approver_changed`, `enrollment_cancelled`, `enrollment_already_active` | `challenge_limit` | |
+| `/v1/device/approvals/:id` | decide: approve | `signature_invalid`, `approver_removed` | `device_approval_required` | `enrollment_not_found` | `challenge_expired`, `challenge_spent`, `approver_changed`, `sequence_exhausted`, `enrollment_conflict`, `enrollment_cancelled`, `enrollment_already_active` | | `activation_pending` |
+| `/v1/device/approvals/:id` | decide: cancel | `signature_invalid`, `approver_removed` | `device_approval_required` | `enrollment_not_found` | `challenge_expired`, `challenge_spent`, `approver_changed`, `sequence_exhausted`, `enrollment_conflict`, `enrollment_cancelled`, `enrollment_already_active` | | |
+| `/v1/device/removals/:id` | challenge | `approver_removed` | `device_approval_required` | `removal_not_found` | `approver_changed`, `removal_already_decided` | `challenge_limit` | |
+| `/v1/device/removals/:id` | decide: authorize | `signature_invalid`, `approver_removed` | `device_approval_required` | `removal_not_found` | `challenge_expired`, `challenge_spent`, `approver_changed`, `sequence_exhausted`, `removal_conflict`, `removal_already_decided` | | |
+| `/v1/device/removals/:id` | decide: cancel | `signature_invalid`, `approver_removed` | `device_approval_required` | `removal_not_found` | `challenge_expired`, `challenge_spent`, `approver_changed`, `sequence_exhausted`, `removal_already_decided` | | |
+| `/v1/device/removals/self` | challenge | | | `removal_not_found` | | | |
+| `/v1/device/removals/self` | decide | `signature_invalid`, `approver_removed` | `device_approval_required` | | `challenge_expired`, `challenge_spent`, `approver_changed`, `sequence_exhausted`, `removal_conflict` | | |
+| `/v1/device-action-keys` | challenge | `approver_removed` | | | `approver_changed`, `phone_action_key_conflict` | `challenge_limit` | |
+| `/v1/device-action-keys` | decide: register | `signature_invalid`, `approver_removed` | | | `challenge_expired`, `challenge_spent`, `approver_changed`, `phone_action_key_conflict` | | |
+| `/v1/device/merges/:id` | read | | | `merge_not_found` | | | |
+| `/v1/device/merges/:id` | challenge | `approver_removed` | `device_approval_required` | `merge_not_found` | `approver_changed`, `merge_already_committed` | `challenge_limit` | |
+| `/v1/device/merges/:id` | decide: cancel | `signature_invalid`, `approver_removed` | `device_approval_required` | `merge_not_found` | `challenge_expired`, `challenge_spent`, `approver_changed`, `sequence_exhausted`, `merge_already_committed` | | |
+| `/v1/device/enrollments/:id` | read | | | `enrollment_not_found` | | | |
+| `/v1/device/enrollments/:id` | challenge (all three purposes) | | | `enrollment_not_found` | `enrollment_cancelled` | `challenge_limit` | |
+| `/v1/device/enrollments/:id` | decide: collect | `signature_invalid` | `device_pending` | `enrollment_not_found` | `challenge_expired`, `challenge_spent`, `sequence_exhausted`, `enrollment_conflict`, `enrollment_cancelled` | | `activation_pending` |
+| `/v1/device/enrollments/:id` | decide: refresh | `signature_invalid` | | `enrollment_not_found` | `challenge_expired`, `challenge_spent`, `approver_changed`, `sequence_exhausted`, `enrollment_conflict`, `enrollment_cancelled` | | |
+| `/v1/device/enrollments/:id` | decide: withdraw | `signature_invalid` | | `enrollment_not_found` | `challenge_expired`, `challenge_spent`, `sequence_exhausted`, `enrollment_conflict`, `enrollment_cancelled`, `enrollment_already_active` | | |
+
+**Phones.** A phone answers with a P-256 key in its secure hardware, not with
+its Ed25519 device key. It registers that key once for each enrollment:
+
+| Method and path | Auth | Exact request JSON | Exact success JSON |
+|---|---|---|---|
+| POST `/v1/device-action-keys/challenge` | RD | `{"p256_pubkey_hex":"<130-hex>"}` | `{"account","lifecycle_generation","challenge_id","nonce","expires_at_ms","device_id","approval_generation","phone_key_id","p256_pubkey_hex"}` |
+| POST `/v1/device-action-keys/register` | RD + both proofs | `{"challenge_id":"<ULID>","ed25519_sig_hex":"<128-hex>","p256_sig_hex":"<128-hex>"}` | `{"account","lifecycle_generation","device_id","approval_generation","phone_key_id","p256_pubkey_hex"}` |
+
+- `p256_pubkey_hex` is the uncompressed SEC1 point (`04`, x, y) in lowercase hex.
+  `device_id` is the phone's X25519 key. The challenge has no `transcript`.
+- Both proofs sign the same fields under their own tag:
+  `<tag>|account.cortexkit.io|<account>|<lifecycle_generation>|<device_id>|<approval_generation>|<phone_key_id>|<p256_pubkey_hex>|<challenge_id>|<nonce>|<expires_at_ms>`.
+  The device key signs `ck-phone-action-key-register-device-v1`, the approval
+  key `ck-phone-action-key-register-enclave-v1`.
+- An enrollment has one approval key. Registering the same key again returns the
+  same `phone_key_id`; another key is `phone_action_key_conflict`.
+- The phone's approval and removal lines have the fields of A and D, with
+  `phone_key_id` in place of the `-` of `actor_key_id`, and the tags
+  `ck-phone-device-approval-v1`, `ck-phone-device-cancel-v1`,
+  `ck-phone-device-removal-authorize-v1` and
+  `ck-phone-device-removal-cancel-v1`. The service chooses them by the key that
+  the phone registered; the requests are the ones above.
+- A P-256 signature is ECDSA over the SHA-256 of the line, sent as 64 bytes `r`
+  then `s` in lowercase hex, with the lower of the two valid `s` values. DER,
+  zero, numbers out of range and the higher `s` are refused.
+- Each signature asks a person, so a phone never fetches and signs again by
+  itself. After `challenge_expired`, `challenge_spent` or a changed card it shows
+  the card again. The one fresh attempt above is for a computer's key, which
+  asks nobody.
+
+The account service's recorded phone set, `device-approval-phone-v1`, is copied
+to `test-vectors/device-approval-phone/`.
+
 ## 4. Control WebSocket
 
 - The device opens `GET /v1/ws` with subprotocol `rdv-v1` and
