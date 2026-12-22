@@ -22,6 +22,7 @@ use subc_protocol::session::{
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::approval_public_key::{ApprovalKey, RSA_SIGNATURE_LEN};
 use crate::config_consent::{reply_result, StoreDirectory};
@@ -956,6 +957,9 @@ pub struct PresenceRegistry {
     // cannot use a key it read before the removal committed.
     key_gate: Arc<tokio::sync::Mutex<()>>,
     state: Mutex<State>,
+    // Work that outlives the call that started it, which shutdown waits for.
+    tasks: TaskTracker,
+    stopping: CancellationToken,
 }
 
 impl PresenceRegistry {
@@ -977,7 +981,20 @@ impl PresenceRegistry {
             alert_slots: Arc::new(Semaphore::new(MAX_ALERT_LIFECYCLES)),
             key_gate: Arc::default(),
             state: Mutex::default(),
+            tasks: TaskTracker::new(),
+            stopping: CancellationToken::new(),
         })
+    }
+
+    /// Finish the registry's work before the process ends: withdraw the open
+    /// requests, whose daemon is gone or going, and wait up to `budget` for
+    /// their audit rows and for posted notices. Returns whether all finished.
+    pub async fn drain(&self, budget: Duration) -> bool {
+        self.stopping.cancel();
+        self.tasks.close();
+        tokio::time::timeout(budget, self.tasks.wait())
+            .await
+            .is_ok()
     }
 
     fn request_ref(&self, id: &str) -> String {
@@ -1038,15 +1055,22 @@ impl PresenceRegistry {
         };
         // Keep settlement and audit running if the caller stops awaiting us.
         let registry = Arc::clone(self);
-        tokio::spawn(async move {
+        let (reply, settled) = oneshot::channel();
+        self.tasks.spawn(async move {
             let started = Instant::now();
             let req = Arc::new(req);
-            let reply = registry.run_request(Arc::clone(&req), cancel).await;
-            registry.audit(req, &reply, started).await;
-            reply
-        })
-        .await
-        .expect("presence request task")
+            let result = registry.run_request(Arc::clone(&req), cancel).await;
+            let event = audit_event(&req, &result, started);
+            // A review can be large; the audit row does not need it.
+            drop(req);
+            // The device was already told that its answer counted. Release the
+            // daemon now rather than after a commit that may wait for others.
+            let _ = reply.send(result);
+            registry.append_audit(event).await;
+        });
+        settled
+            .await
+            .unwrap_or_else(|_| RequestResult::unavailable("internal"))
     }
 
     async fn run_request(
@@ -1135,6 +1159,7 @@ impl PresenceRegistry {
         let terminal = tokio::select! {
             outcome = &mut end => return outcome.unwrap_or_else(|_| RequestResult::unavailable("internal")),
             () = cancel.cancelled() => End::Withdrawn,
+            () = self.stopping.cancelled() => End::Withdrawn,
             () = tokio::time::sleep_until(deadline) => End::Expired,
         };
         {
@@ -1373,45 +1398,8 @@ impl PresenceRegistry {
         Ok(unreached_phones)
     }
 
-    async fn audit(&self, req: Arc<Request>, result: &RequestResult, started: Instant) {
+    async fn append_audit(&self, event: AuditEvent) {
         let store = Arc::clone(&self.store);
-        let outcome = match result.reply.outcome {
-            PresenceOutcome::Verified => "verified",
-            PresenceOutcome::Declined => "declined",
-            PresenceOutcome::Unavailable => "unavailable",
-        };
-        let mut detail = json!({"asked_by": req.fields().asked_by, "reason": result.reply.reason});
-        let peer_fingerprint = match req.as_ref() {
-            Request::Device(req) | Request::DeviceReview(req) if is_id(&req.device) => {
-                req.device.to_ascii_lowercase()
-            }
-            Request::Device(_) | Request::DeviceReview(_) => String::new(),
-            Request::AnyDevice(_) => {
-                detail["any_device"] = true.into();
-                detail["devices_reached"] = result.devices_reached.into();
-                result
-                    .device
-                    .map(|peer| peer.fingerprint())
-                    .unwrap_or_default()
-            }
-            Request::AnyDeviceReview(_) => result
-                .device
-                .map(|peer| peer.fingerprint())
-                .unwrap_or_default(),
-        };
-        let event = AuditEvent {
-            ts_unix_ms: fed_core::time::now_ms(),
-            peer_fingerprint,
-            incarnation: String::new(),
-            seq: 0,
-            module: "callosum".to_owned(),
-            tool: "presence_request".to_owned(),
-            decision: "allowed".to_owned(),
-            outcome: Some(outcome.to_owned()),
-            duration_ms: Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
-            detail: Some(detail.to_string()),
-        };
-        drop(req);
         match crate::blocking::run_blocking("presence audit", move || store.append_audit(&event))
             .await
         {
@@ -1764,6 +1752,45 @@ impl PresenceRegistry {
         }
         state.finish(id, End::Answered(answer), Some(phone.clone()));
         Ok(())
+    }
+}
+
+fn audit_event(req: &Request, result: &RequestResult, started: Instant) -> AuditEvent {
+    let outcome = match result.reply.outcome {
+        PresenceOutcome::Verified => "verified",
+        PresenceOutcome::Declined => "declined",
+        PresenceOutcome::Unavailable => "unavailable",
+    };
+    let mut detail = json!({"asked_by": req.fields().asked_by, "reason": result.reply.reason});
+    let peer_fingerprint = match req {
+        Request::Device(req) | Request::DeviceReview(req) if is_id(&req.device) => {
+            req.device.to_ascii_lowercase()
+        }
+        Request::Device(_) | Request::DeviceReview(_) => String::new(),
+        Request::AnyDevice(_) => {
+            detail["any_device"] = true.into();
+            detail["devices_reached"] = result.devices_reached.into();
+            result
+                .device
+                .map(|peer| peer.fingerprint())
+                .unwrap_or_default()
+        }
+        Request::AnyDeviceReview(_) => result
+            .device
+            .map(|peer| peer.fingerprint())
+            .unwrap_or_default(),
+    };
+    AuditEvent {
+        ts_unix_ms: fed_core::time::now_ms(),
+        peer_fingerprint,
+        incarnation: String::new(),
+        seq: 0,
+        module: "callosum".to_owned(),
+        tool: "presence_request".to_owned(),
+        decision: "allowed".to_owned(),
+        outcome: Some(outcome.to_owned()),
+        duration_ms: Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
+        detail: Some(detail.to_string()),
     }
 }
 

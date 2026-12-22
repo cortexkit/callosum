@@ -191,6 +191,16 @@ async fn reply(task: tokio::task::JoinHandle<PresenceReply>) -> PresenceReply {
     tokio::time::timeout(WAIT, task).await.unwrap().unwrap()
 }
 
+/// A settled request replies before its audit row is written. Wait for the
+/// rows of every request that has replied; none may still be open.
+async fn audits_written(registry: &PresenceRegistry) {
+    registry.tasks.close();
+    tokio::time::timeout(WAIT, registry.tasks.wait())
+        .await
+        .expect("a presence request never finished");
+    registry.tasks.reopen();
+}
+
 pub(crate) fn unsigned(notice: &Value) -> Value {
     json!({"request_id": notice["request_id"], "answer": "decline"})
 }
@@ -2240,6 +2250,7 @@ async fn presence_any_racing_approvals_settle_once_and_audit_the_winner() {
     assert_any_reply(any_reply(task).await, PresenceOutcome::Verified, g.f.phone);
     assert_eq!(notice(&mut *phone).await["ended"], "answered");
     assert_eq!(notice(&mut *app).await["ended"], "withdrawn");
+    audits_written(&g.f.registry).await;
     let rows = audit_cli_rows(&g.f.root.join("store.db")).unwrap();
     let rows: Vec<_> = rows
         .iter()
@@ -2308,6 +2319,7 @@ async fn presence_any_checks_recorded_proof_key_and_opt_in_at_request_time() {
     assert_eq!(no_release.reply, unavailable("not_connected"));
     assert_eq!(no_release.device, None);
     assert_eq!(no_release.devices_reached, 0);
+    audits_written(&g.f.registry).await;
     let rows = audit_cli_rows(&g.f.root.join("store.db")).unwrap();
     let row = rows
         .iter()
@@ -2649,6 +2661,7 @@ async fn presence_answer_approval_retries_but_completes_only_once() {
         f.answer_as(other, Some(1), unsigned(&initial)).await["code"],
         "fed_presence_unknown"
     );
+    audits_written(&f.registry).await;
     let rows = audit_cli_rows(&f.root.join("store.db")).unwrap();
     let rows: Vec<_> = rows
         .iter()
@@ -3435,4 +3448,53 @@ async fn presence_key_registered_again_after_removal_ends_the_silenced_watch() {
     let shown = any_notice(&mut task, &mut *watch).await;
     assert_eq!(g.f.answer(unsigned(&shown)).await, json!({}));
     any_reply(task).await;
+}
+
+fn presence_rows(f: &Fixture) -> Vec<Option<String>> {
+    audit_cli_rows(&f.root.join("store.db"))
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.tool == "presence_request")
+        .map(|row| row.outcome)
+        .collect()
+}
+
+#[tokio::test]
+async fn presence_settled_request_replies_before_its_audit_row() {
+    let f = Fixture::new();
+    f.register(&f.key);
+    let mut watch = f.watch().await;
+    let cancel = CancellationToken::new();
+    let task = f.start(f.req(131), cancel.clone());
+    notice(&mut *watch).await;
+
+    let stall = StoreStall::new(&f.registry.store);
+    cancel.cancel();
+    assert_eq!(reply(task).await, unavailable("withdrawn"));
+    assert!(presence_rows(&f).is_empty());
+    // Shutdown waits for the row the reply did not wait for.
+    let registry = Arc::clone(&f.registry);
+    let mut drain = tokio::spawn(async move { registry.drain(WAIT).await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut drain)
+            .await
+            .is_err(),
+        "shutdown left the audit row behind"
+    );
+    drop(stall);
+    assert!(tokio::time::timeout(WAIT, drain).await.unwrap().unwrap());
+    assert_eq!(presence_rows(&f), [Some("unavailable".to_owned())]);
+}
+
+#[tokio::test]
+async fn presence_drain_withdraws_open_requests_and_writes_their_rows() {
+    let f = Fixture::new();
+    f.register(&f.key);
+    let mut watch = f.watch().await;
+    let task = f.start(f.req(132), CancellationToken::new());
+    notice(&mut *watch).await;
+    assert!(f.registry.drain(WAIT).await);
+    assert_eq!(reply(task).await, unavailable("withdrawn"));
+    assert_eq!(notice(&mut *watch).await["ended"], "withdrawn");
+    assert_eq!(presence_rows(&f), [Some("unavailable".to_owned())]);
 }

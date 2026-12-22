@@ -1455,7 +1455,7 @@ async fn run_module(
                 tracing::warn!(target: "callosum", "computer pairing tasks did not end within the shutdown budget");
             }
         };
-        let (_, _, _, _, _, share_stopped) = tokio::join!(
+        let (_, _, _, _, _, _, share_stopped) = tokio::join!(
             tasks.join(),
             rendezvous_runtime.await_peer_shutdown(SERVE_SHUTDOWN_TIMEOUT),
             await_advertiser_shutdown(advertiser_task),
@@ -1464,6 +1464,13 @@ async fn run_module(
                 if let Some(remote_pairing) = shared.remote_pairing.get() {
                     if !remote_pairing.drain(SERVE_SHUTDOWN_TIMEOUT).await {
                         tracing::warn!(target: "callosum", "remote pairing tasks did not end within the shutdown budget; pending entries will recover at startup");
+                    }
+                }
+            },
+            async {
+                if let Some(presence) = shared.dispatch.presence() {
+                    if !presence.drain(SERVE_SHUTDOWN_TIMEOUT).await {
+                        tracing::warn!(target: "callosum", "confirmation tasks did not end within the shutdown budget; some audit rows may be missing");
                     }
                 }
             },
