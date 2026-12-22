@@ -181,12 +181,14 @@ impl Device {
                     self.frames.push(recorded);
                 }
                 FedHeader::CallFrame { kind, .. } if kind.is_terminal() => {
-                    // The restart changes what the device may call, and a call
-                    // caught between its check and its start is refused unsent.
-                    if *kind != CallFrameKind::Response {
-                        let error: Value = serde_json::from_slice(&frame.body).unwrap();
-                        assert_eq!(error["code"], "fed_admission_fenced", "{error}");
-                    }
+                    // These calls go to a module that keeps running, so the
+                    // restart of the other one must not refuse any of them.
+                    assert_eq!(
+                        *kind,
+                        CallFrameKind::Response,
+                        "{}",
+                        String::from_utf8_lossy(&frame.body)
+                    );
                     self.outstanding -= 1;
                     self.answered += 1;
                 }

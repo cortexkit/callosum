@@ -47,6 +47,31 @@ pub(crate) struct DeclarationGrants {
     unread: BTreeSet<String>,
 }
 
+impl DeclarationGrants {
+    pub(super) fn fence_for(
+        &self,
+        surface: CallSurfaceKind,
+        module: &str,
+        name: &str,
+    ) -> Option<&DeclarationFence> {
+        let grant = self.modules.get(module)?;
+        grant.permits(surface, name).then_some(&grant.fence)
+    }
+
+    pub(super) fn fences(&self) -> impl Iterator<Item = (Operation, &DeclarationFence)> {
+        self.modules.iter().flat_map(|(module, grant)| {
+            grant.operations.iter().map(|(surface, name)| {
+                let operation = Operation {
+                    module: module.clone(),
+                    surface: (*surface).into(),
+                    name: name.clone(),
+                };
+                (operation, &grant.fence)
+            })
+        })
+    }
+}
+
 /// Kept offers can explain why a refusal is temporary; they cannot admit a route.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RestartOffers {
@@ -342,8 +367,9 @@ impl DispatchAuthoritySnapshot {
         if !self.effective_verified || self.exposure_indeterminate {
             return None;
         }
-        let grant = self.declared_grants.as_ref()?.modules.get(module)?;
-        grant.permits(surface, name).then_some(&grant.fence)
+        self.declared_grants
+            .as_ref()?
+            .fence_for(surface, module, name)
     }
 
     pub(crate) fn declaration_only_fence(

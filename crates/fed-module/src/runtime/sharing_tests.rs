@@ -1668,7 +1668,7 @@ async fn approved_switch_without_a_known_declaration_is_unavailable_not_withdraw
     );
     let withdrawn = (
         false,
-        Some("fed_admission_fenced"),
+        Some("fed_not_exposed"),
         Some(crate::subscription::FED_NOT_EXPOSED),
     );
 

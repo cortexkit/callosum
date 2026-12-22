@@ -303,6 +303,7 @@ fn assert_crash(
         declared_grants: None,
         device_access_pending: false,
         device_enabled: None,
+        grant_lease: None,
     };
     let actual_served = served_requests(vector, point, &observation_snapshot, static_expose);
     assert!(
@@ -590,6 +591,7 @@ async fn run_vector(vector: &TransitionVector) {
                 declared_grants: None,
                 device_access_pending: false,
                 device_enabled: None,
+                grant_lease: None,
             };
             assert_requests(vector, &point.name, &request_snapshot, &static_expose);
         }

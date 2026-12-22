@@ -964,6 +964,7 @@ mod tests {
                 declared_grants: None,
                 device_access_pending: false,
                 device_enabled: None,
+                grant_lease: None,
             },
             deadline_ms: 5_000,
             framed: false,

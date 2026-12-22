@@ -606,6 +606,80 @@ mod tests {
         std::fs::remove_dir_all(peer_root).unwrap();
     }
 
+    /// A change refused because its session ended was never sent, but the
+    /// refusal can't say so: a copy may run on the caller's next connection.
+    /// The caller must not settle on it, and hears after reconnecting that the
+    /// change never ran.
+    #[tokio::test]
+    async fn a_change_refused_as_its_session_ended_is_proven_not_sent_after_reconnecting() {
+        use crate::runtime::tests::ended_session_tests::{
+            refuse_while_session_ends, SessionEnding,
+        };
+
+        for ending in SessionEnding::ALL {
+            let root = temp_dir("ended-session-origin");
+            let origin = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+            let effect = EffectRef {
+                incarnation: origin.effect_incarnation().into(),
+                seq: origin.next_seq().unwrap(),
+            };
+            let refused = refuse_while_session_ends(ending, &effect).await;
+            let serving = &refused.store;
+            assert!(
+                cortexkit_fed_client::nonsettling_terminal(
+                    CallFrameKind::Error,
+                    &refused.refusal,
+                    false
+                )
+                .is_some(),
+                "{ending:?}: the caller settled on the refusal"
+            );
+            assert!(
+                !cortexkit_fed_client::settles_on_live_session(
+                    CallFrameKind::Error,
+                    &refused.refusal,
+                    false
+                ),
+                "{ending:?}: the caller asked on the session that ended"
+            );
+
+            let bob = DeviceKeypair::generate().unwrap();
+            origin
+                .send_log_intent(
+                    &bob.public().fingerprint(),
+                    serving.effect_incarnation(),
+                    serving.ledger_epoch(),
+                    &effect,
+                    "remote",
+                    "mutate",
+                )
+                .unwrap();
+            let mut peer_params = params("peer", serving.effect_incarnation());
+            peer_params.ledger_epoch = serving.ledger_epoch().into();
+            let features = vec![FEATURE_EFFECTS_V1.into()];
+            let mut harness =
+                Harness::connect(root, origin, bob, peer_params, features, 60_000).await;
+            let recovery = harness.spawn_recovery();
+            assert_eq!(harness.next_status_query().await, effect);
+            let (header, body) =
+                crate::runtime::effect_status_answer(serving, &refused.peer_fp, &effect, 1024);
+            let frame = encode_frame(&header, &body).unwrap();
+            harness
+                .peer_noise
+                .send_all(&mut harness.peer_stream, &frame)
+                .await
+                .unwrap();
+            assert_eq!(recovery.await.unwrap(), ReconcileResult::Complete);
+            assert_eq!(
+                harness.store.send_log_get(&effect).unwrap().unwrap().state,
+                "not_sent",
+                "{ending:?}"
+            );
+            harness.cleanup();
+            refused.cleanup();
+        }
+    }
+
     fn spawn_status_pump(
         mut events: tokio::sync::mpsc::Receiver<SessionEvent>,
         pending: PendingStatusQueries,

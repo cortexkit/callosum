@@ -462,7 +462,15 @@
         // The wire names a terminal by effect, not by attempt. Another copy of
         // the same effect may be running on a replacement session, so this
         // refusal must not tell the calling machine the effect never ran.
-        assert_eq!(frame_error_code(&terminal), "fed_admission_fenced");
+        // The removal ends the session, so the caller waits for the answer it
+        // gets after reconnecting instead of settling this one.
+        assert_eq!(frame_error_code(&terminal), "fed_session_closed");
+        assert!(cortexkit_fed_client::nonsettling_terminal(
+            CallFrameKind::Error,
+            &terminal.body,
+            false
+        )
+        .is_some());
         assert_eq!(
             cortexkit_fed_client::ledgered_terminal_disposition(
                 &effect,
