@@ -10,10 +10,50 @@ use super::{Bucket, BucketCut, BucketEntry, BucketWriteError, FleetBucket, Fleet
 
 const DEADLINE: Duration = Duration::from_secs(10);
 const INITIAL_RETRY: Duration = Duration::from_secs(30);
+const MAX_RETRY: Duration = Duration::from_secs(600);
 
 pub(super) struct FleetHub {
     consumer: Arc<subc_client_rs::SubcConsumer>,
-    session: watch::Sender<Option<Session>>,
+    sessions: Sessions,
+}
+
+/// The session requests use, if the hub is connected for a known fleet.
+struct Sessions(watch::Sender<Option<Session>>);
+
+/// A bus client, as far as keeping a session needs one.
+trait HubConnection: Send + Sync + 'static {
+    fn state(&self) -> watch::Receiver<ConnectionState>;
+    /// Counts reconnects. It closes when the client stops for good.
+    fn changes(&self) -> watch::Receiver<u64>;
+    fn has_hub(&self) -> bool;
+    fn session(self: &Arc<Self>, fleet: String) -> Option<Session>;
+}
+
+impl HubConnection for HubClient {
+    fn state(&self) -> watch::Receiver<ConnectionState> {
+        self.connection_state()
+    }
+
+    fn changes(&self) -> watch::Receiver<u64> {
+        self.connection_changes()
+    }
+
+    fn has_hub(&self) -> bool {
+        self.hub().is_some()
+    }
+
+    fn session(self: &Arc<Self>, fleet: String) -> Option<Session> {
+        let mut state = self.connection_state();
+        let mut changes = self.connection_changes();
+        state.borrow_and_update();
+        changes.borrow_and_update();
+        Some(Session {
+            client: self.clone(),
+            state,
+            changes,
+            fleet,
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -57,12 +97,13 @@ impl FleetHub {
     pub(super) fn new(consumer: Arc<subc_client_rs::SubcConsumer>) -> Self {
         Self {
             consumer,
-            session: watch::Sender::new(None),
+            sessions: Sessions(watch::Sender::new(None)),
         }
     }
 
     fn session(&self, fleet: &str) -> Result<Session, BucketWriteError> {
-        self.session
+        self.sessions
+            .0
             .borrow()
             .as_ref()
             .filter(|session| session.fleet == fleet)
@@ -77,53 +118,81 @@ impl FleetHub {
     }
 
     pub(super) fn close(&self) {
-        self.session.send_replace(None);
+        self.sessions.close();
     }
 
     async fn run(&self, carrier: &Arc<FleetCarrier>) {
         let Ok(opts) = BusClientOptions::new("callosum") else {
             return;
         };
-        let client = loop {
-            // The SDK handles retries once a client exists, not an initial refusal.
-            match HubClient::connect(self.consumer.clone(), opts.clone()).await {
-                Ok(client) => break Arc::new(client),
-                Err(Error::HubNotGranted) => return,
+        self.sessions
+            .keep_connected(carrier, || {
+                HubClient::connect(self.consumer.clone(), opts.clone())
+            })
+            .await;
+    }
+}
+
+impl Sessions {
+    fn close(&self) {
+        self.0.send_replace(None);
+    }
+
+    /// Follow one client after another. A client retries lost connections by
+    /// itself, but not a first refusal, and it stops for good after a refusal
+    /// it considers final. The hub can grant this computer access after
+    /// either, so a new client asks again later.
+    async fn keep_connected<C: HubConnection, F: Future<Output = Result<C, Error>>>(
+        &self,
+        carrier: &Arc<FleetCarrier>,
+        mut connect: impl FnMut() -> F,
+    ) {
+        let mut retry = INITIAL_RETRY;
+        loop {
+            match connect().await {
+                Ok(client) => {
+                    let started = tokio::time::Instant::now();
+                    self.follow(carrier, Arc::new(client)).await;
+                    if started.elapsed() >= MAX_RETRY {
+                        retry = INITIAL_RETRY;
+                    }
+                    tracing::debug!(target: "runtime", "fleet records hub client ended");
+                }
                 Err(error) => {
                     tracing::debug!(target: "runtime", %error, "fleet records hub connection unavailable")
                 }
             }
-            tokio::time::sleep(INITIAL_RETRY).await;
-        };
-        let mut state = client.connection_state();
-        let mut changes = client.connection_changes();
+            tokio::time::sleep(retry).await;
+            retry = (retry * 2).min(MAX_RETRY);
+        }
+    }
+
+    /// Keep a session for the current fleet while `client` lasts.
+    async fn follow<C: HubConnection>(&self, carrier: &Arc<FleetCarrier>, client: Arc<C>) {
+        let mut state = client.state();
+        let mut changes = client.changes();
         let mut fleet_changed = carrier.cut_requested.subscribe();
         loop {
             let connected = *state.borrow_and_update() == ConnectionState::Connected;
             changes.borrow_and_update();
             fleet_changed.borrow_and_update();
-            if changes.has_changed().is_err() {
+            if state.has_changed().is_err() || changes.has_changed().is_err() {
                 return;
             }
-            let mut session = Session {
-                client: client.clone(),
-                state: state.clone(),
-                changes: changes.clone(),
-                fleet: String::new(),
-            };
-            if connected && client.hub().is_some() {
-                // Bind a fresh cut to a fleet read made on this connection epoch.
+            let mut fleet = None;
+            if connected && client.has_hub() {
+                // Bind a fresh cut to a fleet read made on this connection
+                // epoch. If the vault can't answer, the last known fleet stands.
                 if !carrier.refresh_fleet().await {
                     carrier.identity_retry.notify_one();
                 }
-                if session.state.has_changed().unwrap_or(true)
-                    || session.changes.has_changed().unwrap_or(true)
-                {
+                let session = carrier.active().and_then(|lease| client.session(lease.id));
+                if state.has_changed().unwrap_or(true) || changes.has_changed().unwrap_or(true) {
                     continue;
                 }
-                if let Some(lease) = carrier.active() {
-                    session.fleet = lease.id;
-                    self.session.send_replace(Some(session.clone()));
+                if let Some(session) = session {
+                    fleet = Some(session.fleet.clone());
+                    self.0.send_replace(Some(session));
                     carrier.recut();
                     fleet_changed.borrow_and_update();
                 }
@@ -133,11 +202,10 @@ impl FleetHub {
             loop {
                 tokio::select! {
                     biased;
-                    () = session.changed() => break,
+                    _ = state.changed() => break,
+                    _ = changes.changed() => break,
                     _ = fleet_changed.changed() => {
-                        if carrier.active().map(|lease| lease.id).as_deref()
-                            != (!session.fleet.is_empty()).then_some(session.fleet.as_str())
-                        {
+                        if carrier.active().map(|lease| lease.id) != fleet {
                             break;
                         }
                     }
@@ -327,6 +395,60 @@ impl FleetBucket for FleetHub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A client that has stopped for good once its senders are gone.
+    struct Scripted(watch::Receiver<ConnectionState>, watch::Receiver<u64>);
+
+    impl HubConnection for Scripted {
+        fn state(&self) -> watch::Receiver<ConnectionState> {
+            self.0.clone()
+        }
+
+        fn changes(&self) -> watch::Receiver<u64> {
+            self.1.clone()
+        }
+
+        fn has_hub(&self) -> bool {
+            false
+        }
+
+        fn session(self: &Arc<Self>, _: String) -> Option<Session> {
+            None
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fleet_carrier_hub_client_is_replaced_after_a_refusal_and_after_it_ends() {
+        let carrier = super::super::tests::idle_carrier();
+        let sessions = Sessions(watch::Sender::new(None));
+        let attempts = std::cell::RefCell::new(Vec::new());
+        let mut live = Vec::new();
+        let connecting = sessions.keep_connected(&carrier.0, || {
+            let started = tokio::time::Instant::now();
+            attempts.borrow_mut().push(started);
+            let state = watch::Sender::new(ConnectionState::Reconnecting { since_unix_ms: 0 });
+            let changes = watch::Sender::new(0);
+            let client = Scripted(state.subscribe(), changes.subscribe());
+            let result = match attempts.borrow().len() {
+                1 => Err(Error::HubNotGranted),
+                // The senders drop at the end of this call, so the client has
+                // already stopped when it is followed.
+                2 => Ok(client),
+                _ => {
+                    live.push((state, changes));
+                    Ok(client)
+                }
+            };
+            std::future::ready(result)
+        });
+        tokio::time::timeout(Duration::from_secs(3600), connecting)
+            .await
+            .unwrap_err();
+        let attempts = attempts.into_inner();
+        assert_eq!(attempts.len(), 3, "a client that lasts is not replaced");
+        assert_eq!(attempts[1] - attempts[0], INITIAL_RETRY);
+        assert_eq!(attempts[2] - attempts[1], INITIAL_RETRY * 2);
+    }
 
     #[test]
     fn fleet_carrier_hub_adapter_distinguishes_cas_race_conflict_and_unavailable() {

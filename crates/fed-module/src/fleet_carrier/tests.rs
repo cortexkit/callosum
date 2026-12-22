@@ -461,6 +461,12 @@ impl Fixture {
     }
 }
 
+/// A carrier nothing drives, with the directory that keeps its store.
+pub(super) fn idle_carrier() -> (Arc<FleetCarrier>, TestDir) {
+    let fixture = Fixture::new();
+    (fixture.carrier, fixture._dir)
+}
+
 struct FakeGuard(mpsc::UnboundedSender<(String, Value)>);
 #[async_trait::async_trait]
 impl GuardCaller for FakeGuard {
