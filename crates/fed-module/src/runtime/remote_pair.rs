@@ -324,6 +324,9 @@ pub struct RemotePairHub {
     grant_publisher: Arc<crate::runtime::GrantPublisher>,
     config: OnceLock<CpairConfig>,
     notices: OnceLock<Arc<dyn crate::config_consent::ModuleService>>,
+    /// Told when a vouch stores a key, so the app's requests and watches under
+    /// its old key end.
+    presence: OnceLock<Arc<crate::presence::PresenceRegistry>>,
     controls: Mutex<HashMap<PublicKey, Control>>,
     targets: Mutex<HashMap<PublicKey, Arc<TargetWindow>>>,
     status: Mutex<HashMap<PublicKey, Instant>>,
@@ -386,6 +389,7 @@ impl RemotePairHub {
             grant_publisher,
             config: OnceLock::new(),
             notices: OnceLock::new(),
+            presence: OnceLock::new(),
             controls: Mutex::default(),
             targets: Mutex::default(),
             status: Mutex::default(),
@@ -416,6 +420,10 @@ impl RemotePairHub {
                 client,
                 "prefrontal",
             )));
+    }
+
+    pub(crate) fn install_presence(&self, presence: Arc<crate::presence::PresenceRegistry>) {
+        let _ = self.presence.set(presence);
     }
 
     pub(crate) fn ready(&self) -> bool {

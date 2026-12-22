@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use cortexkit_store::StoreError;
 use fed_core::identity::PublicKey;
 use serde_json::{json, Value};
 
@@ -177,7 +178,7 @@ impl ConsentKeys {
         let params = &request["params"];
         match request["method"].as_str() {
             Some(REGISTER_OPERATION) => {
-                self.register(peer, pairing_counter, peer_name, params, notices)
+                self.register(peer, pairing_counter, peer_name, params, notices, presence)
                     .await
             }
             Some(STATUS_OPERATION) => self.status(peer, pairing_counter, params).await,
@@ -193,6 +194,7 @@ impl ConsentKeys {
         peer_name: &str,
         params: &Value,
         notices: &dyn ModuleService,
+        presence: Option<&Arc<PresenceRegistry>>,
     ) -> DispatchOutcome {
         let Some(params) = params.as_object().filter(|params| params.len() == 1) else {
             return invalid("params must be exactly {public_key}");
@@ -207,19 +209,34 @@ impl ConsentKeys {
                 "public_key must be an uncompressed SEC1 P-256 public key, unpadded base64url",
             );
         };
-        let store = Arc::clone(&self.store);
-        let registered = crate::blocking::run_blocking("consent key register", move || {
+        let register = move |store: &FedStore| {
             store.consent_key_register(peer, pairing_counter, &key, fed_core::time::now_ms)
-        })
-        .await;
+        };
+        let registered = match presence {
+            Some(presence) => {
+                presence
+                    .write_key(peer, register, |registered| {
+                        registered
+                            .as_ref()
+                            .map(|(outcome, pairing)| ((*outcome).into(), pairing.clone()))
+                    })
+                    .await
+            }
+            // Without the registry no watch or request can be open.
+            None => {
+                let store = Arc::clone(&self.store);
+                crate::blocking::run_blocking("consent key register", move || register(&store))
+                    .await
+                    .unwrap_or_else(|error| Err(StoreError::Backend(error.to_string())))
+            }
+        };
         let (outcome, pairing) = match registered {
-            Ok(Ok(Some(registered))) => registered,
-            Ok(Ok(None)) => return unavailable("this phone is not paired"),
-            Ok(Err(error)) => {
+            Ok(Some(registered)) => registered,
+            Ok(None) => return unavailable("this phone is not paired"),
+            Err(error) => {
                 tracing::warn!(target: "consent", "consent key registration failed: {error}");
                 return unavailable("the approval key could not be stored");
             }
-            Err(_) => return unavailable("the approval key could not be stored"),
         };
         let fingerprint = key_fingerprint(&key);
         let state = match outcome {

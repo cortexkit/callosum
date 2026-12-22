@@ -898,3 +898,52 @@ async fn desktop_approver_exchange_vectors_match_production() {
         assert_eq!(std::fs::read(path).unwrap(), generated);
     }
 }
+
+#[tokio::test]
+async fn desktop_approval_vouch_that_replaces_a_key_ends_the_apps_presence_watch() {
+    use crate::presence::{PresenceRegistry, WatchOptions};
+
+    let rig = sample_rig();
+    let app = rig.device.public();
+    allow_app(&rig);
+    pair_app(&rig);
+    let presence = PresenceRegistry::new(
+        Arc::clone(&rig.hub.store),
+        rig.confirmer.public(),
+        None,
+        |_| true,
+    );
+    rig.hub.install_presence(Arc::clone(&presence));
+    let mut link = rig
+        .control_with_approval_key(&rig.confirmer, rig.generation, "Test VM", None, &[FEATURE])
+        .await;
+    let opted_in = WatchOptions {
+        any_device: true,
+        review_cap: None,
+    };
+    let state = |result: KeyFrame| match result {
+        KeyFrame::Result {
+            outcome: Outcome::Stored { state, .. },
+            ..
+        } => state,
+        other => panic!("expected a stored approval key, got {other:?}"),
+    };
+
+    let first = vouch(*app.as_bytes(), approval_key(5));
+    let stored = expect_result(&rig, &mut link, first.clone()).await;
+    assert_eq!(state(stored), State::Registered);
+    let mut watch = presence.watch_opts(app, Some(1), opted_in).await.unwrap();
+    let repeated = expect_result(&rig, &mut link, first).await;
+    assert_eq!(state(repeated), State::AlreadyRegistered);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), watch.next())
+            .await
+            .is_err(),
+        "the same key must leave the watch open"
+    );
+    let second = vouch(*app.as_bytes(), approval_key(6));
+    let replaced = expect_result(&rig, &mut link, second).await;
+    assert_eq!(state(replaced), State::Replaced);
+    let ended = tokio::time::timeout(Duration::from_secs(30), watch.next()).await;
+    assert_eq!(ended.expect("the watch is still open"), None);
+}

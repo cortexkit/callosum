@@ -2925,6 +2925,12 @@ ends, the watch sends `{"request_id":"<32 hex>","ended":"answered"}`; `ended` ca
 also be `expired` or `withdrawn`. The watch stays open for other requests.
 Removing the pairing's key ends its open requests as `withdrawn` on the device
 watch and `unavailable` with reason `no_key` to the daemon.
+Replacing the key ends the device's open presence watches as `lagged`.
+Registering a key again after a removal ends those that opted in to any-device
+notices or reviews, because the removal cleared the opt-in. Open the watch
+again: a request for this device stays open, is replayed there, and is answered
+with the new key.
+Registering the key the pairing already has changes nothing.
 
 After the device verifies the person, it calls `callosum.presence_answer` with
 `{request_id, statement, signature}`. The `statement` is exact RFC 8785 canonical
@@ -3041,8 +3047,9 @@ The daemon gets `verified` or `declined` and the answering fingerprint in
 `{}`. A late answer from another participant gets `fed_presence_already_answered`.
 
 A daemon cancellation or loss of the daemon request sends `withdrawn` to every
-participant; expiry sends `expired`. Removing a pairing's approval key withdraws
-that pairing's notice but does not settle the request on the other devices.
+participant; expiry sends `expired`. Removing or replacing a pairing's approval
+key withdraws that pairing's notice but does not settle the request on the other
+devices. A device with a new key joins only requests that start after it.
 A lost watch, closing a prompt, cancelling an OS prompt, or failing to unlock
 is not an answer.
 An answer does not need an open watch. It counts if the device was sent the

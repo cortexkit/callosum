@@ -3304,3 +3304,135 @@ async fn presence_any_refuses_a_device_that_never_saw_the_request_or_opted_out()
     cancel.cancel();
     assert_eq!(any_reply(task).await.reply, unavailable("withdrawn"));
 }
+
+struct SilentNotices;
+
+#[async_trait::async_trait]
+impl crate::config_consent::ModuleService for SilentNotices {
+    async fn call(
+        &self,
+        _: &str,
+        _: Value,
+        _: Duration,
+    ) -> Result<Value, crate::config_consent::ServiceError> {
+        Ok(json!({}))
+    }
+}
+
+/// Register the phone's key the way its own session does.
+async fn register_over_session(g: &AnyFixture, key: &SigningKey) -> Value {
+    let keys = crate::consent_key::ConsentKeys::new(
+        Arc::clone(&g.f.registry.store),
+        PublicKey::from_hex(COMPUTER).unwrap(),
+    );
+    let point = key.verifying_key().to_encoded_point(false);
+    let body = json!({
+        "method": crate::consent_key::REGISTER_OPERATION,
+        "params": {"public_key": URL_SAFE_NO_PAD.encode(point.as_bytes())},
+    });
+    match keys
+        .serve(
+            g.f.phone,
+            Some(1),
+            "Test iPhone",
+            &serde_json::to_vec(&body).unwrap(),
+            &SilentNotices,
+            Some(&g.f.registry),
+        )
+        .await
+    {
+        DispatchOutcome::Response { body, .. } => serde_json::from_slice(&body).unwrap(),
+        other => panic!("registration failed: {other:?}"),
+    }
+}
+
+/// The watch ends after its last notice and reports backpressure. The app sees
+/// that as `lagged`, which tells it to open the watch again.
+async fn assert_watch_ended(watch: &mut dyn ModuleWatch) {
+    let next = tokio::time::timeout(WAIT, watch.next()).await.unwrap();
+    assert!(next.is_none(), "the watch is still open");
+    assert!(matches!(watch.closed().await, ModuleWatchEnd::Backpressure));
+}
+
+#[tokio::test]
+async fn presence_any_replaced_key_withdraws_and_ends_the_open_watch() {
+    let g = AnyFixture::new();
+    g.vouch_p256();
+    let mut phone = g.watch(g.f.phone, true).await;
+    let mut app = g.watch(g.app, true).await;
+    let mut task = g.start(121, CancellationToken::new());
+    let on_phone = any_notice(&mut task, &mut *phone).await;
+    let on_app = any_notice(&mut task, &mut *app).await;
+
+    let repeated = register_over_session(&g, &g.f.key).await;
+    assert_eq!(repeated["state"], "already_registered");
+    no_presence_notice(&mut *phone).await;
+
+    let replacement = SigningKey::from_slice(&[0x5c; 32]).unwrap();
+    let replaced = register_over_session(&g, &replacement).await;
+    assert_eq!(replaced["state"], "replaced");
+    assert_eq!(
+        notice(&mut *phone).await,
+        json!({"request_id":on_phone["request_id"],"request_ref":on_phone["request_ref"],"ended":"withdrawn"})
+    );
+    assert_watch_ended(&mut *phone).await;
+    for key in [&g.f.key, &replacement] {
+        let late = g.f.answer(signed(&on_phone, Answer::Approve, key)).await;
+        assert_eq!(late["code"], UNKNOWN);
+    }
+    assert!(!task.is_finished());
+
+    let mut phone = g.watch(g.f.phone, true).await;
+    no_presence_notice(&mut *phone).await;
+    assert_eq!(g.answer_app(unsigned(&on_app)).await, json!({}));
+    assert_any_reply(any_reply(task).await, PresenceOutcome::Declined, g.app);
+    let mut next = g.start(122, CancellationToken::new());
+    let shown = any_notice(&mut next, &mut *phone).await;
+    let approval = signed(&shown, Answer::Approve, &replacement);
+    assert_eq!(g.f.answer(approval).await, json!({}));
+    assert_any_reply(any_reply(next).await, PresenceOutcome::Verified, g.f.phone);
+}
+
+#[tokio::test]
+async fn presence_replaced_key_answers_a_request_already_open_for_that_device() {
+    let g = AnyFixture::new();
+    let mut watch = g.watch(g.f.phone, true).await;
+    let task = g.f.start(g.f.req(123), CancellationToken::new());
+    let shown = notice(&mut *watch).await;
+    let replacement = SigningKey::from_slice(&[0x5c; 32]).unwrap();
+    register_over_session(&g, &replacement).await;
+    assert_watch_ended(&mut *watch).await;
+    assert!(!task.is_finished());
+
+    let mut watch = g.watch(g.f.phone, true).await;
+    assert_eq!(notice(&mut *watch).await, shown);
+    let old_key = g.f.answer(signed(&shown, Answer::Approve, &g.f.key)).await;
+    assert_eq!(old_key["detail"]["reason"], "signature");
+    let approval = signed(&shown, Answer::Approve, &replacement);
+    assert_eq!(g.f.answer(approval).await, json!({}));
+    assert_eq!(reply(task).await.outcome, PresenceOutcome::Verified);
+}
+
+#[tokio::test]
+async fn presence_key_registered_again_after_removal_ends_the_silenced_watch() {
+    let g = AnyFixture::new();
+    let mut watch = g.watch(g.f.phone, true).await;
+    let removed = g.f.registry.remove_key(g.f.phone, 1).await.unwrap();
+    assert_eq!(removed, Some(true));
+    no_presence_notice(&mut *watch).await;
+    let state = register_over_session(&g, &g.f.key).await;
+    assert_eq!(state["state"], "registered");
+    assert_watch_ended(&mut *watch).await;
+
+    // A pairing's first key leaves alone a watch that opened before it.
+    assert_eq!(
+        g.f.registry.remove_key(g.f.phone, 1).await.unwrap(),
+        Some(true)
+    );
+    let mut watch = g.watch(g.f.phone, true).await;
+    register_over_session(&g, &g.f.key).await;
+    let mut task = g.start(124, CancellationToken::new());
+    let shown = any_notice(&mut task, &mut *watch).await;
+    assert_eq!(g.f.answer(unsigned(&shown)).await, json!({}));
+    any_reply(task).await;
+}

@@ -5,28 +5,30 @@ impl RendezvousRuntime {
         let active_peers = Arc::downgrade(&self.peers);
         // The shared consumer calls as Connected Devices itself, not as a paired peer.
         let client: Arc<dyn crate::subc::LocalManagementCall> = self.shared.dispatch.clone();
-        self.shared
-            .dispatch
-            .install_presence(crate::presence::PresenceRegistry::new(
-                Arc::clone(&self.shared.store),
-                self.shared.keypair.public(),
-                Some(Arc::downgrade(&client)),
-                move |peer| {
-                    let admission = active_peers.upgrade().and_then(|peers| {
-                        peers
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .get(&peer)
-                            .filter(|entry| !entry.withdrawing)
-                            .map(|entry| Arc::clone(&entry.admission))
-                    });
-                    admission.is_some_and(|admission| {
-                        let state = admission.lock_state();
-                        PeerAdmission::effective_verified_locked(&state)
-                            && PeerAdmission::release_phone_locked(&state)
-                    })
-                },
-            ));
+        let presence = crate::presence::PresenceRegistry::new(
+            Arc::clone(&self.shared.store),
+            self.shared.keypair.public(),
+            Some(Arc::downgrade(&client)),
+            move |peer| {
+                let admission = active_peers.upgrade().and_then(|peers| {
+                    peers
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(&peer)
+                        .filter(|entry| !entry.withdrawing)
+                        .map(|entry| Arc::clone(&entry.admission))
+                });
+                admission.is_some_and(|admission| {
+                    let state = admission.lock_state();
+                    PeerAdmission::effective_verified_locked(&state)
+                        && PeerAdmission::release_phone_locked(&state)
+                })
+            },
+        );
+        if let Some(remote_pairing) = self.shared.remote_pairing.get() {
+            remote_pairing.install_presence(Arc::clone(&presence));
+        }
+        self.shared.dispatch.install_presence(presence);
     }
 }
 

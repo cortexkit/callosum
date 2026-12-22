@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
+use cortexkit_store::StoreError;
 use fed_core::approval_key::{Frame, Outcome, State};
 use fed_core::identity::PublicKey;
 use rand::TryRngCore;
@@ -18,7 +19,7 @@ use crate::approval_public_key::{fingerprint, key_fingerprint, ApprovalKey, RSA_
 use crate::blocking::run_blocking;
 use crate::roster::{DeviceClass, LocalTrust, Provenance};
 use crate::sharing::error;
-use crate::store::AuditEvent;
+use crate::store::{AuditEvent, FedStore};
 use crate::{trust_confirmation, APPROVAL_KEY_CONFIRM_OPERATION};
 
 const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -398,11 +399,10 @@ impl RemotePairHub {
                 device_key,
                 approval_key,
             } => {
-                let store = Arc::clone(&self.store);
                 let ended = control.ended.clone();
                 let (confirmer, generation) = (control.key, control.generation);
                 let rsa_approval_key = control.rsa_approval_key;
-                let stored = run_blocking("approval-key vouch", move || {
+                let vouch = move |store: &FedStore| {
                     let key = decode_key(&approval_key);
                     if key.as_ref().is_some_and(ApprovalKey::is_rsa) && !rsa_approval_key {
                         return Ok(None);
@@ -415,12 +415,31 @@ impl RemotePairHub {
                         key.as_ref(),
                         || !ended.is_cancelled(),
                     )
-                })
-                .await;
-                let outcome = match stored {
-                    Ok(Ok(Some(outcome))) => outcome,
-                    Ok(Ok(None)) => return false,
+                };
+                let device = PublicKey::try_from_bytes(device_key);
+                let stored = match (self.presence.get(), device) {
+                    (Some(presence), Ok(device)) => {
+                        presence
+                            .write_key(device, vouch, |outcome| match outcome {
+                                Some(Outcome::Stored {
+                                    state, pairing_id, ..
+                                }) => Some((*state, pairing_id.clone())),
+                                _ => None,
+                            })
+                            .await
+                    }
+                    // Without the registry no watch or request can be open.
                     _ => {
+                        let store = Arc::clone(&self.store);
+                        run_blocking("approval-key vouch", move || vouch(&store))
+                            .await
+                            .unwrap_or_else(|error| Err(StoreError::Backend(error.to_string())))
+                    }
+                };
+                let outcome = match stored {
+                    Ok(Some(outcome)) => outcome,
+                    Ok(None) => return false,
+                    Err(_) => {
                         tracing::warn!(target: "runtime", "could not commit the approval-key vouch and its audit row");
                         return true;
                     }

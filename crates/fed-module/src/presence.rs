@@ -9,6 +9,7 @@ use base64::{
     Engine,
 };
 use cortexkit_store::StoreError;
+use fed_core::approval_key::State as KeyState;
 use fed_core::identity::PublicKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -583,6 +584,9 @@ struct Watching {
     sender: Sender,
     options: WatchOptions,
     seen_reviews: HashSet<String>,
+    // Removing the device's key also cleared the opt-in this watch opened
+    // with, so the watch gets no shared request until the app opens a new one.
+    opt_in_cleared: bool,
 }
 
 impl Watching {
@@ -796,33 +800,69 @@ impl State {
         let _ = pending.finished.send(reply);
     }
 
-    fn withdraw_key(&mut self, owner: &CurrentPhone) {
-        let mut targeted = Vec::new();
+    /// Take the device out of every shared request it was sent. Each is bound
+    /// to the key the device held then.
+    fn withdraw_shared(&mut self, owner: &CurrentPhone) {
         let mut groups = Vec::new();
         for (id, pending) in &mut self.pending {
-            match &mut pending.recipients {
-                Recipients::Device(target) if target == owner => targeted.push(id.clone()),
-                Recipients::AnyDevice(devices) => {
-                    if let Some(device) = devices
-                        .iter_mut()
-                        .find(|d| d.binding.owner == *owner && d.active)
-                    {
-                        device.active = false;
-                        groups.push((
-                            id.clone(),
-                            pending.request.purpose(),
-                            End::KeyRemoved.notice(id, pending.request_ref.as_deref()),
-                        ));
-                    }
-                }
-                _ => {}
+            let Recipients::AnyDevice(devices) = &mut pending.recipients else {
+                continue;
+            };
+            if let Some(device) = devices
+                .iter_mut()
+                .find(|d| d.binding.owner == *owner && d.active)
+            {
+                device.active = false;
+                groups.push((
+                    id.clone(),
+                    pending.request.purpose(),
+                    End::KeyRemoved.notice(id, pending.request_ref.as_deref()),
+                ));
             }
-        }
-        for id in targeted {
-            self.finish(&id, End::KeyRemoved, None);
         }
         for (id, purpose, notice) in groups {
             self.send_end(owner, purpose, &id, notice);
+        }
+    }
+
+    /// The device's key was removed: nothing sent to it can be answered.
+    fn key_removed(&mut self, owner: &CurrentPhone) {
+        let targeted: Vec<_> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| {
+                matches!(&pending.recipients, Recipients::Device(target) if target == owner)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in targeted {
+            self.finish(&id, End::KeyRemoved, None);
+        }
+        self.withdraw_shared(owner);
+        for watch in &mut self.watches {
+            let opted_in = watch.options.any_device || watch.options.review_cap.is_some();
+            watch.opt_in_cleared |= opted_in && watch.owner == *owner;
+        }
+    }
+
+    /// The device has a new key. The store cleared its opt-in with the old
+    /// one, so an open watch would look healthy and never be sent another
+    /// shared request. Ending it makes the app open a new one, which records
+    /// the opt-in under the new key and replays what is still open.
+    fn key_written(&mut self, owner: &CurrentPhone, state: KeyState) {
+        match state {
+            KeyState::AlreadyRegistered => {}
+            // The first key of a pairing leaves the opt-in alone. Only a watch
+            // that opted in and lived through a removal has lost it.
+            KeyState::Registered => self
+                .watches
+                .retain(|watch| watch.owner != *owner || !watch.opt_in_cleared),
+            // A request for this one device is not tied to a key, so it stays
+            // open and the new key can answer it.
+            KeyState::Replaced => {
+                self.withdraw_shared(owner);
+                self.watches.retain(|watch| watch.owner != *owner);
+            }
         }
     }
 }
@@ -1398,12 +1438,42 @@ impl PresenceRegistry {
             if removed == Some(true) {
                 let mut state = lock_or_refuse(&registry.state)
                     .map_err(|error| StoreError::Backend(error.to_string()))?;
-                state.withdraw_key(&CurrentPhone {
+                state.key_removed(&CurrentPhone {
                     peer,
                     pairing_id: pairing_id(registry.store.incarnation(), counter),
                 });
             }
             Ok(removed)
+        })
+        .await
+        .map_err(|error| StoreError::Backend(error.to_string()))?
+    }
+
+    /// Store a new approval key in order with answers, removals and watch
+    /// opens, so no answer verifies with a key that was already replaced.
+    /// `stored` names what the write did and for which pairing, or `None` when
+    /// it stored nothing.
+    pub(crate) async fn write_key<T: Send + 'static>(
+        self: &Arc<Self>,
+        peer: PublicKey,
+        write: impl FnOnce(&FedStore) -> Result<T, StoreError> + Send + 'static,
+        stored: impl FnOnce(&T) -> Option<(KeyState, String)> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        let key_guard = Arc::clone(&self.key_gate).lock_owned().await;
+        let registry = Arc::clone(self);
+        crate::blocking::run_blocking("approval key write", move || {
+            // The blocking task can outlive the caller. Keep the guard until
+            // the write and the in-memory withdrawal have both finished.
+            let _key_guard = key_guard;
+            let written = write(&registry.store)?;
+            if let Some((state, pairing_id)) = stored(&written) {
+                // The key is stored either way. A poisoned state refuses every
+                // answer and watch by itself.
+                if let Ok(mut presence) = lock_or_refuse(&registry.state) {
+                    presence.key_written(&CurrentPhone { peer, pairing_id }, state);
+                }
+            }
+            Ok(written)
         })
         .await
         .map_err(|error| StoreError::Backend(error.to_string()))?
@@ -1470,6 +1540,7 @@ impl PresenceRegistry {
             sender,
             options,
             seen_reviews: HashSet::new(),
+            opt_in_cleared: false,
         };
         state.forget_closed_watches();
         state.finish_due_holds();
