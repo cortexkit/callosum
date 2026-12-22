@@ -315,6 +315,11 @@ impl tracing::Subscriber for InfoLines {
 async fn each_sent_catalog_logs_one_line_and_an_unchanged_one_logs_none() {
     let logs = InfoLines::default();
     let _logging = tracing::subscriber::set_default(logs.clone());
+    // While the process has only one subscriber, tracing asks just the thread that reaches a log
+    // line first whether it's wanted, and keeps that answer for every thread. A test without a
+    // subscriber that sends a catalog first would switch the line off here. With a second one
+    // alive, tracing asks all subscribers.
+    let _second = tracing::Dispatch::new(logs.clone());
     let mut offered = Offered::start(DeviceClass::Phone, vec![]).await;
     let device = format!("peer ({})", &offered.harness.peer_public.fingerprint()[..8]);
     let first = logs.catalogs();
