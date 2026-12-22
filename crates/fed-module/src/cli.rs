@@ -628,7 +628,7 @@ pub(crate) fn render_peer_access(reply: &Value) -> Result<String, CliError> {
     .expect("string write");
     for (reason, count) in waiting.into_iter().filter(|(_, count)| *count > 0) {
         let why = match reason {
-            // The proof belongs to one connection, so even an ordinary phone
+            // A phone proves its released app anew on each connection, so any phone
             // shows these as unavailable while it is offline.
             "release_build_required" => "this phone must be connected with the released app",
             "requires_unavailable" => "another operation they need isn't available",
