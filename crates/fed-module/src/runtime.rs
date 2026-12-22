@@ -99,7 +99,9 @@ use crate::{
     },
     ledger::{LedgerAdmission, LedgerQuotaObserver, LedgerReachability, LedgerRetention},
     rdv_relay::{RelayControlHandle, RelayDialError, RelayGrantTicket, RelayNoiseRole},
-    reachability::{PrefixedStream, ProbeWatch, PROBE_PREFACE_BYTES},
+    reachability::{
+        CountedStream, OutsideSession, PrefixedStream, ProbeWatch, PROBE_PREFACE_BYTES,
+    },
     reexport::{
         preflight_manifests, reexportable_for_peer, validate_class_a, CatalogCapViolation,
         CLASS_B_MANIFEST_BYTES_PER_PEER, CLASS_B_TOTAL_MODULES,

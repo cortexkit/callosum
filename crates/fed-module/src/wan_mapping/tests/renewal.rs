@@ -1,0 +1,400 @@
+//! How a held mapping is renewed: in place, or by deleting it and adding it
+//! again on a router that refuses that, which can cut the devices connected
+//! through it.
+
+use super::*;
+use crate::{rdv_control::test_log::scoped_test_logger, reachability::OutsideSession};
+
+const HOUR: u32 = 3_600;
+const DAY: u32 = 86_400;
+const LEARNED: &str = "this router doesn't renew a mapping in place; using a 24-hour lease";
+const WAITS: &str = "would cut a device connected from outside";
+
+type Controller = PortMappingController<FakeIgd, FakeEcho, FakeMemory>;
+
+fn minutes(count: u64) -> Duration {
+    Duration::from_secs(count * 60)
+}
+
+fn mapping_on(router: FakeRouter, now: Instant) -> Controller {
+    let fake = FakeIgd {
+        router: Some(router),
+        ..Default::default()
+    };
+    controller(fake, [], now)
+}
+
+/// The lease of every add request so far, in seconds.
+fn leases(mapping: &Controller) -> Vec<u32> {
+    let router = scripted_router(mapping);
+    let leases = router.add_leases.lock().unwrap();
+    leases.iter().map(|(_, lease)| *lease).collect()
+}
+
+fn deletes(mapping: &Controller) -> usize {
+    scripted_router(mapping).removed.lock().unwrap().len()
+}
+
+fn is_listed(mapping: &Controller, external_port: u16) -> bool {
+    let router = scripted_router(mapping);
+    let listed = router.listed.lock().unwrap();
+    listed.iter().any(|row| row.external_port == external_port)
+}
+
+fn connect(mapping: &Controller, remote: &str) -> Option<OutsideSession> {
+    let sessions = mapping.probe_watch.outside_sessions();
+    sessions.enter(remote.parse().unwrap())
+}
+
+/// Maps on a router that refuses renewals and renews once, so the refusal is
+/// learned and a 24-hour lease is held. Returns when that lease began.
+async fn learned(now: Instant) -> (Controller, Instant) {
+    let mut mapping = mapping_on(FakeRouter::never_renewing([]), now);
+    refresh_at(&mut mapping, now).await;
+    refresh_at(&mut mapping, now + minutes(30)).await;
+    assert_eq!(leases(&mapping), [HOUR, HOUR, DAY]);
+    assert_eq!(deletes(&mapping), 1);
+    (mapping, now + minutes(30))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_router_that_renews_in_place_keeps_the_hour_and_deletes_nothing() {
+    let now = Instant::now();
+    let mut mapping = mapping_on(FakeRouter::listing([]), now);
+    refresh_at(&mut mapping, now).await;
+    let _phone = connect(&mapping, "8.8.8.8:50000").expect("a public address counts");
+    for (at, adds) in [(29, 1), (30, 2), (59, 2), (60, 3), (90, 4)] {
+        refresh_at(&mut mapping, now + minutes(at)).await;
+        assert_eq!(leases(&mapping), vec![HOUR; adds], "after {at} minutes");
+    }
+    assert_eq!(deletes(&mapping), 0);
+    assert!(mapping.candidate().is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_renewal_leads_to_a_day_long_lease_renewed_after_twelve_hours() {
+    let (_guard, records) = scoped_test_logger();
+    let now = Instant::now();
+    let (mut mapping, leased) = learned(now).await;
+    let probes = |mapping: &Controller| mapping.echo.probes.lock().unwrap().len();
+    assert_eq!(probes(&mapping), 2);
+
+    // The public address and the outside probe keep their 30-minute rhythm.
+    for half_hour in 1..24 {
+        let update = refresh_at(&mut mapping, leased + minutes(30 * half_hour)).await;
+        assert_eq!(update, MappingUpdate::UNCHANGED);
+        assert_eq!(probes(&mapping), 2 + half_hour as usize);
+    }
+    assert_eq!(
+        leases(&mapping),
+        [HOUR, HOUR, DAY],
+        "nothing was renewed yet"
+    );
+
+    refresh_at(&mut mapping, leased + minutes(12 * 60)).await;
+    assert_eq!(leases(&mapping), [HOUR, HOUR, DAY, DAY, DAY]);
+    assert_eq!(deletes(&mapping), 2);
+    assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
+    let said = records.lock().unwrap();
+    let said = said.iter().filter(|line| line.message == LEARNED).count();
+    assert_eq!(said, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_day_long_lease_falls_back_to_one_hour_at_once() {
+    let now = Instant::now();
+    let mut router = FakeRouter::never_renewing([]);
+    router.refused_leases = vec![DAY];
+    let mut mapping = mapping_on(router, now);
+    refresh_at(&mut mapping, now).await;
+    refresh_at(&mut mapping, now + minutes(30)).await;
+    assert_eq!(leases(&mapping), [HOUR, HOUR, DAY, HOUR]);
+    assert!(is_listed(&mapping, 7841));
+    assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
+    refresh_at(&mut mapping, now + minutes(59)).await;
+    assert_eq!(deletes(&mapping), 1);
+    refresh_at(&mut mapping, now + minutes(60)).await;
+    assert_eq!(
+        deletes(&mapping),
+        2,
+        "a one-hour lease is renewed after 30 minutes"
+    );
+    assert!(is_listed(&mapping, 7841));
+}
+
+/// The router applies the 24-hour request, but its answer gets lost. The
+/// one-hour request then finds that entry, which must not be given up.
+#[tokio::test(start_paused = true)]
+async fn a_day_long_lease_with_a_lost_answer_is_kept() {
+    let now = Instant::now();
+    let mut router = FakeRouter::never_renewing([]);
+    router.loses_long_answer = true;
+    let mut mapping = mapping_on(router, now);
+    refresh_at(&mut mapping, now).await;
+    refresh_at(&mut mapping, now + minutes(30)).await;
+    assert_eq!(leases(&mapping), [HOUR, HOUR, DAY, HOUR]);
+    assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
+    assert_eq!(*scripted_router(&mapping).any_port_calls.lock().unwrap(), 0);
+    refresh_at(&mut mapping, now + minutes(60)).await;
+    assert_eq!(deletes(&mapping), 1, "the entry has a 24-hour lease");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connected_outside_device_postpones_the_delete_until_it_leaves() {
+    let (_guard, records) = scoped_test_logger();
+    let now = Instant::now();
+    let mut mapping = mapping_on(FakeRouter::never_renewing([]), now);
+    refresh_at(&mut mapping, now).await;
+    let phone = connect(&mapping, "8.8.8.8:50000");
+    // The first renewal is tried in place, which cuts nothing. After the
+    // refusal the router isn't asked again while the device is connected.
+    for at in 30..45 {
+        refresh_at(&mut mapping, now + minutes(at)).await;
+        assert_eq!(leases(&mapping), [HOUR, HOUR]);
+        assert_eq!(deletes(&mapping), 0);
+        assert!(mapping.candidate().is_some());
+    }
+    drop(phone);
+    refresh_at(&mut mapping, now + minutes(45)).await;
+    assert_eq!(leases(&mapping), [HOUR, HOUR, HOUR, DAY]);
+    assert_eq!(deletes(&mapping), 1);
+
+    // Now the router is known: no request at all while a device is connected.
+    let leased = now + minutes(45);
+    let phone = connect(&mapping, "[::ffff:8.8.8.8]:50000");
+    for at in 0..5 {
+        refresh_at(&mut mapping, leased + minutes(12 * 60 + at)).await;
+        assert_eq!(leases(&mapping).len(), 4);
+    }
+    drop(phone);
+    refresh_at(&mut mapping, leased + minutes(12 * 60 + 5)).await;
+    assert_eq!(leases(&mapping)[4..], [DAY, DAY]);
+    assert_eq!(deletes(&mapping), 2);
+    let said = records.lock().unwrap();
+    let waits = said.iter().filter(|line| line.message.contains(WAITS));
+    assert_eq!(waits.count(), 2, "one line per postponed renewal");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connected_device_cannot_postpone_the_delete_past_the_limit() {
+    let now = Instant::now();
+    let mut mapping = mapping_on(FakeRouter::never_renewing([]), now);
+    refresh_at(&mut mapping, now).await;
+    let _phone = connect(&mapping, "8.8.8.8:50000");
+    refresh_at(&mut mapping, now + minutes(30)).await;
+    refresh_at(&mut mapping, now + minutes(49)).await;
+    assert_eq!(deletes(&mapping), 0);
+    let leased = now + minutes(50);
+    refresh_at(&mut mapping, leased).await;
+    assert_eq!(
+        deletes(&mapping),
+        1,
+        "ten minutes before a one-hour lease ends"
+    );
+
+    refresh_at(&mut mapping, leased + minutes(12 * 60)).await;
+    refresh_at(&mut mapping, leased + minutes(23 * 60 + 29)).await;
+    assert_eq!(deletes(&mapping), 1);
+    refresh_at(&mut mapping, leased + minutes(23 * 60 + 30)).await;
+    assert_eq!(
+        deletes(&mapping),
+        2,
+        "half an hour before a day-long lease ends"
+    );
+    assert!(is_listed(&mapping, 7841));
+}
+
+/// Reading the router's entry can take seconds; a device that connects in that
+/// time is not cut off either.
+#[tokio::test(start_paused = true)]
+async fn a_device_that_connects_during_the_lookup_still_postpones_the_delete() {
+    let now = Instant::now();
+    let mut mapping = mapping_on(FakeRouter::never_renewing([]), now);
+    refresh_at(&mut mapping, now).await;
+    let sessions = mapping.probe_watch.outside_sessions().clone();
+    let phone = Arc::new(Mutex::new(None));
+    let connected = Arc::clone(&phone);
+    *scripted_router(&mapping).during_lookup.lock().unwrap() = Some(Box::new(move || {
+        *connected.lock().unwrap() = sessions.enter("8.8.8.8:50000".parse().unwrap());
+    }));
+    refresh_at(&mut mapping, now + minutes(30)).await;
+    assert!(phone.lock().unwrap().is_some());
+    assert_eq!(deletes(&mapping), 0);
+    drop(phone.lock().unwrap().take());
+    refresh_at(&mut mapping, now + minutes(31)).await;
+    assert_eq!(deletes(&mapping), 1);
+}
+
+/// Only connections that come through the mapping matter. A relayed connection
+/// never passes the listener, so it can't enter the count at all.
+#[tokio::test(start_paused = true)]
+async fn a_local_device_postpones_nothing() {
+    let now = Instant::now();
+    let mut mapping = mapping_on(FakeRouter::never_renewing([]), now);
+    refresh_at(&mut mapping, now).await;
+    let _local = ["192.168.3.9:50000", "[2a00:1450:4001:81b::200e]:50000"]
+        .map(|remote| connect(&mapping, remote));
+    refresh_at(&mut mapping, now + minutes(30)).await;
+    assert_eq!(deletes(&mapping), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_other_reason_deletes_at_once_while_a_device_is_connected() {
+    // Shutdown, the setting turned off and the last device removed all end in
+    // the controller's shutdown.
+    for reason in [
+        "shutdown",
+        "gateway gone",
+        "new local address",
+        "unreachable",
+    ] {
+        let (mut mapping, leased) = learned(Instant::now()).await;
+        let _phone = connect(&mapping, "8.8.8.8:50000");
+        // The renewal waits already, which must not hold back the rest.
+        let waiting = leased + minutes(12 * 60);
+        refresh_at(&mut mapping, waiting).await;
+        assert!(mapping.held.as_ref().unwrap().waiting);
+        assert_eq!(deletes(&mapping), 1);
+        let later = waiting + minutes(1);
+        match reason {
+            "shutdown" => mapping.shutdown().await,
+            "gateway gone" => {
+                mapping.client.bound_interface = Err("no route to the gateway".into());
+                refresh_at(&mut mapping, later).await;
+            }
+            "new local address" => {
+                mapping.refresh(later, &[ip([192, 168, 3, 9])]).await;
+            }
+            _ => {
+                mapping.echo.set_knocks([false]);
+                refresh_at(&mut mapping, waiting + minutes(30)).await;
+                assert!(matches!(
+                    mapping.state(),
+                    MappingState::UnreachableFromProbeVantage { .. }
+                ));
+            }
+        }
+        assert_eq!(
+            mapping.client.released,
+            vec![(7841, "192.168.3.4:7841".parse().unwrap())],
+            "{reason}: released under the address it was made for"
+        );
+        assert_eq!(deletes(&mapping), 2, "{reason}");
+        assert_eq!(is_listed(&mapping, 7841), reason == "new local address");
+    }
+}
+
+/// A changed local address on the same router: the day-long entry for the old
+/// address is gone before the new one is asked for.
+#[tokio::test(start_paused = true)]
+async fn a_new_local_address_leaves_no_day_long_entry_behind() {
+    let (mut mapping, leased) = learned(Instant::now()).await;
+    mapping
+        .refresh(leased + minutes(60), &[ip([192, 168, 3, 9])])
+        .await;
+    let listed = scripted_router(&mapping).listed.lock().unwrap().clone();
+    assert_eq!(
+        listed,
+        [listed_as("192.168.3.9:7841")],
+        "only the entry for the new address may remain"
+    );
+    assert_eq!(
+        leases(&mapping).last(),
+        Some(&DAY),
+        "it is still the same router"
+    );
+}
+
+fn listed_as(internal: &str) -> ListedTcpEntry {
+    super::listed(7841, internal, IGD_MAPPING_DESCRIPTION)
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_gateway_or_network_starts_with_one_hour_again() {
+    for (change, lease) in [
+        ("same router", DAY),
+        ("other gateway", HOUR),
+        ("other subnet", HOUR),
+        ("other WAN address", HOUR),
+    ] {
+        let (mut mapping, leased) = learned(Instant::now()).await;
+        // The mapping vanishes, so the controller discovers and maps again.
+        scripted_router(&mapping).listed.lock().unwrap().clear();
+        match change {
+            "other gateway" => mapping.client.gateway = 2,
+            "other subnet" => {
+                mapping.client.bound_interface = Ok(BoundInterface {
+                    prefix_len: 16,
+                    ..interface()
+                });
+            }
+            "other WAN address" => {
+                mapping.client.external_ips = VecDeque::from([Ok(ip([9, 9, 9, 9]))]);
+            }
+            _ => {}
+        }
+        refresh_at(&mut mapping, leased + minutes(5)).await;
+        assert_eq!(leases(&mapping)[3..], [lease], "{change}");
+        assert!(mapping.held.is_some());
+    }
+}
+
+/// After a crash the next start finds the old entry. For the same local
+/// address it is replaced under the same port. For another address it could
+/// just as well belong to a second computer, so it is left to expire.
+#[tokio::test(start_paused = true)]
+async fn a_leftover_is_reused_for_the_same_address_and_left_for_another() {
+    let now = Instant::now();
+    let mut same = mapping_on(
+        FakeRouter::never_renewing([listed_as("192.168.3.4:7841")]),
+        now,
+    );
+    refresh_at(&mut same, now).await;
+    assert_eq!(
+        leases(&same),
+        [HOUR, DAY],
+        "the refusal is learned here too"
+    );
+    assert_eq!(deletes(&same), 1);
+    assert_eq!(same.candidate().unwrap().addr, "8.8.8.8:7841");
+
+    let old = listed_as("192.168.3.77:7841");
+    let mut moved = mapping_on(FakeRouter::never_renewing([old.clone()]), now);
+    refresh_at(&mut moved, now).await;
+    assert_eq!(deletes(&moved), 0);
+    assert!(scripted_router(&moved)
+        .listed
+        .lock()
+        .unwrap()
+        .contains(&old));
+    assert_eq!(moved.candidate().unwrap().addr, "8.8.8.8:61214");
+}
+
+/// A router that takes only permanent entries keeps the usual rhythm: no
+/// day-long lease, and a delete and add every 30 minutes.
+#[tokio::test(start_paused = true)]
+async fn a_permanent_only_router_keeps_its_half_hour_rhythm() {
+    let now = Instant::now();
+    let permanent = || Err(PreferredPortRefusal::PermanentLeaseOnly("725".into()));
+    let conflict = || Err(PreferredPortRefusal::Conflict("718".into()));
+    let router = FakeRouter::listing([]);
+    *router.add_results.lock().unwrap() = VecDeque::from([
+        permanent(),
+        Ok(()),
+        permanent(),
+        conflict(),
+        Ok(()),
+        permanent(),
+        conflict(),
+        Ok(()),
+    ]);
+    router.entry_at.lock().unwrap().insert(7841, own_entry());
+    let mut mapping = mapping_on(router, now);
+    refresh_at(&mut mapping, now).await;
+    refresh_at(&mut mapping, now + minutes(30)).await;
+    let router = scripted_router(&mapping);
+    router.entry_at.lock().unwrap().insert(7841, own_entry());
+    refresh_at(&mut mapping, now + minutes(60)).await;
+    assert_eq!(leases(&mapping), [HOUR, 0, HOUR, 0, 0, HOUR, 0, 0]);
+    assert_eq!(deletes(&mapping), 2);
+}
