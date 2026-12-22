@@ -39,6 +39,7 @@ mod r2_structural_guards;
 mod reference_leaf;
 mod registration_exit;
 mod remote_pairing;
+mod restart_catalog;
 mod rig_ports;
 mod rig_profile_guard;
 mod room2_exposure_preflight;

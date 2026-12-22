@@ -746,6 +746,7 @@ pub(super) struct SentCatalog {
     authority_generation: u64,
     projection: [u8; 32],
     suppressed: bool,
+    offer: SentOffer,
 }
 
 pub(super) fn peer_bind_identity(
@@ -1977,7 +1978,7 @@ impl PeerSession {
             })
             .cloned()
             .collect();
-        let declared = authority.declaration_entries(local).filter(|entry| {
+        let declared = authority.declaration_entries().filter(|entry| {
             !matches!(entry, ExposeEntry::Operation { module, operation } if crate::remote_pairing_batch::offer_operation(module, CallSurfaceKind::Management, operation))
         });
         let mut org_grant = authority.org_grant_exposure.as_deref().map(<[_]>::to_vec);
@@ -2126,18 +2127,12 @@ impl PeerSession {
             full_body
         };
         use sha2::{Digest, Sha256};
-        let projection = Sha256::digest(&body).into();
-        let sent = SentCatalog {
-            key: catalog_key,
-            authority_generation: authority.authority_generation,
-            projection,
-            suppressed,
-        };
+        let projection: [u8; 32] = Sha256::digest(&body).into();
         // A projected module can change without altering this peer's exposed
         // subset. Remember the new input key without minting a wire generation.
         // An independent roster or trust change still publishes its snapshot.
-        if last_sent_catalog.as_ref().is_some_and(|last| {
-            last.authority_generation == sent.authority_generation
+        if let Some(last) = last_sent_catalog.as_mut().filter(|last| {
+            last.authority_generation == authority.authority_generation
                 && last.projection == projection
                 && last.suppressed == suppressed
         }) {
@@ -2148,7 +2143,7 @@ impl PeerSession {
             {
                 return true;
             }
-            *last_sent_catalog = Some(sent);
+            last.key = catalog_key;
             return false;
         }
         let store = Arc::clone(&self.shared.store);
@@ -2188,7 +2183,29 @@ impl PeerSession {
             })
             .await
         {
-            *last_sent_catalog = Some(sent);
+            let offer = if suppressed {
+                SentOffer::default()
+            } else {
+                SentOffer::of(&body_value)
+            };
+            let peer = self.peer();
+            tracing::info!(target: "runtime",
+                "catalog to {} ({}): {}",
+                fed_core::pairing::display_safe(&peer.name),
+                &peer.public_key.fingerprint()[..8],
+                offer.describe(
+                    generation,
+                    suppressed,
+                    last_sent_catalog.as_ref().map(|last| &last.offer),
+                ),
+            );
+            *last_sent_catalog = Some(SentCatalog {
+                key: catalog_key,
+                authority_generation: authority.authority_generation,
+                projection,
+                suppressed,
+                offer,
+            });
         }
         self.sent_catalog_key(&self.link.admission.offer_snapshot(), revision)
             .await

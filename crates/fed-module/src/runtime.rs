@@ -2455,6 +2455,10 @@ pub(crate) mod tests {
         include!("runtime/catalog_drop_tests.rs");
     }
 
+    mod catalog_restart_tests {
+        include!("runtime/catalog_restart_tests.rs");
+    }
+
     mod session_assertion_tests {
         include!("runtime/session_assertion_tests.rs");
     }
@@ -2622,9 +2626,11 @@ use reexport::*;
 
 mod rendezvous;
 mod roster_upkeep;
+mod sent_offer;
 pub use rendezvous::build_runtimes_with_control;
 pub(crate) use rendezvous::capture_relay_attempt_receipt;
 use rendezvous::*;
+use sent_offer::SentOffer;
 
 mod grant_publication;
 pub(crate) use grant_publication::{GrantPublication, GrantPublisher};
@@ -2706,6 +2712,7 @@ source_files!(
         "runtime/remote_pair/batch_ceremony.rs",
         "runtime/rendezvous.rs",
         "runtime/roster_upkeep.rs",
+        "runtime/sent_offer.rs",
         "runtime/session_preparation.rs",
         "runtime/share_serving.rs",
         "runtime/subscriptions.rs",
@@ -2731,6 +2738,7 @@ source_files!(
         "runtime/call_receipt_deadline_tests.rs",
         "runtime/catalog_device_class_tests.rs",
         "runtime/catalog_drop_tests.rs",
+        "runtime/catalog_restart_tests.rs",
         "runtime/catalog_send_cap_tests.rs",
         "runtime/device_removed_tests.rs",
         "runtime/dial_planning_churn_tests.rs",
