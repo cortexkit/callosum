@@ -49,6 +49,14 @@ pub(crate) struct PresenceCandidate {
     pub(crate) review_cap: Option<u64>,
 }
 
+/// What one presence answer, status query or watch is checked against, read in
+/// one snapshot so its parts cannot describe two different pairings or keys.
+pub(crate) struct PresenceDevice {
+    pub(crate) key: Option<ApprovalKey>,
+    /// Set when the store's records let this device join a shared request.
+    pub(crate) candidate: Option<PresenceCandidate>,
+}
+
 pub(super) fn local_approval_key_identity(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<Option<ApprovalKeyIdentity>> {
@@ -224,6 +232,52 @@ pub(super) fn read_key_identity(
             fleet_since_ms,
         },
     }))
+}
+
+fn presence_candidates_conn(
+    conn: &rusqlite::Connection,
+    incarnation: &str,
+    peer_hex: Option<&str>,
+) -> rusqlite::Result<Vec<PresenceCandidate>> {
+    let mut query = conn.prepare_cached(
+        "SELECT r.peer_pubkey_hex, r.ceremony_counter, k.public_key,
+                r.device_class = 'phone', COALESCE(m.any_device, 0), m.review_cap
+         FROM roster r JOIN consent_keys k
+           ON k.peer_pubkey_hex = r.peer_pubkey_hex
+          AND k.pairing_id = (?1 || ':' || r.ceremony_counter)
+         LEFT JOIN presence_opt_ins m ON m.peer_pubkey_hex = k.peer_pubkey_hex
+           AND m.pairing_id = k.pairing_id
+         WHERE (?2 IS NULL OR r.peer_pubkey_hex = ?2)
+           AND ((r.device_class = 'phone' AND r.build_class = 'production')
+             OR (r.device_class = 'app' AND k.source = 'vouched'))",
+    )?;
+    let mut rows = query.query(rusqlite::params![incarnation, peer_hex])?;
+    let mut candidates = Vec::new();
+    while let Some(row) = rows.next()? {
+        let hex: String = row.get(0)?;
+        let counter = nonnegative_i64(row.get(1)?, "ceremony_counter")?;
+        if eligible_pairing_counter(conn, &hex, |class| {
+            matches!(class, DeviceClass::Phone | DeviceClass::App)
+        })? != Some(counter)
+        {
+            continue;
+        }
+        let peer = PublicKey::from_hex(&hex).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let key_bytes: Vec<u8> = row.get(2)?;
+        let key = ApprovalKey::parse(&key_bytes).ok_or(rusqlite::Error::InvalidQuery)?;
+        candidates.push(PresenceCandidate {
+            peer,
+            pairing_id: pairing_id(incarnation, counter),
+            key_fingerprint: fingerprint(key.as_bytes()),
+            phone: row.get(3)?,
+            opted_in: row.get(4)?,
+            review_cap: row
+                .get::<_, Option<i64>>(5)?
+                .map(|cap| nonnegative_i64(cap, "review_cap"))
+                .transpose()?,
+        });
+    }
+    Ok(candidates)
 }
 
 pub(super) fn decode_key(stored: Option<Vec<u8>>) -> Result<Option<ApprovalKey>, StoreError> {
@@ -763,6 +817,7 @@ impl FedStore {
 
     /// Status for the session's pairing, or `None` if the pairing moved or
     /// is no longer an eligible phone or app. Read both parts in the same snapshot.
+    #[cfg(test)]
     pub(crate) fn consent_key_status(
         &self,
         peer: PublicKey,
@@ -884,45 +939,33 @@ impl FedStore {
         let hex = peer.map(|peer| peer.to_hex());
         self.store.with_conn(|conn| {
             let snapshot = conn.unchecked_transaction()?;
-            let mut query = snapshot.prepare_cached(
-                "SELECT r.peer_pubkey_hex, r.ceremony_counter, k.public_key,
-                        r.device_class = 'phone', COALESCE(m.any_device, 0), m.review_cap
-                 FROM roster r JOIN consent_keys k
-                   ON k.peer_pubkey_hex = r.peer_pubkey_hex
-                  AND k.pairing_id = (?1 || ':' || r.ceremony_counter)
-                 LEFT JOIN presence_opt_ins m ON m.peer_pubkey_hex = k.peer_pubkey_hex
-                   AND m.pairing_id = k.pairing_id
-                 WHERE (?2 IS NULL OR r.peer_pubkey_hex = ?2)
-                   AND ((r.device_class = 'phone' AND r.build_class = 'production')
-                     OR (r.device_class = 'app' AND k.source = 'vouched'))",
-            )?;
-            let mut rows = query.query(rusqlite::params![self.incarnation(), hex])?;
-            let mut candidates = Vec::new();
-            while let Some(row) = rows.next()? {
-                let hex: String = row.get(0)?;
-                let counter = nonnegative_i64(row.get(1)?, "ceremony_counter")?;
-                if eligible_pairing_counter(&snapshot, &hex, |class| {
-                    matches!(class, DeviceClass::Phone | DeviceClass::App)
-                })? != Some(counter)
-                {
-                    continue;
-                }
-                let peer = PublicKey::from_hex(&hex).map_err(|_| rusqlite::Error::InvalidQuery)?;
-                let key_bytes: Vec<u8> = row.get(2)?;
-                let key = ApprovalKey::parse(&key_bytes).ok_or(rusqlite::Error::InvalidQuery)?;
-                candidates.push(PresenceCandidate {
-                    peer,
-                    pairing_id: pairing_id(self.incarnation(), counter),
-                    key_fingerprint: fingerprint(key.as_bytes()),
-                    phone: row.get(3)?,
-                    opted_in: row.get(4)?,
-                    review_cap: row
-                        .get::<_, Option<i64>>(5)?
-                        .map(|cap| nonnegative_i64(cap, "review_cap"))
-                        .transpose()?,
-                });
+            presence_candidates_conn(&snapshot, self.incarnation(), hex.as_deref())
+        })
+    }
+
+    /// The key and shared-request record of the pairing that admitted a
+    /// session, or `None` once that pairing is no longer current.
+    pub(crate) fn presence_device(
+        &self,
+        peer: PublicKey,
+        expected_counter: u64,
+    ) -> Result<Option<PresenceDevice>, StoreError> {
+        let hex = peer.to_hex();
+        let pairing = pairing_id(self.incarnation(), expected_counter);
+        self.store.with_conn(|conn| {
+            let snapshot = conn.unchecked_transaction()?;
+            if eligible_pairing_counter(&snapshot, &hex, |class| {
+                matches!(class, DeviceClass::Phone | DeviceClass::App)
+            })? != Some(expected_counter)
+            {
+                return Ok(None);
             }
-            Ok(candidates)
+            let key = read_key(&snapshot, &hex, &pairing)?
+                .map(|bytes| ApprovalKey::parse(&bytes).ok_or(rusqlite::Error::InvalidQuery))
+                .transpose()?;
+            let candidate =
+                presence_candidates_conn(&snapshot, self.incarnation(), Some(&hex))?.pop();
+            Ok(Some(PresenceDevice { key, candidate }))
         })
     }
 

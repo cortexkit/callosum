@@ -22,13 +22,14 @@ use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use crate::approval_public_key::{fingerprint, ApprovalKey, RSA_SIGNATURE_LEN};
+use crate::approval_public_key::{ApprovalKey, RSA_SIGNATURE_LEN};
 use crate::config_consent::{reply_result, StoreDirectory};
-use crate::consent_statement::{CurrentPhone, PhoneDirectory};
+use crate::consent_statement::CurrentPhone;
 use crate::forwarder::DispatchOutcome;
 use crate::lock_poison::lock_or_refuse;
 use crate::presence_statement::{self, Answer, Binding, Check, Purpose, ReviewScope};
-use crate::store::{pairing_id, AuditEvent, FedStore, PresenceCandidate};
+use crate::roster::DeviceClass;
+use crate::store::{pairing_id, AuditEvent, FedStore, PresenceCandidate, PresenceDevice};
 use crate::subc::LocalManagementCall;
 use crate::subscription::{ModuleWatch, ModuleWatchEnd, FED_TARGET_UNAVAILABLE};
 
@@ -93,6 +94,14 @@ pub(crate) fn add_to_snapshot(snapshot: &mut Value, version: &str, supports_watc
         operations.push(json!({"name": WATCH, "kind": "query", "delivery": "watch"}));
     }
     crate::consent_key::add_management_operations(snapshot, version, operations);
+}
+
+/// Log why a read failed and name the failure to the daemon. A device or
+/// computer must never be told "no such request" or "no key" because of it:
+/// those answers are final, and the same read can succeed a moment later.
+fn read_failed(read: &str, error: impl std::fmt::Display) -> &'static str {
+    tracing::warn!(target: "presence", "{read} failed: {error}");
+    "internal"
 }
 
 fn unavailable(reason: &str) -> PresenceReply {
@@ -1155,54 +1164,66 @@ impl PresenceRegistry {
         Some(alert)
     }
 
-    fn current_device(&self, fingerprint: &str) -> Option<CurrentPhone> {
-        self.directory
-            .current_phone(fingerprint)
-            .filter(|phone| (self.release_proven)(phone.peer))
-            .or_else(|| self.directory.current_app(fingerprint))
-    }
-
-    fn has_key(&self, owner: &CurrentPhone) -> bool {
-        self.directory
-            .approval_key(owner.peer, &owner.pairing_id)
-            .is_some()
+    /// The device a request names, or why it cannot be asked.
+    fn find_target(
+        &self,
+        fingerprint: &str,
+    ) -> Result<Result<CurrentPhone, &'static str>, StoreError> {
+        let phone = self
+            .directory
+            .find_device(fingerprint, DeviceClass::Phone)?
+            .filter(|phone| (self.release_proven)(phone.peer));
+        let owner = match phone {
+            Some(phone) => Some(phone),
+            None => self.directory.find_device(fingerprint, DeviceClass::App)?,
+        };
+        let Some(owner) = owner else {
+            return Ok(Err("not_release_proven"));
+        };
+        if self
+            .store
+            .consent_key(owner.peer, &owner.pairing_id)?
+            .is_none()
+        {
+            return Ok(Err("no_key"));
+        }
+        Ok(Ok(owner))
     }
 
     async fn target_device(self: &Arc<Self>, device: &str) -> Result<CurrentPhone, &'static str> {
+        const READ: &str = "presence device lookup";
         let registry = Arc::clone(self);
         let fingerprint = device.to_ascii_lowercase();
-        crate::blocking::run_blocking("presence device lookup", move || {
-            let owner = registry
-                .current_device(&fingerprint)
-                .ok_or("not_release_proven")?;
-            if !registry.has_key(&owner) {
-                return Err("no_key");
-            }
-            Ok(owner)
-        })
-        .await
-        .unwrap_or(Err("not_release_proven"))
+        crate::blocking::run_blocking(READ, move || registry.find_target(&fingerprint))
+            .await
+            .map_err(|error| read_failed(READ, error))?
+            .map_err(|error| read_failed(READ, error))?
     }
 
     async fn any_candidates(&self) -> Result<Vec<PresenceCandidate>, &'static str> {
+        const READ: &str = "presence candidates lookup";
         let store = Arc::clone(&self.store);
-        crate::blocking::run_blocking("presence candidates lookup", move || {
-            store.presence_candidates(None)
-        })
-        .await
-        .map_err(|_| "internal")?
-        .map_err(|_| "internal")
+        crate::blocking::run_blocking(READ, move || store.presence_candidates(None))
+            .await
+            .map_err(|error| read_failed(READ, error))?
+            .map_err(|error| read_failed(READ, error))
     }
 
-    fn current_candidate(&self, owner: &CurrentPhone) -> Option<PresenceCandidate> {
-        self.store
-            .presence_candidates(Some(owner.peer))
-            .ok()?
-            .into_iter()
-            .find(|candidate| {
-                candidate.pairing_id == owner.pairing_id
-                    && (!candidate.phone || (self.release_proven)(owner.peer))
-            })
+    /// What the store holds for the pairing that admitted a session. A phone
+    /// counts as a candidate only while its session proves a release build.
+    fn session_device(
+        &self,
+        peer: PublicKey,
+        counter: u64,
+    ) -> Result<Option<PresenceDevice>, StoreError> {
+        let mut device = self.store.presence_device(peer, counter)?;
+        if let Some(device) = &mut device {
+            device.candidate = device
+                .candidate
+                .take()
+                .filter(|candidate| !candidate.phone || (self.release_proven)(peer));
+        }
+        Ok(device)
     }
 
     fn insert(
@@ -1379,29 +1400,6 @@ impl PresenceRegistry {
         }
     }
 
-    async fn device_session(
-        &self,
-        peer: PublicKey,
-        counter: Option<u64>,
-    ) -> Option<(CurrentPhone, Option<ApprovalKey>)> {
-        let counter = counter?;
-        let store = Arc::clone(&self.store);
-        let pairing = pairing_id(store.incarnation(), counter);
-        let key = crate::blocking::run_blocking("presence pairing status", move || {
-            store.consent_key_status(peer, counter)
-        })
-        .await
-        .ok()?
-        .ok()??;
-        Some((
-            CurrentPhone {
-                peer,
-                pairing_id: pairing,
-            },
-            key,
-        ))
-    }
-
     pub(crate) async fn remove_key(
         self: &Arc<Self>,
         peer: PublicKey,
@@ -1444,35 +1442,42 @@ impl PresenceRegistry {
             if !registry
                 .store
                 .presence_set_opt_in(peer, counter, options.any_device, options.review_cap)
-                .map_err(|_| FED_TARGET_UNAVAILABLE)?
+                .map_err(watch_failed)?
             {
                 return Err("fed_not_exposed");
             }
-            let owner = CurrentPhone {
-                peer,
-                pairing_id: pairing_id(registry.store.incarnation(), counter),
-            };
-            registry.open_watch(owner, options)
+            registry.open_watch(peer, counter, options)
         })
         .await
-        .map_err(|_| FED_TARGET_UNAVAILABLE)?
+        .map_err(watch_failed)?
     }
 
     fn open_watch(
         &self,
-        owner: CurrentPhone,
+        peer: PublicKey,
+        counter: u64,
         options: WatchOptions,
     ) -> Result<Box<dyn ModuleWatch>, &'static str> {
-        let binding = (options.any_device || options.review_cap.is_some())
-            .then(|| self.current_candidate(&owner))
-            .flatten()
-            .map(|candidate| {
-                (
-                    candidate.opted_in,
-                    candidate.review_cap,
-                    DeviceBinding::from(candidate),
-                )
-            });
+        let owner = CurrentPhone {
+            peer,
+            pairing_id: pairing_id(self.store.incarnation(), counter),
+        };
+        let binding = if options.any_device || options.review_cap.is_some() {
+            // Without this record the watch would open and silently leave out
+            // every held request, so the device must open it again instead.
+            self.session_device(peer, counter)
+                .map_err(watch_failed)?
+                .and_then(|device| device.candidate)
+                .map(|candidate| {
+                    (
+                        candidate.opted_in,
+                        candidate.review_cap,
+                        DeviceBinding::from(candidate),
+                    )
+                })
+        } else {
+            None
+        };
         let mut state = lock_or_refuse(&self.state).map_err(|_| FED_TARGET_UNAVAILABLE)?;
         // A reconnect can replay the whole hold set alongside its own
         // device-route requests before the transport starts reading.
@@ -1564,11 +1569,16 @@ impl PresenceRegistry {
     }
 
     fn request_status(&self, peer: PublicKey, counter: u64, reference: &str) -> DispatchOutcome {
-        let owner = CurrentPhone {
-            peer,
-            pairing_id: pairing_id(self.store.incarnation(), counter),
+        let device = match self.session_device(peer, counter) {
+            Ok(device) => device,
+            Err(error) => {
+                return DispatchOutcome::Internal(format!("presence status device lookup: {error}"))
+            }
         };
-        let Some(binding) = self.current_candidate(&owner).map(DeviceBinding::from) else {
+        let Some(binding) = device
+            .and_then(|device| device.candidate)
+            .map(DeviceBinding::from)
+        else {
             return status_response("unknown");
         };
         let Ok(mut state) = lock_or_refuse(&self.state) else {
@@ -1598,18 +1608,31 @@ impl PresenceRegistry {
             return Refusal::Statement(Check::Members).dispatch();
         };
         let params = &call["params"];
-        let Some(id) = params["request_id"].as_str().filter(|id| is_id(id)) else {
-            return Refusal::Unknown.dispatch();
-        };
-        let key_guard = Arc::clone(&self.key_gate).lock_owned().await;
-        let Some((phone, key)) = self.device_session(peer, counter).await else {
+        let (Some(id), Some(counter)) = (
+            params["request_id"].as_str().filter(|id| is_id(id)),
+            counter,
+        ) else {
             return Refusal::Unknown.dispatch();
         };
         let id = id.to_owned();
+        let key_guard = Arc::clone(&self.key_gate).lock_owned().await;
         let registry = Arc::clone(self);
         match crate::blocking::run_blocking("presence answer", move || {
             let _key_guard = key_guard;
-            registry.answer(&phone, key.as_ref(), &id, &call["params"])
+            // Read the store before locking the presence state: other
+            // confirmations must not wait on this answer's read. The gate
+            // keeps the key and the opt-in unchanged until the answer settles.
+            let device = registry
+                .session_device(peer, counter)
+                .map_err(|error| {
+                    Refusal::Internal(format!("presence answer device lookup: {error}"))
+                })?
+                .ok_or(Refusal::Unknown)?;
+            let phone = CurrentPhone {
+                peer,
+                pairing_id: pairing_id(registry.store.incarnation(), counter),
+            };
+            registry.answer(&phone, &device, &id, &call["params"])
         })
         .await
         {
@@ -1625,11 +1648,13 @@ impl PresenceRegistry {
     fn answer(
         &self,
         phone: &CurrentPhone,
-        key: Option<&ApprovalKey>,
+        device: &PresenceDevice,
         id: &str,
         params: &Value,
     ) -> Result<(), Refusal> {
-        let mut state = lock_or_refuse(&self.state).map_err(|_| Refusal::Internal)?;
+        let key = device.key.as_ref();
+        let mut state = lock_or_refuse(&self.state)
+            .map_err(|_| Refusal::Internal("presence state lock is poisoned".into()))?;
         state.prune_ended();
         if let Some(end) = state.pending.get(id).and_then(|pending| {
             matches!(pending.request.purpose(), Purpose::Review(_))
@@ -1643,22 +1668,21 @@ impl PresenceRegistry {
             .get(id)
             .filter(|pending| match &pending.recipients {
                 Recipients::Device(owner) => owner == phone,
-                Recipients::AnyDevice(devices) => key.is_some_and(|key| {
+                Recipients::AnyDevice(devices) => {
                     let is_review = matches!(pending.request.purpose(), Purpose::Review(_));
                     (if is_review {
                         state.review_seen(phone, id)
                     } else {
                         state.watched(phone, Purpose::AnyDevice)
-                    }) && self.current_candidate(phone).is_some_and(|candidate| {
+                    }) && device.candidate.as_ref().is_some_and(|candidate| {
                         (is_review || candidate.opted_in)
-                            && fingerprint(key.as_bytes()) == candidate.key_fingerprint
                             && devices.iter().any(|d| {
                                 d.active
                                     && d.binding.owner == *phone
                                     && d.binding.key_fingerprint == candidate.key_fingerprint
                             })
                     })
-                }),
+                }
             })
         else {
             return state
@@ -1693,6 +1717,11 @@ impl PresenceRegistry {
         state.finish(id, End::Answered(answer), Some(phone.clone()));
         Ok(())
     }
+}
+
+fn watch_failed(error: impl std::fmt::Display) -> &'static str {
+    read_failed("presence watch", error);
+    FED_TARGET_UNAVAILABLE
 }
 
 fn terminal_reason(end: End) -> &'static str {
@@ -1755,7 +1784,8 @@ enum Refusal {
     Expired,
     AlreadyAnswered,
     Statement(Check),
-    Internal,
+    /// The answer could not be checked. The device may send it again.
+    Internal(String),
 }
 
 impl From<Check> for Refusal {
@@ -1792,7 +1822,7 @@ impl Refusal {
                 message: "invalid presence statement".into(),
                 detail: json!({"reason": check.name()}),
             },
-            Self::Internal => DispatchOutcome::Internal("presence state lock is poisoned".into()),
+            Self::Internal(cause) => DispatchOutcome::Internal(cause),
         }
     }
 }

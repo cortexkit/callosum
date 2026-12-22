@@ -3056,3 +3056,141 @@ async fn presence_vectors_production_matches_published_samples() {
         assert_eq!(std::fs::read(path).unwrap(), bytes.as_bytes());
     }
 }
+
+/// Make every read of the approval keys fail while this is held.
+struct BrokenKeyReads<'a>(&'a Fixture);
+
+impl<'a> BrokenKeyReads<'a> {
+    fn new(f: &'a Fixture) -> Self {
+        Self::rename(f, "consent_keys", "consent_keys_away");
+        Self(f)
+    }
+
+    fn rename(f: &Fixture, from: &str, to: &str) {
+        rusqlite::Connection::open(f.root.join("store.db"))
+            .unwrap()
+            .execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .unwrap();
+    }
+}
+
+impl Drop for BrokenKeyReads<'_> {
+    fn drop(&mut self) {
+        Self::rename(self.0, "consent_keys_away", "consent_keys");
+    }
+}
+
+fn answer_body(params: &Value) -> Vec<u8> {
+    serde_json::to_vec(&json!({"method": ANSWER, "params": params})).unwrap()
+}
+
+#[tokio::test]
+async fn presence_failed_store_read_is_never_a_final_answer() {
+    let g = AnyFixture::new();
+    let registry = &g.f.registry;
+    let mut watch = g.watch(g.f.phone, true).await;
+    let mut task = g.start(101, CancellationToken::new());
+    let shown = any_notice(&mut task, &mut *watch).await;
+    let approval = signed(&shown, Answer::Approve, &g.f.key);
+
+    let broken = BrokenKeyReads::new(&g.f);
+    let answered = registry
+        .serve_answer(g.f.phone, Some(1), &answer_body(&approval))
+        .await;
+    assert!(
+        matches!(answered, DispatchOutcome::Internal(_)),
+        "{answered:?}"
+    );
+    let status = registry
+        .serve_request_status(
+            g.f.phone,
+            Some(1),
+            &serde_json::to_vec(&status_call(&shown["request_ref"])).unwrap(),
+        )
+        .await;
+    assert!(matches!(status, DispatchOutcome::Internal(_)), "{status:?}");
+    let reopened = registry
+        .watch_opts(g.f.phone, Some(1), any_options(true))
+        .await;
+    assert_eq!(reopened.err(), Some(FED_TARGET_UNAVAILABLE));
+    assert_eq!(
+        registry
+            .request(g.f.req(102), CancellationToken::new())
+            .await,
+        unavailable("internal")
+    );
+    drop(broken);
+
+    assert_eq!(g.f.answer(approval).await, json!({}));
+    assert_any_reply(any_reply(task).await, PresenceOutcome::Verified, g.f.phone);
+}
+
+/// Hold the store's only connection until this is dropped.
+struct StoreStall {
+    release: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StoreStall {
+    fn new(store: &Arc<FedStore>) -> Self {
+        let (entered, holding) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let store = Arc::clone(store);
+        let thread = std::thread::spawn(move || {
+            // The removal asks this inside its transaction, and an answer of
+            // "no longer live" leaves the store unchanged.
+            let removed = store.local_approval_key_remove(|| {
+                entered.send(()).unwrap();
+                let _ = released.recv();
+                false
+            });
+            assert_eq!(removed.unwrap(), None);
+        });
+        holding.recv().unwrap();
+        Self {
+            release: Some(release),
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for StoreStall {
+    fn drop(&mut self) {
+        drop(self.release.take());
+        let _ = self.thread.take().unwrap().join();
+    }
+}
+
+#[tokio::test]
+async fn presence_store_stall_during_an_answer_leaves_the_state_free() {
+    let g = AnyFixture::new();
+    let mut watch = g.watch(g.f.phone, true).await;
+    let mut task = g.start(103, CancellationToken::new());
+    let shown = any_notice(&mut task, &mut *watch).await;
+    let body = answer_body(&signed(&shown, Answer::Approve, &g.f.key));
+
+    let stall = StoreStall::new(&g.f.registry.store);
+    let (registry, phone) = (Arc::clone(&g.f.registry), g.f.phone);
+    let answer = tokio::spawn(async move { registry.serve_answer(phone, Some(1), &body).await });
+    tokio::time::timeout(WAIT, async {
+        while g.f.registry.key_gate.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the answer never started");
+    for _ in 0..50 {
+        assert!(
+            g.f.registry.state.try_lock().is_ok(),
+            "an answer waiting for the store holds the presence state"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(!answer.is_finished());
+    drop(stall);
+    assert!(matches!(
+        tokio::time::timeout(WAIT, answer).await.unwrap().unwrap(),
+        DispatchOutcome::Response { .. }
+    ));
+    assert_any_reply(any_reply(task).await, PresenceOutcome::Verified, g.f.phone);
+}

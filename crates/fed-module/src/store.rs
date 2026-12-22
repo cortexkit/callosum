@@ -80,7 +80,7 @@ mod hub;
 mod consent_key;
 pub(crate) use consent_key::{
     pairing_id, ApprovalKeyFleet, ApprovalKeyIdentity, ConsentKeyRegistration, LocalApprovalKey,
-    PresenceCandidate,
+    PresenceCandidate, PresenceDevice,
 };
 
 #[path = "store/enrollment.rs"]

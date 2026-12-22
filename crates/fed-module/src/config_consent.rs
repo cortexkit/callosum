@@ -32,6 +32,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use cortexkit_store::StoreError;
 use fed_core::identity::PublicKey;
 use serde_json::{json, Map, Value};
 use subc_protocol::consent::{ConsentDecision, ConsentRequest, ConsentResponse, CONSENT_V1};
@@ -1024,62 +1025,77 @@ impl StoreDirectory {
         Self { store }
     }
 
-    fn current_pairing(&self, peer: PublicKey, class: DeviceClass) -> Option<String> {
-        let state = match self.store.paired_device_snapshot(peer) {
-            Ok(state) => state?,
-            Err(error) => {
-                tracing::warn!(target: "consent", "pairing read failed: {error}");
-                return None;
-            }
-        };
-        (state.entry.effective_verified()
-            && !state.tombstoned
-            && state.entry.device_class == Some(class))
-        .then(|| crate::store::pairing_id(self.store.incarnation(), state.ceremony_counter))
+    fn current_pairing(
+        &self,
+        peer: PublicKey,
+        class: DeviceClass,
+    ) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .store
+            .paired_device_snapshot(peer)?
+            .filter(|state| {
+                state.entry.effective_verified()
+                    && !state.tombstoned
+                    && state.entry.device_class == Some(class)
+            })
+            .map(|state| {
+                crate::store::pairing_id(self.store.incarnation(), state.ceremony_counter)
+            }))
     }
-    fn current_device(&self, device_fingerprint: &str, class: DeviceClass) -> Option<CurrentPhone> {
-        let entries = match self.store.roster_entries() {
-            Ok(entries) => entries,
-            Err(error) => {
-                tracing::warn!(target: "consent", "roster read failed: {error}");
-                return None;
-            }
-        };
-        let peer = entries
+
+    /// The current pairing of the device with this fingerprint and class. A
+    /// caller that must tell "no such device" from "could not read" uses this
+    /// rather than the [`PhoneDirectory`] lookups.
+    pub(crate) fn find_device(
+        &self,
+        device_fingerprint: &str,
+        class: DeviceClass,
+    ) -> Result<Option<CurrentPhone>, StoreError> {
+        let Some(peer) = self
+            .store
+            .roster_entries()?
             .into_iter()
             .map(|(peer, _)| peer)
-            .find(|peer| peer.fingerprint() == device_fingerprint)?;
-        let pairing_id = self.current_pairing(peer, class)?;
-        Some(CurrentPhone { peer, pairing_id })
+            .find(|peer| peer.fingerprint() == device_fingerprint)
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .current_pairing(peer, class)?
+            .map(|pairing_id| CurrentPhone { peer, pairing_id }))
     }
+}
+
+/// The settings checks refuse an approval whose device or key cannot be read,
+/// so a failed read is logged here and counts as nothing found.
+fn found_or_logged<T>(what: &str, read: Result<Option<T>, StoreError>) -> Option<T> {
+    read.unwrap_or_else(|error| {
+        tracing::warn!(target: "consent", "{what} read failed: {error}");
+        None
+    })
 }
 
 impl PhoneDirectory for StoreDirectory {
     fn current_phone(&self, device_fingerprint: &str) -> Option<CurrentPhone> {
-        self.current_device(device_fingerprint, DeviceClass::Phone)
+        found_or_logged(
+            "pairing",
+            self.find_device(device_fingerprint, DeviceClass::Phone),
+        )
     }
 
     fn current_app(&self, device_fingerprint: &str) -> Option<CurrentPhone> {
-        self.current_device(device_fingerprint, DeviceClass::App)
+        found_or_logged(
+            "pairing",
+            self.find_device(device_fingerprint, DeviceClass::App),
+        )
     }
 
     fn approval_key(&self, peer: PublicKey, pairing_id: &str) -> Option<ApprovalKey> {
-        match self.store.consent_key(peer, pairing_id) {
-            Ok(key) => key,
-            Err(error) => {
-                tracing::warn!(target: "consent", "consent key read failed: {error}");
-                None
-            }
-        }
+        found_or_logged("consent key", self.store.consent_key(peer, pairing_id))
     }
+
     fn local_approval_key(&self) -> Option<ApprovalKey> {
-        match self.store.local_approval_key() {
-            Ok(row) => row.map(|row| row.key),
-            Err(error) => {
-                tracing::warn!(target: "consent", "local approval key read failed: {error}");
-                None
-            }
-        }
+        found_or_logged("local approval key", self.store.local_approval_key()).map(|row| row.key)
     }
 
     fn any_current_key(&self, local_supported: bool) -> bool {
@@ -1088,10 +1104,12 @@ impl PhoneDirectory for StoreDirectory {
         }
         match self.store.consent_key_owners() {
             Ok(owners) => owners.into_iter().any(|(peer, pairing)| {
-                let is_phone =
-                    self.current_pairing(peer, DeviceClass::Phone).as_deref() == Some(&pairing);
-                let is_app = !is_phone
-                    && self.current_pairing(peer, DeviceClass::App).as_deref() == Some(&pairing);
+                let paired_as = |class| {
+                    found_or_logged("pairing", self.current_pairing(peer, class)).as_deref()
+                        == Some(&pairing)
+                };
+                let is_phone = paired_as(DeviceClass::Phone);
+                let is_app = !is_phone && paired_as(DeviceClass::App);
                 (is_phone || is_app)
                     && self
                         .approval_key(peer, &pairing)

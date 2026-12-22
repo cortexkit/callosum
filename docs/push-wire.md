@@ -2955,14 +2955,17 @@ different decision gets `fed_presence_already_answered`. Each answer is audited
 separately, without recording the statement or signature.
 
 A missing request, or one for another device or pairing, gets
-`fed_presence_unknown`. A recent expired request gets `fed_presence_expired`
+`fed_presence_unknown`. If the computer cannot read its own records to check an
+answer or a status query, it answers `fed_internal` instead: the request may
+still be open, and the same answer can be sent again. A recent expired request gets `fed_presence_expired`
 only on the request's device and current pairing. `fed_presence_bad_statement`
 has `detail.reason`: `members` for the wrong shape or member types, `value`
 for incorrect values, `canonical` for noncanonical JSON, or `signature` when
 the signature cannot be verified. For the request, an approval means `verified`
 and a signed or unsigned decline means `declined`. If it cannot be shown, the
 result is `unavailable` with `not_release_proven`, `no_key`, `not_connected`,
-`bad_request`, or `busy` (eight requests are already pending for the device).
+`bad_request`, `busy` (eight requests are already pending for the device), or
+`internal` (the device's records could not be read).
 Expiry returns `unavailable` with `timed_out`. See `test-vectors/presence-v1/`
 and `test-vectors/desktop-approver-v2.5/` for production-generated examples.
 
