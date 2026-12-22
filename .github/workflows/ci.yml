@@ -83,13 +83,16 @@ jobs:
       # bytes. If that attribute is ever lost, Git converts them to CRLF on
       # checkout and `git diff` hides the conversion, so the listing itself is
       # asserted: any file whose working copy has CRLF fails the job.
+      # Google's recorded certificate chains are the one exception. Google
+      # committed some of them with CRLF, and they stay byte for byte as
+      # published, so there only a conversion at checkout fails.
       - name: Fixture checkout bytes
         run: |
           git --version
           eol=$(git ls-files --eol -- test-vectors crates/fed-core/data crates/fed-module/tests/fixtures 'docs/*.md' '*.rs')
           printf '%s\n' "$eol"
           test -n "$eol" || { echo "git ls-files --eol listed no files"; exit 1; }
-          crlf=$(printf '%s\n' "$eol" | awk '$2 == "w/crlf" || $2 == "w/mixed"')
+          crlf=$(printf '%s\n' "$eol" | awk '($2 == "w/crlf" || $2 == "w/mixed") && !(/test-vectors\/android-key-attestation-v1\/chains\// && substr($1, 3) == substr($2, 3))')
           if [ -n "$crlf" ]; then
             echo "checked-out files carry CRLF line endings:"
             printf '%s\n' "$crlf"
@@ -256,7 +259,7 @@ jobs:
           eol=$(git ls-files --eol -- test-vectors crates/fed-core/data crates/fed-module/tests/fixtures 'docs/*.md' '*.rs')
           printf '%s\n' "$eol"
           test -n "$eol" || { echo "git ls-files --eol listed no files"; exit 1; }
-          crlf=$(printf '%s\n' "$eol" | awk '$2 == "w/crlf" || $2 == "w/mixed"')
+          crlf=$(printf '%s\n' "$eol" | awk '($2 == "w/crlf" || $2 == "w/mixed") && !(/test-vectors\/android-key-attestation-v1\/chains\// && substr($1, 3) == substr($2, 3))')
           if [ -n "$crlf" ]; then
             echo "checked-out files carry CRLF line endings:"
             printf '%s\n' "$crlf"
