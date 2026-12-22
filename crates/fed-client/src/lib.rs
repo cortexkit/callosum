@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod account_deletion;
+pub mod approvals;
 pub mod capabilities;
 pub mod control;
 mod coordinator;

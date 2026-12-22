@@ -116,6 +116,36 @@ fn milliseconds_since_epoch(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH).map_or(0, milliseconds)
 }
 
+/// Unix milliseconds of an HTTP `Date` header (`Tue, 22 Dec 2026 19:44:00 GMT`), or `None`
+/// for any other form. It says what the sender's clock read, so the time left until one of
+/// the sender's own deadlines can be known without trusting this device's clock.
+pub fn http_date_ms(value: &str) -> Option<u64> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mut parts = value.split_once(", ")?.1.split(' ');
+    let mut next = || parts.next();
+    let day = next()?.parse().ok()?;
+    let month = next()?;
+    let month = MONTHS.iter().position(|name| *name == month)?;
+    let year = next()?.parse().ok()?;
+    let mut clock = next()?.splitn(3, ':').map(|part| part.parse().ok());
+    let (hour, minute, second) = (clock.next()??, clock.next()??, clock.next()??);
+    if next() != Some("GMT") || next().is_some() {
+        return None;
+    }
+    der::DateTime::new(
+        year,
+        u8::try_from(month + 1).ok()?,
+        day,
+        hour,
+        minute,
+        second,
+    )
+    .ok()
+    .map(|date| milliseconds(date.unix_duration()))
+}
+
 fn milliseconds(elapsed: Duration) -> u64 {
     u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
 }
@@ -148,6 +178,29 @@ pub fn card_time_utc(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_date_reads_the_one_current_form() {
+        assert_eq!(
+            http_date_ms("Sun, 06 Nov 1994 08:49:37 GMT"),
+            Some(784_111_777_000)
+        );
+        assert_eq!(
+            http_date_ms("Thu, 29 Feb 2024 23:59:59 GMT"),
+            Some(1_709_251_199_000)
+        );
+        for other in [
+            "",
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            "Sun Nov  6 08:49:37 1994",
+            "Sun, 06 Nov 1994 08:49:37 CET",
+            "Sun, 06 Nov 1994 08:49 GMT",
+            "Sun, 31 Feb 2024 08:49:37 GMT",
+            "Sun, 06 Nov 1994 08:49:37 GMT again",
+        ] {
+            assert_eq!(http_date_ms(other), None, "{other}");
+        }
+    }
 
     #[test]
     fn overflow_saturates_instead_of_wrapping() {

@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    account_deletion::ACCOUNT_DELETION_CAPABILITY, capabilities::update_device_capabilities,
-    work::Work,
+    account_deletion::ACCOUNT_DELETION_CAPABILITY, approvals::DEVICE_APPROVAL_CAPABILITY,
+    capabilities::update_device_capabilities, work::Work,
 };
 use fed_core::rdv::lower_pubkey_initiates;
 use fed_core::rdv::message::{CandidateKind, MAX_REGISTRY_CAPABILITIES};
@@ -123,6 +123,16 @@ pub trait ControlHooks: Send + Sync {
     /// also advertises `account-deletion-v1` if it is missing from this device's
     /// signed capability list.
     fn account_deletion_notices(&self) -> bool {
+        false
+    }
+
+    /// Announce `device-approval-v1` for this device, so that the service sends its
+    /// approval, removal and account-merge notices to [`Self::notice`]. Without it they
+    /// reach the person in other ways only.
+    ///
+    /// Return `true` only if `notice` stores all three families: the one capability asks for
+    /// all of them, and a notice without a receipt comes again on every connection.
+    fn device_approval_notices(&self) -> bool {
         false
     }
 
@@ -1269,9 +1279,19 @@ where
                             context.client.shutdown,
                         );
                     }
-                    if context.client.host.account_deletion_notices() {
-                        advertise_account_deletion(&context, capabilities);
-                    }
+                    let host = context.client.host;
+                    let wanted = [
+                        (host.account_deletion_notices(), ACCOUNT_DELETION_CAPABILITY),
+                        (host.device_approval_notices(), DEVICE_APPROVAL_CAPABILITY),
+                    ];
+                    advertise_notices(
+                        &context,
+                        capabilities,
+                        wanted
+                            .into_iter()
+                            .filter(|(on, _)| *on)
+                            .map(|(_, token)| token),
+                    );
                 }
             }
             if is_snapshot {
@@ -1411,23 +1431,32 @@ where
     Ok(())
 }
 
-fn advertise_account_deletion<H: ControlHooks>(
+/// Adds the missing notice capabilities in one request, because each request replaces the
+/// whole list.
+fn advertise_notices<H: ControlHooks>(
     context: &ControlSessionContext<'_, '_, H>,
     mut capabilities: Vec<String>,
+    wanted: impl Iterator<Item = &'static str>,
 ) {
-    // The signed row has already passed registry validation, including sort order.
-    let Err(position) =
-        capabilities.binary_search_by(|token| token.as_str().cmp(ACCOUNT_DELETION_CAPABILITY))
-    else {
-        return;
-    };
-    if capabilities.len() == MAX_REGISTRY_CAPABILITIES {
-        tracing::warn!(target: "rdv-control",
-            "cannot advertise account-deletion-v1: adding the token would exceed the rendezvous capability limit"
-        );
+    let mut added = Vec::new();
+    for token in wanted {
+        // The signed row has already passed registry validation, including sort order.
+        let Err(position) = capabilities.binary_search_by(|known| known.as_str().cmp(token)) else {
+            continue;
+        };
+        if capabilities.len() == MAX_REGISTRY_CAPABILITIES {
+            tracing::warn!(target: "rdv-control",
+                "cannot advertise {token}: adding the token would exceed the rendezvous capability limit"
+            );
+            continue;
+        }
+        capabilities.insert(position, token.to_owned());
+        added.push(token);
+    }
+    if added.is_empty() {
         return;
     }
-    capabilities.insert(position, ACCOUNT_DELETION_CAPABILITY.to_owned());
+    let added = added.join(" and ");
 
     let config = context.client.config.clone();
     let device_token = context.credential.device_token.clone();
@@ -1441,7 +1470,7 @@ fn advertise_account_deletion<H: ControlHooks>(
             result = update_device_capabilities(&config, &device_token, &capabilities) => {
                 if let Err(error) = result {
                     tracing::warn!(target: "rdv-control",
-                        "could not advertise account-deletion-v1: {error}; will retry on the next control connection"
+                        "could not advertise {added}: {error}; will retry on the next control connection"
                     );
                 }
             }

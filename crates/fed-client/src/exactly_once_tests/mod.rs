@@ -36,6 +36,8 @@ use tokio::{
     time::timeout,
 };
 
+#[path = "approvals.rs"]
+mod approvals;
 #[path = "dial/check_now.rs"]
 mod check_now;
 #[path = "dial/ordinary.rs"]

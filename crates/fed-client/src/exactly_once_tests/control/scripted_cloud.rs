@@ -48,6 +48,9 @@ mod check;
 #[path = "account_deletion_capabilities_tests.rs"]
 mod account_deletion_capabilities;
 
+#[path = "device_approval_notices_tests.rs"]
+mod device_approval_notices;
+
 const ACCOUNT: &str = "scripted-account";
 
 impl RegistryStore for MemoryStore {

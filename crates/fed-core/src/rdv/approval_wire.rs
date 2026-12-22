@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::approval_key::P256PublicKey;
 use super::device_approval as bytes;
 use super::{AccountSigningKeyPin, DecimalString, EnrollmentResponse, RawSignedEnvelope};
 
@@ -324,6 +325,98 @@ pub struct RemovalChallenge {
     pub transcript: String,
 }
 
+/// The nine members from which a phone rebuilds both lines of its approval-key registration.
+/// The service sends no transcript here, so there is nothing of its own to sign by mistake.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistrationChallenge {
+    pub account: String,
+    pub lifecycle_generation: String,
+    pub challenge_id: String,
+    pub nonce: String,
+    pub expires_at_ms: String,
+    pub device_id: String,
+    pub approval_generation: String,
+    pub phone_key_id: String,
+    pub p256_pubkey_hex: String,
+}
+
+/// A phone's registered approval key: the service's reply to a registration, and what the
+/// phone keeps to answer cards. The key counts for this account, device and approval
+/// generation only; a phone that is enrolled again registers a key again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PhoneRegistration {
+    pub account: String,
+    pub lifecycle_generation: String,
+    pub device_id: String,
+    pub approval_generation: String,
+    pub phone_key_id: String,
+    pub p256_pubkey_hex: String,
+}
+
+/// The two lines a phone signs to register its approval key.
+pub struct RegistrationTranscripts {
+    /// Signed by the phone's Ed25519 device key.
+    pub device: bytes::Transcript,
+    /// Signed by the P-256 approval key.
+    pub approval_key: bytes::Transcript,
+}
+
+impl RegistrationChallenge {
+    /// Checks that the challenge names this account, this device and this new key, and builds
+    /// both lines.
+    pub fn build(
+        &self,
+        account: &str,
+        device_id: &str,
+        key: &P256PublicKey,
+    ) -> Result<RegistrationTranscripts, String> {
+        require(
+            self.account == account
+                && self.device_id == device_id
+                && self.p256_pubkey_hex == key.to_hex(),
+        )?;
+        let registration = bytes::PhoneKeyRegistration {
+            account: parse(&self.account)?,
+            lifecycle_generation: parse(&self.lifecycle_generation)?,
+            device: parse(&self.device_id)?,
+            approval_generation: parse(&self.approval_generation)?,
+            phone_key_id: parse(&self.phone_key_id)?,
+            key: key.clone(),
+            challenge: challenge(&self.challenge_id, &self.nonce, &self.expires_at_ms)?,
+        };
+        Ok(RegistrationTranscripts {
+            device: registration.build(bytes::PhoneKeyProof::Device),
+            approval_key: registration.build(bytes::PhoneKeyProof::ApprovalKey),
+        })
+    }
+
+    /// What the service must answer once it has registered the key of this challenge.
+    pub fn registration(&self) -> PhoneRegistration {
+        PhoneRegistration {
+            account: self.account.clone(),
+            lifecycle_generation: self.lifecycle_generation.clone(),
+            device_id: self.device_id.clone(),
+            approval_generation: self.approval_generation.clone(),
+            phone_key_id: self.phone_key_id.clone(),
+            p256_pubkey_hex: self.p256_pubkey_hex.clone(),
+        }
+    }
+}
+
+impl PhoneRegistration {
+    /// Checks every member and returns the key that must have made the phone's signatures.
+    pub fn validate(&self) -> Result<P256PublicKey, String> {
+        parse::<bytes::Ulid>(&self.account)?;
+        parse::<bytes::Decimal>(&self.lifecycle_generation)?;
+        parse::<bytes::X25519PublicKey>(&self.device_id)?;
+        parse::<bytes::PositiveDecimal>(&self.approval_generation)?;
+        parse::<bytes::Ulid>(&self.phone_key_id)?;
+        parse(&self.p256_pubkey_hex)
+    }
+}
+
 /// Recomputes a single-roster target's approval fingerprint and display code from its full
 /// keys. A `pair` target needs its machine key too: use [`target_fingerprint_code`].
 pub fn fingerprint_code(
@@ -563,6 +656,33 @@ impl ActionChallenge {
         action: &str,
         actor: &str,
     ) -> Result<bytes::Transcript, String> {
+        self.build_with_key(view, action, actor, "-")
+    }
+
+    /// The same checks for a phone, whose registered approval key signs. The challenge must
+    /// also name the lifecycle, approval generation and key id of that registration.
+    pub fn build_for_phone(
+        &self,
+        view: &EnrollmentView,
+        action: &str,
+        phone: &PhoneRegistration,
+    ) -> Result<bytes::Transcript, String> {
+        phone.validate()?;
+        require(
+            self.account == phone.account
+                && self.lifecycle_generation == phone.lifecycle_generation
+                && self.approver_generation == phone.approval_generation,
+        )?;
+        self.build_with_key(view, action, &phone.device_id, &phone.phone_key_id)
+    }
+
+    fn build_with_key(
+        &self,
+        view: &EnrollmentView,
+        action: &str,
+        actor: &str,
+        actor_key_id: &str,
+    ) -> Result<bytes::Transcript, String> {
         view.validate()?;
         require(
             self.action == action
@@ -578,7 +698,7 @@ impl ActionChallenge {
                 && self.predecessor == view.predecessor
                 && self.approver_roster == "rendezvous"
                 && self.approver_device_id == actor
-                && self.actor_key_id == "-",
+                && self.actor_key_id == actor_key_id,
         )?;
         let action = match action {
             "approve" => bytes::ApprovalAction::Approve,
@@ -652,6 +772,33 @@ impl RemovalChallenge {
         action: &str,
         actor: &str,
     ) -> Result<bytes::Transcript, String> {
+        self.build_with_key(view, action, actor, "-")
+    }
+
+    /// The same checks for a phone, whose registered approval key signs. The challenge must
+    /// also name the lifecycle, approval generation and key id of that registration.
+    pub fn build_for_phone(
+        &self,
+        view: &RemovalView,
+        action: &str,
+        phone: &PhoneRegistration,
+    ) -> Result<bytes::Transcript, String> {
+        phone.validate()?;
+        require(
+            self.account == phone.account
+                && self.lifecycle_generation == phone.lifecycle_generation
+                && self.actor_approval_generation == phone.approval_generation,
+        )?;
+        self.build_with_key(view, action, &phone.device_id, &phone.phone_key_id)
+    }
+
+    fn build_with_key(
+        &self,
+        view: &RemovalView,
+        action: &str,
+        actor: &str,
+        actor_key_id: &str,
+    ) -> Result<bytes::Transcript, String> {
         view.validate()?;
         require(
             self.action == action
@@ -667,7 +814,7 @@ impl RemovalChallenge {
                 && self.x25519_pubkey_hex == view.x25519_pubkey_hex
                 && self.actor_roster == "rendezvous"
                 && self.actor_device_id == actor
-                && self.actor_key_id == "-",
+                && self.actor_key_id == actor_key_id,
         )?;
         self.transcript_for(action)
     }
