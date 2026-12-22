@@ -3191,10 +3191,11 @@ Connected Devices returns `presence.review_answer` with `request_id`,
 `review_digest`, and `outcome`. A decision has `outcome: "verified"` or
 `"declined"` and the answering fingerprint in `device`. An unavailable
 result carries a reason instead: `bad_request` for an invalid canonical
-review, digest or header; `review_unsupported` for a device-route review
-whose watch did not opt in or whose cap is too small; or `not_connected`
-when there is no reachable watch for that route or no eligible any-scope
-device to hold the request. The existing expiry reason is `timed_out`.
+review, digest or header; `review_unsupported` when an eligible device has an
+open watch but none can show the review, because it did not opt in or its cap
+is too small; or `not_connected` when there is no reachable watch for that
+route or no eligible any-scope device to hold the request. The existing expiry
+reason is `timed_out`.
 Review bytes are held only in memory and neither they, the summary, nor
 the digest are written to logs or audit records. See
 `test-vectors/presence-review-vectors-v1.0/` for production-generated samples.
@@ -3771,3 +3772,4 @@ the test-vector set that publishes them.
 | `push-submit-vectors-v3.3` | Added the fixed `confirmation_waiting` alert with a required expiry; its silent withdrawal can be sent after the deadline. |
 | Reviewed phone operations | Added a built-in declaration for `mcp-stdio-adapter`'s `connectors.list` query and `connectors.watch` watch, available to release-proven phones under the usual per-device switches and declaration checks. |
 | Late confirmation alert | A phone whose connection is lost before it answers a shared confirmation or review gets its one `push.confirmation_waiting` alert when the loss is noticed. Before, a notice handed to a dead connection counted as delivered and the phone got no alert. No new wire vocabulary. |
+| Shared reviews nobody can show | An any-device review that finds a connected device, but none that can show it, is now answered `review_unsupported` instead of `not_connected`, as for a review sent to one device. |

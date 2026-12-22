@@ -1409,7 +1409,21 @@ impl PresenceRegistry {
                         || ((!candidate.phone || (self.release_proven)(candidate.peer))
                             && state.review_watched(&owner, &bytes))
                 }) {
-                    return Err("not_connected");
+                    // Tell the caller when a device is there but can't show
+                    // the review: waiting for a connection would not help.
+                    let connected = candidates.iter().any(|candidate| {
+                        let owner = CurrentPhone {
+                            peer: candidate.peer,
+                            pairing_id: candidate.pairing_id.clone(),
+                        };
+                        (!candidate.phone || (self.release_proven)(candidate.peer))
+                            && state.watched(&owner, Purpose::Device)
+                    });
+                    return Err(if is_review && connected {
+                        "review_unsupported"
+                    } else {
+                        "not_connected"
+                    });
                 }
                 if let Some(end) = pending.due() {
                     return Err(terminal_reason(end));

@@ -752,7 +752,7 @@ async fn presence_review_holds_on_remembered_cap_and_rechecks_live_cap() {
     no_presence_notice(&mut *too_small).await;
 
     let new_hold = start_review(&g, review_request(12, None, Some(4096)), cancel.clone());
-    assert_eq!(join_review(new_hold).await["reason"], "not_connected");
+    assert_eq!(join_review(new_hold).await["reason"], "review_unsupported");
     assert!(!held.is_finished());
 
     let mut fits = review_watch(&g, phone, REVIEW_TEST_CAP).await;
@@ -767,8 +767,13 @@ async fn presence_review_holds_on_remembered_cap_and_rechecks_live_cap() {
     drop(too_small);
     drop(g.watch(phone, false).await);
     assert_eq!(remembered().review_cap, None);
-    let cleared = start_review(&g, review_request(13, None, None), cancel);
+    let cleared = start_review(&g, review_request(13, None, None), cancel.clone());
     assert_eq!(join_review(cleared).await["reason"], "not_connected");
+
+    let mut plain = g.watch(phone, true).await;
+    let unshown = start_review(&g, review_request(14, None, None), cancel);
+    assert_eq!(join_review(unshown).await["reason"], "review_unsupported");
+    no_presence_notice(&mut *plain).await;
 }
 
 #[tokio::test]
