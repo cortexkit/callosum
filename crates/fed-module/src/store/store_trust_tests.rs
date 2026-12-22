@@ -157,6 +157,17 @@ fn spending_figures_trust_restore_applies_legacy_default_and_keeps_off() {
     );
 }
 
+#[test]
+fn backup_join_trust_restore_applies_legacy_default_and_keeps_off() {
+    check_fixed_share_trust_restore(
+        100,
+        "engram",
+        "backup-join",
+        &["engram.join_request", "engram.join_status"],
+        "peer_sharing_backup_join_default_v1",
+    );
+}
+
 fn check_fixed_share_trust_restore(
     legacy_version: u32,
     module: &str,

@@ -1816,6 +1816,14 @@ fn cli_repair_clears_only_that_peers_other_switches_and_enables_automatic_shares
             .sharing_set(key, "other", "files", Some(&approved))
             .unwrap());
     }
+    assert!(fixture
+        .store
+        .sharing_set(peer, "engram", "backup-join", None)
+        .unwrap());
+    assert_eq!(
+        fixture.store.sharing_approvals(peer).unwrap()[&("engram".into(), "backup-join".into())],
+        crate::sharing::Approval::Off
+    );
     let before = fixture.store.roster_ceremony_counter(peer).unwrap();
     fixture.pair(peer, Some(DeviceClass::Computer));
     assert_ne!(fixture.store.roster_ceremony_counter(peer).unwrap(), before);
@@ -1823,13 +1831,20 @@ fn cli_repair_clears_only_that_peers_other_switches_and_enables_automatic_shares
     let approvals = fixture.store.sharing_approvals(peer).unwrap();
     assert_eq!(
         approvals.len(),
-        5,
+        6,
         "other switches must not survive re-pairing"
     );
     assert!(!approvals.contains_key(&("other".into(), "files".into())));
     assert_eq!(
         approvals[&("astrocyte".into(), "spending-figures".into())],
         crate::sharing::Approval::Snapshot(BTreeSet::from(["spend.share.read".into()]))
+    );
+    assert_eq!(
+        approvals[&("engram".into(), "backup-join".into())],
+        crate::sharing::Approval::Snapshot(BTreeSet::from([
+            "engram.join_request".into(),
+            "engram.join_status".into(),
+        ]))
     );
     assert_eq!(
         approvals[&("claustrum".into(), "vault".into())],
@@ -1855,7 +1870,7 @@ fn cli_repair_clears_only_that_peers_other_switches_and_enables_automatic_shares
         ]))
     );
     // The other computer keeps its automatic shares and its own files switch.
-    assert_eq!(fixture.store.sharing_approvals(other).unwrap().len(), 6);
+    assert_eq!(fixture.store.sharing_approvals(other).unwrap().len(), 7);
 }
 
 #[test]

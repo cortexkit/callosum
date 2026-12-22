@@ -62,7 +62,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
         ("callosum.identity_read", "any local caller"),
         (
             "callosum.computers_read",
-            "reserved:cingulate, reserved:cerebellum, reserved:claustrum or direct caller",
+            "reserved:cingulate, reserved:cerebellum, reserved:claustrum, reserved:engram or direct caller",
         ),
         ("callosum.account_read", "any local caller"),
         (

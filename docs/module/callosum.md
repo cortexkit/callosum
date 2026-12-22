@@ -125,9 +125,12 @@ asks.
 If a name matches more than one computer, the command lists the matches with
 their fingerprints. Use the fingerprint instead.
 
-Pairing two computers turns on three built-in sharing switches for that
-computer: `claustrum/vault`, `ckbus/hub` and `entorhinal/hub-move`. Every other
-switch starts off.
+Pairing two computers turns on these built-in sharing switches for that
+computer: `claustrum/vault`, `ckbus/hub`, `entorhinal/hub-move`,
+`prefrontal/alfonso-coordination`, `astrocyte/spending-figures` and
+`engram/backup-join`. A switch only grants access while its module offers it.
+Backup and Restore uses `engram/backup-join` to let the paired computer ask to
+join the backup and check the request status. Every other switch starts off.
 
 ### Pair a phone or desktop app with another of your computers
 

@@ -1134,8 +1134,8 @@ names it.
 ## Local computer names: `callosum.computers_read`
 
 This local-only query accepts the daemon-stamped `reserved:cingulate`,
-`reserved:cerebellum`, `reserved:claustrum` or direct caller. Other callers
-receive `fed_not_authorized`. The request params are `{}`
+`reserved:cerebellum`, `reserved:claustrum`, `reserved:engram` or direct caller.
+Other callers receive `fed_not_authorized`. The request params are `{}`
 or `{"machine_ids":[...]}` with no more than 64 machine id strings. Other shapes
 return `fed_bad_request`.
 
@@ -1151,8 +1151,20 @@ bound at pairing. Tombstoned pairings and computers with no bound id are omitted
 Names are filtered for display and omitted when unknown, never replaced with a
 fingerprint. When `machine_ids` is supplied, the array contains only matching
 paired computers; unknown ids are absent. An empty filter still returns `self`
-and an empty `computers` array. There is no watch. See
-`test-vectors/computers-read-v1.2/` for samples.
+and an empty `computers` array. There is no watch.
+
+Only `reserved:engram` receives two additional members on `computers` rows,
+never on `self`. `verified_by_person` is always present. It is true only for a
+locally verified pairing with a recorded ceremony; a migrated trust bit or an
+organization grant is not evidence that a person paired the computer here.
+`same_account` answers whether the paired key is a live, approved member of the
+signed device list for the currently selected account credential. The local
+roster already determines that the peer is a computer; the list's platform and
+capabilities do not enter the membership check. With a matching list, a key
+that is not a live approved member yields false. If this computer is not
+enrolled, does not have a signed list for the selected credential yet, or cannot
+read the registry, `same_account` is omitted. Other callers' replies are unchanged.
+See `test-vectors/computers-read-v1.3/` for samples.
 
 ## Local enrollment and credential operations
 
@@ -1572,9 +1584,9 @@ whose `expose_profile` names it.
 ### Named sharing switches: `callosum.sharing_set` and `peer-sharing/v1`
 
 Pairing or re-pairing a computer turns on the automatic shares `claustrum/vault`,
-`ckbus/hub`, `entorhinal/hub-move`, `prefrontal/alfonso-coordination` and
-`astrocyte/spending-figures` in the same store transaction as its verified
-roster grant. Pairing already carries the
+`ckbus/hub`, `entorhinal/hub-move`, `prefrontal/alfonso-coordination`,
+`astrocyte/spending-figures` and `engram/backup-join` in the same store
+transaction as its verified roster grant. Pairing already carries the
 operator's approval, so these defaults need no separate confirmation. Phone,
 simulator, desktop-app and unknown-class pairing do not enable them, nor does a
 later class edit. No other sharing switch is enabled by pairing. The operator,
@@ -1671,10 +1683,13 @@ for the caller stamp, relayed bodies, refusals and catalog filtering.
 The fixed automatic set for `astrocyte/spending-figures` is just the read-only
 `spend.share.read`. It lets Spending Tracker Analytics include figures from
 other paired computers.
+The fixed automatic set for `engram/backup-join` is the change
+`engram.join_request` and the read-only `engram.join_status`. They let a paired
+computer ask to join this computer's backup and check its request status.
 The switches appear with their modules' `peer-sharing/v1` labels. An undeclared
-switch is not listed. The `prefrontal/alfonso-coordination` and
-`astrocyte/spending-figures` approvals stay dormant without an error until their
-modules publish the declarations.
+switch is not listed. The `prefrontal/alfonso-coordination`,
+`astrocyte/spending-figures` and `engram/backup-join` approvals stay dormant
+without an error until their modules publish the declarations.
 Operations in the fixed set become effective when declared and stop when removed;
 undeclared operations are neither advertised nor callable through these shares.
 
@@ -1683,8 +1698,9 @@ fixed operation such as `ckbus.hub_status`, without separate review. Other added
 operations are held with `needs_review` until the operator confirms re-approval
 through `callosum.sharing_set`. Such confirmation adds the live operation set to
 the fixed approval. Migration 71 enables `ckbus/hub` once for already-paired
-verified computers; migrations 77, 95 and 98 do the same for `entorhinal/hub-move`,
-`prefrontal/alfonso-coordination` and `astrocyte/spending-figures`, respectively.
+verified computers; migrations 77, 95, 98 and 101 do the same for `entorhinal/hub-move`,
+`prefrontal/alfonso-coordination`, `astrocyte/spending-figures` and
+`engram/backup-join`, respectively.
 Trust imports from before each rollout apply its one-time default. Rollout
 markers and explicit off rows travel with trust exports. An explicit off
 survives upgrades and restarts; re-pairing turns the switch back on.
@@ -2282,7 +2298,7 @@ without `SUBC_MODULE_ID` or a launch nonce: the test process is a direct client.
 These operations require the daemon-stamped `Principal::Direct`; module,
 unverified and absent principals receive `fed_not_authorized`. They are never
 federated (`fed_not_exposed`), even when explicitly exposed. Request and reply
-bytes are pinned in `test-vectors/computer-pairing-ops-v7/`.
+bytes are pinned in `test-vectors/computer-pairing-ops-v8/`.
 
 `callosum.pairing_candidates_read` (query) takes `{}` and replies
 `{"registry":"synced"|"waiting","devices":[{"fingerprint","name","platform","state"}],"automatic_shares":[{"module","share","label","description"?}]}`.
@@ -2710,7 +2726,7 @@ it.
 | --- | --- | --- |
 | `fed.effect_status` | Any local caller (local effect-status consumers; a send-log miss proves non-execution only for change requests, because pure-call effect ids are never logged, fed-wire §8.8) | Never federated |
 | `callosum.identity_read` | Any local caller | Never federated |
-| `callosum.computers_read` | reserved:cingulate, reserved:cerebellum, reserved:claustrum or direct caller | Never federated |
+| `callosum.computers_read` | reserved:cingulate, reserved:cerebellum, reserved:claustrum, reserved:engram or direct caller | Never federated |
 | `callosum.fleet_keybook_read` | nonce-verified `fleet-guard/v1` module | Never federated |
 | `callosum.fleet_keybook_watch` | nonce-verified `fleet-guard/v1` module | Never federated |
 | `callosum.fleet_result_report` | nonce-verified `fleet-guard/v1` module; issuer only | Never federated |
@@ -3773,3 +3789,4 @@ the test-vector set that publishes them.
 | Reviewed phone operations | Added a built-in declaration for `mcp-stdio-adapter`'s `connectors.list` query and `connectors.watch` watch, available to release-proven phones under the usual per-device switches and declaration checks. |
 | Late confirmation alert | A phone whose connection is lost before it answers a shared confirmation or review gets its one `push.confirmation_waiting` alert when the loss is noticed. Before, a notice handed to a dead connection counted as delivered and the phone got no alert. No new wire vocabulary. |
 | Shared reviews nobody can show | An any-device review that finds a connected device, but none that can show it, is now answered `review_unsupported` instead of `not_connected`, as for a review sent to one device. |
+| `computers-read-v1.3`, `computer-pairing-ops-v8` | Added Engram-only pairing and account facts to `callosum.computers_read` and the computer-only automatic `engram/backup-join` share. Existing computer lookup callers keep the same replies. |

@@ -114,6 +114,13 @@ A message 1 that is not a plain pinned IK handshake is tried against the open QR
 | Window lifetime (`QR_WINDOW_MS`) | 5 min | `crates/fed-module/src/store/pairing.rs` `QR_WINDOW_MS` | From opening; single use. | The window expires; message 1s are tried with the dummy PSK. |
 | Pending confirmation (`QR_PENDING_MS`) | 120 s from the claim | `crates/fed-module/src/store/pairing.rs` `QR_PENDING_MS`; `crates/fed-module/src/qr_pairing.rs` `accept`, `quarantine` | How long the claimed session waits for the operator to type the confirmation words. | Unless the operator granted or declined in time, the session ends with `bye {code:"fed_pairing_expired"}` (`PairingResult::Expired`). |
 
+## Local paired-computer lookup
+
+`callosum.computers_read` accepts up to 64 machine ids per filter
+(`MAX_MACHINE_IDS` in `crates/fed-module/src/computers_read.rs`). It is local-only:
+direct callers, Cingulate, Cerebellum, Claustrum and Engram may call it. For
+Engram the roster and its extra membership facts share one store snapshot.
+
 ## Calls to local modules through the SDK
 
 | Name | Value | Definition | Bounds | On limit |

@@ -367,6 +367,14 @@ pub(super) fn live_device(
     if !bound(conn)? {
         return Ok(None);
     }
+    live_device_on_bound_list(conn, peer)
+}
+
+/// Look up a live member after the caller has checked `bound` in this snapshot.
+pub(super) fn live_device_on_bound_list(
+    conn: &rusqlite::Connection,
+    peer: PublicKey,
+) -> rusqlite::Result<Option<Option<String>>> {
     let hex = peer.to_hex();
     if rdv_is_tombstoned_conn(conn, &hex)? {
         return Ok(None);

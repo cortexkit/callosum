@@ -81,6 +81,7 @@ fn automatic_share_class_ceilings_override_declarations_but_not_other_shares() {
         ("astrocyte", "spending-figures"),
         ("claustrum", "vault"),
         ("ckbus", "hub"),
+        ("engram", "backup-join"),
         ("entorhinal", "hub-move"),
         ("prefrontal", "alfonso-coordination"),
     ] {
@@ -89,7 +90,10 @@ fn automatic_share_class_ceilings_override_declarations_but_not_other_shares() {
             label: "Share".into(),
             description: None,
             operations: BTreeSet::new(),
-            peer_classes: BTreeSet::from(["computer".into(), "phone".into(), "sim".into()]),
+            peer_classes: ["computer", "phone", "sim", "app"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
         };
         assert!(share.allows_class(module, "computer"));
         assert!(!share.allows_class(module, "phone"));
