@@ -19,9 +19,7 @@ use std::{
 use async_trait::async_trait;
 use fed_core::{
     identity::{CloudSigner, IdentityProvider, ProviderError, PublicKey},
-    remote_pair::{
-        Attestation, Class, Code, Decision, Hash, RetryAfter, RECEIPT_LIFETIME_S, WINDOW_LIFETIME_S,
-    },
+    remote_pair::{Class, Code, Decision, Hash, RetryAfter, RECEIPT_LIFETIME_S, WINDOW_LIFETIME_S},
 };
 use rand::{rngs::OsRng, TryRngCore};
 use tokio::{
@@ -32,10 +30,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     control::{RelayControlHandle, RelayGrantTicket},
+    proof::AppProof,
     work::Work,
     ClientCoordinator, CoordinatorError, LeafSessionError, StoreError, TargetRelayPairing,
 };
 
+pub(crate) use batch::registry_target;
 pub use batch::{
     BatchAlert, BatchConsentTarget, BatchDecision, BatchEnd, BatchHandle, BatchHooks,
     BatchProgress, BatchTarget, BatchTargetState,
@@ -82,20 +82,14 @@ pub struct PairingDetails {
     pub code: Code,
 }
 
-/// The device's user interaction and optional phone attestation provider.
+/// The device's user interaction. The proof of a genuine phone app comes from
+/// [`ClientCoordinator::with_proof`].
 #[async_trait]
 pub trait PairingHooks: Send + Sync {
     /// Ask the user to compare this code with the one on the genuine confirmer.
     /// Return `Decline` for an error, dismissed prompt or missing consent. The
     /// client may drop the future when the target closes or the attempt ends.
     async fn confirm(&self, details: PairingDetails) -> Decision;
-
-    /// Optionally create a phone proof for the supplied App Attest client-data
-    /// hash. Apps never call this hook or send a proof. [`Attestation::new`]
-    /// checks the wire size; return `None` if proof creation fails.
-    async fn attest(&self, _client_data_hash: Hash) -> Option<Attestation> {
-        None
-    }
 }
 
 /// Why a start could not be installed.
@@ -170,6 +164,9 @@ pub enum PairingFailure {
 pub enum PairingState {
     /// Waiting for the target to open a window and authenticate a carrier.
     Connecting,
+    /// The target answered, and the phone app is making its proof. The code
+    /// follows in 15 s at most.
+    MakingProof,
     /// The local code is ready and the operator has not yet answered.
     AwaitingConfirmation(PairingDetails),
     /// The operator matched the codes and the target's decision is outstanding.
@@ -278,6 +275,7 @@ impl<S: RemotePairingStore> RemotePairing<S> {
             identity,
             relay,
             hooks,
+            proof: engine.proof.clone(),
         });
         Self { engine, context }
     }
@@ -511,6 +509,7 @@ struct Context<S> {
     identity: Arc<dyn IdentityProvider>,
     relay: Option<(RelayControlHandle, Arc<dyn CloudSigner>)>,
     hooks: Arc<dyn PairingHooks>,
+    proof: Option<Arc<dyn AppProof>>,
 }
 
 impl<S: RemotePairingStore> Context<S> {

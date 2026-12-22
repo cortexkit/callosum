@@ -266,6 +266,54 @@ async fn devices_read_shows_release_build_only_for_the_verified_current_session(
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// This computer can't check an Android phone's proof yet. The frame leaves the
+/// session running without the mark, and it was the session's only chance: a
+/// valid App Attest proof after it isn't the first frame any more.
+#[tokio::test]
+async fn an_android_session_proof_leaves_the_session_running_without_the_mark() {
+    let sample = sample();
+    let (root, store, mut manager, prepared, mut wire, _health) =
+        first_clean_activation_fixture().await;
+    let shared = Arc::clone(&manager.runtime.shared);
+    let (_, _, inventory) = build_runtimes_with_control(Arc::clone(&shared));
+    let key = manager.peer().public_key;
+    let entry = roster_entry(2, Some(DeviceClass::Phone));
+    shared.roster.publish(key, entry.clone());
+    manager.link.admission.publish_roster_entry(entry.clone());
+    store.roster_upsert(key, entry).unwrap();
+    assert!(store.roster_set_attestation(key, Some(&sample.key)).unwrap());
+    manager.test_handshake_hash = Some(sample.handshake_hash);
+    let active = manager
+        .activate_prepared_with_recovery(prepared, ActivationRecovery::Background, None)
+        .await
+        .unwrap();
+
+    let android = fed_core::pairing::SessionProof::AndroidKey {
+        signature: vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01],
+    };
+    let app_attest = fed_core::pairing::SessionProof::AppAttest {
+        assertion: sample.assertions[0].clone(),
+    };
+    for proof in [android, app_attest] {
+        let frame = proof.frame().unwrap();
+        wire.noise.send_chunk(&mut wire.stream, &frame).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let release_build = || inventory.devices_read().unwrap()["devices"][0]["release_build"].clone();
+    assert_eq!(release_build(), serde_json::json!(false));
+    assert_eq!(store.roster_attestation(key).unwrap().unwrap().counter, Some(0));
+    assert!(!active.task.is_finished(), "the session goes on");
+
+    active.task.abort();
+    let _ = active.task.await;
+    shared.shutdown.cancel();
+    drop(inventory);
+    drop(manager);
+    drop(shared);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A phone whose assertion verifies after its first catalog snapshot is woken
 /// to send another, and the snapshot's deduplication does not suppress it: the
 /// new one lists the phone consent-key operations.

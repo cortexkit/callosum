@@ -3,6 +3,7 @@
 use super::*;
 use async_trait::async_trait;
 use cortexkit_fed_client::{
+    control::{RegistryStore, RegistryUpdate},
     proof::{
         AppProof, PairingProof, PairingProofOutcome, ProofChallenge, ProofError, SessionProof,
     },
@@ -13,22 +14,49 @@ use cortexkit_fed_client::{
 use fed_core::{
     frame::{CallFrameKind, EffectRef},
     pairing::QrPayload,
+    rdv::{RegistryRow, FED_SERVE_CAPABILITY},
+    remote_pair::Decision,
 };
 use std::sync::Mutex;
 
-/// A phone's store that can only save computers. A pairing needs nothing else.
-#[derive(Default)]
-struct PhoneStore(Mutex<Vec<PublicKey>>);
+/// A phone's store with the account's device list and the paired computers. A
+/// pairing needs nothing else.
+struct PhoneStore {
+    pins: Mutex<Vec<PublicKey>>,
+    devices: Vec<PublicKey>,
+}
 
 type Stored<T> = Result<T, StoreError>;
 
+impl RegistryStore for PhoneStore {
+    fn apply_registry(&self, _: &str, _: PublicKey, _: RegistryUpdate) -> Stored<()> {
+        Err(StoreError::Unsupported)
+    }
+    fn registry_row(&self, account: &str, peer: PublicKey) -> Stored<Option<RegistryRow>> {
+        assert_eq!(account, "account-a");
+        Ok(self.devices.contains(&peer).then(|| RegistryRow {
+            x25519_pubkey_hex: peer.to_hex(),
+            ed25519_pubkey_hex: "00".repeat(32),
+            name: "Example Computer".into(),
+            platform: "linux".into(),
+            capabilities: vec![FED_SERVE_CAPABILITY.into()],
+            candidates: vec![],
+            last_seen_ms: DecimalString::from(1),
+            online: true,
+            reenrolled_after_tombstone: false,
+            enrollment_id: "enrolled".into(),
+            supersession_generation: None,
+        }))
+    }
+}
+
 impl ClientStore for PhoneStore {
     fn pin_peer(&self, peer: PublicKey) -> Stored<()> {
-        self.0.lock().unwrap().push(peer);
+        self.pins.lock().unwrap().push(peer);
         Ok(())
     }
     fn is_pinned(&self, peer: PublicKey) -> Stored<bool> {
-        Ok(self.0.lock().unwrap().contains(&peer))
+        Ok(self.pins.lock().unwrap().contains(&peer))
     }
     fn is_tombstoned(&self, _: PublicKey) -> Stored<bool> {
         Ok(false)
@@ -112,44 +140,56 @@ impl AppProof for AndroidProof {
 }
 
 /// Scan this fixture's code with `secret` and hand the words to `operator`,
-/// which does what the person at the computer does.
+/// which does what the person at the computer does. `answer` is what the person
+/// says when the phone asks whether the computer accepted; without one, the
+/// phone must not ask. Returns the result and the computers paired afterwards.
 async fn scan(
     fixture: &Fixture,
     phone: &Arc<DeviceKeypair>,
     secret: [u8; 32],
+    paired: &[PublicKey],
     proof: Option<Arc<dyn AppProof>>,
+    answer: Option<Decision>,
     operator: impl Fn(&str) + Send + Sync,
 ) -> (QrPairingResult, Vec<PublicKey>, SocketAddr) {
     let (addr, shutdown, task, _) = fixture.listener(TrialLimits::default()).await;
-    let store = Arc::new(PhoneStore::default());
+    let store = Arc::new(PhoneStore {
+        pins: Mutex::new(paired.to_vec()),
+        devices: vec![phone.public(), fixture.local.public()],
+    });
     let request = QrPairing {
         scan: QrPayload {
             computer_key: fixture.local.public(),
             secret,
             expiry_unix: u32::MAX,
-            name: "Example Computer".into(),
+            name: "another name".into(),
             hints: vec![],
         }
         .encode()
         .unwrap(),
         identity: phone.clone(),
         store: store.clone(),
+        account_binding: "account-a".into(),
         addresses: vec![addr.to_string()],
         proof,
     };
     let result = tokio::time::timeout(
         Duration::from_secs(30),
-        pair_by_qr(request, |step| {
-            if let QrPairingProgress::Words(words) = step {
-                operator(&words.join(" "));
-            }
-        }),
+        pair_by_qr(
+            request,
+            |step| {
+                if let QrPairingProgress::Words(words) = step {
+                    operator(&words.join(" "));
+                }
+            },
+            |_| async move { answer.expect("nothing to ask") },
+        ),
     )
     .await
     .expect("the pairing ends");
     shutdown.cancel();
     task.await.unwrap();
-    let pins = store.0.lock().unwrap().clone();
+    let pins = store.pins.lock().unwrap().clone();
     (result, pins, addr)
 }
 
@@ -164,12 +204,20 @@ async fn client_pairs_with_the_words_it_shows_and_saves_the_computer() {
     let fixture = Fixture::new();
     let phone = account_phone(&fixture);
     let id = fixture.open();
-    let (result, pins, addr) = scan(&fixture, &phone, fixture.secret, None, |words| {
-        assert_eq!(
-            qr_cli_confirm(&fixture.path, id, words, now_ms()).unwrap(),
-            RdvPairingConfirmationOutcome::Granted
-        );
-    })
+    let (result, pins, addr) = scan(
+        &fixture,
+        &phone,
+        fixture.secret,
+        &[],
+        None,
+        Some(Decision::Confirm),
+        |words| {
+            assert_eq!(
+                qr_cli_confirm(&fixture.path, id, words, now_ms()).unwrap(),
+                RdvPairingConfirmationOutcome::Granted
+            );
+        },
+    )
     .await;
     assert_eq!(
         result,
@@ -213,7 +261,7 @@ async fn client_saves_nothing_when_the_computer_does_not_grant() {
             fixture.secret
         };
         let shown = AtomicBool::new(false);
-        let (result, pins, _) = scan(&fixture, &phone, secret, None, |_| {
+        let (result, pins, _) = scan(&fixture, &phone, secret, &[], None, None, |_| {
             shown.store(true, Ordering::SeqCst);
             match case {
                 "declined" => qr_cli_decline(&fixture.path, id, now_ms()).unwrap(),
@@ -257,7 +305,9 @@ async fn client_with_an_android_proof_pairs_without_the_release_build_mark() {
         &fixture,
         &phone,
         fixture.secret,
+        &[],
         Some(proof.clone()),
+        Some(Decision::Confirm),
         |words| {
             assert_eq!(
                 qr_cli_confirm(&fixture.path, id, words, now_ms()).unwrap(),
@@ -276,4 +326,91 @@ async fn client_with_an_android_proof_pairs_without_the_release_build_mark() {
         .unwrap();
     assert_eq!(recorded.public_key, None);
     assert_eq!(recorded.build_class, None);
+}
+
+#[tokio::test]
+async fn client_saves_nothing_when_the_person_denies_the_grant() {
+    let fixture = Fixture::new();
+    let phone = account_phone(&fixture);
+    let id = fixture.open();
+    let proof = Arc::new(AndroidProof::default());
+    let (result, pins, _) = scan(
+        &fixture,
+        &phone,
+        fixture.secret,
+        &[],
+        Some(proof.clone()),
+        Some(Decision::Decline),
+        |words| {
+            assert_eq!(
+                qr_cli_confirm(&fixture.path, id, words, now_ms()).unwrap(),
+                RdvPairingConfirmationOutcome::Granted
+            );
+        },
+    )
+    .await;
+    assert_eq!(result, QrPairingResult::NotConfirmed);
+    assert!(pins.is_empty());
+    assert_eq!(*proof.0.lock().unwrap(), [PairingProofOutcome::NotUsed]);
+}
+
+/// A window that this computer opens only to record the proof of a phone it has
+/// already paired.
+#[tokio::test]
+async fn client_proves_itself_to_a_paired_computer_without_a_question() {
+    let fixture = Fixture::new();
+    let phone = account_phone(&fixture);
+    rdv_cli_begin_pairing_ceremony_for_machine(
+        &fixture.path,
+        phone.public(),
+        now_ms() + 60_000,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        rdv_cli_confirm_pairing_ceremony_for_device(&fixture.path, phone.public(), None, "phone")
+            .unwrap(),
+        RdvPairingConfirmationOutcome::Granted
+    );
+    let id = qr_cli_open_attest(
+        &fixture.path,
+        &derive_psk(fixture.local.public(), &fixture.secret),
+        &phone.public().fingerprint(),
+        &[],
+        &fixture.credential,
+        now_ms(),
+    )
+    .unwrap();
+    let computer = fixture.local.public();
+    let (result, pins, addr) = scan(
+        &fixture,
+        &phone,
+        fixture.secret,
+        &[computer],
+        None,
+        None,
+        |words| {
+            // Stands in for the check of a real App Attest proof, which a test
+            // can't make for this handshake.
+            assert!(fixture
+                .store
+                .qr_record_attestation(
+                    id,
+                    Some(&crate::qr_pairing::attestation_tests::production_key()),
+                    now_ms(),
+                )
+                .unwrap());
+            qr_cli_confirm_attest(&fixture.path, id, words, now_ms()).unwrap();
+        },
+    )
+    .await;
+    assert_eq!(
+        result,
+        QrPairingResult::Proved(PairedComputer {
+            key: computer,
+            name: "Example Computer".into(),
+            address: addr.to_string(),
+        })
+    );
+    assert_eq!(pins, [computer], "saved once, before this pairing");
 }

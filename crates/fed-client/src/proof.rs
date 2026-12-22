@@ -12,12 +12,16 @@ pub use fed_core::pairing::{PairingProof, ProofChallenge, SessionProof};
 use tokio::{
     runtime::Handle,
     sync::oneshot,
-    time::{timeout_at, Instant},
+    time::{timeout, timeout_at, Instant},
 };
+use tokio_util::task::AbortOnDropHandle;
 
 /// At pairing the app makes a new key, which can take seconds on a slow phone
 /// and may need the network.
-pub(crate) const PAIRING_PROOF_LIMIT: Duration = Duration::from_secs(15);
+const PAIRING_PROOF_LIMIT: Duration = Duration::from_secs(15);
+
+/// Every connection waits for this proof, so it must not take longer.
+const SESSION_PROOF_LIMIT: Duration = Duration::from_secs(2);
 
 /// Why a proof couldn't be made. It is only logged, so it must not contain
 /// keys or proofs.
@@ -26,9 +30,9 @@ pub type ProofError = Box<dyn Error + Send + Sync>;
 /// What became of a proof that the app made for a pairing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PairingProofOutcome {
-    /// The computer granted the pairing that carried this proof. Keep the key
-    /// for this computer; it signs the sessions. The computer doesn't say
-    /// whether it also accepted the proof.
+    /// The pairing that carried this proof succeeded. Keep the key for this
+    /// computer, in place of an older one; it signs the sessions. The computer
+    /// doesn't say whether it also accepted the proof.
     Accepted,
     /// The pairing ended without a grant. The key can be deleted.
     Refused,
@@ -37,8 +41,9 @@ pub enum PairingProofOutcome {
     /// until a pairing or [`RemotePairing::status`](crate::remote_pairing::RemotePairing::status)
     /// gives a result.
     Unknown,
-    /// The proof was never sent, because it came too late, was too long, or the
-    /// attempt ended first. The key can be deleted.
+    /// This key will never be used, and can be deleted. The proof came too late,
+    /// was too long, or the attempt ended before it was sent. In a pairing by QR
+    /// code it can also mean that the person didn't confirm the grant.
     NotUsed,
 }
 
@@ -64,7 +69,8 @@ pub trait AppProof: Send + Sync {
     /// goes on without a proof. The call isn't cancelled then: a proof that
     /// comes later is reported as [`PairingProofOutcome::NotUsed`].
     ///
-    /// Save the key before returning. The person sees nothing to confirm until
+    /// Save the key before returning, and keep an older key for this computer
+    /// until the new one is accepted. The person sees nothing to confirm until
     /// this call returns or its time is over. Return `None` when the app has no
     /// proof to offer.
     async fn pairing_proof(
@@ -110,6 +116,12 @@ impl ProofSettlement {
     /// tell whether the computer has the proof.
     pub(crate) fn sending(&mut self) {
         self.if_dropped = PairingProofOutcome::Unknown;
+    }
+
+    /// Call when a grant still needs the person's confirmation. If the app
+    /// gives up now, nothing is saved, so the key has no use.
+    pub(crate) fn unconfirmed(&mut self) {
+        self.if_dropped = PairingProofOutcome::NotUsed;
     }
 
     /// Tell the app and wait until it has finished. The app finishes even if
@@ -185,4 +197,31 @@ pub(crate) async fn make_pairing_proof(
             None
         }
     }
+}
+
+/// Ask the app for its proof of one session and return the frame to send. The
+/// call runs in its own task, so that a panic in the app costs only the proof.
+/// It ends when its time is over.
+pub(crate) async fn make_session_proof(
+    hook: &Arc<dyn AppProof>,
+    computer: PublicKey,
+    challenge: ProofChallenge,
+) -> Option<Vec<u8>> {
+    let hook = Arc::clone(hook);
+    let call = AbortOnDropHandle::new(tokio::spawn(async move {
+        hook.session_proof(computer, challenge).await
+    }));
+    let reason = match timeout(SESSION_PROOF_LIMIT, call).await {
+        Ok(Ok(Ok(None))) => return None,
+        Ok(Ok(Ok(Some(proof)))) => match proof.frame() {
+            Ok(frame) => return Some(frame),
+            Err(error) => error.to_string(),
+        },
+        Ok(Ok(Err(error))) => error.to_string(),
+        Ok(Err(_)) => "the app failed".to_owned(),
+        Err(_) => "it took too long".to_owned(),
+    };
+    tracing::warn!(target: "fed_client", computer = %computer.fingerprint(), %reason,
+        "no proof of the genuine app for this session");
+    None
 }

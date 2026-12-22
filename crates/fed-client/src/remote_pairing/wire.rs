@@ -55,7 +55,17 @@ impl Wire {
         deadline: Instant,
     ) -> Result<(), PairingFailure> {
         debug_assert!(frame.allowed_from(self.scope, Participant::Device));
-        send_standalone_frame_bounded(&mut self.stream, &mut self.noise, &frame.encode(), deadline)
+        self.send_encoded(&frame.encode(), deadline).await
+    }
+
+    /// Send a frame that is already encoded. The phone's proof is one: this
+    /// protocol has no [`Frame`] for the Android form.
+    pub(super) async fn send_encoded(
+        &mut self,
+        frame: &[u8],
+        deadline: Instant,
+    ) -> Result<(), PairingFailure> {
+        send_standalone_frame_bounded(&mut self.stream, &mut self.noise, frame, deadline)
             .await
             .map_err(|_| PairingFailure::Transport)
     }

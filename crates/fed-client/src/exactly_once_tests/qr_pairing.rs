@@ -8,7 +8,7 @@ use cortexkit_fed_client::{
         AppProof, PairingProof, PairingProofOutcome, ProofChallenge, ProofError, SessionProof,
     },
     qr_pairing::{
-        ceremony, pair_by_qr, PairedComputer, QrPairing, QrPairingFailure, QrPairingProgress,
+        pair_by_qr, Ceremony, PairedComputer, QrPairing, QrPairingFailure, QrPairingProgress,
         QrPairingResult,
     },
 };
@@ -17,6 +17,8 @@ use fed_core::{
         confirmation_words, declined_frame, derive_psk, expired_frame, granted_frame,
         pairing_trial, QrPayload,
     },
+    rdv::{DecimalString, RegistryRow, FED_SERVE_CAPABILITY},
+    remote_pair::Decision,
     transport::{initiate_qr_pairing, read_handshake_record},
 };
 use std::sync::atomic::Ordering;
@@ -27,6 +29,7 @@ use tokio::{
 };
 
 const SECRET: [u8; 32] = [0x5a; 32];
+const ACCOUNT: &str = "qr-test-account";
 
 fn keypair() -> Arc<DeviceKeypair> {
     Arc::new(DeviceKeypair::generate().unwrap())
@@ -37,7 +40,7 @@ fn code(computer: PublicKey, secret: [u8; 32]) -> String {
         computer_key: computer,
         secret,
         expiry_unix: u32::MAX,
-        name: "Studio\u{200b} Mac".into(),
+        name: "a name that the code claims".into(),
         hints: vec![],
     }
     .encode()
@@ -56,11 +59,41 @@ async fn answer(
     Some(noise.unwrap())
 }
 
+/// A row of the account's signed device list.
+fn row(key: PublicKey, platform: &str, serves: bool) -> RegistryRow {
+    RegistryRow {
+        x25519_pubkey_hex: key.to_hex(),
+        ed25519_pubkey_hex: "00".repeat(32),
+        name: "Studio\u{200b} Mac".into(),
+        platform: platform.into(),
+        capabilities: serves
+            .then(|| FED_SERVE_CAPABILITY.into())
+            .into_iter()
+            .collect(),
+        candidates: vec![],
+        last_seen_ms: DecimalString::from(1u64),
+        online: true,
+        reenrolled_after_tombstone: false,
+        enrollment_id: "enrolled".into(),
+        supersession_generation: None,
+    }
+}
+
+/// What the person answers when asked whether the computer accepted the words.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Person {
+    Yes,
+    No,
+    Silent,
+}
+
 struct Phone {
     store: Arc<MemoryStore>,
     key: Arc<DeviceKeypair>,
     seen: Mutex<Vec<QrPairingProgress>>,
     hook: Option<Arc<Hook>>,
+    person: Person,
+    questions: Mutex<Vec<PairedComputer>>,
 }
 
 impl Phone {
@@ -70,6 +103,32 @@ impl Phone {
             key: keypair(),
             seen: Mutex::default(),
             hook: None,
+            person: Person::Yes,
+            questions: Mutex::default(),
+        }
+    }
+
+    /// A phone whose account has this phone and `computer`.
+    fn of_account(computer: PublicKey) -> Self {
+        let phone = Self::new();
+        phone.list(row(phone.key.public(), "android", false));
+        phone.list(row(computer, "macos", true));
+        phone
+    }
+
+    fn list(&self, row: RegistryRow) {
+        let key = PublicKey::from_hex(&row.x25519_pubkey_hex).unwrap();
+        let mut state = self.store.state.lock().unwrap();
+        state.registry.insert((ACCOUNT.into(), key), row);
+    }
+
+    async fn ask(&self, computer: PairedComputer) -> Decision {
+        assert!(!self.pins().contains(&computer.key), "asked before saving");
+        self.questions.lock().unwrap().push(computer);
+        match self.person {
+            Person::Yes => Decision::Confirm,
+            Person::No => Decision::Decline,
+            Person::Silent => std::future::pending().await,
         }
     }
 
@@ -78,12 +137,17 @@ impl Phone {
             scan,
             identity: self.key.clone(),
             store: self.store.clone(),
+            account_binding: ACCOUNT.into(),
             addresses,
             proof: self.hook.clone().map(|hook| hook as Arc<dyn AppProof>),
         };
         timeout(
             GUARD,
-            pair_by_qr(request, |step| self.seen.lock().unwrap().push(step)),
+            pair_by_qr(
+                request,
+                |step| self.seen.lock().unwrap().push(step),
+                |computer| self.ask(computer),
+            ),
         )
         .await
         .expect("the pairing ends")
@@ -164,7 +228,7 @@ async fn qr_pairing_saves_only_after_an_exact_grant() {
 
     let computer = keypair();
     for (id, frame, outcome) in cases {
-        let phone = Phone::new();
+        let phone = Phone::of_account(computer.public());
         let (listener, address) = listen().await;
         let serve = async {
             let (mut stream, _) = listener.accept().await.unwrap();
@@ -195,6 +259,11 @@ async fn qr_pairing_saves_only_after_an_exact_grant() {
             "{id}"
         );
         assert_eq!(
+            phone.questions.lock().unwrap().len(),
+            usize::from(outcome == "granted"),
+            "{id}: only a grant is a question"
+        );
+        assert_eq!(
             *phone.seen.lock().unwrap(),
             [
                 QrPairingProgress::Connecting {
@@ -209,12 +278,12 @@ async fn qr_pairing_saves_only_after_an_exact_grant() {
 
 #[tokio::test]
 async fn qr_pairing_that_cannot_be_saved_is_not_reported_as_paired() {
-    let phone = Phone::new();
+    let computer = keypair();
+    let phone = Phone::of_account(computer.public());
     phone
         .store
         .fail_next_pair_commit
         .store(true, Ordering::SeqCst);
-    let computer = keypair();
     let (listener, address) = listen().await;
     let (result, ()) = tokio::join!(
         phone.scan(code(computer.public(), SECRET), vec![address]),
@@ -257,7 +326,7 @@ async fn qr_pairing_tells_other_codes_from_newer_and_old_ones() {
         (newer_byte, QrPairingResult::NewerVersion),
         (old.encode().unwrap(), QrPairingResult::Expired),
     ] {
-        let phone = Phone::new();
+        let phone = Phone::of_account(computer.public());
         let (listener, address) = listen().await;
         assert_eq!(
             phone.scan(scan.clone(), vec![address]).await,
@@ -277,7 +346,7 @@ async fn qr_pairing_tries_addresses_in_order_and_tells_no_path_from_no_answer() 
     let computer = keypair();
     let scan = code(computer.public(), SECRET);
 
-    let phone = Phone::new();
+    let phone = Phone::of_account(computer.public());
     let closed = closed_address().await;
     assert_eq!(
         phone.scan(scan.clone(), vec![closed.clone()]).await,
@@ -315,7 +384,7 @@ async fn qr_pairing_tries_addresses_in_order_and_tells_no_path_from_no_answer() 
     assert!(timeout(ABSENCE, unused.accept()).await.is_err());
 
     // The computer answers but closes without a result.
-    let phone = Phone::new();
+    let phone = Phone::of_account(computer.public());
     let (listener, address) = listen().await;
     let (result, ()) = tokio::join!(phone.scan(scan, vec![address]), async {
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -396,6 +465,7 @@ fn android() -> PairingProof {
 /// Run everything after the handshake in memory, with simulated time.
 async fn in_memory<F: std::future::Future<Output = ()>>(
     phone: &Phone,
+    already_paired: bool,
     computer: impl FnOnce(DuplexStream, NoiseSession) -> F,
 ) -> (QrPairingResult, Duration) {
     let key = keypair();
@@ -405,21 +475,25 @@ async fn in_memory<F: std::future::Future<Output = ()>>(
         answer(&mut server, &key),
     );
     let started = Instant::now();
-    let paired = PairedComputer {
-        key: key.public(),
-        name: String::new(),
-        address: "memory".into(),
+    let ceremony = Ceremony {
+        computer: PairedComputer {
+            key: key.public(),
+            name: String::new(),
+            address: "memory".into(),
+        },
+        already_paired,
+        store: phone.store.clone(),
+        proof: phone.hook.clone().map(|hook| hook as Arc<dyn AppProof>),
     };
     let phone_side = async {
-        let result = ceremony(
-            client,
-            noise.unwrap(),
-            paired,
-            phone.store.clone(),
-            phone.hook.clone().map(|hook| hook as Arc<dyn AppProof>),
-            |step| phone.seen.lock().unwrap().push(step),
-        )
-        .await;
+        let result = ceremony
+            .run(
+                client,
+                noise.unwrap(),
+                |step| phone.seen.lock().unwrap().push(step),
+                |computer| phone.ask(computer),
+            )
+            .await;
         (result, started.elapsed())
     };
     tokio::join!(phone_side, computer(server, answered.unwrap())).0
@@ -429,7 +503,7 @@ async fn in_memory<F: std::future::Future<Output = ()>>(
 async fn qr_pairing_waits_130_seconds_for_the_result() {
     for (after, granted) in [(129, true), (131, false)] {
         let phone = Phone::new();
-        let (result, took) = in_memory(&phone, |mut stream, mut noise| async move {
+        let (result, took) = in_memory(&phone, false, |mut stream, mut noise| async move {
             tokio::time::sleep(Duration::from_secs(after)).await;
             let _ = noise.send_all(&mut stream, &granted_frame()).await;
         })
@@ -469,7 +543,7 @@ async fn qr_proof_is_sent_before_the_words_and_settled_before_the_pin() {
         phone.hook = Some(hook.clone());
         let phone = &phone;
         let hash = Mutex::new([0; 32]);
-        let (result, _) = in_memory(phone, |mut stream, mut noise| {
+        let (result, _) = in_memory(phone, false, |mut stream, mut noise| {
             *hash.lock().unwrap() = noise.handshake_hash();
             let seen = &phone.seen;
             async move {
@@ -523,7 +597,7 @@ async fn qr_pairing_goes_on_without_a_missing_failed_or_late_proof() {
         let hook = Hook::new(&phone.store, reply);
         phone.hook = Some(hook.clone());
         let phone = &phone;
-        let (result, _) = in_memory(phone, |mut stream, mut noise| async move {
+        let (result, _) = in_memory(phone, false, |mut stream, mut noise| async move {
             tokio::time::sleep(Duration::from_secs(words_after + 1)).await;
             assert!(phone.words().is_some(), "words after {words_after} s");
             tokio::time::sleep(Duration::from_secs(60)).await;
@@ -552,7 +626,7 @@ async fn qr_pairing_that_ends_or_is_cancelled_during_the_proof_still_settles_it(
         Reply::After(Duration::from_secs(5), android()),
     );
     phone.hook = Some(hook.clone());
-    let (result, took) = in_memory(&phone, |mut stream, mut noise| async move {
+    let (result, took) = in_memory(&phone, false, |mut stream, mut noise| async move {
         noise
             .send_all(&mut stream, &declined_frame())
             .await
@@ -575,7 +649,7 @@ async fn qr_pairing_that_ends_or_is_cancelled_during_the_proof_still_settles_it(
     phone.hook = Some(hook.clone());
     let cancelled = timeout(
         Duration::from_secs(10),
-        in_memory(&phone, |stream, noise| async move {
+        in_memory(&phone, false, |stream, noise| async move {
             let _open = (stream, noise);
             std::future::pending::<()>().await;
         }),
@@ -593,5 +667,158 @@ async fn qr_pairing_that_ends_or_is_cancelled_during_the_proof_still_settles_it(
 /// A type check: apps run the pairing on their own executor threads.
 #[allow(dead_code)]
 fn pairing_future_is_send(request: QrPairing<MemoryStore>) -> impl Send {
-    pair_by_qr(request, |_| {})
+    pair_by_qr(request, |_| {}, |_| async { Decision::Confirm })
+}
+
+#[tokio::test]
+async fn qr_pairing_dials_only_a_live_computer_of_this_account() {
+    let computer = keypair();
+    let key = computer.public();
+    let scan = code(key, SECRET);
+    let without_own_row = Phone::new();
+    without_own_row.list(row(key, "macos", true));
+    let unknown = Phone::of_account(keypair().public());
+    let not_serving = Phone::of_account(key);
+    not_serving.list(row(key, "macos", false));
+    let not_a_computer = Phone::of_account(key);
+    not_a_computer.list(row(key, "ios", true));
+    let removed = Phone::of_account(key);
+    removed.store.state.lock().unwrap().tombstones.insert(key);
+    let unreadable = Phone::of_account(key);
+    unreadable
+        .store
+        .state
+        .lock()
+        .unwrap()
+        .tombstone_lookup_failed = true;
+    // Being paired once doesn't replace the account's list.
+    let paired_elsewhere = Phone::of_account(keypair().public());
+    paired_elsewhere.store.pin_peer(key).unwrap();
+
+    for (name, phone, expected) in [
+        ("no list yet", Phone::new(), QrPairingResult::NotReady),
+        (
+            "own row missing",
+            without_own_row,
+            QrPairingResult::NotReady,
+        ),
+        ("unknown", unknown, QrPairingResult::NotInAccount),
+        ("not serving", not_serving, QrPairingResult::NotInAccount),
+        (
+            "not a computer",
+            not_a_computer,
+            QrPairingResult::NotInAccount,
+        ),
+        ("removed", removed, QrPairingResult::NotInAccount),
+        (
+            "paired, not listed",
+            paired_elsewhere,
+            QrPairingResult::NotInAccount,
+        ),
+        (
+            "unreadable",
+            unreadable,
+            QrPairingResult::Failed(QrPairingFailure::Store),
+        ),
+    ] {
+        let (listener, address) = listen().await;
+        assert_eq!(
+            phone.scan(scan.clone(), vec![address]).await,
+            expected,
+            "{name}"
+        );
+        assert!(phone.seen.lock().unwrap().is_empty(), "{name}");
+        assert!(
+            timeout(ABSENCE, listener.accept()).await.is_err(),
+            "{name} must not be dialed"
+        );
+    }
+}
+
+/// A fake code leads to a computer that grants anything. Only the person can
+/// say that their own computer accepted the words.
+#[tokio::test(start_paused = true)]
+async fn qr_grant_saves_nothing_without_the_persons_yes() {
+    for (person, outcome) in [
+        (Person::Yes, PairingProofOutcome::Accepted),
+        (Person::No, PairingProofOutcome::NotUsed),
+        (Person::Silent, PairingProofOutcome::NotUsed),
+    ] {
+        let mut phone = Phone::new();
+        phone.person = person;
+        let hook = Hook::new(&phone.store, Reply::After(Duration::ZERO, android()));
+        phone.hook = Some(hook.clone());
+        // Far longer than any limit of the connection.
+        let hours = Duration::from_secs(4 * 3600);
+        let ended = timeout(
+            hours,
+            in_memory(&phone, false, |mut stream, mut noise| async move {
+                expect_frame(&mut stream, &mut noise, &android().frame().unwrap()).await;
+                noise.send_all(&mut stream, &granted_frame()).await.unwrap();
+                // The phone closes before it asks.
+                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            }),
+        )
+        .await;
+        let questions = phone.questions.lock().unwrap().len();
+        assert_eq!(questions, 1, "{person:?}");
+        match person {
+            Person::Yes => assert!(matches!(ended.unwrap().0, QrPairingResult::Paired(_))),
+            Person::No => assert_eq!(ended.unwrap().0, QrPairingResult::NotConfirmed),
+            // Nobody answered, and the app gave up: the call was dropped.
+            Person::Silent => assert!(ended.is_err()),
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let settled = hook.settled.lock().unwrap();
+        assert_eq!(settled.len(), 1, "{person:?}");
+        assert_eq!((settled[0].1, settled[0].2), (outcome, 0), "{person:?}");
+        assert_eq!(phone.pins().len(), usize::from(person == Person::Yes));
+    }
+}
+
+/// Once the person said yes, the app's key and the computer are saved together,
+/// even if the app stops waiting in between.
+#[tokio::test(start_paused = true)]
+async fn qr_pairing_dropped_after_the_yes_still_saves_the_computer() {
+    let mut phone = Phone::new();
+    let hook = Hook::new(&phone.store, Reply::After(Duration::ZERO, android()));
+    phone.hook = Some(hook.clone());
+    // The app takes 50 ms to handle its key, and the caller leaves after 20.
+    let ended = timeout(
+        Duration::from_millis(20),
+        in_memory(&phone, false, |mut stream, mut noise| async move {
+            expect_frame(&mut stream, &mut noise, &android().frame().unwrap()).await;
+            noise.send_all(&mut stream, &granted_frame()).await.unwrap();
+        }),
+    )
+    .await;
+    assert!(ended.is_err());
+    assert_eq!(phone.questions.lock().unwrap().len(), 1);
+    assert!(phone.pins().is_empty());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(phone.pins().len(), 1);
+    assert_eq!(
+        hook.settled.lock().unwrap()[0].1,
+        PairingProofOutcome::Accepted
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn qr_grant_of_a_paired_computer_asks_and_saves_nothing() {
+    let mut phone = Phone::new();
+    let hook = Hook::new(&phone.store, Reply::After(Duration::ZERO, android()));
+    phone.hook = Some(hook.clone());
+    let (result, _) = in_memory(&phone, true, |mut stream, mut noise| async move {
+        expect_frame(&mut stream, &mut noise, &android().frame().unwrap()).await;
+        noise.send_all(&mut stream, &granted_frame()).await.unwrap();
+    })
+    .await;
+    assert!(matches!(result, QrPairingResult::Proved(_)), "{result:?}");
+    assert!(phone.questions.lock().unwrap().is_empty());
+    // This store has no pin, so a second save would show.
+    assert!(phone.pins().is_empty());
+    assert_eq!(
+        hook.settled.lock().unwrap()[0].1,
+        PairingProofOutcome::Accepted
+    );
 }

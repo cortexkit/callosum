@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashSet,
-    future::ready,
+    future::{ready, Future},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -10,8 +10,10 @@ use std::{
 use fed_core::{
     identity::{IdentityProvider, ProviderError, PublicKey},
     pairing::{
-        confirmation_words, PairingVerdict, ProofChallenge, QrError, QrPayload, VerdictReader,
+        confirmation_words, display_safe, PairingVerdict, ProofChallenge, QrError, QrPayload,
+        VerdictReader,
     },
+    remote_pair::Decision,
     session::send_standalone_frame_bounded,
     transport::{initiate_qr_pairing, NoiseSession, RecordReader, TransportError},
 };
@@ -22,9 +24,11 @@ use tokio::{
 };
 
 use crate::{
+    control::RegistryStore,
     dial::connect_direct_socket,
-    proof::{make_pairing_proof, AppProof, PairingProofOutcome},
-    ClientStore,
+    proof::{make_pairing_proof, AppProof, PairingProofOutcome, ProofSettlement},
+    remote_pairing::registry_target,
+    ClientStore, StoreError,
 };
 
 /// How long the phone waits for a result after the handshake. The computer
@@ -37,8 +41,11 @@ pub struct QrPairing<S> {
     pub scan: String,
     /// The app's key. Its device must be signed in to the computer's account.
     pub identity: Arc<dyn IdentityProvider>,
-    /// Where the computer's key is saved after a grant.
+    /// Holds the account's signed device list, and gets the computer's key.
     pub store: Arc<S>,
+    /// Selects the account's device list in the store; see
+    /// [`account_binding_for_pin`](crate::control::account_binding_for_pin).
+    pub account_binding: String,
     /// Addresses such as `192.0.2.1:9444` that the app knows from elsewhere, for
     /// example from the local network. They're tried after those in the code.
     pub addresses: Vec<String>,
@@ -50,10 +57,10 @@ pub struct QrPairing<S> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum QrPairingProgress {
-    /// The code is valid and the computer is being dialed.
+    /// The code is valid, it belongs to a computer of this account, and the
+    /// computer is being dialed.
     Connecting {
-        /// The computer's name from the code, safe to display. It may be empty,
-        /// and it isn't verified.
+        /// The computer's name from the account's device list, safe to display.
         computer_name: String,
     },
     /// The computer answered, and the app's proof is being made. The words
@@ -63,23 +70,37 @@ pub enum QrPairingProgress {
     Words([&'static str; 4]),
 }
 
-/// The computer that a pairing by QR code added.
+/// The computer that granted a pairing by QR code.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairedComputer {
-    /// Its static key, which is now pinned in the store.
+    /// Its static key.
     pub key: PublicKey,
-    /// Its name from the code, safe to display. It may be empty.
+    /// Its name from the account's device list, safe to display.
     pub name: String,
     /// The address that answered.
     pub address: String,
 }
 
-/// How a pairing by QR code ended. Only `Paired` saved anything.
+/// How a pairing by QR code ended. Only `Paired` saved a computer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum QrPairingResult {
-    /// The computer granted, and its key is saved.
+    /// The computer granted, the person confirmed it, and its key is saved.
     Paired(PairedComputer),
+    /// The computer was already paired and granted again. This happens with a
+    /// code that a computer shows only to get this app's proof. Nothing new was
+    /// saved. A session that is already open doesn't have the new proof, so
+    /// connect again.
+    Proved(PairedComputer),
+    /// The computer granted, but the person didn't confirm that it accepted the
+    /// words. Nothing was saved. The code may be a fake.
+    NotConfirmed,
+    /// The code's computer isn't in this account's device list, or doesn't
+    /// accept devices. It wasn't dialed.
+    NotInAccount,
+    /// This device has no list of its account's devices yet, so it can't check
+    /// the code. Nothing was dialed. Connect to the account and try again.
+    NotReady,
     /// Somebody declined on the computer, or typed other words.
     Declined,
     /// The code is too old, a newer one replaced it, or nobody typed the words
@@ -105,8 +126,8 @@ pub enum QrPairingResult {
 pub enum QrPairingFailure {
     /// The computer sent something that isn't allowed in a pairing.
     Protocol,
-    /// The computer granted, but its key couldn't be saved here. Pairing again
-    /// repairs it.
+    /// The device list couldn't be read, or the computer's key couldn't be
+    /// saved after a grant. Pairing again repairs the second.
     Store,
     /// The app's own key couldn't be used.
     Identity(ProviderError),
@@ -114,27 +135,45 @@ pub enum QrPairingFailure {
 
 /// Pair with the computer whose code was scanned.
 ///
+/// A code proves nothing about who made it. A fake one leads to the faker's
+/// computer, which grants anything. Two checks protect against that:
+///
+/// - The code's key must be a computer in this account's signed device list.
+///   Otherwise nothing is dialed.
+/// - A grant is a question, not an answer. After it, `confirm` asks the person
+///   whether the computer accepted the words they typed there. With a fake code
+///   their own computer never asked for words. Only [`Decision::Confirm`] saves
+///   the computer. Return `Decline` for a no, a dismissed question or an error.
+///   There is no time limit: the computer has already closed the connection.
+///
+/// A computer that is already paired gets no question, because the handshake
+/// completes only with the computer that holds the paired key.
+///
 /// The addresses are tried one after the other. The first computer that proves
 /// it made this code gets the app's proof, if there is a hook, and only then are
-/// the words reported: a proof that arrives after the person has confirmed is
+/// the words reported: a proof that arrives after the person has typed them is
 /// lost. The connection stays open until the computer's result, for 130 s at
 /// most.
 ///
-/// Dropping the returned future cancels the pairing: the connection closes, and
-/// the computer ends its attempt. A code works only once, so after any end that
-/// followed `Words` the computer must show a new one.
+/// Dropping the returned future cancels the pairing and saves nothing, unless
+/// `confirm` has already returned `Confirm`. A code works only once, so after
+/// any end that followed `Words` the computer must show a new one.
 ///
 /// `progress` is called in order from the task that polls this future. It must
 /// return quickly.
-pub async fn pair_by_qr<S: ClientStore>(
+pub async fn pair_by_qr<S: RegistryStore, C: Future<Output = Decision> + Send>(
     request: QrPairing<S>,
     progress: impl Fn(QrPairingProgress) + Send + Sync,
+    confirm: impl FnOnce(PairedComputer) -> C + Send,
 ) -> QrPairingResult {
     let code = match read_code(&request.scan, unix_now()) {
         Ok(code) => code,
         Err(result) => return result,
     };
-    let name = code.display_name();
+    let (name, already_paired) = match account_computer(&request, code.computer_key).await {
+        Ok(computer) => computer,
+        Err(result) => return result,
+    };
     progress(QrPairingProgress::Connecting {
         computer_name: name.clone(),
     });
@@ -142,20 +181,53 @@ pub async fn pair_by_qr<S: ClientStore>(
         Ok(connected) => connected,
         Err(result) => return result,
     };
-    let computer = PairedComputer {
-        key: code.computer_key,
-        name,
-        address,
+    let ceremony = Ceremony {
+        computer: PairedComputer {
+            key: code.computer_key,
+            name,
+            address,
+        },
+        already_paired,
+        store: request.store,
+        proof: request.proof,
     };
-    ceremony(
-        stream,
-        noise,
-        computer,
-        request.store,
-        request.proof,
-        progress,
-    )
-    .await
+    ceremony.run(stream, noise, progress, confirm).await
+}
+
+/// Look the code's key up in the account's signed device list. Returns the
+/// computer's name there and whether it is already paired.
+async fn account_computer<S: RegistryStore>(
+    request: &QrPairing<S>,
+    computer: PublicKey,
+) -> Result<(String, bool), QrPairingResult> {
+    let store = Arc::clone(&request.store);
+    let binding = request.account_binding.clone();
+    let own = request.identity.public_key();
+    let read = tokio::task::spawn_blocking(move || -> Result<_, StoreError> {
+        // The list always contains the device that received it.
+        if store.registry_row(&binding, own)?.is_none() {
+            return Ok(Err(QrPairingResult::NotReady));
+        }
+        if store.is_tombstoned(computer)? {
+            return Ok(Err(QrPairingResult::NotInAccount));
+        }
+        let listed = store
+            .registry_row(&binding, computer)?
+            .and_then(|row| registry_target(computer, row));
+        Ok(match listed {
+            Some(listed) => Ok((display_safe(&listed.name), store.is_pinned(computer)?)),
+            None => Err(QrPairingResult::NotInAccount),
+        })
+    })
+    .await;
+    let error = match read {
+        Ok(Ok(found)) => return found,
+        Ok(Err(error)) => error.to_string(),
+        Err(error) => error.to_string(),
+    };
+    tracing::error!(target: "fed_client", computer = %computer.fingerprint(),
+        "the account's device list couldn't be read for a pairing: {error}");
+    Err(QrPairingResult::Failed(QrPairingFailure::Store))
 }
 
 fn unix_now() -> u64 {
@@ -202,8 +274,8 @@ async fn dial<S>(
             }
         };
         reached = true;
-        // The computer saves the claim before it answers. Leaving early would
-        // spend the code, so this waits for the full handshake limit and not
+        // The computer marks the code as used before it answers. Leaving early
+        // would waste the code, so this waits for the full handshake limit and not
         // for the shorter one of an ordinary dial.
         match initiate_qr_pairing(
             &mut stream,
@@ -268,32 +340,74 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Session<T> {
 }
 
 /// Everything after message 2.
-pub(crate) async fn ceremony<S: ClientStore, T: AsyncRead + AsyncWrite + Unpin>(
-    stream: T,
-    noise: NoiseSession,
-    computer: PairedComputer,
-    store: Arc<S>,
-    proof: Option<Arc<dyn AppProof>>,
-    progress: impl Fn(QrPairingProgress) + Send + Sync,
-) -> QrPairingResult {
-    let deadline = Instant::now() + RESULT_WAIT;
-    let handshake_hash = noise.handshake_hash();
-    let mut session = Session {
-        stream,
-        noise,
-        records: RecordReader::new(),
-        verdict: VerdictReader::default(),
-    };
-    let mut settlement = None;
-    let end = 'end: {
-        if let Some(hook) = &proof {
+pub(crate) struct Ceremony<S> {
+    pub(crate) computer: PairedComputer,
+    pub(crate) already_paired: bool,
+    pub(crate) store: Arc<S>,
+    pub(crate) proof: Option<Arc<dyn AppProof>>,
+}
+
+impl<S: ClientStore> Ceremony<S> {
+    pub(crate) async fn run<T, C>(
+        self,
+        stream: T,
+        noise: NoiseSession,
+        progress: impl Fn(QrPairingProgress) + Send + Sync,
+        confirm: impl FnOnce(PairedComputer) -> C + Send,
+    ) -> QrPairingResult
+    where
+        T: AsyncRead + AsyncWrite + Unpin,
+        C: Future<Output = Decision> + Send,
+    {
+        let mut settlement = None;
+        let end = self
+            .exchange(stream, noise, progress, &mut settlement)
+            .await;
+        let (outcome, result) = match end {
+            End::Verdict(PairingVerdict::Granted) => {
+                return self.granted(settlement, confirm).await
+            }
+            End::Verdict(PairingVerdict::Declined) => {
+                (PairingProofOutcome::Refused, QrPairingResult::Declined)
+            }
+            End::Verdict(PairingVerdict::Expired) => {
+                (PairingProofOutcome::Refused, QrPairingResult::Expired)
+            }
+            End::Silence => (PairingProofOutcome::Unknown, QrPairingResult::NoAnswer),
+            End::Violation => (
+                PairingProofOutcome::Unknown,
+                QrPairingResult::Failed(QrPairingFailure::Protocol),
+            ),
+        };
+        settle(settlement, outcome).await;
+        result
+    }
+
+    /// Send the proof, report the words and wait for the end. The connection is
+    /// closed when this returns.
+    async fn exchange<T: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        stream: T,
+        noise: NoiseSession,
+        progress: impl Fn(QrPairingProgress) + Send + Sync,
+        settlement: &mut Option<ProofSettlement>,
+    ) -> End {
+        let deadline = Instant::now() + RESULT_WAIT;
+        let handshake_hash = noise.handshake_hash();
+        let mut session = Session {
+            stream,
+            noise,
+            records: RecordReader::new(),
+            verdict: VerdictReader::default(),
+        };
+        if let Some(hook) = &self.proof {
             progress(QrPairingProgress::MakingProof);
             let made = tokio::select! {
                 biased;
-                end = session.end() => break 'end end,
+                end = session.end() => return end,
                 made = make_pairing_proof(
                     hook,
-                    computer.key,
+                    self.computer.key,
                     ProofChallenge::qr_pairing(&handshake_hash),
                     deadline,
                 ) => made,
@@ -309,7 +423,7 @@ pub(crate) async fn ceremony<S: ClientStore, T: AsyncRead + AsyncWrite + Unpin>(
                 .await
                 .is_err()
                 {
-                    break 'end End::Silence;
+                    return End::Silence;
                 }
             }
         }
@@ -321,22 +435,48 @@ pub(crate) async fn ceremony<S: ClientStore, T: AsyncRead + AsyncWrite + Unpin>(
             end = session.end() => end,
             () = sleep_until(deadline) => End::Silence,
         }
-    };
-    if let Some(settlement) = settlement {
-        settlement
-            .settle(match end {
-                End::Verdict(PairingVerdict::Granted) => PairingProofOutcome::Accepted,
-                End::Verdict(_) => PairingProofOutcome::Refused,
-                End::Silence | End::Violation => PairingProofOutcome::Unknown,
-            })
-            .await;
     }
-    match end {
-        End::Verdict(PairingVerdict::Granted) => save(store, computer).await,
-        End::Verdict(PairingVerdict::Declined) => QrPairingResult::Declined,
-        End::Verdict(PairingVerdict::Expired) => QrPairingResult::Expired,
-        End::Silence => QrPairingResult::NoAnswer,
-        End::Violation => QrPairingResult::Failed(QrPairingFailure::Protocol),
+
+    async fn granted<C: Future<Output = Decision> + Send>(
+        self,
+        mut settlement: Option<ProofSettlement>,
+        confirm: impl FnOnce(PairedComputer) -> C + Send,
+    ) -> QrPairingResult {
+        if self.already_paired {
+            settle(settlement, PairingProofOutcome::Accepted).await;
+            return QrPairingResult::Proved(self.computer);
+        }
+        if let Some(settlement) = &mut settlement {
+            settlement.unconfirmed();
+        }
+        if confirm(self.computer.clone()).await != Decision::Confirm {
+            settle(settlement, PairingProofOutcome::NotUsed).await;
+            return QrPairingResult::NotConfirmed;
+        }
+        // After the person's yes, the app's key and the computer belong together.
+        // A task of its own finishes both even if the caller stops waiting.
+        let Self {
+            computer, store, ..
+        } = self;
+        let key = computer.key;
+        tokio::spawn(async move {
+            // The key comes first, because a session may start as soon as the
+            // computer is saved.
+            settle(settlement, PairingProofOutcome::Accepted).await;
+            save(store, computer).await
+        })
+        .await
+        .unwrap_or_else(|error| {
+            tracing::error!(target: "fed_client", computer = %key.fingerprint(),
+                "saving a paired computer failed: {error}");
+            QrPairingResult::Failed(QrPairingFailure::Store)
+        })
+    }
+}
+
+async fn settle(settlement: Option<ProofSettlement>, outcome: PairingProofOutcome) {
+    if let Some(settlement) = settlement {
+        settlement.settle(outcome).await;
     }
 }
 
