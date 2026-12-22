@@ -147,7 +147,7 @@ fn dispatch(args: &[OsString], json: bool) -> Result<(), CliError> {
         "enroll" => cmd_enroll(args),
         "withdraw" => device_approval::withdraw(args),
         "login" => cmd_login(args),
-        "devices" => cmd_devices(args),
+        "devices" => cmd_devices(args, json),
         "pair" => cmd_pair(args),
         "remote-pair" => remote_pair_ops::run(args),
         "vault-hold" => remote_pair_ops::run_vault_hold(args),
@@ -844,14 +844,14 @@ fn cmd_login(args: &[OsString]) -> Result<(), CliError> {
     secret_ops::run("login", args)
 }
 
-fn cmd_devices(args: &[OsString]) -> Result<(), CliError> {
+fn cmd_devices(args: &[OsString], json: bool) -> Result<(), CliError> {
     if args.first().is_some_and(|s| {
         matches!(
             s.to_str(),
             Some("list" | "approve" | "cancel" | "remove" | "removal-cancel")
         )
     }) {
-        return device_approval::run(args);
+        return device_approval::run(args, json);
     }
     let mut store_path = None;
     let mut positional = Vec::new();

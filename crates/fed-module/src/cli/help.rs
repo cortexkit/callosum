@@ -41,6 +41,8 @@ impl Help {
         if self.supports_json() {
             if matches!(self.path, "hub set" | "hub clear" | "peer access") {
                 println!("  --json                  Print the daemon's reply as JSON.");
+            } else if self.path == "devices list" {
+                println!("  --json                  Print JSON instead of the text section.");
             } else {
                 println!("  --json                  Print JSON (already the default).");
             }
@@ -253,7 +255,16 @@ Use the device's name or full fingerprint."),
 Acknowledge a device's join notice by fingerprint.
 
   --store <store-path>    Use this store instead of the default."),
-        ("devices", "list") => ("devices list", "\n\nList pending join and removal requests through the local daemon."),
+        ("devices", "list") => ("devices list", " [--store <store-path>] [--json]
+
+List pending join and removal requests through the local daemon, then show the
+devices in your account from this computer's synced copy of the account's device
+list. Each device shows its name, platform, fingerprint and whether it is this
+computer. If this computer isn't signed in or has no synced device list yet, the
+command says so in one line. Run devices remove with a name or fingerprint from
+that section.
+
+  --store <store-path>    Use this store for the account device list instead of the default."),
         ("devices", "approve" | "cancel") => (
             if action == "approve" { "devices approve" } else { "devices cancel" },
             " [join|removal] <approval>
@@ -261,13 +272,17 @@ Acknowledge a device's join notice by fingerprint.
 Use the approval reference shown by devices list. Specify join or removal
 if the reference is ambiguous. Verify it's you when this computer asks.",
         ),
-        ("devices", "remove") => ("devices remove", " <public-key-hex>|this-computer [--rotate-token] [--account-file <file>] [--store <store-path>]
+        ("devices", "remove") => ("devices remove", " <device>|this-computer [--rotate-token] [--account-file <file>] [--store <store-path>]
        ck callosum devices remove --removal <removal>
 
 Remove a device from the account, or continue a removal that is already pending.
-Write this-computer to remove the computer you're on. Let the daemon sync the
-account device list before removing another device.
+First run 'ck callosum devices list' to see the devices in your account. Give
+<device> as a device's name, its 32-character fingerprint or its full public key
+from that list, or write this-computer to remove the computer you're on. A name
+shared by two devices is refused with both fingerprints; pass a fingerprint.
+Let the daemon sync the account device list before removing another device.
 
+  <device>               Name, fingerprint or full public key of a device in your account.
   --rotate-token         Replace the target device's sign-in token instead of removing it.
   --account-file <file>  Read the account token from an owner-only file when removing another device.
   --store <store-path>   Use this store instead of the default for a new removal.
@@ -282,7 +297,7 @@ Cancel a pending removal using its reference from devices list.
 With no command, show device join notices.
 
   ack              Acknowledge a device's join notice.
-  list             List pending join and removal requests.
+  list             List pending requests and the devices in your account.
   approve          Approve a pending join or removal request.
   cancel           Cancel a pending join or removal request.
   remove           Start or continue removing a device.

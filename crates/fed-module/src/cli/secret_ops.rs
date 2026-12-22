@@ -1,5 +1,5 @@
 //! The terminal handles ephemeral input and confirmations; the daemon owns secrets.
-use super::computer_pair::{DaemonOps, PairOps};
+use super::computer_pair::{resolve_device, DaemonOps, PairOps};
 use super::*;
 use crate::secret_ops::{EnrollParams, LoginParams, RemovalParams};
 use serde_json::json;
@@ -254,6 +254,52 @@ pub(super) fn run(command: &str, args: &[OsString]) -> Result<(), CliError> {
     ))
 }
 
+/// Resolve `devices remove`'s device argument to a full public key. A name or
+/// fingerprint is looked up only in this computer's copy of the account's signed
+/// device list, never in paired-device names, and must select one device.
+fn removal_target_key(store: &Path, wanted: &str, own: PublicKey) -> Result<PublicKey, CliError> {
+    if wanted == "this-computer" {
+        return Ok(own);
+    }
+    if let Ok(key) = PublicKey::from_hex(wanted) {
+        return Ok(key);
+    }
+    let list = crate::store::rdv_cli_registry_account_devices(store).map_err(|error| {
+        CliError::new(
+            EXIT_FAILURE,
+            format!("could not read the account device list: {error}"),
+        )
+    })?;
+    let devices: Vec<Value> = list
+        .devices
+        .iter()
+        .map(|device| {
+            json!({
+                "name": device.name.as_deref(),
+                "fingerprint": device.public_key.fingerprint(),
+                "public_key": device.public_key.to_hex(),
+            })
+        })
+        .collect();
+    match resolve_device(&devices, wanted, "device in your account") {
+        Ok(device) => device["public_key"]
+            .as_str()
+            .and_then(|hex| PublicKey::from_hex(hex).ok())
+            .ok_or_else(|| {
+                CliError::new(EXIT_FAILURE, "account device list returned no valid public key")
+            }),
+        Err(error)
+            if error.kind == super::CliErrorKind::Usage
+                && error.message.starts_with("name matches more than one ") =>
+        {
+            Err(error)
+        }
+        Err(_) => Err(CliError::usage(format!(
+            "no device in your account's device list matches {wanted:?}; run 'ck callosum devices list' to see device names and fingerprints"
+        ))),
+    }
+}
+
 async fn removal(
     ops: &impl PairOps,
     command: &str,
@@ -326,20 +372,15 @@ async fn removal(
         if command != "remove" {
             return Err(missing_argument("removal"));
         }
-        let target = params
-            .target
-            .as_deref()
-            .ok_or_else(|| missing_argument("public-key-hex, this-computer or --removal"))?;
-        let named = (target != "this-computer")
-            .then(|| PublicKey::from_hex(target))
-            .transpose()
-            .map_err(|error| CliError::usage(error.to_string()))?;
+        let wanted = params.target.as_deref().ok_or_else(|| {
+            missing_argument("device name, fingerprint, public-key-hex, this-computer or --removal")
+        })?;
         let store = daemon_store_path(store).ok_or_else(|| {
             CliError::usage("set --store or FED_STORE_PATH and let the daemon sync first")
         })?;
         let own = crate::store::identity_cli_public_key(&store)
             .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?;
-        let public = named.unwrap_or(own);
+        let public = removal_target_key(&store, wanted, own)?;
         let target = public.to_hex();
         let ed25519 = if public == own {
             if params.rotate_token {
@@ -651,5 +692,310 @@ mod tests {
             );
             assert!(ops.calls.lock().unwrap().is_empty());
         }
+    }
+
+    fn seed_removal_registry(
+        f: &crate::runtime::qr_pairing_tests::Fixture,
+        entries: &[(PublicKey, &str, &str, &str)],
+    ) {
+        let rows: Vec<_> = entries
+            .iter()
+            .map(|(key, ..)| (*key, &[][..], None, None, false))
+            .collect();
+        let platforms: Vec<_> = entries
+            .iter()
+            .map(|(key, _, platform, _)| (*key, *platform))
+            .collect();
+        let names: Vec<_> = entries
+            .iter()
+            .map(|(key, name, ..)| (*key, *name))
+            .collect();
+        let ed_keys: Vec<_> = entries.iter().map(|(key, _, _, ed)| (*key, *ed)).collect();
+        let binding = f.store.qr_account_binding().unwrap().unwrap();
+        f.store
+            .rdv_apply_authoritative_registry_snapshot_bound(
+                &rows,
+                11,
+                &platforms,
+                &names,
+                Some(&binding),
+                &ed_keys,
+            )
+            .unwrap();
+    }
+
+    fn removal_args(target: &str, f: &crate::runtime::qr_pairing_tests::Fixture) -> Vec<OsString> {
+        let token = f.dir.join("removal-human.jwt");
+        private_file(&token, "human.signin.token");
+        vec![
+            target.into(),
+            "--account-file".into(),
+            token.into_os_string(),
+            "--store".into(),
+            f.path.clone().into_os_string(),
+        ]
+    }
+
+    #[tokio::test]
+    async fn removal_by_name_or_fingerprint_sends_what_full_key_sends() {
+        let f = crate::runtime::qr_pairing_tests::Fixture::new();
+        let own_device = DeviceKeypair::generate().unwrap();
+        f.store
+            .record_public_key(own_device.public(), own_device.cloud_signing_public_hex())
+            .unwrap();
+        let own = own_device.public();
+        let own_ed = own_device.cloud_signing_public_hex().unwrap();
+        let other = DeviceKeypair::generate().unwrap();
+        let other_hex = other.public().to_hex();
+        let other_ed = other.cloud_signing_public_hex().unwrap();
+        seed_removal_registry(
+            &f,
+            &[
+                (own, "This computer", "linux", own_ed.as_str()),
+                (other.public(), "Old laptop", "linux", other_ed.as_str()),
+            ],
+        );
+        let (_, code) = fed_core::rdv::approval_wire::fingerprint_code(
+            "rendezvous",
+            &other_hex,
+            &other_ed,
+            Some(&other_hex),
+        )
+        .unwrap();
+        let mut baseline_payload = None;
+        for selector in [
+            other_hex.clone(),
+            other.public().fingerprint(),
+            "Old laptop".into(),
+        ] {
+            let ops = Ops::new(vec![json!({"ok":true})]);
+            let mut output = Vec::new();
+            execute(
+                &ops,
+                "remove",
+                &removal_args(&selector, &f),
+                format!("{code}\n").as_bytes(),
+                &mut output,
+            )
+            .await
+            .unwrap();
+            let calls = ops.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1, "selector {selector:?}: {calls:?}");
+            assert_eq!(calls[0].0, crate::secret_ops::REMOVE);
+            assert_eq!(calls[0].1["target"], json!(other_hex));
+            assert_eq!(calls[0].1["confirmed"]["id"], json!(other_hex));
+            assert_eq!(calls[0].1["confirmed"]["ed25519"], json!(other_ed));
+            assert_eq!(calls[0].1["code"], json!(code.replace('-', "")));
+            if let Some(expected) = &baseline_payload {
+                assert_eq!(
+                    &calls[0].1, expected,
+                    "selector {selector:?} changes nothing sent"
+                );
+            } else {
+                baseline_payload = Some(calls[0].1.clone());
+            }
+            let shown = String::from_utf8(output).unwrap();
+            assert!(
+                shown.contains("Old laptop") && shown.contains("linux"),
+                "{shown}"
+            );
+            assert!(shown.contains(&other_hex), "{shown}");
+        }
+    }
+
+    #[tokio::test]
+    async fn removal_by_this_computer_fingerprint_removes_this_computer() {
+        let f = crate::runtime::qr_pairing_tests::Fixture::new();
+        let own_device = DeviceKeypair::generate().unwrap();
+        f.store
+            .record_public_key(own_device.public(), own_device.cloud_signing_public_hex())
+            .unwrap();
+        let own = own_device.public();
+        let own_ed = own_device.cloud_signing_public_hex().unwrap();
+        let own_hex = own.to_hex();
+        seed_removal_registry(&f, &[(own, "Here computer", "linux", own_ed.as_str())]);
+        let (_, code) = fed_core::rdv::approval_wire::fingerprint_code(
+            "rendezvous",
+            &own_hex,
+            &own_ed,
+            Some(&own_hex),
+        )
+        .unwrap();
+        let ops = Ops::new(vec![json!({"ok":true})]);
+        let args = vec![
+            own.fingerprint().into(),
+            "--store".into(),
+            f.path.clone().into_os_string(),
+        ];
+        execute(
+            &ops,
+            "remove",
+            &args,
+            format!("{code}\n").as_bytes(),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let calls = ops.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1["target"], json!(own_hex));
+    }
+
+    #[tokio::test]
+    async fn removal_refuses_ambiguous_unknown_and_paired_only_names_without_sending() {
+        let f = crate::runtime::qr_pairing_tests::Fixture::new();
+        let first = DeviceKeypair::generate().unwrap();
+        let second = DeviceKeypair::generate().unwrap();
+        let paired_only = DeviceKeypair::generate().unwrap().public();
+        let first_ed = first.cloud_signing_public_hex().unwrap();
+        let second_ed = second.cloud_signing_public_hex().unwrap();
+        seed_removal_registry(
+            &f,
+            &[
+                (first.public(), "Twin computer", "linux", first_ed.as_str()),
+                (
+                    second.public(),
+                    "Twin computer",
+                    "linux",
+                    second_ed.as_str(),
+                ),
+            ],
+        );
+        // A paired device whose name is not in the account's signed list.
+        rusqlite::Connection::open(&f.path)
+            .unwrap()
+            .execute_batch(&format!(
+                "INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch, device_class)
+                 VALUES ('{}', 'local_verified', 1, '0', 'computer');
+                 INSERT INTO paired_devices (public_key_hex, name, address, bind_session, permission_group)
+                 VALUES ('{}', 'Paired only name', NULL, 'session-1', NULL);",
+                paired_only.to_hex(),
+                paired_only.to_hex()
+            ))
+            .unwrap();
+
+        let ambiguous_ops = Ops::new(vec![]);
+        let error = execute(
+            &ambiguous_ops,
+            "remove",
+            &removal_args("Twin computer", &f),
+            &b""[..],
+            Vec::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.message.contains(&first.public().fingerprint()),
+            "{error}"
+        );
+        assert!(
+            error.message.contains(&second.public().fingerprint()),
+            "{error}"
+        );
+        assert!(
+            ambiguous_ops.calls.lock().unwrap().is_empty(),
+            "ambiguous name sends nothing"
+        );
+
+        let unknown_fp = format!("{:032x}", 0xdead_beef_u64);
+        for selector in [
+            "Missing computer",
+            "Paired only name",
+            unknown_fp.as_str(),
+            "this-computer-x",
+        ] {
+            let ops = Ops::new(vec![]);
+            let error = execute(
+                &ops,
+                "remove",
+                &removal_args(selector, &f),
+                &b""[..],
+                Vec::new(),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error.message.contains("devices list"),
+                "{selector:?}: {error}"
+            );
+            assert!(
+                ops.calls.lock().unwrap().is_empty(),
+                "{selector:?} sent {:#?}",
+                ops.calls.lock().unwrap()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn removal_control_character_names_never_reach_terminal_raw() {
+        let f = crate::runtime::qr_pairing_tests::Fixture::new();
+        let hostile = "Twin\n\u{1b}[2J\u{200b}Box\t\u{7f}";
+        let first = DeviceKeypair::generate().unwrap();
+        let second = DeviceKeypair::generate().unwrap();
+        let solo = DeviceKeypair::generate().unwrap();
+        let first_ed = first.cloud_signing_public_hex().unwrap();
+        let second_ed = second.cloud_signing_public_hex().unwrap();
+        let solo_ed = solo.cloud_signing_public_hex().unwrap();
+        seed_removal_registry(
+            &f,
+            &[
+                (first.public(), hostile, "linux", first_ed.as_str()),
+                (second.public(), hostile, "linux", second_ed.as_str()),
+                (
+                    solo.public(),
+                    "Solo\n\u{1b}[31m\u{200b}Box",
+                    "linux",
+                    solo_ed.as_str(),
+                ),
+            ],
+        );
+
+        let ambiguous_ops = Ops::new(vec![]);
+        let error = execute(
+            &ambiguous_ops,
+            "remove",
+            &removal_args(hostile, &f),
+            &b""[..],
+            Vec::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            !error.message.contains('\u{1b}') && !error.message.contains('\u{200b}'),
+            "{error:?}"
+        );
+        assert!(
+            error.message.contains(&first.public().fingerprint())
+                && error.message.contains(&second.public().fingerprint()),
+            "{error}"
+        );
+        assert!(ambiguous_ops.calls.lock().unwrap().is_empty());
+
+        let solo_id = solo.public().to_hex();
+        let (_, code) = fed_core::rdv::approval_wire::fingerprint_code(
+            "rendezvous",
+            &solo_id,
+            &solo_ed,
+            Some(&solo_id),
+        )
+        .unwrap();
+        let ops = Ops::new(vec![json!({"ok":true})]);
+        let mut output = Vec::new();
+        execute(
+            &ops,
+            "remove",
+            &removal_args(&solo.public().fingerprint(), &f),
+            format!("{code}\n").as_bytes(),
+            &mut output,
+        )
+        .await
+        .unwrap();
+        let shown = String::from_utf8(output).unwrap();
+        assert!(
+            !shown.contains('\u{1b}') && !shown.contains('\u{200b}'),
+            "{shown:?}"
+        );
+        assert!(shown.contains(&solo_id), "{shown}");
+        assert_eq!(ops.calls.lock().unwrap().len(), 1);
     }
 }

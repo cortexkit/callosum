@@ -138,12 +138,23 @@ fn help_at_every_command_level_without_a_store() {
             ],
         ),
         ("devices ack", &["<fingerprint>", "--store"]),
-        ("devices list", &["--json"]),
+        (
+            "devices list",
+            &["--json", "--store", "devices in your account"],
+        ),
         ("devices approve", &["join|removal", "<approval>"]),
         ("devices cancel", &["join|removal", "<approval>"]),
         (
             "devices remove",
-            &["--rotate-token", "--account-file", "--store", "--removal"],
+            &[
+                "--rotate-token",
+                "--account-file",
+                "--store",
+                "--removal",
+                "this-computer",
+                "fingerprint",
+                "devices list",
+            ],
         ),
         ("devices removal-cancel", &["<removal>", "--store"]),
         (
@@ -458,6 +469,37 @@ fn remote_pair_cli_help_and_invalid_args_do_not_need_a_daemon() {
             "{args:?}: {stderr}"
         );
     }
+}
+
+#[test]
+fn devices_list_help_explains_account_devices_and_json_option() {
+    let list = cli_command()
+        .args(["devices", "list", "--help"])
+        .output()
+        .unwrap();
+    assert!(list.status.success(), "{list:?}");
+    let list_text = String::from_utf8_lossy(&list.stdout);
+    assert!(list_text.contains("devices in your account"), "{list_text}");
+    assert!(
+        list_text.contains("fingerprint") && list_text.contains("--store"),
+        "{list_text}"
+    );
+    assert!(!list_text.contains("already the default"), "{list_text}");
+
+    let remove = cli_command()
+        .args(["devices", "remove", "--help"])
+        .output()
+        .unwrap();
+    assert!(remove.status.success(), "{remove:?}");
+    let remove_text = String::from_utf8_lossy(&remove.stdout);
+    assert!(
+        remove_text.contains("devices list") && remove_text.contains("this-computer"),
+        "{remove_text}"
+    );
+    assert!(
+        remove_text.contains("fingerprint") && remove_text.contains("name"),
+        "{remove_text}"
+    );
 }
 
 #[test]

@@ -7,7 +7,7 @@ pub const QR_WINDOW_MS: u64 = 300_000;
 pub const QR_PENDING_MS: u64 = 120_000;
 pub const QR_FAILED_TRIAL_CAP: i64 = 64;
 
-fn selected_binding(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
+pub(super) fn selected_binding(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
     let selected = conn
         .query_row(
             "SELECT path IS NOT NULL OR vault FROM qr_credential_selector WHERE id = 1",
