@@ -1604,10 +1604,12 @@ refusal is `fed_operator_app_only`:
 `This computer's safety level allows this change only from the Alfonso app.`
 Disabling needs no prompt. An unknown peer returns
 `fed_not_paired`; an unknown switch or incompatible current roster class returns
-`fed_bad_request`. A declaration or pairing that changes during the prompt must
-be selected and approved again. The switch write checks the durable pairing in
-its transaction, so a CLI re-pair refuses the old confirmation even before the
-daemon refreshes its roster. Non-Direct callers receive `fed_not_authorized`.
+`fed_bad_request`. Disabling needs no running module: it is accepted for any
+switch still shown while its module restarts, and for any switch saved for that
+device, even if its module is gone. A declaration or pairing that changes
+during the prompt must be selected and approved again. The switch write checks
+the durable pairing in its transaction, so a CLI re-pair refuses the old
+confirmation even before the daemon refreshes its roster. Non-Direct callers receive `fed_not_authorized`.
 Federation always refuses the operation, even if a profile or switch names it.
 With `/devices/confirm_sharing_on` set to `false`, enabling skips only the
 confirmation; pairing and declaration checks, audit, and the `needs_review`

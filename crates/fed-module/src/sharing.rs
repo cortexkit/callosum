@@ -410,7 +410,7 @@ where
     // Capture the durable pairing before prompting, off the async worker.
     let lookup = std::sync::Arc::clone(&runtime);
     let target = match crate::blocking::run_blocking("sharing target lookup", move || {
-        lookup.sharing_target(&params.fingerprint, &params.module, &params.share)
+        lookup.sharing_target(&params.fingerprint, &params.module, &params.share, enabled)
     })
     .await
     {

@@ -197,11 +197,11 @@ async fn hub_move_status_phone_gets_neither_automatic_share() {
     );
     assert!(f
         .runtime
-        .sharing_target(&peer.fingerprint(), "ckbus", "hub")
+        .sharing_target(&peer.fingerprint(), "ckbus", "hub", true)
         .is_err());
     assert!(f
         .runtime
-        .sharing_target(&peer.fingerprint(), "entorhinal", "hub-move")
+        .sharing_target(&peer.fingerprint(), "entorhinal", "hub-move", true)
         .is_err());
     let catalog_client = CatalogClient::new(&harness.root.join("missing-connection.json"));
     let (session, _events, _, _) =
@@ -1642,4 +1642,80 @@ async fn approved_switch_without_a_known_declaration_is_unavailable_not_withdraw
     install(&f, &[]);
     assert_eq!(check(), withdrawn, "switched off, module gone");
     harness.cleanup();
+}
+
+/// The switch stays on screen while its module restarts, so turning it off must
+/// work then too. Turning one on still needs the running module.
+#[tokio::test]
+async fn a_share_can_be_turned_off_while_its_module_is_away() {
+    use crate::{devices_read::fixture::InventoryFixture, sharing::Declarations};
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let running = [entry(
+        "claustrum",
+        VAULT_OPERATIONS,
+        Some(declaration(VAULT_OPERATIONS)),
+        true,
+    )];
+    async fn set(
+        f: &InventoryFixture,
+        request: serde_json::Value,
+    ) -> subc_client_rs::HandlerOutcome {
+        crate::sharing::set_with(
+            Some(f.runtime.clone()),
+            Some(&Principal::Direct),
+            &request,
+            true,
+            |_| async { Ok(()) },
+        )
+        .await
+    }
+    for restarting in [true, false] {
+        let f = setup(peer);
+        let key = ("claustrum".to_owned(), "vault".to_owned());
+        assert!(matches!(
+            set(&f, request(peer, true)).await,
+            subc_client_rs::HandlerOutcome::Response(_)
+        ));
+        // A restarting module's switches stay shown from its last running
+        // entry; a module that is gone leaves only the saved approval.
+        let offers = restarting.then(|| crate::subc::CatalogDrainOffers {
+            sharing: Declarations::from_catalog(&running),
+            phone_declarations: Default::default(),
+            modules: Arc::new(BTreeSet::from(["claustrum".to_owned()])),
+        });
+        f.shared.sharing.catalog_with_offers(
+            &f.shared.store,
+            &Declarations::from_catalog(&[]),
+            offers.as_ref(),
+        );
+        assert!(
+            matches!(
+                set(&f, request(peer, true)).await,
+                subc_client_rs::HandlerOutcome::Error { code, .. } if code == "fed_bad_request"
+            ),
+            "turning on needs the running module"
+        );
+        let off = set(&f, request(peer, false)).await;
+        assert!(
+            matches!(off, subc_client_rs::HandlerOutcome::Response(_)),
+            "{off:?}"
+        );
+        assert_eq!(
+            f.shared.store.sharing_approvals(peer).unwrap()[&key],
+            sharing::Approval::Off
+        );
+        install(&f, &running);
+        assert_eq!(
+            f.runtime.devices_read().unwrap()["devices"][0]["shares"][0]["enabled"],
+            false,
+            "the share stays off once the module is back"
+        );
+        // A share this device never had stays unknown.
+        let mut unknown = request(peer, false);
+        unknown["params"]["share"] = "other".into();
+        assert!(matches!(
+            set(&f, unknown).await,
+            subc_client_rs::HandlerOutcome::Error { code, .. } if code == "fed_bad_request"
+        ));
+    }
 }

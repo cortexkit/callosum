@@ -278,7 +278,17 @@ impl SharingRegistry {
 
     #[cfg(test)]
     pub(crate) fn catalog(&self, store: &FedStore, declarations: &Declarations) {
-        self.publish_catalog_inputs(Some((store, declarations, None)), None);
+        self.catalog_with_offers(store, declarations, None);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn catalog_with_offers(
+        &self,
+        store: &FedStore,
+        declarations: &Declarations,
+        offers: Option<&crate::subc::CatalogDrainOffers>,
+    ) {
+        self.publish_catalog_inputs(Some((store, declarations, offers)), None);
     }
 
     pub(super) fn install_catalog(
@@ -735,11 +745,17 @@ fn pairing_changed() -> subc_client_rs::HandlerOutcome {
 }
 
 impl RendezvousRuntime {
+    /// The switch a request names, with the pairing it applies to. Turning a
+    /// share on needs a running module that declares it for this device's
+    /// class. Turning one off only takes access away, so it also works for a
+    /// share still shown while its module restarts, or saved for this device
+    /// earlier.
     pub(crate) fn sharing_target(
         &self,
         fingerprint: &str,
         module: &str,
         id: &str,
+        enabled: bool,
     ) -> Result<SharingTarget, subc_client_rs::HandlerOutcome> {
         #[cfg(test)]
         self.shared.sharing.run_work_hook("target");
@@ -760,24 +776,52 @@ impl RendezvousRuntime {
             })?
             .filter(|(version, _)| *version == roster.roster_version)
             .ok_or_else(pairing_changed)?;
+        let key = (module.to_owned(), id.to_owned());
+        let saved = !enabled
+            && self
+                .shared
+                .store
+                .sharing_approvals(peer)
+                .map_err(|_| {
+                    crate::sharing::error("fed_target_unavailable", "could not read sharing switch")
+                })?
+                .contains_key(&key);
         let state = self
             .shared
             .sharing
             .0
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let share = state
-            .declarations
-            .get(&(module.into(), id.into()))
-            .filter(|share| {
-                roster
-                    .device_class
-                    .is_some_and(|class| share.allows_class(module, class.as_str()))
+        let share = if enabled {
+            state
+                .declarations
+                .get(&key)
+                .filter(|share| {
+                    roster
+                        .device_class
+                        .is_some_and(|class| share.allows_class(module, class.as_str()))
+                })
+                .cloned()
+        } else {
+            let shown = state
+                .offered_shares()
+                .get(&key)
+                .or_else(|| state.declarations.get(&key));
+            // A saved share may have no declaration left to describe it. Its
+            // name is all that turning it off needs.
+            shown.cloned().or_else(|| {
+                saved.then(|| Share {
+                    id: id.into(),
+                    label: id.into(),
+                    description: None,
+                    operations: BTreeSet::new(),
+                    peer_classes: BTreeSet::new(),
+                })
             })
-            .cloned()
-            .ok_or_else(|| {
-                crate::sharing::error("fed_bad_request", "share is not available for this device")
-            })?;
+        }
+        .ok_or_else(|| {
+            crate::sharing::error("fed_bad_request", "share is not available for this device")
+        })?;
         let name = self
             .peers
             .lock()
@@ -835,10 +879,11 @@ impl RendezvousRuntime {
         if self.shared.roster.entry(target.peer).as_ref() != Some(&target.roster) {
             return Err(pairing_changed());
         }
-        if state
-            .declarations
-            .get(&(target.module.clone(), target.share.id.clone()))
-            != Some(&target.share)
+        if enabled
+            && state
+                .declarations
+                .get(&(target.module.clone(), target.share.id.clone()))
+                != Some(&target.share)
         {
             return Err(crate::sharing::error(
                 "fed_bad_request",

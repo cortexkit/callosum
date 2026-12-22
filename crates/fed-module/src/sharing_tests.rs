@@ -515,7 +515,7 @@ async fn sharing_backoff_and_declaration_races_leave_approval_unchanged() {
     );
     let target = f
         .runtime
-        .sharing_target(&peer.fingerprint(), "claustrum", "vault")
+        .sharing_target(&peer.fingerprint(), "claustrum", "vault", true)
         .unwrap();
     install(
         &f,
