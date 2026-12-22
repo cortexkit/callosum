@@ -1,17 +1,26 @@
-//! One request, one answer. Each route has its own list of refusals; a refusal from another
-//! route's list is an unreadable answer, because its meaning here is unknown.
+//! The requests and what their answers mean. Each route has its own list of refusals; a refusal
+//! from another route's list is an unreadable answer, because its meaning here is unknown.
+//!
+//! A signed request whose answer is missing is sent once more, byte for byte. The service keeps
+//! the answer of a used challenge and returns it to the same signature, also after the challenge
+//! has expired, so the repeat can't count twice and needs no second prompt.
 
 use std::time::Duration;
 
 use fed_core::{profile::RendezvousConfig, time::http_date_ms};
-use reqwest::{header, Client, RequestBuilder, Url};
+use reqwest::{header, Client, Request, RequestBuilder, Url};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
+use tokio::time::{sleep, Instant};
 
 use super::{ApprovalError, Refusal};
 use crate::{capabilities::device_route_url, renewal::TerminalReason};
 
 const REQUEST_LIMIT: Duration = Duration::from_secs(30);
+/// How long a signed request waits for its first answer. The repeat has to fit into the rest of
+/// `REQUEST_LIMIT`, also when a dead connection never reports an error.
+const FIRST_ANSWER_LIMIT: Duration = Duration::from_secs(15);
+const REPEAT_AFTER: Duration = Duration::from_secs(1);
 // Fifty cards of about 1.3 KiB, each with a name of up to 256 bytes that JSON may escape.
 const MAX_REPLY_BYTES: usize = 256 * 1024;
 
@@ -121,8 +130,8 @@ fn known_refusal(route: Route, status: u16, body: &Value) -> Option<ApprovalErro
         return None;
     }
     match (status, error) {
-        (401, "device_token_expired") => return Some(ApprovalError::CredentialExpired),
-        (401, "revoked") => return Some(ApprovalError::Terminal(TerminalReason::Revoked)),
+        // `revoked` also answers a token that was only replaced by a newer one.
+        (401, "device_token_expired" | "revoked") => return Some(ApprovalError::RenewToken),
         (403, "account_deleted") => {
             return Some(ApprovalError::Terminal(TerminalReason::AccountDeleted))
         }
@@ -138,6 +147,51 @@ fn known_refusal(route: Route, status: u16, body: &Value) -> Option<ApprovalErro
         status,
         retry_after_s,
     }))
+}
+
+/// How a signed request ended without a confirmation.
+pub(super) enum SignedFailure {
+    /// The signature changed nothing.
+    NotCounted(ApprovalError),
+    /// The service may have acted on it.
+    MayHaveCounted(ApprovalError),
+}
+
+/// Whether the service may have acted on a signed request that got this answer. It answers
+/// `approval_unavailable` also when its own later step fails after the decision was stored, and
+/// `removal_conflict` only then.
+fn is_no_usable_answer(error: &ApprovalError) -> bool {
+    matches!(
+        error,
+        ApprovalError::Transport
+            | ApprovalError::InvalidReply
+            | ApprovalError::Refused(Refusal {
+                code: "approval_unavailable" | "removal_conflict",
+                ..
+            })
+    )
+}
+
+/// Whether this refusal of the repeat also tells that the first request didn't count. The
+/// service gives these only after it looked for the stored answer of the challenge. Every other
+/// one, such as `revoked` or `rate_limited`, may come from a check before that.
+fn settles_the_first(error: &ApprovalError) -> bool {
+    matches!(
+        error,
+        ApprovalError::Refused(Refusal {
+            code: "signature_invalid"
+                | "challenge_expired"
+                | "challenge_spent"
+                | "sequence_exhausted"
+                | "enrollment_conflict"
+                | "enrollment_cancelled"
+                | "enrollment_already_active"
+                | "activation_pending"
+                | "removal_already_decided"
+                | "phone_action_key_conflict",
+            ..
+        })
+    )
 }
 
 pub(super) struct Reply<T> {
@@ -181,7 +235,8 @@ impl Http {
         if let Some(cursor) = cursor {
             url.query_pairs_mut().append_pair("cursor", cursor);
         }
-        self.send(route, bearer, self.client.get(url)).await
+        let request = build(self.client.get(url), bearer)?;
+        self.send(route, request).await
     }
 
     pub(super) async fn post<T: DeserializeOwned>(
@@ -191,8 +246,54 @@ impl Http {
         path: &str,
         body: &impl Serialize,
     ) -> Result<Reply<T>, ApprovalError> {
-        let request = self.client.post(self.url(path)?).json(body);
-        self.send(route, bearer, request).await
+        let request = build(self.client.post(self.url(path)?).json(body), bearer)?;
+        self.send(route, request).await
+    }
+
+    /// Send a request that carries a signature, and the same request once more if no usable
+    /// answer comes. `accept` returns `None` for an answer that isn't about what was signed.
+    pub(super) async fn post_signed<T: DeserializeOwned, R>(
+        &self,
+        route: Route,
+        bearer: &str,
+        path: &str,
+        body: &impl Serialize,
+        accept: impl Fn(T) -> Option<R>,
+    ) -> Result<R, SignedFailure> {
+        let accept = &accept;
+        let attempt = |mut request: Request, limit| {
+            *request.timeout_mut() = Some(limit);
+            async move {
+                let reply = self.send(route, request).await?;
+                accept(reply.value).ok_or(ApprovalError::InvalidReply)
+            }
+        };
+        let request = self
+            .url(path)
+            .and_then(|url| build(self.client.post(url).json(body), bearer))
+            .map_err(SignedFailure::NotCounted)?;
+        // Only a streamed body can't be copied, and this one is a buffer.
+        let same = request
+            .try_clone()
+            .ok_or(SignedFailure::NotCounted(ApprovalError::Transport))?;
+        let started = Instant::now();
+        let first = match attempt(request, FIRST_ANSWER_LIMIT).await {
+            Ok(confirmed) => return Ok(confirmed),
+            Err(error) if is_no_usable_answer(&error) => error,
+            Err(error) => return Err(SignedFailure::NotCounted(error)),
+        };
+        sleep(REPEAT_AFTER).await;
+        let left = REQUEST_LIMIT.saturating_sub(started.elapsed());
+        // This refusal says that the removal is stored, so no later one can deny it.
+        let stored =
+            matches!(&first, ApprovalError::Refused(refusal) if refusal.code == "removal_conflict");
+        attempt(same, left).await.map_err(|error| {
+            if settles_the_first(&error) && !stored {
+                SignedFailure::NotCounted(error)
+            } else {
+                SignedFailure::MayHaveCounted(error)
+            }
+        })
     }
 
     fn url(&self, path: &str) -> Result<Url, ApprovalError> {
@@ -202,12 +303,11 @@ impl Http {
     async fn send<T: DeserializeOwned>(
         &self,
         route: Route,
-        bearer: &str,
-        request: RequestBuilder,
+        request: Request,
     ) -> Result<Reply<T>, ApprovalError> {
-        let mut response = request
-            .bearer_auth(bearer)
-            .send()
+        let mut response = self
+            .client
+            .execute(request)
             .await
             .map_err(|_| ApprovalError::Transport)?;
         let status = response.status().as_u16();
@@ -235,4 +335,11 @@ impl Http {
             date_ms,
         })
     }
+}
+
+fn build(request: RequestBuilder, bearer: &str) -> Result<Request, ApprovalError> {
+    request
+        .bearer_auth(bearer)
+        .build()
+        .map_err(|_| ApprovalError::Transport)
 }

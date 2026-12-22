@@ -1,10 +1,14 @@
 //! Answering new devices and removals from a phone (`docs/rdv-wire.md` §3.6).
 //!
 //! A phone signs each answer with a P-256 key in its secure hardware, and the key store asks
-//! the person every time. So one card that the person looked at leads to one prompt, one
-//! signature and one request. Nothing is sent again after a signature was made: a card that
-//! has changed, or a challenge that has expired, comes back as [`Outcome::Changed`] with what
-//! the service lists now, and a new answer needs a new look.
+//! the person every time. So one card that the person looked at leads to one prompt and one
+//! signature. A card that has changed, or a challenge that has expired, comes back as
+//! [`Outcome::Changed`] with what the service lists now, and a new answer needs a new look.
+//!
+//! If no usable answer to a signed request comes back, exactly the same request is sent once
+//! more, about a second later. The service returns the stored answer to it, so nothing counts
+//! twice and nobody is asked twice. Without an answer to the repeat either, the result is
+//! [`Outcome::Unconfirmed`] or [`ApprovalError::RegistrationUnconfirmed`].
 //!
 //! The order is: [`ApprovalClient::register_key`] once for each enrollment of the phone, then
 //! [`ApprovalClient::list`], then [`ApprovalClient::decide`] with one of the listed cards.
@@ -43,7 +47,7 @@ pub use fed_core::rdv::{
 };
 
 use crate::{account_deletion::required_nullable, control::wire::decode_device_token_claims};
-use http::{Http, Reply, Route};
+use http::{Http, Reply, Route, SignedFailure};
 use patience::Patience;
 
 /// Registry capability of a device that stores approval, removal and account-merge notices.
@@ -186,14 +190,17 @@ pub enum Outcome {
     /// This answer changed nothing: the card has changed, or its challenge expired or was
     /// used. Show what is there now; answering it needs a new look and a new prompt.
     Changed { now: CardNow },
-    /// The signed answer was sent, but no usable answer came back. It may have counted.
+    /// The signed answer was sent twice, but the service didn't confirm it. It may have counted.
+    /// `cause` is what the repeat ended with; after [`ApprovalError::RenewToken`], renew the
+    /// token and list again.
     Unconfirmed { now: CardNow, cause: ApprovalError },
 }
 
 /// Talks to the account service about approvals, for one device.
 ///
-/// Every request ends within 30 seconds. Every future here may be dropped at any time; if
-/// `decide` is dropped after the person signed, the answer may have counted, so list again.
+/// Every request ends within 30 seconds, a signed one together with its repeat. Every future
+/// here may be dropped at any time; if `decide` is dropped after the person signed, the answer
+/// may have counted, so list again.
 pub struct ApprovalClient {
     http: Http,
     device: PublicKey,
@@ -269,21 +276,20 @@ impl ApprovalClient {
             ed25519_sig_hex: device_signature,
             p256_sig_hex: signature,
         };
-        let reply = self
-            .http
-            .post::<PhoneRegistration>(
+        let expected = challenge.registration();
+        self.http
+            .post_signed(
                 Route::Register,
                 device_token,
                 "/v1/device-action-keys/register",
                 &proofs,
+                |registered: PhoneRegistration| (registered == expected).then_some(registered),
             )
-            .await;
-        match reply {
-            Ok(reply) if reply.value == challenge.registration() => Ok(reply.value),
-            Ok(_) => Err(ApprovalError::RegistrationUnconfirmed),
-            Err(error) if may_have_counted(&error) => Err(ApprovalError::RegistrationUnconfirmed),
-            Err(error) => Err(error),
-        }
+            .await
+            .map_err(|failure| match failure {
+                SignedFailure::NotCounted(error) => error,
+                SignedFailure::MayHaveCounted(_) => ApprovalError::RegistrationUnconfirmed,
+            })
     }
 
     /// Read what waits for an answer: new devices first, then removals.
@@ -310,8 +316,8 @@ impl ApprovalClient {
     /// Answer exactly the card that the person saw.
     ///
     /// Every member of the service's challenge is compared with `card` and `key`, and the
-    /// line to sign is rebuilt here, before `signer` is called. It is called at most once,
-    /// and at most one signed request is sent.
+    /// line to sign is rebuilt here, before `signer` is called. It is called at most once, and
+    /// what it signed is sent once, or twice unchanged if the first answer is lost.
     pub async fn decide(
         &self,
         device_token: &str,
@@ -349,22 +355,25 @@ impl ApprovalClient {
             challenge_id: &challenge.id,
             signature,
         };
-        match self.submit(device_token, card, answer, &proof).await {
-            Ok(outcome) => Ok(outcome),
-            Err(cause) if may_have_counted(&cause) => Ok(Outcome::Unconfirmed {
-                now: self.now(device_token, card).await,
-                cause,
-            }),
-            Err(ApprovalError::Refused(Refusal {
+        let error = match self.submit(device_token, card, answer, &proof).await {
+            Ok(outcome) => return Ok(outcome),
+            Err(SignedFailure::MayHaveCounted(cause)) => {
+                return Ok(Outcome::Unconfirmed {
+                    now: self.now(device_token, card).await,
+                    cause,
+                })
+            }
+            Err(SignedFailure::NotCounted(error)) => error,
+        };
+        match error {
+            ApprovalError::Refused(Refusal {
                 code: "challenge_expired" | "challenge_spent",
                 ..
-            })) => Ok(Outcome::Changed {
+            }) => Ok(Outcome::Changed {
                 now: self.now(device_token, card).await,
             }),
-            Err(error) if is_about_the_card(&error) => {
-                self.changed_or(device_token, card, error).await
-            }
-            Err(error) => Err(error),
+            error if is_about_the_card(&error) => self.changed_or(device_token, card, error).await,
+            error => Err(error),
         }
     }
 
@@ -461,7 +470,7 @@ impl ApprovalClient {
         card: &Card,
         answer: Answer,
         proof: &Proof<'_>,
-    ) -> Result<Outcome, ApprovalError> {
+    ) -> Result<Outcome, SignedFailure> {
         let action = action(card, answer);
         match card {
             Card::Device(DeviceCard { view, .. }) => {
@@ -470,16 +479,15 @@ impl ApprovalClient {
                     Answer::Cancel => (Route::CancelDevice, "cancelled"),
                 };
                 let path = format!("/v1/device/approvals/{}/{action}", view.enrollment_id);
-                let reply: Reply<EnrollmentResult> =
-                    self.http.post(route, device_token, &path, proof).await?;
-                let decided = reply.value.enrollment;
-                if decided.validate().is_err()
-                    || !same_device(&decided, view)
-                    || decided.state != state
-                {
-                    return Err(ApprovalError::InvalidReply);
-                }
-                Ok(Outcome::DeviceDecided(decided))
+                let accept = |EnrollmentResult { enrollment }| {
+                    (enrollment.validate().is_ok()
+                        && same_device(&enrollment, view)
+                        && enrollment.state == state)
+                        .then_some(Outcome::DeviceDecided(enrollment))
+                };
+                self.http
+                    .post_signed(route, device_token, &path, proof, accept)
+                    .await
             }
             Card::Removal(RemovalCard { view, .. }) => {
                 let (route, states): (_, &[&str]) = match answer {
@@ -489,16 +497,15 @@ impl ApprovalClient {
                     Answer::Cancel => (Route::CancelRemoval, &["cancelled"]),
                 };
                 let path = format!("/v1/device/removals/{}/{action}", view.removal_id);
-                let reply: Reply<RemovalResult> =
-                    self.http.post(route, device_token, &path, proof).await?;
-                let decided = reply.value.removal;
-                if decided.validate().is_err()
-                    || !same_removal(&decided, view)
-                    || !states.contains(&decided.state.as_str())
-                {
-                    return Err(ApprovalError::InvalidReply);
-                }
-                Ok(Outcome::RemovalDecided(decided))
+                let accept = |RemovalResult { removal }| {
+                    (removal.validate().is_ok()
+                        && same_removal(&removal, view)
+                        && states.contains(&removal.state.as_str()))
+                    .then_some(Outcome::RemovalDecided(removal))
+                };
+                self.http
+                    .post_signed(route, device_token, &path, proof, accept)
+                    .await
             }
         }
     }
@@ -714,22 +721,9 @@ async fn sign_with_approval_key(
     Ok(sent)
 }
 
-/// After a signed request: whether the service may have acted on it all the same. It answers
-/// `approval_unavailable` also when its own later step fails after the decision was stored.
-fn may_have_counted(error: &ApprovalError) -> bool {
-    matches!(
-        error,
-        ApprovalError::Transport
-            | ApprovalError::InvalidReply
-            | ApprovalError::Refused(Refusal {
-                code: "approval_unavailable",
-                ..
-            })
-    )
-}
-
 /// Failures that a card which has changed in the meantime explains. The service answers a
-/// question about an older version of a card with `invalid_request`.
+/// question about an older version of a card with `invalid_request`, and a signed answer to a card
+/// that another device decided meanwhile with `enrollment_conflict`.
 fn is_about_the_card(error: &ApprovalError) -> bool {
     match error {
         ApprovalError::ChallengeMismatch => true,
@@ -741,7 +735,6 @@ fn is_about_the_card(error: &ApprovalError) -> bool {
                 | "enrollment_cancelled"
                 | "enrollment_already_active"
                 | "removal_not_found"
-                | "removal_conflict"
                 | "removal_already_decided"
         ),
         _ => false,
