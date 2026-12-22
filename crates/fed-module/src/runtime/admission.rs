@@ -1,7 +1,11 @@
 use super::*;
 
 impl AccessProjection {
-    fn matches_context(&self, class: Option<DeviceClass>, exposure: &Arc<[ExposeEntry]>) -> bool {
+    pub(super) fn matches_context(
+        &self,
+        class: Option<DeviceClass>,
+        exposure: &Arc<[ExposeEntry]>,
+    ) -> bool {
         class == Some(self.class)
             && (Arc::ptr_eq(&self.exposure, exposure)
                 || self.exposure.as_ref() == exposure.as_ref())
@@ -235,6 +239,7 @@ impl PeerAdmission {
                 exposure_provenance: ExposureProvenance::Local,
                 authority_generation: 0,
                 capability_generation: 0,
+                grant_history: Default::default(),
                 offer_capability_generation: 0,
                 exposure_generation: 0,
                 latch_owner: None,
@@ -609,6 +614,9 @@ impl PeerAdmission {
         {
             Self::add_builtin_vault(&mut static_expose, device_enabled.as_deref());
         }
+        let generation = state.capability_generation;
+        let grant_lease = (include_builtin && !offers)
+            .then(|| state.grant_history.lease(generation, release_phone));
         DispatchAuthoritySnapshot {
             effective_verified: Self::effective_verified_locked(&state),
             device_class,
@@ -635,6 +643,7 @@ impl PeerAdmission {
             declared_grants,
             device_access_pending: Self::device_access_pending_locked(&state),
             device_enabled,
+            grant_lease,
         }
     }
 
@@ -675,7 +684,7 @@ impl PeerAdmission {
         })
     }
 
-    fn add_builtin_vault(
+    pub(super) fn add_builtin_vault(
         static_expose: &mut Arc<[ExposeEntry]>,
         enabled: Option<&BTreeSet<crate::device_access::Operation>>,
     ) {
@@ -723,7 +732,7 @@ impl PeerAdmission {
             .or_else(|| layered.then(Arc::default))
     }
 
-    fn access_projection_locked(
+    pub(super) fn access_projection_locked(
         state: &mut PeerAdmissionState,
         release_phone: bool,
     ) -> Option<&AccessProjection> {
@@ -2030,10 +2039,69 @@ impl PeerAdmission {
             && local.generation == expected.local_membership_generation
     }
 
+    /// Why no call of this session may start, or `None` if its calls may.
+    ///
+    /// Nothing was sent for the refused call, but neither code may say "never
+    /// ran". An answer names its effect, not the attempt. The calling machine
+    /// may already have resent the same effect on a new connection, where it
+    /// can be running. "Never ran" from the old connection would then invite a
+    /// second run under a new effect id. `refuse_unless_other_copy` finds only
+    /// a copy that has already arrived here.
+    ///
+    /// `fed_session_closed` leaves the outcome open until the calling machine
+    /// has reconnected and asked the ledger, which gives the proven answer. It
+    /// waits for the old session to end, so the code is only for a session
+    /// that is sure to end:
+    /// - a replaced or closed session has its fence cancelled, which ends its
+    ///   loop;
+    /// - `serving_admission_open` never opens again for a session. Whoever
+    ///   closes it also has the `bye` sent, directly or through a control for
+    ///   the connection manager. A profile reload whose control does not get
+    ///   through fails and is retried;
+    /// - a removed or suspended device, and this computer's own suspension,
+    ///   queue a control that is never dropped, and the connection manager
+    ///   then closes the session.
+    ///
+    /// A changed trust epoch closes the session only when its next call or
+    /// confirmation arrives, and an idle session may stay open for long. That
+    /// refusal keeps `fed_admission_fenced`, which is settled at once as
+    /// "outcome unknown".
+    fn session_refusal_locked(
+        state: &PeerAdmissionState,
+        local: &crate::roster::LocalMembershipGate,
+        expected: &DispatchAuthoritySnapshot,
+    ) -> Option<&'static str> {
+        let serving = state.session.as_ref().is_some_and(|session| {
+            session.generation == expected.session_generation
+                && session.serving_admission_open
+                && !session.fence.is_cancelled()
+        });
+        if !serving
+            || state.tombstoned
+            || state.tombstone_token.is_cancelled()
+            || state.membership_latched
+            || !local.allows_new
+        {
+            Some("fed_session_closed")
+        } else if !Self::session_admission_open_locked(state, local, expected)
+            || !Self::effective_verified_locked(state)
+        {
+            Some("fed_admission_fenced")
+        } else {
+            None
+        }
+    }
+
     /// Recheck every authorization predicate at the dispatch linearization
     /// point. The lock is held while the current trust and capability state are
     /// read and while the call is marked running, so a concurrent withdrawal
     /// cannot slip between validation and execution.
+    ///
+    /// Nothing has been sent for a call refused here. If its session goes on,
+    /// the code says so to the calling machine: `fed_not_exposed` when the
+    /// device may not make the call now, and `fed_not_ready` when it may, but
+    /// the grant changed since the call was checked or the module is not
+    /// available yet. [`Self::session_refusal_locked`] has the other codes.
     #[cfg(test)]
     pub(crate) fn final_start(
         self: &Arc<Self>,
@@ -2071,8 +2139,8 @@ impl PeerAdmission {
     }
 
     /// [`Self::subscription_still_exposed`] with its refusal: `fed_not_ready`
-    /// while the module's sharing is unavailable, otherwise
-    /// `fed_admission_fenced`.
+    /// while the module's sharing is unavailable or its grant just changed,
+    /// otherwise a code that says the watch is refused.
     pub(crate) fn subscription_recheck(
         self: &Arc<Self>,
         peer: &Peer,
@@ -2124,10 +2192,11 @@ impl PeerAdmission {
                     .as_ref()
                     .and_then(|entry| entry.device_class)
                     != Some(DeviceClass::Computer))
-            || !Self::session_admission_open_locked(&state, &local, snapshot)
-            || !Self::effective_verified_locked(&state)
         {
-            return Err("fed_admission_fenced");
+            return Err("fed_not_exposed");
+        }
+        if let Some(code) = Self::session_refusal_locked(&state, &local, snapshot) {
+            return Err(code);
         }
         // Checked against the current publication, after every gate above:
         // a module whose switches are not known yet is never dispatched, and
@@ -2146,19 +2215,16 @@ impl PeerAdmission {
         {
             return Err("fed_not_ready");
         }
-        let declaration_only = !batch_offer
-            && snapshot
-                .declaration_only_fence(peer, module, surface, name)
-                .is_some_and(|fence| {
-                    fence.permits_peer(
-                        state
-                            .roster_entry
-                            .as_ref()
-                            .and_then(|entry| entry.device_class),
-                        Self::release_phone_locked(&state),
-                    )
-                });
-        if declaration_only
+        let class = state
+            .roster_entry
+            .as_ref()
+            .and_then(|entry| entry.device_class);
+        let release_phone = Self::release_phone_locked(&state);
+        let declaration = (!batch_offer)
+            .then(|| snapshot.declaration_only_fence(peer, module, surface, name))
+            .flatten()
+            .filter(|fence| fence.permits_peer(class, release_phone));
+        if declaration.is_some()
             && state.device_access.as_ref().is_some_and(|input| {
                 input
                     .catalog
@@ -2167,83 +2233,58 @@ impl PeerAdmission {
                     .is_some_and(|declaration| declaration.unread)
             })
         {
-            return Err("fed_not_ready");
-        }
-        if (!batch_offer && snapshot.exposure_indeterminate)
-            || state.capability_generation != snapshot.capability_generation
-        {
-            if !batch_offer
-                && Self::restart_offers_locked(&state)
-                    .is_some_and(|offers| offers.contains(peer, surface, module, name))
-            {
-                return Err("fed_not_ready");
-            }
-            return Err("fed_admission_fenced");
-        }
-        let (mut static_expose, org_grant_exposure) = Self::sharing_exposure_locked(&state);
-        if surface == CallSurfaceKind::Management
-            && module == "claustrum"
-            && org_grant_exposure.is_none()
-            && (Self::release_phone_locked(&state)
-                || state
-                    .roster_entry
-                    .as_ref()
-                    .and_then(|entry| entry.device_class)
-                    == Some(DeviceClass::App))
-        {
-            Self::add_builtin_vault(&mut static_expose, snapshot.device_enabled.as_deref());
+            return Err(crate::forwarder::FED_NOT_READY);
         }
         // These built-ins use the live roster class instead of an exposure
         // entry. Unary dispatch checks the bind identity, and watches require
         // phones to have proved their release build before opening.
-        let exposed = if batch_offer {
-            crate::remote_pairing_batch::class_admits(
-                state
-                    .roster_entry
-                    .as_ref()
-                    .and_then(|entry| entry.device_class),
-            )
+        let builtin = if batch_offer {
+            Some(crate::remote_pairing_batch::class_admits(class))
         } else if crate::consent_key::is_approval_operation(module, surface, name) {
-            let class = state
-                .roster_entry
-                .as_ref()
-                .and_then(|entry| entry.device_class);
-            crate::consent_key::approval_class_admits(class, name)
-                && (name != crate::presence::WATCH
-                    || class == Some(DeviceClass::App)
-                    || Self::release_phone_locked(&state))
+            Some(
+                crate::consent_key::approval_class_admits(class, name)
+                    && (name != crate::presence::WATCH
+                        || class == Some(DeviceClass::App)
+                        || release_phone),
+            )
         } else if declared_operations::is_own_declared_operation_call(module, surface, name) {
-            let class = state
-                .roster_entry
-                .as_ref()
-                .and_then(|entry| entry.device_class);
-            declared_operations::class_admits_read(class)
+            Some(declared_operations::class_admits_read(class))
         } else {
-            snapshot.device_selects(surface, module, name)
-                && match surface {
-                    CallSurfaceKind::Tool => peer.exposes_tool(
-                        module,
-                        name,
-                        true,
-                        &static_expose,
-                        org_grant_exposure.as_deref(),
-                    ),
-                    CallSurfaceKind::Management => peer.exposes_operation(
-                        module,
-                        name,
-                        true,
-                        &static_expose,
-                        org_grant_exposure.as_deref(),
-                    ),
-                }
+            None
         };
-        if !exposed && !declaration_only {
-            if Self::restart_offers_locked(&state)
-                .is_some_and(|offers| offers.contains(peer, surface, module, name))
-            {
-                return Err("fed_not_ready");
+        // `allowed_now` reads only the current grants. `allowed` also asks that
+        // the snapshot has the same permission, because the call was placed on
+        // the grant found there.
+        let (allowed_now, allowed) = match builtin {
+            Some(admitted) => (admitted, admitted),
+            None => {
+                let current = grants::GrantProjection::current(&mut state, release_phone);
+                let listed = current
+                    .as_ref()
+                    .is_some_and(|grants| grants.lists(peer, surface, module, name));
+                let declared = current
+                    .as_ref()
+                    .and_then(|grants| grants.declaration(surface, module, name));
+                (
+                    listed || declared.is_some(),
+                    (listed && snapshot.device_selects(surface, module, name))
+                        || (declaration.is_some() && declaration == declared),
+                )
             }
-            return Err("fed_admission_fenced");
+        };
+        let operation = crate::device_access::Operation::for_call(surface, module, name);
+        if !allowed
+            || (!batch_offer && snapshot.exposure_indeterminate)
+            || !Self::grant_unchanged_locked(&state, snapshot, &operation)
+        {
+            let restarting = !batch_offer
+                && Self::restart_offers_locked(&state)
+                    .is_some_and(|offers| offers.contains(peer, surface, module, name));
+            return Err(if allowed_now || restarting {
+                crate::forwarder::FED_NOT_READY
+            } else {
+                "fed_not_exposed"
+            });
         }
         if check_rename && state.scope_rename_pending {
             return Err("fed_busy");
@@ -3213,6 +3254,7 @@ impl PeerAdmission {
             declared_grants: None,
             device_access_pending: false,
             device_enabled: None,
+            grant_lease: None,
         };
         Self::session_admission_open_locked(&state, &local, &snapshot).then(|| {
             InboundAdmissionPermit {

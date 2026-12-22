@@ -1421,6 +1421,9 @@ pub(crate) struct DispatchAuthoritySnapshot {
     /// Choices could not be loaded yet. An empty loaded choice set is ready.
     pub(crate) device_access_pending: bool,
     pub(crate) device_enabled: Option<Arc<BTreeSet<crate::device_access::Operation>>>,
+    /// Lets the last check pass a call whose own grant did not change, although
+    /// `capability_generation` rose. Only a snapshot that admits calls has it.
+    pub(crate) grant_lease: Option<GrantLease>,
 }
 
 impl DispatchAuthoritySnapshot {
@@ -1475,10 +1478,12 @@ struct PeerAdmissionState {
     /// exposure edits, trust changes must retire the old transport even after
     /// a reversible membership suspension is restored.
     authority_generation: u64,
-    /// In-memory static capability epoch. The last authorization check before
-    /// marking a call running rejects captured dispatch authority from before
-    /// an exposure edit, including withdrawal followed by re-exposure.
+    /// Rises whenever a grant of this device changes. The last authorization
+    /// check before a call is marked running refuses a call whose own grant
+    /// changed since it was captured, including one withdrawn and exposed
+    /// again; `grant_history` tells that from a change of another grant.
     capability_generation: u64,
+    grant_history: grants::GrantHistory,
     offer_capability_generation: u64,
     /// Durable generation of the last installed exposure record. Reconciliation
     /// uses it as the compare-and-swap base to avoid overwriting newer authority.
@@ -2451,6 +2456,14 @@ pub(crate) mod tests {
     }
     pub(crate) use own_declared_operations_tests::assert_group_free_pairing_access;
 
+    pub(crate) mod ended_session_tests {
+        include!("runtime/ended_session_tests.rs");
+    }
+
+    mod grants_tests {
+        include!("runtime/grants_tests.rs");
+    }
+
     mod catalog_drop_tests {
         include!("runtime/catalog_drop_tests.rs");
     }
@@ -2633,7 +2646,9 @@ use rendezvous::*;
 use sent_offer::SentOffer;
 
 mod grant_publication;
+mod grants;
 pub(crate) use grant_publication::{GrantPublication, GrantPublisher};
+pub(crate) use grants::GrantLease;
 
 mod session_preparation;
 #[cfg(test)]
@@ -2692,6 +2707,7 @@ source_files!(
         "runtime/dial.rs",
         "runtime/health.rs",
         "runtime/grant_publication.rs",
+        "runtime/grants.rs",
         "runtime/device_configuration.rs",
         "runtime/hub.rs",
         "runtime/leaf_bridge.rs",
@@ -2742,8 +2758,10 @@ source_files!(
         "runtime/catalog_send_cap_tests.rs",
         "runtime/device_removed_tests.rs",
         "runtime/dial_planning_churn_tests.rs",
+        "runtime/ended_session_tests.rs",
         "runtime/exposure_conformance.rs",
         "runtime/exposure_reload_tests.rs",
+        "runtime/grants_tests.rs",
         "runtime/health_keyed_tests.rs",
         "runtime/health_tests.rs",
         "runtime/join_error_tests.rs",

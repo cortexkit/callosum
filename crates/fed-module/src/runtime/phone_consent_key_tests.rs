@@ -1479,7 +1479,7 @@ async fn the_final_start_fence_admits_only_a_current_phone() {
         );
         assert_eq!(started.is_ok(), admitted, "{class:?}");
         if let Err(code) = started {
-            assert_eq!(code, "fed_admission_fenced");
+            assert_eq!(code, "fed_not_exposed");
         }
         peer.cleanup();
     }

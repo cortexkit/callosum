@@ -3220,6 +3220,7 @@ pub(crate) mod test_support {
                     declared_grants: None,
                     device_access_pending: false,
                     device_enabled: None,
+                    grant_lease: None,
                 }),
                 gate_open: AtomicBool::new(true),
                 membership_refused: AtomicBool::new(false),

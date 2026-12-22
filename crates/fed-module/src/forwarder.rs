@@ -1732,9 +1732,9 @@ impl<D: LocalDispatch> Forwarder<D> {
     }
 
     /// The terminal for a call the final-start fence refused. A route that no
-    /// longer permits the call is a definite refusal; a module whose sharing
-    /// became unavailable after the call was checked is transient, like the
-    /// same verdict at the first check; anything else is a fence.
+    /// longer permits the call is a definite refusal; a module or grant that
+    /// is not settled yet is transient, like the same verdict at the first
+    /// check.
     fn final_start_refusal(
         &self,
         code: &'static str,
@@ -1743,14 +1743,12 @@ impl<D: LocalDispatch> Forwarder<D> {
         name: &str,
         fenced_message: &'static str,
     ) -> (&'static str, &'static str) {
-        if matches!(code, "fed_busy" | "fed_not_exposed") {
+        if code != FED_NOT_READY {
             (code, fenced_message)
-        } else if !self.dispatch.permits_call(module, surface, name) {
-            ("fed_not_exposed", fenced_message)
-        } else if code == FED_NOT_READY {
+        } else if self.dispatch.permits_call(module, surface, name) {
             (FED_NOT_READY, MODULE_NOT_READY_MESSAGE)
         } else {
-            ("fed_admission_fenced", fenced_message)
+            ("fed_not_exposed", fenced_message)
         }
     }
 
@@ -5972,6 +5970,7 @@ mod tests {
             declared_grants: None,
             device_access_pending: false,
             device_enabled: None,
+            grant_lease: None,
         }
     }
 

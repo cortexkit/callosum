@@ -94,10 +94,9 @@ impl ReloadSession {
             watches,
         ];
         modules.extend(extra_module);
-        session
-            .shared
-            .catalog_tx
-            .send_replace(Some(Ok(Arc::new(sender_local_catalog(7, modules).with_test_registrations()))));
+        session.shared.catalog_tx.send_replace(Some(Ok(Arc::new(
+            sender_local_catalog(7, modules).with_test_registrations(),
+        ))));
         let routes = ScriptedRoutes::new();
         session.subscriptions = session_subscription_relay_with_routes(
             &session.shared,
@@ -379,7 +378,13 @@ async fn parked_mutation(widen_back: bool) {
         s.apply(&base_exposure());
     }
     release_tx.send(()).unwrap();
-    s.terminal(10, Some("fed_admission_fenced")).await;
+    // Nothing was sent. The code also says whether asking again can help.
+    let refusal = if widen_back {
+        "fed_not_ready"
+    } else {
+        "fed_not_exposed"
+    };
+    s.terminal(10, Some(refusal)).await;
     assert_eq!(
         s.dispatch.dispatched_calls(),
         0,

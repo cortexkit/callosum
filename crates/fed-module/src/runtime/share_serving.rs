@@ -118,13 +118,15 @@ impl PeerAdmission {
         // If the device's choices become unavailable, an otherwise authorized
         // call should retry even though the capability generation changed.
         let pending = Self::device_access_pending_locked(&state);
+        let operation =
+            crate::device_access::Operation::for_call(CallSurfaceKind::Management, module, method);
         if !Self::share_transport_supported_locked(&state)
             || !local.allows_new
             || !self.new_session_allowed_locked(&state, unix_now_ms())
             || !Self::effective_verified_locked(&state)
             || expected.is_some_and(|(snapshot, share_generation)| {
                 state.authority_generation != snapshot.authority_generation
-                    || (!pending && state.capability_generation != snapshot.capability_generation)
+                    || (!pending && !Self::grant_unchanged_locked(&state, snapshot, &operation))
                     || local.generation != snapshot.local_membership_generation
                     || state.share_generation != *share_generation
             })
@@ -174,16 +176,15 @@ impl PeerAdmission {
         // Share connections do not verify that a phone runs a release build.
         // Apply choices to the profile allowlist without granting declarations.
         let device_enabled = Self::device_enabled_locked(&mut state, false);
-        if device_enabled.as_ref().is_some_and(|enabled| {
-            !enabled.contains(&crate::device_access::Operation::for_call(
-                CallSurfaceKind::Management,
-                module,
-                method,
-            ))
-        }) {
+        if device_enabled
+            .as_ref()
+            .is_some_and(|enabled| !enabled.contains(&operation))
+        {
             return Err("fed_not_exposed");
         }
         let share_generation = state.share_generation;
+        let capability_generation = state.capability_generation;
+        let grant_lease = state.grant_history.lease(capability_generation, false);
         // Build the captured generations under this same lock, not a later snapshot.
         let snapshot = DispatchAuthoritySnapshot {
             device_class: state
@@ -196,7 +197,7 @@ impl PeerAdmission {
             exposure_indeterminate: false,
             session_generation: 0,
             authority_generation: state.authority_generation,
-            capability_generation: state.capability_generation,
+            capability_generation,
             local_membership_generation: local.generation,
             exposure_provenance: state.exposure_provenance,
             exposure_generation: state.exposure_generation,
@@ -206,6 +207,7 @@ impl PeerAdmission {
             declared_grants: None,
             device_access_pending: false,
             device_enabled,
+            grant_lease: Some(grant_lease),
         };
         Ok((snapshot, share_generation))
     }

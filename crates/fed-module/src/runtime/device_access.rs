@@ -201,7 +201,7 @@ impl Operation {
         }
     }
 
-    fn for_exposure(entry: &ExposeEntry) -> Self {
+    pub(super) fn for_exposure(entry: &ExposeEntry) -> Self {
         match entry {
             ExposeEntry::Tool { module, tool } => {
                 Self::for_call(CallSurfaceKind::Tool, module, tool)

@@ -633,8 +633,13 @@ impl PeerAdmission {
         )
     }
 
-    fn advance_catalog_authority_locked(state: &mut PeerAdmissionState, live: bool, offers: bool) {
-        let live = if live {
+    fn advance_catalog_authority_locked(
+        state: &mut PeerAdmissionState,
+        live_changed: bool,
+        offers: bool,
+        before: grants::GrantsBefore,
+    ) {
+        let live = if live_changed {
             state.capability_generation.checked_add(1)
         } else {
             Some(state.capability_generation)
@@ -647,6 +652,9 @@ impl PeerAdmission {
         if let (Some(live), Some(offers)) = (live, offers) {
             state.capability_generation = live;
             state.offer_capability_generation = offers;
+            if live_changed {
+                Self::record_grant_change_locked(state, before);
+            }
         } else {
             Self::close_locked(state, "capability generation exhausted");
         }
@@ -658,6 +666,7 @@ impl PeerAdmission {
         access: Option<Option<AccessInput>>,
     ) {
         let mut state = self.lock_state();
+        let before = Self::grants_before_change_locked(&mut state);
         let (mut live_changed, mut offers_changed) = access.map_or((false, false), |input| {
             Self::replace_access_input_locked(&mut state, input)
         });
@@ -678,7 +687,12 @@ impl PeerAdmission {
             state.draining_offer_modules = draining;
         }
         if live_changed || offers_changed || drain_changed {
-            Self::advance_catalog_authority_locked(&mut state, live_changed, offers_changed);
+            Self::advance_catalog_authority_locked(
+                &mut state,
+                live_changed,
+                offers_changed,
+                before,
+            );
             drop(state);
             self.publish_authority_change();
         }
