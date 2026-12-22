@@ -127,10 +127,10 @@ and commands such as `add-peer` and `roster retire`, pass `--store` where
 supported, or set `FED_STORE_PATH` to the daemon's managed `store.db`. The CLI
 does not create or migrate the store.
 
-QR pairing and attestation, `roster set-class`, `peer set-profile`,
-`expose add` and `expose remove`, `share` and `unpair` use the running local
-daemon's store. They no longer accept `--store`: remove it from old scripts and
-use the daemon that owns the store you mean to edit. Where an edit needs approval, verify it's you
+QR pairing and attestation, `roster set-class`, `peer set-profile`, and
+`expose add` and `expose remove` use the running local daemon's store. They no
+longer accept `--store`: remove it from old scripts and use the daemon that
+owns the store you mean to edit. Where an edit needs approval, verify it's you
 when the daemon asks: Touch ID or password on macOS, Windows Hello on Windows,
 and polkit or a typed confirmation in the terminal on Linux.
 

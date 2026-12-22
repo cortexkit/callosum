@@ -128,10 +128,7 @@ async fn unpair_with_ops(
             writeln!(notices).map_err(write_error)?;
         }
         if line.trim() != "yes" {
-            return Err(CliError::new(
-                EXIT_FAILURE,
-                "operator declined; nothing was unpaired",
-            ));
+            return Err(CliError::new(EXIT_FAILURE, "nothing was unpaired"));
         }
     }
 

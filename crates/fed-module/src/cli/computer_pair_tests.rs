@@ -268,33 +268,31 @@ async fn pair_computer_refuses_a_paired_computer_before_opening_a_window() {
         .await
         .unwrap_err();
     assert!(error.message.contains("only an available computer"));
-    assert!(
-        error.message.contains(
-            "Office Mac is paired; only an available computer can be paired. To pair it again, run ck callosum unpair Office Mac first."
-        ),
-        "{}",
-        error.message
-    );
     assert_eq!(ops.calls.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
-async fn pair_computer_unpair_hint_uses_a_display_safe_name() {
-    let ops = FakeOps::new(vec![]).with_devices(serde_json::json!([
-        {"fingerprint": "9f72ea0cf49536e3c66c787f705186df", "name": "Off\u{200b}ice", "state": "paired"},
-    ]));
-    let (_sender, mut answers) = tokio::sync::mpsc::channel(1);
-    let error = pair_computer(&ops, "Off\u{200b}ice", &mut answers, &mut Vec::new())
-        .await
-        .unwrap_err();
-    assert!(!error.message.contains('\u{1b}'), "{}", error.message);
-    assert!(
-        error
-            .message
-            .contains("To pair it again, run ck callosum unpair Office first."),
-        "{}",
-        error.message
-    );
+async fn pair_computer_names_unpair_only_for_a_paired_computer() {
+    let fingerprint = "9f72ea0cf49536e3c66c787f705186df";
+    for (state, hint) in [
+        (
+            "paired",
+            " To pair it again, first run ck callosum unpair 9f72ea0cf49536e3c66c787f705186df.",
+        ),
+        ("unavailable", ""),
+    ] {
+        let ops = FakeOps::new(vec![]).with_devices(serde_json::json!([
+            {"fingerprint": fingerprint, "name": "Off\u{200b}ice", "state": state},
+        ]));
+        let (_sender, mut answers) = tokio::sync::mpsc::channel(1);
+        let error = pair_computer(&ops, "Off\u{200b}ice", &mut answers, &mut Vec::new())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.message,
+            format!("Office is {state}; only an available computer can be paired.{hint}")
+        );
+    }
 }
 
 #[tokio::test]

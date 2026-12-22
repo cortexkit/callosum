@@ -55,9 +55,16 @@ fn choose(devices: &Value, wanted: &str) -> Result<String, CliError> {
         [device] => {
             let name = fed_core::pairing::display_safe(device["name"].as_str().unwrap_or(wanted));
             let state = device["state"].as_str().unwrap_or("unavailable");
-            Err(CliError::usage(format!(
-                "{name} is {state}; only an available computer can be paired. To pair it again, run ck callosum unpair {name} first."
-            )))
+            let mut message =
+                format!("{name} is {state}; only an available computer can be paired.");
+            if state == "paired" {
+                // The fingerprint, because a name with spaces would need quotes.
+                message.push_str(&format!(
+                    " To pair it again, first run ck callosum unpair {}.",
+                    device["fingerprint"].as_str().unwrap_or_default()
+                ));
+            }
+            Err(CliError::usage(message))
         }
         several => Err(CliError::usage(format!(
             "{} computers are named {wanted:?}; name one by fingerprint: {}",
