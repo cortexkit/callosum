@@ -7,6 +7,7 @@ use fed_core::{
 use tokio::time::sleep_until;
 
 use super::{batch::BatchChild, connect::LegResult, wire::Wire, *};
+use crate::proof::{make_pairing_proof, PairingProofOutcome, ProofChallenge, ProofSettlement};
 
 struct Closed {
     reason: PairingFailure,
@@ -46,13 +47,27 @@ impl<S: RemotePairingStore> Context<S> {
         batch: Option<&BatchChild>,
     ) -> PairingState {
         let mut matched = None;
+        let mut settlement = None;
         let result = tokio::select! {
             biased;
             () = self.work.stopping() => None,
             () = active.cancel.cancelled() => None,
             () = sleep_until(active.deadline) => Some(Err(PairingFailure::Expired.into())),
-            result = self.ceremony(active, &target, incoming, &mut matched, batch) => Some(result),
+            result = self.ceremony(active, &target, incoming, &mut matched, &mut settlement, batch) => Some(result),
         };
+        // Before the pin: once the target is pinned, a session can start and ask
+        // the app for the key that this pairing's proof was made with.
+        if let Some(settlement) = settlement {
+            settlement
+                .settle(match &result {
+                    Some(Ok(_)) => PairingProofOutcome::Accepted,
+                    // The target can grant only after this device's match.
+                    _ if matched.is_none() => PairingProofOutcome::Refused,
+                    Some(Err(closed)) if closed.discard_receipt => PairingProofOutcome::Refused,
+                    _ => PairingProofOutcome::Unknown,
+                })
+                .await;
+        }
         // After a recorded match the receipt stays unless the target refused
         // explicitly: the target may have granted, so the outcome is "result
         // not received" and Check status can recover it.
@@ -129,6 +144,7 @@ impl<S: RemotePairingStore> Context<S> {
         active: &Arc<Active>,
         target: &PairingTarget,
         incoming: mpsc::Receiver<LegResult>,
+        settlement: &mut Option<ProofSettlement>,
         batch: Option<&BatchChild>,
     ) -> Result<Completed, Closed> {
         let leg = self.choose(active, target, incoming).await?;
@@ -202,19 +218,21 @@ impl<S: RemotePairingStore> Context<S> {
             exchange.transcript_hash(&commit, &own_nonce, &nonce_i)
         };
 
-        if active.start.class == Class::Phone {
-            let proof = tokio::select! {
+        if let (Class::Phone, Some(hook)) = (active.start.class, &self.proof) {
+            active.states.send_replace(PairingState::MakingProof);
+            let made = tokio::select! {
                 biased;
                 frame = wire.receive() => return Err(unexpected(frame)),
-                proof = async {
-                    match batch {
-                        Some(batch) => batch.attest(remote_pair::attestation_client_data_hash(&claim.handshake_hash)).await,
-                        None => phone_attestation(self.hooks.as_ref(), &claim.handshake_hash).await,
-                    }
-                } => proof,
+                made = make_pairing_proof(
+                    hook,
+                    peer,
+                    ProofChallenge::remote_pairing(&claim.handshake_hash),
+                    deadline,
+                ) => made,
             };
-            if let Some(proof) = proof {
-                wire.send(Frame::Attestation(proof), deadline).await?;
+            if let Some((frame, duty)) = made {
+                settlement.insert(duty).sending();
+                wire.send_encoded(&frame, deadline).await?;
             }
         }
         Ok(Completed {
@@ -230,6 +248,7 @@ impl<S: RemotePairingStore> Context<S> {
         target: &PairingTarget,
         incoming: mpsc::Receiver<LegResult>,
         matched: &mut Option<PairingReceipt>,
+        settlement: &mut Option<ProofSettlement>,
         batch: Option<&BatchChild>,
     ) -> Result<(PairingReceipt, Option<MachineId>), Closed> {
         let Completed {
@@ -244,7 +263,7 @@ impl<S: RemotePairingStore> Context<S> {
                     None => std::future::pending().await,
                 }
             } => return Err(reason.into()),
-            result = self.exchange(active, target, incoming, batch) => result?,
+            result = self.exchange(active, target, incoming, settlement, batch) => result?,
         };
         let deadline = active.deadline;
         let peer = wire.noise.peer_static();
@@ -327,12 +346,6 @@ impl<S: RemotePairingStore> Context<S> {
     }
 }
 
-async fn phone_attestation(hooks: &dyn PairingHooks, handshake_hash: &Hash) -> Option<Attestation> {
-    hooks
-        .attest(remote_pair::attestation_client_data_hash(handshake_hash))
-        .await
-}
-
 fn refused(reason: PairingFailure) -> PairingState {
     PairingState::NotGranted {
         reason,
@@ -370,20 +383,33 @@ fn unexpected(frame: Result<Option<Frame>, PairingFailure>) -> Closed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proof::{PairingProof, ProofError, SessionProof};
     use std::sync::Mutex;
 
     #[derive(Default)]
     struct HashObserver(Mutex<Vec<Hash>>);
 
     #[async_trait]
-    impl PairingHooks for HashObserver {
-        async fn confirm(&self, _: PairingDetails) -> Decision {
-            unreachable!()
+    impl AppProof for HashObserver {
+        async fn pairing_proof(
+            &self,
+            _: PublicKey,
+            challenge: ProofChallenge,
+        ) -> Result<Option<PairingProof>, ProofError> {
+            self.0.lock().unwrap().push(challenge.client_data_hash());
+            Ok(None)
         }
 
-        async fn attest(&self, hash: Hash) -> Option<Attestation> {
-            self.0.lock().unwrap().push(hash);
-            None
+        async fn pairing_proof_settled(&self, _: PublicKey, _: PairingProofOutcome) {
+            unreachable!("no proof was made")
+        }
+
+        async fn session_proof(
+            &self,
+            _: PublicKey,
+            _: ProofChallenge,
+        ) -> Result<Option<SessionProof>, ProofError> {
+            unreachable!("a pairing has no session")
         }
     }
 
@@ -400,10 +426,16 @@ mod tests {
                     .try_into()
                     .unwrap()
             };
-            let observer = HashObserver::default();
-            assert!(phone_attestation(&observer, &decode("handshake_hash"))
-                .await
-                .is_none());
+            let observer = Arc::new(HashObserver::default());
+            let hook: Arc<dyn AppProof> = observer.clone();
+            assert!(make_pairing_proof(
+                &hook,
+                PublicKey::try_from_bytes([9; 32]).unwrap(),
+                ProofChallenge::remote_pairing(&decode("handshake_hash")),
+                Instant::now() + Duration::from_secs(30),
+            )
+            .await
+            .is_none());
             assert_eq!(
                 *observer.0.lock().unwrap(),
                 [decode("attestation_client_data_hash")]

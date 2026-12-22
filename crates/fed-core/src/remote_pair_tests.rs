@@ -594,6 +594,89 @@ fn decodes_each_frame_and_refusal() {
     }
 }
 
+/// Feed `frames` in small chunks to a decoder whose proof slot is open, and
+/// name each decoded frame, up to and including the first error.
+fn decode_in_open_slot(frames: &[Vec<u8>]) -> String {
+    let mut decoder = Decoder::new();
+    decoder.open_attestation_slot(Class::Phone).unwrap();
+    let mut seen = Vec::new();
+    for frame in frames {
+        for chunk in frame.chunks(19) {
+            match decoder.feed(chunk) {
+                Ok((_, None)) => {}
+                Ok((_, Some(ReceivedFrame::InvalidAttestation))) => seen.push("NoMark".to_owned()),
+                Ok((_, Some(ReceivedFrame::Frame(Frame::Match(true))))) => {
+                    seen.push("Match".to_owned())
+                }
+                Ok((_, other)) => panic!("{other:?}"),
+                Err(error) => {
+                    seen.push(format!("{error:?}"));
+                    return seen.join(",");
+                }
+            }
+        }
+    }
+    seen.join(",")
+}
+
+#[test]
+fn android_proof_in_the_slot_earns_no_mark_and_every_other_shape_is_a_violation() {
+    let wire = |header: &str| crate::frame::encode_frame(header.as_bytes(), &[]).unwrap();
+    let matched = Frame::Match(true).encode();
+    let android = |chain: &str| {
+        format!(
+            r#"{{"type":"pairing_attestation","format":"android-key-attestation","chain":{chain}}}"#
+        )
+    };
+    let certificate = "A".repeat(4000);
+    let long_chain = format!(r#"["{certificate}","{certificate}","{certificate}"]"#);
+    // Judging the certificates is the verifier's job, so an empty chain and bad
+    // base64 are bad proofs, not malformed frames.
+    for chain in [r#"["AAAA","AQ"]"#, "[]", r#"["not base64!"]"#, &long_chain] {
+        assert_eq!(
+            decode_in_open_slot(&[wire(&android(chain)), matched.clone()]),
+            "NoMark,Match",
+            "{chain:.40}"
+        );
+    }
+
+    let good = android(r#"["AAAA"]"#);
+    assert_eq!(
+        decode_in_open_slot(&[wire(&good), wire(&good)]),
+        "NoMark,UnexpectedAttestation"
+    );
+    assert_eq!(
+        Frame::decode(&wire(&good)),
+        Err(FrameError::UnexpectedAttestation)
+    );
+    let oversized = android(&format!(r#"["{}"]"#, "A".repeat(ATTESTATION_HEADER_MAX)));
+    for (header, error) in [
+        (good.replace("android-key-attestation", "other"), "BadField"),
+        (
+            good.replace(r#""android-key-attestation""#, "null"),
+            "BadField",
+        ),
+        (android(r#""AAAA""#), "BadField"),
+        (android(r#"["AAAA",1]"#), "BadField"),
+        (good.replace(r#","chain":["AAAA"]"#, ""), "Members"),
+        (good.replace('}', r#","extra":1}"#), "Members"),
+        (good.replace('}', r#","key_id":"AA"}"#), "Members"),
+        (
+            good.replace(r#""format":"android-key-attestation","#, ""),
+            "Members",
+        ),
+        (oversized, "HeaderTooLong"),
+    ] {
+        assert_eq!(
+            decode_in_open_slot(&[wire(&header)]),
+            error,
+            "{header:.120}"
+        );
+    }
+    let with_body = crate::frame::encode_frame(good.as_bytes(), &[1]).unwrap();
+    assert_eq!(decode_in_open_slot(&[with_body]), "Body");
+}
+
 #[test]
 fn streams_exactly_one_optional_attestation_and_rejects_malformed_frames() {
     let (_, frames) = vector_inputs();

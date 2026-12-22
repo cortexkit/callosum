@@ -962,11 +962,17 @@ async fn parallel(count: usize, mismatch_sample: bool) {
     }
     script.publish(finish(notice, BatchOutcome::Completed));
     let result = done(&script.handle).await;
-    for i in first..opened_count {
-        assert_eq!(result.targets[i].state, BatchTargetState::Granted);
-        assert!(fixture.store.is_pinned(public[i]).unwrap());
+    for (target, key) in result
+        .targets
+        .iter()
+        .zip(&public)
+        .take(opened_count)
+        .skip(first)
+    {
+        assert_eq!(target.state, BatchTargetState::Granted);
+        assert!(fixture.store.is_pinned(*key).unwrap());
         assert_eq!(
-            fixture.engine.peer_machine_id(public[i]).await.unwrap(),
+            fixture.engine.peer_machine_id(*key).await.unwrap(),
             Some(TARGET_MACHINE_ID)
         );
     }
@@ -1438,6 +1444,11 @@ async fn batch_paired_route_uses_live_watch_and_durable_mutations_without_capabi
     opened(&mut watch.targets[0], &binding);
     computer.send(notice.clone(), &send(&watch)).await;
     let (mut target, attempt) = exchange(&fixture, &listener, &fixture.peer, &binding).await;
+    // A phone in a batch proves itself through the same hook.
+    assert_eq!(
+        target.read_phone_attestation().await,
+        Frame::Attestation(Attestation::new([7; 32], vec![1, 2, 3]).unwrap())
+    );
     let report: OfferReportParams = serde_json::from_value(
         acknowledge_mutation(&mut computer, "callosum.remote_pairing_offer_report").await,
     )

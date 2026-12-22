@@ -63,11 +63,6 @@ pub trait BatchHooks: Send + Sync {
 
     /// Notify the user about a possible interception. Return promptly.
     fn alert(&self, target: &BatchConsentTarget, kind: BatchAlert);
-
-    /// Optionally create the phone proof, as in [`PairingHooks::attest`].
-    async fn attest(&self, _client_data_hash: Hash) -> Option<Attestation> {
-        None
-    }
 }
 
 /// Local state for one target. Only `Granted` means a pin is durable.
@@ -709,7 +704,6 @@ impl<S: RemotePairingStore + RegistryStore> Run<S> {
         let batch = BatchChild {
             route: Arc::clone(&self.route),
             target: LowerHex(*child.target.key.as_bytes()),
-            hooks: Arc::clone(&self.hooks),
             updates,
             progress: self.progress.clone(),
         };
@@ -759,7 +753,9 @@ fn store_end(error: CoordinatorError) -> BatchEnd {
     }
 }
 
-fn registry_target(peer: PublicKey, row: RegistryRow) -> Option<PairingTarget> {
+/// The computer that this row of the account's signed device list describes, or
+/// `None` if the row isn't a computer that a phone or app can pair with.
+pub(crate) fn registry_target(peer: PublicKey, row: RegistryRow) -> Option<PairingTarget> {
     // A row still in the live mirror can be offline according to the cloud.
     // Only desktop computers that advertise federation serving are targets.
     if !matches!(row.platform.as_str(), "macos" | "linux" | "windows")
@@ -838,7 +834,6 @@ async fn channel_lost(mut updates: watch::Receiver<OfferWatchReply>) {
 pub(super) struct BatchChild {
     route: Arc<Route>,
     target: wire::Key,
-    hooks: Arc<dyn BatchHooks>,
     updates: watch::Receiver<OfferWatchReply>,
     progress: watch::Sender<BatchProgress>,
 }
@@ -846,10 +841,6 @@ pub(super) struct BatchChild {
 impl BatchChild {
     pub(super) fn confirmer(&self) -> PublicKey {
         self.route.confirmer
-    }
-
-    pub(super) async fn attest(&self, hash: Hash) -> Option<Attestation> {
-        self.hooks.attest(hash).await
     }
 
     pub(super) fn awaiting_grant(&self) {

@@ -11,9 +11,10 @@ use fed_core::{
     },
     rdv::DRAIN_SETTLE_BUDGET_MS,
     session::{
-        catalog_header, CloseReason, HelloError, HelloParams, NegotiatedSession, OutboundFrame,
-        SessionDriver, SessionEvent, SessionHandle, FEATURE_ECHO_V1, FEATURE_EFFECTS_V1,
-        FEATURE_EFFECTS_V2, FEATURE_FRAMED_CALLS_V1, FEATURE_MGMT_V1, FEATURE_SUBSCRIBE_V1,
+        catalog_header, send_standalone_frame_bounded, CloseReason, HelloError, HelloParams,
+        NegotiatedSession, OutboundFrame, SessionDriver, SessionEvent, SessionHandle,
+        FEATURE_ECHO_V1, FEATURE_EFFECTS_V1, FEATURE_EFFECTS_V2, FEATURE_FRAMED_CALLS_V1,
+        FEATURE_MGMT_V1, FEATURE_SUBSCRIBE_V1,
     },
     share::SessionKind,
     time::LastHeard,
@@ -22,7 +23,7 @@ use fed_core::{
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     task::JoinHandle,
-    time::{timeout, timeout_at},
+    time::{timeout, timeout_at, Instant},
 };
 
 use crate::{
@@ -30,7 +31,9 @@ use crate::{
     dial::{exchange_admitted_hello, AdmittedHelloError, DialError},
     link_check::Liveness,
     origin::Snapshot,
-    pending_status_queries, read_epoch_watermark,
+    pending_status_queries,
+    proof::{make_session_proof, ProofChallenge},
+    read_epoch_watermark,
     renewal::TerminalReason,
     route_status_reply,
     work::Work,
@@ -258,6 +261,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         let generation = self
             .store_call(ClientStore::next_catalog_generation)
             .await?;
+        self.send_session_proof(&mut stream, &mut noise).await?;
         let initiator = noise.is_initiator();
         let (mut driver, handle, mut events) = SessionDriver::new_with_catalog_credit_pool(
             stream,
@@ -445,6 +449,27 @@ impl<S: ClientStore> ClientCoordinator<S> {
             exit
         })?;
         Ok((session, route_task))
+    }
+
+    /// Send the app's proof as the first frame after hello, where fed-wire
+    /// §3.6.1 requires it. The driver starts only afterwards, because it could
+    /// write a keepalive or an answer first. Only a broken connection is an
+    /// error: the session goes on without a missing, failed or slow proof.
+    async fn send_session_proof<T: AsyncWrite + Unpin>(
+        &self,
+        stream: &mut T,
+        noise: &mut NoiseSession,
+    ) -> Result<(), LeafSessionError> {
+        let Some(hook) = &self.proof else {
+            return Ok(());
+        };
+        let challenge = ProofChallenge::session(&noise.handshake_hash());
+        let Some(frame) = make_session_proof(hook, noise.peer_static(), challenge).await else {
+            return Ok(());
+        };
+        send_standalone_frame_bounded(stream, noise, &frame, Instant::now() + QUEUE_TIMEOUT)
+            .await
+            .map_err(|_| LeafSessionError::SessionClosed)
     }
 
     async fn leaf_epoch_poisoned(

@@ -3,6 +3,9 @@ use std::{num::NonZeroU64, time::SystemTime};
 use async_trait::async_trait;
 use cortexkit_fed_client::{
     control::{relay_control_channel, RegistryMirror, RelayControlHandle},
+    proof::{
+        AppProof, PairingProof, PairingProofOutcome, ProofChallenge, ProofError, SessionProof,
+    },
     remote_pairing::{
         PairingDetails, PairingFailure, PairingHandle, PairingHooks, PairingReceipt, PairingRecord,
         PairingStart, PairingStartError, PairingState, PairingStatus, PairingTarget, RemotePairing,
@@ -180,6 +183,9 @@ type Prompt = (PairingDetails, oneshot::Sender<Decision>);
 struct Hooks {
     prompt: mpsc::UnboundedSender<Prompt>,
     attest: mpsc::UnboundedSender<Hash>,
+    proof: Mutex<PairingProof>,
+    settled: Mutex<Vec<(PublicKey, PairingProofOutcome, bool)>>,
+    store: Arc<MemoryStore>,
 }
 
 #[async_trait]
@@ -189,10 +195,35 @@ impl PairingHooks for Hooks {
         let _ = self.prompt.send((details, decision));
         received.await.unwrap_or(Decision::Decline)
     }
+}
 
-    async fn attest(&self, hash: Hash) -> Option<Attestation> {
-        self.attest.send(hash).unwrap();
-        Some(Attestation::new([7; 32], vec![1, 2, 3]).unwrap())
+#[async_trait]
+impl AppProof for Hooks {
+    async fn pairing_proof(
+        &self,
+        _: PublicKey,
+        challenge: ProofChallenge,
+    ) -> Result<Option<PairingProof>, ProofError> {
+        self.attest.send(challenge.client_data_hash()).unwrap();
+        Ok(Some(self.proof.lock().unwrap().clone()))
+    }
+
+    async fn pairing_proof_settled(&self, computer: PublicKey, outcome: PairingProofOutcome) {
+        // Finishing late shows that the pairing waits for the app.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let pinned = self.store.is_pinned(computer).unwrap();
+        self.settled
+            .lock()
+            .unwrap()
+            .push((computer, outcome, pinned));
+    }
+
+    async fn session_proof(
+        &self,
+        _: PublicKey,
+        _: ProofChallenge,
+    ) -> Result<Option<SessionProof>, ProofError> {
+        Ok(None)
     }
 }
 
@@ -210,15 +241,25 @@ impl Fixture {
     fn new() -> Self {
         let (peer, leaf) = ordered_keys();
         let store = MemoryStore::new();
-        let engine = Arc::new(Client::new(Arc::clone(&store)));
         let (prompt, prompts) = mpsc::unbounded_channel();
         let (attest, attestations) = mpsc::unbounded_channel();
+        let hooks = Arc::new(Hooks {
+            prompt,
+            attest,
+            proof: Mutex::new(PairingProof::AppAttest {
+                key_id: [7; 32],
+                attestation: vec![1, 2, 3],
+            }),
+            settled: Mutex::default(),
+            store: Arc::clone(&store),
+        });
+        let engine = Arc::new(Client::new(Arc::clone(&store)).with_proof(hooks.clone()));
         Self {
             leaf,
             peer,
             engine,
             store,
-            hooks: Arc::new(Hooks { prompt, attest }),
+            hooks,
             prompts,
             attestations,
         }
@@ -658,6 +699,81 @@ async fn d_role_target_relay_consumes_before_nonce_and_calls_phone_attestation_o
     assert!(guarded(route).await.unwrap().unwrap());
     assert!(fixture.pinned());
     assert!(fixture.attestations.try_recv().is_err());
+    // The app had finished with its key before the target was pinned.
+    assert_eq!(
+        *fixture.hooks.settled.lock().unwrap(),
+        [(t, PairingProofOutcome::Accepted, false)]
+    );
+}
+
+/// The target must be the computer being paired, the proof must come before the
+/// code, and the app hears of the end before the pairing is over.
+#[tokio::test]
+async fn d_role_android_proof_precedes_the_code_and_is_settled_by_each_end() {
+    for (end, outcome) in [
+        ("decline", PairingProofOutcome::Refused),
+        ("bye before the match", PairingProofOutcome::Refused),
+        ("not granted", PairingProofOutcome::Refused),
+        ("lost result", PairingProofOutcome::Unknown),
+        ("cancel after the match", PairingProofOutcome::Unknown),
+        ("granted", PairingProofOutcome::Accepted),
+    ] {
+        let mut fixture = Fixture::new();
+        let android = PairingProof::AndroidKey {
+            chain: vec![vec![1; 900], vec![2; 900]],
+        };
+        *fixture.hooks.proof.lock().unwrap() = android.clone();
+        let listener = listen().await;
+        let client = fixture.client(None);
+        let handle = client
+            .start(fixture.target(Some(&listener)), Class::Phone)
+            .await
+            .unwrap();
+        let mut states = handle.states();
+        let mut peer = Target::direct(&listener, &fixture, Purpose::Pair).await;
+        let inputs = peer.start_exchange(Class::Phone).await;
+        let attempt = peer.finish_exchange(&fixture, Mode::Direct, inputs).await;
+        let mut bytes = Vec::new();
+        guarded(peer.noise.recv_chunk(&mut peer.stream, &mut bytes))
+            .await
+            .unwrap();
+        assert_eq!(bytes, android.frame().unwrap(), "{end}");
+        let details = guarded(
+            states.wait_for(|state| matches!(state, PairingState::AwaitingConfirmation(_))),
+        );
+        details.await.unwrap();
+
+        let target_key = *fixture.peer.public().as_bytes();
+        let code = remote_pair::code(&attempt.transcript_hash);
+        match end {
+            "decline" => fixture.answer(code, Decision::Decline).await,
+            "bye before the match" => peer.send(Frame::Bye(ByeCode::Expired)).await,
+            _ => {
+                fixture.answer(code, Decision::Confirm).await;
+                assert_eq!(peer.read().await, Frame::Match(true), "{end}");
+            }
+        }
+        match end {
+            "not granted" => peer.send(Frame::Result(Outcome::NotGranted)).await,
+            "lost result" => peer.stream.shutdown().await.unwrap(),
+            "cancel after the match" => handle.cancel(),
+            "granted" => {
+                peer.send(Frame::Result(Outcome::Granted {
+                    target_key,
+                    machine_id: None,
+                }))
+                .await;
+            }
+            _ => {}
+        }
+        let state = terminal(&handle).await;
+        assert_eq!(
+            *fixture.hooks.settled.lock().unwrap(),
+            [(fixture.peer.public(), outcome, false)],
+            "{end}: {state:?}"
+        );
+        assert_eq!(fixture.pinned(), end == "granted", "{end}");
+    }
 }
 
 #[tokio::test]

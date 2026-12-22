@@ -268,6 +268,7 @@ pub struct ClientCoordinator<S> {
     pub(crate) catalog_credits: CatalogCreditPool,
     pub(crate) connector: Arc<dyn DirectConnector>,
     pub(crate) sleep_clock: Arc<dyn SleepClock>,
+    pub(crate) proof: Option<Arc<dyn crate::proof::AppProof>>,
 }
 
 #[derive(Default)]
@@ -322,7 +323,16 @@ impl<S: ClientStore> ClientCoordinator<S> {
             catalog_credits: CatalogCreditPool::new(CATALOG_BODY_BUDGET),
             connector: Arc::new(TcpConnector),
             sleep_clock: Arc::new(SystemSleepClock),
+            proof: None,
         }
+    }
+
+    /// Let the app prove that it is a genuine release build, in each session and
+    /// in remote pairing. Set it before the first session or pairing is opened.
+    /// Without it, no proof is sent.
+    pub fn with_proof(mut self, proof: Arc<dyn crate::proof::AppProof>) -> Self {
+        self.proof = Some(proof);
+        self
     }
 
     #[cfg(test)]
