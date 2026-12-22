@@ -61,7 +61,7 @@ fn doctor_v1_conformance() {
             "check.full",
             "fix.stale_digest",
             "fix.module_running",
-            "fix.no_terminal",
+            "fix.no_presence_prompt",
             "fix.full_recheck",
             "fix.no_change_on_refusal",
             "manifest.valid",
@@ -75,7 +75,7 @@ fn doctor_v1_conformance() {
             (
                 "fix.stale_digest"
                     | "fix.module_running"
-                    | "fix.no_terminal"
+                    | "fix.no_presence_prompt"
                     | "fix.full_recheck"
                     | "fix.no_change_on_refusal",
                 Outcome::Skipped { .. }
