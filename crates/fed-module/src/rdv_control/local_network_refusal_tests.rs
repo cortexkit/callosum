@@ -237,30 +237,19 @@ fn only_macos_has_a_native_sender() {
     }
 }
 
-/// The real socket. Which of the two clear answers comes depends on whether
-/// macOS allows the program that runs the tests.
+/// The real socket, sent over loopback. That needs no permission and no
+/// network, so it gives the same answer on every Mac and never makes macOS ask.
 #[cfg(target_os = "macos")]
 #[test]
-fn a_real_send_gives_a_clear_answer_and_a_foreign_address_does_not() {
-    let foreign = Ipv4Addr::new(192, 0, 2, 1);
+fn a_real_send_works_over_loopback_and_a_foreign_address_is_unclear() {
     assert_eq!(
-        send_empty_query(foreign).unwrap_err().kind(),
+        LocalSend::from(send_empty_query(Ipv4Addr::LOCALHOST)),
+        Worked
+    );
+    let foreign = send_empty_query(Ipv4Addr::new(192, 0, 2, 1));
+    assert_eq!(
+        foreign.as_ref().unwrap_err().kind(),
         ErrorKind::AddrNotAvailable
     );
-    let table = super::super::enumerate_interface_table().unwrap();
-    let own = table
-        .interfaces
-        .iter()
-        .flat_map(|interface| &interface.addresses)
-        .find_map(|address| match address {
-            IpAddr::V4(ip) if ip.is_private() && on_network_hardware(&table, *ip) => Some(*ip),
-            _ => None,
-        });
-    let Some(own) = own else {
-        eprintln!("this computer has no private Wi-Fi or Ethernet address to send from");
-        return;
-    };
-    let sent = send_empty_query(own);
-    eprintln!("a send from Wi-Fi or Ethernet gave {sent:?}");
-    assert_ne!(LocalSend::from(sent), Unclear);
+    assert_eq!(LocalSend::from(foreign), Unclear);
 }
