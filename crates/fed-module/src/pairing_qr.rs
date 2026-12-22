@@ -382,6 +382,44 @@ impl PairingQr {
         }
     }
 
+    /// `callosum.pairing_qr_cancel`: ends an active window without prompting,
+    /// answering `{"result":"cancelled"}`. A window that has already ended
+    /// answers `fed_pairing_not_pending`, an unknown id `fed_pairing_not_found`.
+    pub async fn cancel(&self, caller: Option<&Principal>, value: &Value) -> HandlerOutcome {
+        if let Err(refusal) = authorize(caller) {
+            return refusal;
+        }
+        if !value["params"].is_object() {
+            return error("fed_bad_request", "invalid QR pairing params");
+        }
+        let p: WindowParams = match params(value) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        // Serialize with a confirmation's commit: the commit holds this lock
+        // from its post-approval recheck to the end of its store write. While
+        // a prompt is open the lock is free, so cancel ends the window first
+        // and the prompt's `window_ended` arm withdraws it. Once a commit holds
+        // the lock, cancel waits and then sees the ended window rather than
+        // undoing it. Cancels also exclude each other here, and the store's
+        // write transaction makes the one transition atomic across processes.
+        let guard = self.confirms.clone().lock_owned().await;
+        let store = Arc::clone(&self.managed_store);
+        // Keep the lock inside the blocking task, as commit_confirmation does,
+        // so a dropped request future cannot unlock a write still in progress.
+        match crate::blocking::run_blocking("QR window cancel", move || {
+            let _guard = guard;
+            store.qr_decline_active(p.window_id, now_ms())
+        })
+        .await
+        {
+            Ok(Ok(Some(true))) => response(json!({"result":"cancelled"})),
+            Ok(Ok(Some(false))) => error("fed_pairing_not_pending", "QR window has already ended"),
+            Ok(Ok(None)) => error("fed_pairing_not_found", "QR window not found"),
+            _ => error("fed_target_unavailable", "could not cancel QR window"),
+        }
+    }
+
     async fn pending(&self, id: i64) -> Result<(QrWindow, QrApproval), HandlerOutcome> {
         let store = self.store.clone();
         match crate::blocking::run_blocking("QR pending read", move || {
@@ -2155,5 +2193,1243 @@ mod tests {
         );
         assert_eq!(f.row(id).state, "declined");
         assert!(f.store.roster_entry(f.phone).unwrap().is_none());
+    }
+
+    fn cancel_req(id: i64) -> Value {
+        json!({"method": crate::PAIRING_QR_CANCEL_OPERATION, "params": {"window_id": id}})
+    }
+
+    async fn cancel_window(service: &Arc<PairingQr>, id: i64) -> HandlerOutcome {
+        service
+            .cancel(Some(&Principal::Direct), &cancel_req(id))
+            .await
+    }
+
+    fn qr_audit_decisions(f: &Fixture) -> Vec<String> {
+        rusqlite::Connection::open(&f.path)
+            .unwrap()
+            .prepare("SELECT decision FROM fed_audit WHERE tool = 'pair_qr' ORDER BY row_id")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    async fn next_value(rx: &mut tokio::sync::mpsc::UnboundedReceiver<Value>) -> Value {
+        tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv())
+            .await
+            .expect("watch notice within 30 s")
+            .expect("watch channel open")
+    }
+
+    fn assert_roster_ungranted(f: &Fixture) {
+        assert!(!f
+            .store
+            .roster_entry(f.phone)
+            .unwrap()
+            .is_some_and(|row| row.effective_verified()));
+    }
+
+    #[derive(Debug)]
+    enum PhoneProbe {
+        ClosedEarly,
+        ResultFrame(Vec<u8>),
+    }
+
+    /// Dial window `id`'s listener with the fixture's QR secret and read what a
+    /// phone would see, without panicking when the code is refused before msg2.
+    async fn phone_attempt(f: &Fixture, addr: SocketAddr) -> PhoneProbe {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let private: [u8; 32] = std::array::from_fn(|i| i as u8);
+        let psk = derive_psk(f.local.public(), &f.secret);
+        let mut hs = snow::Builder::new(fed_core::pairing::PAIRING_PATTERN.parse().unwrap())
+            .prologue(b"subc-fed/1")
+            .unwrap()
+            .local_private_key(&private)
+            .unwrap()
+            .remote_public_key(f.local.public().as_bytes())
+            .unwrap()
+            .psk(1, &psk)
+            .unwrap()
+            .build_initiator()
+            .unwrap();
+        let mut msg1 = vec![0u8; 96];
+        hs.write_message(&[], &mut msg1).unwrap();
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut framed = (msg1.len() as u32).to_le_bytes().to_vec();
+        framed.extend_from_slice(&msg1);
+        stream.write_all(&framed).await.unwrap();
+
+        let first_len =
+            tokio::time::timeout(std::time::Duration::from_secs(30), stream.read_u32_le()).await;
+        let Ok(Ok(48)) = first_len else {
+            return PhoneProbe::ClosedEarly;
+        };
+        let mut msg2 = [0u8; 48];
+        if !matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                stream.read_exact(&mut msg2),
+            )
+            .await,
+            Ok(Ok(_))
+        ) {
+            return PhoneProbe::ClosedEarly;
+        }
+        hs.read_message(&msg2, &mut []).expect("valid Noise msg2");
+        let mut transport = hs.into_transport_mode().unwrap();
+        let len = tokio::time::timeout(std::time::Duration::from_secs(30), stream.read_u32_le())
+            .await
+            .expect("pairing result within 30 s")
+            .expect("pairing result frame length");
+        assert!((0..65536).contains(&len), "unexpected frame length {len}");
+        let mut ct = vec![0u8; len as usize];
+        stream.read_exact(&mut ct).await.unwrap();
+        let mut plain = vec![0u8; ct.len()];
+        let n = transport.read_message(&ct, &mut plain).unwrap();
+        PhoneProbe::ResultFrame(plain[..n].to_vec())
+    }
+
+    #[tokio::test]
+    async fn pairing_qr_cancel_open_window_erases_secret_and_ends_watch_declined() {
+        use crate::qr_pairing::TrialLimits;
+        let f = Fixture::new();
+        let service = setup(&f);
+        let opened = reply(
+            service
+                .open(
+                    Some(&Principal::Direct),
+                    &json!({"params":{"class":"phone"}}),
+                )
+                .await,
+        );
+        let id = opened["window_id"].as_i64().unwrap();
+        let payload =
+            QrPayload::parse(opened["qr_payload"].as_str().unwrap(), now_ms() / 1000).unwrap();
+        assert_ne!(payload.secret, [0u8; 32]);
+        assert_eq!(f.row(id).psk, derive_psk(f.local.public(), &payload.secret));
+        assert_eq!(f.row(id).state, "open");
+
+        let (watch_task, mut notices) = start_watch(&service, id);
+        assert_eq!(next_value(&mut notices).await, json!({"state":"open"}));
+
+        assert_eq!(
+            reply(cancel_window(&service, id).await),
+            json!({"result":"cancelled"})
+        );
+        let row = f.row(id);
+        assert_eq!(row.state, "declined");
+        assert_eq!(row.psk, [0u8; 32], "secret erased as on expiry");
+
+        // The code cannot be used from that moment, in the store or over TCP.
+        assert!(f.store.qr_trial_window(now_ms()).unwrap().is_none());
+        assert!(!f
+            .store
+            .qr_claim(id, f.phone, "192.0.2.1:80", now_ms())
+            .unwrap());
+        let (addr, shutdown, listener, _) = f.listener(TrialLimits::default()).await;
+        assert!(matches!(
+            phone_attempt(&f, addr).await,
+            PhoneProbe::ClosedEarly
+        ));
+        shutdown.cancel();
+        listener.await.unwrap();
+
+        assert_eq!(next_value(&mut notices).await, json!({"state":"declined"}));
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(30), watch_task)
+                .await
+                .unwrap()
+                .unwrap(),
+            HandlerOutcome::Streamed
+        ));
+        assert!(notices.recv().await.is_none());
+        assert_roster_ungranted(&f);
+        assert_eq!(qr_audit_decisions(&f), vec!["declined"]);
+    }
+
+    #[tokio::test]
+    async fn pairing_qr_cancel_claimed_window_declines_and_ends_watch_declined() {
+        let f = Fixture::new();
+        let service = setup(&f);
+        let id = f.open();
+        assert!(f
+            .store
+            .qr_claim(id, f.phone, "192.0.2.1:80", now_ms())
+            .unwrap());
+        assert_eq!(f.row(id).state, "claimed");
+        let (watch_task, mut notices) = start_watch(&service, id);
+
+        assert_eq!(
+            reply(cancel_window(&service, id).await),
+            json!({"result":"cancelled"})
+        );
+        assert_eq!(f.row(id).state, "declined");
+        assert_eq!(f.row(id).psk, [0u8; 32]);
+        assert_eq!(next_value(&mut notices).await, json!({"state":"declined"}));
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(30), watch_task)
+                .await
+                .unwrap()
+                .unwrap(),
+            HandlerOutcome::Streamed
+        ));
+        assert!(notices.recv().await.is_none());
+        // A phone stuck between claim and pending can never advance to pending.
+        assert!(!f
+            .store
+            .qr_pending(id, &typed_words_audit_hash(WORDS))
+            .unwrap());
+        assert_roster_ungranted(&f);
+        assert_eq!(qr_audit_decisions(&f), vec!["declined"]);
+    }
+
+    #[tokio::test]
+    async fn pairing_qr_cancel_pending_window_tells_phone_and_watch_declined() {
+        use crate::{qr_pairing::TrialLimits, runtime::qr_pairing_tests::Phone};
+        use fed_core::pairing::declined_frame;
+        let f = Fixture::new();
+        let service = setup(&f);
+        let id = f.open();
+        let (addr, shutdown, listener, _) = f.listener(TrialLimits::default()).await;
+        let (watch_task, mut notices) = start_watch(&service, id);
+        assert_eq!(next_value(&mut notices).await, json!({"state":"open"}));
+
+        let mut phone = Phone::dial(&f, addr).await;
+        let claimed = next_value(&mut notices).await;
+        assert_eq!(claimed["state"], "claimed");
+        assert_eq!(f.row(id).state, "pending");
+
+        assert_eq!(
+            reply(cancel_window(&service, id).await),
+            json!({"result":"cancelled"})
+        );
+        assert_eq!(next_value(&mut notices).await, json!({"state":"declined"}));
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(30), watch_task)
+                .await
+                .unwrap()
+                .unwrap(),
+            HandlerOutcome::Streamed
+        ));
+        assert!(notices.recv().await.is_none());
+        // The phone receives the exact declined frame blank words send.
+        phone.result(&declined_frame()).await;
+        assert_no_words(&[claimed], &phone.words);
+        assert_eq!(f.row(id).state, "declined");
+        assert_roster_ungranted(&f);
+        assert_eq!(qr_audit_decisions(&f), vec!["declined"]);
+
+        // Confirming afterwards does not prompt again and changes nothing.
+        assert_eq!(
+            code(
+                service
+                    .confirm_with(
+                        Some(&Principal::Direct),
+                        &json!({"params":{"window_id":id,"words":phone.words}}),
+                        |_| async { panic!("cancelled window must not prompt") },
+                    )
+                    .await,
+            ),
+            "fed_pairing_not_pending"
+        );
+        assert_eq!(qr_audit_decisions(&f), vec!["declined"]);
+        shutdown.cancel();
+        listener.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pairing_qr_cancel_already_ended_and_unknown_windows_change_nothing() {
+        let f = Fixture::new();
+        let service = setup(&f);
+
+        // Granted: never taken back, no new audit row.
+        let granted = pending(&f);
+        assert_eq!(
+            reply(
+                service
+                    .confirm_with(
+                        Some(&Principal::Direct),
+                        &json!({"params":{"window_id":granted,"words":WORDS}}),
+                        |_| async { Ok(()) },
+                    )
+                    .await,
+            ),
+            json!({"result":"granted"})
+        );
+        let audit_after_grant = qr_audit_decisions(&f);
+        assert_eq!(audit_after_grant, vec!["granted"]);
+        assert_eq!(
+            code(cancel_window(&service, granted).await),
+            "fed_pairing_not_pending"
+        );
+        assert_eq!(f.row(granted).state, "granted");
+        assert!(f
+            .store
+            .roster_entry(f.phone)
+            .unwrap()
+            .is_some_and(|row| row.effective_verified()));
+        assert_eq!(qr_audit_decisions(&f), audit_after_grant);
+
+        // Declined (via cancel once, and via store decline once): a second
+        // cancel answers fed_pairing_not_pending and writes no second audit row.
+        let cancelled_once = f.open();
+        assert_eq!(
+            reply(cancel_window(&service, cancelled_once).await),
+            json!({"result":"cancelled"})
+        );
+        let before_second = qr_audit_decisions(&f).len();
+        assert_eq!(
+            code(cancel_window(&service, cancelled_once).await),
+            "fed_pairing_not_pending"
+        );
+        assert_eq!(f.row(cancelled_once).state, "declined");
+        assert_eq!(qr_audit_decisions(&f).len(), before_second);
+
+        let declined_by_cli = f.open();
+        assert!(f
+            .store
+            .qr_claim(declined_by_cli, f.phone, "192.0.2.1:80", now_ms())
+            .unwrap());
+        crate::store::qr_cli_decline(&f.path, declined_by_cli, now_ms()).unwrap();
+        let before = qr_audit_decisions(&f).len();
+        assert_eq!(
+            code(cancel_window(&service, declined_by_cli).await),
+            "fed_pairing_not_pending"
+        );
+        assert_eq!(f.row(declined_by_cli).state, "declined");
+        assert_eq!(qr_audit_decisions(&f).len(), before);
+
+        // Expired on the clock and already retired in the store.
+        let expired_settled = f.open();
+        assert!(f
+            .store
+            .qr_settle_due_windows(now_ms() + crate::store::QR_WINDOW_MS + 1)
+            .unwrap());
+        assert_eq!(f.row(expired_settled).state, "expired");
+        let before = qr_audit_decisions(&f).len();
+        assert_eq!(
+            code(cancel_window(&service, expired_settled).await),
+            "fed_pairing_not_pending"
+        );
+        assert_eq!(f.row(expired_settled).state, "expired");
+        assert_eq!(qr_audit_decisions(&f).len(), before);
+
+        // Past its deadline but not yet retired: retired as expired, not as a cancel.
+        let overdue = f.open();
+        rusqlite::Connection::open(&f.path)
+            .unwrap()
+            .execute(
+                "UPDATE qr_pairing_windows SET expires_at_ms = ?1 WHERE id = ?2",
+                rusqlite::params![now_ms() as i64 - 1, overdue],
+            )
+            .unwrap();
+        let before_decisions = qr_audit_decisions(&f);
+        assert_eq!(
+            code(cancel_window(&service, overdue).await),
+            "fed_pairing_not_pending"
+        );
+        assert_eq!(f.row(overdue).state, "expired");
+        let after_decisions = qr_audit_decisions(&f);
+        assert_eq!(after_decisions.len(), before_decisions.len() + 1);
+        assert_eq!(after_decisions.last().map(String::as_str), Some("expired"));
+
+        // Unknown window id.
+        let before = qr_audit_decisions(&f);
+        assert_eq!(
+            code(cancel_window(&service, 999_999_999).await),
+            "fed_pairing_not_found"
+        );
+        assert_eq!(qr_audit_decisions(&f), before);
+    }
+
+    #[tokio::test]
+    async fn pairing_qr_cancel_refuses_other_callers_and_non_strict_params() {
+        let f = Fixture::new();
+        let service = setup(&f);
+        let opened = reply(
+            service
+                .open(
+                    Some(&Principal::Direct),
+                    &json!({"params":{"class":"phone"}}),
+                )
+                .await,
+        );
+        let id = opened["window_id"].as_i64().unwrap();
+        let original_psk = f.row(id).psk;
+
+        for caller in [
+            None,
+            Some(Principal::Unverified),
+            Some(Principal::Reserved {
+                module_id: "another-module".into(),
+            }),
+            Some(Principal::Reserved {
+                module_id: "callosum".into(),
+            }),
+        ] {
+            let outcome = service
+                .cancel(
+                    caller.as_ref(),
+                    &json!({"method":crate::PAIRING_QR_CANCEL_OPERATION,"params":{"window_id":id},"principal":"direct"}),
+                )
+                .await;
+            assert_eq!(code(outcome), "fed_not_authorized");
+        }
+
+        for params in [
+            json!({}),
+            json!({"window_id":"42"}),
+            json!({"window_id":1.5}),
+            json!({"window_id":true}),
+            json!({"window_id":id,"extra":true}),
+            json!({"window_id":id,"words":WORDS}),
+            Value::Null,
+            json!([id]),
+            json!(id),
+        ] {
+            assert_eq!(
+                code(
+                    service
+                        .cancel(Some(&Principal::Direct), &json!({"params":params}))
+                        .await,
+                ),
+                "fed_bad_request",
+                "params {params}"
+            );
+        }
+        assert_eq!(
+            code(
+                service
+                    .cancel(
+                        Some(&Principal::Direct),
+                        &json!({"method":crate::PAIRING_QR_CANCEL_OPERATION})
+                    )
+                    .await,
+            ),
+            "fed_bad_request",
+            "missing params object is refused"
+        );
+
+        assert_eq!(f.row(id).state, "open");
+        assert_eq!(f.row(id).psk, original_psk);
+        assert!(qr_audit_decisions(&f).is_empty());
+    }
+
+    /// Real `PairingQr::confirm` with a system prompt left unanswered by the
+    /// daemon: `pairing_qr_cancel` wins, the prompt future is dropped, the
+    /// confirmation answers `fed_pairing_not_pending` and the watch ends
+    /// `declined`.
+    #[tokio::test]
+    async fn pairing_qr_cancel_while_prompt_open_withdraws_prompt_and_confirmation_fails() {
+        use subc_client_rs::{
+            async_trait,
+            test_support::{BindIdentity, FrameType, ModuleHarness, OperatorAnswer},
+            ModuleHandler, RouteBindRequest,
+        };
+
+        struct PromptPairing {
+            service: Arc<PairingQr>,
+            handle: ModuleHandle,
+        }
+        #[async_trait]
+        impl ModuleHandler for PromptPairing {
+            async fn handle(&self, ctx: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
+                let value: Value = serde_json::from_slice(&body).unwrap();
+                match value["method"].as_str() {
+                    Some(crate::PAIRING_QR_CONFIRM_OPERATION) => {
+                        self.service
+                            .confirm(
+                                Some(&Principal::Direct),
+                                &value,
+                                &self.handle,
+                                &ctx.route_handle(),
+                                &ctx,
+                            )
+                            .await
+                    }
+                    Some(crate::PAIRING_QR_CANCEL_OPERATION) => {
+                        self.service.cancel(Some(&Principal::Direct), &value).await
+                    }
+                    other => panic!("unexpected method {other:?}"),
+                }
+            }
+        }
+
+        let f = Fixture::new();
+        let service = setup(&f);
+        let id = pending(&f);
+        let handler_service = Arc::clone(&service);
+        let mut module = ModuleHarness::start(
+            move |handle| PromptPairing {
+                service: handler_service,
+                handle,
+            },
+            [OperatorAnswer::NoAnswer],
+        )
+        .await;
+        let confirm_route = module
+            .bind_route(RouteBindRequest::new(
+                RouteHandle::detached(31, 1),
+                subc_protocol::RouteTarget::ManagementSurface {
+                    module_id: "callosum".into(),
+                },
+                BindIdentity::new("test", "test"),
+            ))
+            .await;
+        let cancel_route = module
+            .bind_route(RouteBindRequest::new(
+                RouteHandle::detached(32, 1),
+                subc_protocol::RouteTarget::ManagementSurface {
+                    module_id: "callosum".into(),
+                },
+                BindIdentity::new("test", "test"),
+            ))
+            .await;
+        let (watch_task, mut notices) = start_watch(&service, id);
+        assert_eq!(next_value(&mut notices).await["state"], "claimed");
+
+        let confirm_corr = module
+            .send_request(
+                confirm_route,
+                serde_json::to_vec(&json!({
+                    "method": crate::PAIRING_QR_CONFIRM_OPERATION,
+                    "params": {"window_id": id, "words": WORDS},
+                }))
+                .unwrap(),
+            )
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let frame = module.next_frame().await.expect("prompt request frame");
+                if frame.header.channel == 0 && frame.header.ty == FrameType::Request {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("prompt opened within 30 s");
+        assert_eq!(module.confirm_requests().count(), 1);
+        assert!(
+            module.observed_frames().iter().all(|frame| {
+                !(frame.header.channel == confirm_route.channel
+                    && frame.header.epoch == confirm_route.epoch
+                    && frame.header.corr == confirm_corr
+                    && matches!(frame.header.ty, FrameType::Response | FrameType::Error))
+            }),
+            "confirmation must still be waiting on its prompt"
+        );
+
+        let cancel_corr = module
+            .send_request(cancel_route, serde_json::to_vec(&cancel_req(id)).unwrap())
+            .await;
+        let cancel_reply = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            module.read_reply(cancel_route, cancel_corr),
+        )
+        .await
+        .expect("cancel answered within 30 s");
+        assert_eq!(cancel_reply.header.ty, FrameType::Response);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&cancel_reply.body).unwrap(),
+            json!({"result":"cancelled"})
+        );
+
+        let confirm_reply = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            module.read_reply(confirm_route, confirm_corr),
+        )
+        .await
+        .expect("cancel withdraws the open prompt so confirm answers within 30 s");
+        assert_eq!(confirm_reply.header.ty, FrameType::Error);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&confirm_reply.body).unwrap()["code"],
+            "fed_pairing_not_pending"
+        );
+        assert_eq!(module.confirm_requests().count(), 1, "never re-prompted");
+
+        assert_eq!(next_value(&mut notices).await, json!({"state":"declined"}));
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(30), watch_task)
+                .await
+                .unwrap()
+                .unwrap(),
+            HandlerOutcome::Streamed
+        ));
+        assert_eq!(f.row(id).state, "declined");
+        assert_roster_ungranted(&f);
+        assert_eq!(qr_audit_decisions(&f), vec!["declined"]);
+        module.shutdown().await;
+    }
+
+    /// Approved and queued for commit: cancel and commit serialize on the
+    /// commit lock, so a commit that holds it first grants and cancel answers
+    /// `fed_pairing_not_pending` without undoing the grant.
+    #[tokio::test]
+    async fn pairing_qr_cancel_after_approval_in_commit_never_undoes_grant() {
+        let f = Fixture::new();
+        let service = setup(&f);
+        let id = pending(&f);
+        let held = service.confirms.clone().lock_owned().await;
+        let (approved, approved_rx) = tokio::sync::oneshot::channel();
+        let confirm_task = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move {
+                service
+                    .confirm_with(
+                        Some(&Principal::Direct),
+                        &json!({"params":{"window_id":id,"words":WORDS}}),
+                        move |_| async move {
+                            approved.send(()).unwrap();
+                            Ok(())
+                        },
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), approved_rx)
+            .await
+            .expect("operator approved within 30 s")
+            .unwrap();
+        // The third strong owner is the approved confirmation's lock future,
+        // already queued on the FIFO commit mutex.
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while Arc::strong_count(&service.confirms) < 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("confirmation queued for commit lock");
+
+        let cancel_task = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move { cancel_window(&service, id).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while Arc::strong_count(&service.confirms) < 4 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("cancel queued behind commit lock");
+        assert!(!confirm_task.is_finished());
+        assert!(!cancel_task.is_finished());
+        assert_eq!(f.row(id).state, "pending");
+
+        drop(held);
+        let confirm_outcome =
+            tokio::time::timeout(std::time::Duration::from_secs(30), confirm_task)
+                .await
+                .expect("commit finished within 30 s")
+                .unwrap();
+        let cancel_outcome = tokio::time::timeout(std::time::Duration::from_secs(30), cancel_task)
+            .await
+            .expect("cancel finished within 30 s")
+            .unwrap();
+        assert_eq!(reply(confirm_outcome), json!({"result":"granted"}));
+        assert_eq!(code(cancel_outcome), "fed_pairing_not_pending");
+        assert_eq!(f.row(id).state, "granted");
+        assert!(f
+            .store
+            .roster_entry(f.phone)
+            .unwrap()
+            .is_some_and(|row| row.effective_verified()));
+        assert_eq!(qr_audit_decisions(&f), vec!["granted"]);
+    }
+
+    /// Concurrent cancels: exactly one cancels the window and writes the one
+    /// audit row; the rest answer `fed_pairing_not_pending`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pairing_qr_cancel_simultaneous_cancels_write_one_audit_row() {
+        for pending_state in [false, true] {
+            let f = Fixture::new();
+            let service = setup(&f);
+            let id = if pending_state { pending(&f) } else { f.open() };
+            let before = qr_audit_decisions(&f).len();
+            let barrier = Arc::new(tokio::sync::Barrier::new(12));
+            let mut tasks = Vec::new();
+            for _ in 0..12 {
+                let service = Arc::clone(&service);
+                let barrier = Arc::clone(&barrier);
+                tasks.push(tokio::spawn(async move {
+                    barrier.wait().await;
+                    service
+                        .cancel(Some(&Principal::Direct), &cancel_req(id))
+                        .await
+                }));
+            }
+            let mut cancelled = 0;
+            let mut not_pending = 0;
+            for task in tasks {
+                let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), task)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                match outcome {
+                    HandlerOutcome::Response(body) => {
+                        assert_eq!(
+                            serde_json::from_slice::<Value>(&body).unwrap(),
+                            json!({"result":"cancelled"})
+                        );
+                        cancelled += 1;
+                    }
+                    HandlerOutcome::Error { ref code, .. } if code == "fed_pairing_not_pending" => {
+                        not_pending += 1;
+                    }
+                    other => panic!("unexpected cancel outcome {other:?}"),
+                }
+            }
+            assert_eq!((cancelled, not_pending), (1, 11));
+            assert_eq!(f.row(id).state, "declined");
+            assert_eq!(f.row(id).psk, [0u8; 32]);
+            let after = qr_audit_decisions(&f);
+            assert_eq!(after.len(), before + 1);
+            assert_eq!(after.last().map(String::as_str), Some("declined"));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pairing_qr_cancel_claim_and_cancel_either_order_never_both() {
+        // Order 1: cancel lands first -> claim fails and code is dead.
+        {
+            let f = Fixture::new();
+            let service = setup(&f);
+            let id = f.open();
+            assert_eq!(
+                reply(cancel_window(&service, id).await),
+                json!({"result":"cancelled"})
+            );
+            assert!(!f
+                .store
+                .qr_claim(id, f.phone, "192.0.2.1:80", now_ms())
+                .unwrap());
+            let row = f.row(id);
+            assert_eq!(row.state, "declined");
+            assert_eq!(row.psk, [0u8; 32]);
+            assert!(row.peer.is_none(), "a refused claim never writes a peer");
+            assert_eq!(qr_audit_decisions(&f), vec!["declined"]);
+        }
+
+        // Order 2: claim lands first -> cancel declines the claimed window,
+        // and neither confirmation nor pending transition nor re-claim works.
+        {
+            let f = Fixture::new();
+            let service = setup(&f);
+            let id = f.open();
+            assert!(f
+                .store
+                .qr_claim(id, f.phone, "192.0.2.1:80", now_ms())
+                .unwrap());
+            assert_eq!(
+                reply(cancel_window(&service, id).await),
+                json!({"result":"cancelled"})
+            );
+            assert_eq!(f.row(id).state, "declined");
+            assert_eq!(f.row(id).psk, [0u8; 32]);
+            assert!(!f
+                .store
+                .qr_pending(id, &typed_words_audit_hash(WORDS))
+                .unwrap());
+            assert!(!f
+                .store
+                .qr_claim(id, f.phone, "192.0.2.1:80", now_ms())
+                .unwrap());
+            assert_eq!(
+                code(
+                    service
+                        .confirm_with(
+                            Some(&Principal::Direct),
+                            &json!({"params":{"window_id":id,"words":WORDS}}),
+                            |_| async { panic!("cancelled window must not prompt") },
+                        )
+                        .await,
+                ),
+                "fed_pairing_not_pending"
+            );
+            assert_roster_ungranted(&f);
+            assert_eq!(qr_audit_decisions(&f), vec!["declined"]);
+        }
+
+        // At the same moment: one serial order wins; both never take effect.
+        let f = Fixture::new();
+        let service = setup(&f);
+        for _ in 0..48 {
+            let id = f.open();
+            let audit_before = qr_audit_decisions(&f).len();
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let claim = tokio::spawn({
+                let store = Arc::clone(&f.store);
+                let barrier = Arc::clone(&barrier);
+                let phone = f.phone;
+                async move {
+                    barrier.wait().await;
+                    tokio::task::spawn_blocking(move || {
+                        store.qr_claim(id, phone, "192.0.2.1:80", now_ms()).unwrap()
+                    })
+                    .await
+                    .unwrap()
+                }
+            });
+            let cancel = tokio::spawn({
+                let service = Arc::clone(&service);
+                let barrier = Arc::clone(&barrier);
+                async move {
+                    barrier.wait().await;
+                    cancel_window(&service, id).await
+                }
+            });
+            let claimed = claim.await.unwrap();
+            let cancel_outcome = cancel.await.unwrap();
+            assert_eq!(
+                reply(cancel_outcome),
+                json!({"result":"cancelled"}),
+                "cancel always finds an open or claimed window here"
+            );
+            let row = f.row(id);
+            assert_eq!(row.state, "declined");
+            assert_eq!(row.psk, [0u8; 32]);
+            if claimed {
+                // Claim committed open -> claimed, then cancel declined it.
+                assert_eq!(row.peer, Some(f.phone));
+                assert!(row.claimed_at_ms.is_some());
+            } else {
+                // Cancel committed first; claim matched no open window.
+                assert!(row.peer.is_none(), "cancel must win atomically over claim");
+                assert!(row.claimed_at_ms.is_none());
+            }
+            assert!(!f
+                .store
+                .qr_pending(id, &typed_words_audit_hash(WORDS))
+                .unwrap());
+            assert!(!f
+                .store
+                .qr_claim(id, f.phone, "192.0.2.1:80", now_ms())
+                .unwrap());
+            assert_roster_ungranted(&f);
+            let audit_after = qr_audit_decisions(&f);
+            assert_eq!(audit_after.len(), audit_before + 1);
+            assert_eq!(audit_after.last().map(String::as_str), Some("declined"));
+        }
+    }
+
+    /// A real phone handshake racing `pairing_qr_cancel` over TCP: the phone
+    /// is either refused before message 2 (cancel first) or receives the
+    /// `declined` frame (claim first), never `granted`, and the window ends
+    /// `declined` with one audit row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pairing_qr_cancel_racing_real_phone_never_grants_and_declines_or_refuses() {
+        use crate::qr_pairing::TrialLimits;
+        use fed_core::pairing::declined_frame;
+        let f = Fixture::new();
+        let service = setup(&f);
+        let (addr, shutdown, listener, _) = f.listener(TrialLimits::default()).await;
+        for _ in 0..16 {
+            let id = f.open();
+            let (attempt, cancel_outcome) =
+                tokio::join!(phone_attempt(&f, addr), cancel_window(&service, id));
+            assert_eq!(reply(cancel_outcome), json!({"result":"cancelled"}));
+            match attempt {
+                PhoneProbe::ClosedEarly => {}
+                PhoneProbe::ResultFrame(bytes) => {
+                    assert_eq!(
+                        bytes,
+                        declined_frame(),
+                        "phone must be told declined, never granted"
+                    );
+                }
+            }
+            assert_eq!(f.row(id).state, "declined");
+            assert_eq!(f.row(id).psk, [0u8; 32]);
+            assert_roster_ungranted(&f);
+        }
+        assert_eq!(qr_audit_decisions(&f).len(), 16);
+        assert!(qr_audit_decisions(&f).iter().all(|d| d == "declined"));
+        shutdown.cancel();
+        listener.await.unwrap();
+    }
+
+    /// Pairing already completed so `f.phone` is a verified phone on the
+    /// roster, eligible to be the target of an attest-only window.
+    fn pair_roster_phone(f: &Fixture) {
+        use crate::store::{
+            rdv_cli_begin_pairing_ceremony_for_machine, rdv_cli_confirm_pairing_ceremony_for_device,
+        };
+        rdv_cli_begin_pairing_ceremony_for_machine(&f.path, f.phone, now_ms() + 60_000, None)
+            .unwrap();
+        rdv_cli_confirm_pairing_ceremony_for_device(&f.path, f.phone, None, "phone").unwrap();
+    }
+
+    fn attest_window_for_psk(f: &Fixture) -> i64 {
+        crate::store::qr_cli_open_attest(
+            &f.path,
+            &derive_psk(f.local.public(), &f.secret),
+            &f.phone.fingerprint(),
+            &[],
+            &f.credential,
+            now_ms(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn pairing_qr_cancel_works_for_attest_windows_in_every_active_state() {
+        use crate::{qr_pairing::TrialLimits, runtime::qr_pairing_tests::Phone};
+        use fed_core::pairing::declined_frame;
+
+        let f = Fixture::new();
+        let service = setup(&f);
+        pair_roster_phone(&f);
+        let attest_before = f
+            .store
+            .roster_attestation(f.phone)
+            .unwrap()
+            .and_then(|a| a.build_class);
+        let base_audit = qr_audit_decisions(&f).len();
+
+        // 1. Open attest-only window opened through the real open handler.
+        let opened = reply(
+            service
+                .open(
+                    Some(&Principal::Direct),
+                    &json!({"params":{"attest": f.phone.fingerprint()}}),
+                )
+                .await,
+        );
+        let id = opened["window_id"].as_i64().unwrap();
+        assert_eq!(f.row(id).attest_target, Some(f.phone));
+        assert_eq!(f.row(id).state, "open");
+        let (watch_task, mut notices) = start_watch(&service, id);
+        assert_eq!(next_value(&mut notices).await, json!({"state":"open"}));
+        assert_eq!(
+            reply(cancel_window(&service, id).await),
+            json!({"result":"cancelled"})
+        );
+        assert_eq!(f.row(id).state, "declined");
+        assert_eq!(f.row(id).psk, [0u8; 32]);
+        assert_eq!(next_value(&mut notices).await, json!({"state":"declined"}));
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(30), watch_task)
+                .await
+                .unwrap()
+                .unwrap(),
+            HandlerOutcome::Streamed
+        ));
+
+        // 2. Claimed and pending attest-only windows.
+        for pending_state in [false, true] {
+            let id = attest_window_for_psk(&f);
+            assert!(f
+                .store
+                .qr_claim(id, f.phone, "192.0.2.1:80", now_ms())
+                .unwrap());
+            if pending_state {
+                assert!(f
+                    .store
+                    .qr_pending(id, &typed_words_audit_hash(WORDS))
+                    .unwrap());
+            }
+            assert_eq!(
+                reply(cancel_window(&service, id).await),
+                json!({"result":"cancelled"})
+            );
+            assert_eq!(f.row(id).state, "declined");
+        }
+
+        // 3. Real phone in quarantine on an attest-only window is told declined.
+        let id = attest_window_for_psk(&f);
+        let (addr, shutdown, listener, _) = f.listener(TrialLimits::default()).await;
+        let (watch_task, mut notices) = start_watch(&service, id);
+        assert_eq!(next_value(&mut notices).await, json!({"state":"open"}));
+        let mut phone = Phone::dial(&f, addr).await;
+        assert_eq!(next_value(&mut notices).await["state"], "claimed");
+        assert_eq!(f.row(id).state, "pending");
+        assert_eq!(
+            reply(cancel_window(&service, id).await),
+            json!({"result":"cancelled"})
+        );
+        assert_eq!(next_value(&mut notices).await, json!({"state":"declined"}));
+        assert!(matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(30), watch_task)
+                .await
+                .unwrap()
+                .unwrap(),
+            HandlerOutcome::Streamed
+        ));
+        phone.result(&declined_frame()).await;
+        shutdown.cancel();
+        listener.await.unwrap();
+
+        // No proof was recorded on the phone and no other roster field changed.
+        assert_eq!(
+            f.store
+                .roster_attestation(f.phone)
+                .unwrap()
+                .and_then(|a| a.build_class),
+            attest_before
+        );
+        let decisions: Vec<String> = qr_audit_decisions(&f)
+            .into_iter()
+            .skip(base_audit)
+            .collect();
+        assert_eq!(decisions, vec!["declined"; 4]);
+
+        // 4. Cancel while an attest-only confirmation prompt is open.
+        let id = attest_window_for_psk(&f);
+        assert!(f
+            .store
+            .qr_claim(id, f.phone, "192.0.2.1:80", now_ms())
+            .unwrap());
+        assert!(f
+            .store
+            .qr_pending(id, &typed_words_audit_hash(WORDS))
+            .unwrap());
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (probe, mut dropped) = tokio::sync::mpsc::channel::<()>(1);
+        let confirm_task = tokio::spawn({
+            let service = Arc::clone(&service);
+            async move {
+                service
+                    .confirm_with(
+                        Some(&Principal::Direct),
+                        &json!({"params":{"window_id":id,"words":WORDS}}),
+                        |summary| async move {
+                            assert!(
+                                summary.contains("Record a verified release build"),
+                                "{summary}"
+                            );
+                            entered.send(()).unwrap();
+                            std::future::pending::<()>().await;
+                            drop(probe);
+                            Ok(())
+                        },
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(30), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reply(cancel_window(&service, id).await),
+            json!({"result":"cancelled"})
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(30), dropped.recv())
+                .await
+                .expect("cancel must withdraw the attest prompt")
+                .is_none()
+        );
+        assert_eq!(
+            code(
+                tokio::time::timeout(std::time::Duration::from_secs(30), confirm_task)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            ),
+            "fed_pairing_not_pending"
+        );
+        assert_eq!(
+            f.store
+                .roster_attestation(f.phone)
+                .unwrap()
+                .and_then(|a| a.build_class),
+            attest_before
+        );
+        let all_decisions = qr_audit_decisions(&f);
+        assert_eq!(all_decisions.len(), base_audit + 5);
+        assert!(all_decisions[base_audit..].iter().all(|d| d == "declined"));
+    }
+
+    /// Pins `test-vectors/pairing-qr-ops-v2/ops.json`: today's v1 open cases
+    /// plus `pairing_qr_cancel` requests and outcomes, all produced by the
+    /// production handlers. Regenerate with `WRITE_PAIRING_QR_OPS_V2_VECTORS`.
+    #[tokio::test]
+    async fn pairing_qr_ops_v2_vectors_match_handlers() {
+        let f = Fixture::new();
+        let service = setup(&f);
+        let mut cases = Vec::new();
+        for (id, params) in [
+            ("without-group", json!({"class":"phone"})),
+            (
+                "named-group",
+                json!({"class":"app", "expose_profile":"mobile"}),
+            ),
+            (
+                "unknown-group",
+                json!({"class":"phone", "expose_profile":"missing"}),
+            ),
+        ] {
+            let request = json!({"method":crate::PAIRING_QR_OPEN_OPERATION, "params":params});
+            let outcome = match service.open(Some(&Principal::Direct), &request).await {
+                HandlerOutcome::Response(body) if id != "unknown-group" => {
+                    let mut body: Value = serde_json::from_slice(&body).unwrap();
+                    let payload =
+                        QrPayload::parse(body["qr_payload"].as_str().unwrap(), now_ms() / 1000)
+                            .unwrap();
+                    assert_eq!(payload.computer_key, f.local.public());
+                    assert!(body["window_id"].as_i64().unwrap() > 0);
+                    assert_eq!(
+                        body["expires_at_ms"].as_u64().unwrap() / 1000,
+                        u64::from(payload.expiry_unix)
+                    );
+                    body["qr_payload"] = json!("<exact QR text>");
+                    body["window_id"] = json!(42);
+                    body["expires_at_ms"] = json!(1792500300000u64);
+                    json!({"response":body})
+                }
+                HandlerOutcome::Error { code, message } if id == "unknown-group" => {
+                    assert_eq!(code, "fed_bad_request");
+                    json!({"error":{"code":code,"message":message}})
+                }
+                other => panic!("unexpected outcome for {id}: {other:?}"),
+            };
+            cases.push(json!({"id":id,"request":request,"outcome":outcome}));
+        }
+        // The v2 open cases must be exactly the published v1 cases.
+        let v1_text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../test-vectors/pairing-qr-ops-v1/ops.json"
+        ))
+        .unwrap();
+        let v1: Value = serde_json::from_str(&v1_text).unwrap();
+        assert_eq!(json!(&cases[..3]), v1["cases"]);
+
+        let cancel_outcome = |outcome: HandlerOutcome| match outcome {
+            HandlerOutcome::Response(body) => {
+                json!({"response": serde_json::from_slice::<Value>(&body).unwrap()})
+            }
+            HandlerOutcome::Error { code, message } => {
+                json!({"error":{"code":code,"message":message}})
+            }
+            other => panic!("unexpected cancel outcome: {other:?}"),
+        };
+
+        // A fresh open window cancelled through the real cancel handler.
+        async fn open_fresh(service: &Arc<PairingQr>) -> i64 {
+            let opened = reply(
+                service
+                    .open(
+                        Some(&Principal::Direct),
+                        &json!({"method":crate::PAIRING_QR_OPEN_OPERATION,"params":{"class":"phone"}}),
+                    )
+                    .await,
+            );
+            opened["window_id"].as_i64().unwrap()
+        }
+
+        let cancelled_id = open_fresh(&service).await;
+        let mut request = cancel_req(cancelled_id);
+        let outcome = service.cancel(Some(&Principal::Direct), &request).await;
+        assert_eq!(reply(outcome), json!({"result":"cancelled"}));
+        assert_eq!(f.row(cancelled_id).state, "declined");
+        assert_eq!(f.row(cancelled_id).psk, [0u8; 32]);
+        request["params"]["window_id"] = json!(42);
+        cases.push(json!({
+            "id":"cancel-open",
+            "request":request,
+            "outcome":{"response":{"result":"cancelled"}},
+        }));
+
+        // A second cancel on the window just cancelled.
+        let mut request = cancel_req(cancelled_id);
+        let outcome = service.cancel(Some(&Principal::Direct), &request).await;
+        assert!(
+            matches!(&outcome, HandlerOutcome::Error { code, .. } if code == "fed_pairing_not_pending"),
+            "{outcome:?}"
+        );
+        assert_eq!(f.row(cancelled_id).state, "declined");
+        request["params"]["window_id"] = json!(42);
+        cases.push(json!({
+            "id":"cancel-already-ended",
+            "request":request,
+            "outcome":cancel_outcome(outcome),
+        }));
+        // A pending (claimed) window cancelled.
+        let pending_id = open_fresh(&service).await;
+        assert!(f
+            .store
+            .qr_claim(pending_id, f.phone, "192.0.2.1:80", now_ms())
+            .unwrap());
+        assert!(f
+            .store
+            .qr_pending(pending_id, &typed_words_audit_hash(WORDS))
+            .unwrap());
+        let mut request = cancel_req(pending_id);
+        let outcome = service.cancel(Some(&Principal::Direct), &request).await;
+        assert_eq!(reply(outcome), json!({"result":"cancelled"}));
+        assert_eq!(f.row(pending_id).state, "declined");
+        request["params"]["window_id"] = json!(42);
+        cases.push(json!({
+            "id":"cancel-pending",
+            "request":request,
+            "outcome":{"response":{"result":"cancelled"}},
+        }));
+
+        // Unknown window id: 4242 is unused in this fixture and recorded verbatim.
+        assert!(f.store.qr_session_window(4242, now_ms()).unwrap().is_none());
+        let request = cancel_req(4242);
+        let outcome = service.cancel(Some(&Principal::Direct), &request).await;
+        assert!(
+            matches!(&outcome, HandlerOutcome::Error { code, .. } if code == "fed_pairing_not_found"),
+            "{outcome:?}"
+        );
+        cases.push(json!({
+            "id":"cancel-unknown-window",
+            "request":request,
+            "outcome":cancel_outcome(outcome),
+        }));
+
+        // Strict params: an extra field is refused.
+        let request = json!({
+            "method":crate::PAIRING_QR_CANCEL_OPERATION,
+            "params":{"window_id":42,"extra":true},
+        });
+        let outcome = service.cancel(Some(&Principal::Direct), &request).await;
+        assert!(
+            matches!(&outcome, HandlerOutcome::Error { code, .. } if code == "fed_bad_request"),
+            "{outcome:?}"
+        );
+        cases.push(json!({
+            "id":"cancel-unknown-field",
+            "request":request,
+            "outcome":cancel_outcome(outcome),
+        }));
+
+        // Another module's principal is refused.
+        let request = cancel_req(42);
+        let outcome = service
+            .cancel(
+                Some(&Principal::Reserved {
+                    module_id: "other-module".into(),
+                }),
+                &request,
+            )
+            .await;
+        assert!(
+            matches!(&outcome, HandlerOutcome::Error { code, .. } if code == "fed_not_authorized"),
+            "{outcome:?}"
+        );
+        cases.push(json!({
+            "id":"cancel-non-direct-caller",
+            "request":request,
+            "outcome":cancel_outcome(outcome),
+        }));
+
+        let generated = serde_json::to_string_pretty(&json!({"cases":cases})).unwrap() + "\n";
+        if let Some(path) = std::env::var_os("WRITE_PAIRING_QR_OPS_V2_VECTORS") {
+            let path = PathBuf::from(path);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(path, generated).unwrap();
+        } else {
+            let path = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../test-vectors/pairing-qr-ops-v2/ops.json"
+            );
+            assert_eq!(std::fs::read_to_string(path).unwrap(), generated);
+        }
     }
 }

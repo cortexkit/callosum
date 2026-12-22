@@ -1320,6 +1320,33 @@ impl FedStore {
         Ok(ended)
     }
 
+    /// `callosum.pairing_qr_cancel` for a QR window: an active window (`open`,
+    /// `claimed` or `pending`) becomes `declined`, with its PSK cleared and one
+    /// `declined` audit row, so watchers end with `declined` and a phone in
+    /// quarantine is told `declined`. A window past its deadline is retired as
+    /// expired first. Returns `None` when no QR window has that id; otherwise
+    /// whether this call ended it (`false` when it had already ended, in which
+    /// case nothing is written).
+    pub fn qr_decline_active(&self, id: i64, now: u64) -> Result<Option<bool>, StoreError> {
+        let changed = with_write_transaction(self, |tx| {
+            let now = now.max(crate::qr_pairing::now_ms());
+            invalidate(tx, now)?;
+            expire(tx, now, false)?;
+            let Some(row) = window(tx, Some(id))? else {
+                return Ok(None);
+            };
+            if !matches!(row.state.as_str(), "open" | "claimed" | "pending") {
+                return Ok(Some(false));
+            }
+            decline(tx, &row, "declined", &typed_words_audit_hash(""), now)?;
+            Ok(Some(true))
+        })?;
+        if changed == Some(true) {
+            self.management_signals.qr_changed();
+        }
+        Ok(changed)
+    }
+
     /// The window's grant committed, but the device was unpaired, removed from
     /// the account or retired before its admission took effect, so the phone was told
     /// the pairing was declined. Record the same end on the window: a
