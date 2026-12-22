@@ -81,7 +81,7 @@ fn finish_after(
 async fn wait_for_free_slot(limiter: &Mutex<EffectStatusLimiter>) {
     timeout(Duration::from_secs(30), async {
         while limiter.lock().await.outstanding != 0 {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await
@@ -521,7 +521,7 @@ async fn a_session_that_ends_drops_its_held_query_without_an_answer() {
     ask_from_peer(&mut harness, &asked).await;
     timeout(Duration::from_secs(30), async {
         while waiting(&shared, &harness.peer_fp, &asked) != Some(1) {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await
