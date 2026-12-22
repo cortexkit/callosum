@@ -3,14 +3,22 @@
 
 mod attestation;
 mod handshake;
+mod proof;
 mod qr;
+mod verdict;
 
 pub use attestation::{PairingAttestation, PendingFrames};
 pub use handshake::{
     computer_pairing_trial, pairing_trial, plain_ik_trial, remote_pairing_trial, responder_trial,
     responder_trial_diagnosed, CompletedHandshake, PlainIkTrial, ResponderHandshake, TrialOutcome,
 };
+pub(crate) use proof::app_attest_pairing_header;
+pub use proof::{
+    PairingProof, ProofChallenge, ProofFrameError, SessionProof, ANDROID_PROOF_FORMAT,
+    MAX_PROOF_HEADER,
+};
 pub use qr::{display_safe, QrError, QrPayload, MAX_PAYLOAD_BYTES, MAX_SCAN_CHARACTERS, QR_PREFIX};
+pub use verdict::{PairingVerdict, VerdictReader, VerdictViolation};
 
 use snow::{
     params::HashChoice,
@@ -22,9 +30,6 @@ use std::sync::LazyLock;
 use crate::identity::PublicKey;
 
 pub const PAIRING_PATTERN: &str = "Noise_IKpsk1_25519_ChaChaPoly_BLAKE2s";
-/// The `format` member of an Android Key Attestation proof, at pairing and in a
-/// session. A proof without that member is App Attest.
-pub const ANDROID_PROOF_FORMAT: &str = "android-key-attestation";
 const PLAIN_PATTERN: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
 const PROLOGUE: &[u8] = b"subc-fed/1";
 const PSK_LABEL: &[u8] = b"ck-fed-pair-v1";

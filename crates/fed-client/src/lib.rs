@@ -17,6 +17,8 @@ pub mod enrollment;
 mod leaf_dialer;
 mod leaf_session;
 mod origin;
+pub mod proof;
+pub mod qr_pairing;
 mod recovery;
 mod relay_pipe;
 pub mod remote_pairing;

@@ -333,7 +333,7 @@ pub enum FedHeader {
 
 /// Largest `session_assertion` header the receiver uses (fed-wire §3.6.1).
 /// A larger one is ignored like any other malformed assertion.
-pub const MAX_SESSION_ASSERTION_HEADER: usize = 16 * 1024;
+pub const MAX_SESSION_ASSERTION_HEADER: usize = crate::pairing::MAX_PROOF_HEADER;
 
 impl FedHeader {
     pub fn is_remote_pair_control(&self) -> bool {

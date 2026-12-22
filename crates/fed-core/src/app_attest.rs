@@ -16,6 +16,8 @@ use x509_cert::{
     Certificate,
 };
 
+use crate::pairing::ProofChallenge;
+
 /// Apple's App Attestation trust anchor, pinned independently of the OS roots.
 pub const APPLE_ROOT_CA_DER: &[u8] = include_bytes!("../data/apple-app-attestation-root-ca.der");
 
@@ -76,21 +78,11 @@ impl std::fmt::Display for AttestError {
 impl std::error::Error for AttestError {}
 
 pub fn pairing_client_data_hash(handshake_hash: &[u8]) -> [u8; 32] {
-    client_data_hash(b"ckpair-attest-v1", handshake_hash)
+    ProofChallenge::qr_pairing(handshake_hash).client_data_hash()
 }
 
 pub fn session_client_data_hash(handshake_hash: &[u8]) -> [u8; 32] {
-    client_data_hash(b"ck-session-assert-v1", handshake_hash)
-}
-
-fn client_data_hash(domain: &[u8], handshake_hash: &[u8]) -> [u8; 32] {
-    Sha256::digest(
-        Sha256::new()
-            .chain_update(domain)
-            .chain_update(handshake_hash)
-            .finalize(),
-    )
-    .into()
+    ProofChallenge::session(handshake_hash).client_data_hash()
 }
 
 pub fn verify_attestation(

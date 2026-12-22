@@ -1,7 +1,7 @@
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde::Deserialize;
 
-const MAX_ATTESTATION_HEADER: usize = 16 * 1024;
+use super::MAX_PROOF_HEADER as MAX_ATTESTATION_HEADER;
 
 #[derive(Clone)]
 pub struct PairingAttestation {

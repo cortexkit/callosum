@@ -7,7 +7,6 @@ use std::{fmt, num::NonZeroU64};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::cpair::{render_pairing_code, MachineId, PairingCode};
@@ -23,7 +22,7 @@ pub const CODE_LABEL: &[u8] = b"ck-remote-pair-code-v1";
 pub const ATTEST_LABEL: &[u8] = b"ck-remote-pair-attest-v1";
 
 pub const HEADER_MAX: usize = 1024;
-pub const ATTESTATION_HEADER_MAX: usize = 16 * 1024;
+pub const ATTESTATION_HEADER_MAX: usize = crate::pairing::MAX_PROOF_HEADER;
 pub const CONFIRMER_NAME_MAX_CHARS: usize = 80;
 pub const WINDOW_LIFETIME_S: u64 = 120;
 pub const HOLD_S: u64 = 10;
@@ -237,13 +236,7 @@ pub fn code(transcript_hash: &Hash) -> Code {
 
 /// Same double SHA-256 construction as QR attestation, in a separate domain.
 pub fn attestation_client_data_hash(handshake_hash: &Hash) -> Hash {
-    Sha256::digest(
-        Sha256::new()
-            .chain_update(ATTEST_LABEL)
-            .chain_update(handshake_hash)
-            .finalize(),
-    )
-    .into()
+    crate::pairing::ProofChallenge::remote_pairing(handshake_hash).client_data_hash()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -361,7 +354,7 @@ pub struct Attestation {
 
 impl Attestation {
     pub fn new(key_id: Hash, proof: Vec<u8>) -> Result<Self, FrameError> {
-        let overhead = ATTESTATION_PREFIX.len() + 43 + ATTESTATION_MIDDLE.len() + 2;
+        let overhead = crate::pairing::app_attest_pairing_header(&key_id, &[]).len();
         if 3 * (ATTESTATION_HEADER_MAX - overhead) / 4 < proof.len() {
             return Err(FrameError::HeaderTooLong);
         }
@@ -376,9 +369,6 @@ impl Attestation {
         &self.proof
     }
 }
-
-const ATTESTATION_PREFIX: &str = r#"{"type":"pairing_attestation","key_id":""#;
-const ATTESTATION_MIDDLE: &str = r#"","attestation":""#;
 
 /// §3.10 frames, including the optional §3.6 phone attestation in its remote slot.
 /// The ordinary-session frame types are not legal on pairing or status sessions.
@@ -569,11 +559,9 @@ impl Frame {
                 r#"{{"type":"pair_reveal","nonce":"{}"}}"#,
                 hex::encode(nonce)
             ),
-            Self::Attestation(attest) => format!(
-                "{ATTESTATION_PREFIX}{}{ATTESTATION_MIDDLE}{}\"}}",
-                URL_SAFE_NO_PAD.encode(attest.key_id),
-                URL_SAFE_NO_PAD.encode(&attest.proof),
-            ),
+            Self::Attestation(attest) => {
+                crate::pairing::app_attest_pairing_header(&attest.key_id, &attest.proof)
+            }
             Self::Match(matched) => format!(r#"{{"type":"remote_pair_match","match":{matched}}}"#),
             Self::Status(attempt) => format!(
                 r#"{{"type":"remote_pair_status",{}}}"#,
