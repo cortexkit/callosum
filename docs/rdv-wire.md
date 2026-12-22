@@ -326,7 +326,7 @@ POST /v1/device/enroll             (JWT + proofs)   → device record + token
 {
   "status": "active",
   "enrollment_id": "<ULID>",
-  "device_token": "<opaque base64url>",
+  "device_token": "<opaque>",           // two unpadded base64url parts joined by "."
   "token_expires_at_ms": "…",           // ≤ 90 days out
   "account_signing_key": {"key_id": "…", "ed25519_pubkey_hex": "…"},
   "registry_snapshot": { … §5.2, signed … }
