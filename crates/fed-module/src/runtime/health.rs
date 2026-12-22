@@ -140,7 +140,7 @@ struct HealthIssues {
 pub(super) const AUDIT_ROWS_UNRECORDED: &str =
     "device activity history isn't being recorded; see the Connected Devices log";
 
-/// The listen address startup could not open, kept for health.
+/// The listen address that could not be opened, kept for health.
 pub(super) struct ListenFailure {
     address: String,
     error: String,
@@ -919,8 +919,13 @@ impl HealthState {
         crate::lock_poison::lock(&self.identity_error).is_none()
     }
 
-    /// Record that the listen address could not be opened at startup, so
-    /// health stays degraded and names the address until a restart.
+    /// Whether the listen address could not be opened.
+    pub fn listen_failed(&self) -> bool {
+        crate::lock_poison::lock(&self.listen_failure).is_some()
+    }
+
+    /// Record that the listen address could not be opened, so health stays
+    /// degraded and names the address until a restart.
     pub fn set_listen_failed(&self, address: &str, error: &std::io::Error) {
         *crate::lock_poison::lock(&self.listen_failure) = Some(ListenFailure {
             address: address.to_owned(),

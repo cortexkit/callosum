@@ -19,7 +19,7 @@ use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 use common::{
     catalog_modules, ckdev_callosum, ckdev_subc_with_config_store, connect_consumer, control_rpc,
     fed_init, rig_profile, start_daemon_with_config_store, unique_temp_dir,
-    wait_for_callosum_listener, DaemonRig,
+    wait_for_callosum_address, DaemonRig,
 };
 use fed_core::identity::DeviceKeypair;
 use serde_json::{json, Value};
@@ -267,10 +267,14 @@ async fn identity_read_returns_producer_real_vector() {
         "Callosum's declaration must be accepted: {:?}",
         status.ungated_modules
     );
-    let bound: std::net::SocketAddr = wait_for_callosum_listener(&rig.daemon, SETUP_TIMEOUT)
+    let bound: std::net::SocketAddr = wait_for_callosum_address(&rig.daemon, SETUP_TIMEOUT, false)
         .await
         .parse()
         .unwrap();
+    assert!(
+        tokio::net::TcpStream::connect(bound).await.is_err(),
+        "no device is paired, so the held address refuses connections"
+    );
     let configured: std::net::SocketAddr = settings["network"]["listen_address"]
         .as_str()
         .unwrap()

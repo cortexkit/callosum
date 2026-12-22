@@ -251,22 +251,47 @@ refuse it with `ck callosum devices cancel removal <id>` (or
   addresses, then the CortexKit cloud relay.
 - Your account's devices learn each other's addresses through the CortexKit
   cloud. Only devices enrolled in the same account can read them.
-- A computer that listens for connections also announces itself on the local
-  network as `_cortexkit._tcp` (mDNS), unless you turn that off.
+- Once a device is paired, a computer that listens for connections also
+  announces itself on the local network as `_cortexkit._tcp` (mDNS), unless
+  you turn that off.
 - Phones and the desktop app connect to your computers. They don't accept
   connections or serve modules themselves.
 - When a link drops, the computer reconnects by itself, waiting from 1 second
   up to 60 seconds between attempts.
 
+### When it starts using your local network
+
+Until you pair a device, nobody needs to find or reach this computer directly,
+so Connected Devices leaves the local network alone: it accepts no direct
+connections, doesn't announce the computer and doesn't contact your router.
+It still connects to the CortexKit cloud if you're signed in.
+
+- **Accepting direct connections** starts when the first device is paired, or
+  when you open a QR code to pair a phone. It then stays on until Connected
+  Devices restarts. After a restart with no paired device, it's off again.
+- **The mDNS announcement and router port mapping** start when the first device
+  is paired, not while a QR code is only open. They stop when you remove the
+  last device, and start again when you pair a new one.
+
+When these start, your computer may ask whether Callosum may use the local
+network. On macOS, the question is about finding devices on local networks. On
+Windows, the firewall may ask whether to allow incoming connections. If you
+say no, your devices can still connect through the relay, but pairing a phone
+with a QR code may not work.
+
+Pairing another computer from your account's list, or through a computer you
+have already paired, doesn't need direct connections: it also works through
+the relay.
+
 ### Router port mapping
 
-When a computer listens for connections and router port mapping is on,
-Connected Devices asks your router to forward the listening
+When a device is paired, the computer listens for connections and router port
+mapping is on, Connected Devices asks your router to forward the listening
 port to it, using UPnP. It then checks from the CortexKit cloud that the port
 really is reachable before it shares the public address with your devices. The
 mapping lasts one hour and is renewed every 30 minutes. Connected Devices
-removes it when the computer shuts down or changes network, and when the
-reachability check fails. If your router doesn't support UPnP, your devices
+removes it when the computer shuts down or changes network, when you remove
+the last paired device, and when the reachability check fails. If your router doesn't support UPnP, your devices
 still connect on the local network or through the relay.
 
 ### Platform differences
@@ -298,21 +323,25 @@ Connected Devices runs on Windows, Linux and macOS. These parts differ:
 - **Sign-in files.** On Linux and macOS, `enroll`, `login` and `devices remove`
   refuse a sign-in or token file that other users can read. Windows has no
   such check, so keep those files private yourself.
-- **Incoming connections on Windows.** The first time Connected Devices
-  listens, Windows can ask whether to allow incoming connections; if you
-  decline, that computer stays on the relay.
+- **Permission to use the local network.** The first time Connected Devices
+  uses the local network, macOS can ask whether Callosum may find devices on
+  local networks, and Windows can ask whether to allow incoming connections.
+  Neither asks before you pair a device or open a QR code. If you decline,
+  that computer stays on the relay.
 
 ## Security
 
 ### What it can reach
 
-- **The network.** It listens for device connections on the address in
-  `/network/listen_address`: every network on this computer, on port 7841,
-  unless you set another address or leave it empty. It connects to the
-  CortexKit cloud for your device list, addresses, relayed links and push
-  notifications. It talks to your router for port mapping, and it announces
-  itself on the local network with mDNS. When it can't open its listen
-  address, it does neither and announces no address for it.
+- **The network.** Once a device is paired or a QR code is open, it listens
+  for device connections on the address in `/network/listen_address`: every
+  network on this computer, on port 7841, unless you set another address or
+  leave it empty. Before that it only reserves the port, and connections to
+  it are refused. It connects to the CortexKit cloud for your device list,
+  addresses, relayed links and push notifications. While a device is paired,
+  it talks to your router for port mapping, and it announces itself on the
+  local network with mDNS. When it can't open its listen address, it does
+  neither and announces no address for it.
 - **Your modules, for paired devices.** A paired device can call only the
   tools and operations in its permission group, plus the operations of
   sharing switches that are on for it. Everything else is refused. Of
@@ -407,8 +436,9 @@ module, phone, and result in the audit log, but not the prompt or signature.
   connections are refused from then on. If it enrolls again, it shows up as a
   removed device that must be paired again. Pairing again starts without its
   old sharing switches.
-- **mDNS is visible to your local network.** Anyone on the same network can see
-  that this computer uses CortexKit. The announcement carries only a shortened
+- **mDNS is visible to your local network.** While a device is paired, anyone on
+  the same network can see that this computer uses CortexKit. With no paired
+  device, nothing is announced. The announcement carries only a shortened
   key fingerprint, never the key itself. Turn it off with
   `/network/announce_on_local_network`.
 - **A `sim` device has no authority.** A phone simulator's key can be read by
@@ -436,7 +466,9 @@ with the rest of the pairing records.
 Default: `0.0.0.0:7841`, every network on this computer on port 7841. To use
 another address, enter a numeric IP address and port, for example
 `192.168.1.20:7841` or `[::]:7841`. Leave it empty to dial out only: devices
-then reach this computer only through the relay. Allow inbound TCP on the port
+then reach this computer only through the relay. Connected Devices reserves
+the port when it starts, but accepts connections only once a device is paired
+or a QR code is open for pairing. Allow inbound TCP on the port
 if a firewall blocks it. If the port is busy or can't be opened, Connected
 Devices still starts and uses the relay only, and its health names the
 address. Applies after Connected Devices restarts.
@@ -444,12 +476,14 @@ address. Applies after Connected Devices restarts.
 ### `/network/announce_on_local_network`
 
 Default: `true`. Announces this computer as `_cortexkit._tcp` so nearby devices
-can find it. Turn it off on a shared network if you don't want others there to
+can find it. The announcement starts when the first device is paired and stops
+when the last one is removed. Turn it off on a shared network if you don't want others there to
 see that the computer uses CortexKit. Applies after restart.
 
 ### `/network/router_port_mapping`
 
-Default: `true`. Asks your router to forward the listening port using UPnP.
+Default: `true`. While a device is paired, asks your router to forward the
+listening port using UPnP. With no paired device, the router isn't contacted.
 The public address is shared only after the cloud confirms it's reachable.
 Turn it off to leave the router alone. Applies without restarting.
 
@@ -723,7 +757,9 @@ as unavailable.
 
 - For QR pairing, the phone must reach this computer on the local network.
   Check that both are on the same network and that `/network/listen_address`
-  isn't empty. If it still fails, pair from your account's list instead.
+  isn't empty. If your computer asked whether Callosum may use the local
+  network, or whether to allow incoming connections, it must be allowed. If it
+  still fails, pair from your account's list instead.
 - If the QR code expired (after five minutes), run the command again. If the
   command says a device used the code but wasn't added, someone may have
   photographed the code: run it again.

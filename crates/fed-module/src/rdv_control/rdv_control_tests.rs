@@ -23,6 +23,11 @@ mod credential_clock {
 mod startup_cost {
     include!("../rdv_control_startup_cost_tests.rs");
 }
+// When this computer starts and stops listening, announcing itself and
+// mapping a router port. Kept in its own file.
+mod local_network {
+    include!("../rdv_control_local_network_tests.rs");
+}
 // Session sequencing, signaling correlation and refusal handling on the
 // control socket. Kept in its own file.
 mod session_protocol {
@@ -7466,8 +7471,8 @@ fn ipv4_wildcard_never_publishes_ipv6() {
 
 #[tokio::test]
 async fn dual_stack_wildcard_accepts_ipv4_connection() {
-    let listener = bind_candidate_listener("[::]:0").await.unwrap();
-    let families = ListenerFamilies::from_listener(&listener).unwrap();
+    let listener = listen_on_socket(bind_candidate_socket("[::]:0").unwrap()).unwrap();
+    let families = ListenerFamilies::from_socket(&listener).unwrap();
     assert!(
         families.ipv4 && families.ipv6,
         "IPv6 wildcard must explicitly request dual-stack"
@@ -7521,7 +7526,7 @@ async fn live_ipv6_only_socket_withholds_ipv4_candidates() {
     ));
     retain_listener_families(
         &mut candidates,
-        ListenerFamilies::from_listener(&listener).unwrap(),
+        ListenerFamilies::from_socket(&listener).unwrap(),
     );
     assert_eq!(
         lan_addresses(&candidates.lan_candidates),
@@ -7562,7 +7567,7 @@ async fn failed_startup_bind_announces_no_candidates_mdns_or_port_mapping() {
         )
     };
     assert_eq!(
-        announce(&startup.bound),
+        announce(&startup.bound.borrow()),
         (Vec::<String>::new(), Vec::<String>::new(), false, None)
     );
 
@@ -7572,6 +7577,7 @@ async fn failed_startup_bind_announces_no_candidates_mdns_or_port_mapping() {
             ipv4: true,
             ipv6: false,
         },
+        listening: true,
     };
     assert_eq!(
         announce(&open),
