@@ -133,6 +133,36 @@ async fn fleet_carrier_departed_computers_removal_is_delivered_after_a_restart()
     assert_delivered_and_caught_up(&mut fixture, &record, &entry).await;
 }
 
+/// The delivery can end while the module's result is being looked at. The first
+/// poll must have found the record already, because nothing else knows it here.
+#[tokio::test]
+async fn fleet_carrier_result_is_accepted_when_its_delivery_ends_meanwhile() {
+    let fixture = Fixture::new();
+    let carrier = &fixture.carrier;
+    let lease = carrier.active().unwrap();
+    let guards = fixture.guards.borrow().clone();
+    let key = SigningKey::from_bytes(&[33; 32]);
+    let record = revoke(2, Computers::Fleet, GRANT_ID);
+    let mut inventory = Inventory::default();
+    inventory.load(&lease, vec![signed_by_computer(&record, &key)]);
+    let mut book = FleetKeyBook::default();
+    let public = key.verifying_key().to_bytes();
+    book.add_departed(
+        SELF,
+        BTreeMap::from([(OTHER.into(), BTreeSet::from([public]))]),
+    );
+    let sweep = carrier
+        .sweep(&lease, &guards, &mut inventory, book)
+        .unwrap();
+    let receipt = carrier.begin_delivery(&lease, &sweep.deliveries[0]);
+
+    let result = carrier.report(&lease, &guards[ISSUER], report(&record, 1, State::Removed));
+    tokio::pin!(result);
+    assert!(futures_util::poll!(&mut result).is_pending());
+    drop(receipt);
+    result.await.unwrap();
+}
+
 #[test]
 fn fleet_carrier_held_removal_is_checked_again_only_when_a_departed_key_appears() {
     let fixture = Fixture::new();

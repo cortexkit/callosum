@@ -486,7 +486,11 @@ impl FleetCarrier {
         })
     }
 
-    fn begin_delivery(self: &Arc<Self>, lease: &FleetLease, delivery: &Delivery) -> Receipt {
+    pub(super) fn begin_delivery(
+        self: &Arc<Self>,
+        lease: &FleetLease,
+        delivery: &Delivery,
+    ) -> Receipt {
         // A guard can report from inside its delivery handler, before the
         // terminal reply allows us to persist the delivery receipt.
         let module = delivery.guard.module.clone();
@@ -684,7 +688,7 @@ pub(super) struct InFlight {
     record: Vec<u8>,
 }
 
-struct Receipt(Arc<FleetCarrier>, String);
+pub(super) struct Receipt(Arc<FleetCarrier>, String);
 
 impl Drop for Receipt {
     fn drop(&mut self) {

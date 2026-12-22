@@ -64,10 +64,12 @@ impl StatusList {
 }
 
 /// A serial number in lower-case hexadecimal without leading zeros. More than
-/// half of Google's entries consist of decimal digits only; they are
-/// hexadecimal all the same, so nothing is ever converted from decimal. An
-/// entry that couldn't match any certificate makes the whole list unusable,
-/// because skipping it would accept a certificate that Google meant to refuse.
+/// half of Google's entries consist of decimal digits only. They are
+/// hexadecimal all the same, so nothing is ever converted from decimal: the
+/// factory certificates of real phones have such serial numbers (the recorded
+/// Pixel 2, Pixel 3 and Xperia chains, for example). An entry that couldn't
+/// match any certificate makes the whole list unusable, because skipping it
+/// would accept a certificate that Google meant to refuse.
 fn list_form(serial: &str) -> Option<String> {
     if serial.is_empty() || !serial.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;

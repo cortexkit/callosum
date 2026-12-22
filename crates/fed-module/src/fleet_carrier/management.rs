@@ -285,23 +285,29 @@ impl FleetCarrier {
             .canonical_bytes()
             .map_err(|error| Error::bad(error.code()))?;
         let incarnation = guard.token();
-        let carrier = self.clone();
-        let fleet = lease.id.clone();
-        let id = answer.record_id.clone();
-        let digest = answer.record_digest.clone();
-        let issuer = guard.module.clone();
-        let token = incarnation.clone();
-        let local = run_blocking("fleet report receipt", move || {
-            carrier
-                .store
-                .fleet_record_for_report(&fleet, &id, &digest, &issuer, &token)
-        })
-        .await
-        .map_err(Error::backend)?
-        .map_err(Error::backend)?;
-        let record = if let Some(record) = local.or_else(|| {
-            self.in_flight_record(lease, guard, &answer.record_id, &answer.record_digest)
-        }) {
+        // A delivery stores its receipt and then stops being in flight, so
+        // looking in the other order can miss both.
+        let in_flight =
+            self.in_flight_record(lease, guard, &answer.record_id, &answer.record_digest);
+        let local = if in_flight.is_some() {
+            in_flight
+        } else {
+            let carrier = self.clone();
+            let fleet = lease.id.clone();
+            let id = answer.record_id.clone();
+            let digest = answer.record_digest.clone();
+            let issuer = guard.module.clone();
+            let token = incarnation.clone();
+            run_blocking("fleet report receipt", move || {
+                carrier
+                    .store
+                    .fleet_record_for_report(&fleet, &id, &digest, &issuer, &token)
+            })
+            .await
+            .map_err(Error::backend)?
+            .map_err(Error::backend)?
+        };
+        let record = if let Some(record) = local {
             record
         } else {
             let found = tokio::select! {
