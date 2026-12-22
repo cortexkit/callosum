@@ -2123,6 +2123,28 @@ impl Harness {
         Arc<ConsumerDispatchShared>,
         Arc<PeerLink>,
     ) {
+        self.peer_session_with_dispatch(
+            startup_barrier,
+            startup_buffered,
+            exposure,
+            catalog,
+            ConsumerDispatchShared::disconnected(),
+        )
+    }
+
+    fn peer_session_with_dispatch(
+        &mut self,
+        startup_barrier: Option<StartupBarrier>,
+        startup_buffered: Option<Arc<Notify>>,
+        exposure: &[ExposeEntry],
+        catalog: CatalogClient,
+        dispatch: Arc<ConsumerDispatchShared>,
+    ) -> (
+        PeerSession,
+        mpsc::Receiver<SessionEvent>,
+        Arc<ConsumerDispatchShared>,
+        Arc<PeerLink>,
+    ) {
         let own_keypair = Arc::new(DeviceKeypair::generate().unwrap());
         let exposure_json = serde_json::to_string(exposure).unwrap();
         let raw_profile = format!(
@@ -2153,7 +2175,6 @@ impl Harness {
                 .unwrap(),
         );
         self.admission.state.lock().unwrap().static_expose = peer.expose.clone().into();
-        let dispatch = ConsumerDispatchShared::disconnected();
         let shared = Arc::new(Shared {
             settings: self.settings.clone(),
             remote_pairing: Default::default(),

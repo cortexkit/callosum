@@ -684,6 +684,425 @@ async fn phone_declaration_catalog_is_release_phone_only_and_narrows_live() {
     harness.cleanup();
 }
 
+const CONNECTOR_MODULE: &str = "mcp-stdio-adapter";
+const CONNECTOR_LIST: &str = "connectors.list";
+const CONNECTOR_WATCH: &str = "connectors.watch";
+
+#[tokio::test]
+async fn reviewed_connector_declarations_obey_session_audience() {
+    use crate::subc::tests::{phone_catalog_script_modules, reviewed_connector_entry};
+
+    let adapter = reviewed_connector_entry();
+    let (catalog, server, _, _) = phone_catalog_script_modules(vec![
+        (None, 1, vec![adapter.clone()], Duration::ZERO),
+        (Some(CONNECTOR_MODULE), 1, vec![adapter], Duration::ZERO),
+    ])
+    .await;
+    let local = catalog.list().await.unwrap();
+    for (class, release) in [
+        (DeviceClass::Sim, true),
+        (DeviceClass::Phone, false),
+        (DeviceClass::App, true),
+        (DeviceClass::Computer, true),
+        (DeviceClass::Phone, true),
+    ] {
+        let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+        let mut roster = RosterEntry::local(LocalTrust::Verified, 1);
+        roster.device_class = Some(class);
+        let roster = harness.commit_access_fixture_roster(roster);
+        assert!(harness.admission.publish_roster_entry(roster));
+        let catalog = CatalogClient::new(&harness.root.join("unused-connection.json"));
+        let (session, _, _, _) =
+            harness.peer_session_with_catalog_and_exposure(None, None, &[], catalog);
+        let release_proof = harness
+            .admission
+            .session_release_build(session.admission_generation);
+        release_proof.store(release, Ordering::Release);
+        publish_catalog_if_changed(&session.shared, local.clone())
+            .await
+            .unwrap();
+        harness.register_access_catalog(&session, &local);
+        let authority = harness.admission.authority_snapshot();
+        let expected = class == DeviceClass::Phone && release;
+        assert_eq!(
+            harness
+                .admission
+                .final_start(
+                    session.peer(),
+                    CallSurfaceKind::Management,
+                    CONNECTOR_MODULE,
+                    CONNECTOR_LIST,
+                    &authority,
+                )
+                .is_some(),
+            expected,
+            "call admission for {class:?} with release proof = {release}"
+        );
+        assert_eq!(
+            harness.admission.subscription_still_exposed(
+                session.peer(),
+                CONNECTOR_MODULE,
+                CONNECTOR_WATCH,
+                &authority
+            ),
+            expected,
+            "watch admission for {class:?} with release proof = {release}"
+        );
+        harness.cleanup();
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn reviewed_connector_declarations_use_phone_routes_and_keep_switches() {
+    use crate::subc::{
+        scripted_daemon,
+        tests::{phone_catalog_script_modules, reviewed_connector_entry},
+    };
+    use serde_json::json;
+    use subc_protocol::FrameType;
+
+    let adapter = reviewed_connector_entry();
+    let mut restarting = adapter.clone();
+    restarting.state = Some(subc_control::CatalogState::Restarting);
+    restarting.ready = false;
+    restarting.spawn = None;
+    restarting.incarnation = None;
+    restarting.nonce_verified = false;
+    restarting.effective_declarations_digest = None;
+    let mut restarted = adapter.clone();
+    restarted.spawn = Some(8);
+    let (catalog, server, _, _) = phone_catalog_script_modules(vec![
+        (None, 1, vec![adapter.clone()], Duration::ZERO),
+        (
+            Some(CONNECTOR_MODULE),
+            1,
+            vec![adapter.clone()],
+            Duration::ZERO,
+        ),
+        (None, 2, vec![restarting], Duration::ZERO),
+        (None, 3, vec![restarted.clone()], Duration::ZERO),
+        (
+            Some(CONNECTOR_MODULE),
+            3,
+            vec![restarted.clone()],
+            Duration::ZERO,
+        ),
+        (None, 4, vec![restarted], Duration::ZERO),
+    ])
+    .await;
+    let (dispatch, mut daemon) = scripted_daemon::start_pin_capable("connectors", false).await;
+    let mut harness =
+        Harness::new(&[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1]).await;
+    let mut roster = RosterEntry::local(LocalTrust::Verified, 1);
+    roster.device_class = Some(DeviceClass::Phone);
+    let roster = harness.commit_access_fixture_roster(roster);
+    assert!(harness.admission.publish_roster_entry(roster.clone()));
+    let (session, events, _, _) =
+        harness.peer_session_with_dispatch(None, None, &[], catalog, dispatch);
+    session.release_build.store(true, Ordering::Release);
+    let release_proof = harness
+        .admission
+        .session_release_build(session.admission_generation);
+    release_proof.store(true, Ordering::Release);
+    let shared = Arc::clone(&session.shared);
+    let (_, _, runtime) = build_runtimes_with_control(Arc::clone(&shared));
+    runtime.publish_roster_entry_startup(harness.peer_public, roster);
+    shared
+        .health
+        .track_release_build(harness.peer_public, &session.release_build);
+    seed_catalog_hub(&shared).await.unwrap();
+    let running = shared
+        .catalog_tx
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .clone();
+    harness.register_access_catalog(&session, &running);
+
+    let mut last_sent = None;
+    session.send_snapshot(&running, &mut last_sent).await;
+    let (_, body) = catalog_frame(harness.next_peer_catalog_frame().await);
+    let offered = body["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["module_id"] == CONNECTOR_MODULE)
+        .unwrap();
+    assert_eq!(
+        offered["management"]["operations"],
+        json!([
+            {"name": CONNECTOR_LIST, "kind": "query"},
+            {"name": CONNECTOR_WATCH, "kind": "query", "delivery": "watch"},
+        ])
+    );
+    let task = harness.spawn_production_session(session, events);
+
+    send_connector_call(&mut harness, 1, CONNECTOR_MODULE, CONNECTOR_LIST).await;
+    let call_channel = scripted_daemon::FIRST_ROUTE_CHANNEL;
+    open_connector_route(&mut daemon, &mut harness, &adapter, call_channel).await;
+    let request = daemon.next_of(FrameType::Request).await;
+    assert_eq!(request.header.channel, call_channel);
+    assert_eq!(
+        connector_json(&request.body),
+        json!({"method": CONNECTOR_LIST, "params": {}})
+    );
+    let listed = json!({"servers":[{"name":"notes","state":"running","folder_scoped":true,"folders":["/notes"]}]});
+    daemon.send(scripted_daemon::reply(
+        FrameType::Response,
+        call_channel,
+        request.header.epoch,
+        request.header.corr,
+        listed.to_string().into_bytes(),
+    ));
+    assert_eq!(
+        connector_call_result(&mut harness, 1, CallFrameKind::Response).await,
+        listed
+    );
+
+    send_connector_frame(
+        &mut harness,
+        json!({"type":"subscribe", "id":1, "module":CONNECTOR_MODULE, "op":CONNECTOR_WATCH}),
+        b"{}",
+    )
+    .await;
+    let watch_channel = call_channel + 1;
+    open_connector_route(&mut daemon, &mut harness, &adapter, watch_channel).await;
+    let request = daemon.next_of(FrameType::Request).await;
+    assert_eq!(request.header.channel, watch_channel);
+    assert_eq!(
+        connector_json(&request.body),
+        json!({"method": CONNECTOR_WATCH, "params": {}})
+    );
+    assert_eq!(
+        next_connector_frame(&mut harness).await.header,
+        FedHeader::Open { id: 1 }
+    );
+
+    let fingerprint = harness.peer_public.fingerprint();
+    let direct = Some(&subc_protocol::Principal::Direct);
+    let result = device_access::handle_value(
+        Some(&runtime),
+        direct,
+        &json!({"method":device_access::READ, "params":{"fingerprint":fingerprint}}),
+        true,
+    )
+    .await;
+    let subc_client_rs::HandlerOutcome::Response(bytes) = result else {
+        panic!("access inventory failed: {result:?}");
+    };
+    let access = connector_json(&bytes);
+    let access_ops = connector_access_ops(&access);
+    assert_eq!(access_ops.len(), 2);
+    assert_eq!(access_ops[0]["title"], "List servers");
+    assert_eq!(
+        access_ops[0]["description"],
+        "Description for connectors.list."
+    );
+    assert_eq!(access_ops[1]["title"], "Watch servers");
+    assert_eq!(
+        access_ops[1]["description"],
+        "Description for connectors.watch."
+    );
+    send_connector_call(&mut harness, 2, "callosum", declared_operations::OWN_READ).await;
+    let own = connector_call_result(&mut harness, 2, CallFrameKind::Response).await;
+    assert_eq!(connector_access_ops(&own), access_ops);
+
+    seed_catalog_hub(&shared).await.unwrap();
+    let drain = shared
+        .catalog_tx
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .clone();
+    assert!(drain.target_pin(CONNECTOR_MODULE).is_none());
+    assert_eq!(
+        drain.offered_phone_declarations()[CONNECTOR_MODULE].operations,
+        running.phone_declarations[CONNECTOR_MODULE].operations
+    );
+    assert_eq!(
+        next_connector_frame(&mut harness).await.header,
+        FedHeader::End {
+            id: 1,
+            reason: "module_restarted".into()
+        }
+    );
+    send_connector_call(&mut harness, 3, CONNECTOR_MODULE, CONNECTOR_LIST).await;
+    let retry = connector_call_result(&mut harness, 3, CallFrameKind::Error).await;
+    assert_eq!(retry["code"], "fed_not_ready");
+
+    seed_catalog_hub(&shared).await.unwrap();
+    let saved = device_access::handle_value(Some(&runtime), direct, &json!({"method":device_access::SAVE, "params":{
+        "fingerprint":fingerprint, "revision":access["revision"], "request_id":"connectors-off",
+        "changes":[{"module":CONNECTOR_MODULE, "surface":"management", "name":CONNECTOR_LIST, "enabled":false},
+                   {"module":CONNECTOR_MODULE, "surface":"management", "name":CONNECTOR_WATCH, "enabled":false}]
+    }}), true).await;
+    let subc_client_rs::HandlerOutcome::Response(bytes) = saved else {
+        panic!("saving switches failed: {saved:?}");
+    };
+    assert_eq!(connector_json(&bytes)["refused"], json!([]));
+    seed_catalog_hub(&shared).await.unwrap();
+    send_connector_call(&mut harness, 4, "callosum", declared_operations::OWN_READ).await;
+    let own = connector_call_result(&mut harness, 4, CallFrameKind::Response).await;
+    assert!(connector_access_ops(&own)
+        .iter()
+        .all(|op| op["state"] == "off"));
+    send_connector_call(&mut harness, 5, CONNECTOR_MODULE, CONNECTOR_LIST).await;
+    let refusal = connector_call_result(&mut harness, 5, CallFrameKind::Error).await;
+    assert_eq!(refusal["code"], "fed_unknown_module");
+    send_connector_frame(
+        &mut harness,
+        json!({"type":"subscribe", "id":2, "module":CONNECTOR_MODULE, "op":CONNECTOR_WATCH}),
+        b"{}",
+    )
+    .await;
+    assert_eq!(
+        next_connector_frame(&mut harness).await.header,
+        FedHeader::SubscriptionRefused {
+            id: 2,
+            code: "fed_unknown_module".into()
+        }
+    );
+    harness.handle.fence();
+    timeout(Duration::from_secs(30), task)
+        .await
+        .unwrap()
+        .unwrap();
+    server.await.unwrap();
+    harness.cleanup();
+}
+
+fn connector_json(bytes: &[u8]) -> serde_json::Value {
+    serde_json::from_slice(bytes).unwrap()
+}
+
+fn connector_access_ops(access: &serde_json::Value) -> &[serde_json::Value] {
+    access["modules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["module"] == CONNECTOR_MODULE)
+        .expect("the adapter is listed in device access")["operations"]
+        .as_array()
+        .unwrap()
+}
+
+async fn send_connector_frame(harness: &mut Harness, header: serde_json::Value, body: &[u8]) {
+    let frame = encode_frame(&serde_json::to_vec(&header).unwrap(), body).unwrap();
+    harness
+        .peer_noise
+        .send_all(&mut harness.peer_stream, &frame)
+        .await
+        .unwrap();
+}
+
+async fn send_connector_call(harness: &mut Harness, seq: u64, module: &str, method: &str) {
+    use serde_json::json;
+    send_connector_frame(
+        harness,
+        json!({"type":"call", "effect":{"incarnation":INC_B, "seq":seq}, "module":module,
+               "surface":"management", "mutating":false, "deadline_ms":30_000}),
+        &serde_json::to_vec(&json!({"method":method, "params":{}})).unwrap(),
+    )
+    .await;
+}
+
+async fn next_connector_frame(harness: &mut Harness) -> FedFrame {
+    loop {
+        let frame = harness.next_peer_catalog_frame().await;
+        if !matches!(frame.header, FedHeader::Catalog { .. }) {
+            return frame;
+        }
+    }
+}
+
+async fn connector_call_result(
+    harness: &mut Harness,
+    seq: u64,
+    expected: CallFrameKind,
+) -> serde_json::Value {
+    loop {
+        let frame = next_connector_frame(harness).await;
+        let FedHeader::CallFrame { effect, kind, .. } = frame.header else {
+            panic!("expected a call frame, got {:?}", frame.header);
+        };
+        assert_eq!(effect.seq, seq);
+        if kind.is_terminal() {
+            assert_eq!(kind, expected, "{}", String::from_utf8_lossy(&frame.body));
+            return connector_json(&frame.body);
+        }
+    }
+}
+
+async fn open_connector_route(
+    daemon: &mut crate::subc::scripted_daemon::ScriptedDaemon,
+    harness: &mut Harness,
+    adapter: &subc_control::CatalogEntry,
+    channel: u16,
+) {
+    use crate::subc::scripted_daemon::{self, ROUTE_EPOCH};
+    use subc_protocol::FrameType;
+
+    let unexpected = async {
+        loop {
+            let frame = next_connector_frame(harness).await;
+            if !matches!(&frame.header, FedHeader::CallFrame { kind, .. } if !kind.is_terminal()) {
+                break frame;
+            }
+        }
+    };
+    let open = tokio::select! {
+        open = daemon.next_of(FrameType::Request) => open,
+        frame = unexpected => panic!("expected a route open, got {:?}: {}", frame.header, String::from_utf8_lossy(&frame.body)),
+    };
+    assert_eq!(open.header.channel, 0);
+    assert_eq!(
+        connector_json(&open.body)["expect_target"],
+        serde_json::json!({
+            "spawn": adapter.spawn, "incarnation": adapter.incarnation,
+        })
+    );
+    let subc_control::ClientControlRequest::RouteOpen {
+        identity,
+        target,
+        scope,
+        ..
+    } = serde_json::from_slice(&open.body).unwrap()
+    else {
+        panic!("expected route.open");
+    };
+    assert_eq!(
+        target,
+        subc_protocol::RouteTarget::ManagementSurface {
+            module_id: CONNECTOR_MODULE.into()
+        }
+    );
+    assert_eq!(
+        identity.harness,
+        format!("fed-phone:{}", harness.peer_public.fingerprint())
+    );
+    assert_eq!(
+        identity.build_class.as_deref(),
+        Some(subc_protocol::BUILD_CLASS_PRODUCTION)
+    );
+    assert!(
+        scope.is_none(),
+        "the adapter does not advertise federated scopes"
+    );
+    daemon.send(scripted_daemon::reply(
+        FrameType::Response, 0, 0, open.header.corr,
+        serde_json::to_vec(&serde_json::json!({"op":"route.open", "route_channel":channel, "route_epoch":ROUTE_EPOCH,
+            "target":{"kind":"spawn", "spawn":adapter.spawn, "incarnation":adapter.incarnation,
+                      "first_party":false, "authority_epoch":1, "approved_declarations_digest":"0".repeat(64),
+                      "effective_declarations_digest":adapter.effective_declarations_digest}
+        })).unwrap(),
+    ));
+}
+
 fn management_operation_names(catalog: &serde_json::Value) -> Vec<&str> {
     catalog["modules"][0]["management"]["operations"]
         .as_array()

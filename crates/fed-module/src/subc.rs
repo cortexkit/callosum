@@ -455,6 +455,48 @@ fn phone_surface_names(entry: &CatalogEntry) -> BTreeSet<(PhoneOperationSurface,
     surfaces
 }
 
+fn add_reviewed_phone_operations(entry: &CatalogEntry, declarations: &mut PhoneOperations) {
+    use subc_protocol::manifest::OperationDelivery;
+
+    // The adapter runs third-party MCP servers, so it cannot offer these reads
+    // in its own declarations. Only a spawn verified by the daemon may use this list.
+    let reviewed = match entry.module_id.as_str() {
+        "mcp-stdio-adapter" if entry.nonce_verified => {
+            [("connectors.list", "unary"), ("connectors.watch", "watch")]
+        }
+        _ => return,
+    };
+    for (name, expected_delivery) in reviewed {
+        let delivery = entry
+            .operation_delivery
+            .get(name)
+            .map(OperationDelivery::wire_name)
+            .unwrap_or("unary");
+        if delivery != expected_delivery {
+            continue;
+        }
+        let mut kinds = entry
+            .roles
+            .iter()
+            .filter_map(|role| match role {
+                ProviderRole::ManagementSurface { operations, .. } => Some(operations),
+                _ => None,
+            })
+            .flatten()
+            .filter(|op| op.name == name)
+            .map(|op| &op.kind);
+        if kinds.next() == Some(&ManagementOperationKind::Query)
+            && kinds.all(|kind| *kind == ManagementOperationKind::Query)
+        {
+            declarations
+                .entry((PhoneOperationSurface::Management, name.to_owned()))
+                .or_default()
+                .audiences
+                .insert(PhoneAudience::Phone);
+        }
+    }
+}
+
 fn parse_phone_operations(
     entry: &CatalogEntry,
     declaration: Option<&serde_json::Map<String, serde_json::Value>>,
@@ -867,7 +909,7 @@ impl CatalogClient {
             .iter()
             .filter(|entry| fed_core::profile::valid_identifier(&entry.module_id))
             .map(|entry| {
-                let parsed = next
+                let mut parsed = next
                     .modules
                     .get(&entry.module_id)
                     .filter(|cached| {
@@ -880,6 +922,11 @@ impl CatalogClient {
                         },
                         |cached| cached.parsed.clone(),
                     );
+                if !parsed.unread {
+                    // A matching digest does not imply the live operation kinds,
+                    // delivery, and spawn verification are unchanged.
+                    add_reviewed_phone_operations(entry, &mut parsed.operations);
+                }
                 (entry.module_id.clone(), parsed)
             })
             .collect::<BTreeMap<_, _>>()
@@ -6743,6 +6790,123 @@ pub(crate) mod tests {
         entry.spawn = Some(7);
         entry.effective_declarations_digest = Some(digest.into());
         entry
+    }
+
+    pub(crate) fn reviewed_connector_entry() -> CatalogEntry {
+        use subc_protocol::manifest::OperationDelivery;
+
+        let mut entry = CatalogEntry::new(
+            "mcp-stdio-adapter",
+            vec![ProviderRole::ManagementSurface {
+                operations: ["connectors.list", "connectors.watch", "connectors.status"]
+                    .into_iter()
+                    .map(|name| ManagementOperation {
+                        name: name.into(),
+                        description: Some(format!("Description for {name}.")),
+                        kind: ManagementOperationKind::Query,
+                    })
+                    .collect(),
+                config_schema: json!({}),
+                observability: vec![],
+                identity_scope: vec![],
+                concurrency: Concurrency::ModuleManaged,
+            }],
+            vec![],
+        )
+        .with_nonce_verified(true);
+        entry.display_name = Some("MCP Servers".into());
+        entry.incarnation = Some("daemon-incarnation".into());
+        entry.spawn = Some(7);
+        entry.effective_declarations_digest =
+            Some("44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a".into());
+        entry
+            .operation_delivery
+            .insert("connectors.watch".into(), OperationDelivery::Watch);
+        entry
+            .operation_titles
+            .insert("connectors.list".into(), "List servers".into());
+        entry
+            .operation_titles
+            .insert("connectors.watch".into(), "Watch servers".into());
+        entry
+    }
+
+    #[tokio::test]
+    async fn reviewed_connector_declarations_follow_live_catalog() {
+        let running = reviewed_connector_entry();
+        let mut empty_declarations = running.clone();
+        empty_declarations.effective_declarations = Some(BTreeMap::new());
+        let mut unverified = running.clone();
+        unverified.nonce_verified = false;
+        let mut changed_list = running.clone();
+        let mut changed_watch = running.clone();
+        for (entry, index) in [(&mut changed_list, 0), (&mut changed_watch, 1)] {
+            let ProviderRole::ManagementSurface { operations, .. } = &mut entry.roles[0] else {
+                unreachable!();
+            };
+            operations[index].kind = ManagementOperationKind::Mutate;
+        }
+        let mut missing_list = running.clone();
+        let ProviderRole::ManagementSurface { operations, .. } = &mut missing_list.roles[0] else {
+            unreachable!();
+        };
+        operations.remove(0);
+        let mut missing_delivery = running.clone();
+        missing_delivery.operation_delivery.clear();
+        let mut other = running.clone();
+        other.module_id = "other-module".into();
+        other.effective_declarations_digest = None;
+        let mut vault = other.clone();
+        vault.module_id = "claustrum".into();
+
+        let cases = [
+            (
+                running.clone(),
+                &["connectors.list", "connectors.watch"][..],
+            ),
+            (unverified, &[][..]),
+            (changed_list, &["connectors.watch"][..]),
+            (changed_watch, &["connectors.list"][..]),
+            (missing_list, &["connectors.watch"][..]),
+            (missing_delivery, &["connectors.list"][..]),
+            (other, &[][..]),
+            (vault, &[][..]),
+        ];
+        let mut responses = vec![
+            (None, 1, running),
+            (Some("mcp-stdio-adapter"), 1, empty_declarations),
+        ];
+        responses.extend(
+            cases
+                .iter()
+                .skip(1)
+                .enumerate()
+                .map(|(i, (entry, _))| (None, i as u64 + 2, entry.clone())),
+        );
+        let (client, server, reads) = phone_catalog_script(responses).await;
+        for (entry, expected) in cases {
+            let catalog = client.list().await.unwrap();
+            let declaration = &catalog.phone_declarations[&entry.module_id];
+            assert_eq!(
+                declaration.effective_digest,
+                entry.effective_declarations_digest
+            );
+            assert_eq!(
+                declaration.operations,
+                expected
+                    .iter()
+                    .map(|name| (
+                        (PhoneOperationSurface::Management, (*name).to_owned()),
+                        operation_for([PhoneAudience::Phone]),
+                    ))
+                    .collect(),
+                "catalog generation {} for {}",
+                catalog.generation,
+                entry.module_id,
+            );
+        }
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
+        server.await.unwrap();
     }
 
     pub(crate) fn phone_catalog_filtered(mut entry: CatalogEntry) -> CatalogEntry {

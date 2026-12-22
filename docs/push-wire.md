@@ -1758,7 +1758,18 @@ its `first_party` marker. The daemon uses requested declarations for a verified
 spawn that declares it does not host third-party code; otherwise it uses the
 approved set. Duplicate entries combine their audiences.
 
-Connected Devices itself supplies one built-in declaration: the management
+A reviewed list built into Callosum supplies declarations for modules that
+cannot declare these operations themselves. Its only entry is `mcp-stdio-adapter`:
+the `connectors.list` management query lists local MCP servers without their
+commands, environment or secrets, and the `connectors.watch` management watch
+notifies the phone of changes. These operations are offered only to paired
+phones whose current session proved a release build, and only when the daemon
+has verified the spawn for that exact module and its catalog lists the operations
+with the expected kinds and delivery. Each has a per-device off switch and uses
+the daemon's declaration digest for the same dispatch checks as a module's own
+declarations.
+
+Separately, Connected Devices supplies the management
 operations on its fixed `PHONE_VAULT_OPERATIONS` list for the vault (`claustrum`).
 An app or a phone whose current session proved a release build gets them from
 this source, on by default when the live vault catalog lists them. They have
@@ -3672,8 +3683,8 @@ not negotiate `deferred-v1` even when an older peer offers it.
 ## Appendix: Revision history
 
 Revisions r1 to r16 cover the hosted push surface (§1 to §8) and the local
-operations added alongside it. Later changes to the local operations are listed
-by the test-vector set that publishes them.
+operations added alongside it. Where applicable, later changes are listed by
+the test-vector set that publishes them.
 
 | Revision | Change |
 | --- | --- |
@@ -3697,3 +3708,4 @@ by the test-vector set that publishes them.
 | `push-submit-vectors-v3.0` | Made `callosum.push_submit` refuse payload version `0x01` as an unknown version before network I/O, because the iOS client no longer opens it, and moved the accepted and validation samples to version `0x02`. |
 | Waiting calls retired | Removed waiting calls, their result notices and the `deferred-v1` feature, and removed callosum's tool-provider operations (`role.describe`, `tool.catalog`) and the `federation_call_*` tools. |
 | `push-submit-vectors-v3.3` | Added the fixed `confirmation_waiting` alert with a required expiry; its silent withdrawal can be sent after the deadline. |
+| Reviewed phone operations | Added a built-in declaration for `mcp-stdio-adapter`'s `connectors.list` query and `connectors.watch` watch, available to release-proven phones under the usual per-device switches and declaration checks. |
