@@ -516,6 +516,10 @@
         include!("serving_session_close_tests.rs");
     }
     #[cfg(test)]
+    mod effect_status_hold {
+        include!("effect_status_hold_tests.rs");
+    }
+    #[cfg(test)]
     mod admission_internals {
         include!("admission_internals_tests.rs");
     }

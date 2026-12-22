@@ -38,6 +38,7 @@ use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    effect_status_hold::{RunningDispatch, RunningDispatches},
     runtime::{
         declared_operations as phone_switches, CatalogWatchValue, DispatchAuthoritySnapshot,
         InboundDispatchGuard, PeerAdmission,
@@ -215,6 +216,8 @@ const PURE_CLASSIFY_ATTEMPTS: usize = 3;
 pub struct ServingDrain {
     draining: AtomicBool,
     ledgered_in_flight: AtomicU64,
+    /// The ledgered dispatches an effect-status query can wait for.
+    running_dispatches: Arc<RunningDispatches>,
     /// Woken once, when the latch is set.
     drain_started: tokio::sync::Notify,
     #[cfg(test)]
@@ -275,6 +278,10 @@ impl ServingDrain {
     /// admitted row commits, so no admitted row is ever uncounted.
     pub fn ledgered_in_flight(&self) -> u64 {
         self.ledgered_in_flight.load(AtomicOrdering::SeqCst)
+    }
+
+    pub(crate) fn running_dispatches(&self) -> &Arc<RunningDispatches> {
+        &self.running_dispatches
     }
 
     pub(crate) fn hold_ledgered(self: &Arc<Self>) -> LedgeredInFlight {
@@ -2978,6 +2985,10 @@ impl<D: LocalDispatch> Forwarder<D> {
             );
         };
         owner_guard.transferred();
+        let running = self
+            .drain
+            .running_dispatches()
+            .begin(&self.peer_fingerprint, &effect);
         // The gauge unit now belongs to the dispatch task, which releases it
         // once the outcome is recorded or the row abandoned.
         let admitted_at = tokio::time::Instant::now();
@@ -2996,6 +3007,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             task,
             permit,
             ledgered,
+            running,
             admitted_at,
             self.ledger_dispatch_max,
         ));
@@ -3527,6 +3539,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         task: DispatchTask<D>,
         execution_permit: ExecutionPermit,
         ledgered_hold: Option<LedgeredInFlight>,
+        running: RunningDispatch,
         admitted_at: tokio::time::Instant,
         ledger_dispatch_max: Duration,
     ) {
@@ -3609,6 +3622,9 @@ impl<D: LocalDispatch> Forwarder<D> {
                 let settlement_call_name = call_name.clone();
                 let settlement_call_meta = call_meta.clone();
                 let settlement = ledger_completion_unit(move || {
+                    // Dropped on every way out of this unit, once the ledger
+                    // holds what this dispatch will ever record.
+                    let _running = running;
                     let audit = LedgeredAudit {
                         store: &settlement_store,
                         peer_fingerprint: &settlement_peer_fingerprint,
@@ -3790,6 +3806,8 @@ impl<D: LocalDispatch> Forwarder<D> {
                         // still runs: record the eventual result and its audit
                         // together, even if the async waiter is dropped.
                         if let Err(error) = ledger_completion_unit(move || {
+                            // As above: dropped once the outcome is recorded.
+                            let _running = running;
                             let audit = LedgeredAudit {
                                 store: &store,
                                 peer_fingerprint: &peer_fingerprint,
@@ -3860,6 +3878,9 @@ impl<D: LocalDispatch> Forwarder<D> {
                         }
                     }
                     None => {
+                        // No outcome is recorded from here on, so a status
+                        // query must not wait for one.
+                        drop(running);
                         // The bound abandons the call. CANCEL first, while the call is
                         // still pending, then drop it (fed-wire.md §8.7). The peer
                         // already has its advisory, so nothing more goes on the wire.
@@ -3889,6 +3910,9 @@ impl<D: LocalDispatch> Forwarder<D> {
                 }
             }
             TerminalChoice::BoundExpired => {
+                // No outcome is recorded from here on, so a status query must
+                // not wait for one.
+                drop(running);
                 // The bound abandons the call before any advisory reached the
                 // peer (its deadline is longer than the bound). CANCEL first,
                 // while the call is still pending, then drop it.
@@ -4853,6 +4877,10 @@ mod tests {
 
     mod route_drain {
         include!("forwarder_route_drain_tests.rs");
+    }
+
+    mod running_dispatch {
+        include!("forwarder_running_dispatch_tests.rs");
     }
 
     mod restart_wait_tests {
