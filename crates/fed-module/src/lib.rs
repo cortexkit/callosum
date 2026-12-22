@@ -71,6 +71,10 @@ pub const REMOTE_PROVIDERS_WATCH_OPERATION: &str = "callosum.remote_providers_wa
 pub const PUSH_SUBMIT_OPERATION: &str = "callosum.push_submit";
 
 pub mod admission;
+// The pairing and session code will call this once phones send the Android
+// proof; until then only its tests do.
+#[allow(dead_code, unused_imports)]
+mod android_attest;
 mod approval_public_key;
 mod backoff;
 pub mod blocking;

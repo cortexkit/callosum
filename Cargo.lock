@@ -1249,6 +1249,7 @@ dependencies = [
  "uuid",
  "webpki-roots 1.0.8",
  "winnet",
+ "x509-cert",
 ]
 
 [[package]]
