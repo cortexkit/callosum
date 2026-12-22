@@ -6,6 +6,7 @@ use serde_json::json;
 use subc_protocol::MachineId;
 
 use crate::{
+    roster::{OrgMembership, Provenance},
     runtime::qr_pairing_tests::Fixture,
     store::{
         rdv_cli_begin_pairing_ceremony_for_machine, rdv_cli_confirm_pairing_ceremony_for_device,
@@ -51,8 +52,43 @@ fn pair(fixture: &Fixture, peer: PublicKey, id: Option<&MachineId>, class: &str,
         .unwrap();
 }
 
+// Published vectors store JSON values, not the handler's raw bytes. Render
+// those values in the original serializer's field order to check raw replies.
+fn legacy_bytes(reply: &Value) -> Vec<u8> {
+    #[derive(Serialize)]
+    struct LegacyComputer<'a> {
+        machine_id: &'a str,
+        fingerprint: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        name: Option<&'a str>,
+    }
+    #[derive(Serialize)]
+    struct LegacyReply<'a> {
+        #[serde(rename = "self")]
+        own: LegacyComputer<'a>,
+        computers: Vec<LegacyComputer<'a>>,
+    }
+    fn computer(row: &Value) -> LegacyComputer<'_> {
+        LegacyComputer {
+            machine_id: row["machine_id"].as_str().unwrap(),
+            fingerprint: row["fingerprint"].as_str().unwrap(),
+            name: row["name"].as_str(),
+        }
+    }
+    serde_json::to_vec(&LegacyReply {
+        own: computer(&reply["self"]),
+        computers: reply["computers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(computer)
+            .collect(),
+    })
+    .unwrap()
+}
+
 #[tokio::test]
-async fn computers_read_admits_cerebellum_and_claustrum_but_refuses_other_reserved_callers() {
+async fn computers_read_admits_named_modules_but_refuses_other_reserved_callers() {
     let fixture = Fixture::new();
     let own_id = MachineId::from_bytes([0x11; 16]);
     fixture.store.record_machine_id(&own_id).unwrap();
@@ -76,6 +112,7 @@ async fn computers_read_admits_cerebellum_and_claustrum_but_refuses_other_reserv
     let admitted = json!({"self":{"machine_id":own_id,"fingerprint":fixture.local.public().fingerprint()},"computers":[]});
     assert_eq!(call("cerebellum").await, admitted);
     assert_eq!(call("claustrum").await, admitted);
+    assert_eq!(call("engram").await, admitted);
     let refused = call("plexus").await;
     assert_eq!(refused["code"], "fed_not_authorized");
     assert_eq!(
@@ -102,7 +139,10 @@ async fn computers_read_vectors_match_production() {
     fixture
         .store
         .rdv_apply_authoritative_registry_snapshot_with_own_name_bound(
-            &[(own, &[][..], None, None, false)],
+            &[
+                (own, &[][..], None, None, false),
+                (key(2), &[][..], None, None, false),
+            ],
             2,
             &[],
             &[(own, "Home\u{200b} Desk")],
@@ -150,6 +190,12 @@ async fn computers_read_vectors_match_production() {
     let other = Principal::Reserved {
         module_id: "other".into(),
     };
+    let vectors = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors");
+    let published: Value = serde_json::from_slice(
+        &std::fs::read(vectors.join("computers-read-v1.2/cases.json")).unwrap(),
+    )
+    .unwrap();
+    let legacy = published["cases"].as_array().unwrap();
     let mut cases = Vec::new();
     for (name, caller, principal, params, expected) in [
         (
@@ -196,29 +242,179 @@ async fn computers_read_vectors_match_production() {
         ),
     ] {
         let value = request(params);
-        let reply = response(
-            handle_value(
-                Arc::clone(&fixture.store),
-                Some(&keypair),
-                Some(principal),
-                &value,
-            )
-            .await,
-        );
+        let outcome = handle_value(
+            Arc::clone(&fixture.store),
+            Some(&keypair),
+            Some(principal),
+            &value,
+        )
+        .await;
+        if let HandlerOutcome::Response(bytes) = &outcome {
+            assert_eq!(
+                bytes,
+                &legacy_bytes(&legacy[cases.len()]["reply"]),
+                "{name}"
+            );
+        }
+        let reply = response(outcome);
         assert_eq!(reply, expected, "{name}");
         cases.push(json!({"name":name,"caller":caller,"request":value,"reply":reply}));
     }
+    assert_eq!(&cases, legacy);
+
+    let engram = Principal::Reserved {
+        module_id: "engram".into(),
+    };
+    let call = |value| {
+        let store = Arc::clone(&fixture.store);
+        let keypair = &keypair;
+        let engram = &engram;
+        async move { response(handle_value(store, Some(keypair), Some(engram), &value).await) }
+    };
+    let value = request(json!({}));
+    let reply = call(value.clone()).await;
+    assert_eq!(
+        reply,
+        json!({"self":own,"computers":[
+            with_facts(named.clone(), true, Some(true)),
+            with_facts(unnamed.clone(), true, Some(false))
+        ]})
+    );
+    cases.push(
+        json!({"name":"engram_account","caller":"reserved:engram","request":value,"reply":reply}),
+    );
+
+    let mut entry = fixture.store.roster_entry(key(3)).unwrap().unwrap();
+    entry.provenance = Provenance::OrgGrant(OrgMembership::Member);
+    fixture.store.roster_upsert(key(3), entry).unwrap();
+    assert!(fixture
+        .store
+        .roster_ceremony_counter(key(3))
+        .unwrap()
+        .is_some_and(|counter| counter > 0));
+    let value = request(json!({"machine_ids":[unnamed_id]}));
+    let reply = call(value.clone()).await;
+    assert_eq!(
+        reply,
+        json!({"self":own,"computers":[with_facts(unnamed, false, Some(false))]})
+    );
+    cases.push(
+        json!({"name":"engram_org_grant","caller":"reserved:engram","request":value,"reply":reply}),
+    );
+
+    let conn = rusqlite::Connection::open(&fixture.path).unwrap();
+    conn.execute("DELETE FROM qr_account_snapshot", []).unwrap();
+    let value = request(json!({"machine_ids":[named_id]}));
+    let reply = call(value.clone()).await;
+    let mut own_without_name = own;
+    own_without_name.as_object_mut().unwrap().remove("name");
+    assert_eq!(
+        reply,
+        json!({"self":own_without_name,"computers":[with_facts(named, true, None)]})
+    );
+    cases.push(json!({"name":"engram_no_signed_list","caller":"reserved:engram","request":value,"reply":reply}));
+
     let generated = format!(
         "{}\n",
         serde_json::to_string_pretty(&json!({"version":1,"cases":cases})).unwrap()
     );
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/computers-read-v1.2/cases.json");
+    let path = vectors.join("computers-read-v1.3/cases.json");
     if let Some(output) = std::env::var_os("WRITE_COMPUTERS_READ_VECTORS") {
         std::fs::write(output, generated).unwrap();
     } else {
         assert_eq!(std::fs::read(path).unwrap(), generated.as_bytes());
     }
+}
+
+fn with_facts(mut row: Value, verified_by_person: bool, same_account: Option<bool>) -> Value {
+    row["verified_by_person"] = json!(verified_by_person);
+    if let Some(same_account) = same_account {
+        row["same_account"] = json!(same_account);
+    }
+    row
+}
+
+#[tokio::test]
+async fn computers_read_engram_keeps_unknown_membership_distinct_from_false() {
+    let fixture = Fixture::new();
+    let peer = key(2);
+    let own = fixture.local.public();
+    let own_id = MachineId::from_bytes([0x11; 16]);
+    let peer_id = MachineId::from_bytes([0x22; 16]);
+    fixture.store.record_machine_id(&own_id).unwrap();
+    pair(&fixture, peer, Some(&peer_id), "computer", "Desk");
+    let binding = fixture.store.qr_account_binding().unwrap().unwrap();
+    fixture
+        .store
+        .rdv_apply_authoritative_registry_snapshot_bound(
+            &[(peer, &[], None, None, false)],
+            2,
+            &[],
+            &[],
+            Some(&binding),
+            &[],
+        )
+        .unwrap();
+
+    let caller = Principal::Reserved {
+        module_id: "engram".into(),
+    };
+    let call = || async {
+        let reply = response(
+            handle_value(
+                Arc::clone(&fixture.store),
+                Some(&fixture.local),
+                Some(&caller),
+                &request(json!({})),
+            )
+            .await,
+        );
+        assert_eq!(
+            reply["self"],
+            json!({"machine_id":own_id,"fingerprint":own.fingerprint()})
+        );
+        assert_eq!(reply["computers"].as_array().unwrap().len(), 1);
+        reply["computers"][0].clone()
+    };
+    assert_eq!(call().await["same_account"], true);
+
+    let conn = rusqlite::Connection::open(&fixture.path).unwrap();
+    // A migrated verified bit has no local ceremony to attest to.
+    conn.execute(
+        "UPDATE roster SET ceremony_counter = 0 WHERE peer_pubkey_hex = ?1",
+        [peer.to_hex()],
+    )
+    .unwrap();
+    let migrated = call().await;
+    assert_eq!(migrated["verified_by_person"], false);
+    assert_eq!(migrated["same_account"], true);
+
+    conn.execute(
+        "UPDATE qr_account_snapshot SET binding = 'other-account'",
+        [],
+    )
+    .unwrap();
+    assert!(call().await.get("same_account").is_none());
+    conn.execute("UPDATE qr_account_snapshot SET binding = ?1", [&binding])
+        .unwrap();
+    assert_eq!(call().await["same_account"], true);
+
+    conn.execute(
+        "ALTER TABLE qr_account_devices RENAME TO unavailable_devices",
+        [],
+    )
+    .unwrap();
+    let failed = call().await;
+    assert!(failed.get("same_account").is_none());
+    assert_eq!(failed["verified_by_person"], false);
+
+    conn.execute(
+        "ALTER TABLE unavailable_devices RENAME TO qr_account_devices",
+        [],
+    )
+    .unwrap();
+    fixture.store.qr_select_credential(None, 0).unwrap();
+    assert!(call().await.get("same_account").is_none());
 }
 
 #[tokio::test]

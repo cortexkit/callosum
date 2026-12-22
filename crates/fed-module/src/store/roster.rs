@@ -30,6 +30,13 @@ fn pairing_roster_identity(
     )
 }
 
+fn account_fact(read: rusqlite::Result<bool>) -> Option<bool> {
+    read.map_err(|error| {
+        tracing::warn!(target: "callosum", "callosum.computers_read account list lookup failed: {error}; omitting same_account");
+    })
+    .ok()
+}
+
 fn paired_devices_snapshot_conn(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<Vec<PairedDeviceState>> {
@@ -359,9 +366,11 @@ impl FedStore {
     pub(crate) fn paired_computers(
         &self,
         includes: impl Fn(&str) -> bool,
+        read_account: bool,
     ) -> Result<Vec<PairedComputer>, StoreError> {
         self.store.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
+            let bound = read_account && account_fact(super::pairing::bound(&tx)) == Some(true);
             let mut computers = Vec::new();
             for device in paired_devices_snapshot_conn(&tx)? {
                 if device.tombstoned
@@ -377,6 +386,17 @@ impl FedStore {
                     key: device.key,
                     machine_id,
                     name: super::paired_devices::paired_device_name_conn(&tx, device.key)?,
+                    verified_by_person: device.entry.provenance
+                        == Provenance::Local(LocalTrust::Verified)
+                        && device.ceremony_counter > 0,
+                    same_account: if bound {
+                        account_fact(
+                            super::pairing::live_device_on_bound_list(&tx, device.key)
+                                .map(|member| member.is_some()),
+                        )
+                    } else {
+                        None
+                    },
                 });
             }
             tx.commit()?;

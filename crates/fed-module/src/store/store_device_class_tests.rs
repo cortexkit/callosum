@@ -15,6 +15,16 @@ fn spending_figures_migration_enables_verified_computers_once_and_preserves_off(
     check_fixed_share_migration(98, "astrocyte", "spending-figures", &["spend.share.read"]);
 }
 
+#[test]
+fn backup_join_migration_enables_verified_computers_once_and_preserves_off() {
+    check_fixed_share_migration(
+        101,
+        "engram",
+        "backup-join",
+        &["engram.join_request", "engram.join_status"],
+    );
+}
+
 fn check_fixed_share_migration(version: u32, module: &str, share: &str, operations: &[&str]) {
     use crate::sharing::Approval;
 

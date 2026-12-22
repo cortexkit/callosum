@@ -1663,6 +1663,8 @@ pub(crate) struct PairedComputer {
     pub key: PublicKey,
     pub machine_id: String,
     pub name: Option<String>,
+    pub verified_by_person: bool,
+    pub same_account: Option<bool>,
 }
 
 pub(crate) struct PairedDeviceAccountState {

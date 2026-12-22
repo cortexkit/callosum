@@ -72,6 +72,8 @@ ALLOWED_MODULE_IDS = {
     "claustrum",
     # Pairing vectors show the Spending Tracker's automatic switch.
     "astrocyte",
+    # Pairing vectors show Backup and Restore's automatic join switch.
+    "engram",
     # Pairing vectors show the switch for hub sign-up and status reads.
     "ckbus",
     # Pairing vectors show the switch for reading progress when the hub moves.
@@ -2001,6 +2003,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated computers-read-v1.2 vectors)",
         "source_path": "crates/fed-module/src/computers_read_tests.rs",
     },
+    "test-vectors/computers-read-v1.3/README.md": {
+        "sha256": "5c21f2763879997dc4c9cc25b4d317e5de9f17f22d16e9dc1c84acfa3bc615c2",
+        "source_repo": "callosum (production-generated computers-read-v1.3 vectors)",
+        "source_path": "test-vectors/computers-read-v1.3/README.md",
+    },
+    "test-vectors/computers-read-v1.3/SHA256SUMS": {
+        "sha256": "496d6152989c84adb6b84359efb6d091ad28e909b9d128a5ac283e24cb17bc97",
+        "source_repo": "callosum (production-generated computers-read-v1.3 vectors)",
+        "source_path": "crates/fed-module/src/computers_read_tests.rs",
+    },
+    "test-vectors/computers-read-v1.3/cases.json": {
+        "sha256": "f8ffe1699de07022462a05a74457800bf4e7fd4a5a676c030847e86b94c83752",
+        "source_repo": "callosum (production-generated computers-read-v1.3 vectors)",
+        "source_path": "crates/fed-module/src/computers_read_tests.rs",
+    },
     "test-vectors/local-approval-key-v1/README.md": {
         "sha256": "f301851851e600367093c61f853960bf716fa770076364a27f9f55645fde410c",
         "source_repo": "callosum (production-generated local-approval-key-v1 vectors)",
@@ -2258,6 +2275,11 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
     },
     "test-vectors/computer-pairing-ops-v7/cases.json": {
         "sha256": "0a8c0dbc05ab9d0ef2b9fa8a1571654cb424f9f9e06ffbb560610d1a87da91b8",
+        "source_repo": "callosum (production-generated computer-pairing operation vectors)",
+        "source_path": "crates/fed-module/src/computer_pairing_tests.rs",
+    },
+    "test-vectors/computer-pairing-ops-v8/cases.json": {
+        "sha256": "fe0c4f818c75eacbcc80d6f1a5c9b801b974545bee8a0e61e82383f2d359a428",
         "source_repo": "callosum (production-generated computer-pairing operation vectors)",
         "source_path": "crates/fed-module/src/computer_pairing_tests.rs",
     },

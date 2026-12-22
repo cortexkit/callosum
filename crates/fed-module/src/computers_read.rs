@@ -27,6 +27,10 @@ struct Computer {
     fingerprint: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verified_by_person: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    same_account: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -42,19 +46,24 @@ pub async fn handle_value(
     caller: Option<&Principal>,
     value: &Value,
 ) -> HandlerOutcome {
-    match caller {
-        Some(Principal::Direct) => (),
+    let for_engram = match caller {
+        Some(Principal::Direct) => false,
+        Some(Principal::Reserved { module_id }) if module_id == "engram" => true,
         Some(Principal::Reserved { module_id })
             if module_id == "cingulate"
                 || module_id == "cerebellum"
-                || module_id == "claustrum" => (),
+                || module_id == "claustrum" =>
+        {
+            false
+        }
         _ => {
+            // Preserve the published refusal for existing callers.
             return error(
                 "fed_not_authorized",
                 "callosum.computers_read requires reserved:cingulate, reserved:cerebellum, reserved:claustrum or a direct caller",
-            )
+            );
         }
-    }
+    };
     let params = &value["params"];
     if value["method"] != OPERATION || params.get("machine_ids").is_some_and(|ids| !ids.is_array())
     {
@@ -78,7 +87,7 @@ pub async fn handle_value(
         .map(|ids| ids.into_iter().collect::<HashSet<_>>());
     let reader = Arc::clone(&store);
     let result = run_blocking("computers read", move || {
-        read_computers(&reader, own_key, ids.as_ref())
+        read_computers(&reader, own_key, ids.as_ref(), for_engram)
     })
     .await;
     let (own_id, computers) = match result {
@@ -91,6 +100,8 @@ pub async fn handle_value(
             machine_id: own_id,
             fingerprint: own_key.fingerprint(),
             name: resolve_account_name(Some(store), own_key).await,
+            verified_by_person: None,
+            same_account: None,
         },
         computers,
     };
@@ -101,13 +112,17 @@ fn read_computers(
     store: &FedStore,
     own_key: PublicKey,
     ids: Option<&HashSet<String>>,
+    for_engram: bool,
 ) -> Result<Option<(String, Vec<Computer>)>, cortexkit_store::StoreError> {
     let Some(own_id) = store.machine_id()? else {
         return Ok(None);
     };
     let own_id = own_id.to_string();
     let mut computers: Vec<_> = store
-        .paired_computers(|id| id != own_id && ids.is_none_or(|ids| ids.contains(id)))?
+        .paired_computers(
+            |id| id != own_id && ids.is_none_or(|ids| ids.contains(id)),
+            for_engram,
+        )?
         .into_iter()
         .filter(|peer| peer.key != own_key)
         .map(|peer| {
@@ -120,6 +135,8 @@ fn read_computers(
                 machine_id: peer.machine_id,
                 fingerprint,
                 name,
+                verified_by_person: for_engram.then_some(peer.verified_by_person),
+                same_account: peer.same_account,
             }
         })
         .collect();

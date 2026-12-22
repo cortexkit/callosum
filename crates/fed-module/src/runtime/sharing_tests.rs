@@ -521,6 +521,111 @@ async fn spending_figures_stays_dormant_and_holds_added_operations_for_review() 
 }
 
 #[tokio::test]
+async fn backup_join_sharing_stays_dormant_and_only_grants_fixed_operations_automatically() {
+    use subc_protocol::manifest::{ManagementOperationKind, ProviderRole};
+
+    let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
+    let peer = harness.peer_public;
+    let f = setup(peer);
+    let [join, status, extra] = ["engram.join_request", "engram.join_status", "engram.other"];
+    let install_engram = |operations: Option<&[&str]>| {
+        let declaration = operations.map(|ops| {
+            serde_json::json!({"shares":[{
+                "id":"backup-join", "label":"Join this computer's backup",
+                "operations":ops, "peer_classes":["computer","phone","sim"]
+            }]})
+        });
+        let mut engram = entry("engram", &[join, status, extra], declaration, true);
+        let ProviderRole::ManagementSurface { operations, .. } = &mut engram.roles[0] else {
+            panic!("expected a management surface");
+        };
+        operations
+            .iter_mut()
+            .find(|op| op.name == status)
+            .unwrap()
+            .kind = ManagementOperationKind::Query;
+        install(&f, &[engram]);
+    };
+    install_engram(None);
+    pair_automatic(&f, peer, "computer");
+    let catalog_client = CatalogClient::new(&harness.root.join("missing-connection.json"));
+    let (session, _, _, _) =
+        harness.peer_session_with_catalog_and_exposure(None, None, &[], catalog_client);
+    harness
+        .admission
+        .lock_state()
+        .roster_entry
+        .as_mut()
+        .unwrap()
+        .device_class = Some(DeviceClass::Computer);
+    f.shared
+        .sharing
+        .register(&f.shared.store, peer, &harness.admission)
+        .unwrap();
+    let allowed = |op| {
+        harness
+            .admission
+            .final_start(
+                session.peer(),
+                CallSurfaceKind::Management,
+                "engram",
+                op,
+                &harness.admission.authority_snapshot(),
+            )
+            .is_some()
+    };
+    let assert_dormant = || {
+        assert!(!allowed(join));
+        assert!(!allowed(status));
+        assert!(!harness
+            .admission
+            .authority_snapshot()
+            .module_unavailable("engram"));
+        assert_eq!(
+            f.runtime.devices_read().unwrap()["devices"][0]["shares"],
+            serde_json::json!([])
+        );
+    };
+    assert_dormant();
+
+    install_engram(Some(&[join, status]));
+    assert!(allowed(join));
+    assert!(allowed(status));
+    assert!(!allowed(extra));
+    assert_eq!(share(&f)["enabled"], true);
+    assert_eq!(share(&f)["needs_review"], false);
+
+    install_engram(Some(&[join, status, extra]));
+    assert!(allowed(join));
+    assert!(allowed(status));
+    assert!(!allowed(extra));
+    assert_eq!(share(&f)["needs_review"], true);
+
+    for (enabled, expected) in [(true, true), (false, false)] {
+        let outcome = sharing::set_with(
+            Some(f.runtime.clone()),
+            Some(&Principal::Direct),
+            &serde_json::json!({"method":sharing::OPERATION,"params":{
+                "fingerprint":peer.fingerprint(),"module":"engram","share":"backup-join","enabled":enabled
+            }}),
+            true,
+            |_| async { Ok(()) },
+        )
+        .await;
+        assert!(
+            matches!(outcome, subc_client_rs::HandlerOutcome::Response(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(allowed(join), expected);
+        assert_eq!(allowed(status), expected);
+        assert_eq!(allowed(extra), expected);
+    }
+    install(&f, &[]);
+    assert_dormant();
+    harness.cleanup();
+}
+
+#[tokio::test]
 async fn hub_move_status_extends_enabled_hub_snapshot_without_review() {
     let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
     let peer = harness.peer_public;

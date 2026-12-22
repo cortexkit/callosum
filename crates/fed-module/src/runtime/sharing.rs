@@ -115,6 +115,7 @@ fn projection(state: &RegistryState, approvals: &Approvals) -> (Vec<Grant>, BTre
                 crate::sharing::HUB_MOVE_SHARE
                     | crate::sharing::ALFONSO_COORDINATION_SHARE
                     | crate::sharing::SPENDING_FIGURES_SHARE
+                    | crate::sharing::BACKUP_JOIN_SHARE
             )
         })
         .map(|((module, _), _)| module)

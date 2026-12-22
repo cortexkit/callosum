@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v7";
+const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v8";
 const UPDATE_ENV: &str = "UPDATE_COMPUTER_PAIRING_VECTORS";
 
 /// A fixed, valid X25519 public key whose 32 bytes all equal `byte`.
@@ -134,12 +134,13 @@ fn candidates_request() -> Value {
     json!({"method": PAIRING_CANDIDATES_READ_OPERATION, "params": {}})
 }
 
-fn declare_automatic_shares(f: &Fixture, include_hub_move_and_spending: bool) {
+fn declare_automatic_shares(f: &Fixture, include_optional_shares: bool) {
     use sharing::tests::entry;
     let vault = "federation.remote_token";
     let hub = "ckbus.hub_status";
     let hub_move = "hub.move_status";
     let spending = "spend.share.read";
+    let backup = ["engram.join_request", "engram.join_status"];
     let mut entries = vec![
         entry(
             "claustrum",
@@ -159,7 +160,7 @@ fn declare_automatic_shares(f: &Fixture, include_hub_move_and_spending: bool) {
             true,
         ),
     ];
-    if include_hub_move_and_spending {
+    if include_optional_shares {
         entries.push(entry(
             "entorhinal",
             &[hub_move],
@@ -172,9 +173,16 @@ fn declare_automatic_shares(f: &Fixture, include_hub_move_and_spending: bool) {
             Some(json!({"shares":[{"id":"spending-figures","label":"Read spending figures","operations":[spending],"peer_classes":["computer"]}]})),
             true,
         ));
+        entries.push(entry(
+            "engram",
+            &backup,
+            Some(json!({"shares":[{"id":"backup-join","label":"Join this computer's backup","operations":backup,"peer_classes":["computer"]}]})),
+            true,
+        ));
     } else {
         entries.push(entry("entorhinal", &[hub_move], None, true));
         entries.push(entry("astrocyte", &[spending], None, true));
+        entries.push(entry("engram", &backup, None, true));
     }
     crate::runtime::SharingRegistry::default()
         .catalog(&f.store, &sharing::Declarations::from_catalog(&entries));
@@ -582,6 +590,13 @@ fn cpair_enables_alfonso_coordination_and_the_other_automatic_shares() {
                 ]))
             ),
             (
+                ("engram".into(), "backup-join".into()),
+                sharing::Approval::Snapshot(BTreeSet::from([
+                    "engram.join_request".into(),
+                    "engram.join_status".into(),
+                ]))
+            ),
+            (
                 ("entorhinal".into(), "hub-move".into()),
                 sharing::Approval::Snapshot(BTreeSet::from(["hub.move_status".into()]))
             ),
@@ -616,6 +631,11 @@ fn cpair_reenables_alfonso_coordination_and_other_fixed_shares_after_off() {
             &["fleet.board_item", "fleet.waits_on", "fleet.workspace_read"][..],
         ),
         ("astrocyte", "spending-figures", &["spend.share.read"][..]),
+        (
+            "engram",
+            "backup-join",
+            &["engram.join_request", "engram.join_status"][..],
+        ),
     ];
     let before = source.store.sharing_approvals(peer).unwrap();
     for (module, share, ops) in switches {
@@ -1450,7 +1470,7 @@ async fn generated_cases() -> String {
     format!(
         "{}\n",
         serde_json::to_string_pretty(&Document {
-            version: "computer-pairing-ops-v7",
+            version: "computer-pairing-ops-v8",
             cases,
         })
         .unwrap()
@@ -1639,6 +1659,7 @@ async fn automatic_candidates_read_lists_module_labels_and_optional_descriptions
             {"module":"astrocyte","share":"spending-figures","label":"Read spending figures"},
             {"module":"ckbus","share":"hub","label":"Join this message hub","description":"Read its status"},
             {"module":"claustrum","share":"vault","label":"Use sign-ins and secrets saved here"},
+            {"module":"engram","share":"backup-join","label":"Join this computer's backup"},
             {"module":"entorhinal","share":"hub-move","label":"Check this computer during a hub move"}
         ])
     );

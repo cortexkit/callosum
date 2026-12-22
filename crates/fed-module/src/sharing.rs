@@ -13,6 +13,8 @@ pub(crate) const ALFONSO_COORDINATION_SHARE: (&str, &str) = ("prefrontal", "alfo
 pub(crate) const ALFONSO_COORDINATION_SHARING_SCHEMA: u32 = 95;
 pub(crate) const SPENDING_FIGURES_SHARE: (&str, &str) = ("astrocyte", "spending-figures");
 pub(crate) const SPENDING_FIGURES_SHARING_SCHEMA: u32 = 98;
+pub(crate) const BACKUP_JOIN_SHARE: (&str, &str) = ("engram", "backup-join");
+pub(crate) const BACKUP_JOIN_SHARING_SCHEMA: u32 = 101;
 
 pub enum AutomaticOperations {
     AllDeclared,
@@ -66,6 +68,13 @@ pub const AUTOMATIC_SHARES: &[AutomaticShare] = &[
         operations: AutomaticOperations::Fixed(&["spend.share.read"]),
         introduced_schema: SPENDING_FIGURES_SHARING_SCHEMA,
         rollout_marker: "peer_sharing_spending_figures_default_v1",
+    },
+    AutomaticShare {
+        module: BACKUP_JOIN_SHARE.0,
+        share: BACKUP_JOIN_SHARE.1,
+        operations: AutomaticOperations::Fixed(&["engram.join_request", "engram.join_status"]),
+        introduced_schema: BACKUP_JOIN_SHARING_SCHEMA,
+        rollout_marker: "peer_sharing_backup_join_default_v1",
     },
 ];
 
