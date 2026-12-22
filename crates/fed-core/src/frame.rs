@@ -295,6 +295,13 @@ pub enum FedHeader {
     SessionAssertion {
         assertion: Option<Vec<u8>>,
     },
+    /// The same frame in its Android form: a well-formed `session_assertion`
+    /// with `format` and `signature` (fed-wire §3.6.1). A malformed one
+    /// parses as [`FedHeader::SessionAssertion`] without an assertion.
+    AndroidSessionSignature {
+        /// The DER signature, not empty.
+        signature: Vec<u8>,
+    },
     /// Leaf bridges (fed-wire §3.9): the hub computer reached its leaf port,
     /// and every later Noise record on the bridge carries raw leaf bytes.
     /// Header exactly `{"type":"bridge_ready"}`, no body.
@@ -379,7 +386,7 @@ impl FedHeader {
             Self::ShareCall { .. } => true,
             // A body makes the assertion malformed, which the session ignores
             // instead of closing (fed-wire §3.6.1), so it must not fail framing.
-            Self::SessionAssertion { .. } => true,
+            Self::SessionAssertion { .. } | Self::AndroidSessionSignature { .. } => true,
             Self::ShareResult { kind, .. } => *kind != ShareResultKind::InProgress,
             Self::EffectStatusListResult { busy, .. } => !*busy,
             Self::EffectStatusResult {
@@ -1269,8 +1276,11 @@ pub fn parse_header_for_session(bytes: &[u8], share_v2: bool) -> Result<FedHeade
         "bridge_ready" | "bridge_request" | "bridge_refused" => {
             parse_bridge_header(type_name, obj)?
         }
-        "session_assertion" => FedHeader::SessionAssertion {
-            assertion: parse_session_assertion(bytes.len(), obj),
+        "session_assertion" => match parse_android_signature(bytes.len(), obj) {
+            Some(signature) => FedHeader::AndroidSessionSignature { signature },
+            None => FedHeader::SessionAssertion {
+                assertion: parse_session_assertion(bytes.len(), obj),
+            },
         },
         "subscribe" | "open" | "subscription_refused" | "notice" | "end" | "unsubscribe" => {
             let keys: &[&str] = match type_name {
@@ -1469,6 +1479,19 @@ fn parse_session_assertion(header_len: usize, obj: &Obj) -> Option<Vec<u8>> {
         .decode(obj.get("assertion")?.as_str()?)
         .ok()?;
     (!assertion.is_empty()).then_some(assertion)
+}
+
+/// The decoded signature of a well-formed `session_assertion` header in its
+/// Android form, whose schema is closed too.
+fn parse_android_signature(header_len: usize, obj: &Obj) -> Option<Vec<u8>> {
+    // `type` is already present, so three members means exactly these two more.
+    if header_len > MAX_SESSION_ASSERTION_HEADER
+        || obj.len() != 3
+        || obj.get("format")?.as_str()? != crate::pairing::ANDROID_PROOF_FORMAT
+    {
+        return None;
+    }
+    crate::pairing::decode_nonempty(obj.get("signature")?.as_str()?)
 }
 
 /// The three bridge headers are closed (fed-wire §3.9): a missing member, an
@@ -2410,7 +2433,9 @@ pub(crate) fn header_type_name(header: &FedHeader) -> String {
         FedHeader::ShareReady => "share_ready".to_string(),
         FedHeader::ShareCall { .. } => "share_call".to_string(),
         FedHeader::ShareResult { .. } => "share_result".to_string(),
-        FedHeader::SessionAssertion { .. } => "session_assertion".to_string(),
+        FedHeader::SessionAssertion { .. } | FedHeader::AndroidSessionSignature { .. } => {
+            "session_assertion".to_string()
+        }
         FedHeader::BridgeReady => "bridge_ready".to_string(),
         FedHeader::BridgeRequest { .. } => "bridge_request".to_string(),
         FedHeader::BridgeRefused { .. } => "bridge_refused".to_string(),

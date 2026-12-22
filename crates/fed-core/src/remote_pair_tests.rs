@@ -605,6 +605,9 @@ fn decode_in_open_slot(frames: &[Vec<u8>]) -> String {
             match decoder.feed(chunk) {
                 Ok((_, None)) => {}
                 Ok((_, Some(ReceivedFrame::InvalidAttestation))) => seen.push("NoMark".to_owned()),
+                Ok((_, Some(ReceivedFrame::AndroidProof { chain }))) => {
+                    seen.push(format!("Android{}", chain.len()))
+                }
                 Ok((_, Some(ReceivedFrame::Frame(Frame::Match(true))))) => {
                     seen.push("Match".to_owned())
                 }
@@ -620,7 +623,7 @@ fn decode_in_open_slot(frames: &[Vec<u8>]) -> String {
 }
 
 #[test]
-fn android_proof_in_the_slot_earns_no_mark_and_every_other_shape_is_a_violation() {
+fn android_proof_is_decoded_in_the_slot_and_every_other_shape_is_a_violation() {
     let wire = |header: &str| crate::frame::encode_frame(header.as_bytes(), &[]).unwrap();
     let matched = Frame::Match(true).encode();
     let android = |chain: &str| {
@@ -630,12 +633,23 @@ fn android_proof_in_the_slot_earns_no_mark_and_every_other_shape_is_a_violation(
     };
     let certificate = "A".repeat(4000);
     let long_chain = format!(r#"["{certificate}","{certificate}","{certificate}"]"#);
-    // Judging the certificates is the verifier's job, so an empty chain and bad
-    // base64 are bad proofs, not malformed frames.
-    for chain in [r#"["AAAA","AQ"]"#, "[]", r#"["not base64!"]"#, &long_chain] {
+    let eleven = format!("[{}]", vec![r#""AAAA""#; 11].join(","));
+    let ten = format!("[{}]", vec![r#""AAAA""#; 10].join(","));
+    // An empty chain, too many certificates and bad base64 are bad proofs, not
+    // malformed frames: the pairing goes on without the mark.
+    for (chain, expected) in [
+        (r#"["AAAA","AQ"]"#, "Android2,Match"),
+        (&long_chain, "Android3,Match"),
+        (&ten, "Android10,Match"),
+        (&eleven, "NoMark,Match"),
+        ("[]", "NoMark,Match"),
+        (r#"["AAAA",""]"#, "NoMark,Match"),
+        (r#"["not base64!"]"#, "NoMark,Match"),
+        (r#"["AAA="]"#, "NoMark,Match"),
+    ] {
         assert_eq!(
             decode_in_open_slot(&[wire(&android(chain)), matched.clone()]),
-            "NoMark,Match",
+            expected,
             "{chain:.40}"
         );
     }
@@ -643,7 +657,7 @@ fn android_proof_in_the_slot_earns_no_mark_and_every_other_shape_is_a_violation(
     let good = android(r#"["AAAA"]"#);
     assert_eq!(
         decode_in_open_slot(&[wire(&good), wire(&good)]),
-        "NoMark,UnexpectedAttestation"
+        "Android1,UnexpectedAttestation"
     );
     assert_eq!(
         Frame::decode(&wire(&good)),

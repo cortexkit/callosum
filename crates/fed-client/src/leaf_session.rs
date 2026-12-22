@@ -507,9 +507,11 @@ impl LeafRouter {
                 return Err(LeafSessionError::SessionClosed);
             }
             Some(SessionEvent::ShareFrame { .. }) => return Err(LeafSessionError::Protocol),
-            Some(SessionEvent::Keepalive { .. } | SessionEvent::SessionAssertion { .. }) => {
-                return Ok(())
-            }
+            Some(
+                SessionEvent::Keepalive { .. }
+                | SessionEvent::SessionAssertion { .. }
+                | SessionEvent::AndroidSessionSignature { .. },
+            ) => return Ok(()),
         };
         let Some(frame) = route_status_reply(frame, &self.negotiated, &self.pending)
             .await
