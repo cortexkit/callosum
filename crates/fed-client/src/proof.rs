@@ -30,9 +30,9 @@ pub type ProofError = Box<dyn Error + Send + Sync>;
 /// What became of a proof that the app made for a pairing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PairingProofOutcome {
-    /// The computer granted the pairing that carried this proof. Keep the key
-    /// for this computer; it signs the sessions. The computer doesn't say
-    /// whether it also accepted the proof.
+    /// The pairing that carried this proof succeeded. Keep the key for this
+    /// computer, in place of an older one; it signs the sessions. The computer
+    /// doesn't say whether it also accepted the proof.
     Accepted,
     /// The pairing ended without a grant. The key can be deleted.
     Refused,
@@ -41,8 +41,9 @@ pub enum PairingProofOutcome {
     /// until a pairing or [`RemotePairing::status`](crate::remote_pairing::RemotePairing::status)
     /// gives a result.
     Unknown,
-    /// The proof was never sent, because it came too late, was too long, or the
-    /// attempt ended first. The key can be deleted.
+    /// This key will never be used, and can be deleted. The proof came too late,
+    /// was too long, or the attempt ended before it was sent. In a pairing by QR
+    /// code it can also mean that the person didn't confirm the grant.
     NotUsed,
 }
 
@@ -68,7 +69,8 @@ pub trait AppProof: Send + Sync {
     /// goes on without a proof. The call isn't cancelled then: a proof that
     /// comes later is reported as [`PairingProofOutcome::NotUsed`].
     ///
-    /// Save the key before returning. The person sees nothing to confirm until
+    /// Save the key before returning, and keep an older key for this computer
+    /// until the new one is accepted. The person sees nothing to confirm until
     /// this call returns or its time is over. Return `None` when the app has no
     /// proof to offer.
     async fn pairing_proof(
@@ -114,6 +116,12 @@ impl ProofSettlement {
     /// tell whether the computer has the proof.
     pub(crate) fn sending(&mut self) {
         self.if_dropped = PairingProofOutcome::Unknown;
+    }
+
+    /// Call when a grant still needs the person's confirmation. If the app
+    /// gives up now, nothing is saved, so the key has no use.
+    pub(crate) fn unconfirmed(&mut self) {
+        self.if_dropped = PairingProofOutcome::NotUsed;
     }
 
     /// Tell the app and wait until it has finished. The app finishes even if

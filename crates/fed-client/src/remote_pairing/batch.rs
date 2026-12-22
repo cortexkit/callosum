@@ -753,7 +753,9 @@ fn store_end(error: CoordinatorError) -> BatchEnd {
     }
 }
 
-fn registry_target(peer: PublicKey, row: RegistryRow) -> Option<PairingTarget> {
+/// The computer that this row of the account's signed device list describes, or
+/// `None` if the row isn't a computer that a phone or app can pair with.
+pub(crate) fn registry_target(peer: PublicKey, row: RegistryRow) -> Option<PairingTarget> {
     // A row still in the live mirror can be offline according to the cloud.
     // Only desktop computers that advertise federation serving are targets.
     if !matches!(row.platform.as_str(), "macos" | "linux" | "windows")

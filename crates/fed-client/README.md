@@ -25,9 +25,12 @@ install or replace the application's process default.
 
 ## Pairing by QR code, and the proof of the genuine app
 
-`qr_pairing::pair_by_qr` pairs with a computer whose code was scanned. It
-reports the four words that the person types on the computer, and saves the
-computer's key before it returns `Paired`.
+`qr_pairing::pair_by_qr` pairs with a computer whose code was scanned. A code
+can be a fake, so it dials only a computer in the account's signed device list,
+which the store's `RegistryStore` must already hold. It reports the four words
+that the person types on the computer. After the computer has granted, it asks
+the app whether the computer accepted the words, and only a yes saves the
+computer's key and returns `Paired`.
 
 A phone app proves that it is a genuine release build with one `proof::AppProof`
 hook. Give it to `ClientCoordinator::with_proof`, which uses it in each session

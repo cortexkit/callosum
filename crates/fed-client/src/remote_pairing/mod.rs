@@ -35,6 +35,7 @@ use crate::{
     ClientCoordinator, CoordinatorError, LeafSessionError, StoreError, TargetRelayPairing,
 };
 
+pub(crate) use batch::registry_target;
 pub use batch::{
     BatchAlert, BatchConsentTarget, BatchDecision, BatchEnd, BatchHandle, BatchHooks,
     BatchProgress, BatchTarget, BatchTargetState,

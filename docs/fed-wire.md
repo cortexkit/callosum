@@ -119,6 +119,10 @@ A computer pairs a new phone by showing a QR code. The QR carries the computer's
   - `bye {code:"fed_pairing_declined"}`: the operator declined, or typed words that didn't match.
   - `bye {code:"fed_pairing_expired"}`: no decision within 120 s, or a newer window replaced this one.
   Both byes have no body and no `message`. With no frame at all, the phone treats the attempt as no answer: a wrong, expired or used secret and an unreachable computer look the same by design.
+- **What the phone checks itself.** A QR code doesn't prove who made it: a fake one leads the phone to the faker's computer, which sends `granted` whatever the person does, while the person's own computer never asks for the words.
+  - Before it dials, the phone MUST look up the code's key in its account's signed device list. It MUST NOT dial a key that isn't there as a live device with the `fed-serve` capability.
+  - The phone MUST NOT save the computer's key on `granted` alone. After `granted` it asks the person whether the computer accepted the words, and only a yes saves the key. The transport is closed by then, so the question has no time limit and nothing about it is sent.
+  - The exception is a computer that the phone has already paired, as in an attest-only window. Its `granted` needs no question, and the phone saves nothing: the handshake completes only with the computer that holds the paired key, so a fake code can't lead elsewhere.
 - **Strictness (exception to §5's additive rule).** On a pairing session, any frame from the computer other than those three, unknown fields on `pairing_result`, an `outcome` other than `granted`, or a nonzero `body_len` is a protocol violation, and the phone closes without pinning. So is a `bye` whose `code` is not `fed_pairing_declined` or `fed_pairing_expired`, or that carries any field besides `type` and `code`; that includes `fed_goodbye` and `fed_rekey`, because a session that never exchanged `hello` has no ordinary close codes. A `pairing_result` on an ordinary session is a protocol violation (§12). New computer-to-phone pairing vocabulary comes with a new QR version, never as an additive field. A phone-to-computer frame may be added under the same QR version only when computers that predate it drop it under the pending rule, as `pairing_attestation` is.
 
 ### 3.6.1 Session assertion
@@ -2401,6 +2405,7 @@ The `fed-pairing-v1` vectors drive these, through each implementation's real res
 5. **Atomic claim:** of two initiators proving the same secret, exactly one gets message 2.
 6. **Quarantine:** a stray frame from the phone while pending is dropped, dispatches nothing and doesn't extend the 120 s deadline; the session can still end granted.
 7. **Result frames:** `pairing_result` granted is sent only after the roster write; `bye {code:"fed_pairing_declined"}` follows a decline or mismatched words, and `bye {code:"fed_pairing_expired"}` follows the 120 s limit or a replacing window, each with no body; strict parsing of `pairing_result`; `pairing_result` on an ordinary session is a protocol violation.
+8. **The phone's own checks:** a code whose key isn't a live `fed-serve` device in the account's list is never dialed; `granted` followed by a no, or by no answer, saves nothing; a computer that is already paired gets no question, and nothing is saved.
 
 ## 14e. Conformance checklist (share-v2)
 
@@ -2481,3 +2486,4 @@ Numbered revisions are listed in order. Later amendments were named by the hello
 | One-step pairing prompt | Shortened the text of the confirmation for several computers at once (§3.10). It names every target, and adds a target's short fingerprint only if two have the same name, so that about five ordinary names fit the system prompt. No message changes. |
 | Full review for long lists | When one prompt can't name every computer, the confirming computer sends the complete list as the daemon's full review, which the person reads and approves in Alfonso (§3.10). It refuses with `fed_prompt_too_long` only if no place can show a review. No message changes. |
 | Android proof form | Added the Android forms of `pairing_attestation` (§3.6, §3.10) and `session_assertion` (§3.6.1), as proofs that earn no mark until computers can check them. In QR pairing and in sessions, computers without this change ignore them. In remote pairing, such a computer ends the ceremony when it gets the form. Also asked the phone to send its proof before it shows the words of a QR pairing (§3.6). |
+| Checks before a phone saves a computer | Required the phone to look up a scanned key in its account's device list before it dials, and to ask the person after `granted` before it saves the computer (§3.6, §14d). No message changes. |
