@@ -155,6 +155,78 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # The renewal vectors and device name exchanges are copied from cortexkit-cloud,
 # which serves the device-token renewal and device name routes.
 VENDORED_FILES: dict[str, dict[str, str]] = {
+    **{
+        f"test-vectors/android-key-attestation-v1/{name}": {
+            "sha256": digest,
+            "source_repo": (
+                "callosum (android-key-attestation-v1 vectors)"
+                if name in ("README.md", "SHA256SUMS")
+                else "android/keyattestation (a933713)"
+            ),
+            "source_path": (
+                f"test-vectors/android-key-attestation-v1/{name}"
+                if name in ("README.md", "SHA256SUMS")
+                else name.replace("chains/", "testdata/", 1)
+            ),
+        }
+        for name, digest in {
+            "SHA256SUMS": "a288e41772644ae83d475455193f35ad5ce0a38e174baad3aae7bbdd13fed744",
+            "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+            "README.md": "f5e7851f49ad9977a58ca0f1d70970b145a5d1e43921d8424b322cf9c4af8ac2",
+            "chains/akita/sdk34/SB_RSA_NONE.json": "335f1da0b64bba2125b334d04069bfab52bcb8bfa37aa702db0132bb8c0294dc",
+            "chains/akita/sdk34/SB_RSA_NONE.pem": "6f91be6f1a3e3cbf173812888b0ad6d28dad3ba02df7f644b8653d409ad824a6",
+            "chains/akita/sdk34/TEE_EC_NONE.json": "f07de8201fa0a87c9ea490a525986eb1adc0c4bdd532052f80f1b694a1c54a94",
+            "chains/akita/sdk34/TEE_EC_NONE.pem": "9de2ca8e1cefe445d614c799b6d79babb044910ab4bdd0dd124fdf9d99cf8ff5",
+            "chains/akita/sdk34/TEE_RSA_BASE+IMEI.json": "3235f8634723394956a01edb550e496fedbbc7f19a0bd96bb1faa909305bbeb4",
+            "chains/akita/sdk34/TEE_RSA_BASE+IMEI.pem": "42117a40759139dec10a7aae3b60ac5e40455d78c92fc788b3a54b784dba3331",
+            "chains/akita/sdk34/TEE_RSA_NONE.json": "a667e5f8bc9051da9b79f609e0b6c52b7a30e6c10529f0f72028a225044dcc9c",
+            "chains/akita/sdk34/TEE_RSA_NONE.pem": "e68a3d9e5f30eb398daae383cd21c7e061535034df1abb266d0b05491b477171",
+            "chains/akita/sdk34/TEE_RSA_NONE_USERAUTH.json": "401e9ed55593684297fd5ddfbe4902d3d0ec6e23d6ab38ab0a58584b5af7d54b",
+            "chains/akita/sdk34/TEE_RSA_NONE_USERAUTH.pem": "b408ada2683e3bbaffd199d063f675ad6a36e9ee43112b20dc870c3f2af85200",
+            "chains/allow_while_on_body.pem": "932100175fb4ef082063ec3bf9b02fb66571a6deab9deefbfb8fc66bb79daa44",
+            "chains/blueline/sdk28/SB_RSA_NONE.json": "a2c2c675d07759a26dc5cffe2a7c569591edccee071a24c9c47c39bd7f61d3d0",
+            "chains/blueline/sdk28/SB_RSA_NONE.pem": "8287049b40e6698feb8050d95f2fa6effbeb60aae26b06f9cca320d3b8bc7939",
+            "chains/blueline/sdk28/SB_RSA_NONE_USERAUTH.json": "91d4395ac8703b191e6ded4a289c3722c8fe6aac031e0ed1990ba6fd18e1afbd",
+            "chains/blueline/sdk28/SB_RSA_NONE_USERAUTH.pem": "268dade1456f2cf8f8b7ed1df1284d300f0f4972dee049153005b5a45c13f130",
+            "chains/blueline/sdk28/TEE_EC_NONE.json": "81b4beffa9387f0094163cf60bcf7409892b0c7465646145248f6d904a2c655e",
+            "chains/blueline/sdk28/TEE_EC_NONE.pem": "3f37e6a91eaa0fc581bfa16e853407fb2d810a9b03ce84884726737a6e899a3f",
+            "chains/blueline/sdk28/TEE_RSA_BASE+IMEI.json": "e6e63b747c2ab7134d5aae78826d39db02d0bbaa5c72907a28a61ff6b8173ff2",
+            "chains/blueline/sdk28/TEE_RSA_BASE+IMEI.pem": "582fbcfc623e1479da28a5aa3b581e0083258f31ea65e95e42746d0440c05d95",
+            "chains/blueline/sdk28/TEE_RSA_NONE.json": "4d29caa2ffc13e233d471f833d8d0951f2f7183d3c19e2c3d6566bc2a71950b1",
+            "chains/blueline/sdk28/TEE_RSA_NONE.pem": "4836e5fbb10dfc18a8df679794634abe7efcd45ecc6dc017382e16317bcdc1a3",
+            "chains/caiman/sdk36/SB_EC_RKP.json": "3747ae3e892cf348ed3508c64150712c3df8b248525e7e556da8897776ba8b3c",
+            "chains/caiman/sdk36/SB_EC_RKP.pem": "10f5cfd3259272de52a300a0b01e0ae26b8b1f16b859c2fda1e68336e41220d2",
+            "chains/caiman/sdk36/TEE_EC_RKP.json": "e57a296d341c74a37ec51c96a0cbd08748172c21b355c4023b3f4ccdd3b6f2cb",
+            "chains/caiman/sdk36/TEE_EC_RKP.pem": "6194cd75cea7bb635d898be13cb72880771f7192f90fa9507279c95c86a395ec",
+            "chains/frankel/sdk37/TEE_EC_2026.json": "ef9af73800fa04ae977161f87dbe35bc1ec7318673eb4a798b311dc3d570766d",
+            "chains/frankel/sdk37/TEE_EC_2026.pem": "70493c767e72fb5725a045071164aeb93425bcff2b4003ce534a7530e1488708",
+            "chains/invalid/malformed_rot_device_locked.pem": "24e848f2f6e0800fbc3cf4aba1a8d8353bb2180377a2b45ac97354d0991c8975",
+            "chains/invalid/negative_certificates_issued.pem": "ba99c5cf5b6a949526d8d4444293ac5ad80c8874f1a762dfac2b2da44acea4ca",
+            "chains/invalid/out_of_bounds_certificates_issued.pem": "3a24e478320dc82c47408e5498afb098a23bab263ff4675109dc34d9dcfb2c37",
+            "chains/invalid/tags_not_in_ascending_order.pem": "1c197efacf1e0ca712ca5bf6d697930a5b9fb05ac7744053afcb8522890a16a3",
+            "chains/marlin/sdk29/TEE_EC_NONE.json": "b5095bf622a91883c47444072e060e3c54e4982ceb9b8d0c3dc4c9a02ccb93ef",
+            "chains/marlin/sdk29/TEE_EC_NONE.pem": "231bd6d0d7fdd1b5fa58f8fb1d2f465977ec93b6f78ef173a0a615c9cf0c49dc",
+            "chains/marlin/sdk29/TEE_RSA_NONE.json": "e9a458f4ae1f8124f02e2bb9ec885d2d1db2f2ad11a87ed3e4d9348cb7a55c02",
+            "chains/marlin/sdk29/TEE_RSA_NONE.pem": "b72d9b3a2713d5ef6d844da7dd04aa7ccd2a114e5bbbf5b4c8e0bc8122825975",
+            "chains/p256_sha384_intermediate.pem": "4c631e06fcb39c0d34d92ff7e2b83dd5386f762fb0bed59fc3c3851a6707dab8",
+            "chains/sony-xperia10-iii/sdk33/TEE_EC.json": "2c5a581958a9f1adbaed572793e89058bb5eba41c25ed4a588d0171febbd9f2d",
+            "chains/sony-xperia10-iii/sdk33/TEE_EC.pem": "1409326a4f1c7d1da760beefedd3757e73ad2cef9c48746d5d69fe67e8819f58",
+            "chains/tegu/sdk36/SB_EC_2026_ROOT.json": "121099611577e38bb85a6de3ee9d9dc96e0b641d3884690f892f87fa01dc1700",
+            "chains/tegu/sdk36/SB_EC_2026_ROOT.pem": "8aefd4c50eb6b7de6ab16695a7a09eeb700ac126a92a3a05266fbb22c41c5a3d",
+            "chains/tegu/sdk36/TEE_EC_2026_ROOT.json": "57decfd8f3561c7d8c0f059e6fa9e1e09b519db278b6c6ec025d7f063fd6dd55",
+            "chains/tegu/sdk36/TEE_EC_2026_ROOT.pem": "a24573979cf2f031cb0f7a68169c4975a327493122bad2e1283991f3bb33cff6",
+            "chains/tegu/sdk37/TEE_MAX_USAGE_COUNT.json": "35e27afa809a90a62350d2c3ac2a5f486f03e4eb02351edbd06f9fe2b17470fd",
+            "chains/tegu/sdk37/TEE_MAX_USAGE_COUNT.pem": "9ab96f6a39862879681a098b622265a2c709207f201e52053c685bc1ee9325a0",
+            "chains/tegu/sdk37/TEE_TRUSTED_CONF.json": "8897951b5a3524a6dd7cfbf8945ef355236eef3ae50b997f7a327d28a8705c07",
+            "chains/tegu/sdk37/TEE_TRUSTED_CONF.pem": "1ca07a7661c63570475d08910903ba406d9673bb0e38780e00aa61cd3a5a269f",
+            "chains/tokay/sdk37/TEE_MLDSA_FACTORY.json": "4cb78852d288e784606fe844375938eb736d5bbed37f7ff58540e631b186baee",
+            "chains/tokay/sdk37/TEE_MLDSA_FACTORY.pem": "6d8579dd3a0bad3cee89b3c312a31275654116f644f856235fb8255774ae796d",
+            "chains/tokay/sdk37/TEE_MLDSA_RKP.json": "164fcb9ec20ab933f17467518bba34aa22022b1298d23db62a5c117fe3fa6a78",
+            "chains/tokay/sdk37/TEE_MLDSA_RKP.pem": "b0dd61d791d94c8bc50225abdbb6d068c7339e3bf020cb7fcdcdee13b7522d76",
+            "chains/walleye/sdk27/TEE_EC_NONE.json": "8aeb49c3d6b6b8871a6f70706e173b8c258051f26bf98338d3b222d5575799be",
+            "chains/walleye/sdk27/TEE_EC_NONE.pem": "b1648bd6aa54ebb6031600b08dffd6b8bc42297159812d7b0f66148ef293d60a",
+        }.items()
+    },
     "test-vectors/catalog-state-v1/catalog-list.running.reply.json": {
         "sha256": "5d671e615e3b9a41074e4ac65db06b728f317f0318f62ea6cfbdba45a8597f01",
         "source_repo": "subconscious (cbb95ed5)",
