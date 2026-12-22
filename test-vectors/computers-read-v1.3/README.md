@@ -4,7 +4,10 @@
 1.3 preserves the published 1.2 cases for existing callers and adds Engram
 replies for computers paired by a person, computers granted by an organization,
 and same-account membership that is true, false, or unknown. Unknown membership
-is omitted, not encoded as false. Device keys, machine ids, and names are synthetic.
+is omitted, not encoded as false. They also show a computer that is connected,
+one that is away with the time it was last heard from, one not heard from since
+Callosum started, and a reply from before the peer connections start. Device
+keys, machine ids, times and names are synthetic.
 
 Regenerate on a writable build output path from the repository root:
 

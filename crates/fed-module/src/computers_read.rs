@@ -31,6 +31,18 @@ struct Computer {
     verified_by_person: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     same_account: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connected: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_seen_ms: Option<u64>,
+}
+
+/// What this process knows about a paired computer's connection.
+pub struct Connection {
+    pub connected: bool,
+    /// When this process last heard from the computer. None until it has: the
+    /// time isn't stored, so a restart forgets it.
+    pub last_seen_ms: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -45,6 +57,7 @@ pub async fn handle_value(
     keypair: Option<&DeviceKeypair>,
     caller: Option<&Principal>,
     value: &Value,
+    connection: impl Fn(PublicKey) -> Option<Connection> + Send + 'static,
 ) -> HandlerOutcome {
     let for_engram = match caller {
         Some(Principal::Direct) => false,
@@ -87,7 +100,7 @@ pub async fn handle_value(
         .map(|ids| ids.into_iter().collect::<HashSet<_>>());
     let reader = Arc::clone(&store);
     let result = run_blocking("computers read", move || {
-        read_computers(&reader, own_key, ids.as_ref(), for_engram)
+        read_computers(&reader, own_key, ids.as_ref(), for_engram, connection)
     })
     .await;
     let (own_id, computers) = match result {
@@ -102,6 +115,8 @@ pub async fn handle_value(
             name: resolve_account_name(Some(store), own_key).await,
             verified_by_person: None,
             same_account: None,
+            connected: None,
+            last_seen_ms: None,
         },
         computers,
     };
@@ -113,6 +128,7 @@ fn read_computers(
     own_key: PublicKey,
     ids: Option<&HashSet<String>>,
     for_engram: bool,
+    connection: impl Fn(PublicKey) -> Option<Connection>,
 ) -> Result<Option<(String, Vec<Computer>)>, cortexkit_store::StoreError> {
     let Some(own_id) = store.machine_id()? else {
         return Ok(None);
@@ -126,6 +142,7 @@ fn read_computers(
         .into_iter()
         .filter(|peer| peer.key != own_key)
         .map(|peer| {
+            let connection = for_engram.then(|| connection(peer.key)).flatten();
             let fingerprint = peer.key.fingerprint();
             let name = peer
                 .name
@@ -137,6 +154,8 @@ fn read_computers(
                 name,
                 verified_by_person: for_engram.then_some(peer.verified_by_person),
                 same_account: peer.same_account,
+                connected: connection.as_ref().map(|live| live.connected),
+                last_seen_ms: connection.and_then(|live| live.last_seen_ms),
             }
         })
         .collect();

@@ -1153,8 +1153,8 @@ fingerprint. When `machine_ids` is supplied, the array contains only matching
 paired computers; unknown ids are absent. An empty filter still returns `self`
 and an empty `computers` array. There is no watch.
 
-Only `reserved:engram` receives two additional members on `computers` rows,
-never on `self`. `verified_by_person` is always present. It is true only for a
+Only `reserved:engram` receives additional members on `computers` rows, never
+on `self`. `verified_by_person` is always present. It is true only for a
 locally verified pairing with a recorded ceremony; a migrated trust bit or an
 organization grant is not evidence that a person paired the computer here.
 `same_account` answers whether the paired key is a live, approved member of the
@@ -1163,7 +1163,14 @@ roster already determines that the peer is a computer; the list's platform and
 capabilities do not enter the membership check. With a matching list, a key
 that is not a live approved member yields false. If this computer is not
 enrolled, does not have a signed list for the selected credential yet, or cannot
-read the registry, `same_account` is omitted. Other callers' replies are unchanged.
+read the registry, `same_account` is omitted.
+
+`connected` says whether a session with that computer is up now.
+`last_seen_ms` is when Callosum last heard from it, as a number in Unix
+milliseconds; it's omitted until Callosum has heard from it. The time is not
+stored, so after a restart it's missing for a computer that hasn't connected
+again. Both are omitted while Callosum is still starting its peer connections.
+Other callers' replies are unchanged.
 See `test-vectors/computers-read-v1.3/` for samples.
 
 ## Local enrollment and credential operations

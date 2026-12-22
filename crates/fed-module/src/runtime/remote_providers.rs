@@ -56,6 +56,20 @@ impl Registrations {
 }
 
 impl RendezvousRuntime {
+    /// Whether `peer` has a session now, and when we last heard from it.
+    pub fn peer_connection(&self, peer: PublicKey) -> crate::computers_read::Connection {
+        let connected = self
+            .shared
+            .active_peers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&peer.fingerprint());
+        crate::computers_read::Connection {
+            connected,
+            last_seen_ms: self.shared.health.peer_snapshot(peer)["last_seen_unix_ms"].as_u64(),
+        }
+    }
+
     pub(crate) fn remote_providers_read(&self) -> Result<serde_json::Value, StoreError> {
         #[cfg(test)]
         self.count_inventory_read();

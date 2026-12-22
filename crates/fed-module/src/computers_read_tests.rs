@@ -87,6 +87,27 @@ fn legacy_bytes(reply: &Value) -> Vec<u8> {
     .unwrap()
 }
 
+const SEEN_MS: u64 = 1_790_000_000_000;
+
+fn connected(_: PublicKey) -> Option<Connection> {
+    Some(Connection {
+        connected: true,
+        last_seen_ms: Some(SEEN_MS),
+    })
+}
+
+fn away(_: PublicKey) -> Option<Connection> {
+    Some(Connection {
+        connected: false,
+        last_seen_ms: Some(SEEN_MS),
+    })
+}
+
+/// Before the peer connections start.
+fn not_started(_: PublicKey) -> Option<Connection> {
+    None
+}
+
 #[tokio::test]
 async fn computers_read_admits_named_modules_but_refuses_other_reserved_callers() {
     let fixture = Fixture::new();
@@ -104,6 +125,7 @@ async fn computers_read_admits_named_modules_but_refuses_other_reserved_callers(
                     Some(&fixture.local),
                     Some(&caller),
                     &request(json!({})),
+                    not_started,
                 )
                 .await,
             )
@@ -247,6 +269,8 @@ async fn computers_read_vectors_match_production() {
             Some(&keypair),
             Some(principal),
             &value,
+            // Only Engram's replies may show it.
+            connected,
         )
         .await;
         if let HandlerOutcome::Response(bytes) = &outcome {
@@ -265,21 +289,32 @@ async fn computers_read_vectors_match_production() {
     let engram = Principal::Reserved {
         module_id: "engram".into(),
     };
-    let call = |value| {
+    let call = |value, connection: fn(PublicKey) -> Option<Connection>| {
         let store = Arc::clone(&fixture.store);
         let keypair = &keypair;
         let engram = &engram;
-        async move { response(handle_value(store, Some(keypair), Some(engram), &value).await) }
+        async move {
+            response(handle_value(store, Some(keypair), Some(engram), &value, connection).await)
+        }
     };
     let value = request(json!({}));
-    let reply = call(value.clone()).await;
-    assert_eq!(
-        reply,
-        json!({"self":own,"computers":[
-            with_facts(named.clone(), true, Some(true)),
-            with_facts(unnamed.clone(), true, Some(false))
-        ]})
-    );
+    let reply = call(value.clone(), |peer| {
+        if peer == key(2) {
+            return connected(peer);
+        }
+        // Not heard from since this computer's Callosum started.
+        Some(Connection {
+            connected: false,
+            last_seen_ms: None,
+        })
+    })
+    .await;
+    let mut on = with_facts(named.clone(), true, Some(true));
+    on["connected"] = json!(true);
+    on["last_seen_ms"] = json!(SEEN_MS);
+    let mut never_seen = with_facts(unnamed.clone(), true, Some(false));
+    never_seen["connected"] = json!(false);
+    assert_eq!(reply, json!({"self":own,"computers":[on, never_seen]}));
     cases.push(
         json!({"name":"engram_account","caller":"reserved:engram","request":value,"reply":reply}),
     );
@@ -293,11 +328,11 @@ async fn computers_read_vectors_match_production() {
         .unwrap()
         .is_some_and(|counter| counter > 0));
     let value = request(json!({"machine_ids":[unnamed_id]}));
-    let reply = call(value.clone()).await;
-    assert_eq!(
-        reply,
-        json!({"self":own,"computers":[with_facts(unnamed, false, Some(false))]})
-    );
+    let reply = call(value.clone(), away).await;
+    let mut off = with_facts(unnamed, false, Some(false));
+    off["connected"] = json!(false);
+    off["last_seen_ms"] = json!(SEEN_MS);
+    assert_eq!(reply, json!({"self":own,"computers":[off]}));
     cases.push(
         json!({"name":"engram_org_grant","caller":"reserved:engram","request":value,"reply":reply}),
     );
@@ -305,7 +340,7 @@ async fn computers_read_vectors_match_production() {
     let conn = rusqlite::Connection::open(&fixture.path).unwrap();
     conn.execute("DELETE FROM qr_account_snapshot", []).unwrap();
     let value = request(json!({"machine_ids":[named_id]}));
-    let reply = call(value.clone()).await;
+    let reply = call(value.clone(), not_started).await;
     let mut own_without_name = own;
     own_without_name.as_object_mut().unwrap().remove("name");
     assert_eq!(
@@ -366,6 +401,7 @@ async fn computers_read_engram_keeps_unknown_membership_distinct_from_false() {
                 Some(&fixture.local),
                 Some(&caller),
                 &request(json!({})),
+                not_started,
             )
             .await,
         );
@@ -428,6 +464,7 @@ async fn computers_read_caps_the_filter_and_omits_unknown_name() {
                 Some(&fixture.local),
                 Some(&Principal::Direct),
                 &request(params),
+                not_started,
             )
             .await,
         )

@@ -2122,11 +2122,22 @@ impl ModuleHandler for FedModuleHandler {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .clone();
+                let runtime = self
+                    .state
+                    .peer_keys
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
                 fed_module::computers_read::handle_value(
                     store,
                     keypair.as_deref(),
                     caller.as_ref(),
                     &request.value,
+                    move |peer| {
+                        runtime
+                            .as_ref()
+                            .map(|runtime| runtime.peer_connection(peer))
+                    },
                 )
                 .await
             }

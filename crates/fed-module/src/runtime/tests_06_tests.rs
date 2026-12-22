@@ -1127,6 +1127,10 @@
             .await
             .unwrap();
         assert!(inventory.devices_read().unwrap()["devices"][0]["last_seen_unix_ms"].is_null());
+        let peer = manager.peer().public_key;
+        let live = inventory.peer_connection(peer);
+        assert!(live.connected);
+        assert_eq!(live.last_seen_ms, None);
         let keepalive =
             fed_core::frame::encode_frame(&fed_core::session::keepalive_header(None), &[]).unwrap();
         wire.noise
@@ -1142,6 +1146,7 @@
         .expect("authenticated driver must publish last_seen");
         let seen = inventory.devices_read().unwrap()["devices"][0]["last_seen_unix_ms"].clone();
         assert!(seen.as_u64().unwrap() > 0);
+        assert_eq!(inventory.peer_connection(peer).last_seen_ms, seen.as_u64());
         health.set("peer", "dialing");
         health.set_dormant("peer", Instant::now() + Duration::from_secs(30));
         assert_eq!(
@@ -1151,6 +1156,9 @@
         );
         shared.shutdown.cancel();
         manager.close_active_for_shutdown(Some(active), None).await;
+        let closed = inventory.peer_connection(peer);
+        assert!(!closed.connected);
+        assert_eq!(closed.last_seen_ms, seen.as_u64());
         drop((inventory, _store, shared));
         std::fs::remove_dir_all(root).unwrap();
     }
