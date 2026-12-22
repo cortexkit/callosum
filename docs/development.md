@@ -74,7 +74,7 @@ in `addresses`.
 | Code | Meaning |
 | --- | --- |
 | `not_joined` | The device hasn't joined an account. |
-| `not_ready` | The account's device list hasn't arrived yet. Try again in a moment. |
+| `not_ready` | The account's device list hasn't arrived yet, usually for about a second after `join`. The code wasn't used: send `pair` again with the same one. |
 | `not_in_account` | The account's device list has no such computer. Nothing was dialed. |
 | `no_answer` | The computer was reached but didn't answer. The likeliest reason: this device isn't in the device list that the computer has. A wrong or used code looks the same. |
 | `no_network_path` | None of the addresses could be reached. |
@@ -106,8 +106,9 @@ show a new one.
 - The error `computer_removed` means that the account's device list no longer
   offers the computer. The program stops dialing it.
 
-**After an approval,** the program can take up to 72 seconds to notice, because
-the library asks the service about once a minute.
+**After an approval,** the program notices within about ten seconds: the library asks
+as often as the service says, which is every 5 seconds for the first ten minutes and
+then once a minute.
 
 **The end.** When stdin ends, the program ends its watches, closes its connections
 and exits with 0. It doesn't wait for running calls to finish. They get an error
