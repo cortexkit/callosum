@@ -2587,6 +2587,7 @@ pub use listener::run_listener;
 #[cfg(test)]
 use listener::*;
 
+mod own_computer;
 mod own_key;
 pub use own_key::spawn_own_key_record_refresh;
 #[cfg(test)]
@@ -2681,6 +2682,7 @@ source_files!(
         "runtime/hub.rs",
         "runtime/leaf_bridge.rs",
         "runtime/listener.rs",
+        "runtime/own_computer.rs",
         "runtime/own_key.rs",
         "runtime/peer_link.rs",
         "runtime/peer_session.rs",
