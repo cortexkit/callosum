@@ -207,7 +207,7 @@ fn help_at_every_command_level_without_a_store() {
             &[
                 "--qr",
                 "--class",
-                "--expose-profile",
+                "--group",
                 "--attest",
                 "--computer",
             ],
