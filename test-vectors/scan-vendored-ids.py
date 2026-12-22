@@ -519,7 +519,7 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "test-vectors/push-fcm-v1/generate.py",
     },
     "test-vectors/push-fcm-v1/SHA256SUMS": {
-        "sha256": "fe4868d8db33a8f460f4f4ee74e1d514b6c03acb2d8652fa8b8345d1a57965e1",
+        "sha256": "b28d1df55a9556a5481bfc1207c38f41dc96277b6a88ce2a80ebfcc19b55c614",
         "source_repo": "callosum (push-fcm-v1 samples)",
         "source_path": "test-vectors/push-fcm-v1/generate.py",
     },
@@ -529,12 +529,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "test-vectors/push-fcm-v1/generate.py",
     },
     "test-vectors/push-fcm-v1/generate.py": {
-        "sha256": "158bc157bc8b8f9926561e0b5b5d7f21fe1a547a8303f6769e6f1245c3be40d8",
+        "sha256": "6fcdc85403ad1b2b780a93bf231230651f7a5f26b86eb69d324bb93e96b37035",
         "source_repo": "callosum (push-fcm-v1 samples)",
         "source_path": "test-vectors/push-fcm-v1/generate.py",
     },
     "test-vectors/push-fcm-v1/messages.json": {
-        "sha256": "67e2e487902cb82013c8fc21fb0575553d82d5b4e3c84682079189f4345599fa",
+        "sha256": "d93b5e9ac7ebc95d62d0f27c5db9b222a1b8374bef86f32b96bb0f82bba7d8ea",
         "source_repo": "callosum (push-fcm-v1 samples)",
         "source_path": "test-vectors/push-fcm-v1/generate.py",
     },

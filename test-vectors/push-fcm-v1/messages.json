@@ -346,8 +346,8 @@
         "fid": "cSyntheticInstallation-ID_01",
         "data": {
           "v": "1",
-          "server_notice": "device_approval_pending",
-          "id": "ntc_synthetic1"
+          "server_notice": "device-approval-v1",
+          "id": "01JZZZZZZZZZZZZZZZZZZZZZZZ"
         },
         "android": {
           "priority": "HIGH",

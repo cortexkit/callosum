@@ -82,7 +82,7 @@ def messages():
             "confirmation_waiting", "time-sensitive", expires_at_ms=str(NOW + left)
         )
         cases.append(alert(name, request))
-    notice = {"v": "1", "server_notice": "device_approval_pending", "id": "ntc_synthetic1"}
+    notice = {"v": "1", "server_notice": "device-approval-v1", "id": "01JZZZZZZZZZZZZZZZZZZZZZZZ"}
     cases.append(
         {"name": "account_notice", "now_ms": str(NOW), "google_request": message(notice)}
     )
