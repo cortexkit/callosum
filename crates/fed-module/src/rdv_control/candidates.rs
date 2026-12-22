@@ -1488,8 +1488,9 @@ pub struct BoundListener {
     families: ListenerFamilies,
     /// Whether connections are accepted yet. Candidate publication doesn't
     /// wait for this, so the addresses are known when a device is paired. Until
-    /// then a computer that tries one to pair is refused at once and uses the
-    /// relay.
+    /// then another computer that tries one of them to pair fails and uses the
+    /// relay: Linux and Windows refuse it at once, on macOS it runs into its
+    /// connect time limit.
     listening: bool,
 }
 
