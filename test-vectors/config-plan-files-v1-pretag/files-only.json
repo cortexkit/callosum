@@ -1,0 +1,210 @@
+{
+  "filing": {
+    "method": "consent.request",
+    "params": {
+      "binding": {
+        "correlation": "fake-correlation"
+      },
+      "config_plan": {
+        "apply": {
+          "modules": [],
+          "operation": "change",
+          "review": null,
+          "rollback_to": null
+        },
+        "base_revision": "42",
+        "changes": [],
+        "files": [
+          {
+            "file": ".cortexkit/example-module.jsonc",
+            "folder": "/home/example/repos/project",
+            "module_id": "example-module",
+            "operation": "write",
+            "scope": "project",
+            "scope_id": "example-project"
+          },
+          {
+            "file": ".cortexkit/example-module.jsonc",
+            "folder": "/home/example/repos",
+            "module_id": "example-module",
+            "operation": "adopt",
+            "scope": "workspace",
+            "scope_id": "example-workspace"
+          },
+          {
+            "file": ".cortexkit/another-module.jsonc",
+            "folder": "/home/example/repos/project",
+            "module_id": "another-module",
+            "operation": "removed",
+            "scope": "project",
+            "scope_id": "example-project"
+          }
+        ],
+        "plan_digest": "sha256:abababababababababababababababababababababababababababababababab"
+      },
+      "expires_in_ms": 300000,
+      "kind": "config_plan"
+    },
+    "reply": {
+      "result": {
+        "elicitation_id": "el_1"
+      }
+    }
+  },
+  "operator_reads": [
+    {
+      "method": "consent.get",
+      "params": {
+        "clientFeatures": [
+          "config-plan",
+          "config-plan-files"
+        ],
+        "elicitationId": "el_1"
+      },
+      "reply": {
+        "result": {
+          "answerSeq": 0,
+          "configPlan": {
+            "apply": {
+              "modules": [],
+              "operation": "change",
+              "review": null,
+              "rollback_to": null
+            },
+            "base_revision": "42",
+            "changes": [],
+            "files": [
+              {
+                "file": ".cortexkit/example-module.jsonc",
+                "folder": "/home/example/repos/project",
+                "module_id": "example-module",
+                "operation": "write",
+                "scope": "project",
+                "scope_id": "example-project"
+              },
+              {
+                "file": ".cortexkit/example-module.jsonc",
+                "folder": "/home/example/repos",
+                "module_id": "example-module",
+                "operation": "adopt",
+                "scope": "workspace",
+                "scope_id": "example-workspace"
+              },
+              {
+                "file": ".cortexkit/another-module.jsonc",
+                "folder": "/home/example/repos/project",
+                "module_id": "another-module",
+                "operation": "removed",
+                "scope": "project",
+                "scope_id": "example-project"
+              }
+            ],
+            "plan_digest": "sha256:abababababababababababababababababababababababababababababababab"
+          },
+          "createdAtMs": 10000,
+          "default": "decline",
+          "elicitationId": "el_1",
+          "expiresAtMs": 310000,
+          "expiresInMs": 300000,
+          "facts": [],
+          "kind": "config_plan",
+          "lateExecution": "notify_only",
+          "materialDamage": false,
+          "onExpiry": "deny",
+          "options": [
+            {
+              "effect": "choose",
+              "id": "approve",
+              "label": "Approve"
+            },
+            {
+              "effect": "decline",
+              "id": "decline",
+              "label": "Decline"
+            }
+          ],
+          "prompt": "Review this computer's settings changes.",
+          "requesterLabel": "reserved:callosum",
+          "requesterName": "This computer's settings",
+          "scope": {},
+          "state": "pending",
+          "subject": {
+            "label": "This computer's settings"
+          },
+          "target": {
+            "kind": "config_plan",
+            "label": "This computer's settings"
+          },
+          "title": "Settings change approval",
+          "urgency": "normal"
+        }
+      }
+    },
+    {
+      "method": "consent.get",
+      "params": {
+        "clientFeatures": [
+          "config-plan"
+        ],
+        "elicitationId": "el_1"
+      },
+      "reply": {
+        "result": {
+          "answerSeq": 0,
+          "configPlan": {
+            "apply": {
+              "modules": [],
+              "operation": "change",
+              "review": null,
+              "rollback_to": null
+            },
+            "base_revision": "42",
+            "changes": [],
+            "other_sections": {
+              "not_shown": [
+                "files"
+              ]
+            },
+            "plan_digest": "sha256:abababababababababababababababababababababababababababababababab"
+          },
+          "createdAtMs": 10000,
+          "default": "decline",
+          "elicitationId": "el_1",
+          "expiresAtMs": 310000,
+          "expiresInMs": 300000,
+          "facts": [],
+          "kind": "config_plan",
+          "lateExecution": "notify_only",
+          "materialDamage": false,
+          "onExpiry": "deny",
+          "options": [
+            {
+              "effect": "choose",
+              "id": "approve",
+              "label": "Approve"
+            },
+            {
+              "effect": "decline",
+              "id": "decline",
+              "label": "Decline"
+            }
+          ],
+          "prompt": "Review this computer's settings changes.",
+          "requesterLabel": "reserved:callosum",
+          "requesterName": "This computer's settings",
+          "scope": {},
+          "state": "pending",
+          "subject": {
+            "label": "This computer's settings"
+          },
+          "target": {
+            "kind": "config_plan",
+            "label": "This computer's settings"
+          },
+          "title": "Settings change approval",
+          "urgency": "normal"
+        }
+      }
+    }
+  ]
+}

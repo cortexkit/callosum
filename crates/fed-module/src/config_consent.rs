@@ -752,15 +752,17 @@ fn visible_text(value: &Value, max: usize) -> FilingResult<()> {
     )
 }
 
-/// A path below its folder, whichever separator the computer uses.
+/// A path below its folder, whichever separator the computer uses. A leading or
+/// trailing separator leaves an empty part.
 fn relative_path(value: &Value) -> FilingResult<()> {
     visible_text(value, 1024)?;
     let path = value.as_str().ok_or(())?;
     let drive = path.as_bytes().get(1) == Some(&b':') && path.as_bytes()[0].is_ascii_alphabetic();
     fits(
-        !path.starts_with(['/', '\\'])
-            && !drive
-            && path.split(['/', '\\']).all(|part| part != ".."),
+        !drive
+            && path
+                .split(['/', '\\'])
+                .all(|part| !matches!(part, "" | "." | "..")),
     )
 }
 
@@ -1038,7 +1040,16 @@ fn plan_facts(apply_plan: &Value) -> FilingResult<PlanFacts> {
     let mut facts = PlanFacts::default();
     if let Some(approvals) = apply_plan.get(PROJECT_FILE_APPROVALS) {
         if let Some(files) = known_files(approvals) {
+            let mut seen = std::collections::HashSet::new();
             for file in &files {
+                // A project can have several folders, so a file moved between
+                // two of them has one row for each.
+                fits(
+                    seen.insert(
+                        ["module_id", "scope", "scope_id", "folder", "file"]
+                            .map(|member| file[member].as_str()),
+                    ),
+                )?;
                 text(&file["module_id"], 128)?;
                 text(&file["scope_id"], 128)?;
                 visible_text(&file["folder"], 1024)?;

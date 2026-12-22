@@ -1795,8 +1795,8 @@ fn file_approval(operation: &str, layer: &str, digest: Option<&[u8]>) -> Value {
     approval
 }
 
-/// The plan for one approved workspace or project settings file.
-fn project_file_plan(approval: Value) -> Value {
+/// The plan for approved workspace or project settings files.
+fn project_file_plan(approvals: &[Value]) -> Value {
     let mut schema = demo_schema(json!({
         "limit": {"type": "integer", "description": "Limit", "default": 1}
     }));
@@ -1804,27 +1804,29 @@ fn project_file_plan(approval: Value) -> Value {
     subc_config::Schema::new(schema.clone()).unwrap();
     let mut previous = daemon_snapshot(&demo_daemon_file(), &schema, &json!({"limit": 2}));
     let mut snapshot = previous.clone();
-    let target = &approval["target"];
-    let path = format!(
-        "{}/{}",
-        target["root"].as_str().unwrap(),
-        target["relative_path"].as_str().unwrap()
-    );
-    let file_key = json!({"ProjectFile": {"module": "demo", "path": path}}).to_string();
     let tuple_key =
         json!({"ProjectTuple": {"module": "demo", "project": "example-project"}}).to_string();
     let captured = |state: Value| json!({"kind": "value", "value": {"state": state, "value": {"kind": "value", "value": null}}});
-    let removed = approval["candidate_digest"].is_null();
-    // A file that is written or removed was approved before.
-    if removed || approval["operation"] == "write" {
-        previous[&file_key] = captured(present());
-        previous[&tuple_key] = captured(present());
+    for approval in approvals {
+        let target = &approval["target"];
+        let path = format!(
+            "{}/{}",
+            target["root"].as_str().unwrap(),
+            target["relative_path"].as_str().unwrap()
+        );
+        let file_key = json!({"ProjectFile": {"module": "demo", "path": path}}).to_string();
+        let removed = approval["candidate_digest"].is_null();
+        // A file that is written or removed was approved before.
+        if removed || approval["operation"] == "write" {
+            previous[&file_key] = captured(present());
+            previous[&tuple_key] = captured(present());
+        }
+        snapshot[&file_key] = captured(if removed {
+            json!({"state": "absent"})
+        } else {
+            present()
+        });
     }
-    snapshot[&file_key] = captured(if removed {
-        json!({"state": "absent"})
-    } else {
-        present()
-    });
     snapshot[&tuple_key] = captured(present());
 
     let mut plan = daemon_plan(previous, snapshot);
@@ -1838,13 +1840,13 @@ fn project_file_plan(approval: Value) -> Value {
     let apply = &mut plan["changeset"]["apply_plan"];
     apply["tuple_targets"] = json!([{"module": "demo", "project": "example-project"}]);
     apply["project_approval_digests"] = json!({"demo": {"example-project": placeholder_digest()}});
-    apply["project_file_approvals"] = json!([approval]);
+    apply["project_file_approvals"] = json!(approvals);
     plan
 }
 
 fn project_write_plan() -> Value {
     use subc_config::{ApplyKind, FieldChange, Layer, RecordedValue};
-    let mut plan = project_file_plan(file_approval("write", "project", Some(br#"{"limit":8}"#)));
+    let mut plan = project_file_plan(&[file_approval("write", "project", Some(br#"{"limit":8}"#))]);
     let mut field = FieldChange::new(
         "demo",
         "/limit",
@@ -2137,16 +2139,49 @@ async fn project_file_written_case() -> Value {
 }
 
 async fn workspace_file_accepted_case() -> Value {
-    let plan = project_file_plan(file_approval("adopt", "workspace", Some(b"{}\n")));
+    let plan = project_file_plan(&[file_approval("adopt", "workspace", Some(b"{}\n"))]);
     let case = project_file_case("workspace_file_accepted", plan, "adopt", "workspace").await;
     assert_eq!(card_plan(&case)["changes"], json!([]));
     case
 }
 
 async fn project_file_removed_case() -> Value {
-    let plan = project_file_plan(file_approval("adopt", "project", None));
+    let plan = project_file_plan(&[file_approval("adopt", "project", None)]);
     let case = project_file_case("project_file_removed", plan, "removed", "project").await;
     assert_eq!(card_plan(&case)["changes"], json!([]));
+    case
+}
+
+/// `approval` for the project's other folder.
+fn in_second_folder(mut approval: Value) -> Value {
+    approval["target"]["root"] = json!("/home/example/repos/project-second");
+    approval["target"]["root_identity"]["inode"] = json!("2");
+    approval
+}
+
+async fn project_file_moved_case() -> Value {
+    let plan = project_file_plan(&[
+        file_approval("adopt", "project", None),
+        in_second_folder(file_approval("adopt", "project", Some(b"{}\n"))),
+    ]);
+    let case = restart_or_hidden_case("project_file_moved", plan).await;
+    let plan = card_plan(&case);
+    let row = |operation: &str, folder: &str| {
+        json!({
+            "module_id": "example-module", "operation": operation,
+            "scope": "project", "scope_id": "example-project",
+            "folder": folder, "file": ".cortexkit/example-module.jsonc",
+        })
+    };
+    assert_eq!(
+        plan["files"],
+        json!([
+            row("removed", "/home/example/repos/project"),
+            row("adopt", "/home/example/repos/project-second"),
+        ])
+    );
+    assert_eq!(plan["changes"], json!([]));
+    assert!(plan.get("other_sections").is_none());
     case
 }
 
@@ -2196,6 +2231,7 @@ async fn restart_and_hidden_config_consent_vectors_match_production() {
             project_file_written_case().await,
             workspace_file_accepted_case().await,
             project_file_removed_case().await,
+            project_file_moved_case().await,
             safety_level_case().await,
             unreadable_settings_case().await,
         ],
@@ -2816,7 +2852,7 @@ fn plan_facts_request() -> ConsentRequest {
         apply["project_file_approvals"] = json!([
             file_approval("write", "project", Some(b"{}")),
             file_approval("adopt", "workspace", Some(b"{}")),
-            file_approval("adopt", "project", None),
+            in_second_folder(file_approval("adopt", "project", None)),
         ]);
         apply["level_plan"] = json!("careful");
         apply["replaces_invalid_layer"] =
@@ -2825,19 +2861,19 @@ fn plan_facts_request() -> ConsentRequest {
 }
 
 fn assert_plan_facts_shown(card: &Value) {
-    let file = |operation: &str, scope: &str| {
+    let file = |operation: &str, scope: &str, folder: &str| {
         json!({
             "module_id": "demo", "operation": operation,
             "scope": scope, "scope_id": format!("example-{scope}"),
-            "folder": format!("/home/example/repos/{scope}"), "file": ".cortexkit/demo.jsonc",
+            "folder": format!("/home/example/repos/{folder}"), "file": ".cortexkit/demo.jsonc",
         })
     };
     assert_eq!(
         card["files"],
         json!([
-            file("write", "project"),
-            file("adopt", "workspace"),
-            file("removed", "project"),
+            file("write", "project", "project"),
+            file("adopt", "workspace", "workspace"),
+            file("removed", "project", "project-second"),
         ])
     );
     assert_eq!(card["safety_level"], json!({"old": null, "new": "careful"}));
@@ -3134,6 +3170,11 @@ async fn plan_facts_that_break_a_bound_file_no_card() {
         "\\a.jsonc",
         "C:\\a.jsonc",
         "C:a.jsonc",
+        "./a.jsonc",
+        "a/./b.jsonc",
+        "a//b.jsonc",
+        "a/",
+        "a\\",
     ] {
         cases.push((FILE, file.to_owned()));
     }
@@ -3165,6 +3206,189 @@ async fn plan_facts_that_break_a_bound_file_no_card() {
     serving.await.unwrap();
 }
 
+/// The daemon's request behind one of Approvals' own `config-plan-files/v1`
+/// samples. What the sample can't get from the daemon stays an extra member.
+fn request_for_approvals_sample(plan: &Value) -> ConsentRequest {
+    let approval = |row: &Value| {
+        let mut rest = row.as_object().unwrap().clone();
+        let operation = rest.remove("operation").unwrap();
+        let removed = operation == "removed";
+        let scope = rest.remove("scope").unwrap();
+        let mut target = Map::new();
+        target.insert(
+            format!("{}_id", scope.as_str().unwrap()),
+            rest.remove("scope_id").unwrap(),
+        );
+        target.insert("layer".into(), scope);
+        for (member, name) in [
+            ("module_id", "module"),
+            ("folder", "root"),
+            ("file", "relative_path"),
+        ] {
+            if let Some(value) = rest.remove(member) {
+                target.insert(name.into(), value);
+            }
+        }
+        let mut approval = json!({
+            "operation": if removed { json!("adopt") } else { operation },
+            "candidate_digest": if removed { Value::Null } else { json!("d") },
+            "target": target,
+        });
+        approval.as_object_mut().unwrap().extend(rest);
+        approval
+    };
+    changed_request(|request| {
+        let c = &mut request["changeset"];
+        c["policy_changes"] = json!([]);
+        if plan["changes"] == json!([]) {
+            c["fields"] = json!([]);
+        }
+        let apply = &mut c["apply_plan"];
+        if let Some(files) = plan.get("files") {
+            apply["project_file_approvals"] = match files.as_array() {
+                Some(rows) => rows.iter().map(approval).collect(),
+                None => files.clone(),
+            };
+        }
+        if let Some(level) = plan.get("safety_level") {
+            apply["level_plan"] = level["new"].clone();
+            if !level["old"].is_null() {
+                apply["level_plan_from"] = level["old"].clone();
+            }
+        }
+        if let Some(replaced) = plan.get("replaces_unreadable_settings") {
+            let mut replaced = replaced.clone();
+            if let Some(members) = replaced.as_object_mut() {
+                let message = members.remove("message").unwrap();
+                members.insert("file_error".into(), message);
+            }
+            apply["replaces_invalid_layer"] = replaced;
+        }
+    })
+}
+
+const PLAN_FACT_MEMBERS: [&str; 3] = ["files", "safety_level", "replaces_unreadable_settings"];
+
+#[test]
+fn plan_facts_match_approvals_own_samples() {
+    for name in [
+        "phone-approve",
+        "files-only",
+        "file-moved-between-folders",
+        "replaces-unreadable-settings-only",
+    ] {
+        let sample = vector(&format!("config-plan-files-v1-pretag/{name}.json"));
+        let mut plan = sample["filing"]["params"]["config_plan"].clone();
+        // Approvals accepts a path here, but the daemon's plan has none to send.
+        if let Some(replaced) = plan.get_mut("replaces_unreadable_settings") {
+            replaced.as_object_mut().unwrap().remove("path").unwrap();
+        }
+        let filing =
+            filing_params(&request_for_approvals_sample(&plan), "c", 300_000, true).unwrap();
+        for member in PLAN_FACT_MEMBERS {
+            assert_eq!(
+                filing["config_plan"].get(member),
+                plan.get(member),
+                "{name} {member}"
+            );
+        }
+        assert!(
+            filing["config_plan"].get("other_sections").is_none(),
+            "{name}"
+        );
+    }
+}
+
+/// Every filing that Approvals refuses, as the daemon would have to send it.
+#[test]
+fn a_filing_that_approvals_refuses_is_never_made() {
+    #[derive(Debug, PartialEq)]
+    enum Made {
+        NoCard,
+        /// The member is in `other_sections`, where Approvals accepts it.
+        Unknown,
+        /// The card is valid: the refused form can't come from a daemon plan.
+        Valid,
+    }
+    use Made::{NoCard, Unknown, Valid};
+
+    let expected = [
+        ("files-null", Unknown),
+        ("files-empty", Valid),
+        ("files-65-rows", Unknown),
+        ("files-repeated", NoCard),
+        ("files-missing-folder", Unknown),
+        ("files-unknown-member", Unknown),
+        ("files-unknown-operation", Unknown),
+        ("files-unknown-scope", Unknown),
+        ("files-absolute-file", NoCard),
+        ("files-drive-letter", NoCard),
+        ("files-parent-segment", NoCard),
+        ("files-hidden-character", NoCard),
+        ("safety-level-null", Unknown),
+        ("safety-level-unknown", Unknown),
+        ("safety-level-new-custom", Unknown),
+        ("safety-level-without-old", Valid),
+        ("safety-level-only", NoCard),
+        ("replaces-unreadable-settings-null", Unknown),
+        ("replaces-unreadable-settings-path-null", Unknown),
+        ("replaces-unreadable-settings-two-line-message", NoCard),
+        ("replaces-unreadable-settings-513-byte-message", NoCard),
+        ("other-sections-not-shown", Valid),
+    ];
+    let samples = vector("config-plan-files-v1-pretag/refused-filings.json");
+    let samples = samples["filings"].as_array().unwrap();
+    assert_eq!(samples.len(), expected.len());
+    for (sample, (name, expected)) in samples.iter().zip(expected) {
+        assert_eq!(sample["name"], name);
+        let mut plan = sample["params"]["config_plan"].clone();
+        if name != "replaces-unreadable-settings-path-null" {
+            // The daemon sends no path, and one would hide the case's own fault.
+            if let Some(replaced) = plan
+                .get_mut("replaces_unreadable_settings")
+                .and_then(Value::as_object_mut)
+            {
+                replaced.remove("path");
+            }
+        }
+        let refused = PLAN_FACT_MEMBERS
+            .into_iter()
+            .find(|member| name.starts_with(&member.replace('_', "-")));
+        let made = match filing_params(&request_for_approvals_sample(&plan), "c", 300_000, true) {
+            Err(_) => NoCard,
+            Ok(filing) => {
+                let card = &filing["config_plan"];
+                // Only Approvals itself may write this one.
+                assert!(card["other_sections"].get("not_shown").is_none());
+                if let Some(refused) = refused {
+                    assert_ne!(card.get(refused), plan.get(refused), "{name}");
+                }
+                if card.get("other_sections").is_some() {
+                    assert!(card.get(refused.unwrap()).is_none(), "{name}");
+                    Unknown
+                } else {
+                    Valid
+                }
+            }
+        };
+        assert_eq!(made, expected, "{name}");
+    }
+}
+
+#[test]
+fn files_repeat_only_when_the_folder_is_the_same_too() {
+    let twice = |second: Value| {
+        changed_plan_facts(|apply| {
+            apply["project_file_approvals"] =
+                json!([file_approval("adopt", "project", None), second]);
+        })
+    };
+    let found = file_approval("adopt", "project", Some(b"{}"));
+    let moved = twice(in_second_folder(found.clone()));
+    assert!(filing_params(&moved, "c", 300_000, true).is_ok());
+    assert!(filing_params(&twice(found), "c", 300_000, true).is_err());
+}
+
 #[test]
 fn files_or_a_replaced_file_are_content_and_a_safety_level_alone_is_not() {
     let only = |member: &str, value: Value| {
@@ -3177,7 +3401,13 @@ fn files_or_a_replaced_file_are_content_and_a_safety_level_alone_is_not() {
         assert!(filing_params(&request, "c", 300_000, false).is_err());
         filing_params(&request, "c", 300_000, true)
     };
-    let approvals = json!(vec![short_file_approval(); 64]);
+    let approvals: Value = (0..64)
+        .map(|n| {
+            let mut approval = short_file_approval();
+            approval["target"]["project_id"] = json!(format!("p{n}"));
+            approval
+        })
+        .collect();
     let filing = only("project_file_approvals", approvals).unwrap();
     assert_eq!(filing["config_plan"]["files"].as_array().unwrap().len(), 64);
     assert_eq!(filing["config_plan"]["changes"], json!([]));

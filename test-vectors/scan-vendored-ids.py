@@ -793,6 +793,31 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated config-consent-v5 vectors)",
         "source_path": "test-vectors/config-consent-v4/statements.json",
     },
+    "test-vectors/config-plan-files-v1-pretag/file-moved-between-folders.json": {
+        "sha256": "9d9814381666c4d693a65aca953413874cf82686a2940710da272f310fcdefe1",
+        "source_repo": "cingulate (config-plan-files-v1 samples, recorded before their release tag)",
+        "source_path": "test-vectors/config-plan-files-v1/file-moved-between-folders.json",
+    },
+    "test-vectors/config-plan-files-v1-pretag/files-only.json": {
+        "sha256": "e9d72fd586bcdb22f2aca3bae0f730e2744367906bab96b7614a288321c444be",
+        "source_repo": "cingulate (config-plan-files-v1 samples, recorded before their release tag)",
+        "source_path": "test-vectors/config-plan-files-v1/files-only.json",
+    },
+    "test-vectors/config-plan-files-v1-pretag/phone-approve.json": {
+        "sha256": "3c9ff6be199d8b93f728b724e6717a334c96f645e2877905a90e75e6b64f2956",
+        "source_repo": "cingulate (config-plan-files-v1 samples, recorded before their release tag)",
+        "source_path": "test-vectors/config-plan-files-v1/phone-approve.json",
+    },
+    "test-vectors/config-plan-files-v1-pretag/refused-filings.json": {
+        "sha256": "5adae87bf38c535290eec6e060092821b8432ccb631aa37ee1f76afeb14cabfe",
+        "source_repo": "cingulate (config-plan-files-v1 samples, recorded before their release tag)",
+        "source_path": "test-vectors/config-plan-files-v1/refused-filings.json",
+    },
+    "test-vectors/config-plan-files-v1-pretag/replaces-unreadable-settings-only.json": {
+        "sha256": "9d51f643d8280285151ad0775bc797f77eed15ec842ad70d28ebc257a17a4505",
+        "source_repo": "cingulate (config-plan-files-v1 samples, recorded before their release tag)",
+        "source_path": "test-vectors/config-plan-files-v1/replaces-unreadable-settings-only.json",
+    },
     "test-vectors/config-plan-v3/README.md": {
         "sha256": "9ba206adfbd7717e810f24b9347677843429ca6981d652c04b7e2a0d32d3ea00",
         "source_repo": "cingulate@2685ae5648023f520b577cee9136275a816e543d (config-plan-vectors-v3)",
@@ -2029,17 +2054,17 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-module/src/config_consent_tests.rs",
     },
     "test-vectors/config-consent-vectors-v8.1/README.md": {
-        "sha256": "ce7597d79651340e657f9d24553fea48a26349eee28a20db6c06f7748a18fc22",
+        "sha256": "b2e00609963cabd92e539d4e4d745d64a8d7c08f586311d902ad016808747cbb",
         "source_repo": "callosum (production-generated config-consent-vectors-v8.1 vectors)",
         "source_path": "test-vectors/config-consent-vectors-v8.1/README.md",
     },
     "test-vectors/config-consent-vectors-v8.1/SHA256SUMS": {
-        "sha256": "02f0e0bcef088dc5980befdfe548a76cb5370f96af925f8e717c8e8beee2506d",
+        "sha256": "e1ef626c7142b572941c9d781747b3b1f2adc66f713ea7f90715bb77b7d8ee73",
         "source_repo": "callosum (production-generated config-consent-vectors-v8.1 vectors)",
         "source_path": "crates/fed-module/src/config_consent_tests.rs",
     },
     "test-vectors/config-consent-vectors-v8.1/cases.json": {
-        "sha256": "92fa9d243f724f7b324ffe5a829dd92643fb97d81a034d38bc302b5cdc67f643",
+        "sha256": "bb077a03cbd7a778a458242512b64d4441823b7aba67f520a5622a3debe1b0d8",
         "source_repo": "callosum (production-generated config-consent-vectors-v8.1 vectors)",
         "source_path": "crates/fed-module/src/config_consent_tests.rs",
     },
@@ -2426,6 +2451,11 @@ SCOPED_SCENARIO_IDS = {
     "test-vectors/framed-body-v1/manifest-unknown-operation.json": {"upload"},
     "test-vectors/framed-body-v1/manifest-watch-payload.json": {"upload"},
     "test-vectors/framed-body-v1/manifest-zero-payload-limit.json": {"upload"},
+    # Cingulate's settings-file samples name a second invented module.
+    **{
+        f"test-vectors/config-plan-files-v1-pretag/{name}.json": {"another-module"}
+        for name in ("files-only", "phone-approve", "refused-filings")
+    },
     # The core service lists its own settings under the module id `daemon`.
     "test-vectors/config-consent-vectors-v8.1/cases.json": {"daemon"},
     # The inventory harness's fixed phone profile exposes the synthetic module `remote`.

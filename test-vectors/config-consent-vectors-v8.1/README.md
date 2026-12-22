@@ -24,6 +24,9 @@ synthetic.
   approving accepts it as it is. No setting changes, so there is no setting row.
 - `project_file_removed`: someone deleted a project's settings file, and
   approving accepts that it's gone. No setting changes here either.
+- `project_file_moved`: a project has two folders on this computer, and someone
+  moved its settings file from one to the other. The two rows differ in
+  `operation` and `folder`.
 - `safety_level_locked`: the safety level becomes `locked`, which changes two
   settings of the core service. The plan doesn't say which level it was before.
 - `unreadable_settings_replaced`: `/routine_actions` of the core service
@@ -82,13 +85,14 @@ repository, not recorded from a running daemon.
 - `two_settings_edited` adds a second setting row and the `edit_plan` member of
   `vectors/config-settings-v1/plan-edit.json`. That member says which settings
   file the daemon writes; the card leaves it out because the rows show the change.
-- The three cases with a settings file of a workspace or project follow two
+- The four cases with a settings file of a workspace or project follow two
   samples in `vectors/config-settings-v1/`:
   `project-plan-edit-project-remove.json` (a written file) and
   `project-plan-capture.json` (an accepted file). For a deleted file,
   `ProjectFileApproval` in
   `crates/subc-daemon/src/config_store/records/project_files.rs` gives the null
-  digest.
+  digest. `crates/subc-daemon/src/config_gate/capture_plan.rs` adds one entry for
+  each changed file, which gives the moved file its two entries.
 - `safety_level_locked` follows
   `vectors/config-settings-v1/plan-level-stamped.json`, with four of the six
   core service settings already at their new values.

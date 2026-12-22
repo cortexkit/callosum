@@ -3090,7 +3090,9 @@ under the daemon's names.
   accepted as it is, and `removed` when the person deleted the file and the plan
   accepts that. The daemon sends the last one as `adopt` with a null
   `candidate_digest`. `scope` is `workspace` or `project`, `scope_id` is that
-  workspace's or project's id, and `file` is relative to `folder`. If any entry
+  workspace's or project's id, and `file` is relative to `folder`. A project can
+  have several folders: a file moved from one to another is a `removed` row and
+  an `adopt` row that differ in `folder`. If any entry
   has an unknown member, operation or layer, or the list has more than 64
   entries, the whole list stays in `other_sections`. So does a list with a
   `write` whose `missing_approved` is true: the approved file was deleted from
@@ -3109,8 +3111,9 @@ under the daemon's names.
 
 `module_id` and `scope_id` are at most 128 bytes, `folder` and `file` 1,024, and
 `message` 512; none is empty. `folder`, `file` and `message` have no control or
-invisible characters, and `file` has no `..` part. For a plan beyond one of these
-limits, Connected Devices files no card and returns
+invisible characters, and `file` has no empty, `.` or `..` part. No two `files`
+rows have the same `module_id`, `scope`, `scope_id`, `folder` and `file`. For a
+plan beyond one of these limits, Connected Devices files no card and returns
 `approval_surface_unavailable`. A card can have
 `files` or `replaces_unreadable_settings` as its only content, but not
 `safety_level`.
