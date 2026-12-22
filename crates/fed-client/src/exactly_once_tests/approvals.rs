@@ -26,6 +26,7 @@ use fed_core::{
     identity::{CloudSigner, DeviceKeypair, PublicKey},
     profile::RendezvousConfig,
 };
+use futures_util::future::join_all;
 use p256::ecdsa::{signature::Signer, Signature, SigningKey};
 use serde_json::{json, Value};
 use tokio::{
@@ -43,6 +44,7 @@ const DEVICES: &str = "/v1/device/approvals";
 const REMOVALS: &str = "/v1/device/removals";
 const REGISTER_CHALLENGE: &str = "/v1/device-action-keys/challenge";
 const REGISTER: &str = "/v1/device-action-keys/register";
+const REVOKED: &str = r#"{"error":"revoked","message":"device token revoked"}"#;
 
 fn recorded(name: &str) -> Value {
     serde_json::from_str(match name {
@@ -70,6 +72,8 @@ enum Reply {
     },
     /// Read the whole request, then hang up.
     Lost,
+    /// Read the whole request, then leave the connection open and say nothing.
+    Silence,
 }
 
 fn ok(body: impl ToString) -> Reply {
@@ -109,6 +113,7 @@ impl Service {
         let date = Arc::<Mutex<Option<&'static str>>>::default();
         let (queues, requests, clock) = (replies.clone(), seen.clone(), date.clone());
         let task = tokio::spawn(async move {
+            let mut silent = Vec::new();
             loop {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut socket = BufReader::new(socket);
@@ -141,8 +146,13 @@ impl Service {
                         None => answer(599, "no answer was prepared"),
                     }
                 };
-                let Reply::Answer { status, body } = reply else {
-                    continue;
+                let (status, body) = match reply {
+                    Reply::Answer { status, body } => (status, body),
+                    Reply::Lost => continue,
+                    Reply::Silence => {
+                        silent.push(socket);
+                        continue;
+                    }
                 };
                 let date = clock
                     .lock()
@@ -204,6 +214,30 @@ impl Service {
             .filter(|(_, body)| !body.is_empty())
             .map(|(path, _)| path.clone())
             .collect()
+    }
+
+    /// One challenge, then this many times the same signed request.
+    fn assert_signed_requests(&self, count: usize, name: &str) {
+        let mut posts = self.take_requests();
+        posts.retain(|(_, body)| !body.is_empty());
+        let (challenge, signed) = posts.split_first().unwrap();
+        assert!(challenge.0.ends_with("/challenge"), "{name}: {challenge:?}");
+        assert_eq!(signed.len(), count, "{name}: {signed:?}");
+        assert!(signed[0].1.contains("challenge_id"), "{name}: {signed:?}");
+        assert!(
+            signed.iter().all(|one| *one == signed[0]),
+            "{name}: {signed:?}"
+        );
+    }
+
+    /// Wait until this many requests with a body have arrived.
+    async fn arrived(&self, posts: usize) {
+        guarded(async {
+            while self.posts().len() < posts {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
     }
 }
 
@@ -380,40 +414,48 @@ async fn approvals_send_the_recorded_requests_for_every_decision() {
 #[tokio::test]
 async fn approvals_read_recorded_refusals_and_refuse_recorded_bad_answers() {
     for name in DECISIONS {
-        let route = route(name);
-        let refusals = rows(&route, "refusals").iter().map(|case| (case, false));
-        let rejections = rows(&route, "reply_rejections")
+        let route = &route(name);
+        let refusals = rows(route, "refusals").iter().map(|case| (case, false));
+        let rejections = rows(route, "reply_rejections")
             .iter()
             .map(|case| (case, true));
-        for (case, unreadable) in refusals.chain(rejections) {
-            let status = u16::try_from(case["status_code"].as_u64().unwrap()).unwrap();
-            let bad = answer(status, text(case, "body"));
-            let (service, card, choice) = ready(&route).await;
-            service.set(text(&route["decision_request"], "path"), [bad.clone()]);
-            let person = Person::new();
-            let result = decide(&service, &card, choice, &person).await;
-            assert_eq!(person.asked(), 1);
-            assert_eq!(service.posts().len(), 2, "a signed answer is sent once");
-            let code = serde_json::from_str::<Value>(text(case, "body")).unwrap()["error"].clone();
-            if unreadable || code == "approval_unavailable" {
-                let Ok(Outcome::Unconfirmed { now, .. }) = result else {
-                    panic!("{name} {case}: {result:?}");
-                };
-                assert_eq!(now, CardNow::Waiting(Box::new(card.clone())));
-            } else {
-                let Err(ApprovalError::Refused(refusal)) = result else {
-                    panic!("{name} {case}: {result:?}");
-                };
-                assert_eq!((refusal.status, json!(refusal.code)), (status, code));
-                assert_eq!(refusal.retry_after_s, (status == 429).then_some(60));
-            }
-            // The same answer to the question for a challenge never reaches the key.
-            service.set(text(&route["challenge_request"], "path"), [bad]);
-            let person = Person::new();
-            let error = decide(&service, &card, choice, &person).await.unwrap_err();
-            assert_eq!(matches!(error, ApprovalError::InvalidReply), unreadable);
-            assert_eq!(person.asked(), 0);
-        }
+        // All at once, because each unusable answer waits a second for its repeat.
+        join_all(
+            refusals
+                .chain(rejections)
+                .map(|(case, unreadable)| async move {
+                    let status = u16::try_from(case["status_code"].as_u64().unwrap()).unwrap();
+                    let bad = answer(status, text(case, "body"));
+                    let (service, card, choice) = ready(route).await;
+                    service.set(text(&route["decision_request"], "path"), [bad.clone()]);
+                    let person = Person::new();
+                    let result = decide(&service, &card, choice, &person).await;
+                    assert_eq!(person.asked(), 1);
+                    let code =
+                        serde_json::from_str::<Value>(text(case, "body")).unwrap()["error"].clone();
+                    if unreadable || code == "approval_unavailable" {
+                        let Ok(Outcome::Unconfirmed { now, .. }) = result else {
+                            panic!("{name} {case}: {result:?}");
+                        };
+                        assert_eq!(now, CardNow::Waiting(Box::new(card.clone())));
+                        service.assert_signed_requests(2, name);
+                    } else {
+                        let Err(ApprovalError::Refused(refusal)) = result else {
+                            panic!("{name} {case}: {result:?}");
+                        };
+                        assert_eq!((refusal.status, json!(refusal.code)), (status, code));
+                        assert_eq!(refusal.retry_after_s, (status == 429).then_some(60));
+                        service.assert_signed_requests(1, name);
+                    }
+                    // The same answer to the question for a challenge never reaches the key.
+                    service.set(text(&route["challenge_request"], "path"), [bad]);
+                    let person = Person::new();
+                    let error = decide(&service, &card, choice, &person).await.unwrap_err();
+                    assert_eq!(matches!(error, ApprovalError::InvalidReply), unreadable);
+                    assert_eq!(person.asked(), 0);
+                }),
+        )
+        .await;
     }
 }
 
@@ -761,7 +803,7 @@ async fn approvals_read_the_list_again_when_a_reply_is_lost() {
     assert_eq!(result, Err(ApprovalError::Transport));
     assert_eq!((person.asked(), service.posts().len()), (0, 1));
 
-    // After it, the outcome is what the list says, and the answer isn't sent again.
+    // After it, and after a lost repeat, the outcome is what the list says.
     let empty = ok(json!({"enrollments": [], "cursor": null}));
     for (listed, expected) in [
         (None, CardNow::Waiting(Box::new(card.clone()))),
@@ -785,7 +827,8 @@ async fn approvals_read_the_list_again_when_a_reply_is_lost() {
                 cause: ApprovalError::Transport
             }
         );
-        assert_eq!((person.asked(), service.posts().len()), (1, 2));
+        assert_eq!(person.asked(), 1);
+        service.assert_signed_requests(2, "lost");
     }
 
     // A removal stays in its list with the state it reached.
@@ -835,19 +878,25 @@ async fn approvals_a_changed_card_comes_back_without_a_signature() {
         assert_eq!(result, Outcome::Changed { now }, "{reply:?}");
         assert_eq!((person.asked(), service.posts().len()), (0, 1));
     }
-    // Decided elsewhere between the challenge and the signature.
-    let (service, card, choice) = ready(&route).await;
+    // Decided elsewhere between the challenge and the signature. The service usually calls that
+    // a conflict.
+    for name in ["approve", "cancel"] {
+        for code in ["enrollment_conflict", "enrollment_cancelled"] {
+            let route = self::route(name);
+            let (service, card, choice) = ready(&route).await;
+            service.set(
+                text(&route["decision_request"], "path"),
+                [answer(409, json!({ "error": code }))],
+            );
+            service.set(DEVICES, [ok(json!({"enrollments": [], "cursor": null}))]);
+            let person = Person::new();
+            let result = decide(&service, &card, choice, &person).await.unwrap();
+            let now = CardNow::NotWaiting { state: None };
+            assert_eq!(result, Outcome::Changed { now }, "{name} {code}");
+            assert_eq!((person.asked(), service.posts().len()), (1, 2));
+        }
+    }
     let decision = text(&route["decision_request"], "path");
-    service.set(
-        decision,
-        [answer(409, r#"{"error":"enrollment_cancelled"}"#)],
-    );
-    service.set(DEVICES, [ok(json!({"enrollments": [], "cursor": null}))]);
-    let person = Person::new();
-    let result = decide(&service, &card, choice, &person).await.unwrap();
-    let now = CardNow::NotWaiting { state: None };
-    assert_eq!(result, Outcome::Changed { now });
-    assert_eq!((person.asked(), service.posts().len()), (1, 2));
     // The service judged the challenge to be over. The card is the same, but it needs a new
     // look all the same.
     for code in ["challenge_expired", "challenge_spent"] {
@@ -1058,32 +1107,30 @@ async fn approvals_a_code_of_another_route_is_an_unreadable_answer() {
         assert_eq!(result, Err(ApprovalError::InvalidReply), "{code}");
         assert_eq!(person.asked(), 0);
     }
-    for (status, code) in [
-        (429, "challenge_limit"),
-        (409, "removal_already_decided"),
-        (409, "phone_action_key_conflict"),
-        (500, "internal"),
+    for (status, body) in [
+        (429, json!({"error": "challenge_limit"})),
+        (409, json!({"error": "removal_already_decided"})),
+        (409, json!({"error": "removal_conflict"})),
+        (409, json!({"error": "phone_action_key_conflict"})),
+        (500, json!({"error": "internal", "message": "internal"})),
     ] {
         let (service, card, choice) = ready(&route).await;
-        service.set(decision, [answer(status, json!({ "error": code }))]);
+        service.set(decision, [answer(status, &body)]);
         let result = decide(&service, &card, choice, &Person::new()).await;
         let Ok(Outcome::Unconfirmed { cause, .. }) = result else {
-            panic!("{code}: {result:?}");
+            panic!("{body}: {result:?}");
         };
-        assert_eq!(cause, ApprovalError::InvalidReply, "{code}");
+        assert_eq!(cause, ApprovalError::InvalidReply, "{body}");
+        service.assert_signed_requests(2, "a code of another route");
     }
     // The check of the device token comes before every route.
     for (status, body, expected) in [
         (
             401,
             r#"{"error":"device_token_expired"}"#,
-            ApprovalError::CredentialExpired,
+            ApprovalError::RenewToken,
         ),
-        (
-            401,
-            r#"{"error":"revoked","message":"device token revoked"}"#,
-            ApprovalError::Terminal(TerminalReason::Revoked),
-        ),
+        (401, REVOKED, ApprovalError::RenewToken),
         (
             403,
             r#"{"error":"account_deleted"}"#,
@@ -1173,18 +1220,16 @@ async fn approvals_register_the_key_with_the_recorded_requests() {
         for case in rows(&route, cases) {
             let status = u16::try_from(case["status_code"].as_u64().unwrap()).unwrap();
             service.set(REGISTER, [answer(status, text(case, "body"))]);
-            let error = register(&service, &Person::new()).await.unwrap_err();
+            let person = Person::new();
+            let error = register(&service, &person).await.unwrap_err();
             let unconfirmed = unreadable || status == 503;
             assert_eq!(
                 error == ApprovalError::RegistrationUnconfirmed,
                 unconfirmed,
                 "{case}: {error:?}"
             );
-            assert_eq!(
-                service.take_requests().len(),
-                2,
-                "registration is sent once"
-            );
+            assert_eq!(person.asked(), 1);
+            service.assert_signed_requests(1 + usize::from(unconfirmed), "register");
         }
     }
 }
@@ -1250,7 +1295,8 @@ async fn approvals_register_checks_both_keys_and_loses_no_reply_silently() {
     let person = Person::new();
     let result = register(&service, &person).await;
     assert_eq!(result, Err(ApprovalError::RegistrationUnconfirmed));
-    assert_eq!((person.asked(), service.take_requests().len()), (1, 2));
+    assert_eq!(person.asked(), 1);
+    service.assert_signed_requests(2, "lost");
 
     service.set(REGISTER_CHALLENGE, [Reply::Lost]);
     let person = Person::new();
@@ -1301,4 +1347,199 @@ async fn approvals_token_key_and_card_must_belong_together() {
     }
     assert_eq!(person.asked(), 0);
     assert!(service.take_requests().is_empty());
+}
+
+/// Answers that don't say whether the signature counted.
+fn unusable() -> [Reply; 4] {
+    [
+        Reply::Lost,
+        ok("cut o"),
+        answer(500, json!({"error": "internal", "message": "internal"})),
+        answer(
+            503,
+            json!({"error": "approval_unavailable", "retry_after_s": 30}),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn approvals_the_repeat_after_a_lost_answer_gets_the_stored_one() {
+    let mut cases: Vec<_> = DECISIONS
+        .iter()
+        .flat_map(|name| unusable().map(|first| (*name, first)))
+        .collect();
+    // The removal is stored, and only a later step failed.
+    let conflict = answer(409, json!({"error": "removal_conflict"}));
+    cases.push(("removalAuthorize", conflict));
+    join_all(cases.into_iter().map(|(name, first)| async move {
+        let route = route(name);
+        let (service, card, choice) = ready(&route).await;
+        let stored = ok(text(&route, "success_body"));
+        let path = text(&route["decision_request"], "path");
+        service.set(path, [first.clone(), stored]);
+        let person = Person::new();
+        let outcome = decide(&service, &card, choice, &person).await.unwrap();
+        let expected: Value = serde_json::from_str(text(&route, "success_body")).unwrap();
+        match outcome {
+            Outcome::DeviceDecided(view) => assert_eq!(json!({ "enrollment": view }), expected),
+            Outcome::RemovalDecided(view) => assert_eq!(json!({ "removal": view }), expected),
+            other => panic!("{name} {first:?}: {other:?}"),
+        }
+        assert_eq!(person.asked(), 1);
+        service.assert_signed_requests(2, name);
+    }))
+    .await;
+
+    let route = route("register");
+    join_all(unusable().map(|first| {
+        let route = &route;
+        async move {
+            let service = Service::new().await;
+            service.set(REGISTER_CHALLENGE, [ok(text(route, "challenge_body"))]);
+            service.set(REGISTER, [first, ok(text(route, "success_body"))]);
+            let person = Person::new();
+            let registered = register(&service, &person).await.unwrap();
+            let expected: Value = serde_json::from_str(text(route, "success_body")).unwrap();
+            assert_eq!(json!(registered), expected);
+            assert_eq!(person.asked(), 1);
+            service.assert_signed_requests(2, "register");
+        }
+    }))
+    .await;
+}
+
+/// What the repeat's own refusal says about the first request, whose answer was lost.
+#[tokio::test]
+async fn approvals_only_a_refusal_after_the_look_at_the_stored_answer_settles_a_lost_one() {
+    let conflict = answer(409, json!({"error": "removal_conflict"}));
+    let refused = |code, status| {
+        ApprovalError::Refused(Refusal {
+            code,
+            status,
+            retry_after_s: (status == 429).then_some(60),
+        })
+    };
+    let expired = || answer(409, json!({"error": "challenge_expired"}));
+    // `Some` is the cause of an unconfirmed answer; `None` means that nothing was changed.
+    let cases = [
+        // A conflict says that the removal is stored; nothing after it can deny that.
+        (
+            conflict.clone(),
+            conflict.clone(),
+            Some(refused("removal_conflict", 409)),
+        ),
+        (
+            Reply::Lost,
+            conflict.clone(),
+            Some(refused("removal_conflict", 409)),
+        ),
+        (conflict, expired(), Some(refused("challenge_expired", 409))),
+        // Without a stored answer the first request can't have counted.
+        (Reply::Lost, expired(), None),
+        // The service checks these before it looks at the challenge.
+        (
+            Reply::Lost,
+            answer(401, REVOKED),
+            Some(ApprovalError::RenewToken),
+        ),
+        (
+            Reply::Lost,
+            answer(429, json!({"error": "rate_limited", "retry_after_s": 60})),
+            Some(refused("rate_limited", 429)),
+        ),
+    ];
+    join_all(cases.map(|(first, second, unconfirmed)| async move {
+        let route = route("removalAuthorize");
+        let (service, card, choice) = ready(&route).await;
+        let name = format!("{first:?}, then {second:?}");
+        service.set(
+            text(&route["decision_request"], "path"),
+            [first, second, ok(text(&route, "success_body"))],
+        );
+        let person = Person::new();
+        let outcome = decide(&service, &card, choice, &person).await.unwrap();
+        let now = CardNow::Waiting(Box::new(card));
+        let expected = match unconfirmed {
+            Some(cause) => Outcome::Unconfirmed { now, cause },
+            None => Outcome::Changed { now },
+        };
+        assert_eq!(outcome, expected, "{name}");
+        assert_eq!(person.asked(), 1, "{name}");
+        service.assert_signed_requests(2, &name);
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn approvals_a_revoked_token_asks_for_a_new_one_on_every_route() {
+    for path in [DEVICES, REMOVALS] {
+        let service = Service::new().await;
+        service.set(path, [answer(401, REVOKED)]);
+        assert_eq!(list(&service).await, Err(ApprovalError::RenewToken));
+    }
+    for name in DECISIONS {
+        for (part, asked) in [("challenge_request", 0), ("decision_request", 1)] {
+            let route = route(name);
+            let (service, card, choice) = ready(&route).await;
+            service.set(text(&route[part], "path"), [answer(401, REVOKED)]);
+            let person = Person::new();
+            let result = decide(&service, &card, choice, &person).await;
+            assert_eq!(result, Err(ApprovalError::RenewToken), "{name} {part}");
+            // The same token would be refused again, so there is no repeat.
+            assert_eq!((person.asked(), service.posts().len()), (asked, 1 + asked));
+        }
+    }
+    let route = route("register");
+    for (path, asked) in [(REGISTER_CHALLENGE, 0), (REGISTER, 1)] {
+        let service = Service::new().await;
+        service.set(REGISTER_CHALLENGE, [ok(text(&route, "challenge_body"))]);
+        service.set(path, [answer(401, REVOKED)]);
+        let person = Person::new();
+        let result = register(&service, &person).await;
+        assert_eq!(result, Err(ApprovalError::RenewToken), "{path}");
+        assert_eq!((person.asked(), service.posts().len()), (asked, 1 + asked));
+    }
+}
+
+#[tokio::test]
+async fn approvals_dropped_between_the_two_requests_sends_no_repeat() {
+    let route = route("approve");
+    let (service, card, choice) = ready(&route).await;
+    service.set(text(&route["decision_request"], "path"), [Reply::Lost]);
+    let person = Person::new();
+    tokio::select! {
+        result = decide(&service, &card, choice, &person) => panic!("ended too early: {result:?}"),
+        () = async {
+            service.arrived(2).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        } => {}
+    }
+    // Longer than the second after which the repeat would have come.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(person.asked(), 1);
+    service.assert_signed_requests(1, "dropped");
+}
+
+/// A dead connection reports no error, and the repeat still comes in time.
+#[tokio::test]
+async fn approvals_repeat_when_the_first_request_gets_no_answer_at_all() {
+    let route = route("approve");
+    let (service, card, choice) = ready(&route).await;
+    let stored = ok(text(&route, "success_body"));
+    service.set(
+        text(&route["decision_request"], "path"),
+        [Reply::Silence, stored],
+    );
+    let person = Person::new();
+    let skip = async {
+        service.arrived(2).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(15)).await;
+        tokio::time::resume();
+    };
+    let (outcome, ()) = tokio::join!(decide(&service, &card, choice, &person), skip);
+    let outcome = outcome.unwrap();
+    assert!(matches!(outcome, Outcome::DeviceDecided(_)), "{outcome:?}");
+    assert_eq!(person.asked(), 1);
+    service.assert_signed_requests(2, "silence");
 }

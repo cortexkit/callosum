@@ -40,9 +40,15 @@ pub enum ApprovalError {
     AccountMismatch,
     /// The saved registration of the approval key is damaged. Register a key.
     InvalidRegistration,
-    /// The service refused the device token as expired. Renew it and start again.
-    CredentialExpired,
-    /// This account or device can't be used any more.
+    /// The service no longer takes this device token, because it expired or was revoked. Renew
+    /// it and start again.
+    ///
+    /// Don't sign the person out for this: a token is also revoked when a newer one replaced it.
+    /// Only the renewal tells whether the device was removed
+    /// ([`TerminalReason::DeviceRemoved`]).
+    RenewToken,
+    /// This account can't be used any more. The only reason here is
+    /// [`TerminalReason::AccountDeleted`].
     Terminal(TerminalReason),
     /// The service refused the call.
     Refused(Refusal),
@@ -60,8 +66,8 @@ pub enum ApprovalError {
     WrongSignature,
     /// The person didn't answer before the challenge expired. Nothing was sent.
     TooLate,
-    /// The registration was sent, but no usable answer came back, so the key may or may not
-    /// be registered. Registering the same key again is safe and settles it.
+    /// The registration was sent twice, but no usable answer came back, so the key may or may
+    /// not be registered. Registering the same key again is safe and settles it.
     RegistrationUnconfirmed,
     /// The service couldn't be reached, or its answer was lost.
     Transport,
@@ -76,9 +82,9 @@ impl fmt::Display for ApprovalError {
                 "the device token, the approval key and the card don't belong together"
             }
             Self::InvalidRegistration => "the saved approval key registration is damaged",
-            Self::CredentialExpired => "the device token has expired",
+            Self::RenewToken => "the device token must be renewed",
             Self::Terminal(TerminalReason::AccountDeleted) => "the account was deleted",
-            Self::Terminal(_) => "the device was removed from the account",
+            Self::Terminal(_) => "the account can't be used any more",
             Self::Refused(refusal) => {
                 return write!(
                     f,

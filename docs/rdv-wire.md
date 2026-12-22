@@ -780,7 +780,7 @@ implement §5.7 advertise the control-notice capability.
 **Refusals of each route.** A code belongs to a route. A client treats a code
 that its route's rows don't list, or a listed code with another status, as an
 unreadable answer, never as a known refusal. After a signed request such an
-answer leaves the outcome open: the client reads the list again.
+answer leaves the outcome open; "After a signed request" below says what to do.
 
 Every route can answer 400 `invalid_request`, 403 `account_not_active` (except
 the self-removal challenge), 403 `account_deleted`, 429 `rate_limited` and 503
@@ -794,11 +794,22 @@ Two of these need care:
 - `approval_unavailable` after a signed request leaves the outcome open too: the
   decision may be stored although a later step failed.
 
+An unexpected fault is 500 `{"error":"internal","message":"internal"}` on any
+route. It says nothing about what was stored, so clients treat it as an
+unreadable answer.
+
 The credential is checked first. A device bearer gets 401
 `device_token_expired`, 401 `revoked` or 401 `auth_failed`; the last two carry
 one more member, a text `message`, which clients ignore. An enrollment bearer
 gets 401 `auth_failed`. The two self-removal routes take no bearer. A client
 that sends no readable bearer at all also gets `auth_failed` with a `message`.
+
+`revoked` on these routes doesn't say that the device was removed. The service
+sends it also for a token that was only replaced by a newer one. A client MUST
+NOT sign the person out or report a removal because of it. Only the token
+renewal can tell: it answers `device_removed`. A phone MUST treat `revoked` like
+`device_token_expired`: renew the token and start again. A computer refuses the
+one call without renewing, as its command line does above.
 
 The table lists what each route can answer beyond that:
 
@@ -823,6 +834,38 @@ The table lists what each route can answer beyond that:
 | `/v1/device/enrollments/:id` | decide: collect | `signature_invalid` | `device_pending` | `enrollment_not_found` | `challenge_expired`, `challenge_spent`, `sequence_exhausted`, `enrollment_conflict`, `enrollment_cancelled` | | `activation_pending` |
 | `/v1/device/enrollments/:id` | decide: refresh | `signature_invalid` | | `enrollment_not_found` | `challenge_expired`, `challenge_spent`, `approver_changed`, `sequence_exhausted`, `enrollment_conflict`, `enrollment_cancelled` | | |
 | `/v1/device/enrollments/:id` | decide: withdraw | `signature_invalid` | | `enrollment_not_found` | `challenge_expired`, `challenge_spent`, `sequence_exhausted`, `enrollment_conflict`, `enrollment_cancelled`, `enrollment_already_active` | | |
+
+Three codes of the table need care:
+
+- `removal_conflict` on `decide: authorize` means that the removal is already
+  stored and only a later step failed. A client MUST treat it like a missing
+  answer and MUST NOT show the device as "not removed".
+- `enrollment_conflict` on a decision is also the answer for a card that another
+  device decided after the challenge was fetched; `enrollment_cancelled` isn't
+  guaranteed there. The client reads the list again and shows what it says.
+- `merge_already_committed` also comes when the merge was cancelled. A client
+  MUST NOT show it as "merged".
+
+**After a signed request.** The service keeps the answer of a used challenge and
+returns it to the same signature, also after the challenge has expired. So a
+signed request can be repeated without a second signature, and it never counts
+twice.
+
+- A phone that gets no usable answer to a signed decision or key registration
+  MUST send exactly the same request once more: the same route, `challenge_id`
+  and signature. No usable answer is a lost connection, an answer that can't be
+  read, a 5xx other than a refusal that the route's row lists,
+  `approval_unavailable`, and `removal_conflict` on `decide: authorize`.
+- It MUST NOT send the request a third time. The repeat follows after about one
+  second, and both together stay within the 30 seconds that a request may take.
+- If the repeat brings no usable answer either, the outcome is unconfirmed: the
+  decision may have counted. The phone reads the list and shows what it says.
+  The same holds when the repeat gets a refusal that doesn't depend on the
+  challenge, such as `revoked` or `rate_limited`, because the service may give
+  it before it looks for the stored answer.
+- A device's removal of itself (`/v1/device/removals/self`) is the exception.
+  After the expiry its repeat answers `challenge_expired` although the removal
+  may count, so a client MUST NOT take that answer as "not removed".
 
 **Phones.** A phone answers with a P-256 key in its secure hardware, not with
 its Ed25519 device key. It registers that key once for each enrollment:
@@ -850,9 +893,10 @@ its Ed25519 device key. It registers that key once for each enrollment:
   then `s` in lowercase hex, with the lower of the two valid `s` values. DER,
   zero, numbers out of range and the higher `s` are refused.
 - Each signature asks a person, so a phone never fetches and signs again by
-  itself. After `challenge_expired`, `challenge_spent` or a changed card it shows
-  the card again. The one fresh attempt above is for a computer's key, which
-  asks nobody.
+  itself; it only repeats a request that is already signed, as described above.
+  After `challenge_expired`, `challenge_spent` or a changed card it shows the
+  card again. The one fresh attempt above is for a computer's key, which asks
+  nobody.
 
 The account service's recorded phone set, `device-approval-phone-v1`, is copied
 to `test-vectors/device-approval-phone/`.
