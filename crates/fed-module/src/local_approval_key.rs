@@ -3,6 +3,7 @@
 use std::{future::Future, sync::Arc};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use fed_core::identity::PublicKey;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use subc_client_rs::{HandlerOutcome, ModuleHandle, OperatorConfirmError, RequestCtx};
@@ -40,8 +41,10 @@ impl DesktopRoute {
     }
 }
 
+/// `computer` is this computer's static public key, which a local statement signs.
 pub async fn handle(
     store: Arc<FedStore>,
+    computer: Option<PublicKey>,
     app_route: Option<CancellationToken>,
     value: &Value,
     handle: Option<&ModuleHandle>,
@@ -50,6 +53,7 @@ pub async fn handle(
     let route = ctx.route_handle();
     serve(
         store,
+        computer,
         app_route,
         (route.channel, route.epoch),
         ctx.cancellation_token(),
@@ -65,8 +69,10 @@ pub async fn handle(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve<F, Fut>(
     store: Arc<FedStore>,
+    computer: Option<PublicKey>,
     app_route: Option<CancellationToken>,
     id: (u16, u32),
     request: CancellationToken,
@@ -93,7 +99,13 @@ where
             })
             .await
             {
-                Ok(Ok(row)) if route.is_live() => response(status(row.as_ref())),
+                Ok(Ok(row)) if route.is_live() => {
+                    let mut reply = status(row.as_ref());
+                    if let Some(computer) = computer {
+                        reply["computer"] = json!(computer.to_hex());
+                    }
+                    response(reply)
+                }
                 Ok(Ok(_)) => cancelled(),
                 _ => unavailable(),
             }

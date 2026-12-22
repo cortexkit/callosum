@@ -2422,8 +2422,16 @@ impl ModuleHandler for FedModuleHandler {
             fed_module::local_approval_key::REGISTER
             | fed_module::local_approval_key::STATUS
             | fed_module::local_approval_key::REMOVE => {
+                let computer = self
+                    .state
+                    .device_keypair
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .as_ref()
+                    .map(|keypair| keypair.public());
                 fed_module::local_approval_key::handle(
                     store,
+                    computer,
                     app_route,
                     &request.value,
                     self.state.module_handle.get(),

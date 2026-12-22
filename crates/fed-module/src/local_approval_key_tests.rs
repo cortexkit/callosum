@@ -34,6 +34,7 @@ async fn call(
     let mut prompted = false;
     let result = serve(
         Arc::clone(store),
+        None,
         app,
         (7, 3),
         CancellationToken::new(),
@@ -117,6 +118,68 @@ async fn local_approval_key_vectors_match_production() {
     }
 }
 
+/// The status also names this computer, with and without a registered key.
+#[tokio::test]
+async fn local_approval_key_status_vectors_match_production() {
+    let fixture = Fixture::new();
+    let computer = fixture.local.public();
+    let read = request(STATUS, json!({}));
+    let mut cases = Vec::new();
+    for (name, registered, expected) in [
+        (
+            "status_absent",
+            false,
+            json!({"registered":false,"computer":computer.to_hex()}),
+        ),
+        (
+            "status_registered",
+            true,
+            json!({
+                "registered":true,"registered_at_ms":100,"fingerprint":key_fingerprint(&p256()),
+                "computer":computer.to_hex(),
+            }),
+        ),
+    ] {
+        if registered {
+            let prompt = "Let Alfonso Desktop use this key to approve requests from this computer?";
+            let app = Some(CancellationToken::new());
+            let key = registration(&p256());
+            let reply = call(&fixture.store, app, &key, 100, Some(prompt)).await;
+            assert!(matches!(reply, HandlerOutcome::Response(_)), "{reply:?}");
+        }
+        let reply = serve(
+            Arc::clone(&fixture.store),
+            Some(computer),
+            Some(CancellationToken::new()),
+            (7, 3),
+            CancellationToken::new(),
+            &read,
+            |_| -> std::future::Ready<_> { panic!("reading the status never prompts") },
+            || 200,
+        )
+        .await;
+        let HandlerOutcome::Response(bytes) = reply else {
+            panic!("{name}: {reply:?}")
+        };
+        let reply = serde_json::from_slice::<Value>(&bytes).unwrap();
+        assert_eq!(reply, expected, "{name}");
+        cases.push(
+            json!({"name":name,"caller":"trusted desktop route","request":read,"reply":reply}),
+        );
+    }
+    let generated = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&json!({"version":"1.2","cases":cases})).unwrap()
+    );
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/local-approval-key-v1.2/cases.json");
+    if let Some(output) = std::env::var_os("WRITE_LOCAL_APPROVAL_KEY_V12_VECTORS") {
+        std::fs::write(output, generated).unwrap();
+    } else {
+        assert_eq!(std::fs::read(path).unwrap(), generated.as_bytes());
+    }
+}
+
 #[tokio::test]
 async fn local_approval_key_gates_every_operation_and_rejects_bad_keys() {
     let fixture = Fixture::new();
@@ -163,6 +226,7 @@ async fn local_approval_key_typed_confirmation_is_bound_to_desktop_route_and_key
     let ask = || {
         serve(
             Arc::clone(&fixture.store),
+            None,
             Some(CancellationToken::new()),
             (7, 3),
             CancellationToken::new(),
@@ -177,6 +241,7 @@ async fn local_approval_key_typed_confirmation_is_bound_to_desktop_route_and_key
         async move {
             serve(
                 store,
+                None,
                 Some(CancellationToken::new()),
                 id,
                 CancellationToken::new(),
@@ -259,6 +324,7 @@ async fn local_approval_key_decline_or_route_end_does_not_replace_a_key() {
         let app = CancellationToken::new();
         let reply = serve(
             Arc::clone(&fixture.store),
+            None,
             Some(app.clone()),
             (7, 3),
             CancellationToken::new(),
@@ -316,6 +382,7 @@ async fn local_approval_key_confirmation_vectors_match_production() {
     let challenge_request = registration(&p256());
     let challenge = serve(
         std::sync::Arc::clone(&fixture.store),
+        None,
         Some(tokio_util::sync::CancellationToken::new()),
         (11, 5),
         tokio_util::sync::CancellationToken::new(),
@@ -354,6 +421,7 @@ async fn local_approval_key_confirmation_vectors_match_production() {
     retry_request["params"]["confirm"] = json!(token.clone());
     let retry = serve(
         std::sync::Arc::clone(&fixture.store),
+        None,
         Some(tokio_util::sync::CancellationToken::new()),
         (11, 5),
         tokio_util::sync::CancellationToken::new(),
@@ -375,6 +443,7 @@ async fn local_approval_key_confirmation_vectors_match_production() {
     cases.push(json!({"name":"typed_retry_accepted","caller":"trusted desktop route","request":published_retry_request,"prompt":serde_json::Value::Null,"reply":expected_retry}));
     let reused = serve(
         std::sync::Arc::clone(&fixture.store),
+        None,
         Some(tokio_util::sync::CancellationToken::new()),
         (11, 5),
         tokio_util::sync::CancellationToken::new(),
@@ -396,6 +465,7 @@ async fn local_approval_key_confirmation_vectors_match_production() {
     cases.push(json!({"name":"typed_reused_is_stale","caller":"trusted desktop route","request":published_retry_request,"prompt":serde_json::Value::Null,"reply":{"code":code,"message":message}}));
     let declined = serve(
         std::sync::Arc::clone(&fixture.store),
+        None,
         Some(tokio_util::sync::CancellationToken::new()),
         (11, 5),
         tokio_util::sync::CancellationToken::new(),
@@ -418,6 +488,7 @@ async fn local_approval_key_confirmation_vectors_match_production() {
     let app = tokio_util::sync::CancellationToken::new();
     let closed = serve(
         std::sync::Arc::clone(&fixture.store),
+        None,
         Some(app.clone()),
         (11, 5),
         tokio_util::sync::CancellationToken::new(),
@@ -446,6 +517,7 @@ async fn local_approval_key_confirmation_vectors_match_production() {
     );
     let backed_off = serve(
         std::sync::Arc::clone(&fixture.store),
+        None,
         Some(tokio_util::sync::CancellationToken::new()),
         (11, 5),
         tokio_util::sync::CancellationToken::new(),

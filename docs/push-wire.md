@@ -2570,11 +2570,14 @@ receives `fed_operator_app_only`.
   computer's `operator.confirm` with kind `enrollment`. Decline or cancellation
   leaves the key unchanged. An identical key returns success without prompting
   or changing the registration time. Replacing the key records a removal for
-  the old fingerprint. Success is the registered status below.
-- `callosum.local_approval_key_status {}` returns `{"registered":false}` or
-  `{"registered":true,"fingerprint":"<64 lowercase hex>","registered_at_ms":<Unix ms>}`.
-  The fingerprint is SHA-256 of the decoded key bytes. Use that fingerprint as
-  `local_key_fingerprint` when signing a local settings answer. No prompt runs.
+  the old fingerprint. Success is the registered status below, without `computer`.
+- `callosum.local_approval_key_status {}` returns
+  `{"registered":false,"computer":"<64 lowercase hex>"}` or
+  `{"registered":true,"fingerprint":"<64 lowercase hex>","registered_at_ms":<Unix ms>,"computer":"<64 lowercase hex>"}`.
+  The fingerprint is SHA-256 of the decoded key bytes, and `computer` is this
+  computer's static public key. Use them as `local_key_fingerprint` and
+  `computer` when signing a local settings answer. A reply without `computer`
+  comes from an older version, which can't be signed for. No prompt runs.
 - `callosum.local_approval_key_remove {}` returns `{"removed":true}` if it deleted
   the key and recorded its removal, or `{"removed":false}` if it was absent.
   No prompt runs.
@@ -2585,7 +2588,8 @@ and getting their approval, retry with the same `public_key_b64url` and
 `detail.confirm` as the `confirm` parameter. The token is single use and expires
 after two minutes. It binds the stamped route, the requested key and the
 registration being changed. A stale confirmation does not change the key.
-See `test-vectors/local-approval-key-v1/` for samples.
+See `test-vectors/local-approval-key-v1/` for samples, `local-approval-key-v1.1/`
+for the confirmation outcomes, and `local-approval-key-v1.2/` for the status.
 
 ### Local batch management on C
 
