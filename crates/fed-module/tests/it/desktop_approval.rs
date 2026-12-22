@@ -118,11 +118,14 @@ async fn desktop_approval_local_key_requires_the_stamp_and_a_real_operator_answe
         matches!(desktop(&client, local_approval_key::REGISTER, params(3)).await,
         Err(CallError::Module(error)) if error.code == "fed_operator_confirmation_refused")
     );
+    let computer = device.public().to_hex();
+    let mut registered = second.clone();
+    registered["computer"] = json!(computer);
     assert_eq!(
         desktop(&client, local_approval_key::STATUS, json!({}))
             .await
             .unwrap(),
-        second
+        registered
     );
     assert_eq!(
         desktop(&client, local_approval_key::REMOVE, json!({}))
@@ -134,7 +137,7 @@ async fn desktop_approval_local_key_requires_the_stamp_and_a_real_operator_answe
         desktop(&client, local_approval_key::STATUS, json!({}))
             .await
             .unwrap(),
-        json!({"registered":false})
+        json!({"registered":false, "computer":computer})
     );
 }
 
