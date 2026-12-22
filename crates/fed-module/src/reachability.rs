@@ -32,8 +32,8 @@ struct ArmedProbe {
     tx: oneshot::Sender<()>,
 }
 
-/// Shared by a listener and its mapping lifecycle: one serialized reachability
-/// attribution slot, and the count of sessions that use the mapping.
+/// Shared by a listener and its mapping lifecycle: the one outside probe that is
+/// expected to arrive, and the count of sessions that use the mapping.
 #[derive(Clone, Default)]
 pub struct ProbeWatch {
     armed: Arc<Mutex<Option<ArmedProbe>>>,

@@ -298,8 +298,8 @@ A paired desktop app needs no group: it can use every operation that modules
 declare for apps. A group is only for operations that no module declares. The
 first `ck callosum expose add --profile app --module <module> --operation
 <operation>` creates it; pair with `--class app --group app` then. The class
-comes from pairing, not from the group's name. The app dials the paired computer
-and serves no providers. Everything neither declared nor listed is denied. An
+comes from pairing, not from the group's name. The app calls the paired computer
+and offers no modules of its own. Everything neither declared nor listed is denied. An
 `app` peer's group must not contain any vault operation. Do not copy a phone's
 group.
 
