@@ -905,7 +905,7 @@ async fn remote_pair_batch_caps_and_subscribe_negotiation() {
 async fn remote_pair_batch_typed_approval_and_app_gate_pin_the_prompt() {
     let rig = Rig::new();
     let d = d_peer(&rig, &rig.device, true).await;
-    let t = t_peer(&rig, &rig.confirmer, "Test computer").await;
+    let _t = t_peer(&rig, &rig.confirmer, "Test computer").await;
     let select = rig.hub.select_batch(&params(&d), None).await.unwrap();
     let phone_summary = format!("Give phone \"Example phone\" (key {}) standard access to: \"Test computer\"? Each still confirms its vault actions.", &d.control.key.fingerprint()[..8]);
     assert_eq!(select.summary(), phone_summary);
