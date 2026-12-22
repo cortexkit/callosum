@@ -1387,10 +1387,39 @@ async fn local_config_consent_refuses_mismatched_paired_device() {
     local_route_mismatch(RouteMismatch::WrongDevice).await;
 }
 
-async fn local_filing(supports_local: bool) -> Value {
+/// Approvals behind the production client, with a running catalog entry that
+/// provides `capabilities`.
+async fn running_approvals(
+    cingulate: Arc<FakeCingulate>,
+    capabilities: Vec<String>,
+) -> (Arc<ManagementService>, tokio::task::JoinHandle<()>) {
     use subc_control::{CatalogEntry, CatalogState};
     use subc_protocol::manifest::CapabilityDeclarations;
 
+    let entry = |module, capabilities: Vec<String>| {
+        let mut entry = CatalogEntry::new(module, vec![], vec![]);
+        entry.state = Some(CatalogState::Running);
+        entry.capabilities = Some(CapabilityDeclarations {
+            provides: capabilities,
+            requires: vec![],
+            must_never_reach: vec![],
+        });
+        entry
+    };
+    let entries = vec![
+        entry("cingulate", capabilities),
+        entry("another-module", vec!["config-plan-local/v1".to_owned()]),
+    ];
+    let (catalog, serving, _, _) =
+        crate::subc::tests::phone_catalog_script_modules(vec![(None, 1, entries, Duration::ZERO)])
+            .await;
+    (
+        Arc::new(ManagementService::cingulate(cingulate, catalog)),
+        serving,
+    )
+}
+
+async fn local_filing(supports_local: bool) -> Value {
     let fixture = DesktopConsent::new();
     let bytes = registered_key();
     let status = register_local(&fixture, &bytes);
@@ -1404,28 +1433,11 @@ async fn local_filing(supports_local: bool) -> Value {
         "consent.await" => Reply::Now(Ok(submitted.clone())),
         other => panic!("unexpected {other}"),
     });
-    let entry = |module, capabilities: Vec<String>| {
-        let mut entry = CatalogEntry::new(module, vec![], vec![]);
-        entry.state = Some(CatalogState::Running);
-        entry.capabilities = Some(CapabilityDeclarations {
-            provides: capabilities,
-            requires: vec![],
-            must_never_reach: vec![],
-        });
-        entry
-    };
     let mut capabilities = vec!["consent/v1".to_owned()];
     if supports_local {
         capabilities.push("config-plan-local/v1".to_owned());
     }
-    let entries = vec![
-        entry("cingulate", capabilities.clone()),
-        entry("another-module", vec!["config-plan-local/v1".to_owned()]),
-    ];
-    let (catalog, serving, _, _) =
-        crate::subc::tests::phone_catalog_script_modules(vec![(None, 1, entries, Duration::ZERO)])
-            .await;
-    let approvals = Arc::new(ManagementService::cingulate(cingulate.clone(), catalog));
+    let (approvals, serving) = running_approvals(cingulate.clone(), capabilities.clone()).await;
     let reply = local_handler(approvals, &fixture)
         .handle(request.clone(), BUDGET, CancellationToken::new())
         .await;
@@ -1520,6 +1532,389 @@ async fn local_config_consent_vectors_match_production() {
         compare_or_write(name, generated);
     }
     compare_or_write("SHA256SUMS", sums);
+}
+
+const DAEMON_PLAN_COMMIT: &str = "b9fcb3943eef576b8e056fb661d8e46a548131b5";
+const SAMPLE_DEDUP_KEY: &str = "101112131415161718191a1b1c1d1e1f";
+
+/// The digest the daemon's published samples show wherever a real one depends
+/// on the machine that made the sample.
+fn placeholder_digest() -> String {
+    format!("sha256:{}", "a".repeat(64))
+}
+
+fn present() -> Value {
+    json!({"state": "present", "digest": placeholder_digest()})
+}
+
+fn demo_schema(properties: Value) -> Value {
+    let schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "unevaluatedProperties": false,
+        "x-ck-layers": ["user"],
+        "x-ck-apply": "live",
+        "properties": properties,
+    });
+    // The daemon only plans for a module whose declaration it accepted.
+    subc_config::Schema::new(schema.clone()).unwrap();
+    schema
+}
+
+fn demo_daemon_file() -> Value {
+    json!({"version": 1, "modules": {"demo": {
+        "program": "/home/example/program", "registration_channel": true
+    }}})
+}
+
+/// Everything the daemon has approved, or is asked to approve, as its plan
+/// stores it under `previous` and `snapshot`.
+fn daemon_snapshot(daemon_file: &Value, schema: &Value, layer: &Value) -> Value {
+    // The daemon hides credential references before it stores the file.
+    let layer = subc_config::Schema::new(schema.clone())
+        .unwrap()
+        .record(layer)
+        .unwrap();
+    let captured = |value: Value| {
+        json!({"kind": "value", "value": {
+            "state": present(), "value": {"kind": "value", "value": value}
+        }})
+    };
+    json!({
+        "\"Daemon\"": captured(daemon_file.clone()),
+        "{\"Declaration\":\"demo\"}": captured(json!({
+            "op": "config.declare", "project_dirs": [], "schema": schema,
+            "user_file": "/home/example/cortexkit/demo.jsonc",
+        })),
+        "{\"Entry\":\"demo\"}": captured(daemon_file["modules"]["demo"].clone()),
+        "{\"Layer\":{\"module\":\"demo\",\"path\":\"/home/example/cortexkit/demo.jsonc\"}}":
+            captured(layer),
+        "{\"Program\":{\"module\":\"demo\",\"path\":\"/home/example/program\"}}": captured(json!({
+            "file": {"platform": "unix", "device": "1", "inode": "1"},
+            "length": 15,
+            "path": "/home/example/program",
+            "raw": subc_config::raw_digest(b"example program"),
+        })),
+    })
+}
+
+fn daemon_plan(previous: Value, snapshot: Value) -> Value {
+    json!({
+        "base_revision": 1,
+        "base_generation": 1,
+        "active_generations": {},
+        "daemon_incarnation": "example-daemon",
+        "input_vector": {"inputs": {"subc.jsonc": present()}},
+        "changeset": {
+            "fields": [],
+            "affected_projects": [],
+            "policy_changes": [],
+            "launch_manifests": {},
+            "apply_plan": {
+                "operation": "change",
+                "rollback_to": null,
+                "review": null,
+                "previous": previous,
+                "snapshot": snapshot,
+                "module_transitions": {},
+                "reviewed_programs": {"demo": placeholder_digest()},
+            },
+        },
+    })
+}
+
+fn module_transition(kind: subc_config::ApplyKind) -> Value {
+    use subc_config::ApplyKind;
+    let daemon_restart = kind == ApplyKind::DaemonRestart;
+    json!({
+        "transition": kind,
+        "whole_generation": true,
+        "waits_for_next_start": false,
+        "waits_for_daemon_restart": daemon_restart,
+        "deferred_live_fields": [],
+        "explanation": if daemon_restart {
+            "The complete generation takes effect when the daemon next restarts. Approval does not restart the daemon or interrupt running modules."
+        } else {
+            "The complete generation activates only after every required transition and readiness check finishes."
+        },
+    })
+}
+
+/// The plan the daemon makes by itself after someone changed a module's
+/// settings file on disk.
+fn settings_file_plan(
+    properties: Value,
+    old_layer: &Value,
+    new_layer: &Value,
+    mut field: subc_config::FieldChange,
+) -> Value {
+    let schema = demo_schema(properties);
+    let daemon_file = demo_daemon_file();
+    let mut plan = daemon_plan(
+        daemon_snapshot(&daemon_file, &schema, old_layer),
+        daemon_snapshot(&daemon_file, &schema, new_layer),
+    );
+    for input in ["module:\"demo\"", "settings-files"] {
+        plan["input_vector"]["inputs"][input] = present();
+    }
+    field.old_source = subc_config::Layer::User;
+    field.new_source = subc_config::Layer::User;
+    plan["changeset"]["apply_plan"]["module_transitions"] =
+        json!({"demo": module_transition(field.apply)});
+    plan["changeset"]["fields"] = json!([field]);
+    plan
+}
+
+fn limit_plan(property_apply: Option<subc_config::ApplyKind>) -> Value {
+    use subc_config::{ApplyKind, FieldChange, RecordedValue};
+    let mut limit = json!({"type": "integer", "description": "Limit", "default": 1});
+    if let Some(apply) = property_apply {
+        limit["x-ck-apply"] = json!(apply);
+    }
+    settings_file_plan(
+        json!({"limit": limit}),
+        &json!({"limit": 1}),
+        &json!({"limit": 4}),
+        FieldChange::new(
+            "demo",
+            "/limit",
+            RecordedValue::new(json!(1)),
+            RecordedValue::new(json!(4)),
+            property_apply.unwrap_or(ApplyKind::Live),
+        ),
+    )
+}
+
+fn credential_plan() -> Value {
+    use subc_config::{ApplyKind, FieldChange, RecordedValue};
+    let old = json!({"vault_ref": "example-reference-old"});
+    let new = json!({"vault_ref": "example-reference-new"});
+    settings_file_plan(
+        json!({"credential": {
+            "type": "object", "description": "Credential reference",
+            "x-ck-kind": "credential_ref", "x-ck-required": true,
+        }}),
+        &json!({"credential": old}),
+        &json!({"credential": new}),
+        FieldChange::new(
+            "demo",
+            "/credential",
+            RecordedValue::redacted(&old).unwrap(),
+            RecordedValue::redacted(&new).unwrap(),
+            ApplyKind::Live,
+        ),
+    )
+}
+
+/// The plan for a changed core service file. The daemon puts the whole file on
+/// both sides and names no module.
+fn core_port_plan() -> Value {
+    use subc_config::RecordedValue;
+    let schema = demo_schema(json!({
+        "limit": {"type": "integer", "description": "Limit", "default": 1}
+    }));
+    let layer = json!({"limit": 1});
+    let [old, new] = [4100, 4200].map(|port| {
+        let mut file = demo_daemon_file();
+        file["port"] = json!(port);
+        file
+    });
+    let mut plan = daemon_plan(
+        daemon_snapshot(&old, &schema, &layer),
+        daemon_snapshot(&new, &schema, &layer),
+    );
+    plan["changeset"]["policy_changes"] = json!([{
+        "path": "subc.jsonc", "old": RecordedValue::new(old), "new": RecordedValue::new(new)
+    }]);
+    plan["changeset"]["apply_plan"]["review"] = json!({"supervisor_reconcile": true});
+    plan
+}
+
+fn daemon_request(plan: Value) -> ConsentRequest {
+    ConsentRequest::new(serde_json::from_value(plan).unwrap()).unwrap()
+}
+
+/// The plan builder above is written from the daemon's source. The daemon's
+/// own published sample of a changed settings file has this digest, so an equal
+/// digest shows that every member of the built plan matches it.
+#[test]
+fn settings_file_plan_reproduces_the_daemons_published_sample() {
+    assert_eq!(
+        daemon_request(limit_plan(None)).plan_digest.as_str(),
+        "sha256:fefda33846e5646f59b94b2b48b3641a908efec44c71dcf21c320f1ea7d67be4"
+    );
+}
+
+/// Send one daemon request through the production handler and approve its card
+/// with this computer's own Desktop key.
+async fn restart_or_hidden_case(name: &str, mut plan: Value) -> Value {
+    // The module has acknowledged its approved settings, as on a computer in use.
+    plan["active_generations"] = json!({"{\"module\":\"demo\",\"project\":null}": 1});
+    // The daemon's sample calls its module `demo`. Our samples may only name
+    // modules that the vector scanner knows as real or invented.
+    let plan = plan.to_string().replace("demo", "example-module");
+    let plan = serde_json::from_str(&plan).unwrap();
+    let request = daemon_request(plan);
+    let body = serde_json::to_value(&request).unwrap();
+    let fixture = DesktopConsent::new();
+    let status = register_local(&fixture, &registered_key());
+    let card = desktop_card(&request);
+    let statement = serde_jcs::to_vec(&local_statement(&card, &status, "approved")).unwrap();
+    let answer = local_record("approve", &statement, &signed_low_s_p256(&statement));
+    let submitted = answer.clone();
+    let cingulate = FakeCingulate::new(move |method, _, _| match method {
+        "consent.request" => filed(),
+        "consent.await" => Reply::Now(Ok(submitted.clone())),
+        other => panic!("unexpected {other}"),
+    });
+    let (approvals, serving) = running_approvals(
+        cingulate.clone(),
+        vec!["consent/v1".into(), "config-plan-local/v1".into()],
+    )
+    .await;
+    let reply = local_handler(approvals, &fixture)
+        .serve_control_request(body.clone(), CancellationToken::new())
+        .await
+        .unwrap();
+    serving.await.unwrap();
+    assert_eq!(reply["decision"], "approved", "{name}");
+    assert_eq!(cingulate.methods(), ["consent.request", "consent.await"]);
+    let mut filing = cingulate.params("consent.request").pop().unwrap();
+    remove_dedup_key(&mut filing);
+    filing["binding"]["correlation"] = json!(SAMPLE_CORRELATION);
+    filing["dedup_key"] = json!(SAMPLE_DEDUP_KEY);
+    json!({
+        "name": name,
+        "daemon_request": body,
+        "card": sample_card(&card, filing),
+        "local_statement": serde_json::from_slice::<Value>(&statement).unwrap(),
+        "answer": answer,
+        "outcome": "approved",
+    })
+}
+
+fn card_plan(case: &Value) -> &Value {
+    &case["card"]["consent_request_params"]["config_plan"]
+}
+
+async fn module_restart_case() -> Value {
+    let case = restart_or_hidden_case(
+        "module_restart",
+        limit_plan(Some(subc_config::ApplyKind::ModuleRestart)),
+    )
+    .await;
+    let plan = card_plan(&case);
+    assert_eq!(plan["changes"][0]["apply"], "module_restart");
+    assert_eq!(
+        plan["apply"],
+        json!({
+            "operation": "change", "rollback_to": null, "review": null,
+            "modules": [{
+                "module_id": "example-module", "transition": "module_restart", "whole_generation": true,
+                "waits_for_next_start": false, "waits_for_daemon_restart": false,
+                "deferred_live_fields": [],
+                "explanation": "The complete generation activates only after every required transition and readiness check finishes.",
+            }],
+        })
+    );
+    case
+}
+
+async fn waits_for_core_restart_case() -> Value {
+    let case = restart_or_hidden_case(
+        "module_setting_waits_for_core_restart",
+        limit_plan(Some(subc_config::ApplyKind::DaemonRestart)),
+    )
+    .await;
+    let plan = card_plan(&case);
+    assert_eq!(plan["changes"][0]["apply"], "daemon_restart");
+    let module = &plan["apply"]["modules"][0];
+    assert_eq!(module["transition"], "daemon_restart");
+    assert_eq!(module["waits_for_daemon_restart"], true);
+    assert_eq!(plan["apply"]["review"], Value::Null);
+    case
+}
+
+async fn core_port_case() -> Value {
+    let case = restart_or_hidden_case("core_service_port", core_port_plan()).await;
+    let plan = card_plan(&case);
+    assert_eq!(plan["changes"], json!([]));
+    assert_eq!(
+        plan["apply"],
+        json!({
+            "operation": "change", "rollback_to": null,
+            "review": {"supervisor_reconcile": true}, "modules": [],
+        })
+    );
+    let policy = &plan["policy_changes"][0];
+    assert_eq!(policy["kind"], "subc_jsonc");
+    assert_eq!(
+        [&policy["old"]["port"], &policy["new"]["port"]],
+        [4100, 4200]
+    );
+    assert!(!plan.to_string().contains("restart"));
+    case
+}
+
+async fn credential_case() -> Value {
+    let case = restart_or_hidden_case("credential_reference", credential_plan()).await;
+    let row = &card_plan(&case)["changes"][0];
+    for side in ["old", "new"] {
+        let value = row[side].as_object().unwrap();
+        assert_eq!(value.len(), 3);
+        assert_eq!(value["kind"], "redacted");
+        assert_eq!(value["redacted"], true);
+        assert!(value["digest"].as_str().unwrap().starts_with("sha256:"));
+    }
+    assert_ne!(row["old"]["digest"], row["new"]["digest"]);
+    assert!(!case.to_string().contains("example-reference"));
+    case
+}
+
+#[tokio::test]
+async fn restart_and_hidden_config_consent_vectors_match_production() {
+    use sha2::Digest;
+
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors/config-consent-vectors-v8.1");
+    let fixture = DesktopConsent::new();
+    let key = registered_key();
+    let status = register_local(&fixture, &key);
+    let generated = json!({
+        "version": "8.1",
+        "local_statement_version": LOCAL_STATEMENT_VERSION,
+        "computer": COMPUTER_HEX,
+        "daemon_source_commit": DAEMON_PLAN_COMMIT,
+        "local_registered_key": local_sample_key(&status, &key),
+        "cases": [
+            module_restart_case().await,
+            waits_for_core_restart_case().await,
+            core_port_case().await,
+            credential_case().await,
+        ],
+    });
+    let cases = format!("{}\n", serde_json::to_string_pretty(&generated).unwrap());
+    let readme = std::fs::read(dir.join("README.md")).unwrap();
+    let sums = format!(
+        "{:x}  README.md\n{:x}  cases.json\n",
+        sha2::Sha256::digest(readme),
+        sha2::Sha256::digest(cases.as_bytes()),
+    );
+    let output = std::env::var_os("CONFIG_CONSENT_VECTOR_OUTPUT_DIR").map(std::path::PathBuf::from);
+    if let Some(output) = &output {
+        std::fs::create_dir_all(output).unwrap();
+    }
+    for (name, contents) in [("cases.json", cases), ("SHA256SUMS", sums)] {
+        if let Some(output) = &output {
+            std::fs::write(output.join(name), contents).unwrap();
+        } else {
+            assert_eq!(
+                std::fs::read_to_string(dir.join(name)).unwrap(),
+                contents,
+                "{name}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
