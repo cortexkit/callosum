@@ -1469,8 +1469,9 @@ pub struct BoundListener {
     address: Option<String>,
     families: ListenerFamilies,
     /// Whether connections are accepted yet. Candidate publication doesn't
-    /// wait for this: only a paired device uses the published addresses, and
-    /// pairing one is what opens the listener.
+    /// wait for this, so the addresses are known when a device is paired. Until
+    /// then a computer that tries one to pair is refused at once and uses the
+    /// relay.
     listening: bool,
 }
 
