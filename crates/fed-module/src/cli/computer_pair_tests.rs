@@ -558,3 +558,46 @@ async fn pair_computer_success_lists_the_automatic_shares() {
         assert!(!output.contains(refused), "{output}");
     }
 }
+
+#[test]
+fn lookup_device_returns_typed_outcomes_and_resolve_device_keeps_messages() {
+    let fp2 = "22".repeat(16);
+    let devices = vec![
+        serde_json::json!({"name": "Same name", "fingerprint": "11".repeat(16)}),
+        serde_json::json!({"name": "Same name", "fingerprint": fp2.clone()}),
+        serde_json::json!({"name": "Only one", "fingerprint": "33".repeat(16)}),
+        serde_json::json!({"name": fp2.clone(), "fingerprint": "44".repeat(16)}),
+    ];
+    match lookup_device(&devices, "Only one") {
+        DeviceLookup::Found(device) => assert_eq!(device["fingerprint"], "33".repeat(16)),
+        _ => panic!("unique name must be Found"),
+    }
+    assert!(matches!(
+        lookup_device(&devices, "Missing computer"),
+        DeviceLookup::Unknown
+    ));
+    // A name that looks like another device's fingerprint loses to the fingerprint.
+    match lookup_device(&devices, &fp2) {
+        DeviceLookup::Found(device) => assert_eq!(device["fingerprint"], fp2),
+        _ => panic!("exact fingerprint must win over a name"),
+    }
+    match lookup_device(&devices, "Same name") {
+        DeviceLookup::Ambiguous(matches) => {
+            assert_eq!(matches.len(), 2);
+            assert_eq!(matches[0]["fingerprint"], "11".repeat(16));
+            assert_eq!(matches[1]["fingerprint"], fp2);
+        }
+        _ => panic!("shared name must be Ambiguous"),
+    }
+    let error = resolve_device(&devices, "Same name", "paired device").unwrap_err();
+    assert!(
+        error
+            .message
+            .contains("name matches more than one paired device"),
+        "{error}"
+    );
+    assert!(
+        error.message.contains(&"11".repeat(16)) && error.message.contains(&fp2),
+        "{error}"
+    );
+}

@@ -700,13 +700,16 @@ keys. A change of key identity invalidates cards, just as it invalidates QR
 membership.
 
 **Command line.** The CLI surface is `ck callosum devices list | approve
-[join|removal] <id> | cancel [join|removal] <id> | remove <x25519 hex>
+[join|removal] <id> | cancel [join|removal] <id> | remove <device>|this-computer
 [--rotate-token] | remove --removal <id> | removal-cancel <id>`. These commands
 run through the local daemon and take no key or credential flags. Starting the
 removal of another device additionally requires `--account-file` (owner-only,
-holding a nonempty human bearer). Names never select a target. `--store` (or
-the normal daemon store resolution) selects the local registry copy.
-`ck callosum withdraw` cancels this computer's own enrollment.
+holding a nonempty human bearer). A name or fingerprint is looked up only in
+the account's signed device list held by this computer and must match exactly
+one device; the person still compares the full card and types the 12-digit code,
+and what's sent stays the full key. `--store` (or the normal daemon store
+resolution) selects the local registry copy. `ck callosum withdraw` cancels
+this computer's own enrollment.
 
 CLI active-device operations reuse possession renewal before the HTTP facade;
 self-revoke remains bearer-free and does not require that renewal. The local

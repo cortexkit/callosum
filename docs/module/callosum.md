@@ -152,6 +152,17 @@ the one in front of you. The two computers must already be paired.
 
 ### List your devices
 
+- Run `ck callosum devices list`. It first shows what waits for approval (or
+  `Nothing is waiting for approval.`). Each waiting removal shows its name,
+  platform and 12-digit code in groups of four, and each waiting join shows its
+  name and platform with the code on the joining device itself. Every waiting
+  entry prints the exact commands to approve and refuse it with its id. Then it
+  shows
+  the devices in your account, as this computer last heard.
+  Each device shows its name, platform, 32-character fingerprint and whether it
+  is this computer. If this computer isn't signed in to an account or hasn't
+  received the account's device list yet, it says so in one line. With `--json`
+  it prints one JSON object with `approvals` and `devices`.
 - In the desktop app, open **Computers**. It lists your account's computers and
   shows which are paired and available.
 - `ck callosum expose show` lists each paired device by name and key, with the
@@ -167,15 +178,17 @@ the one in front of you. The two computers must already be paired.
 - **Unpair a computer here.** In the desktop app, open **Computers**, expand
   the computer, and press **Unpair**, then **Press again to unpair**. This
   removes the computer from this computer's device settings and its trust.
-- **Remove a device from your account.** Run
-  `ck callosum devices remove <device key>`, where the key is the device's full
-  64-hex-digit public key (for example from `ck callosum roster list`). For the
-  computer you're on, write `this-computer` instead of the key. To
-  remove another device, add `--account-file <sign-in token file>`; the command
-  shows that device's name and platform. Either way, it asks you to retype a
-  12-digit code. If your account requires approval, the removal then waits
-  until another of your computers approves it. To stop a pending removal, run
-  `ck callosum devices removal-cancel <id>`.
+- **Remove a device from your account.** First run
+  `ck callosum devices list` to see
+  the devices in your account, as this computer last heard.
+  Then run `ck callosum devices remove <device>` with a device's name from
+  that list; its fingerprint or full 64-hex-digit public key also works. For the computer you're on, write `this-computer`. If two devices share
+  a name, the command refuses it and shows both fingerprints; pass a fingerprint
+  instead. To remove another device, add `--account-file <sign-in token file>`;
+  the command shows that device's name and platform. Either way, it asks you to
+  retype a 12-digit code. If your account requires approval, the removal then
+  waits until another of your computers approves it. To stop a pending removal,
+  run `ck callosum devices removal-cancel <id>`.
 
 Removal from the account is permanent; see "Security".
 
@@ -686,13 +699,18 @@ You can also run each command as `ck-callosum <command>`, for example when
   that need acknowledging, and removed devices that need pairing again.
 - `ck callosum devices ack <fingerprint>`: acknowledges
   a device-joined notice.
-- `ck callosum devices list`: lists pending join and removal requests.
+- `ck callosum devices list [--store <store path>]`: lists waiting join and
+  removal requests, then shows
+  the devices in your account, as this computer last heard.
+  With `--json`, it prints one JSON object with `approvals` and `devices`.
 - `ck callosum devices approve [join|removal] <id>`: approves a pending
   request after you type its 12-digit code.
 - `ck callosum devices cancel [join|removal] <id>`: refuses a pending request.
-- `ck callosum devices remove <key>|this-computer [--rotate-token] [--account-file <account path>]`:
+- `ck callosum devices remove <device>|this-computer [--rotate-token] [--account-file <account path>]`:
   removes a device from your account, or with `--rotate-token` replaces
-  another device's account token instead.
+  another device's account token instead. `<device>` is a name, fingerprint
+  or full public key from `ck callosum devices list`; a name two devices share
+  is refused.
 - `ck callosum devices remove --removal <id>`: confirms a pending removal by
   its id.
 - `ck callosum devices removal-cancel <id>`: cancels a pending removal.

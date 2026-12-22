@@ -437,6 +437,136 @@ pub fn rdv_cli_registry_removal_card(
     read.map_err(|e| StoreError::Backend(format!("read removal card: {e}")))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryAccountDevice {
+    pub public_key: PublicKey,
+    /// Name in the signed list as stored; callers make it display-safe to print.
+    pub name: Option<String>,
+    pub platform: String,
+    pub this_computer: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryAccountDeviceList {
+    /// False when this computer has no selected account credential (signed out).
+    pub signed_in: bool,
+    /// False until a verified signed list for the selected credential's account
+    /// and signing key is held; `devices` is then empty.
+    pub synced: bool,
+    pub devices: Vec<RegistryAccountDevice>,
+}
+
+/// The account's devices from the synced signed device list in the local store,
+/// read without asking the cloud. Only rows bound to the selected credential's
+/// account and signing key count: after a sign-out or account change, leftover
+/// rows from an earlier list are not reported. Tombstoned and revoked devices
+/// are omitted.
+pub fn rdv_cli_registry_account_devices(
+    path: &Path,
+) -> Result<RegistryAccountDeviceList, StoreError> {
+    let mut conn = open_daemon_migrated_store_read_only(path)?;
+    let has_own_name_table = table_has_column(&conn, "rdv_own_registry_name", "name")?;
+    let snapshot = conn
+        .transaction_with_behavior(TransactionBehavior::Deferred)
+        .map_err(|e| StoreError::Backend(format!("begin account device list read: {e}")))?;
+    let read = (|| -> rusqlite::Result<RegistryAccountDeviceList> {
+        let signed_in = pairing::selected_binding(&snapshot)?.is_some();
+        let synced = pairing::bound(&snapshot)?;
+        if !signed_in || !synced {
+            return Ok(RegistryAccountDeviceList {
+                signed_in,
+                synced,
+                devices: Vec::new(),
+            });
+        }
+        let binding: String = snapshot.query_row(
+            "SELECT binding FROM qr_account_snapshot WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        let own_key_hex: Option<String> = snapshot
+            .query_row(
+                "SELECT public_key_hex FROM fed_identity WHERE id = 0",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let own_key = own_key_hex
+            .as_deref()
+            .and_then(|hex| PublicKey::from_hex(hex).ok());
+        let own_name: Option<String> = match (has_own_name_table, &own_key) {
+            (true, Some(own_key)) => snapshot
+                .query_row(
+                    "SELECT name FROM rdv_own_registry_name
+                     WHERE id = 1 AND binding = ?1 AND own_pubkey_hex = ?2",
+                    rusqlite::params![binding, own_key.to_hex()],
+                    |row| row.get(0),
+                )
+                .optional()?,
+            _ => None,
+        };
+        let mut statement = snapshot.prepare(
+            "SELECT d.peer_pubkey_hex, d.name, p.registry_name, p.platform
+             FROM qr_account_devices d
+             LEFT JOIN rdv_registry_platform p USING(peer_pubkey_hex)
+             LEFT JOIN roster r USING(peer_pubkey_hex)
+             WHERE COALESCE(r.provenance IN ('local_revoked','org_tombstoned','org_dissolved'), 0) = 0
+             ORDER BY d.peer_pubkey_hex",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(statement);
+        let mut devices = Vec::with_capacity(rows.len());
+        for (hex, device_name, registry_name, platform) in rows {
+            if rdv_is_tombstoned_conn(&snapshot, &hex)? {
+                continue;
+            }
+            let public_key = PublicKey::from_hex(&hex).map_err(|error| {
+                rusqlite::Error::ToSqlConversionFailure(Box::new(StoreError::Backend(format!(
+                    "invalid account device key {hex}: {error}"
+                ))))
+            })?;
+            let this_computer = own_key == Some(public_key);
+            // Own registry labels are kept apart from peer labels so own's row
+            // never lands in the pairing picker; prefer that label for own.
+            let name = if this_computer {
+                own_name.clone().or(device_name).or(registry_name)
+            } else {
+                device_name.or(registry_name)
+            };
+            let platform = platform
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| {
+                    if this_computer {
+                        std::env::consts::OS.to_owned()
+                    } else {
+                        String::new()
+                    }
+                });
+            devices.push(RegistryAccountDevice {
+                public_key,
+                name,
+                platform,
+                this_computer,
+            });
+        }
+        Ok(RegistryAccountDeviceList {
+            signed_in,
+            synced,
+            devices,
+        })
+    })();
+    read.map_err(|e| StoreError::Backend(format!("read account device list: {e}")))
+}
+
 /// Request all unacknowledged join events for a fingerprint from a separate
 /// CLI process. Only ACK-OUTBOX rows are written; receipt handling remains in
 /// the control session.

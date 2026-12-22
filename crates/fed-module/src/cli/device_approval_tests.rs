@@ -1778,7 +1778,7 @@ fn removal_without_account_file_or_synced_full_keys_refuses_before_network() {
         "--store".into(),
         f.path.clone().into_os_string(),
     ];
-    let error = run(&args).unwrap_err();
+    let error = run(&args, false).unwrap_err();
     assert!(error.to_string().contains("requires --account-file"));
     let error = match confirm_registry_target(
         &f.path,

@@ -2307,6 +2307,7 @@ pub use rdv_cli::rdv_cli_join_notices;
 pub use rdv_cli::rdv_cli_pairing_candidate;
 pub use rdv_cli::rdv_cli_pairing_candidates;
 pub use rdv_cli::rdv_cli_pairing_fingerprint_unavailable;
+pub use rdv_cli::rdv_cli_registry_account_devices;
 #[cfg(test)]
 pub use rdv_cli::rdv_cli_registry_pairing_devices;
 pub use rdv_cli::rdv_cli_registry_removal_card;
@@ -2315,7 +2316,10 @@ pub use rdv_cli::rdv_cli_roster_list;
 #[cfg(test)]
 pub use rdv_cli::rdv_cli_upsert_pairing_window;
 use rdv_cli::*;
-pub use rdv_cli::{PairingCandidate, PairingCandidateState, PairingCandidates, COMPUTER_PLATFORMS};
+pub use rdv_cli::{
+    PairingCandidate, PairingCandidateState, PairingCandidates, RegistryAccountDevice,
+    RegistryAccountDeviceList, COMPUTER_PLATFORMS,
+};
 
 mod rendezvous;
 use rendezvous::*;

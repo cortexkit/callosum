@@ -193,3 +193,55 @@ fn removed_delta_snapshot_omission_and_tombstone_clear_companion_keys() {
         "a still-tombstoned row must not regain code keys"
     );
 }
+
+#[test]
+fn account_device_list_reads_bound_signed_list_and_filters_removed() {
+    let f = Fixture::new();
+    let binding = binding(&f);
+    let own = f.local.public();
+    let other = f.phone;
+    f.store
+        .rdv_apply_authoritative_registry_snapshot_with_own_name_bound(
+            &[
+                (own, &[], None, None, false),
+                (other, &[], None, None, false),
+            ],
+            2,
+            &[(other, "linux")],
+            &[(own, "Own\u{200b} computer"), (other, "Other computer")],
+            Some(&binding),
+            &[],
+            Some(own),
+            None,
+        )
+        .unwrap();
+
+    let list = rdv_cli_registry_account_devices(&f.path).unwrap();
+    assert!(list.signed_in && list.synced);
+    assert_eq!(list.devices.len(), 2);
+    let own_row = list.devices.iter().find(|d| d.public_key == own).unwrap();
+    assert!(own_row.this_computer);
+    assert_eq!(own_row.name.as_deref(), Some("Own\u{200b} computer"));
+    assert_eq!(own_row.platform, std::env::consts::OS);
+    let other_row = list.devices.iter().find(|d| d.public_key == other).unwrap();
+    assert!(!other_row.this_computer);
+    assert_eq!(other_row.platform, "linux");
+
+    f.store
+        .rdv_append_tombstone(&LocalTombstoneRecord {
+            x25519_pubkey_hex: other.to_hex(),
+            enrollment_id: "retired".into(),
+            generation: DecimalString::from(1),
+            supersession_generation: None,
+            issued_at_ms: DecimalString::from(1),
+        })
+        .unwrap();
+    let list = rdv_cli_registry_account_devices(&f.path).unwrap();
+    assert_eq!(list.devices.len(), 1, "tombstoned device omitted: {list:?}");
+    assert_eq!(list.devices[0].public_key, own);
+
+    f.clear_account_binding();
+    let list = rdv_cli_registry_account_devices(&f.path).unwrap();
+    assert!(!list.signed_in);
+    assert!(list.devices.is_empty());
+}

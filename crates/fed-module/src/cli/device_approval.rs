@@ -494,12 +494,12 @@ fn self_revoke(
     unreachable!()
 }
 
-pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
+pub(super) fn run(args: &[OsString], json: bool) -> Result<(), CliError> {
     if args
         .first()
         .is_some_and(|s| matches!(s.to_str(), Some("list" | "approve" | "cancel")))
     {
-        return super::device_approval_ops::run(args);
+        return super::device_approval_ops::run(args, json);
     }
     let (command, rest) = args
         .split_first()
