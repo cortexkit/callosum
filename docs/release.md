@@ -32,8 +32,9 @@ The workflow checks the notices in the finished ZIP against a fresh copy
 before checksumming it.
 Only the executable is signed on macOS; Apple notarizes the complete ZIP.
 
-Each ZIP has a separate SHA-256 checksum file. `release-manifest.json` records
-the full commit and minimum core daemon version for the installer. All five
+Each ZIP has a separate SHA-256 checksum file. `release-manifest.json` tells
+`ck setup` the minimum core daemon version and the commit prefix that
+`--version` must print; setup refuses a download that prints another one. All five
 archives must be present and verified. The workflow publishes the draft only
 after downloading and comparing every uploaded asset and rechecking that the
 tag still points at the built commit.

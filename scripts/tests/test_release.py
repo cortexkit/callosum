@@ -167,7 +167,7 @@ printf '%s\\n' 'ck-callosum {version} ({stamp})'
             self.assemble("bad-floor", floor="v1.2.3")
         dry = self.assemble("dry", floor="", dry_run=True)
         public = self.assemble("public")
-        manifest = {"binaries": {"ck-callosum": {"reports": REVISION}}}
+        manifest = {"binaries": {"ck-callosum": {"reports": REVISION[:12]}}}
         self.assertEqual(json.loads((dry / "release-manifest.json").read_bytes()), manifest)
         self.assertEqual(json.loads((public / "release-manifest.json").read_bytes()),
                          {**manifest, "requires_core": "1.2.3"})
@@ -175,6 +175,18 @@ printf '%s\\n' 'ck-callosum {version} ({stamp})'
         expected.update({"module-callosum.md", "module-callosum.md.sha256", "release-manifest.json"})
         for output in (dry, public):
             self.assertEqual({path.name for path in output.iterdir()}, expected)
+
+    def test_manifest_reports_what_a_verified_program_prints(self):
+        # `ck setup` refuses a download whose --version output lacks this value.
+        self.build_fixture()
+        self.verify("linux-x64")
+        printed = subprocess.check_output([self.source / "ck-callosum", "--version"], text=True)
+        shutil.rmtree(self.built)
+        self.make_inventory()
+        manifest = json.loads((self.assemble("public") / "release-manifest.json").read_bytes())
+        reports = manifest["binaries"]["ck-callosum"]["reports"]
+        self.assertTrue(reports)
+        self.assertIn(reports, printed)
 
     def test_missing_corrupt_or_unexpected_assets_prevent_assembly(self):
         self.make_inventory()

@@ -115,11 +115,17 @@ def check_ci(jobs):
         raise ValueError(f"native CI did not pass: {', '.join(sorted(required))}")
 
 
-def verify_version(executable, version, revision, label):
+def reported_commit(revision):
+    """The part of the commit that `ck-callosum --version` prints. `ck setup`
+    installs a download only if that output contains the manifest's `reports`,
+    so the version check and the manifest both use this."""
     validate_revision(revision)
+    return revision[:12]
+
+
+def verify_version(executable, version, revision, label):
     reported = subprocess.check_output([str(executable), "--version"], text=True, timeout=15).strip()
-    # The CLI reports the first 12 hex digits; the manifest carries all 40.
-    if reported != f"{BINARY} {version} ({revision[:12]})":
+    if reported != f"{BINARY} {version} ({reported_commit(revision)})":
         raise ValueError(f"{label}: unexpected --version for {version} at {revision}: {reported!r}")
     print(f"{label}: {reported}")
 
@@ -177,7 +183,7 @@ def assemble(args):
     page = args.output / "module-callosum.md"
     page.write_bytes(content)
     page.with_suffix(".md.sha256").write_bytes(checksum(page))
-    manifest: dict[str, object] = {"binaries": {BINARY: {"reports": args.revision}}}
+    manifest: dict[str, object] = {"binaries": {BINARY: {"reports": reported_commit(args.revision)}}}
     if floor is not None:
         manifest["requires_core"] = floor
     (args.output / "release-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
