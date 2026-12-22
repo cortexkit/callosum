@@ -42,7 +42,7 @@ impl Help {
             if matches!(self.path, "hub set" | "hub clear" | "peer access") {
                 println!("  --json                  Print the daemon's reply as JSON.");
             } else if self.path == "devices list" {
-                println!("  --json                  Print JSON instead of the text section.");
+                println!("  --json                  Print JSON instead of the text listing.");
             } else {
                 println!("  --json                  Print JSON (already the default).");
             }
@@ -257,12 +257,14 @@ Acknowledge a device's join notice by fingerprint.
   --store <store-path>    Use this store instead of the default."),
         ("devices", "list") => ("devices list", " [--store <store-path>] [--json]
 
-List pending join and removal requests through the local daemon, then show the
-devices in your account from this computer's synced copy of the account's device
-list. Each device shows its name, platform, fingerprint and whether it is this
-computer. If this computer isn't signed in or has no synced device list yet, the
-command says so in one line. Run devices remove with a name or fingerprint from
-that section.
+List pending join and removal requests, then show
+the devices in your account, as this computer last heard. Each device shows its
+name, platform, fingerprint and whether it is this computer. When nothing waits
+for approval, the command says 'Nothing is waiting for approval.' Each waiting
+removal shows its 12-digit code in groups of four; a joining device's code is on
+the joining device itself. Each waiting entry prints the approve and refuse
+commands with its id. With --json, prints one JSON object with the approvals
+reply plus the account's devices.
 
   --store <store-path>    Use this store for the account device list instead of the default."),
         ("devices", "approve" | "cancel") => (
@@ -276,11 +278,11 @@ if the reference is ambiguous. Verify it's you when this computer asks.",
        ck callosum devices remove --removal <removal>
 
 Remove a device from the account, or continue a removal that is already pending.
-First run 'ck callosum devices list' to see the devices in your account. Give
-<device> as a device's name, its 32-character fingerprint or its full public key
-from that list, or write this-computer to remove the computer you're on. A name
-shared by two devices is refused with both fingerprints; pass a fingerprint.
-Let the daemon sync the account device list before removing another device.
+First run 'ck callosum devices list' to see
+the devices in your account, as this computer last heard. Give <device> as a
+device's name, its 32-character fingerprint or its full public key from that
+list, or write this-computer to remove the computer you're on. A name shared
+by two devices is refused with both fingerprints; pass a fingerprint instead.
 
   <device>               Name, fingerprint or full public key of a device in your account.
   --rotate-token         Replace the target device's sign-in token instead of removing it.

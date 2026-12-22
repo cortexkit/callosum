@@ -448,51 +448,63 @@ fn resolve_paired_device<'a>(devices: &'a [Value], wanted: &str) -> Result<&'a V
     resolve_device(devices, wanted, "paired device")
 }
 
+/// Typed outcome of looking up a device row by exact fingerprint or unique name,
+/// so a caller can word its own message without matching error text.
+pub(super) enum DeviceLookup<'a> {
+    Found(&'a Value),
+    Unknown,
+    Ambiguous(Vec<&'a Value>),
+}
+
+pub(super) fn lookup_device<'a>(devices: &'a [Value], wanted: &str) -> DeviceLookup<'a> {
+    // A name can itself look like another peer's fingerprint. Resolve the
+    // stable identifier first so a mutable name cannot shadow it.
+    if let Some(device) = devices
+        .iter()
+        .find(|device| device["fingerprint"].as_str() == Some(wanted))
+    {
+        return DeviceLookup::Found(device);
+    }
+    let matches: Vec<_> = devices
+        .iter()
+        .filter(|device| device["name"].as_str() == Some(wanted))
+        .collect();
+    match matches.len() {
+        0 => DeviceLookup::Unknown,
+        1 => DeviceLookup::Found(matches[0]),
+        _ => DeviceLookup::Ambiguous(matches),
+    }
+}
+
+pub(super) fn format_device_choices(matches: &[&Value]) -> String {
+    matches
+        .iter()
+        .map(|device| {
+            format!(
+                "{} ({})",
+                fed_core::pairing::display_safe(device["name"].as_str().unwrap_or_default()),
+                device["fingerprint"].as_str().unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub(super) fn resolve_device<'a>(
     devices: &'a [Value],
     wanted: &str,
     kind: &str,
 ) -> Result<&'a Value, CliError> {
-    // A name can itself look like another peer's fingerprint. Resolve the
-    // stable identifier first so a mutable name cannot shadow it.
-    let fingerprint_match = devices
-        .iter()
-        .find(|device| device["fingerprint"].as_str() == Some(wanted));
-    let device = if let Some(device) = fingerprint_match {
-        device
-    } else {
-        let matches: Vec<_> = devices
-            .iter()
-            .filter(|device| device["name"].as_str() == Some(wanted))
-            .collect();
-        match matches.as_slice() {
-            [device] => *device,
-            [] => {
-                return Err(CliError::usage(format!(
-                    "no {kind} matches; pass its fingerprint"
-                )))
-            }
-            _ => {
-                let choices = matches
-                    .iter()
-                    .map(|device| {
-                        format!(
-                            "{} ({})",
-                            fed_core::pairing::display_safe(
-                                device["name"].as_str().unwrap_or_default()
-                            ),
-                            device["fingerprint"].as_str().unwrap_or_default()
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                return Err(CliError::usage(format!(
-                    "name matches more than one {kind}: {choices}; pass the fingerprint"
-                )));
-            }
-        }
-    };
-    Ok(device)
+    match lookup_device(devices, wanted) {
+        DeviceLookup::Found(device) => Ok(device),
+        DeviceLookup::Unknown => Err(CliError::usage(format!(
+            "no {kind} matches; pass its fingerprint"
+        ))),
+        DeviceLookup::Ambiguous(matches) => Err(CliError::usage(format!(
+            "name matches more than one {kind}: {}; pass the fingerprint",
+            format_device_choices(&matches)
+        ))),
+    }
 }
 
 #[derive(Debug)]

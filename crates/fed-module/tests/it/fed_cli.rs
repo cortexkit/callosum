@@ -485,6 +485,14 @@ fn devices_list_help_explains_account_devices_and_json_option() {
         "{list_text}"
     );
     assert!(!list_text.contains("already the default"), "{list_text}");
+    assert!(
+        list_text.contains("the devices in your account, as this computer last heard"),
+        "{list_text}"
+    );
+    assert!(
+        !list_text.contains("synced copy") && !list_text.contains("let the daemon sync"),
+        "{list_text}"
+    );
 
     let remove = cli_command()
         .args(["devices", "remove", "--help"])
@@ -498,6 +506,14 @@ fn devices_list_help_explains_account_devices_and_json_option() {
     );
     assert!(
         remove_text.contains("fingerprint") && remove_text.contains("name"),
+        "{remove_text}"
+    );
+    assert!(
+        remove_text.contains("the devices in your account, as this computer last heard"),
+        "{remove_text}"
+    );
+    assert!(
+        !remove_text.contains("synced copy") && !remove_text.contains("let the daemon sync"),
         "{remove_text}"
     );
 }

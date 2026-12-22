@@ -47,16 +47,85 @@ fn account_devices_json(list: &crate::store::RegistryAccountDeviceList) -> Value
     )
 }
 
+fn code_in_groups(code: &str) -> Option<String> {
+    let digits = code.replace('-', "");
+    if digits.len() != 12 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some(format!(
+        "{}-{}-{}",
+        &digits[..4],
+        &digits[4..8],
+        &digits[8..]
+    ))
+}
+
+fn write_approvals_text(mut output: impl Write, approvals: &[Value]) -> Result<(), CliError> {
+    if approvals.is_empty() {
+        return writeln!(output, "Nothing is waiting for approval.")
+            .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()));
+    }
+    for card in approvals {
+        let kind = card["kind"].as_str().unwrap_or("");
+        let label = match kind {
+            "join" => "Join request",
+            "removal" => "Removal request",
+            _ => "Request",
+        };
+        let safe_name = fed_core::pairing::display_safe(card["device_name"].as_str().unwrap_or(""));
+        let name = if safe_name.is_empty() {
+            "(unnamed)"
+        } else {
+            safe_name.as_str()
+        };
+        let safe_platform =
+            fed_core::pairing::display_safe(card["platform"].as_str().unwrap_or(""));
+        let platform = if safe_platform.is_empty() {
+            "unknown"
+        } else {
+            safe_platform.as_str()
+        };
+        let id = card["id"].as_str().unwrap_or("");
+        let code_text = if kind == "removal" {
+            card["code"].as_str().and_then(code_in_groups).map_or_else(
+                || "code unavailable".to_owned(),
+                |code| format!("code {code}"),
+            )
+        } else {
+            // Join cards carry no code on purpose: the person must compare against
+            // the joining device's own screen, and showing it here would defeat that.
+            "code shown on the joining device".to_owned()
+        };
+        let kind_arg = match kind {
+            "join" | "removal" => format!(" {kind}"),
+            _ => String::new(),
+        };
+        writeln!(output, "{label} {id}: \"{name}\" ({platform}), {code_text}")
+            .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
+        writeln!(
+            output,
+            "  Approve: ck callosum devices approve{kind_arg} {id}"
+        )
+        .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
+        writeln!(
+            output,
+            "  Refuse: ck callosum devices cancel{kind_arg} {id}"
+        )
+        .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
+    }
+    Ok(())
+}
+
 fn write_account_devices_text(
     mut output: impl Write,
     list: &crate::store::RegistryAccountDeviceList,
 ) -> Result<(), CliError> {
     let note = if !list.signed_in {
-        Some("Not signed in to an account on this computer.")
+        Some("This computer isn't signed in to an account.")
     } else if !list.synced {
-        Some("No account device list has synced to this computer yet; let the daemon sync first.")
+        Some("This computer hasn't received the account's device list yet. Try again in a minute.")
     } else if list.devices.is_empty() {
-        Some("The synced account device list has no devices.")
+        Some("The account's device list has no devices.")
     } else {
         None
     };
@@ -150,12 +219,7 @@ async fn execute(
             )
             .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
         } else {
-            writeln!(
-                output,
-                "{}",
-                serde_json::to_string_pretty(&reply).expect("approval JSON")
-            )
-            .map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
+            write_approvals_text(&mut output, approvals)?;
             writeln!(output).map_err(|e| CliError::new(EXIT_FAILURE, e.to_string()))?;
             write_account_devices_text(&mut output, &account)?;
         }
@@ -597,14 +661,40 @@ mod tests {
             "{other_line}"
         );
         assert!(!other_line.contains("this computer"), "{other_line}");
-        // What it printed today (the approvals JSON) still comes first.
-        let expected_json = serde_json::to_string_pretty(&json!(
-            {"approvals":[{"id":ID,"kind":"removal","code":"123456789012","device_name":"Old computer","platform":"linux","revision":"7"}]}
-        ))
-        .unwrap();
+        // Default output is words only: waiting requests first with their code
+        // and exact commands, then the account devices section.
         assert!(
-            text.starts_with(&expected_json),
-            "approvals output kept: {text}"
+            !text.trim_start().starts_with('{'),
+            "words only, no leading JSON: {text}"
+        );
+        let approvals_part = text.split("\n\nDevices in your account\n").next().unwrap();
+        assert!(
+            approvals_part.starts_with("Removal request "),
+            "{approvals_part}"
+        );
+        assert!(
+            approvals_part.contains("Old computer") && approvals_part.contains("linux"),
+            "{approvals_part}"
+        );
+        assert!(
+            approvals_part.contains("code 1234-5678-9012"),
+            "{approvals_part}"
+        );
+        assert!(
+            !approvals_part.contains("123456789012"),
+            "code shown in groups of four, not 12 bare digits: {approvals_part}"
+        );
+        assert!(
+            approvals_part.contains(&format!("ck callosum devices approve removal {ID}")),
+            "{approvals_part}"
+        );
+        assert!(
+            approvals_part.contains(&format!("ck callosum devices cancel removal {ID}")),
+            "{approvals_part}"
+        );
+        assert!(
+            text.starts_with(&format!("{approvals_part}\n\nDevices in your account\n")),
+            "account devices come after waiting entries: {text}"
         );
 
         let (json_text, json_calls) = run_list(&f.path, true).await;
@@ -688,10 +778,7 @@ mod tests {
             "no empty section: {text}"
         );
         let tail = text.trim_end().rsplit('\n').next().unwrap();
-        assert_eq!(
-            tail, "The synced account device list has no devices.",
-            "{text}"
-        );
+        assert_eq!(tail, "The account's device list has no devices.", "{text}");
         let (json_text, _) = run_list(&f.path, true).await;
         let value: Value = serde_json::from_str(&json_text).unwrap();
         assert_eq!(value["devices"], json!([]));
@@ -714,7 +801,11 @@ mod tests {
             "unbound rows never listed: {text}"
         );
         let tail = text.trim_end().rsplit('\n').next().unwrap();
-        assert!(tail.contains("sync") && tail.contains("yet"), "{tail}");
+        assert_eq!(
+            tail,
+            "This computer hasn't received the account's device list yet. Try again in a minute.",
+            "{text}"
+        );
         let (json_text, _) = run_list(&f.path, true).await;
         let value: Value = serde_json::from_str(&json_text).unwrap();
         assert_eq!(value["devices"], json!([]));
@@ -734,7 +825,7 @@ mod tests {
         );
         let tail = text.trim_end().rsplit('\n').next().unwrap();
         assert_eq!(
-            tail, "Not signed in to an account on this computer.",
+            tail, "This computer isn't signed in to an account.",
             "{text}"
         );
         let (json_text, _) = run_list(&f.path, true).await;
@@ -770,5 +861,141 @@ mod tests {
         );
         let value: Value = serde_json::from_str(&json_text).unwrap();
         assert_eq!(value["devices"][0]["name"], json!("Lost[2Jlaptop"));
+    }
+
+    struct ScriptedApprovalsOps {
+        reply: Value,
+        calls: Mutex<Vec<(String, Value)>>,
+    }
+    impl PairOps for ScriptedApprovalsOps {
+        async fn call(&self, method: &str, params: Value) -> Result<Value, (String, String)> {
+            self.calls.lock().unwrap().push((method.into(), params));
+            Ok(self.reply.clone())
+        }
+        async fn watch(
+            &self,
+            _: i64,
+        ) -> Result<tokio::sync::mpsc::Receiver<Value>, (String, String)> {
+            panic!("no watch")
+        }
+    }
+
+    async fn run_list_with_approvals(store: &Path, approvals: Value, json: bool) -> String {
+        let ops = ScriptedApprovalsOps {
+            reply: json!({"approvals": approvals}),
+            calls: Mutex::new(Vec::new()),
+        };
+        let args = vec![
+            OsString::from("list"),
+            OsString::from("--store"),
+            store.as_os_str().to_owned(),
+        ];
+        let mut output = Vec::new();
+        execute(&ops, &args, json, &b""[..], &mut output)
+            .await
+            .unwrap();
+        assert_eq!(
+            ops.calls.lock().unwrap().len(),
+            1,
+            "listing makes only the approvals read"
+        );
+        String::from_utf8(output).unwrap()
+    }
+
+    #[tokio::test]
+    async fn list_text_says_nothing_waiting_then_account_devices() {
+        let f = crate::runtime::qr_pairing_tests::Fixture::new();
+        let own = f.local.public();
+        apply_list(&f, &[(own, "Only computer", "linux", None)]);
+
+        let text = run_list_with_approvals(&f.path, json!([]), false).await;
+        assert!(
+            text.starts_with("Nothing is waiting for approval.\n\nDevices in your account\n"),
+            "{text}"
+        );
+        assert!(!text.contains("ck callosum devices approve"), "{text}");
+        assert!(!text.contains("ck callosum devices cancel"), "{text}");
+
+        let json_text = run_list_with_approvals(&f.path, json!([]), true).await;
+        let value: Value = serde_json::from_str(&json_text).unwrap();
+        assert_eq!(value["approvals"], json!([]));
+        assert_eq!(value["devices"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn list_text_shows_waiting_entries_safely_with_commands_and_codes() {
+        let f = crate::runtime::qr_pairing_tests::Fixture::new();
+        let other = DeviceKeypair::generate().unwrap().public();
+        apply_list(&f, &[(other, "Account computer", "linux", None)]);
+        let removal_card = json!({
+            "id": ID, "kind": "removal", "device_name": "Lost computer",
+            "platform": "linux", "code": "123456789012", "revision": "7"
+        });
+        // A real join card has no `code` member: the joining device shows it.
+        let join_card = json!({
+            "id": JOIN_ID, "kind": "join",
+            "device_name": "New\n\u{1b}[2J\u{200b}computer", "platform": "macos", "revision": "5"
+        });
+        let cards = json!([removal_card.clone(), join_card.clone()]);
+
+        let text = run_list_with_approvals(&f.path, cards.clone(), false).await;
+        assert!(!text.trim_start().starts_with('{'), "words only: {text}");
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{200b}'),
+            "{text:?}"
+        );
+        assert!(
+            !text.contains("New\n"),
+            "no line break injected by name: {text:?}"
+        );
+
+        let removal_start = text.find("Removal request ").expect("removal entry");
+        let join_start = text.find("Join request ").expect("join entry");
+        let account_start = text.find("\n\nDevices in your account\n").unwrap();
+        assert!(removal_start < join_start && join_start < account_start);
+        let removal_block = &text[removal_start..join_start];
+        assert!(
+            removal_block.contains("\"Lost computer\" (linux)"),
+            "{removal_block}"
+        );
+        assert!(
+            removal_block.contains("code 1234-5678-9012"),
+            "{removal_block}"
+        );
+        assert!(
+            removal_block.contains(&format!("ck callosum devices approve removal {ID}"))
+                && removal_block.contains(&format!("ck callosum devices cancel removal {ID}")),
+            "{removal_block}"
+        );
+
+        let join_block = &text[join_start..account_start];
+        assert!(
+            join_block.contains("New[2Jcomputer") && join_block.contains("(macos)"),
+            "{join_block}"
+        );
+        assert!(
+            join_block.contains("code shown on the joining device"),
+            "{join_block}"
+        );
+        assert!(
+            join_block.contains(&format!("ck callosum devices approve join {JOIN_ID}"))
+                && join_block.contains(&format!("ck callosum devices cancel join {JOIN_ID}")),
+            "{join_block}"
+        );
+        assert!(
+            !join_block.contains("1234-5678-9012")
+                && !join_block.split_whitespace().any(|word| {
+                    word.len() >= 12 && word.chars().all(|c| c.is_ascii_digit() || c == '-')
+                }),
+            "join entry never shows a 12-digit code: {join_block}"
+        );
+
+        let json_text = run_list_with_approvals(&f.path, cards.clone(), true).await;
+        let value: Value = serde_json::from_str(&json_text).unwrap();
+        assert_eq!(
+            value["approvals"], cards,
+            "JSON keeps the full daemon reply"
+        );
+        assert_eq!(value["devices"].as_array().unwrap().len(), 1);
     }
 }

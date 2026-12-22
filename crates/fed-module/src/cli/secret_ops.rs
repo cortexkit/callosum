@@ -1,5 +1,7 @@
 //! The terminal handles ephemeral input and confirmations; the daemon owns secrets.
-use super::computer_pair::{resolve_device, DaemonOps, PairOps};
+use super::computer_pair::{
+    format_device_choices, lookup_device, DaemonOps, DeviceLookup, PairOps,
+};
 use super::*;
 use crate::secret_ops::{EnrollParams, LoginParams, RemovalParams};
 use serde_json::json;
@@ -281,20 +283,18 @@ fn removal_target_key(store: &Path, wanted: &str, own: PublicKey) -> Result<Publ
             })
         })
         .collect();
-    match resolve_device(&devices, wanted, "device in your account") {
-        Ok(device) => device["public_key"]
+    match lookup_device(&devices, wanted) {
+        DeviceLookup::Found(device) => device["public_key"]
             .as_str()
             .and_then(|hex| PublicKey::from_hex(hex).ok())
             .ok_or_else(|| {
                 CliError::new(EXIT_FAILURE, "account device list returned no valid public key")
             }),
-        Err(error)
-            if error.kind == super::CliErrorKind::Usage
-                && error.message.starts_with("name matches more than one ") =>
-        {
-            Err(error)
-        }
-        Err(_) => Err(CliError::usage(format!(
+        DeviceLookup::Ambiguous(matches) => Err(CliError::usage(format!(
+            "name matches more than one device in your account: {}; pass the fingerprint",
+            format_device_choices(&matches)
+        ))),
+        DeviceLookup::Unknown => Err(CliError::usage(format!(
             "no device in your account's device list matches {wanted:?}; run 'ck callosum devices list' to see device names and fingerprints"
         ))),
     }
