@@ -169,7 +169,8 @@ the one in front of you. The two computers must already be paired.
   removes the computer from this computer's device settings and its trust.
 - **Remove a device from your account.** Run
   `ck callosum devices remove <device key>`, where the key is the device's full
-  64-hex-digit public key (for example from `ck callosum roster list`). To
+  64-hex-digit public key (for example from `ck callosum roster list`). For the
+  computer you're on, write `this-computer` instead of the key. To
   remove another device, add `--account-file <sign-in token file>`; the command
   shows that device's name and platform. Either way, it asks you to retype a
   12-digit code. If your account requires approval, the removal then waits
@@ -664,7 +665,7 @@ You can also run each command as `ck-callosum <command>`, for example when
 - `ck callosum devices approve [join|removal] <id>`: approves a pending
   request after you type its 12-digit code.
 - `ck callosum devices cancel [join|removal] <id>`: refuses a pending request.
-- `ck callosum devices remove <key> [--rotate-token] [--account-file <account path>]`:
+- `ck callosum devices remove <key>|this-computer [--rotate-token] [--account-file <account path>]`:
   removes a device from your account, or with `--rotate-token` replaces
   another device's account token instead.
 - `ck callosum devices remove --removal <id>`: confirms a pending removal by

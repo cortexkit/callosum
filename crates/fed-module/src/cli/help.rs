@@ -261,11 +261,12 @@ Acknowledge a device's join notice by fingerprint.
 Use the approval reference shown by devices list. Specify join or removal
 if the reference is ambiguous. Verify it's you when this computer asks.",
         ),
-        ("devices", "remove") => ("devices remove", " <public-key-hex> [--rotate-token] [--account-file <file>] [--store <store-path>]
+        ("devices", "remove") => ("devices remove", " <public-key-hex>|this-computer [--rotate-token] [--account-file <file>] [--store <store-path>]
        ck callosum devices remove --removal <removal>
 
-Start a removal or continue one that is already pending. Let the daemon sync
-the account device list before removing another device.
+Remove a device from the account, or continue a removal that is already pending.
+Write this-computer to remove the computer you're on. Let the daemon sync the
+account device list before removing another device.
 
   --rotate-token         Replace the target device's sign-in token instead of removing it.
   --account-file <file>  Read the account token from an owner-only file when removing another device.

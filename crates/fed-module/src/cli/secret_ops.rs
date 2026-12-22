@@ -329,15 +329,18 @@ async fn removal(
         let target = params
             .target
             .as_deref()
-            .ok_or_else(|| missing_argument("public-key-hex or --removal"))?;
-        let public =
-            PublicKey::from_hex(target).map_err(|error| CliError::usage(error.to_string()))?;
-        let target = public.to_hex();
+            .ok_or_else(|| missing_argument("public-key-hex, this-computer or --removal"))?;
+        let named = (target != "this-computer")
+            .then(|| PublicKey::from_hex(target))
+            .transpose()
+            .map_err(|error| CliError::usage(error.to_string()))?;
         let store = daemon_store_path(store).ok_or_else(|| {
             CliError::usage("set --store or FED_STORE_PATH and let the daemon sync first")
         })?;
         let own = crate::store::identity_cli_public_key(&store)
             .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?;
+        let public = named.unwrap_or(own);
+        let target = public.to_hex();
         let ed25519 = if public == own {
             if params.rotate_token {
                 return Err(CliError::usage("self-revoke does not rotate tokens"));
@@ -562,20 +565,21 @@ mod tests {
             assert_eq!(calls[0].1["code"], code.replace('-', ""));
         }
 
-        let upper = own.to_ascii_uppercase();
-        let mut upper_args = args.clone();
-        upper_args[0] = upper.into();
-        let upper_ops = Ops::new(vec![json!({"ok":true})]);
-        execute(
-            &upper_ops,
-            "remove",
-            &upper_args,
-            format!("{code}\n").as_bytes(),
-            Vec::new(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(*upper_ops.calls.lock().unwrap(), *ops.calls.lock().unwrap());
+        for same_computer in [own.to_ascii_uppercase(), "this-computer".into()] {
+            let mut args = args.clone();
+            args[0] = same_computer.into();
+            let same_ops = Ops::new(vec![json!({"ok":true})]);
+            execute(
+                &same_ops,
+                "remove",
+                &args,
+                format!("{code}\n").as_bytes(),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(*same_ops.calls.lock().unwrap(), *ops.calls.lock().unwrap());
+        }
 
         let refused = Ops::new(vec![]);
         assert!(
