@@ -3079,7 +3079,8 @@ The daemon gets `verified` or `declined` and the answering fingerprint in
 A daemon cancellation or loss of the daemon request sends `withdrawn` to every
 participant; expiry sends `expired`. Removing or replacing a pairing's approval
 key withdraws that pairing's notice but does not settle the request on the other
-devices. A device with a new key joins only requests that start after it.
+devices. A device with a new key joins only requests that start after that key is
+registered.
 A lost watch, closing a prompt, cancelling an OS prompt, or failing to unlock
 is not an answer.
 An answer does not need an open watch. It counts if the device was sent the
