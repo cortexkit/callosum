@@ -711,7 +711,6 @@ async fn confirm_trust_op(
     method: &str,
     mut params: Value,
 ) -> Result<Value, CliError> {
-    use std::io::IsTerminal;
     loop {
         let refusal = match ops.call_management(method, params.clone()).await {
             Ok(reply) => return Ok(reply),
@@ -739,29 +738,39 @@ async fn confirm_trust_op(
                 format!("{message} ({})", refusal.code),
             ));
         }
-        let detail = refusal
-            .detail
-            .ok_or_else(|| device_store_error("missing typed confirmation details"))?;
-        let summary = detail["summary"]
-            .as_str()
-            .ok_or_else(|| device_store_error("missing confirmation summary"))?;
-        let token = detail["confirm"]
-            .as_str()
-            .ok_or_else(|| device_store_error("missing confirmation token"))?;
-        let input = std::io::stdin();
-        if !input.is_terminal() {
-            return Err(device_store_error(
-                "typed operator confirmation requires a terminal; no change made",
-            ));
-        }
-        eprint!("{summary} Type yes to confirm: ");
-        std::io::stderr().flush().map_err(device_store_error)?;
-        let answer = read_operator_line().await.map_err(device_store_error)?;
-        if answer.trim() != "yes" {
-            return Err(device_store_error("operator declined; no change made"));
-        }
-        params["confirm"] = Value::String(token.to_owned());
+        params["confirm"] = Value::String(
+            typed_confirmation(refusal.detail.as_ref())
+                .await
+                .map_err(device_store_error)?,
+        );
     }
+}
+
+/// Shows the daemon's question on a computer that has no prompt to verify the person, and
+/// returns the token that repeats the call with the typed yes.
+async fn typed_confirmation(detail: Option<&Value>) -> Result<String, String> {
+    use std::io::IsTerminal;
+    let detail = detail.ok_or("missing typed confirmation details")?;
+    let summary = detail["summary"]
+        .as_str()
+        .ok_or("missing confirmation summary")?;
+    let token = detail["confirm"]
+        .as_str()
+        .ok_or("missing confirmation token")?;
+    if !std::io::stdin().is_terminal() {
+        return Err("typed operator confirmation requires a terminal; no change made".into());
+    }
+    eprint!("{summary} Type yes to confirm: ");
+    std::io::stderr()
+        .flush()
+        .map_err(|error| error.to_string())?;
+    let answer = read_operator_line()
+        .await
+        .map_err(|error| error.to_string())?;
+    if answer.trim() != "yes" {
+        return Err("operator declined; no change made".into());
+    }
+    Ok(token.to_owned())
 }
 
 async fn read_operator_line() -> std::io::Result<String> {
@@ -1769,7 +1778,7 @@ impl CliError {
         Self {
             exit_code: EXIT_FAILURE,
             message: format!(
-                "account_key_mismatch: this computer pins account key {expected:?}, but enrollment returned {actual:?}; recovery requires a fresh interactive login plus an explicit local reset. The `ck callosum account reset --confirm` command is not implemented; enrollment cannot reset the pin."
+                "account_key_mismatch: this computer pins account key {expected:?}, but enrollment returned {actual:?}; enrollment cannot reset the pin. If this computer is signed out and you reset the account, run `ck callosum join accept-new-key` and enroll again. If you did not reset it, stop and ask for help. There is no command yet for a computer that is still signed in."
             ),
             kind: CliErrorKind::AccountKeyMismatch,
         }

@@ -3340,4 +3340,83 @@ mod join_flow {
             assert_eq!(server.finish(), 1);
         }
     }
+
+    /// Joining again after the account no longer has this computer.
+    mod joining_again {
+        use super::*;
+
+        const TOKEN_ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FB4";
+        const RENEWAL_CHALLENGE: &str = "/v1/device/token/renew/challenge";
+
+        /// A device token of this computer. `Step` compares static bearers.
+        fn token(device: &DeviceKeypair, account: &str, token_id: &str) -> &'static str {
+            let claims = json!({
+                "account_id": account, "x25519_pubkey_hex": device.public().to_hex(),
+                "token_id": token_id, "token_version": "1", "expires_at_ms": "2000000000000",
+            });
+            Box::leak(
+                format!(
+                    "{}.seal",
+                    URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
+                )
+                .into_boxed_str(),
+            )
+        }
+
+        fn sign_in(h: &Harness, token: &str) {
+            h.context
+                .secrets
+                .publish_sign_in(token.into(), active().account_signing_key)
+                .unwrap();
+        }
+
+        fn self_removal(device: &DeviceKeypair, state: &str) -> Vec<Step> {
+            let challenge = d_challenge(&removal(device, "pending"), device, "authorize");
+            vec![
+                Step::post("/v1/device/removals/self/challenge", challenge).bearer(None),
+                Step::post(
+                    "/v1/device/removals/self",
+                    json!({"removal": removal(device, state)}),
+                )
+                .bearer(None),
+            ]
+        }
+
+        async fn remove_this_computer(h: &Harness) -> Value {
+            let own = removal(&h.device, "pending");
+            call(
+                h,
+                crate::secret_ops::REMOVE,
+                json!({
+                    "target": own.target_device_id,
+                    "confirmed": {
+                        "id": own.target_device_id, "ed25519": own.ed25519_pubkey_hex,
+                        "fingerprint": own.target_approval_fingerprint,
+                    },
+                    "code": own.validate().unwrap(),
+                }),
+            )
+            .await
+            .unwrap()
+        }
+
+        #[tokio::test]
+        async fn a_computer_that_removed_itself_can_join_again() {
+            let device = Arc::new(DeviceKeypair::generate().unwrap());
+            let server = Server::new(self_removal(&device, "removed"));
+            let h = harness_with_device(&server.url, Some(ed25519_hex(6)), device);
+            sign_in(&h, token(&h.device, ACCOUNT, TOKEN_ID));
+
+            assert_eq!(remove_this_computer(&h).await["state"], "removed");
+            let material = call(&h, MATERIAL, material_params())
+                .await
+                .expect("a removed computer must be able to join again");
+            assert_eq!(
+                material["x25519_pubkey_hex"],
+                h.device.public().to_hex(),
+                "it joins with the key it had"
+            );
+            assert_eq!(server.finish(), 2, "the removal's answer is proof enough");
+        }
+    }
 }

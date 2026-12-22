@@ -413,10 +413,14 @@ fn omit_local_enrollment_workflow(tables: &mut BTreeMap<String, Vec<TrustRow>>) 
     if let Some(rows) = tables.get_mut("fed_enrollment_state") {
         // The account pin travels; join and token repair records refer to
         // local vault material or files and must not resume from a restore.
+        // A removed or expired sign-in describes the credential this computer
+        // had then: restored, it would sign out a later sign-in.
         rows.retain(|row| {
             !matches!(row.get("name"), Some(TrustSqlValue::Text(name)) if
                 matches!(name.as_str(), crate::pair_join::ATTEMPT_FIELD | crate::pair_join::RESULT_FIELD
-                    | crate::secret_source::LEGACY_TOKEN_REPAIR_FIELD))
+                    | crate::secret_source::LEGACY_TOKEN_REPAIR_FIELD
+                    | super::REMOVED_FROM_ACCOUNT
+                    | super::SIGN_IN_EXPIRED))
         });
     }
 }

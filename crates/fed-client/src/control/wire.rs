@@ -1,6 +1,17 @@
 use super::*;
 
 const MAX_RENDEZVOUS_SEQ: u64 = (1 << 53) - 1;
+const CLOSE_REVOKED: &str = "close 4001 (revoked)";
+const UPGRADE_UNAUTHORIZED: &str = "HTTP 401 on the control upgrade";
+
+/// Whether the service refused the bearer itself. A removed device and a
+/// replaced token are refused alike, so this is a reason to ask, not a proof.
+pub(super) fn bearer_refused(error: &ControlError) -> bool {
+    matches!(
+        error,
+        ControlError::ServerRefused(CLOSE_REVOKED | UPGRADE_UNAUTHORIZED)
+    )
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct DeviceTokenClaims {
@@ -209,7 +220,7 @@ pub fn message_bytes(message: Message) -> Result<Vec<u8>, ControlError> {
             Err(ControlError::CredentialExpired)
         }
         Message::Close(Some(frame)) if frame.code == CloseCode::from(4001) => {
-            Err(ControlError::ServerRefused("close 4001 (revoked)"))
+            Err(ControlError::ServerRefused(CLOSE_REVOKED))
         }
         Message::Close(Some(frame)) if frame.code == CloseCode::from(4003) => Err(
             ControlError::ServerRefused("close 4003 (authentication refused)"),
@@ -243,7 +254,7 @@ pub fn control_connect_error(error: tokio_tungstenite::tungstenite::Error) -> Co
             return ControlError::CredentialExpired;
         }
         match status {
-            401 => return ControlError::ServerRefused("HTTP 401 on the control upgrade"),
+            401 => return ControlError::ServerRefused(UPGRADE_UNAUTHORIZED),
             403 => return ControlError::ServerRefused("HTTP 403 on the control upgrade"),
             426 => {
                 return ControlError::ServerRefused(

@@ -30,6 +30,7 @@ impl Help {
                 | "join adopt"
                 | "join status"
                 | "join cancel"
+                | "join accept-new-key"
                 | "rename"
                 | "peer access"
         )
@@ -132,7 +133,8 @@ Import or repair an existing device token through the running daemon.
         ("join", "adopt") => ("join adopt", "\n\nRead a registered computer join as JSON on standard input and save this computer's half\nas its pending enrollment. Accepts only a join its proofs were made for."),
         ("join", "status") => ("join status", "\n\nCheck this computer's join once, collecting its credential if the join is approved.\nPrints {\"state\": \"none\" | \"pending\" | \"active\"}; a join that ended exits 3."),
         ("join", "cancel") => ("join cancel", "\n\nStop this computer's join. Before it is saved, forget it and discard its staged key;\nafter, withdraw it from the cloud. Prints {\"cancelled\": true | false}."),
-        ("join", _) => ("join", " <material|proofs|adopt|status|cancel>
+        ("join", "accept-new-key") => ("join accept-new-key", "\n\nAccept the new signing key of your account after you reset the account. Asks you to\nverify it's you, then finishes this computer's saved join. Works only while this computer\nis signed out. Prints what join status prints."),
+        ("join", _) => ("join", " <material|proofs|adopt|status|cancel|accept-new-key>
 
 Give ck account this computer's half when it adds this computer to an account in one step.
 JSON in on standard input (material, proofs, adopt) and out on standard output. Exit
@@ -143,7 +145,9 @@ Commands:
   proofs        Prove this computer's keys for a join challenge.
   adopt         Save this computer's half of a registered join.
   status        Check the join and collect its credential once approved.
-  cancel        Stop the join and discard its staged key."),
+  cancel        Stop the join and discard its staged key.
+  accept-new-key
+                Accept your account's new signing key after you reset the account."),
         ("pair", _) => ("pair", " --qr --class <phone|sim|app> [--group <group>]
        ck callosum pair --qr --attest <fingerprint>
        ck callosum pair --computer <name-or-fingerprint>

@@ -587,6 +587,53 @@ pub enum CheckOutcome {
     Provider(ProviderError),
 }
 
+/// The credential that a check asked about, so that a sign-out can never reach
+/// a credential installed meanwhile.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CheckedCredential {
+    /// Account named by the bearer.
+    pub account_id: String,
+    /// The bearer itself. It is a secret and is never logged.
+    pub device_token: String,
+}
+
+impl std::fmt::Debug for CheckedCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CheckedCredential")
+            .field("account_id", &self.account_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the service says about the current credential when it is asked without
+/// renewing it.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CredentialStanding {
+    /// The service accepts the credential: this device is in the account.
+    Accepted,
+    /// The device was removed from the account.
+    Removed(CheckedCredential),
+    /// The account's deletion has started.
+    AccountDeleted(CheckedCredential),
+    /// The service refused the credential as expired, before it looked at
+    /// whether the device is still in the account.
+    Expired(CheckedCredential),
+    /// The service refused the credential for a reason that doesn't prove a
+    /// removal, for example because its token was replaced.
+    Refused,
+    /// There is no usable answer. Asking again later may give one.
+    Unanswered,
+}
+
+/// Why the control runner must stop using the credential it holds.
+pub(crate) enum Withdrawal {
+    /// The service said that this device was removed.
+    Removed(CheckedCredential),
+    /// The host has already signed out.
+    SignedOut,
+}
+
 /// Serializes timer, approval and expired-token renewal checks for one device.
 /// Use one instance for a credential store; after stopping its callers, await
 /// shutdown before reusing the store with a replacement instance.
@@ -600,6 +647,7 @@ pub struct Renewal {
     state: Mutex<State>,
     terminal: watch::Sender<Option<TerminalReason>>,
     deleted_account: watch::Sender<Option<String>>,
+    withdrawal: watch::Sender<Option<Withdrawal>>,
     work: Arc<Work>,
     warned: Arc<StdMutex<HashSet<RetryReason>>>,
 }
@@ -638,6 +686,7 @@ impl Renewal {
             state: Mutex::new(State::default()),
             terminal: watch::channel(None).0,
             deleted_account: watch::channel(None).0,
+            withdrawal: watch::channel(None).0,
             work: Arc::new(Work::default()),
             warned: WARNED
                 .get_or_init(|| Arc::new(StdMutex::new(HashSet::new())))
@@ -798,6 +847,131 @@ impl Renewal {
         self.deleted_account.subscribe()
     }
 
+    pub(crate) fn withdrawals(&self) -> watch::Receiver<Option<Withdrawal>> {
+        self.withdrawal.subscribe()
+    }
+
+    /// Take the pending withdrawal, so that it reaches the host only once.
+    pub(crate) fn take_withdrawal(&self) -> Option<Withdrawal> {
+        let mut taken = None;
+        self.withdrawal.send_if_modified(|pending| {
+            taken = pending.take();
+            false
+        });
+        taken
+    }
+
+    /// Tell a running control client that the host has signed out, so that it
+    /// stops using the old credential at once instead of at its next attempt.
+    pub fn host_signed_out(&self) {
+        self.withdrawal.send_replace(Some(Withdrawal::SignedOut));
+    }
+
+    /// Ask the service whether it still accepts the current credential, without
+    /// renewing it. A person is waiting for the answer, so this ignores the
+    /// retry schedule and any earlier refusal, and leaves both unchanged. It
+    /// has no time limit of its own beyond the HTTP client's.
+    pub async fn standing(&self) -> CredentialStanding {
+        let mut state = self.state.lock().await;
+        let Ok(token) = self.current_token(&mut state, None).await else {
+            return CredentialStanding::Unanswered;
+        };
+        self.ask_standing(&mut state, token)
+            .await
+            .unwrap_or(CredentialStanding::Unanswered)
+    }
+
+    /// The service refused a connection that used `refused`, which proves
+    /// nothing about a removal: a replaced token is refused the same way. Ask
+    /// once. Only a removal or a deleted account changes anything; a failed
+    /// attempt follows the retry schedule that renewal already has.
+    pub(crate) async fn check_after_refused_connection(
+        &self,
+        refused: &str,
+        control_work: &Arc<Work>,
+    ) {
+        let mut state = self.state.lock().await;
+        let Ok(token) = self.current_token(&mut state, Some(control_work)).await else {
+            return;
+        };
+        let stopped = matches!(
+            *self.terminal.borrow(),
+            Some(TerminalReason::DeviceRemoved | TerminalReason::AccountDeleted)
+        );
+        let waiting = state
+            .next_attempt
+            .is_some_and(|deadline| deadline > Instant::now());
+        if token != refused || stopped || waiting {
+            return;
+        }
+        if let Err(failure @ Failure::Retry { .. }) = self.ask_standing(&mut state, token).await {
+            self.retry_later(&mut state, failure);
+        }
+    }
+
+    /// One challenge request. The challenge itself is not used: it expires by
+    /// itself, and answering it would renew the credential.
+    async fn ask_standing(
+        &self,
+        state: &mut State,
+        device_token: String,
+    ) -> Result<CredentialStanding, Failure> {
+        let base = self.base.as_ref().map_err(Clone::clone)?;
+        let Ok(account_id) = crate::enrollment::enrollment_account(&device_token) else {
+            return Ok(CredentialStanding::Refused);
+        };
+        let reply = self
+            .http
+            .post(&format!("{base}/challenge"), &device_token, None)
+            .await
+            .map_err(|failure| retry_transport("challenge.transport", failure))?;
+        let checked = CheckedCredential {
+            account_id,
+            device_token,
+        };
+        let status = reply.status;
+        if status == 401
+            && fed_core::strict_json::parse(&reply.body)
+                .is_ok_and(|body| body["error"] == "device_token_expired")
+        {
+            return Ok(CredentialStanding::Expired(checked));
+        }
+        match parse_reply::<Challenge>(reply, true) {
+            Ok(_) => Ok(CredentialStanding::Accepted),
+            Err(Failure::Terminal(code)) => {
+                let refusal = RetryReason::http("challenge.refusal", status, Some(&code));
+                let reason = TerminalReason::from_renewal_refusal(code);
+                let standing = match reason {
+                    TerminalReason::DeviceRemoved => CredentialStanding::Removed(checked.clone()),
+                    TerminalReason::AccountDeleted => {
+                        CredentialStanding::AccountDeleted(checked.clone())
+                    }
+                    _ => return Ok(CredentialStanding::Refused),
+                };
+                state.refusal = Some(refusal);
+                self.record_terminal(reason, checked);
+                Ok(standing)
+            }
+            Err(failure) => Err(failure),
+        }
+    }
+
+    /// Attribute a final reason to the credential that was checked, not to one
+    /// that a concurrent sign-in may have installed.
+    fn record_terminal(&self, reason: TerminalReason, checked: CheckedCredential) {
+        match reason {
+            TerminalReason::AccountDeleted => {
+                self.deleted_account.send_replace(Some(checked.account_id));
+            }
+            TerminalReason::DeviceRemoved => {
+                self.withdrawal
+                    .send_replace(Some(Withdrawal::Removed(checked)));
+            }
+            _ => {}
+        }
+        self.terminal.send_replace(Some(reason));
+    }
+
     /// Check the renewal schedule, or request a renewal if this bearer has not
     /// already been renewed by this instance.
     pub async fn check(&self, force: bool) -> CheckOutcome {
@@ -857,13 +1031,13 @@ impl Renewal {
         })
     }
 
-    async fn check_locked(
+    /// Read the bearer in use and start afresh if it is a new one. `Err` is the
+    /// outcome of a check that can't go on without a bearer.
+    async fn current_token(
         &self,
-        force: bool,
-        rejected: Option<&str>,
         state: &mut State,
         runner_work: Option<&Arc<Work>>,
-    ) -> CheckOutcome {
+    ) -> Result<String, CheckOutcome> {
         let store = Arc::clone(&self.store);
         let credential = self
             .work
@@ -877,12 +1051,12 @@ impl Renewal {
             .await;
         let token = match credential {
             Ok(Ok(Some(token))) => token,
-            Ok(Ok(None)) => return CheckOutcome::RetryAt(Instant::now() + CHECK_INTERVAL),
+            Ok(Ok(None)) => return Err(CheckOutcome::RetryAt(Instant::now() + CHECK_INTERVAL)),
             Ok(Err(crate::StoreError::Backend(_))) | Ok(Err(crate::StoreError::Unsupported)) => {
-                return self.retry_later(state, retry("credential.read"));
+                return Err(self.retry_later(state, retry("credential.read")));
             }
-            Err(crate::CoordinatorError::Stopped) => return CheckOutcome::Terminal,
-            Err(_) => return self.retry_later(state, retry("credential.read_task")),
+            Err(crate::CoordinatorError::Stopped) => return Err(CheckOutcome::Terminal),
+            Err(_) => return Err(self.retry_later(state, retry("credential.read_task"))),
         };
         if state.pending_replacement.take().as_ref() == Some(&token) {
             // The read above could only succeed after the exact replacement was
@@ -898,6 +1072,20 @@ impl Renewal {
             self.terminal
                 .send_if_modified(|reason| reason.take().is_some());
         }
+        Ok(token)
+    }
+
+    async fn check_locked(
+        &self,
+        force: bool,
+        rejected: Option<&str>,
+        state: &mut State,
+        runner_work: Option<&Arc<Work>>,
+    ) -> CheckOutcome {
+        let token = match self.current_token(state, runner_work).await {
+            Ok(token) => token,
+            Err(outcome) => return outcome,
+        };
         // A concurrent renewal or sign-in may already have replaced the bearer
         // that the control socket presented. A past renewal of the rejected
         // bearer itself does not mean it is still usable.
@@ -976,13 +1164,13 @@ impl Renewal {
                 ));
                 state.failed_attempts = state.failed_attempts.saturating_add(1);
                 tracing::error!(target: "rdv-renew", "rendezvous device credential renewal refused: {code}");
-                let reason = TerminalReason::from_renewal_refusal(code);
-                if reason == TerminalReason::AccountDeleted {
-                    // Attribute the refusal to the checked credential, not
-                    // one that a concurrent sign-in may have installed.
-                    self.deleted_account.send_replace(Some(old.account_id));
-                }
-                self.terminal.send_replace(Some(reason));
+                self.record_terminal(
+                    TerminalReason::from_renewal_refusal(code),
+                    CheckedCredential {
+                        account_id: old.account_id,
+                        device_token: token,
+                    },
+                );
                 CheckOutcome::Terminal
             }
             Err(Failure::LocalTerminal(site)) => {

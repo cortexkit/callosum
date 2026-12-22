@@ -591,6 +591,11 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
+                    name: pair_join::ACCEPT_NEW_KEY.to_string(),
+                    description: Some("Accepts the account's new signing key on this signed-out computer after operator approval; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
                     name: device_approvals::READ.to_string(),
                     description: Some("Reads pending enrollment and removal approvals from the cloud; direct operator only.".into()),
                     kind: ManagementOperationKind::Query,
@@ -2574,6 +2579,27 @@ impl ModuleHandler for FedModuleHandler {
                     &request.method,
                     caller.as_ref(),
                     request.value,
+                )
+                .await
+            }
+            pair_join::ACCEPT_NEW_KEY => {
+                let route = ctx.route_handle();
+                pair_join::accept_new_key(
+                    self.state.secret_commands.get().cloned(),
+                    caller.as_ref(),
+                    &request.value,
+                    |summary| async move {
+                        let Some(handle) = self.state.module_handle.get() else {
+                            return Err(subc_client_rs::OperatorConfirmError::PresenceUnavailable);
+                        };
+                        tokio::select! {
+                            biased;
+                            _ = ctx.cancelled() => {
+                                Err(subc_client_rs::OperatorConfirmError::OperationInvalid)
+                            }
+                            answer = handle.confirm_enrollment(&summary, &route) => answer,
+                        }
+                    },
                 )
                 .await
             }

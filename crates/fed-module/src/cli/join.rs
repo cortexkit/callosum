@@ -1,5 +1,6 @@
 //! `ck callosum join material|proofs|adopt|status|cancel`: the joining computer's half when
 //! `ck account` adds it to an account in one step (`crate::pair_join` holds the operations).
+//! `ck callosum join accept-new-key` is the one step that a person runs.
 //!
 //! `ck account` runs these as subprocesses, so the contract is the process interface: JSON
 //! in on stdin (`material`, `proofs`, `adopt`) and one JSON object out on stdout. Exit 0 is
@@ -14,7 +15,9 @@ use std::io::Read;
 use serde_json::json;
 
 use super::*;
-use crate::pair_join::{ADOPT, CANCEL, MATERIAL, PROOFS, REFUSED, STATUS};
+use crate::pair_join::{
+    refusal_detail, RefusalReason, ACCEPT_NEW_KEY, ADOPT, CANCEL, MATERIAL, PROOFS, REFUSED, STATUS,
+};
 
 pub(super) const EXIT_REFUSED: u8 = 3;
 pub(super) const EXIT_UNAVAILABLE: u8 = 4;
@@ -22,10 +25,16 @@ pub(super) const EXIT_UNAVAILABLE: u8 = 4;
 /// The largest request accepted on stdin; a join view is a few kilobytes.
 const MAX_INPUT_BYTES: u64 = 64 * 1024;
 
+const CONFIRMATION_REFUSED: &str = "fed_operator_confirmation_refused";
+
 pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
     let (verb, rest) = args
         .split_first()
         .ok_or_else(|| missing_argument("join step"))?;
+    if verb == "accept-new-key" {
+        no_extra_arguments(rest.first())?;
+        return finish(accept_new_key(), &mut std::io::stdout().lock());
+    }
     let (method, reads_input) = match string_arg(verb, "join step")?.as_str() {
         "material" => (MATERIAL, true),
         "proofs" => (PROOFS, true),
@@ -70,22 +79,53 @@ fn rename_with(
 /// so the caller always gets one JSON reply to decide on.
 fn request(method: &str, reads_input: bool) -> Result<Value, subc_protocol::ErrorBody> {
     let params = if reads_input {
-        read_input(std::io::stdin().lock())
-            .map_err(|reason| subc_protocol::ErrorBody::new(REFUSED, reason))?
+        read_input(std::io::stdin().lock()).map_err(refused_input)?
     } else {
         json!({})
     };
     request_management(method, params)
 }
 
-fn request_management(method: &str, params: Value) -> Result<Value, subc_protocol::ErrorBody> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
+fn refused_input(reason: String) -> subc_protocol::ErrorBody {
+    let mut body = subc_protocol::ErrorBody::new(REFUSED, reason);
+    body.detail = Some(refusal_detail(RefusalReason::InvalidRequest, None));
+    body
+}
+
+/// Asks the daemon to confirm with the person. Where the computer has no prompt for that,
+/// the person types the answer here and the call is repeated with it.
+fn accept_new_key() -> Result<Value, subc_protocol::ErrorBody> {
+    let mut params = json!({});
+    loop {
+        let body = match request_management(ACCEPT_NEW_KEY, params.clone()) {
+            Ok(reply) => return Ok(reply),
+            Err(body) => body,
+        };
+        let retried = params.get("confirm").is_some();
+        params = json!({});
+        if retried && body.code == crate::trust_confirmation::STALE {
+            eprintln!("The requested change no longer matches the confirmation; starting over.");
+            continue;
+        }
+        if retried || body.code != crate::trust_confirmation::TYPED_REQUIRED {
+            return Err(body);
+        }
+        let token = runtime()?
+            .block_on(typed_confirmation(body.detail.as_ref()))
+            .map_err(|error| subc_protocol::ErrorBody::new(CONFIRMATION_REFUSED, error))?;
+        params["confirm"] = json!(token);
+    }
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime, subc_protocol::ErrorBody> {
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|error| {
-            subc_protocol::ErrorBody::new("fed_target_unavailable", error.to_string())
-        })?;
-    runtime.block_on(async {
+        .map_err(|error| subc_protocol::ErrorBody::new("fed_target_unavailable", error.to_string()))
+}
+
+fn request_management(method: &str, params: Value) -> Result<Value, subc_protocol::ErrorBody> {
+    runtime()?.block_on(async {
         let consumer = subc_client_rs::SubcConsumer::connect_default(
             subc_client_rs::ConsumerOptions::default(),
         )
@@ -150,8 +190,13 @@ pub(crate) fn exit_for(code: &str) -> u8 {
         | crate::device_name::REFUSED
         | crate::device_name::NOT_SIGNED_IN
         | "fed_bad_request"
-        | "fed_not_authorized" => EXIT_REFUSED,
-        "fed_target_unavailable" | "fed_not_ready" | "fed_busy" => EXIT_UNAVAILABLE,
+        | "fed_not_authorized"
+        | "fed_operator_app_only"
+        | CONFIRMATION_REFUSED => EXIT_REFUSED,
+        "fed_target_unavailable"
+        | "fed_not_ready"
+        | "fed_busy"
+        | "fed_operator_confirmation_backoff" => EXIT_UNAVAILABLE,
         _ => EXIT_FAILURE,
     }
 }
@@ -272,13 +317,13 @@ mod tests {
     fn refused_input_prints_an_error_object() {
         let reason = read_input(&b"not json"[..]).unwrap_err();
         let mut output = Vec::new();
-        let error = finish(
-            Err(subc_protocol::ErrorBody::new(REFUSED, reason)),
-            &mut output,
-        )
-        .unwrap_err();
+        let error = finish(Err(refused_input(reason)), &mut output).unwrap_err();
         assert_eq!(error.exit_code, EXIT_REFUSED);
         let printed: Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(printed["error"]["code"], REFUSED);
+        assert_eq!(
+            printed["error"]["detail"],
+            json!({"reason": "invalid_request"})
+        );
     }
 }

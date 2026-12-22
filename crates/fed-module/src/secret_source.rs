@@ -44,6 +44,29 @@ struct TokenState {
 
 pub(crate) const LEGACY_TOKEN_REPAIR_FIELD: &str = "legacy_token_repair_intent";
 
+/// Why this computer is signed out of an account that it had joined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SignedOut {
+    AccountDeleted,
+    /// The account no longer has this computer. It may be added again.
+    DeviceRemoved,
+    /// The device token was refused as expired when the person signed in again.
+    SignInExpired,
+}
+
+/// The parts of a device token that a renewal keeps and a new sign-in changes.
+#[derive(PartialEq, serde::Deserialize)]
+struct SignIn {
+    account_id: String,
+    token_id: String,
+    token_version: String,
+}
+
+fn same_sign_in(left: &str, right: &str) -> bool {
+    let decode = crate::rdv_renew::decode_token_claims::<SignIn>;
+    left == right || decode(left).is_ok_and(|left| decode(right).is_ok_and(|right| left == right))
+}
+
 const CREDENTIAL_BINDING_ERROR: &str =
     "device credential does not match the stored account signing pin; repair with ck callosum login";
 
@@ -212,7 +235,7 @@ impl SecretSource {
         let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
         state.path = Some(path.to_owned());
         state.pin_digest = None;
-        if self.restore_deleted_account(&mut state)? {
+        if self.restore_sign_out(&mut state)? {
             return Ok(());
         }
         match fs::metadata(path) {
@@ -632,17 +655,108 @@ impl SecretSource {
         {
             tracing::error!(target: "secret-source", %error, "could not record deleted account");
         }
-        self.remove_deleted_bearer(&state);
+        self.remove_signed_out_bearer(&state);
         true
     }
 
-    fn restore_deleted_account(&self, state: &mut TokenState) -> Result<bool, String> {
-        if self.deleted_account_id()?.is_none() {
+    /// Sign this computer out of an account that no longer has it, or whose
+    /// sign-in here expired. Its keys, paired devices and their access stay.
+    /// `bearer` is the credential that this is about; one installed since then
+    /// is left alone, also when it belongs to the same account.
+    pub(crate) fn sign_out_computer(&self, bearer: &str, reason: SignedOut) -> bool {
+        use crate::store::{REMOVED_FROM_ACCOUNT, SIGN_IN_EXPIRED};
+        let mut state = self.token.lock().unwrap_or_else(|p| p.into_inner());
+        let current = state.token.as_ref().ok().and_then(Option::as_deref);
+        if !current.is_some_and(|current| same_sign_in(current, bearer)) {
+            return false;
+        }
+        let Ok(account) = enrollment_account(bearer) else {
+            return false;
+        };
+        let (name, at_field, sentence) = match reason {
+            SignedOut::DeviceRemoved => (
+                REMOVED_FROM_ACCOUNT,
+                "removed_at_ms",
+                "This computer was removed from your account and signed out. To add it again, run ck account login.",
+            ),
+            SignedOut::SignInExpired => (
+                SIGN_IN_EXPIRED,
+                "expired_at_ms",
+                "The sign-in of this computer expired, so it was signed out. To sign in again, run ck account login.",
+            ),
+            SignedOut::AccountDeleted => return false,
+        };
+        self.fence_cloud_session(&mut state);
+        tracing::info!(target: "secret-source", "{sentence}");
+        // The record comes first: a credential that is gone without one looks
+        // lost, and then neither a join nor health could tell what to do.
+        // Without it the bearer stays, and the next check finds the same again.
+        match self.store.record_signed_out_computer(
+            name,
+            &account,
+            at_field,
+            crate::qr_pairing::now_ms(),
+        ) {
+            Ok(()) => self.remove_signed_out_bearer(&state),
+            Err(error) => {
+                tracing::error!(target: "secret-source", %error, "could not record why this computer is signed out; keeping its credential until the next check");
+            }
+        }
+        true
+    }
+
+    /// Finish a sign-out that a crash interrupted before it removed the bearer.
+    fn restore_sign_out(&self, state: &mut TokenState) -> Result<bool, String> {
+        if self.signed_out()?.is_none() {
             return Ok(false);
         }
         self.fence_cloud_session(state);
-        self.remove_deleted_bearer(state);
+        self.remove_signed_out_bearer(state);
         Ok(true)
+    }
+
+    fn sign_out_record(&self, name: &str) -> Result<Option<Value>, String> {
+        self.store
+            .enrollment_field(name)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Why this computer is signed out, until its next sign-in. `None` also
+    /// means that it never joined an account.
+    pub(crate) fn signed_out(&self) -> Result<Option<SignedOut>, String> {
+        for (name, reason) in [
+            (crate::store::DELETED_ACCOUNT, SignedOut::AccountDeleted),
+            (crate::store::REMOVED_FROM_ACCOUNT, SignedOut::DeviceRemoved),
+            (crate::store::SIGN_IN_EXPIRED, SignedOut::SignInExpired),
+        ] {
+            if self.sign_out_record(name)?.is_some() {
+                return Ok(Some(reason));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The account this computer is signed out of but may join again, with the
+    /// signing key it had there. A join of that account must present this key.
+    pub(crate) fn signed_out_key(&self) -> Result<Option<(String, AccountSigningKeyPin)>, String> {
+        #[derive(serde::Deserialize)]
+        struct Record {
+            account_id: String,
+            account_signing_key: Option<AccountSigningKeyPin>,
+        }
+        for name in [
+            crate::store::REMOVED_FROM_ACCOUNT,
+            crate::store::SIGN_IN_EXPIRED,
+        ] {
+            if let Some(record) = self.sign_out_record(name)? {
+                let record: Record = serde_json::from_value(record)
+                    .map_err(|error| format!("invalid {name} record: {error}"))?;
+                return Ok(record
+                    .account_signing_key
+                    .map(|pin| (record.account_id, pin)));
+            }
+        }
+        Ok(None)
     }
 
     fn fence_cloud_session(&self, state: &mut TokenState) {
@@ -654,11 +768,11 @@ impl SecretSource {
         self.enrollment_changes.send_replace(());
     }
 
-    fn remove_deleted_bearer(&self, state: &TokenState) {
+    fn remove_signed_out_bearer(&self, state: &TokenState) {
         if self.backend.is_some() || state.path.is_some() {
             let path = state.path.as_deref().unwrap_or_else(|| Path::new(""));
             if let Err(error) = self.delete_secret(vault::DEVICE_TOKEN, path) {
-                tracing::error!(target: "secret-source", %error, "could not remove deleted account's device credential");
+                tracing::error!(target: "secret-source", %error, "could not remove the device credential of the account this computer is signed out of");
             }
         }
     }
@@ -723,7 +837,7 @@ impl cortexkit_fed_client::CredentialStore for SecretSource {
                 .zip(self.read_pin().map_err(client_store_error)?));
         }
         let Ok(Some(token)) = &state.token else {
-            return Ok(None);
+            return self.signed_out_key().map_err(client_store_error);
         };
         let Ok(account) = enrollment_account(token) else {
             return Ok(None);
