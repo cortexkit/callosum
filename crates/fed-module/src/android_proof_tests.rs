@@ -95,17 +95,17 @@ pub(crate) fn list_json(serials: &[&str]) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({ "entries": entries })).unwrap()
 }
 
+/// One answer to a fetch. `None` is a server that never answers.
+pub(crate) type ListAnswer = Option<Result<Vec<u8>, String>>;
+
 /// A source that answers from a script, then repeats the last answer.
 pub(crate) struct ScriptedList {
-    answers: Mutex<VecDeque<Option<Result<Vec<u8>, String>>>>,
+    answers: Mutex<VecDeque<ListAnswer>>,
     fetches: Mutex<Vec<Instant>>,
 }
 
 impl ScriptedList {
-    /// `None` is a server that never answers.
-    pub(crate) fn new(
-        answers: impl IntoIterator<Item = Option<Result<Vec<u8>, String>>>,
-    ) -> Arc<Self> {
+    pub(crate) fn new(answers: impl IntoIterator<Item = ListAnswer>) -> Arc<Self> {
         Arc::new(Self {
             answers: Mutex::new(answers.into_iter().collect()),
             fetches: Mutex::default(),

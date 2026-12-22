@@ -22,7 +22,8 @@ pub(crate) fn prompt_suffix(state: ProofState) -> &'static str {
 }
 
 /// The sentences for a paired phone, from the `proof` member of a reply. `None`
-/// for an accepted proof, and for words of a newer Callosum.
+/// for an accepted proof, and for a state or reason that a newer Callosum sent
+/// and this version doesn't know.
 pub(crate) fn sentence(proof: &serde_json::Value) -> Option<&'static str> {
     let state = ProofState::parse(proof["state"].as_str()?, proof["reason"].as_str())?;
     Some(match state {

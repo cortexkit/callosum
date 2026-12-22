@@ -152,7 +152,7 @@ impl Computer {
         }
     }
 
-    async fn dial(&self, proof: Option<fn(&[u8; 32]) -> Vec<Vec<u8>>>) -> PhoneSession {
+    async fn dial(&self, proof: Option<MakeProof>) -> PhoneSession {
         let mut stream = TcpStream::connect(self.address).await.unwrap();
         let mut noise = initiate(&mut stream, self.phone.clone(), self.fixture.local.public())
             .await
@@ -216,6 +216,9 @@ impl Computer {
         }
     }
 }
+
+/// The first frames of a session, made from its handshake hash.
+type MakeProof = fn(&[u8; 32]) -> Vec<Vec<u8>>;
 
 struct PhoneSession {
     handle: SessionHandle,

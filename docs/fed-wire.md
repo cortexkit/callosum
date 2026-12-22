@@ -114,7 +114,7 @@ A computer pairs a new phone by showing a QR code. The QR carries the computer's
 
   The computer checks the chain on its own, except for Google's list below. It MUST refuse the proof unless:
   - each certificate is signed by the next one, the last is one of Google's hardware attestation roots, and no certificate but the key's own claims to describe a key;
-  - the certificates are valid now, with a day of tolerance, unless the chain is certainly from a phone's factory;
+  - every certificate is valid now, with a day of tolerance. Only a chain that the phone's maker installed may have expired, because nobody can renew it. That is a chain of exactly 4 certificates in which the subject of the one below the root has a serial number (2.5.4.5), and neither that subject nor an extension names Google's provisioning service;
   - the key was generated in secure hardware, is a P-256 key only for signing with SHA-256, and needs no confirmation by a person;
   - the challenge is the one above;
   - the phone's bootloader is locked and its system is verified;

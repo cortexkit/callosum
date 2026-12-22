@@ -633,8 +633,8 @@ fn android_proof_is_decoded_in_the_slot_and_every_other_shape_is_a_violation() {
     };
     let certificate = "A".repeat(4000);
     let long_chain = format!(r#"["{certificate}","{certificate}","{certificate}"]"#);
-    let eleven = format!("[{}]", vec![r#""AAAA""#; 11].join(","));
-    let ten = format!("[{}]", vec![r#""AAAA""#; 10].join(","));
+    let eleven = format!("[{}]", [r#""AAAA""#; 11].join(","));
+    let ten = format!("[{}]", [r#""AAAA""#; 10].join(","));
     // An empty chain, too many certificates and bad base64 are bad proofs, not
     // malformed frames: the pairing goes on without the mark.
     for (chain, expected) in [

@@ -625,10 +625,10 @@ fn read_header(header: &[u8], limit: usize) -> Result<Map<String, Value>, FrameE
     }
 }
 
-/// A frame that is a proof but can't earn the release-build mark is not a
-/// malformed frame. That is an App Attest proof with invalid base64, or an
-/// Android one with invalid base64, no certificate or too many. The receiver
-/// consumes the proof slot, and the pairing is granted without the mark.
+/// A proof that can't be read is not a malformed frame: an App Attest proof
+/// with invalid base64, or an Android one with invalid base64, no certificate
+/// or too many. The receiver consumes the proof slot and still grants the
+/// pairing, but doesn't record the phone as running a release build.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReceivedFrame {
     Frame(Frame),

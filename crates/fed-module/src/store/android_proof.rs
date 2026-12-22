@@ -231,7 +231,7 @@ impl FedStore {
     }
 
     pub(crate) fn android_key_list(&self) -> Result<Option<KeyList>, StoreError> {
-        self.store.with_conn(|conn| key_list_conn(conn))
+        self.store.with_conn(key_list_conn)
     }
 
     /// Stage the checked proof of the current pending window. The operator's

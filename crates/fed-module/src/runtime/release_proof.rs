@@ -72,7 +72,8 @@ impl ReleaseProof {
     }
 }
 
-/// The tests written for a single flag mean the full level by `true`.
+/// Many tests only need a session with the full proof or with none, so they
+/// pass `true` or `false`.
 #[cfg(test)]
 impl ReleaseProof {
     pub(crate) fn new(proven: bool) -> Self {
