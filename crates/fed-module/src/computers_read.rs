@@ -152,7 +152,7 @@ fn read_computers(
                 machine_id: peer.machine_id,
                 fingerprint,
                 name,
-                verified_by_person: for_engram.then_some(peer.verified_by_person),
+                verified_by_person: for_engram.then_some(peer.paired_by_person),
                 same_account: peer.same_account,
                 connected: connection.as_ref().map(|live| live.connected),
                 last_seen_ms: connection.and_then(|live| live.last_seen_ms),

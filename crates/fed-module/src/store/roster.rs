@@ -32,7 +32,7 @@ fn pairing_roster_identity(
 
 fn account_fact(read: rusqlite::Result<bool>) -> Option<bool> {
     read.map_err(|error| {
-        tracing::warn!(target: "callosum", "callosum.computers_read account list lookup failed: {error}; omitting same_account");
+        tracing::warn!(target: "store", "callosum.computers_read account list lookup failed: {error}; omitting same_account");
     })
     .ok()
 }
@@ -386,7 +386,7 @@ impl FedStore {
                     key: device.key,
                     machine_id,
                     name: super::paired_devices::paired_device_name_conn(&tx, device.key)?,
-                    verified_by_person: device.entry.provenance
+                    paired_by_person: device.entry.provenance
                         == Provenance::Local(LocalTrust::Verified)
                         && device.ceremony_counter > 0,
                     same_account: if bound {
