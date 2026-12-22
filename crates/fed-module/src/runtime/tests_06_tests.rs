@@ -1128,6 +1128,9 @@
             .unwrap();
         assert!(inventory.devices_read().unwrap()["devices"][0]["last_seen_unix_ms"].is_null());
         let peer = manager.peer().public_key;
+        assert!(!inventory.peer_connection(peer).connected);
+        // The manager's connection loop does this; the test activates directly.
+        shared.register_active_peer(manager.peer());
         let live = inventory.peer_connection(peer);
         assert!(live.connected);
         assert_eq!(live.last_seen_ms, None);
@@ -1156,6 +1159,7 @@
         );
         shared.shutdown.cancel();
         manager.close_active_for_shutdown(Some(active), None).await;
+        shared.unregister_active_peer(manager.peer());
         let closed = inventory.peer_connection(peer);
         assert!(!closed.connected);
         assert_eq!(closed.last_seen_ms, seen.as_u64());

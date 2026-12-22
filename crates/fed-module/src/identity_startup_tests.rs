@@ -312,6 +312,7 @@ async fn later_refusal_keeps_the_view_and_relays_oversized_import_details() {
 
 #[tokio::test]
 async fn identity_unavailable_serves_health_but_refuses_management_until_ready() {
+    let _turn = tests::MANAGEMENT_CALL_LOG.lock().await;
     let root = tests::temp_dir("identity-startup-gate");
     let handler = tests::test_handler();
     let state = handler.state.clone();

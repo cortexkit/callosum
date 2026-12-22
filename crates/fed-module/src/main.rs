@@ -4274,6 +4274,11 @@ mod tests {
         assert!(handler.state.batch_app_routes.lock().unwrap().is_empty());
     }
 
+    /// Tests that serve real management calls take turns: the log capture is
+    /// process-wide, and one of them counts the lines that calls leave.
+    pub(super) static MANAGEMENT_CALL_LOG: tokio::sync::Mutex<()> =
+        tokio::sync::Mutex::const_new(());
+
     /// Every local management call leaves one `callosum` DEBUG line starting
     /// `local ` with
     /// the operation, the caller, the outcome and the elapsed time, and never
@@ -4284,6 +4289,7 @@ mod tests {
     async fn local_management_calls_log_operation_caller_outcome_and_no_params() {
         use fed_module::rdv_control::test_log::{install_test_logger, test_records_since};
 
+        let _turn = MANAGEMENT_CALL_LOG.lock().await;
         let mark = install_test_logger();
         let root = temp_dir("local-management-log");
         let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
