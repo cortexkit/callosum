@@ -31,6 +31,10 @@ notifications work across all of them.
 
 Shared test vectors for other implementations are in `test-vectors/`.
 
+## Security
+
+Found a hole? Please report it privately; see [SECURITY.md](SECURITY.md).
+
 ## License
 
 MIT.
