@@ -745,3 +745,6 @@ devices still connect directly. Nothing needs to change; you can set
   `ck callosum roster retire`.
 - Check the health summary for a reason that applies to every device, such as
   the vault or the network.
+- If the health summary says paired devices can't use this computer, restart
+  Connected Devices. While connecting, it didn't learn in time which calls the
+  CortexKit daemon supports, and it asks again only on a new connection.
