@@ -957,6 +957,8 @@ enum ReclaimOutcome {
     },
     /// The entry is ours, but a connected device uses it; nothing was deleted.
     Waiting,
+    /// The entry is ours and never expires, so it was left as it is.
+    Kept,
     /// Nothing usable was re-added; the reason explains why.
     NotReclaimed(String),
 }
@@ -980,8 +982,8 @@ async fn holds_own_entry<R: IgdRouterOps + ?Sized>(
 /// When a router refuses to re-add the port we already hold, the conflicting
 /// entry is often our own. Delete it and add it again, but only after checking
 /// that it is ours by [`is_own_entry`]. The new entry gets the long lease, so
-/// this is rarely needed, unless the router takes only permanent ones
-/// (`lease` is zero) or refuses the long one.
+/// this is rarely needed, unless the router refuses that one. On a router that
+/// takes only permanent entries (`lease` is zero) there is nothing to renew.
 async fn reclaim_own_entry<R: IgdRouterOps + ?Sized>(
     router: &R,
     external_port: u16,
@@ -1009,6 +1011,9 @@ async fn reclaim_own_entry<R: IgdRouterOps + ?Sized>(
             entry.internal_client, entry.description
         ));
     }
+    if lease.is_zero() {
+        return ReclaimOutcome::Kept;
+    }
     // Reading the entry can take seconds, so a device may have connected
     // since. From here on nothing but the add follows the delete.
     if policy.must_wait() {
@@ -1019,19 +1024,15 @@ async fn reclaim_own_entry<R: IgdRouterOps + ?Sized>(
             "deleting our entry at port {external_port} failed: {error}"
         ));
     }
-    let mut long_lease = !lease.is_zero();
+    let mut long_lease = true;
     let mut added = router
         .add_port(
             external_port,
             internal_addr,
-            lease_seconds(if long_lease {
-                LONG_MAPPING_LEASE
-            } else {
-                lease
-            }),
+            lease_seconds(LONG_MAPPING_LEASE),
         )
         .await;
-    if let (true, Err(error)) = (long_lease, &added) {
+    if let Err(error) = &added {
         tracing::info!(target: "wan-mapping",
             "the router refused a 24-hour lease for port {external_port} ({error}); asking for one hour"
         );
@@ -1121,8 +1122,8 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
         PreferredPortRefusal::Conflict(_) => {
             // A device that is connected through the mapping shows that it is
             // still ours and works; leave it alone without asking the router
-            // for more.
-            if policy.must_wait() {
+            // for more. A permanent entry isn't deleted, so nothing waits.
+            if !lease.is_zero() && policy.must_wait() {
                 return Ok(MapOutcome::Waiting);
             }
             match reclaim_own_entry(
@@ -1145,9 +1146,10 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
                     return Ok(MapOutcome::Mapped {
                         external_port: assigned?,
                         long_lease,
-                        replaced: !lease.is_zero(),
+                        replaced: true,
                     });
                 }
+                ReclaimOutcome::Kept => return Ok(MapOutcome::mapped(requested_external_port)),
                 ReclaimOutcome::Waiting => return Ok(MapOutcome::Waiting),
                 ReclaimOutcome::NotReclaimed(reason) => Some(reason),
             }

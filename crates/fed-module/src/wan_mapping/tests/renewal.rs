@@ -370,10 +370,10 @@ async fn a_leftover_is_reused_for_the_same_address_and_left_for_another() {
     assert_eq!(moved.candidate().unwrap().addr, "8.8.8.8:61214");
 }
 
-/// A router that takes only permanent entries keeps the usual rhythm: no
-/// day-long lease, and a delete and add every 30 minutes.
+/// An entry on a router that takes only permanent ones never expires, so it is
+/// checked every 30 minutes, also with a device connected, but never deleted.
 #[tokio::test(start_paused = true)]
-async fn a_permanent_only_router_keeps_its_half_hour_rhythm() {
+async fn a_permanent_entry_of_ours_is_never_replaced() {
     let now = Instant::now();
     let permanent = || Err(PreferredPortRefusal::PermanentLeaseOnly("725".into()));
     let conflict = || Err(PreferredPortRefusal::Conflict("718".into()));
@@ -383,18 +383,16 @@ async fn a_permanent_only_router_keeps_its_half_hour_rhythm() {
         Ok(()),
         permanent(),
         conflict(),
-        Ok(()),
         permanent(),
         conflict(),
-        Ok(()),
     ]);
     router.entry_at.lock().unwrap().insert(7841, own_entry());
     let mut mapping = mapping_on(router, now);
     refresh_at(&mut mapping, now).await;
     refresh_at(&mut mapping, now + minutes(30)).await;
-    let router = scripted_router(&mapping);
-    router.entry_at.lock().unwrap().insert(7841, own_entry());
+    let _phone = connect(&mapping, "8.8.8.8:50000");
     refresh_at(&mut mapping, now + minutes(60)).await;
-    assert_eq!(leases(&mapping), [HOUR, 0, HOUR, 0, 0, HOUR, 0, 0]);
-    assert_eq!(deletes(&mapping), 2);
+    assert_eq!(leases(&mapping), [HOUR, 0, HOUR, 0, HOUR, 0]);
+    assert_eq!(deletes(&mapping), 0);
+    assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
 }

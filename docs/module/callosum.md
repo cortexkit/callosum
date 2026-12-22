@@ -326,8 +326,9 @@ it if the computer still has the same local address. If the address has
 changed after a crash, Connected Devices leaves the old mapping alone, because
 it could belong to another of your computers. The router drops a forgotten
 mapping when it ends: up to 24 hours later, or up to one hour on a router that
-renews mappings. A few routers only offer mappings without an end. There an old
-one stays until you remove it in the router's settings.
+renews mappings. A few routers only offer mappings without an end. Such a
+mapping is never renewed, and an old one stays until you remove it in the
+router's settings.
 
 ### Platform differences
 
