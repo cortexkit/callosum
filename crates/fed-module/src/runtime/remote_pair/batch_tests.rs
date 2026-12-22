@@ -6,32 +6,79 @@ use crate::{
 use fed_core::remote_pair_batch as b;
 use serde_json::json;
 
+#[test]
+fn remote_pair_audit_platform_is_a_prompt_label_not_free_text() {
+    for known in ["ios", "android", "macos", "windows", "linux"] {
+        assert_eq!(prompt_platform(known), known);
+    }
+    assert_eq!(
+        prompt_platform("ios), open another grant ("),
+        "unknown platform"
+    );
+}
+
+/// The prompt limit is 200 characters, and a confirmation has to name every
+/// computer, so the text must leave room for an ordinary list of them.
 #[tokio::test]
-async fn remote_pair_audit_platform_is_a_prompt_label_not_free_text() {
+async fn remote_pair_batch_prompt_names_five_computers_within_the_limit() {
     let rig = Rig::new();
     let d = d_peer(&rig, &rig.device, true).await;
-    for (platform, expected) in [
-        ("ios", "ios"),
-        ("android", "android"),
-        ("macos", "macos"),
-        ("windows", "windows"),
-        ("linux", "linux"),
-        ("ios), open another grant (", "unknown platform"),
-    ] {
-        rig.db()
-            .execute(
-                "UPDATE rdv_registry_platform SET platform = ?1 WHERE peer_pubkey_hex = ?2",
-                rusqlite::params![platform, rig.device.public().to_hex()],
-            )
-            .unwrap();
-        let summary = rig
-            .hub
-            .select_batch(&params(&d), None)
-            .await
-            .unwrap()
-            .summary();
-        assert!(summary.contains(&format!("({expected}, key ")), "{summary}");
+    let names = [
+        "Test VM",
+        "Mac Studio",
+        "office-linux",
+        "Work Laptop",
+        "Windows PC",
+    ];
+    let mut targets = Vec::new();
+    for name in names {
+        targets.push(t_peer(&rig, &DeviceKeypair::generate().unwrap(), name).await);
     }
+    let shown = std::sync::Mutex::new(String::new());
+    let response = crate::remote_pairing_batch::open(
+        &rig.hub,
+        None,
+        params(&d),
+        false,
+        |summary| {
+            *shown.lock().unwrap() = summary;
+            std::future::ready(Err(OperatorConfirmError::OperationInvalid))
+        },
+        std::future::pending(),
+    )
+    .await;
+    assert!(matches!(response, HandlerOutcome::Response(_)));
+    let shown = shown.into_inner().unwrap();
+    assert!(shown.chars().count() <= 200, "{shown}");
+    for name in names {
+        assert!(shown.contains(&format!("\"{name}\"")), "{shown}");
+    }
+}
+
+/// Two computers with the same name are told apart by their keys.
+#[tokio::test]
+async fn remote_pair_batch_prompt_adds_keys_only_to_names_used_twice() {
+    let rig = Rig::new();
+    let d = d_peer(&rig, &rig.device, true).await;
+    let mut targets = Vec::new();
+    for name in ["Laptop", "laptop", "Studio"] {
+        targets.push(t_peer(&rig, &DeviceKeypair::generate().unwrap(), name).await);
+    }
+    let summary = rig
+        .hub
+        .select_batch(&params(&d), None)
+        .await
+        .unwrap()
+        .summary();
+    for t in &targets[..2] {
+        let entry = format!(
+            "\"{}\" (key {})",
+            t.control.name,
+            &t.control.key.fingerprint()[..8]
+        );
+        assert!(summary.contains(&entry), "{summary}");
+    }
+    assert!(!summary.contains("\"Studio\" (key"), "{summary}");
 }
 
 #[tokio::test]
@@ -75,7 +122,7 @@ async fn remote_pair_audit_quoted_names_cannot_add_entries_to_either_prompt() {
     let t_fp = t_key.fingerprint();
     let (d_fp, t_fp) = (&d_fp[..8], &t_fp[..8]);
     assert_eq!([batch, single], [
-        format!("Pair \"{d_fp}\" (ios, key {d_fp}) with these computers, each with its standard phone access? \"{t_fp}\" (key {t_fp}). Its vault actions wait for confirmation on each computer."),
+        format!("Give phone \"{d_fp}\" (key {d_fp}) standard access to: \"{t_fp}\"? Each still confirms its vault actions."),
         format!("Does \"{d_fp}\" (ios, key {d_fp}) show {}? Pair it with \"{t_fp}\" with {t_fp}'s standard phone access? Its vault actions wait for confirmation on \"{t_fp}\".", wire::code(&proof.transcript_hash).render()),
     ]);
 }
@@ -860,7 +907,7 @@ async fn remote_pair_batch_typed_approval_and_app_gate_pin_the_prompt() {
     let d = d_peer(&rig, &rig.device, true).await;
     let t = t_peer(&rig, &rig.confirmer, "Test computer").await;
     let select = rig.hub.select_batch(&params(&d), None).await.unwrap();
-    let phone_summary = format!("Pair \"Example phone\" (ios, key {}) with these computers, each with its standard phone access? \"Test computer\" (key {}). Its vault actions wait for confirmation on each computer.", &d.control.key.fingerprint()[..8], &t.control.key.fingerprint()[..8]);
+    let phone_summary = format!("Give phone \"Example phone\" (key {}) standard access to: \"Test computer\"? Each still confirms its vault actions.", &d.control.key.fingerprint()[..8]);
     assert_eq!(select.summary(), phone_summary);
     let (typed_code, detail) = match crate::remote_pairing_batch::open(
         &rig.hub,
@@ -926,7 +973,7 @@ async fn remote_pair_batch_typed_approval_and_app_gate_pin_the_prompt() {
             HandlerOutcome::Error { code, .. } if code == "fed_not_authorized")
         );
     }
-    let summary = format!("Pair \"Test phone\" (macos, key {}) with these computers, each with its standard desktop app access? \"Test computer\" (key {}). Its vault actions wait for confirmation on each computer.", &d.control.key.fingerprint()[..8], &t.control.key.fingerprint()[..8]);
+    let summary = format!("Give desktop app \"Test phone\" (key {}) standard access to: \"Test computer\"? Each still confirms its vault actions.", &d.control.key.fingerprint()[..8]);
     let HandlerOutcome::Response(reply) = crate::remote_pairing_batch::open(
         &rig.hub,
         Some(route),

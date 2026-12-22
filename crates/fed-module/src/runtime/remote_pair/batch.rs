@@ -62,41 +62,47 @@ pub(crate) struct Selection {
     key: PublicKey,
     class: wire::Class,
     device: Device,
-    platform: &'static str,
     targets: Vec<Control>,
     owner: Owner,
     app: Option<(RequestId, Key)>,
 }
 
 impl Selection {
+    /// The confirmation text. It names every computer, in few words, because
+    /// a system prompt can't show a long list whole.
     pub(crate) fn summary(&self) -> String {
-        let names = self
+        let names: Vec<_> = self
             .targets
             .iter()
-            .map(|t| {
-                format!(
-                    "\"{}\" (key {})",
-                    prompt_name(&t.name, t.key),
-                    &t.key.fingerprint()[..8]
-                )
+            .map(|t| prompt_name(&t.name, t.key))
+            .collect();
+        let listed: Vec<_> = self
+            .targets
+            .iter()
+            .zip(&names)
+            .map(|(t, name)| {
+                let same = |other: &&String| other.to_lowercase() == name.to_lowercase();
+                if names.iter().filter(same).count() > 1 {
+                    format!("\"{name}\" (key {})", &t.key.fingerprint()[..8])
+                } else {
+                    format!("\"{name}\"")
+                }
             })
-            .collect::<Vec<_>>();
-        let names = if names.is_empty() {
-            "no eligible computers".to_owned()
-        } else {
-            names.join(", ")
+            .collect();
+        let kind = match self.class {
+            wire::Class::Phone => "phone",
+            wire::Class::App => "desktop app",
         };
-        let (category, access) = match self.class {
-            wire::Class::Phone => (
-                "phone",
-                "Its vault actions wait for confirmation on each computer.",
-            ),
-            wire::Class::App => (
-                "desktop app",
-                "Its vault actions wait for confirmation on each computer.",
-            ),
-        };
-        format!("Pair \"{}\" ({}, key {}) with these computers, each with its standard {category} access? {names}. {access}", prompt_name(&self.device.name, self.key), self.platform, &self.key.fingerprint()[..8])
+        let give = format!(
+            "Give {kind} \"{}\" (key {}) standard access to",
+            prompt_name(&self.device.name, self.key),
+            &self.key.fingerprint()[..8]
+        );
+        if listed.is_empty() {
+            return format!("{give} no computers? None is available right now.");
+        }
+        let computers = listed.join(", ");
+        format!("{give}: {computers}? Each still confirms its vault actions.")
     }
 
     pub(crate) fn typed_binding(&self) -> String {
@@ -470,18 +476,12 @@ impl RemotePairHub {
             wire::Class::Phone => b::Class::Phone,
             wire::Class::App => b::Class::App,
         };
-        let platform = registry
-            .iter()
-            .find(|row| row.key == key)
-            .map(|row| row.platform.as_str())
-            .unwrap_or_default();
         Ok(Selection {
             key,
             class,
             owner,
             app,
             targets,
-            platform: prompt_platform(platform),
             device: Device {
                 fingerprint: fingerprint(key),
                 name,
@@ -703,7 +703,6 @@ pub(super) async fn check_batch_vectors(hub: &Arc<RemotePairHub>, mut control: C
         class,
         owner,
         app,
-        platform: "ios",
         targets: vec![control.clone()],
         device: Device {
             fingerprint: fingerprint(key),

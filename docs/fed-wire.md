@@ -596,9 +596,10 @@ Before offering the batch or sending anything to a T, C MUST obtain one
 system-prompt approval or, in case (b) on a platform without a system prompt,
 the typed confirmation specified in push-wire's **Local batch management on C**.
 Build the prompt from C's own records, not caller
-text. Name D and every T with their short fingerprints and say each T gives
-its standard access for D's class. Say that vault actions wait for confirmation
-on each T for either device class. An
+text. Name D with its short fingerprint and every T by name, adding a T's short
+fingerprint if two targets have the same name. Say that each T gives its
+standard access for D's class and that vault actions wait for confirmation on
+each T for either device class. An
 unavailable, cancelled, lost or timed-out prompt outside that typed-confirmation
 flow declines the batch without
 opening any child. Approval covers only the named list or a subset, never
@@ -2459,3 +2460,4 @@ Numbered revisions are listed in order. Later amendments were named by the hello
 | `deferred-v1` retired | Removed deferred calls: callosum no longer offers or negotiates `deferred-v1`, and a call still marked `deferred` is answered as §6 and §8.11 describe. |
 | Daemon drain | Stated how a daemon drain treats calls (§8.7), and let `callosum.presence_answer`, `callosum.presence_request_status` and an open presence watch with an unanswered request for its device through it (§8.7, §8.9). An admitted change can be waiting for that answer, and refusing it held the drain open until its limit. No new wire vocabulary. |
 | Reads of a restarting module | Took calls declared pure out of the unpinned fallback while their module restarts. Such a call now waits for the module without a ledger row, or is refused `fed_mutability_stale` (§8.8). No message changes. |
+| One-step pairing prompt | Shortened the text of the confirmation for several computers at once (§3.10). It names every target, and adds a target's short fingerprint only if two have the same name, so that about five ordinary names fit the system prompt. No message changes. |

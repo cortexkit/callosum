@@ -2586,9 +2586,11 @@ not admit a caller as D.
    Neither shape takes a class, target list or prompt text.
    C builds the system prompt and typed `summary` from its own records, with
    display-safe names:
-   `Pair "<D name>" (<D platform>, key <8 hex>) with these computers, each with its standard <phone|desktop app> access? "<T name>" (key <8 hex>), "<T name>" (key <8 hex>). <access line>`
-   The last sentence is `Its vault actions wait for confirmation on each computer.`
-    for either a phone or an app.
+   `Give <phone|desktop app> "<D name>" (key <8 hex>) standard access to: "<T name>", "<T name>"? Each still confirms its vault actions.`
+   A target's name is followed by `(key <8 hex>)` only if another target has the
+   same name, ignoring case. A name that isn't display-safe or contains a quote
+   is replaced by the first 8 hex digits of its key. The text is for people and
+   can change; `test-vectors/remote-pairing-batch-v1` shows an earlier one.
   The reply follows the system prompt's answer, including a decline. It has
   `{batch_id, device, targets}`; `device` is `{fingerprint, name, class}`
    and each frozen target is `{target_key, name, short_fp}`. The stamped
@@ -2625,7 +2627,7 @@ with `fed_pairing_not_found`. Open additionally refuses with exactly these codes
 | `fed_operator_typed_confirmation_required` | This platform needs the direct caller to obtain typed approval. |
 | `fed_operator_app_only` | The Locked safety level allows approval only from the Alfonso app (`This computer's safety level allows this change only from the Alfonso app.`); the batch ends declined. |
 | `fed_operator_confirmation_stale` | The typed confirmation expired, was already used, or no longer matches the frozen selection. |
-| `fed_prompt_too_long` | The complete summary exceeds the daemon's 200 Unicode scalar prompt limit. No prompt or offer was sent. |
+| `fed_prompt_too_long` | The text that names every target exceeds the daemon's 200 Unicode scalar prompt limit; ordinary names leave room for about five. No prompt or offer was sent. |
 
 ## Local target discovery: `callosum.push_targets_read`
 

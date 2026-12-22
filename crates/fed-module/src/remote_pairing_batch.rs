@@ -266,7 +266,7 @@ where
     if summary.chars().count() > MAX_PROMPT_CHARS {
         return crate::sharing::error(
             "fed_prompt_too_long",
-            "the complete pairing summary exceeds the system prompt limit; no offer was sent",
+            "one confirmation can't name all these computers; pair with them one at a time",
         );
     }
     let batch = match hub.begin_batch(selection, typed.is_none()) {
