@@ -1001,6 +1001,9 @@ async fn remote_pair_batch_typed_approval_and_app_gate_pin_the_prompt() {
 async fn remote_pair_batch_refuses_before_prompt_when_full_summary_does_not_fit() {
     let rig = Rig::new();
     let d = d_peer(&rig, &rig.device, true).await;
+    // One name can't reach the limit, because a prompt shows at most 80
+    // characters of it. A second computer uses up part of the room.
+    let _other = t_peer(&rig, &DeviceKeypair::generate().unwrap(), &"o".repeat(40)).await;
     let first = t_peer(&rig, &rig.confirmer, "T").await;
     let sample = rig
         .hub
@@ -1009,7 +1012,7 @@ async fn remote_pair_batch_refuses_before_prompt_when_full_summary_does_not_fit(
         .unwrap()
         .summary();
     let room_for_name = 201 - sample.chars().count();
-    assert!(room_for_name > 1);
+    assert!((2..wire::CONFIRMER_NAME_MAX_CHARS).contains(&room_for_name));
     let mut at_limit = t_peer(&rig, &rig.confirmer, &"é".repeat(room_for_name)).await;
     drop(first);
     let response = crate::remote_pairing_batch::open(
