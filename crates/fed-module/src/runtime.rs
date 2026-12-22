@@ -1976,6 +1976,8 @@ struct PeerSession {
     membership_token: CancellationToken,
     effect_status_limiter: Arc<Mutex<EffectStatusLimiter>>,
     pending_list_ids: Arc<Mutex<HashSet<u64>>>,
+    /// The status answers held while an asked change is still running.
+    status_holds: crate::effect_status_hold::SessionHolds,
     startup_buffer_policy: StartupBufferPolicy,
     /// This session's subscriptions. Dropped with the session, which
     /// unsubscribes every module side and releases its limits without frames.
@@ -2763,6 +2765,7 @@ source_files!(
         "runtime/runtime_retention_tests.rs",
         "runtime/serving_effects_v2_tests.rs",
         "runtime/serving_session_close_tests.rs",
+        "runtime/effect_status_hold_tests.rs",
         "runtime/session_assertion_tests.rs",
         "runtime/share_serving_tests.rs",
         "runtime/subscription_session_replay_tests.rs",

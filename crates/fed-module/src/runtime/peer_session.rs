@@ -1198,6 +1198,11 @@ impl PeerSession {
         // session command channel. Hard fences retain the immediate shutdown path.
         let membership_drain = self.link.admission.soft_membership_refused();
         if membership_drain {
+            self.status_holds.answer_now();
+        } else {
+            self.status_holds.end();
+        }
+        if membership_drain {
             // Tokio's clock, the same one `sleep(remaining)` inside the drain
             // waits on. Mixing a std deadline with a tokio sleep is equivalent
             // in production but lets the two clocks disagree under a paused
@@ -1754,6 +1759,7 @@ impl PeerSession {
             }
             Some(SessionEvent::RekeyDue { .. }) if *state == PeerSessionState::Closing => None,
             Some(SessionEvent::RekeyDue { triggered_at }) => {
+                self.status_holds.answer_now();
                 // Subscriptions never finish on their own, so the rotation
                 // drain would wait for them forever. End them all `rotating`
                 // before the rotation starts; the phone resubscribes on the
@@ -2804,6 +2810,22 @@ impl PeerSession {
         PeerSessionState::Active
     }
 
+    /// Start waiting for the changes a status query names that are still
+    /// running. The answers are sent from their own tasks, so the session
+    /// serves other frames meanwhile.
+    fn hold_running_changes(
+        &self,
+        peer_fp: &str,
+        effects: &[EffectRef],
+    ) -> crate::effect_status_hold::OutcomeHold {
+        self.status_holds.register(
+            self.shared.health.serving_drain(),
+            &self.shared.shutdown,
+            peer_fp,
+            effects,
+        )
+    }
+
     pub(super) async fn on_effect_status_list(&self, query_id: u64, effects: Vec<EffectRef>) {
         self.log_status_reconcile_once(effects.len());
         let epoch = self.shared.store.ledger_epoch().to_string();
@@ -2813,12 +2835,18 @@ impl PeerSession {
                 let store = Arc::clone(&self.shared.store);
                 let peer_fp = self.peer().public_key.fingerprint();
                 let cap = self.negotiated.peer_max_body_bytes;
+                let hold = self.hold_running_changes(&peer_fp, &effects);
                 let handle = self.handle.clone();
                 let limiter = Arc::clone(&self.effect_status_limiter);
                 let pending = Arc::clone(&self.pending_list_ids);
                 #[cfg(test)]
                 let lookup_panics = Arc::clone(&self.test_effect_status_lookup_panics);
                 tokio::spawn(async move {
+                    if !hold.wait().await {
+                        limiter.lock().await.finish();
+                        pending.lock().await.remove(&query_id);
+                        return;
+                    }
                     let lookup_epoch = epoch.clone();
                     let answer = run_blocking("effect status list", move || {
                         #[cfg(test)]
@@ -2890,6 +2918,7 @@ impl PeerSession {
                 let store = Arc::clone(&self.shared.store);
                 let peer_fp = self.peer().public_key.fingerprint();
                 let peer_max_body = self.negotiated.peer_max_body_bytes;
+                let hold = self.hold_running_changes(&peer_fp, std::slice::from_ref(&effect));
                 let handle = self.handle.clone();
                 let limiter = Arc::clone(&self.effect_status_limiter);
                 let fallback_effect = effect.clone();
@@ -2899,6 +2928,10 @@ impl PeerSession {
                 #[cfg(test)]
                 let lookup_panics = Arc::clone(&self.test_effect_status_lookup_panics);
                 tokio::spawn(async move {
+                    if !hold.wait().await {
+                        limiter.lock().await.finish();
+                        return;
+                    }
                     let answer = run_blocking("effect status lookup", move || {
                         #[cfg(test)]
                         if lookup_panics.load(Ordering::SeqCst) {

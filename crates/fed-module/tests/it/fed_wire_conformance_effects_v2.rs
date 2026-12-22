@@ -513,6 +513,121 @@ async fn effects_v2_list_reply() {
     effects::terminal_for(&mut peer, &mut log, &effect(INCARNATION_A, 4), false).await;
 }
 
+/// Redial after dropping a session's socket without a bye, and ask for
+/// `asked` first thing. Until the daemon notices the dropped socket it may
+/// refuse the redial or close it as a duplicate session; then dial again.
+/// Returns the session once a call sent after the query has been answered on
+/// it, with every frame read until then.
+async fn reask_after_drop(
+    rig: &ServingPeerRig,
+    incarnation: &str,
+    asked: &EffectRef,
+) -> (ConformancePeer, Vec<FedFrame>) {
+    let deadline = Instant::now() + SETUP_TIMEOUT;
+    let mut seq = asked.seq;
+    'dial: loop {
+        assert!(Instant::now() < deadline, "the redial was never admitted");
+        seq += 1;
+        let Ok(mut peer) = ConformancePeer::try_dial(
+            &rig.listen_addr,
+            &rig.peer_key,
+            &rig.serving_public_key,
+            v2_hello(incarnation, 16 * MIB),
+        )
+        .await
+        else {
+            continue;
+        };
+        if peer.try_hello().await.is_err() {
+            continue;
+        }
+        peer.keepalives_during_hold(true);
+        peer.effect_status(asked.seq).await;
+        peer.call(
+            seq,
+            "stub",
+            Some(&CallSurface::Tool),
+            Some(false),
+            None,
+            CALL_DEADLINE_MS,
+            &json!({"name": "stub_echo", "arguments": {}}),
+        )
+        .await;
+        let mut log = Vec::new();
+        loop {
+            match peer
+                .read(deadline.saturating_duration_since(Instant::now()))
+                .await
+            {
+                ReadOutcome::Frame(frame) => {
+                    let answered = matches!(
+                        &frame.header,
+                        FedHeader::CallFrame { effect, kind: CallFrameKind::Response, .. }
+                            if effect.seq == seq
+                    );
+                    log.push(*frame);
+                    if answered {
+                        return (peer, log);
+                    }
+                }
+                ReadOutcome::Bye(code) if code == "fed_duplicate_session" => continue 'dial,
+                other => panic!("the redialled session ended: {other:?}; read {log:?}"),
+            }
+        }
+    }
+}
+
+/// fed-wire §8.8: the serving side may hold a status answer for up to three
+/// seconds while the asked change is still running. The peer's connection is
+/// cut while the fixture holds its change. On the new connection the peer
+/// asks for the outcome and then makes another call, which is answered while
+/// the query is held. The change then finishes, and the query gets its
+/// recorded outcome instead of `not_found` with `ledger_complete:false`.
+///
+/// The release follows the other call's answer rather than a timer. A host so
+/// slow that this takes three seconds fails the recorded assertion.
+///
+/// MUTATION: make `OutcomeHold::wait` return at once; the query is then
+/// answered before the call and the "still held" assertion fails.
+#[tokio::test]
+#[ignore = "builds sibling binaries and binds a loopback fed listener"]
+async fn status_of_a_change_that_outlived_its_session_waits_for_the_outcome() {
+    let (rig, modeflip) = effects::ledgered_rig(json!({}), true, None).await;
+    let journal = &modeflip.journal;
+    let asked = effect(INCARNATION_A, 1);
+    let mut peer = dial_v2(&rig, v2_hello(INCARNATION_A, 16 * MIB)).await;
+    let mut log = Vec::new();
+    effects::send_modeflip(&mut peer, INCARNATION_A, 1, true, CALL_DEADLINE_MS).await;
+    pump_until(&mut peer, &mut log, "the change entered", || {
+        journal.counts() == (1, 0)
+    })
+    .await;
+    drop(peer);
+
+    let (mut peer, mut log) = reask_after_drop(&rig, INCARNATION_A, &asked).await;
+    assert_eq!(journal.counts(), (1, 0), "the change is still running");
+    assert!(
+        !log.iter()
+            .any(|frame| matches!(frame.header, FedHeader::EffectStatusResult { .. })),
+        "the query is still held after the call was answered: {log:?}"
+    );
+    journal.release();
+    let answer = status_result(&mut peer, &mut log, &asked).await;
+    let (status, kind, body_omitted, ledger_complete, _) = status_of(&answer);
+    assert_eq!(
+        (status, kind, body_omitted, ledger_complete),
+        (
+            EffectStatusKind::Recorded,
+            Some(CallFrameKind::Response),
+            false,
+            true
+        ),
+        "{answer:?}"
+    );
+    assert_eq!(answer.body, b"mode-flip-ok");
+    assert_eq!(journal.counts(), (1, 1), "the query dispatched nothing");
+}
+
 /// fed-wire §8.8 list admission: a list debits one rate token per id, and a
 /// list the bucket cannot cover is answered with ONE
 /// `effect_status_list_result` carrying `busy:true`, empty `items`, an empty

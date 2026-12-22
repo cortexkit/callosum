@@ -2581,6 +2581,7 @@ impl ConnectionManager {
             membership_token: self.link.admission.membership_token(),
             effect_status_limiter: Arc::new(Mutex::new(EffectStatusLimiter::new())),
             pending_list_ids: Arc::new(Mutex::new(HashSet::new())),
+            status_holds: Default::default(),
             startup_buffer_policy: StartupBufferPolicy::default(),
             subscriptions: session_subscription_relay(
                 &self.runtime.shared,
