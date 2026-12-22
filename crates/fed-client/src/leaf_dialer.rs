@@ -2,7 +2,7 @@
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex, PoisonError,
+    Arc, Mutex,
 };
 
 use async_trait::async_trait;
@@ -215,13 +215,9 @@ impl<S: ClientStore> ReconnectingSession<S> {
     }
 
     /// The running check, or a new one of `session`. `None` once the
-    /// coordinator has stopped.
+    /// coordinator has stopped, or if starting an earlier check panicked.
     fn join_check(&self, session: OriginSession) -> Option<watch::Receiver<Option<LinkCheck>>> {
-        let mut check = self
-            .link
-            .check
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut check = self.link.check.lock().ok()?;
         if let Some(running) = &*check {
             // The sender lives exactly as long as the check's task.
             if running.borrow().is_none() && running.has_changed().is_ok() {
