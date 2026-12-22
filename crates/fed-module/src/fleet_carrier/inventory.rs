@@ -25,6 +25,8 @@ use crate::store::SeenFleetContainer;
 
 /// How long an unanswered delivery waits before it is repeated.
 pub(super) const DELIVERY_RETRY: Duration = Duration::from_secs(600);
+/// How long after its delivery a replaced setting still has a status.
+const REPLACED_SETTING_KEPT_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 /// What checking one container found.
 struct Checked {
@@ -78,6 +80,9 @@ pub(super) struct Inventory {
     book: FleetKeyBook,
     /// Containers left the inventory since their store rows were last pruned.
     prune: bool,
+    /// A record is on its way to a guard or the daemon. Its row has to last
+    /// until the answer is stored, so nothing is pruned meanwhile.
+    delivering: bool,
 }
 
 impl Inventory {
@@ -90,6 +95,11 @@ impl Inventory {
             self.cut = cut;
         }
         current
+    }
+
+    /// Say whether a delivery is under way, before each pass.
+    pub(super) fn set_delivering(&mut self, delivering: bool) {
+        self.delivering = delivering;
     }
 
     /// Start from a fresh cut, keeping what was already checked in it.
@@ -238,7 +248,7 @@ impl FleetCarrier {
                 }
             }
         }
-        sweep.changed = self.record_checks(lease, inventory)?;
+        sweep.changed = self.record_checks(lease, inventory, now)?;
         let marks = self
             .store
             .fleet_marks(&lease.id)
@@ -380,7 +390,12 @@ impl FleetCarrier {
 
     /// Save outcomes the store doesn't hold yet, and drop the rows of
     /// containers that left the hub. Returns whether a status can have changed.
-    fn record_checks(&self, lease: &FleetLease, inventory: &mut Inventory) -> Result<bool, String> {
+    fn record_checks(
+        &self,
+        lease: &FleetLease,
+        inventory: &mut Inventory,
+        now: u64,
+    ) -> Result<bool, String> {
         let unrecorded = |slot: &&Slot| slot.checked.as_ref().map(|c| c.outcome) != slot.recorded;
         let mut dropped = 0;
         let mut rows = Vec::new();
@@ -414,7 +429,7 @@ impl FleetCarrier {
             slot.recorded = slot.checked.as_ref().map(|checked| checked.outcome);
         }
         self.dropped.fetch_add(dropped, Ordering::Relaxed);
-        if inventory.prune {
+        if inventory.prune && !inventory.delivering {
             let live: Vec<_> = inventory
                 .slots
                 .values()
@@ -422,7 +437,11 @@ impl FleetCarrier {
                 .map(|slot| slot.hash.as_str())
                 .collect();
             self.store
-                .fleet_prune(&lease.id, &live)
+                .fleet_prune(
+                    &lease.id,
+                    &live,
+                    now.saturating_sub(REPLACED_SETTING_KEPT_MS),
+                )
                 .map_err(|error| error.to_string())?;
             inventory.prune = false;
         }

@@ -294,10 +294,11 @@ impl FleetCarrier {
                     .map_err(delivery_error)?
             }
         };
+        let hashes: Vec<_> = batch.iter().map(|delivery| delivery.hash.clone()).collect();
         let answers = self
             .settings_answers(lease, batch, response)
             .map_err(DeliveryError::UnknownOutcome)?;
-        if answers.is_empty() {
+        if hashes.is_empty() {
             return Ok(());
         }
         let carrier = self.clone();
@@ -305,6 +306,10 @@ impl FleetCarrier {
         let changed = run_blocking("fleet settings answers", move || {
             carrier
                 .while_current(&lease, || {
+                    carrier
+                        .store
+                        .fleet_settings_delivered(&lease.id, &hashes, fed_core::time::now_ms())
+                        .map_err(|error| error.to_string())?;
                     let mut changed = false;
                     for entry in answers {
                         changed |= carrier

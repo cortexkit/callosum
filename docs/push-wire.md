@@ -3563,8 +3563,9 @@ wrapper.
 `callosum.fleet_record_status {records: [{id, digest}]}` accepts up to 64 records
 and returns a bare object with a `records` array (`{"records": []}` for an empty
 request). An unseen record is `{id, digest, known: false}`. So is a
-setting that a newer one has replaced, once this computer has published its answer
-to the replaced one.
+setting that a newer one has replaced, once 7 days have passed since it was
+delivered on this computer and the answer about it is published. A setting never
+delivered here becomes unknown as soon as it is replaced.
 A known record also has `kind`, `targets_complete` and `targets`. For a fleet-wide
 record without the authenticated member list, `targets_complete` is false;
 the list contains this machine and computers with verified results, not every

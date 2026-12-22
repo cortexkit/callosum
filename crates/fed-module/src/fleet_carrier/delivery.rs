@@ -314,6 +314,7 @@ impl FleetCarrier {
                     &inventory,
                     loaded.take(),
                     std::mem::take(&mut updates),
+                    settings.busy || lanes.values().any(|lane| lane.busy),
                 )
                 .await?;
             if sweep.changed {
@@ -400,6 +401,7 @@ impl FleetCarrier {
         (cut, inventory): &(u64, Arc<Mutex<Inventory>>),
         loaded: Option<Vec<BucketEntry>>,
         updates: Vec<BucketEntry>,
+        delivering: bool,
     ) -> Result<Sweep, String> {
         let carrier = self.clone();
         let lease = lease.clone();
@@ -418,6 +420,7 @@ impl FleetCarrier {
             for entry in updates {
                 inventory.apply(entry);
             }
+            inventory.set_delivering(delivering);
             carrier.sweep(&lease, &guards, &mut inventory, book)
         })
         .await

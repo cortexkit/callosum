@@ -146,14 +146,21 @@ impl FedStore {
 
     /// Delete the rows of containers the hub no longer holds, given every one
     /// it does hold. A container handed to a guard keeps its row until the
-    /// guard has answered and the answer is published. The answer about a
-    /// setting that was replaced goes too; a setting changes often and never
-    /// comes back. Answers about grants and revokes stay, with the revision
-    /// their next publication has to exceed, because a guard can publish those
-    /// records again.
-    pub(crate) fn fleet_prune(&self, fleet: &str, live: &[&str]) -> Result<(), StoreError> {
+    /// guard has answered and the answer is published. Settings change often
+    /// and never come back, so a replaced one goes with its answer, unless it
+    /// was delivered after `settings_since_ms`: an app can still be showing
+    /// it. Answers about grants and revokes stay, with the revision their next
+    /// publication has to exceed, because a guard can publish those records
+    /// again.
+    pub(crate) fn fleet_prune(
+        &self,
+        fleet: &str,
+        live: &[&str],
+        settings_since_ms: u64,
+    ) -> Result<(), StoreError> {
         let live = serde_json::to_string(live).expect("hashes serialize");
         self.store.with_conn(|conn| {
+            let since = sql_integer(settings_since_ms)?;
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             tx.execute(
                 "DELETE FROM fleet_answers AS a WHERE fleet_id = ?1
@@ -162,10 +169,10 @@ impl FedStore {
                        AND s.bucket_key LIKE 'setting.%')
                    AND NOT EXISTS (SELECT 1 FROM fleet_containers_seen s WHERE s.fleet_id = ?1
                        AND s.record_id = a.record_id AND s.record_digest = a.record_digest
-                       AND s.container_hash IN (SELECT value FROM json_each(?2)))
+                       AND (s.delivered_at_ms > ?3 OR s.container_hash IN (SELECT value FROM json_each(?2))))
                    AND NOT EXISTS (SELECT 1 FROM fleet_outbox o WHERE o.fleet_id = ?1 AND o.kind = 'answer'
                        AND o.record_id = a.record_id AND o.record_digest = a.record_digest)",
-                [fleet, live.as_str()],
+                rusqlite::params![fleet, live, since],
             )?;
             tx.execute(
                 "DELETE FROM fleet_containers_seen AS s WHERE fleet_id = ?1
@@ -173,12 +180,34 @@ impl FedStore {
                    AND container_hash NOT IN (SELECT value FROM json_each(?2))
                    AND NOT EXISTS (SELECT 1 FROM fleet_outbox o WHERE o.fleet_id = ?1 AND o.kind = 'answer'
                        AND o.record_id = s.record_id AND o.record_digest = s.record_digest)
-                   AND (delivered_to IS NULL OR bucket_key LIKE 'setting.%'
-                       OR EXISTS (SELECT 1 FROM fleet_answers a WHERE a.fleet_id = ?1
-                           AND a.record_id = s.record_id AND a.record_digest = s.record_digest))",
-                [fleet, live.as_str()],
+                   AND CASE WHEN bucket_key LIKE 'setting.%'
+                       THEN delivered_at_ms IS NULL OR delivered_at_ms <= ?3
+                       ELSE delivered_to IS NULL OR EXISTS (SELECT 1 FROM fleet_answers a WHERE a.fleet_id = ?1
+                           AND a.record_id = s.record_id AND a.record_digest = s.record_digest) END",
+                rusqlite::params![fleet, live, since],
             )?;
             tx.commit()
+        })
+    }
+
+    /// Note when the daemon first took these settings. It gets the settings in
+    /// force again and again, whether it has answered or not, so nothing notes
+    /// which daemon process has them.
+    pub(crate) fn fleet_settings_delivered(
+        &self,
+        fleet: &str,
+        hashes: &[String],
+        now: u64,
+    ) -> Result<(), StoreError> {
+        let hashes = serde_json::to_string(hashes).expect("hashes serialize");
+        self.store.with_conn(|conn| {
+            conn.execute(
+                "UPDATE fleet_containers_seen SET delivered_at_ms = ?3
+                 WHERE fleet_id = ?1 AND delivered_at_ms IS NULL
+                   AND container_hash IN (SELECT value FROM json_each(?2))",
+                rusqlite::params![fleet, hashes, sql_integer(now)?],
+            )?;
+            Ok(())
         })
     }
 

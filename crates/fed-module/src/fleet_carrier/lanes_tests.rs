@@ -353,6 +353,7 @@ async fn fleet_carrier_rows_stay_bounded_as_settings_are_replaced_and_junk_arriv
     for n in 1..=100 {
         let (entry, lookup) = setting(&device, n, 1);
         lookups.push(lookup);
+        let hash = fingerprint(entry.bytes.as_ref().unwrap());
         inventory.apply(entry);
         // Junk under a new key each time, deleted again before the next.
         for (n, bytes) in [(n - 1, None), (n, Some(format!("junk {n}").into_bytes()))] {
@@ -375,6 +376,8 @@ async fn fleet_carrier_rows_stay_bounded_as_settings_are_replaced_and_junk_arriv
             .deliver_settings(&lease, sweep.settings)
             .await
             .unwrap();
+        // As if the daemon had taken it more than a week ago.
+        carrier.store.fleet_delivered(FLEET, &hash, "", 1).unwrap();
         // The answer about the 50th is still unpublished when it is replaced.
         if n != 50 {
             publish_all().await;
@@ -444,4 +447,67 @@ async fn fleet_carrier_rows_stay_bounded_as_settings_are_replaced_and_junk_arriv
         .is_some());
     assert!(carrier.set_fleet(Ok(Some("another-fleet".into()))));
     assert_eq!(carrier.store.fleet_row_counts().unwrap(), (0, 0));
+}
+
+/// An app can still be showing a change after a newer one replaced it, so its
+/// status must not vanish at once.
+#[tokio::test]
+async fn fleet_carrier_replaced_setting_has_a_status_for_a_week_after_its_delivery() {
+    use super::settings_tests::{fixture, setting, Daemon};
+    use subc_protocol::fleet_settings::FLEET_DELIVER_OP;
+
+    const MINUTE_MS: u64 = 60 * 1000;
+    const WEEK_MS: u64 = 7 * 24 * 60 * MINUTE_MS;
+    // How long ago the daemon took the setting, if it ever did.
+    for (delivered, known) in [
+        (Some(0), true),
+        (Some(WEEK_MS - MINUTE_MS), true),
+        (Some(WEEK_MS + MINUTE_MS), false),
+        (None, false),
+    ] {
+        let (fixture, device) = fixture(Arc::new(Daemon::new(&[FLEET_DELIVER_OP])));
+        let carrier = &fixture.carrier;
+        let lease = carrier.active().unwrap();
+        let signer = MemorySigner(SigningKey::from_bytes(&[40; 32]));
+        install_self_key(carrier, &signer.0);
+        let guards = fixture.guards.borrow().clone();
+        let book = carrier.book().unwrap();
+        let mut inventory = Inventory::default();
+        let (replaced, lookup) = setting(&device, 1, 1);
+        let hash = fingerprint(replaced.bytes.as_ref().unwrap());
+        inventory.load(&lease, vec![replaced]);
+        let sweep = carrier
+            .sweep(&lease, &guards, &mut inventory, book.clone())
+            .unwrap();
+        if let Some(age) = delivered {
+            carrier
+                .deliver_settings(&lease, sweep.settings)
+                .await
+                .unwrap();
+            for pending in carrier.store.fleet_publications(FLEET).unwrap() {
+                carrier
+                    .publish_one(&lease, fixture.bucket.as_ref(), &signer, &pending)
+                    .await
+                    .unwrap();
+            }
+            // Zero keeps the time the delivery noted by itself.
+            if age != 0 {
+                let at = fed_core::time::now_ms() - age;
+                carrier.store.fleet_delivered(FLEET, &hash, "", at).unwrap();
+            }
+        }
+        inventory.apply(setting(&device, 2, 1).0);
+        carrier
+            .sweep(&lease, &guards, &mut inventory, book.clone())
+            .unwrap();
+        let status = carrier
+            .status_row(&lease, &lookup, &book, &Results::default(), &guards)
+            .unwrap();
+        assert_eq!(status["known"], known, "delivered {delivered:?} ms ago");
+        if known {
+            assert_eq!(status["targets"][0]["state"], "applied");
+        }
+        let rows = if known { (2, 1) } else { (1, 0) };
+        assert_eq!(carrier.store.fleet_row_counts().unwrap(), rows);
+    }
 }

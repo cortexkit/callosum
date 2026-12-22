@@ -738,3 +738,27 @@ async fn fleet_carrier_settings_resume_after_a_reply_that_came_too_late() {
     .expect("both settings are delivered");
     task.abort();
 }
+
+/// The answer arrives after the setting has left the hub. Without its
+/// container's row, nothing would ever delete that answer.
+#[tokio::test(start_paused = true)]
+async fn fleet_carrier_setting_replaced_during_its_delivery_keeps_its_row() {
+    let daemon = Arc::new(Daemon::new(&[FLEET_DELIVER_OP]));
+    let (fixture, device) = fixture(daemon.clone());
+    write_setting(&fixture, setting(&device, 1, 1).0, None);
+    *daemon.slow.lock().unwrap() = Some(Duration::from_secs(2));
+    let carrier = fixture.carrier.clone();
+    let task = tokio::spawn(async move { carrier.drive_records().await });
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while daemon.late.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the first setting is on its way");
+    write_setting(&fixture, setting(&device, 2, 1).0, Some(1));
+    daemon.wait_calls(2).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(fixture.carrier.store.fleet_row_counts().unwrap(), (2, 2));
+    task.abort();
+}
