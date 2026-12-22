@@ -22,6 +22,8 @@ from scripts.release import assets
 
 REVISION = "0123456789abcdef0123456789abcdef01234567"
 VERSION = "0.1.0"
+NOTICES = "THIRD-PARTY-NOTICES.md"
+NOTICE_TEXT = b"# Callosum third-party notices\n"
 TARGETS = ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 WORKFLOW_PARSER = runpy.run_path(str(ROOT / "scripts/lib/workflow-gates.py"))["parse_workflow"]
 
@@ -39,6 +41,7 @@ class ReleaseAssetsTest(unittest.TestCase):
         self.root = Path(scratch.name)
         self.source = self.root / "source"
         self.source.mkdir()
+        (self.source / NOTICES).write_bytes(NOTICE_TEXT)
         self.built = self.root / "built"
         self.module_page = self.root / "docs/module/callosum.md"
         self.module_page.parent.mkdir(parents=True)
@@ -54,18 +57,22 @@ class ReleaseAssetsTest(unittest.TestCase):
     def verify(self, target):
         assets.verify_target(argparse.Namespace(directory=self.built, target=target, revision=REVISION, version=VERSION))
 
-    def build_fixture(self, version=VERSION, stamp=REVISION[:12]):
-        executable(self.source / "ck-callosum", f'''#!/bin/sh
+    def fixture_binary(self, version=VERSION, stamp=REVISION[:12]):
+        return executable(self.source / "ck-callosum", f'''#!/bin/sh
 [ "$1" = --version ] || exit 2
 printf '%s\\n' 'ck-callosum {version} ({stamp})'
 ''')
+
+    def build_fixture(self, version=VERSION, stamp=REVISION[:12]):
+        self.fixture_binary(version, stamp)
         executable(self.source / "ck-callosum-test-vault", "#!/bin/sh\nexit 9\n")
         return self.pack("linux-x64")
 
-    def test_package_contains_only_the_main_binary_and_checksums_its_zip(self):
+    def test_package_contains_only_the_main_binary_and_notices_and_checksums_its_zip(self):
         archive = self.build_fixture()
         with ZipFile(archive) as zipped:
-            self.assertEqual(zipped.namelist(), ["ck-callosum"])
+            self.assertCountEqual(zipped.namelist(), ["ck-callosum", NOTICES])
+            self.assertEqual(zipped.read(NOTICES), NOTICE_TEXT)
         self.assertFalse(archive.with_suffix(".zip.sha256").exists())
         self.verify("linux-x64")
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()
@@ -85,8 +92,27 @@ printf '%s\\n' 'ck-callosum {version} ({stamp})'
         archive = self.build_fixture()
         with ZipFile(archive, "a") as zipped:
             zipped.write(self.source / "ck-callosum-test-vault", "ck-callosum-test-vault")
-        with self.assertRaisesRegex(ValueError, "expected only a nonempty ck-callosum"):
+        with self.assertRaisesRegex(ValueError, f"expected exactly ck-callosum and {NOTICES}"):
             self.verify("linux-x64")
+        self.assertFalse(archive.with_suffix(".zip.sha256").exists())
+
+    def test_rejects_zip_without_notices(self):
+        self.built.mkdir()
+        archive = self.archive("linux-x64")
+        with ZipFile(archive, "w") as zipped:
+            zipped.write(self.fixture_binary(), "ck-callosum")
+        with self.assertRaisesRegex(ValueError, f"expected exactly ck-callosum and {NOTICES}"):
+            self.verify("linux-x64")
+        self.assertFalse(archive.with_suffix(".zip.sha256").exists())
+
+    def test_rejects_zip_without_executable(self):
+        self.built.mkdir()
+        archive = self.archive("linux-x64")
+        with ZipFile(archive, "w") as zipped:
+            zipped.writestr(NOTICES, NOTICE_TEXT)
+        with self.assertRaisesRegex(ValueError, f"expected exactly ck-callosum and {NOTICES}"):
+            self.verify("linux-x64")
+        self.assertFalse(archive.with_suffix(".zip.sha256").exists())
 
     def make_inventory(self):
         for target in TARGETS:
@@ -94,7 +120,7 @@ printf '%s\\n' 'ck-callosum {version} ({stamp})'
             executable(self.source / name, f"fixture for {target}\n")
             archive = self.pack(target)
             with ZipFile(archive) as zipped:
-                self.assertEqual(zipped.namelist(), [name])
+                self.assertCountEqual(zipped.namelist(), [name, NOTICES])
             digest = hashlib.sha256(archive.read_bytes()).hexdigest()
             archive.with_suffix(".zip.sha256").write_text(f"{digest}  {archive.name}\n")
 
@@ -207,6 +233,30 @@ printf '%s\\n' 'ck-callosum {version} ({stamp})'
         native_gate = next(step for step in verify["steps"] if " check-ci " in step.get("run", ""))
         self.assertNotIn("if", native_gate)
 
+    def test_release_generates_and_checks_notices_around_packaging(self):
+        steps = WORKFLOW_PARSER(str(ROOT / ".github/workflows/release.yml"))["jobs"]["build"]["steps"]
+        action = "cortexkit/commons/.github/actions/third-party-notices@"
+        generate, check = [i for i, step in enumerate(steps) if step.get("uses", "").startswith(action)]
+        macos = next(i for i, step in enumerate(steps) if "macos-sign-notarize.sh" in step.get("run", ""))
+        pack = next(i for i, step in enumerate(steps) if "assets.py pack" in step.get("run", ""))
+        verify = next(i for i, step in enumerate(steps) if "assets.py verify-target" in step.get("run", ""))
+        self.assertLess(generate, min(macos, pack))
+        self.assertLess(max(macos, pack), check)
+        self.assertLess(check, verify)
+        self.assertRegex(steps[generate]["uses"], rf"^{action}[a-f0-9]{{40}}$")
+        self.assertEqual(steps[generate]["uses"], steps[check]["uses"])
+        for i in (generate, check):
+            self.assertNotIn("if", steps[i])
+            self.assertNotIn("continue-on-error", steps[i])
+            inputs = steps[i]["with"]
+            self.assertEqual(inputs["manifest-paths"], "crates/fed-module/Cargo.toml")
+            self.assertEqual(inputs["target"], "${{ matrix.rust_target }}")
+            self.assertEqual(inputs["no-default-features"], "true")
+            self.assertEqual(inputs["program-name"], "Callosum")
+            self.assertNotIn("features", inputs)
+        self.assertEqual(steps[check]["with"]["mode"], "check")
+        self.assertEqual(steps[check]["with"]["archive"], "target/release-assets/ck-callosum-${{ matrix.target }}.zip")
+
 
 class ReleaseScriptsTest(unittest.TestCase):
     def setUp(self):
@@ -222,6 +272,7 @@ class ReleaseScriptsTest(unittest.TestCase):
         self.bin.mkdir()
         self.target = self.root / "target/release"
         self.target.mkdir(parents=True)
+        (self.target / NOTICES).write_bytes(NOTICE_TEXT)
         self.image = self.target / "ck-callosum"
         self.env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", PYTHON=sys.executable,
                         RELEASE_REVISION=REVISION, RELEASE_VERSION=VERSION, RELEASE_TAG=f"v{VERSION}",
@@ -374,6 +425,7 @@ printf '{"status":"%s"}\\n' "${MOCK_NOTARY_STATUS:-Accepted}"
         self.assertEqual(passed.returncode, 0, passed.stderr)
         with ZipFile(self.root / "accepted/ck-callosum-darwin-arm64.zip") as zipped:
             self.assertIn(b"# signed\n", zipped.read("ck-callosum"))
+            self.assertEqual(zipped.read(NOTICES), NOTICE_TEXT)
         rejected = subprocess.run(
             [sys.executable, str(self.scripts / "release/assets.py"), "verify-target", "accepted", "darwin-arm64",
              VERSION, REVISION], cwd=self.root, env=dict(self.env, MOCK_IDENTIFIER="other"),

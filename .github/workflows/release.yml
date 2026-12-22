@@ -171,6 +171,15 @@ jobs:
         if: runner.os == 'Windows'
         run: python scripts/check-windows-imports.py target/release/ck-callosum.exe
 
+      - name: Generate third-party notices
+        uses: cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        with:
+          manifest-paths: crates/fed-module/Cargo.toml
+          target: ${{ matrix.rust_target }}
+          no-default-features: 'true'
+          program-name: Callosum
+          output: ${{ runner.os == 'Linux' && format('target/{0}/release/THIRD-PARTY-NOTICES.md', matrix.rust_target) || 'target/release/THIRD-PARTY-NOTICES.md' }}
+
       - name: Import Developer ID certificate
         if: runner.os == 'macOS'
         env:
@@ -223,6 +232,16 @@ jobs:
             release_dir="target/$RUST_TARGET/release"
           fi
           python scripts/release/assets.py pack "$release_dir" target/release-assets "$RELEASE_TARGET"
+
+      - name: Check third-party notices in the release ZIP
+        uses: cortexkit/commons/.github/actions/third-party-notices@1ea438a063c3b98a566cbf6f8e8b99b2ae873d2e
+        with:
+          mode: check
+          manifest-paths: crates/fed-module/Cargo.toml
+          target: ${{ matrix.rust_target }}
+          no-default-features: 'true'
+          program-name: Callosum
+          archive: target/release-assets/ck-callosum-${{ matrix.target }}.zip
 
       - name: Verify the packaged binary and checksum the final ZIP
         run: python scripts/release/assets.py verify-target target/release-assets "$RELEASE_TARGET" "$RELEASE_VERSION" "$RELEASE_REVISION"

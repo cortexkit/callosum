@@ -23,8 +23,17 @@ look up its ticket online.
 
 Windows builds link the C runtime statically, and the release rejects Visual C++ runtime DLL imports.
 
-Each ZIP contains one executable and has a SHA-256 sidecar. The generated
-`release-manifest.json` records the full commit and minimum core version for
-the installer. All five archives must be present and verified. The workflow
-publishes the draft only after downloading and comparing every
-uploaded asset and rechecking that the tag still points at the built commit.
+Each ZIP contains exactly two files at its root: the executable and
+`THIRD-PARTY-NOTICES.md`. The release workflow generates the notices for each
+target from the production Cargo dependencies and the Rust standard library.
+Use `licenses/components.json` and its accompanying license texts for
+shipped components that do not come from Cargo dependencies or the toolchain.
+The workflow checks the notices in the finished ZIP against a fresh copy
+before checksumming it.
+Only the executable is signed on macOS; Apple notarizes the complete ZIP.
+
+Each ZIP has a separate SHA-256 checksum file. `release-manifest.json` records
+the full commit and minimum core daemon version for the installer. All five
+archives must be present and verified. The workflow publishes the draft only
+after downloading and comparing every uploaded asset and rechecking that the
+tag still points at the built commit.
