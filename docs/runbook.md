@@ -159,20 +159,22 @@ here until a sharing switch is on (see "Enable a sharing switch").
 ### Pair a phone with a QR code
 
 ```sh
-ck callosum pair --qr --class <phone|sim|app> --expose-profile <group>
+ck callosum pair --qr --class <phone|sim|app> [--group <group>]
 ```
 
 The command needs a terminal. It prints a QR code that expires after five
 minutes. Scan it on the device, or copy the `ckpair:` text and use **Paste** on
 the device (including on a simulator without a camera). When the device
 connects, type the four words it shows and approve the pairing with the daemon.
-A blank answer declines. `--expose-profile` names an existing permission group.
+A blank answer declines. Without a group, a phone or app can use the operations
+that modules declare for it, and a simulator can use none. `--group` names an
+existing permission group, which adds to them.
 QR pairing needs an enrolled account and a LAN IPv4 listener that the device
 can reach.
 
 `ck callosum pair --qr --attest <fingerprint>` takes the full fingerprint of an
 already paired, verified phone and cannot be combined with `--class` or
-`--expose-profile`. It records that the phone runs a verified release build:
+`--group`. It records that the phone runs a verified release build:
 after the scan or paste, enter the four words and approve `Record a verified
 release build for ...?` through the daemon. Nothing else about the phone changes.
 
@@ -292,13 +294,16 @@ class is stamped `fed-unknown:`.
 
 ### Seed a calling-only app profile
 
-If you don't already maintain an `app` group, run `ck callosum expose add
---profile app --module occipital --operation <operation>` for each operation
-in the example. The first command creates the group. Pair with
-`--class app --expose-profile app`; the class comes from pairing, not from the
-group's name. The app dials the paired computer and serves no providers.
-Everything not listed is denied. An `app` peer's group must not contain any
-vault operation. Do not copy a phone's group.
+A paired desktop app needs no group: it can use every operation that modules
+declare for apps. A group is only for operations that no module declares. The
+first `ck callosum expose add --profile app --module <module> --operation
+<operation>` creates it; pair with `--class app --group app` then. The class
+comes from pairing, not from the group's name. The app dials the paired computer
+and serves no providers. Everything neither declared nor listed is denied. An
+`app` peer's group must not contain any vault operation. Do not copy a phone's
+group.
+
+This example lists what an app uses for chats:
 
 ```json
 {
@@ -1013,8 +1018,8 @@ and the peer receives `fed_suspended`.
 1. Unpair the old device. If its machine ID is still bound to an old roster
    row, retire that row before pairing the new computer.
 2. Pair the new device: use `ck callosum pair --computer <name or fingerprint>`
-   for another computer, or `ck callosum pair --qr --class phone --expose-profile <group>`
-   for a phone. Compare what both devices show and approve the pairing through
+   for another computer, or `ck callosum pair --qr --class phone`
+   for a phone, with `--group <group>` if it had a permission group. Compare what both devices show and approve the pairing through
    the daemon.
 
 No restart is required. The roster poller re-reads durable rows every 15

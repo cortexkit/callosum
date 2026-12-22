@@ -142,7 +142,7 @@ Commands:
   adopt         Save this computer's half of a registered join.
   status        Check the join and collect its credential once approved.
   cancel        Stop the join and discard its staged key."),
-        ("pair", _) => ("pair", " --qr --class <phone|sim|app> --expose-profile <group>
+        ("pair", _) => ("pair", " --qr --class <phone|sim|app> [--group <group>]
        ck callosum pair --qr --attest <fingerprint>
        ck callosum pair --computer <name-or-fingerprint>
 
@@ -150,7 +150,8 @@ Approve QR pairing through the local daemon after entering the four words.
 
   --qr                        Start a QR pairing or verification session.
   --class <phone|sim|app>      Choose a phone, simulator, or app.
-  --expose-profile <group>     Choose which tools and operations the device can access.
+  --group <group>              Also allow what this permission group lists. Without it,
+                               the device can use what modules offer to such devices.
   --attest <fingerprint>       Verify the release build on an already paired phone.
   --computer <name-or-fingerprint>  Pair with another computer by name or fingerprint."),
         ("share", _) => ("share", " <fingerprint> <module>/<share> on|off

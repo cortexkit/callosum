@@ -96,7 +96,7 @@ run `ck callosum withdraw`.
 On the computer, run:
 
 ```sh
-ck callosum pair --qr --class phone --expose-profile <group>
+ck callosum pair --qr --class phone
 ```
 
 1. The command prints a QR code. It expires after five minutes.
@@ -105,8 +105,10 @@ ck callosum pair --qr --class phone --expose-profile <group>
    pairing when your computer asks you to confirm. A blank answer declines.
 4. On the phone, answer **Yes, it accepted them**.
 
-`--expose-profile` names the permission group the phone gets. Use `--class app`
-for the desktop app or `--class sim` for a simulator. QR pairing needs an
+The phone can then use the actions that modules offer to phones. To allow more,
+add `--group <group>` with the name of a permission group. Use `--class app` for
+the desktop app, or `--class sim` for a simulator, which gets only what its group
+allows. QR pairing needs an
 enrolled computer that the device can reach on your local network. If the
 device has no camera, copy and paste the printed `ckpair:` text instead.
 
@@ -620,7 +622,7 @@ You can also run each command as `ck-callosum <command>`, for example when
 - `ck callosum withdraw`: withdraws this computer's pending enrollment.
 - `ck callosum login (--token <token> | --token-file <token path>) --account-key-id <id> --account-key-pubkey <hex>`:
   repairs or imports a device token that your account already issued.
-- `ck callosum pair --qr --class <phone|sim|app> --expose-profile <group>`:
+- `ck callosum pair --qr --class <phone|sim|app> [--group <group>]`:
   pairs a phone, simulator or desktop app by scanning or pasting the QR text,
   entering four words, and approving the pairing through the daemon.
 - `ck callosum pair --qr --attest <fingerprint>`: records that an already
