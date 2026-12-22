@@ -9,15 +9,16 @@
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
 
     use super::super::TestDir as TempDir;
     use crate::roster::{LocalTrust, OrgMembership, Provenance, RosterEntry};
+    use crate::runtime::FLEET_RECORD_KIND;
     use crate::store::{
-        rdv_cli_begin_pairing_ceremony_for_machine, rdv_cli_confirm_pairing_ceremony_for_machine,
-        FedStore, KeyOutcome, MachineIdConflict, RdvPairingConfirmationOutcome,
-        SessionFactsOutcome, SessionFactsSkip,
+        rdv_cli_begin_pairing_ceremony_for_machine, rdv_cli_confirm_pairing_ceremony_for_device,
+        rdv_cli_confirm_pairing_ceremony_for_machine, FedStore, KeyOutcome, MachineIdConflict,
+        RdvPairingConfirmationOutcome, SessionFactsOutcome, SessionFactsSkip,
     };
     use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
     use fed_core::frame::{HelloAnnouncement, KeyRecord, VersionedKey};
@@ -671,5 +672,184 @@ mod tests {
             assert!(!read.row_verified, "{provenance:?}");
             assert_eq!(read.key_record, None, "{provenance:?} would be served");
         }
+    }
+
+    // ---------------------------------------------------------------------------
+    // Fleet-record keys outlive the pairing they were learned in
+    // ---------------------------------------------------------------------------
+
+    const OWN_MACHINE: &str = "fedcba9876543210fedcba9876543210";
+    const PEER_MACHINE: &str = "0123456789abcdef0123456789abcdef";
+
+    fn pair_computer(path: &Path, key: PublicKey, machine: Option<&str>) {
+        let machine = machine.map(|id| MachineId::parse(id).unwrap());
+        let expires = now_ms() + 600_000;
+        rdv_cli_begin_pairing_ceremony_for_machine(path, key, expires, machine.as_ref()).unwrap();
+        assert_eq!(
+            rdv_cli_confirm_pairing_ceremony_for_device(path, key, machine.as_ref(), "computer")
+                .unwrap(),
+            RdvPairingConfirmationOutcome::Granted
+        );
+    }
+
+    fn announce_fleet_key(store: &FedStore, peer: PublicKey, public: &str, version: u64, at: u64) {
+        let announced = announcing(Some(record(&[(FLEET_RECORD_KIND, public, version)])));
+        let counter = store.roster_ceremony_counter(peer).unwrap().unwrap();
+        store
+            .record_session_facts(peer, counter, &announced, at)
+            .unwrap();
+    }
+
+    fn fleet_key(byte: u8) -> String {
+        hex::encode([byte; 32])
+    }
+
+    fn seen(store: &FedStore) -> BTreeMap<String, BTreeSet<[u8; 32]>> {
+        store.fleet_record_keys_seen().unwrap()
+    }
+
+    fn seen_for_peer(keys: impl IntoIterator<Item = u8>) -> BTreeMap<String, BTreeSet<[u8; 32]>> {
+        let keys = keys.into_iter().map(|byte| [byte; 32]).collect();
+        BTreeMap::from([(PEER_MACHINE.to_string(), keys)])
+    }
+
+    #[test]
+    fn fleet_record_keys_survive_unpairing_and_pairing_the_machine_again() {
+        let temp = temp_dir("fleet-keys-kept");
+        let (store, path) = open_store(&temp.path);
+        let first = new_key();
+        pair_computer(&path, first, Some(PEER_MACHINE));
+        announce_fleet_key(&store, first, &fleet_key(1), 1, now_ms());
+        announce_fleet_key(&store, first, &fleet_key(2), 2, now_ms());
+        store.roster_delete(first).unwrap();
+        assert_eq!(seen(&store), seen_for_peer([1, 2]));
+
+        let second = new_key();
+        pair_computer(&path, second, Some(PEER_MACHINE));
+        announce_fleet_key(&store, second, &fleet_key(3), 1, now_ms());
+        pair_computer(&path, second, Some(PEER_MACHINE));
+        assert_eq!(seen(&store), seen_for_peer([1, 2, 3]));
+    }
+
+    #[test]
+    fn fleet_record_keys_are_not_kept_when_dropped_kept_back_or_malformed() {
+        let temp = temp_dir("fleet-keys-refused");
+        let (store, path) = open_store(&temp.path);
+        let peer = new_key();
+        pair_computer(&path, peer, Some(PEER_MACHINE));
+        announce_fleet_key(&store, peer, &fleet_key(5), 5, now_ms());
+        // An older version is kept back; the same version with another key is
+        // a conflict and drops both.
+        announce_fleet_key(&store, peer, &fleet_key(4), 4, now_ms());
+        announce_fleet_key(&store, peer, &fleet_key(6), 5, now_ms());
+        announce_fleet_key(&store, peer, "aabb", 7, now_ms());
+        assert_eq!(seen(&store), seen_for_peer([5]));
+
+        // A computer that contradicts the machine id bound at its pairing no
+        // longer speaks for that id.
+        let mut contradicting = announcing(Some(record(&[(FLEET_RECORD_KIND, &fleet_key(8), 8)])));
+        contradicting.machine_id = Some("1".repeat(32));
+        let counter = store.roster_ceremony_counter(peer).unwrap().unwrap();
+        store
+            .record_session_facts(peer, counter, &contradicting, now_ms())
+            .unwrap();
+        announce_fleet_key(&store, peer, &fleet_key(9), 9, now_ms());
+        assert_eq!(seen(&store), seen_for_peer([5]));
+    }
+
+    #[test]
+    fn fleet_record_keys_are_kept_for_other_paired_computers_only() {
+        let temp = temp_dir("fleet-keys-classes");
+        let (store, path) = open_store(&temp.path);
+        let set_class = |peer: PublicKey, class: &str| {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            let changed = conn.execute(
+                "UPDATE roster SET device_class = ?2 WHERE peer_pubkey_hex = ?1",
+                [peer.to_hex().as_str(), class],
+            );
+            assert_eq!(changed.unwrap(), 1);
+        };
+        for (class, machine) in [
+            ("phone", Some("1".repeat(32))),
+            ("app", Some("2".repeat(32))),
+            ("sim", Some("3".repeat(32))),
+            ("computer", None),
+        ] {
+            let peer = new_key();
+            // Not every class can pair with a machine id, so set the class after.
+            pair_computer(&path, peer, machine.as_deref());
+            set_class(peer, class);
+            announce_fleet_key(&store, peer, &fleet_key(1), 1, now_ms());
+        }
+        // An organization vouches for a computer that no person paired here, so
+        // no machine id was bound to it.
+        let org = new_key();
+        let mut entry = RosterEntry::local(LocalTrust::Verified, 0);
+        entry.provenance = Provenance::OrgGrant(OrgMembership::Member);
+        entry.org = Some("org-test".to_string());
+        entry.account = Some("account-test".to_string());
+        entry.membership_epoch = Some(1);
+        entry.grant_ref = Some("grant-test".to_string());
+        store.roster_commit(org, entry).unwrap();
+        set_class(org, "computer");
+        announce_fleet_key(&store, org, &fleet_key(1), 1, now_ms());
+        assert_eq!(
+            key_rows(&path, org).len(),
+            1,
+            "the key itself is accepted from an organization's computer"
+        );
+
+        // A row bound to this computer's own id, as after its id was copied.
+        let own = new_key();
+        pair_computer(&path, own, Some(OWN_MACHINE));
+        store
+            .record_machine_id(&MachineId::parse(OWN_MACHINE).unwrap())
+            .unwrap();
+        announce_fleet_key(&store, own, &fleet_key(1), 1, now_ms());
+        assert!(seen(&store).is_empty());
+    }
+
+    #[test]
+    fn fleet_record_keys_keep_the_newest_sixteen_of_each_computer() {
+        let temp = temp_dir("fleet-keys-cap");
+        let (store, path) = open_store(&temp.path);
+        let peer = new_key();
+        pair_computer(&path, peer, Some(PEER_MACHINE));
+        let other = new_key();
+        let other_machine = "1".repeat(32);
+        pair_computer(&path, other, Some(&other_machine));
+        announce_fleet_key(&store, other, &fleet_key(99), 1, 1);
+        // The clock runs backwards, and the order must hold all the same.
+        for version in 1..=20 {
+            let at = 1_000_000 - u64::from(version);
+            announce_fleet_key(&store, peer, &fleet_key(version), version.into(), at);
+        }
+        // Announced again, the oldest key is the newest once more.
+        announce_fleet_key(&store, peer, &fleet_key(5), 21, 1);
+        announce_fleet_key(&store, peer, &fleet_key(21), 22, 1);
+        let mut expected = seen_for_peer([5].into_iter().chain(7..=21));
+        expected.insert(other_machine, BTreeSet::from([[99; 32]]));
+        assert_eq!(seen(&store), expected);
+    }
+
+    #[test]
+    fn fleet_record_key_and_announcement_are_stored_together_or_not_at_all() {
+        let temp = temp_dir("fleet-keys-atomic");
+        let (store, path) = open_store(&temp.path);
+        let peer = new_key();
+        pair_computer(&path, peer, Some(PEER_MACHINE));
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_seen BEFORE INSERT ON fleet_record_keys_seen
+                 BEGIN SELECT RAISE(FAIL, 'test write failed'); END;",
+            )
+            .unwrap();
+        let announced = announcing(Some(record(&[(FLEET_RECORD_KIND, &fleet_key(1), 1)])));
+        let counter = store.roster_ceremony_counter(peer).unwrap().unwrap();
+        assert!(store
+            .record_session_facts(peer, counter, &announced, now_ms())
+            .is_err());
+        assert!(key_rows(&path, peer).is_empty());
     }
 }

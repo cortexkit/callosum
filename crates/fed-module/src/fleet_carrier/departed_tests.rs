@@ -1,0 +1,239 @@
+//! A removal stays on the hub for good, so it must still count after the
+//! computer that signed it has left, while nothing else it signs does.
+
+use cortexkit_fleet_records::{KeyBook, Refusal};
+use fed_core::identity::PublicKey;
+use records::Computers;
+
+use super::{
+    inventory::Inventory,
+    keybook::ComputerHistory,
+    membership_tests::{member, paired, reply},
+    status::verify_slot,
+    status_vectors_tests::{
+        configure_carrier, grant, pair_computer, revoke, stage_result, Members, PAIRED_PEER,
+        PAYLOAD,
+    },
+    *,
+};
+
+const GRANT_ID: &str = "00000000000000000000000000000001";
+
+fn signed_by_computer(record: &Record, key: &SigningKey) -> BucketEntry {
+    let signer = Signer::Computer {
+        box_id: OTHER.into(),
+    };
+    let signature = key.sign(&records::signing_input(record, &signer));
+    let payload = (record.kind() != Kind::Revoke).then_some(PAYLOAD);
+    BucketEntry {
+        key: records::bucket_key(record).unwrap(),
+        revision: 1,
+        bytes: Some(
+            records::encode_container(record, &signer, &signature.to_bytes(), payload).unwrap(),
+        ),
+    }
+}
+
+/// Run the carrier over a hub that already holds `entry`, and expect the guard
+/// to receive it and then to hear that it has caught up.
+async fn assert_delivered_and_caught_up(
+    fixture: &mut Fixture,
+    record: &Record,
+    entry: &BucketEntry,
+) {
+    let bytes = entry.bytes.clone().unwrap();
+    fixture
+        .bucket
+        .create_or_same(FLEET, Bucket::Records, &entry.key, bytes.clone())
+        .await
+        .unwrap();
+    let carrier = fixture.carrier.clone();
+    let lease = carrier.active().unwrap();
+    let stop = CancellationToken::new();
+    let task = tokio::spawn(carrier.clone().run(stop.clone()));
+    assert_eq!(
+        fixture.next_call("fleet.record_deliver").await["container_b64url"],
+        URL_SAFE_NO_PAD.encode(bytes)
+    );
+    let guard = fixture.guards.borrow()[ISSUER].clone();
+    carrier
+        .report(&lease, &guard, report(record, 1, State::Removed))
+        .await
+        .unwrap();
+    let caught_up = fixture.next_call("fleet.records_caught_up").await;
+    assert_eq!(caught_up["fleet_id"], lease.id);
+    stop.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn fleet_carrier_departed_computers_removal_is_delivered_and_its_result_refused() {
+    for unpaired in [true, false] {
+        let mut fixture = Fixture::new();
+        let members = Arc::new(Members::default());
+        let key = SigningKey::from_bytes(&[33; 32]);
+        let public = key.verifying_key().to_bytes();
+        let spki = configure_carrier(&mut fixture, OTHER, public, members.clone());
+        let record = revoke(2, Computers::Fleet, GRANT_ID);
+        let digest = fingerprint(&record.canonical_bytes().unwrap());
+        stage_result(&fixture, &key, &record, State::Removed, None);
+        let slot = records::result_key(Meta::from_record(&record).unwrap().id, OTHER).unwrap();
+        let result = fixture
+            .bucket
+            .get(FLEET, Bucket::Results, &slot)
+            .await
+            .unwrap()
+            .unwrap();
+        let carrier = fixture.carrier.clone();
+        let result_counts = || {
+            let book = carrier.book().unwrap();
+            let bytes = result.bytes.as_ref().unwrap();
+            verify_slot(&slot, bytes, &book, FLEET, ISSUER, &digest).is_some()
+        };
+        assert!(result_counts(), "a paired computer's result counts");
+
+        if unpaired {
+            let peer = PublicKey::try_from_bytes([PAIRED_PEER; 32]).unwrap();
+            carrier.store.roster_delete(peer).unwrap();
+        } else {
+            let removed = member(OTHER, None, &[public], true);
+            members.set(reply(Some(&spki), false, vec![removed]));
+            carrier.membership.refresh().await;
+        }
+        let book = carrier.book().unwrap();
+        assert!(book.results().computer(OTHER).is_empty());
+        assert_eq!(book.records().computer(OTHER), vec![public]);
+        assert_eq!(
+            book.wire()["computers"],
+            json!([{"box_id": OTHER, "public_keys_b64url": [URL_SAFE_NO_PAD.encode(public)]}]),
+            "a guard verifies the removal for itself"
+        );
+        assert!(!result_counts(), "unpaired: {unpaired}");
+
+        let entry = signed_by_computer(&record, &key);
+        assert_delivered_and_caught_up(&mut fixture, &record, &entry).await;
+    }
+}
+
+#[tokio::test]
+async fn fleet_carrier_departed_computers_removal_is_delivered_after_a_restart() {
+    let key = SigningKey::from_bytes(&[33; 32]);
+    let dir = {
+        let fixture = Fixture::new();
+        let store = &fixture.carrier.store;
+        let path = fixture._dir.join("store.db");
+        let public = key.verifying_key().to_bytes();
+        let peer = pair_computer(store, &path, OTHER, PAIRED_PEER, Some(public));
+        store.roster_delete(peer).unwrap();
+        fixture._dir
+    };
+    let mut fixture = Fixture::in_dir(dir, FLEET, SELF, ISSUER);
+    let record = revoke(2, Computers::Fleet, GRANT_ID);
+    let entry = signed_by_computer(&record, &key);
+    assert_delivered_and_caught_up(&mut fixture, &record, &entry).await;
+}
+
+#[test]
+fn fleet_carrier_held_removal_is_checked_again_only_when_a_departed_key_appears() {
+    let fixture = Fixture::new();
+    let carrier = &fixture.carrier;
+    let lease = carrier.active().unwrap();
+    let guards = fixture.guards.borrow().clone();
+    let key = SigningKey::from_bytes(&[33; 32]);
+    let entry = signed_by_computer(&revoke(2, Computers::Fleet, GRANT_ID), &key);
+    let mut inventory = Inventory::default();
+    inventory.load(&lease, vec![entry]);
+    let mut sweep = |book| {
+        let sweep = carrier.sweep(&lease, &guards, &mut inventory, book);
+        let checks = carrier.checks.load(std::sync::atomic::Ordering::SeqCst);
+        (sweep.unwrap(), checks)
+    };
+    let (held, checks) = sweep(FleetKeyBook::default());
+    assert!(held.deliveries.is_empty() && held.blocked.contains(ISSUER));
+    assert_eq!(checks, 1);
+
+    let mut book = FleetKeyBook::default();
+    let public = key.verifying_key().to_bytes();
+    book.add_departed(
+        SELF,
+        BTreeMap::from([(OTHER.into(), BTreeSet::from([public]))]),
+    );
+    let (known, checks) = sweep(book.clone());
+    assert_eq!((known.deliveries.len(), checks), (1, 2));
+    let (_, checks) = sweep(book);
+    assert_eq!(checks, 2, "an unchanged book checks nothing again");
+}
+
+#[test]
+fn departed_keys_never_verify_a_grant_or_a_setting() {
+    let key = SigningKey::from_bytes(&[33; 32]);
+    let mut book = FleetKeyBook::default();
+    let public = key.verifying_key().to_bytes();
+    book.add_departed(
+        SELF,
+        BTreeMap::from([(OTHER.into(), BTreeSet::from([public]))]),
+    );
+    let setting = Record::Setting(records::Setting {
+        id: format!("{:032x}", 3),
+        fleet_id: FLEET.into(),
+        issuer: ISSUER.into(),
+        subject: records::SettingSubject {
+            guard: ISSUER.into(),
+            key: "fixture-setting".into(),
+        },
+        value_digest: fingerprint(PAYLOAD),
+        supersedes: None,
+        generation: 1,
+        issued_at_ms: 1,
+    });
+    let decide = |record: &Record| {
+        let context = Context {
+            expected_kinds: PERMISSIONS,
+            fleet_id: FLEET,
+            machine_id: SELF,
+            now_ms: fed_core::time::now_ms(),
+            keys: &book.records(),
+            first_apply: false,
+        };
+        let entry = signed_by_computer(record, &key);
+        prefilter(entry.bytes.as_ref().unwrap(), context).0
+    };
+    for record in [grant(1, &[SELF], ISSUER), setting] {
+        assert_eq!(decide(&record), Decision::Drop(Refusal::SignerFormRefused));
+    }
+    let removal = revoke(2, Computers::Fleet, GRANT_ID);
+    assert_eq!(decide(&removal), Decision::Deliver(removal.clone()));
+}
+
+#[test]
+fn keybook_keeps_an_earlier_pairings_key_for_removals_only() {
+    let (old, new, own) = ([11; 32], [22; 32], [33; 32]);
+    let mut history = ComputerHistory::default();
+    let mut build = |peers| {
+        let mut book = history.build(SELF, peers, Some(own), None);
+        book.add_departed(
+            SELF,
+            BTreeMap::from([
+                (OTHER.into(), BTreeSet::from([old, new])),
+                (SELF.into(), BTreeSet::from([[44; 32]])),
+            ]),
+        );
+        book
+    };
+    // The same machine id, paired again with another device.
+    let book = build(vec![paired(OTHER, 6, Some((new, 1)))]);
+    assert_eq!(book.results().computer(OTHER), vec![new]);
+    assert_eq!(book.records().computer(OTHER), vec![old, new]);
+    assert_eq!(book.records().computer(SELF), vec![own]);
+    assert_eq!(
+        book.wire()["computers"],
+        json!([
+            {"box_id": SELF, "public_keys_b64url": [URL_SAFE_NO_PAD.encode(own)]},
+            {"box_id": OTHER, "public_keys_b64url":
+                [URL_SAFE_NO_PAD.encode(old), URL_SAFE_NO_PAD.encode(new)]},
+        ])
+    );
+    let book = build(vec![]);
+    assert!(book.results().computer(OTHER).is_empty());
+    assert_eq!(book.records().computer(OTHER), vec![old, new]);
+}

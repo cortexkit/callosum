@@ -19,6 +19,8 @@ use cortexkit_store_types::{StorageBackend, StorageDescriptor};
 use ed25519_dalek::{Signer as _, SigningKey};
 use tokio::sync::{broadcast, mpsc};
 
+#[path = "departed_tests.rs"]
+mod departed_tests;
 #[path = "lanes_tests.rs"]
 mod lanes_tests;
 #[path = "membership_tests.rs"]
@@ -152,7 +154,7 @@ fn fleet_carrier_prefilter_matches_published_vectors_without_first_apply() {
             now_ms: context["now_ms"]
                 .as_u64()
                 .unwrap_or(vectors["now_ms"].as_u64().unwrap()),
-            keys: &keys,
+            keys: &keys.records(),
             first_apply: true,
         };
         let (decision, _) = prefilter(case["container"].as_str().unwrap().as_bytes(), ctx);
@@ -192,7 +194,7 @@ fn fleet_carrier_prefilter_matches_published_vectors_without_first_apply() {
         machine_id: vectors["machine_id"].as_str().unwrap(),
         expected_kinds: PERMISSIONS,
         now_ms: 9_000_000,
-        keys: &keys,
+        keys: &keys.records(),
         first_apply: true,
     };
     assert!(matches!(
@@ -373,7 +375,11 @@ impl Fixture {
     }
 
     fn with_ids(fleet: &str, machine: &str, issuer: &str) -> Self {
-        let dir = TestDir::new("fleet-carrier");
+        Self::in_dir(TestDir::new("fleet-carrier"), fleet, machine, issuer)
+    }
+
+    /// Open the store in `dir`, as a restart does if one is already there.
+    fn in_dir(dir: TestDir, fleet: &str, machine: &str, issuer: &str) -> Self {
         let store = Arc::new(
             FedStore::open(&StorageDescriptor {
                 module_id: "callosum".into(),
@@ -765,7 +771,7 @@ async fn fleet_carrier_reports_deduplicate_within_a_spawn_and_reset_on_resync() 
                 fleet_id: FLEET,
                 machine_id: SELF,
                 now_ms: fed_core::time::now_ms(),
-                keys: &book,
+                keys: &book.records(),
                 first_apply: false
             }
         )

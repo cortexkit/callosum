@@ -117,6 +117,7 @@ const DEVICE_ACCESS_SCHEMA: u32 = 81;
 const PAIRED_DEVICE_SCHEMA: u32 = 82;
 const APPROVAL_KEY_REMOVALS_SCHEMA: u32 = 96;
 const FLEET_CARRIER_SCHEMA: u32 = 97;
+const FLEET_RECORD_KEYS_SEEN_SCHEMA: u32 = 102;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 
 const RDV_TOMBSTONE_SUMMARY_BACKFILL_MARKER: &str = "rdv_tombstone_summary_v21";
@@ -246,6 +247,14 @@ const TRUST_TABLES: &[TrustTableSpec] = &[
         name: "approval_key_removals",
         columns: &["fingerprint", "removed_ms", "public_key"],
         order_by: "fingerprint",
+    },
+    // The same for computers: a restored store must still verify the removals
+    // of computers that left before the backup, and nobody announces their
+    // keys again.
+    TrustTableSpec {
+        name: "fleet_record_keys_seen",
+        columns: &["machine_id", "public_key", "learned_ms"],
+        order_by: "machine_id, public_key",
     },
     // Switch approvals are local trust, not session state. Restoring them must
     // preserve snapshot approvals, all-declared vault approvals and explicit off.
@@ -2320,7 +2329,9 @@ mod send_log;
 use send_log::*;
 
 mod fleet_carrier;
-pub(crate) use fleet_carrier::{FleetPublication, FleetReportWrite, SeenFleetContainer};
+pub(crate) use fleet_carrier::{
+    FleetPublication, FleetRecordKeys, FleetReportWrite, SeenFleetContainer,
+};
 mod trust;
 #[cfg(test)]
 pub(crate) use trust::arm_pairing_before_commit_fault;

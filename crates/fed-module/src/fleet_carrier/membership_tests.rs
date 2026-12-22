@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use cortexkit_fleet_records::{result::ResultContext, KeyBook, Refusal};
+use cortexkit_fleet_records::{KeyBook, Refusal};
 use fed_core::{
     frame::{KeyRecord, VersionedKey},
     identity::PublicKey,
@@ -50,7 +50,7 @@ fn published_membership_replies_decode() {
     assert!(disabled.members.is_empty());
 }
 
-fn reply(hub: Option<&str>, stale: bool, rows: Vec<Value>) -> HubMembers {
+pub(super) fn reply(hub: Option<&str>, stale: bool, rows: Vec<Value>) -> HubMembers {
     HubMembers::decode(
         &serde_json::to_vec(&json!({"result": {
             "installed_hub_id": hub, "stale": stale, "members": rows,
@@ -60,7 +60,12 @@ fn reply(hub: Option<&str>, stale: bool, rows: Vec<Value>) -> HubMembers {
     .unwrap()
 }
 
-fn member(machine: &str, current: Option<[u8; 32]>, history: &[[u8; 32]], removed: bool) -> Value {
+pub(super) fn member(
+    machine: &str,
+    current: Option<[u8; 32]>,
+    history: &[[u8; 32]],
+    removed: bool,
+) -> Value {
     let mut row = json!({
         "machine_id": machine, "removed": removed, "writer_episode": 0, "on_roster": false,
         "key": { "history": history.iter().map(|key| json!({
@@ -74,7 +79,7 @@ fn member(machine: &str, current: Option<[u8; 32]>, history: &[[u8; 32]], remove
     row
 }
 
-fn paired(machine: &str, peer_key: u8, hello: Option<([u8; 32], u64)>) -> PeerKeys {
+pub(super) fn paired(machine: &str, peer_key: u8, hello: Option<([u8; 32], u64)>) -> PeerKeys {
     PeerKeys {
         public_key: PublicKey::try_from_bytes([peer_key; 32]).unwrap(),
         pairing_id: format!("pairing-{peer_key}"),
@@ -112,16 +117,19 @@ fn history_uses_public_key_match_and_keeps_hello_rotations() {
 
     let peer = |key, version| paired(OTHER, 5, Some((key, version)));
     let book = history.build(SELF, vec![peer(observed, 1)], None, Some(view.clone()));
-    assert_eq!(book.computer(OTHER), vec![observed]);
+    assert_eq!(book.results().computer(OTHER), vec![observed]);
 
     let book = history.build(SELF, vec![peer(new, 2)], None, Some(view.clone()));
-    assert_eq!(book.computer(OTHER), vec![old, new, observed]);
+    assert_eq!(book.results().computer(OTHER), vec![old, new, observed]);
 
     let book = history.build(SELF, vec![paired(OTHER, 5, None)], None, Some(view.clone()));
-    assert_eq!(book.computer(OTHER), vec![new, observed]);
+    assert_eq!(book.results().computer(OTHER), vec![new, observed]);
 
     let book = history.build(SELF, vec![peer([44; 32], 3)], None, Some(view));
-    assert_eq!(book.computer(OTHER), vec![new, observed, [44; 32]]);
+    assert_eq!(
+        book.results().computer(OTHER),
+        vec![new, observed, [44; 32]]
+    );
 }
 
 #[test]
@@ -190,7 +198,7 @@ fn rotated_computer_revoke_verifies_with_hub_history_and_is_held_after_removal()
                 fleet_id: FLEET,
                 machine_id: SELF,
                 now_ms: meta.issued_at_ms,
-                keys: book,
+                keys: &book.records(),
                 first_apply: false,
             },
         )
@@ -216,15 +224,10 @@ fn rotated_computer_revoke_verifies_with_hub_history_and_is_held_after_removal()
         super::status::verify_slot(
             &result_slot,
             &result_bytes,
-            &ResultContext {
-                fleet_id: FLEET,
-                machine_id: OTHER,
-                expected_guard: ISSUER,
-                now_ms: result.at_ms,
-                keys: book,
-                record_id: meta.id,
-                record_digest: &result.record_digest,
-            },
+            book,
+            FLEET,
+            ISSUER,
+            &result.record_digest,
         )
     };
     // This process starts after the rotation, so it has never seen the old hello.
@@ -248,7 +251,7 @@ fn rotated_computer_revoke_verifies_with_hub_history_and_is_held_after_removal()
         vec![member(OTHER, None, &[old_public, new_public], true)],
     );
     let book = history.build(SELF, peers(), None, Some(Arc::new(view)));
-    assert!(book.computer(OTHER).is_empty());
+    assert!(book.results().computer(OTHER).is_empty());
     assert_eq!(verify(&book), Decision::Hold(Refusal::SignerUnknown));
     assert!(verify_result(&book).is_none());
 }
@@ -281,7 +284,7 @@ fn fleet_status_shows_nonremoved_members_including_unpaired_and_marks_stale_inco
             None,
             view.map(Arc::new),
         );
-        assert!(book.computer(THIRD).is_empty());
+        assert!(book.results().computer(THIRD).is_empty());
         carrier
             .status_row(
                 &lease,

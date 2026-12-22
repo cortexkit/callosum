@@ -26,12 +26,20 @@ use crate::{
 use records::{Cancel, Computers, Grant, Revoke, Setting, SettingSubject};
 
 const KEYLESS: &str = "0000000000000000000000000000000d";
+/// The key byte of the paired computer that announces a fleet-record key.
+pub(super) const PAIRED_PEER: u8 = 2;
 const TIME: u64 = 1_700_000_000_000;
 const RESULT_TIME: u64 = TIME + 12;
 const HANG_GUARD: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
-struct Members(Mutex<Option<membership::HubMembers>>);
+pub(super) struct Members(Mutex<Option<membership::HubMembers>>);
+
+impl Members {
+    pub(super) fn set(&self, members: membership::HubMembers) {
+        *self.0.lock().unwrap() = Some(members);
+    }
+}
 
 #[async_trait::async_trait]
 impl membership::HubMembersSource for Members {
@@ -44,7 +52,45 @@ impl membership::HubMembersSource for Members {
     }
 }
 
-fn configure_carrier(
+/// Pair a computer the way a person does, and record the key it announces.
+pub(super) fn pair_computer(
+    store: &FedStore,
+    path: &std::path::Path,
+    id: &str,
+    byte: u8,
+    fleet_key: Option<[u8; 32]>,
+) -> PublicKey {
+    let peer = PublicKey::try_from_bytes([byte; 32]).unwrap();
+    let machine = MachineId::parse(id).unwrap();
+    rdv_cli_begin_pairing_ceremony_for_machine(path, peer, i64::MAX as u64, Some(&machine))
+        .unwrap();
+    assert_eq!(
+        rdv_cli_confirm_pairing_ceremony_for_device(path, peer, Some(&machine), "computer")
+            .unwrap(),
+        RdvPairingConfirmationOutcome::Granted
+    );
+    if let Some(key) = fleet_key {
+        let key_record = KeyRecord::new([(
+            FLEET_RECORD_KIND.into(),
+            VersionedKey::new(hex::encode(key), 1),
+        )])
+        .unwrap();
+        store
+            .record_session_facts(
+                peer,
+                store.roster_ceremony_counter(peer).unwrap().unwrap(),
+                &HelloAnnouncement {
+                    key_record: Some(key_record),
+                    ..Default::default()
+                },
+                TIME,
+            )
+            .unwrap();
+    }
+    peer
+}
+
+pub(super) fn configure_carrier(
     fixture: &mut Fixture,
     paired: &str,
     peer_key: [u8; 32],
@@ -56,37 +102,12 @@ fn configure_carrier(
     secret[0] = 1;
     let local = Arc::new(DeviceKeypair::from_secret_bytes(&secret).unwrap());
     store.record_public_key(local.public(), None).unwrap();
-    let peers = [(paired, 2), (KEYLESS, 3)].map(|(id, byte)| {
-        let peer = PublicKey::try_from_bytes([byte; 32]).unwrap();
-        let machine = MachineId::parse(id).unwrap();
-        rdv_cli_begin_pairing_ceremony_for_machine(&path, peer, i64::MAX as u64, Some(&machine))
-            .unwrap();
-        assert_eq!(
-            rdv_cli_confirm_pairing_ceremony_for_device(&path, peer, Some(&machine), "computer")
-                .unwrap(),
-            RdvPairingConfirmationOutcome::Granted
-        );
-        if id == paired {
-            let key_record = KeyRecord::new([(
-                FLEET_RECORD_KIND.into(),
-                VersionedKey::new(hex::encode(peer_key), 1),
-            )])
-            .unwrap();
-            store
-                .record_session_facts(
-                    peer,
-                    store.roster_ceremony_counter(peer).unwrap().unwrap(),
-                    &HelloAnnouncement {
-                        key_record: Some(key_record),
-                        ..Default::default()
-                    },
-                    TIME,
-                )
-                .unwrap();
-        }
-        json!({"name": id, "public_key_hex": peer.to_hex(),
+    let peers =
+        [(paired, PAIRED_PEER, Some(peer_key)), (KEYLESS, 3, None)].map(|(id, byte, key)| {
+            let peer = pair_computer(store, &path, id, byte, key);
+            json!({"name": id, "public_key_hex": peer.to_hex(),
             "bind_identity": {"project_root": ".", "session": "fleet-record-status"}})
-    });
+        });
     let profile = Profile::parse(
         &json!({"device_key_path": "unused", "peers": peers}).to_string(),
         local.public(),
@@ -127,7 +148,7 @@ fn request(method: &str, records: Vec<Value>) -> Value {
     json!({"method": method, "params": {"records": records}})
 }
 
-const PAYLOAD: &[u8] = br#"{"fixture":true}"#;
+pub(super) const PAYLOAD: &[u8] = br#"{"fixture":true}"#;
 
 pub(super) fn grant(id: u8, ids: &[&str], issuer: &str) -> Record {
     Record::Grant(Grant {
@@ -178,7 +199,7 @@ pub(super) fn stage_record(fixture: &Fixture, record: &Record, key: &p256::ecdsa
         .unwrap();
 }
 
-fn stage_result(
+pub(super) fn stage_result(
     fixture: &Fixture,
     key: &SigningKey,
     record: &Record,
@@ -945,7 +966,7 @@ async fn fleet_carrier_guard_report_publishes_to_the_result_slot_seen_by_a_secon
             record_id: id,
             record_digest: digest,
             now_ms: RESULT_TIME,
-            keys: &keys,
+            keys: &keys.results(),
         },
     )
     .unwrap();

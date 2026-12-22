@@ -77,19 +77,8 @@ impl Results {
         let Some(Record::Result(claim)) = decode_any(bytes) else {
             return;
         };
-        let Some((id, machine)) = slot.split_once('.') else {
-            return;
-        };
-        let context = ResultContext {
-            fleet_id: &lease.id,
-            machine_id: machine,
-            expected_guard: &claim.guard,
-            now_ms: fed_core::time::now_ms(),
-            keys,
-            record_id: id,
-            record_digest: &claim.record_digest,
-        };
-        let Some(signed) = verify_slot(slot, bytes, &context) else {
+        let digest = &claim.record_digest;
+        let Some(signed) = verify_slot(slot, bytes, keys, &lease.id, &claim.guard, digest) else {
             return;
         };
         let Some(canonical) = Record::Result(signed.clone()).canonical_bytes().ok() else {
@@ -132,35 +121,39 @@ impl Results {
                 id == &prefix.0 && digest == &prefix.1 && guard == &prefix.2
             })
             .filter_map(|((id, digest, guard, machine), (_, _, bytes))| {
-                let context = ResultContext {
-                    fleet_id: &lease.id,
-                    machine_id: machine,
-                    expected_guard: guard,
-                    now_ms: fed_core::time::now_ms(),
-                    keys,
-                    record_id: id,
-                    record_digest: digest,
-                };
                 let slot = records::result_key(id, machine).ok()?;
-                verify_slot(&slot, bytes, &context).map(|result| (machine.clone(), result))
+                verify_slot(&slot, bytes, keys, &lease.id, guard, digest)
+                    .map(|result| (machine.clone(), result))
             })
             .collect()
     }
 }
 
+/// Check a result about the record and from the computer that its slot names.
+/// It takes the whole key book and picks the current keys itself, so no caller
+/// can accept a result from a computer that has left.
 pub(super) fn verify_slot(
     slot: &str,
     bytes: &[u8],
-    context: &ResultContext<'_>,
+    book: &FleetKeyBook,
+    fleet: &str,
+    guard: &str,
+    digest: &str,
 ) -> Option<ResultRecord> {
-    if records::result_key(context.record_id, context.machine_id)
-        .ok()?
-        .as_str()
-        != slot
-    {
+    let (id, machine) = slot.split_once('.')?;
+    if records::result_key(id, machine).ok()?.as_str() != slot {
         return None;
     }
-    result::verify(bytes, context).ok()
+    let context = ResultContext {
+        fleet_id: fleet,
+        machine_id: machine,
+        expected_guard: guard,
+        now_ms: fed_core::time::now_ms(),
+        keys: &book.results(),
+        record_id: id,
+        record_digest: digest,
+    };
+    result::verify(bytes, &context).ok()
 }
 
 impl FleetCarrier {
@@ -290,7 +283,7 @@ impl FleetCarrier {
                 } else {
                     json!({"machine_id":machine,"state":"pending"})
                 }
-            } else if keys.computer(&machine).is_empty() {
+            } else if keys.results().computer(&machine).is_empty() {
                 let reason = if keys.paired_computers.contains(&machine) {
                     "key_unknown"
                 } else {

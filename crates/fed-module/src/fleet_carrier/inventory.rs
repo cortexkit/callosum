@@ -332,7 +332,7 @@ impl FleetCarrier {
                 fleet_id: &lease.id,
                 machine_id: &self.machine,
                 now_ms: now,
-                keys: book,
+                keys: &book.records(),
                 first_apply: false,
             },
         );

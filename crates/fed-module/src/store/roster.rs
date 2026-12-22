@@ -730,6 +730,27 @@ impl FedStore {
                     }
                 }
             }
+            let mut fleet_key_learned = false;
+            if let (Some(machine_id), Some(DeviceClass::Computer), false) =
+                (&bound_machine_id, entry.device_class, name_withheld)
+            {
+                // An unchanged key may have been stored before its row became
+                // a computer's, so it is recorded too if it is missing.
+                let announced_anew = match outcomes.get(crate::runtime::FLEET_RECORD_KIND) {
+                    Some(KeyOutcome::Stored | KeyOutcome::Replaced) => Some(true),
+                    Some(KeyOutcome::Unchanged) => Some(false),
+                    _ => None,
+                };
+                if let Some(announced_anew) = announced_anew {
+                    fleet_key_learned = super::fleet_carrier::record_fleet_key_seen(
+                        tx,
+                        machine_id,
+                        &next_keys[crate::runtime::FLEET_RECORD_KIND].public,
+                        now_ms,
+                        announced_anew,
+                    )?;
+                }
+            }
             let hub = if entry.device_class == Some(DeviceClass::Computer) {
                 super::hub::merge(tx, peer, announced.hub.as_ref())?
             } else {
@@ -742,7 +763,7 @@ impl FedStore {
                     hub_changed: hub.stored,
                     hub_announcement_changed: hub.announced,
                 },
-                facts_changed,
+                facts_changed || fleet_key_learned,
             ))
         })?;
         if facts_changed {

@@ -657,3 +657,55 @@ fn app_device_class_survives_trust_export_and_import() {
     std::fs::remove_dir_all(source).unwrap();
     std::fs::remove_dir_all(target).unwrap();
 }
+
+#[test]
+fn fleet_record_keys_seen_migration_copies_paired_computers_valid_keys() {
+    let dir = temp_dir("fleet-record-keys-seen");
+    let legacy = store_at_schema(&dir, FLEET_RECORD_KEYS_SEEN_SCHEMA - 1);
+    let own = "f".repeat(32);
+    let machine = |digit: u8| format!("{digit:032x}");
+    let good = "ab".repeat(32);
+    legacy
+        .with_conn(|conn| {
+            conn.execute("UPDATE fed_identity SET machine_id = ?1", [&own])?;
+            for (machine, class, provenance, kind, key, withheld) in [
+                // Written in upper case, which older versions stored as it came.
+                (Some(machine(1)), "computer", "local_verified", "fleet_record_ed25519", good.to_uppercase(), 0),
+                (Some(machine(2)), "computer", "local_revoked", "fleet_record_ed25519", good.clone(), 0),
+                (Some(machine(3)), "computer", "local_verified", "fleet_record_ed25519", "abcd".into(), 0),
+                (Some(machine(4)), "computer", "local_verified", "fleet_record_ed25519", "zz".repeat(32), 0),
+                (Some(machine(5)), "computer", "local_verified", "seal_x25519", good.clone(), 0),
+                (Some(machine(6)), "phone", "local_verified", "fleet_record_ed25519", good.clone(), 0),
+                (Some(machine(7)), "computer", "local_verified", "fleet_record_ed25519", good.clone(), 1),
+                (None, "computer", "org_member", "fleet_record_ed25519", good.clone(), 0),
+                (Some(own.clone()), "computer", "local_verified", "fleet_record_ed25519", good.clone(), 0),
+            ] {
+                let peer = DeviceKeypair::generate().unwrap().public().to_hex();
+                conn.execute(
+                    "INSERT INTO roster (peer_pubkey_hex, provenance, roster_version, device_epoch, device_class, peer_machine_id)
+                     VALUES (?1, ?2, 1, '0', ?3, ?4)",
+                    rusqlite::params![peer, provenance, class, machine],
+                )?;
+                conn.execute("INSERT INTO peer_facts VALUES (?1, ?2, 7)", rusqlite::params![peer, withheld])?;
+                conn.execute("INSERT INTO peer_keys VALUES (?1, ?2, ?3, 1, 7)", rusqlite::params![peer, kind, key])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(legacy);
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    let keys = std::collections::BTreeSet::from([[0xab; 32]]);
+    assert_eq!(
+        store.fleet_record_keys_seen().unwrap(),
+        BTreeMap::from([(machine(1), keys.clone()), (machine(2), keys)])
+    );
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+
+    let dir = temp_dir("fleet-record-keys-seen-empty");
+    drop(store_at_schema(&dir, FLEET_RECORD_KEYS_SEEN_SCHEMA - 1));
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    assert!(store.fleet_record_keys_seen().unwrap().is_empty());
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -1439,3 +1439,42 @@ fn an_import_without_account_enrollment_still_marks_every_device() {
         std::fs::remove_dir_all(path).unwrap();
     }
 }
+
+#[test]
+fn trust_export_and_import_keep_departed_computers_fleet_record_keys() {
+    let source = temp_dir("fleet-record-keys-export");
+    let (machine, key) = ("1".repeat(32), "ab".repeat(32));
+    let store = FedStore::open(&descriptor(&source)).unwrap();
+    store
+        .store
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO fleet_record_keys_seen VALUES (?1, ?2, 7)",
+                [&machine, &key],
+            )
+        })
+        .unwrap();
+    let seen = store.fleet_record_keys_seen().unwrap();
+    assert_eq!(seen[&machine], BTreeSet::from([[0xab; 32]]));
+    drop(store);
+    let artifact = export_trust_document(&source.join("store.db")).unwrap();
+    let target = temp_dir("fleet-record-keys-import");
+    import_trust_document(&artifact.bytes, &target, None).unwrap();
+    let restored = FedStore::open(&descriptor(&target)).unwrap();
+    assert_eq!(restored.fleet_record_keys_seen().unwrap(), seen);
+    drop(restored);
+
+    // A backup from before the table existed.
+    let mut document: TrustDocument = serde_json::from_slice(&artifact.bytes).unwrap();
+    document.schema_version = FLEET_RECORD_KEYS_SEEN_SCHEMA - 1;
+    document.tables.remove("fleet_record_keys_seen");
+    document.digest = trust_digest(&document).unwrap();
+    let old_target = temp_dir("fleet-record-keys-import-old");
+    import_trust_document(&serde_json::to_vec(&document).unwrap(), &old_target, None).unwrap();
+    let restored = FedStore::open(&descriptor(&old_target)).unwrap();
+    assert!(restored.fleet_record_keys_seen().unwrap().is_empty());
+    drop(restored);
+    for dir in [source, target, old_target] {
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
