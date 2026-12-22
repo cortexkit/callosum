@@ -3160,8 +3160,13 @@ impl ConsumerDispatchShared {
         pin: RouteTargetPin,
         body: Vec<u8>,
         deadline: Duration,
-    ) -> Result<Vec<u8>, String> {
-        let consumer = self.consumer().ok_or(CONSUMER_NOT_CONNECTED)?;
+    ) -> Result<Vec<u8>, CallError> {
+        let consumer = self.consumer().ok_or_else(|| {
+            CallError::NotSent(Box::new(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                CONSUMER_NOT_CONNECTED,
+            )))
+        })?;
         consumer
             .call_with_target_pin(
                 RouteTarget::ManagementSurface {
@@ -3180,10 +3185,7 @@ impl ConsumerDispatchShared {
             )
             .await
             .inspect(|_| self.observe_target_pin_accepted())
-            .map_err(|error| {
-                self.observe_target_pin_refusal(&error);
-                error.to_string()
-            })
+            .inspect_err(|error| self.observe_target_pin_refusal(error))
     }
 
     #[allow(clippy::too_many_arguments)]

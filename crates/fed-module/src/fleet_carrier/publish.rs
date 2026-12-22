@@ -15,8 +15,8 @@ use tokio::time::Instant;
 use super::{
     protocol::{decode_any, decode_record, Meta},
     status::verify_slot,
-    Bucket, BucketEntry, BucketWriteError, FleetBucket, FleetCarrier, FleetLease, FleetSignature,
-    FleetSigner, Guards, SignError, CALL_TIMEOUT,
+    Bucket, BucketWriteError, FleetBucket, FleetCarrier, FleetLease, FleetSignature, FleetSigner,
+    Guard, SignError, CALL_TIMEOUT,
 };
 use crate::{
     blocking::run_blocking,
@@ -408,24 +408,26 @@ impl FleetCarrier {
         Ok(signed)
     }
 
+    /// Put back grants and revokes the hub lost and a guard here still holds:
+    /// hourly, when a key is deleted, and after every new cut or guard change.
     pub(super) async fn drive_republish(self: &Arc<Self>) {
         let Some(bucket) = &self.bucket else { return };
         if self.signer.is_none() {
             return;
         }
-        let mut requested = self.cut_requested.subscribe();
         let mut guards = self.guards.clone();
         loop {
-            requested.borrow_and_update();
             let registrations = guards.borrow_and_update().clone();
             let outcome = if let Some(lease) = self.active() {
-                let work = self.republish_held(&lease, bucket.as_ref(), &registrations, None);
+                let passes = registrations
+                    .values()
+                    .map(|guard| self.republish_held(&lease, bucket.as_ref(), guard));
                 tokio::select! {
                     biased;
                     () = lease.cancelled.cancelled() => continue,
-                    _ = requested.changed() => continue,
-                    _ = guards.changed() => continue,
-                    result = work => result,
+                    passes = futures_util::future::join_all(passes) => {
+                        passes.into_iter().collect::<Result<(), String>>()
+                    }
                 }
             } else {
                 Ok(())
@@ -438,113 +440,87 @@ impl FleetCarrier {
                 }
             };
             tokio::select! {
-                _ = requested.changed() => {},
+                () = self.republish.notified() => {},
                 _ = guards.changed() => {},
                 () = tokio::time::sleep(delay) => {},
             }
         }
     }
 
-    pub(super) async fn republish_deleted(
-        &self,
-        lease: &FleetLease,
-        guards: &Guards,
-        entry: &BucketEntry,
-    ) -> Result<(), String> {
-        if entry.bytes.is_none()
-            && (entry.key.starts_with("grant.") || entry.key.starts_with("revoke."))
-        {
-            let bucket = self.bucket.as_ref().ok_or("hub unavailable")?;
-            self.republish_held(lease, bucket.as_ref(), guards, Some(&entry.key))
-                .await?;
-        }
-        Ok(())
+    /// Whether the hub lacks a key, or `None` while no watch can tell.
+    fn hub_lacks(&self, key: &str) -> Option<bool> {
+        let keys = self.hub_keys.lock().unwrap_or_else(|p| p.into_inner());
+        keys.as_ref().map(|keys| !keys.contains(key))
     }
 
     async fn republish_held(
         &self,
         lease: &FleetLease,
         bucket: &dyn FleetBucket,
-        guards: &Guards,
-        only: Option<&str>,
+        guard: &Guard,
     ) -> Result<(), String> {
-        // Avoid repeatedly querying the local guards while their bucket is unavailable.
-        bucket
-            .get(&lease.id, Bucket::Records, only.unwrap_or("revoke"))
-            .await?;
-        for guard in guards.values().filter(|guard| {
-            guard.ready
-                && guard
-                    .kinds
-                    .iter()
-                    .any(|kind| matches!(kind, Kind::Grant | Kind::Revoke))
-        }) {
-            let mut cursors = BTreeSet::new();
-            let mut params = json!({});
-            loop {
-                if lease.cancelled.is_cancelled() {
-                    return Err("fleet changed".into());
-                }
-                let reply = match self.caller.call(guard, "fleet.records_held", params).await {
-                    Ok(reply) => reply,
-                    Err(error) => {
-                        tracing::debug!(target: "runtime", guard = %guard.module, %error, "could not read held fleet records");
-                        break;
-                    }
-                };
-                for entry in reply["containers_b64url"].as_array().into_iter().flatten() {
-                    let Some(encoded) = entry.as_str().filter(|value| value.len() <= 139_720)
-                    else {
-                        continue;
-                    };
-                    let Ok(bytes) = URL_SAFE_NO_PAD.decode(encoded) else {
-                        continue;
-                    };
-                    let Some(record) = decode_record(&bytes) else {
-                        continue;
-                    };
-                    let Some(meta) = Meta::from_record(&record) else {
-                        continue;
-                    };
-                    if !matches!(record.kind(), Kind::Grant | Kind::Revoke)
-                        || meta.fleet != lease.id
-                        || meta.issuer != guard.module
-                        || !guard.kinds.contains(&record.kind())
-                    {
-                        continue;
-                    }
-                    let Ok(key) = records::bucket_key(&record) else {
-                        continue;
-                    };
-                    if only.is_some_and(|only| only != key) {
-                        continue;
-                    }
-                    if bucket
-                        .get(&lease.id, Bucket::Records, &key)
-                        .await?
-                        .and_then(|entry| entry.bytes)
-                        .is_none()
-                    {
-                        match bucket
-                            .create_or_same(&lease.id, Bucket::Records, &key, bytes)
-                            .await
-                        {
-                            Ok(())
-                            | Err(BucketWriteError::Race | BucketWriteError::DifferentBytes) => {}
-                            Err(error) => return Err(error.to_string()),
-                        }
-                    }
-                }
-                let Some(cursor) = reply["next_cursor"].as_str() else {
-                    break;
-                };
-                if !cursors.insert(cursor.to_owned()) {
-                    break;
-                }
-                params = json!({"cursor":cursor});
-            }
+        let holds_permissions = guard
+            .kinds
+            .iter()
+            .any(|kind| matches!(kind, Kind::Grant | Kind::Revoke));
+        // The next cut asks again.
+        if !guard.ready || !holds_permissions || self.hub_lacks("").is_none() {
+            return Ok(());
         }
-        Ok(())
+        let mut cursors = BTreeSet::new();
+        let mut params = json!({});
+        loop {
+            let reply = match self.caller.call(guard, "fleet.records_held", params).await {
+                Ok(reply) => reply,
+                Err(error) => {
+                    tracing::debug!(target: "runtime", guard = %guard.module, %error, "could not read held fleet records");
+                    return Ok(());
+                }
+            };
+            for entry in reply["containers_b64url"].as_array().into_iter().flatten() {
+                let Some(encoded) = entry.as_str().filter(|value| value.len() <= 139_720) else {
+                    continue;
+                };
+                let Ok(bytes) = URL_SAFE_NO_PAD.decode(encoded) else {
+                    continue;
+                };
+                let Some(record) = decode_record(&bytes) else {
+                    continue;
+                };
+                let Some(meta) = Meta::from_record(&record) else {
+                    continue;
+                };
+                if !matches!(record.kind(), Kind::Grant | Kind::Revoke)
+                    || meta.fleet != lease.id
+                    || meta.issuer != guard.module
+                    || !guard.kinds.contains(&record.kind())
+                {
+                    continue;
+                }
+                let Ok(key) = records::bucket_key(&record) else {
+                    continue;
+                };
+                match self.hub_lacks(&key) {
+                    Some(true) => {}
+                    Some(false) => continue,
+                    None => return Ok(()),
+                }
+                match bucket
+                    .create_or_same(&lease.id, Bucket::Records, &key, bytes)
+                    .await
+                {
+                    Ok(()) | Err(BucketWriteError::Race | BucketWriteError::DifferentBytes) => {}
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            let Some(cursor) = reply["next_cursor"].as_str() else {
+                return Ok(());
+            };
+            if !cursors.insert(cursor.to_owned()) {
+                return Ok(());
+            }
+            params = json!({"cursor":cursor});
+        }
     }
 }
 

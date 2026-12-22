@@ -16,7 +16,7 @@ use crate::{
     runtime::{PeerKeys, FLEET_RECORD_KIND},
 };
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct FleetKeyBook {
     pub devices: BTreeMap<String, DeviceKey>,
     pub computers: BTreeMap<String, BTreeSet<[u8; 32]>>,

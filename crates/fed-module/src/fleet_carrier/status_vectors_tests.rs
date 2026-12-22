@@ -129,7 +129,7 @@ fn request(method: &str, records: Vec<Value>) -> Value {
 
 const PAYLOAD: &[u8] = br#"{"fixture":true}"#;
 
-fn grant(id: u8, ids: &[&str], issuer: &str) -> Record {
+pub(super) fn grant(id: u8, ids: &[&str], issuer: &str) -> Record {
     Record::Grant(Grant {
         id: format!("{id:032x}"),
         fleet_id: FLEET.into(),
@@ -141,7 +141,7 @@ fn grant(id: u8, ids: &[&str], issuer: &str) -> Record {
     })
 }
 
-fn revoke(id: u8, scope: Computers, grant_id: &str) -> Record {
+pub(super) fn revoke(id: u8, scope: Computers, grant_id: &str) -> Record {
     Record::Revoke(Revoke {
         id: format!("{id:032x}"),
         fleet_id: FLEET.into(),
@@ -156,7 +156,7 @@ fn revoke(id: u8, scope: Computers, grant_id: &str) -> Record {
     })
 }
 
-fn stage_record(fixture: &Fixture, record: &Record, key: &p256::ecdsa::SigningKey) {
+pub(super) fn stage_record(fixture: &Fixture, record: &Record, key: &p256::ecdsa::SigningKey) {
     let point = key.verifying_key().to_encoded_point(false);
     let signer = Signer::Device {
         fingerprint: fingerprint(point.as_bytes()),

@@ -19,6 +19,8 @@ use cortexkit_store_types::{StorageBackend, StorageDescriptor};
 use ed25519_dalek::{Signer as _, SigningKey};
 use tokio::sync::{broadcast, mpsc};
 
+#[path = "lanes_tests.rs"]
+mod lanes_tests;
 #[path = "membership_tests.rs"]
 mod membership_tests;
 #[path = "publish_tests.rs"]
@@ -415,6 +417,11 @@ impl Fixture {
             keybook: Mutex::default(),
             results: Mutex::default(),
             delivering: Mutex::default(),
+            hub_keys: Mutex::default(),
+            republish: tokio::sync::Notify::new(),
+            records_wanted: watch::Sender::new(0),
+            sweeps: 0.into(),
+            checks: 0.into(),
             changed: watch::Sender::new(0),
             cut_requested: watch::Sender::new(0),
             dropped: std::sync::atomic::AtomicU64::new(0),
@@ -455,10 +462,10 @@ impl Fixture {
 struct FakeGuard(mpsc::UnboundedSender<(String, Value)>);
 #[async_trait::async_trait]
 impl GuardCaller for FakeGuard {
-    async fn call(&self, _guard: &Guard, method: &str, params: Value) -> Result<Value, String> {
+    async fn call(&self, _: &Guard, method: &str, params: Value) -> Result<Value, GuardError> {
         self.0
             .send((method.into(), params))
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| GuardError::Unanswered(error.to_string()))?;
         Ok(json!({}))
     }
 }
@@ -514,15 +521,17 @@ struct MemoryBucket {
     updates: broadcast::Sender<(BucketKey, BucketEntry)>,
     down: std::sync::atomic::AtomicBool,
     race: Mutex<Option<Vec<u8>>>,
+    gets: Mutex<Vec<String>>,
 }
 
 impl MemoryBucket {
     fn new() -> Self {
         Self {
             entries: Mutex::default(),
-            updates: broadcast::channel(32).0,
+            updates: broadcast::channel(1024).0,
             down: std::sync::atomic::AtomicBool::new(false),
             race: Mutex::default(),
+            gets: Mutex::default(),
         }
     }
 
@@ -572,6 +581,7 @@ impl FleetBucket for MemoryBucket {
         if self.down.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("hub unavailable".into());
         }
+        self.gets.lock().unwrap().push(key.into());
         Ok(self
             .entries
             .lock()
@@ -810,6 +820,10 @@ async fn fleet_carrier_reports_restart_sequence_on_new_spawn_and_fence_old_spawn
             .unwrap()
             .unwrap()
     };
+    let answered_by = || {
+        let marks = carrier.store.fleet_marks(FLEET).unwrap();
+        marks.answered_by(id, &digest).unwrap().to_owned()
+    };
     let old = fixture.guards.borrow()[ISSUER].clone();
     carrier
         .report(&lease, &old, report(&record, 100, State::Removed))
@@ -826,7 +840,7 @@ async fn fleet_carrier_reports_restart_sequence_on_new_spawn_and_fence_old_spawn
         .unwrap();
     let accepted = stored_answer();
     assert_eq!(
-        accepted.incarnation,
+        answered_by(),
         current.token(),
         "the new spawn starts its own counter"
     );
@@ -853,7 +867,7 @@ async fn fleet_carrier_reports_restart_sequence_on_new_spawn_and_fence_old_spawn
         "reports from the old spawn are refused even with a higher counter"
     );
     let final_answer = stored_answer();
-    assert_eq!(final_answer.incarnation, current.token());
+    assert_eq!(answered_by(), current.token());
     assert_eq!(final_answer.answer, accepted.answer);
 }
 
@@ -867,7 +881,7 @@ async fn fleet_carrier_barrier_waits_for_held_revoke_and_current_guard_report() 
     let held = carrier
         .scan(&lease, &guards, std::slice::from_ref(&entry), &[])
         .unwrap();
-    assert!(held.held_revoke);
+    assert!(held.blocked.contains(ISSUER));
     assert!(held.deliveries.is_empty());
     fixture
         .bucket

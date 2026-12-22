@@ -511,9 +511,7 @@ impl FedStore {
     ) -> Result<std::collections::BTreeMap<String, cortexkit_fleet_records::DeviceKey>, StoreError>
     {
         use cortexkit_fleet_records::{fingerprint, DeviceKey};
-        self.store.with_conn(|conn| {
-            let snapshot = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Deferred)?;
-            let conn = &snapshot;
+        self.store.with_read(|conn| {
             let mut keys = std::collections::BTreeMap::new();
             let mut removals = conn.prepare("SELECT public_key, fingerprint, removed_ms FROM approval_key_removals")?;
             let mut rows = removals.query([])?;

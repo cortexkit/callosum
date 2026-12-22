@@ -2,6 +2,7 @@
 
 mod delivery;
 mod hub;
+mod inventory;
 mod keybook;
 mod management;
 mod membership;
@@ -11,7 +12,7 @@ mod settings;
 mod status;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -29,6 +30,7 @@ use crate::{
     subc::{ConsumerDispatchShared, LocalManagementCall},
 };
 
+pub(crate) use inventory::settles;
 pub use management::{
     handle, KEYBOOK_READ, KEYBOOK_WATCH, REPORT, RESYNC, REVOKE_SIGN, STATUS, STATUS_WATCH,
 };
@@ -186,9 +188,24 @@ pub trait FleetSigner: Send + Sync {
     async fn sign(&self, canonical_record: &[u8]) -> Result<FleetSignature, SignError>;
 }
 
+#[derive(Debug)]
+pub enum GuardError {
+    /// The guard answered without a result.
+    Refused(String),
+    /// The guard hung, restarted or could not be reached.
+    Unanswered(String),
+}
+
+impl std::fmt::Display for GuardError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Refused(reason) | Self::Unanswered(reason)) = self;
+        f.write_str(reason)
+    }
+}
+
 #[async_trait::async_trait]
 pub trait GuardCaller: Send + Sync {
-    async fn call(&self, guard: &Guard, method: &str, params: Value) -> Result<Value, String>;
+    async fn call(&self, guard: &Guard, method: &str, params: Value) -> Result<Value, GuardError>;
 }
 
 #[async_trait::async_trait]
@@ -227,20 +244,26 @@ impl FleetIdentity for ConsumerDispatchShared {
 
 #[async_trait::async_trait]
 impl GuardCaller for ConsumerDispatchShared {
-    async fn call(&self, guard: &Guard, method: &str, params: Value) -> Result<Value, String> {
+    async fn call(&self, guard: &Guard, method: &str, params: Value) -> Result<Value, GuardError> {
+        use subc_client_rs::CallError;
+
         let body = json!({"method":method,"params":params})
             .to_string()
             .into_bytes();
         let response = self
             .call_fleet_guard(&guard.module, guard.pin.clone(), body, CALL_TIMEOUT)
-            .await?;
-        let response: Value =
-            serde_json::from_slice(&response).map_err(|error| error.to_string())?;
+            .await
+            .map_err(|error| match error {
+                CallError::Module(_) => GuardError::Refused(error.to_string()),
+                _ => GuardError::Unanswered(error.to_string()),
+            })?;
+        let response: Value = serde_json::from_slice(&response)
+            .map_err(|error| GuardError::Refused(error.to_string()))?;
         response
             .get("result")
             .filter(|result| result.is_object() && result.get("error").is_none())
             .cloned()
-            .ok_or_else(|| "fleet guard did not return a result".into())
+            .ok_or_else(|| GuardError::Refused("fleet guard did not return a result".into()))
     }
 }
 
@@ -276,10 +299,24 @@ pub struct FleetCarrier {
     fence: Mutex<u64>,
     keybook: Mutex<keybook::ComputerHistory>,
     results: Mutex<status::Results>,
-    delivering: Mutex<Option<delivery::InFlight>>,
+    /// The record each guard is being handed right now, by module.
+    delivering: Mutex<BTreeMap<String, delivery::InFlight>>,
+    /// Grant and revoke keys the hub holds, known only while a watch is live.
+    hub_keys: Mutex<Option<BTreeSet<String>>>,
+    /// Asks for a check that the hub still holds every guard's records.
+    republish: tokio::sync::Notify,
+    /// Counts changes a status can show.
     changed: watch::Sender<u64>,
+    /// Counts changes that can give a guard something to receive, apart from
+    /// changes of the records themselves.
+    records_wanted: watch::Sender<u64>,
     cut_requested: watch::Sender<u64>,
     dropped: std::sync::atomic::AtomicU64,
+    /// Passes over the records, and signature checks made in them.
+    #[cfg(test)]
+    sweeps: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    checks: std::sync::atomic::AtomicUsize,
 }
 
 impl FleetCarrier {
@@ -316,9 +353,16 @@ impl FleetCarrier {
             keybook: Mutex::default(),
             results: Mutex::default(),
             delivering: Mutex::default(),
+            hub_keys: Mutex::default(),
+            republish: tokio::sync::Notify::new(),
             changed: watch::Sender::new(0),
+            records_wanted: watch::Sender::new(0),
             cut_requested: watch::Sender::new(0),
             dropped: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            sweeps: 0.into(),
+            #[cfg(test)]
+            checks: 0.into(),
         })
     }
 
@@ -352,6 +396,11 @@ impl FleetCarrier {
 
     fn signal(&self) {
         self.changed.send_modify(|rev| *rev = rev.wrapping_add(1));
+    }
+
+    fn want_records(&self) {
+        self.records_wanted
+            .send_modify(|rev| *rev = rev.wrapping_add(1));
     }
 
     fn recut(&self) {

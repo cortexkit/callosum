@@ -332,7 +332,7 @@ struct HeldGuard {
 
 #[async_trait::async_trait]
 impl GuardCaller for HeldGuard {
-    async fn call(&self, _: &Guard, method: &str, params: Value) -> Result<Value, String> {
+    async fn call(&self, _: &Guard, method: &str, params: Value) -> Result<Value, GuardError> {
         match method {
             "fleet.records_caught_up" => {
                 self.caught_up.notify_one();
@@ -357,7 +357,9 @@ async fn fleet_carrier_delete_marker_republishes_bytes_from_a_guard_page() {
         grant: bytes.clone(),
         caught_up: tokio::sync::Notify::new(),
     });
-    Arc::get_mut(&mut fixture.carrier).unwrap().caller = guard.clone();
+    let carrier = Arc::get_mut(&mut fixture.carrier).unwrap();
+    carrier.caller = guard.clone();
+    carrier.signer = Some(Arc::new(MemorySigner(SigningKey::from_bytes(&[40; 32]))));
     fixture
         .bucket
         .create_or_same(FLEET, Bucket::Records, &key, bytes.clone())

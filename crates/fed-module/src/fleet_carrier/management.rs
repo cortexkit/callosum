@@ -330,6 +330,7 @@ impl FleetCarrier {
         .await
         .map_err(Error::backend)??;
         self.signal();
+        self.want_records();
         Ok(())
     }
 

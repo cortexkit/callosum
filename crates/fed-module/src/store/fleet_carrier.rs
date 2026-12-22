@@ -18,8 +18,27 @@ pub(crate) struct FleetReportWrite<'a> {
 pub(crate) struct FleetAnswer {
     pub answer: Vec<u8>,
     pub record: Vec<u8>,
-    pub incarnation: String,
     pub queued: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct FleetMarks {
+    answered: BTreeMap<(String, String), String>,
+    delivered: BTreeMap<String, String>,
+}
+
+impl FleetMarks {
+    /// The guard process whose answer settles a record.
+    pub fn answered_by(&self, id: &str, digest: &str) -> Option<&str> {
+        self.answered
+            .get(&(id.to_owned(), digest.to_owned()))
+            .map(String::as_str)
+    }
+
+    /// The guard process that last took a container.
+    pub fn delivered_to(&self, hash: &str) -> Option<&str> {
+        self.delivered.get(hash).map(String::as_str)
+    }
 }
 
 #[derive(Clone)]
@@ -44,30 +63,74 @@ impl FedStore {
         })
     }
 
+    /// Save what checking containers found, in one transaction. A refused
+    /// container gets no row of its own, or anyone who can write the hub could
+    /// grow this table; it only updates the row of one accepted earlier.
+    /// Returns whether a row changed.
     pub(crate) fn fleet_seen(
         &self,
         fleet: &str,
-        seen: SeenFleetContainer<'_>,
+        seen: &[SeenFleetContainer<'_>],
     ) -> Result<bool, StoreError> {
-        let (id, digest, issuer, record) = seen
-            .record
-            .map_or((None, None, None, None), |(id, digest, issuer, record)| {
-                (Some(id), Some(digest), Some(issuer), Some(record))
-            });
         self.store.with_conn(|conn| {
-            let changed = conn.execute(
-                "INSERT INTO fleet_containers_seen (fleet_id, container_hash, record_id, record_digest, issuer, record, bucket_key, outcome)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                 ON CONFLICT(fleet_id, container_hash) DO UPDATE SET
-                    outcome = excluded.outcome, bucket_key = excluded.bucket_key,
-                    record_id = COALESCE(record_id, excluded.record_id),
-                    record_digest = COALESCE(record_digest, excluded.record_digest),
-                    issuer = COALESCE(issuer, excluded.issuer), record = COALESCE(record, excluded.record)
-                 WHERE (outcome != excluded.outcome OR bucket_key != excluded.bucket_key)
-                     AND (excluded.outcome != 'wrong_slot' OR outcome = 'wrong_slot')",
-                rusqlite::params![fleet, seen.hash, id, digest, issuer, record, seen.key, seen.outcome],
-            )?;
+            let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            let mut changed = 0;
+            {
+                let mut accepted = tx.prepare(
+                    "INSERT INTO fleet_containers_seen (fleet_id, container_hash, bucket_key, outcome, record_id, record_digest, issuer, record)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                     ON CONFLICT(fleet_id, container_hash) DO UPDATE SET
+                        outcome = excluded.outcome, bucket_key = excluded.bucket_key,
+                        record_id = COALESCE(record_id, excluded.record_id),
+                        record_digest = COALESCE(record_digest, excluded.record_digest),
+                        issuer = COALESCE(issuer, excluded.issuer), record = COALESCE(record, excluded.record)
+                     WHERE outcome != excluded.outcome OR bucket_key != excluded.bucket_key",
+                )?;
+                // A copy in another record's place says nothing about the
+                // same container in its own.
+                let mut refused = tx.prepare(
+                    "UPDATE fleet_containers_seen SET outcome = ?4
+                     WHERE fleet_id = ?1 AND container_hash = ?2 AND bucket_key = ?3 AND outcome != ?4",
+                )?;
+                for row in seen {
+                    changed += match row.record {
+                        Some((id, digest, issuer, record)) => accepted.execute(rusqlite::params![
+                            fleet, row.hash, row.key, row.outcome, id, digest, issuer, record
+                        ])?,
+                        None => refused
+                            .execute(rusqlite::params![fleet, row.hash, row.key, row.outcome])?,
+                    };
+                }
+            }
+            tx.commit()?;
             Ok(changed != 0)
+        })
+    }
+
+    /// Which guard processes have answered and received this fleet's records.
+    pub(crate) fn fleet_marks(&self, fleet: &str) -> Result<FleetMarks, StoreError> {
+        self.store.with_read(|conn| {
+            let mut answered = BTreeMap::new();
+            let mut query = conn.prepare_cached(
+                "SELECT record_id, record_digest, answered_by, answer FROM fleet_answers WHERE fleet_id = ?1",
+            )?;
+            let mut rows = query.query([fleet])?;
+            while let Some(row) = rows.next()? {
+                if crate::fleet_carrier::settles(row.get_ref(3)?.as_blob()?) {
+                    answered.insert((row.get(0)?, row.get(1)?), row.get(2)?);
+                }
+            }
+            let mut query = conn.prepare_cached(
+                "SELECT container_hash, delivered_to FROM fleet_containers_seen
+                 WHERE fleet_id = ?1 AND delivered_to IS NOT NULL",
+            )?;
+            let delivered = query
+                .query_map([fleet], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(FleetMarks {
+                answered,
+                delivered,
+            })
         })
     }
 
@@ -87,18 +150,6 @@ impl FedStore {
         })
     }
 
-    pub(crate) fn fleet_was_delivered(
-        &self,
-        fleet: &str,
-        hash: &str,
-        incarnation: &str,
-    ) -> Result<bool, StoreError> {
-        self.store.with_conn(|conn| conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM fleet_containers_seen WHERE fleet_id = ?1 AND container_hash = ?2 AND delivered_to = ?3)",
-            rusqlite::params![fleet, hash, incarnation], |row| row.get(0),
-        ))
-    }
-
     pub(crate) fn fleet_record_for_report(
         &self,
         fleet: &str,
@@ -107,7 +158,7 @@ impl FedStore {
         issuer: &str,
         incarnation: &str,
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        self.store.with_conn(|conn| {
+        self.store.with_read(|conn| {
             conn.query_row(
                 "SELECT value FROM fleet_outbox WHERE fleet_id = ?1 AND kind = 'revoke' AND record_id = ?2 AND record_digest = ?3 AND issuer = ?4
                  UNION ALL SELECT record FROM fleet_containers_seen WHERE fleet_id = ?1 AND record_id = ?2 AND record_digest = ?3 AND issuer = ?4 AND delivered_to = ?5 LIMIT 1",
@@ -122,7 +173,7 @@ impl FedStore {
         id: &str,
         digest: &str,
     ) -> Result<Option<(Vec<u8>, String)>, StoreError> {
-        self.store.with_conn(|conn| {
+        self.store.with_read(|conn| {
             conn.query_row(
                 "SELECT record, outcome FROM fleet_containers_seen
                  WHERE fleet_id = ?1 AND record_id = ?2 AND record_digest = ?3 AND (delivered_at_ms IS NOT NULL OR outcome IN ('deliver', 'signer_unknown', 'issued_in_future', 'not_addressed', 'published_local'))
@@ -138,7 +189,7 @@ impl FedStore {
         id: &str,
         digest: &str,
     ) -> Result<Option<Vec<u8>>, StoreError> {
-        self.store.with_conn(|conn| {
+        self.store.with_read(|conn| {
             conn.query_row(
                 "SELECT value FROM fleet_outbox WHERE fleet_id = ?1 AND kind = 'revoke' AND record_id = ?2 AND record_digest = ?3",
                 rusqlite::params![fleet, id, digest], |row| row.get(0),
@@ -219,12 +270,12 @@ impl FedStore {
         id: &str,
         digest: &str,
     ) -> Result<Option<FleetAnswer>, StoreError> {
-        self.store.with_conn(|conn| {
+        self.store.with_read(|conn| {
             conn.query_row(
-                "SELECT answer, record, answered_by, EXISTS(
+                "SELECT answer, record, EXISTS(
                     SELECT 1 FROM fleet_outbox WHERE fleet_id = ?1 AND kind = 'answer' AND record_id = ?2 AND record_digest = ?3
                  ) FROM fleet_answers WHERE fleet_id = ?1 AND record_id = ?2 AND record_digest = ?3",
-                rusqlite::params![fleet, id, digest], |row| Ok(FleetAnswer { answer: row.get(0)?, record: row.get(1)?, incarnation: row.get(2)?, queued: row.get(3)? }),
+                rusqlite::params![fleet, id, digest], |row| Ok(FleetAnswer { answer: row.get(0)?, record: row.get(1)?, queued: row.get(2)? }),
             ).optional()
         })
     }
@@ -233,7 +284,7 @@ impl FedStore {
         &self,
         fleet: &str,
     ) -> Result<Vec<FleetPublication>, StoreError> {
-        self.store.with_conn(|conn| {
+        self.store.with_read(|conn| {
             let mut query = conn.prepare(
                 "SELECT o.kind, o.record_id, o.record_digest, o.issuer, o.value,
                         COALESCE(a.revision_floor, 0), a.seq, a.answered_by
