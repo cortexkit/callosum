@@ -21,6 +21,11 @@ impl RendezvousRuntime {
             "wan_reachability": wan_reachability,
             "wan_port_mapping": wan_port_mapping,
         });
+        // Left out unless macOS certainly refuses. Windows and Linux have no
+        // such state that could be read, so it is always left out there.
+        if self.shared.health.local_network_refused() {
+            own["local_network"] = serde_json::json!("refused");
+        }
         let expose_profiles = self
             .shared
             .health

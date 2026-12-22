@@ -506,13 +506,15 @@ pub async fn spawn_local_candidate_advertiser(
         ready,
         LocalMdnsPublisher::new,
         move |port| mapping_controller(&mapping_shared, port),
+        LocalSender::native(),
     ));
     let _ = ready_receiver.await;
     (receiver, task)
 }
 
 /// The advertiser loop. `new_mdns` makes a publisher that is on or off, and
-/// `new_mapping` a controller for a port; tests pass recording ones.
+/// `new_mapping` a controller for a port; `local_sender` is how a refusal of the
+/// local network is noticed. Tests pass recording ones.
 async fn run_local_candidate_advertiser<M, C, E, R>(
     shared: Arc<Shared>,
     mut network: LocalNetwork,
@@ -520,6 +522,7 @@ async fn run_local_candidate_advertiser<M, C, E, R>(
     ready: tokio::sync::oneshot::Sender<()>,
     new_mdns: impl Fn(bool) -> M,
     new_mapping: impl Fn(u16) -> Option<PortMappingController<C, E, R>>,
+    local_sender: Option<LocalSender>,
 ) where
     M: MdnsPublisher,
     C: IgdPortMapper,
@@ -534,6 +537,7 @@ async fn run_local_candidate_advertiser<M, C, E, R>(
     let mut candidate_publication = CandidatePublicationState::default();
     let interfaces = Arc::new(std::sync::Mutex::new(InterfaceCache::default()));
     let mut consecutive_failures = 0;
+    let mut refusal = LocalNetworkRefusal::new(local_sender);
     let mut candidate_refresh = tokio::time::interval(CANDIDATE_REFRESH_INTERVAL);
     let mut settings = shared.settings.clone();
     let (mut mapped_port, mut mapping) =
@@ -561,6 +565,20 @@ async fn run_local_candidate_advertiser<M, C, E, R>(
     )
     .await;
     loop {
+        if shared.shutdown.is_cancelled() {
+            break;
+        }
+        // After the pass, so that the announcement or the router search has
+        // used the local network before this check does. A setting turned off
+        // during the pass can have stopped the search before it began.
+        let maps_port =
+            mapping.is_some() && mapped_port.is_some() && mapped_port == port_to_map(&network);
+        shared.health.set_local_network_refused(refusal.refresh(
+            Instant::now(),
+            &candidate_publication,
+            maps_port,
+            &crate::lock_poison::lock(&interfaces),
+        ));
         let interval_passed = tokio::select! {
             biased;
             () = shared.shutdown.cancelled() => break,

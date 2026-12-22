@@ -279,7 +279,9 @@ When these start, your computer may ask for permission:
   you say no, phones on the same network still connect directly, but this
   computer can't announce itself, use your router or connect directly to
   another computer. You can change it in System Settings, under Privacy &
-  Security, Local Network.
+  Security, Local Network. If it stays refused for a minute, Connected Devices
+  notes that in the device list for apps to show; Windows and Linux have no
+  such setting that it could read.
 - **Windows** may ask in its firewall whether to allow incoming connections. If
   you say no, your devices connect through the relay, and pairing a phone with
   a QR code may not work.

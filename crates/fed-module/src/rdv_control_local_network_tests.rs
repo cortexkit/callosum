@@ -1,3 +1,4 @@
+use super::local_network_refusal::LocalSend;
 use super::*;
 use crate::roster::{LocalTrust, OrgMembership, Provenance, RosterEntry};
 
@@ -87,6 +88,44 @@ fn note(events: &Events, event: String) {
     events.lock().unwrap().push(event);
 }
 
+/// What the local network answers the refusal check, and when it was asked.
+#[derive(Clone)]
+struct LocalAnswers {
+    answer: Arc<std::sync::Mutex<LocalSend>>,
+    sends: Arc<std::sync::Mutex<Vec<Instant>>>,
+}
+
+impl LocalAnswers {
+    fn new() -> Self {
+        Self {
+            answer: Arc::new(std::sync::Mutex::new(LocalSend::Worked)),
+            sends: Arc::default(),
+        }
+    }
+
+    /// Every address counts as Wi-Fi or Ethernet: the test address isn't on
+    /// this computer.
+    fn sender(&self) -> LocalSender {
+        let answers = self.clone();
+        LocalSender {
+            on_network_hardware: |_, _| true,
+            send: Box::new(move |address| {
+                assert_eq!(address, Ipv4Addr::new(192, 168, 1, 44));
+                answers.sends.lock().unwrap().push(Instant::now());
+                *answers.answer.lock().unwrap()
+            }),
+        }
+    }
+
+    fn set(&self, answer: LocalSend) {
+        *self.answer.lock().unwrap() = answer;
+    }
+
+    fn sends(&self) -> Vec<Instant> {
+        self.sends.lock().unwrap().clone()
+    }
+}
+
 /// The production need, listener and advertiser loop over a recording
 /// announcer and router. The configured address is a LAN one, so there is
 /// something to announce; the held socket is on loopback.
@@ -97,6 +136,7 @@ struct Rig {
     listener: Arc<DirectListener>,
     candidates: watch::Receiver<CandidateSet>,
     events: Events,
+    local: LocalAnswers,
     advertiser: tokio::task::JoinHandle<()>,
     /// Accepts and drops connections once the listener is handed over.
     accepting: tokio::task::JoinHandle<()>,
@@ -109,7 +149,16 @@ impl Rig {
     }
 
     async fn start_with(tag: &str, before: impl FnOnce(&Arc<DirectListener>)) -> Self {
-        let (root, shared, runtime) = test_runtime(tag);
+        Self::start_with_profile(tag, &[], before).await
+    }
+
+    async fn start_with_profile(
+        tag: &str,
+        network: &[(&str, bool)],
+        before: impl FnOnce(&Arc<DirectListener>),
+    ) -> Self {
+        let keypair = Arc::new(DeviceKeypair::generate().unwrap());
+        let (root, shared, runtime) = test_runtime_with_profile(tag, None, None, keypair, network);
         let listener = DirectListener::new(
             "192.168.1.44:7841",
             bind_candidate_socket("127.0.0.1:0").unwrap(),
@@ -119,6 +168,7 @@ impl Rig {
         before(&listener);
         let network = LocalNetwork::watch(&shared, listener.bound.subscribe()).await;
         let events = Events::default();
+        let local = LocalAnswers::new();
         let accepting = tokio::spawn({
             let (listener, network) = (Arc::clone(&listener), network.clone());
             let shutdown = shared.shutdown.clone();
@@ -156,6 +206,7 @@ impl Rig {
                     Instant::now(),
                 ))
             },
+            Some(local.sender()),
         ));
         started.await.unwrap();
         Self {
@@ -165,6 +216,7 @@ impl Rig {
             listener,
             candidates,
             events,
+            local,
             advertiser,
             accepting,
             version: std::cell::Cell::new(0),
@@ -209,6 +261,7 @@ impl Rig {
             Vec::<String>::new(),
             "{why} must not announce or map anything"
         );
+        assert_eq!(self.local.sends(), [], "{why} must not send anything");
     }
 
     async fn stop(self) {
@@ -401,5 +454,89 @@ async fn a_failed_listen_degrades_health_and_withdraws_every_address() {
     assert_eq!(rig.listener.bound.borrow().address(), None);
     drop(other);
     assert!(!rig.listener.listen(), "nothing retries before a restart");
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn the_refusal_check_sends_only_while_a_setting_uses_the_local_network() {
+    for (mdns, router) in [(false, false), (true, false), (false, true)] {
+        let settings = [("mdns_advertise", mdns), ("wan_port_mapping", router)];
+        let rig = Rig::start_with_profile("local-network-settings", &settings, |_| {}).await;
+        rig.publish(key(), VERIFIED);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !rig.connects().await || ((mdns || router) && rig.local.sends().is_empty()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the paired device is acted on");
+        if !mdns && !router {
+            rig.expect_untouched("both settings off").await;
+        }
+        rig.stop().await;
+    }
+}
+
+fn shown_refusal(reply: &serde_json::Value) -> Option<&str> {
+    let member = reply["self"].get("local_network")?;
+    Some(member.as_str().expect("the member is always text"))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lasting_refusal_shows_in_the_device_list_until_a_send_works() {
+    let rig = Rig::start("local-network-refused").await;
+    rig.local.set(LocalSend::Refused);
+    let (notices, mut received) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    let ended = CancellationToken::new();
+    let watching = tokio::spawn({
+        let (runtime, ended) = (Arc::clone(&rig.runtime), ended.clone());
+        async move {
+            crate::devices_watch::serve(
+                Some(&runtime),
+                Some(&subc_protocol::Principal::Direct),
+                &serde_json::json!({"method": crate::DEVICES_WATCH_OPERATION, "params": {}}),
+                None,
+                || Some(Vec::new()),
+                move |notice| {
+                    let sent = notices.send(serde_json::from_slice(&notice).unwrap());
+                    std::future::ready(sent.is_ok())
+                },
+                ended.cancelled_owned(),
+                crate::devices_watch::NOTICE_INTERVAL,
+            )
+            .await
+        }
+    });
+    rig.publish(key(), VERIFIED);
+
+    // Skips notices about anything else, such as the new device.
+    let mut notice_showing = async |expected: Option<&str>, within: Duration| {
+        tokio::time::timeout(within, async {
+            while shown_refusal(&received.recv().await.unwrap()) != expected {}
+            Instant::now()
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no notice showing {expected:?} within {within:?}"))
+    };
+    notice_showing(None, Duration::from_secs(5)).await;
+    let shown = notice_showing(Some("refused"), Duration::from_secs(100)).await;
+    let refused_since = rig.local.sends()[0];
+    assert!(shown >= refused_since + Duration::from_secs(60));
+
+    rig.local.set(LocalSend::Worked);
+    notice_showing(None, Duration::from_secs(32)).await;
+    ended.cancel();
+    watching.await.unwrap();
+    let allowed = rig.local.sends();
+
+    rig.local.set(LocalSend::Refused);
+    tokio::time::sleep(Duration::from_secs(9 * 60)).await;
+    assert_eq!(rig.local.sends(), allowed, "a send that worked stands");
+    assert_eq!(shown_refusal(&rig.runtime.devices_read().unwrap()), None);
+    tokio::time::sleep(Duration::from_secs(3 * 60)).await;
+    assert_eq!(
+        shown_refusal(&rig.runtime.devices_read().unwrap()),
+        Some("refused")
+    );
     rig.stop().await;
 }

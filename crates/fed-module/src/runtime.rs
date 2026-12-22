@@ -412,6 +412,10 @@ pub struct HealthState {
         crate::wan_mapping::MappingState,
         Option<crate::wan_mapping::WanReachabilityReport>,
     )>,
+    /// Whether macOS refuses this process the local network. Only the device
+    /// list shows it. Phones still connect and the relay still works, so it
+    /// never degrades health and the health report leaves it out.
+    local_network_refused: AtomicBool,
     catalog_modules: std::sync::Mutex<HashMap<String, usize>>,
     last_successful_poll_ms: AtomicU64,
     unverified_offers_dropped: AtomicU64,

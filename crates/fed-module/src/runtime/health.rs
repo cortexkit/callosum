@@ -41,6 +41,7 @@ impl Default for HealthState {
                 crate::wan_mapping::MappingState::Unsupported,
                 None,
             )),
+            local_network_refused: AtomicBool::new(false),
             catalog_modules: std::sync::Mutex::new(HashMap::new()),
             last_successful_poll_ms: AtomicU64::new(0),
             unverified_offers_dropped: AtomicU64::new(0),
@@ -977,6 +978,14 @@ impl HealthState {
             .wan_port_mapping
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = (state, reachability);
+    }
+
+    pub(crate) fn set_local_network_refused(&self, refused: bool) {
+        self.local_network_refused.store(refused, Ordering::Relaxed);
+    }
+
+    pub(super) fn local_network_refused(&self) -> bool {
+        self.local_network_refused.load(Ordering::Relaxed)
     }
 
     pub(super) fn set_last_successful_poll_ms(&self, timestamp_ms: u64) {

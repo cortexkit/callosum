@@ -605,3 +605,75 @@ async fn open_watches_share_one_inventory_reader() {
         "the shared reader kept reading after every watch closed"
     );
 }
+
+/// The published samples of `self.local_network`: the production reply while
+/// macOS refuses the local network, and after it was allowed. A watch sends
+/// the same bodies, so it has no samples of its own.
+#[tokio::test]
+async fn devices_local_network_vectors_match_production() {
+    async fn sample(fixture: &InventoryFixture, notice: Vec<u8>) -> Value {
+        assert_eq!(notice, devices_read_reply(fixture).await);
+        let mut reply: Value = serde_json::from_slice(&notice).unwrap();
+        // Startup records the real time. Keep the published samples fixed.
+        reply["devices"][0]["since_unix_ms"] = json!(1795876000000_i64);
+        reply
+    }
+
+    let peer = PublicKey::from_hex(&"42".repeat(32)).unwrap();
+    let mut seed = InventoryFixture::new("devices-local-network", peer);
+    let mut key_bytes = [0x21; 65];
+    key_bytes[0] = 1;
+    let mut fixture = InventoryFixture::with_store(
+        "devices-local-network",
+        peer,
+        Arc::clone(&seed.shared.store),
+        Arc::new(DeviceKeypair::from_secret_bytes(&key_bytes).unwrap()),
+    );
+    fixture.store_root = seed.store_root.take();
+    let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+    entry.device_class = Some(DeviceClass::Phone);
+    fixture.runtime.publish_roster_entry_startup(peer, entry);
+    let health = Arc::clone(&fixture.shared.health);
+    health.set_for_peer(peer, "phone", "awaiting_dial");
+    let healthy = health.status();
+
+    health.set_local_network_refused(true);
+    let (mut received, ended, task) = start(&fixture, Principal::Direct, request());
+    let mut notice = async || {
+        tokio::time::timeout(Duration::from_secs(30), received.recv())
+            .await
+            .expect("each change sends a snapshot")
+            .unwrap()
+    };
+    let refused = sample(&fixture, notice().await).await;
+    assert_eq!(refused["self"]["local_network"], "refused");
+    assert_eq!(health.status(), healthy, "a refusal doesn't degrade health");
+    assert!(health.snapshot().get("local_network").is_none());
+
+    health.set_local_network_refused(false);
+    let allowed = sample(&fixture, notice().await).await;
+    let mut without = refused.clone();
+    without["self"]
+        .as_object_mut()
+        .unwrap()
+        .remove("local_network");
+    assert_eq!(allowed, without, "only the member goes away");
+    ended.cancel();
+    assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
+
+    let request = json!({"method": crate::DEVICES_READ_OPERATION, "params": {}});
+    let cases = json!({"cases": [
+        {"name": "refused", "request": request, "reply": refused},
+        {"name": "allowed", "request": request, "reply": allowed},
+    ]});
+    let bytes = format!("{}\n", serde_json::to_string_pretty(&cases).unwrap());
+    if let Some(output) = std::env::var_os("DEVICES_LOCAL_NETWORK_VECTOR_OUTPUT") {
+        let output = std::path::PathBuf::from(output);
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("cases.json"), bytes).unwrap();
+    } else {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/devices-local-network-v1/cases.json");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), bytes);
+    }
+}
