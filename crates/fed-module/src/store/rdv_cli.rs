@@ -210,7 +210,8 @@ pub const COMPUTER_PLATFORMS: [&str; 3] = ["macos", "windows", "linux"];
 /// Where one registry computer stands on this computer's roster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PairingCandidateState {
-    /// No trust is held for it yet, so it can be paired.
+    /// It can be paired: no trust is held for it yet, or its pairing here ended
+    /// when a computer was removed from the account and joined it again.
     Available,
     /// Its roster row is effectively verified.
     Paired,
@@ -236,6 +237,9 @@ pub struct PairingCandidate {
     pub name: String,
     pub platform: String,
     pub state: PairingCandidateState,
+    /// Whether a paired device saved here with this key belongs to a pairing
+    /// that ended that way, so that it doesn't rule out a new one.
+    pub pairing_ended: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -351,12 +355,17 @@ fn read_pairing_candidates(
             if !serves && !entry.as_ref().is_some_and(RosterEntry::effective_verified) {
                 continue;
             }
+            let pairing_ended =
+                super::cpair::pairing_ended_by_rejoin(&snapshot, &hex, entry.as_ref())?;
             let state = if rdv_is_tombstoned_conn(&snapshot, &hex)?
                 || entry
                     .as_ref()
                     .is_some_and(|entry| entry.device_class == Some(DeviceClass::App))
             {
                 PairingCandidateState::Unavailable
+            } else if pairing_ended && serves {
+                // A window opens only for a computer that serves.
+                PairingCandidateState::Available
             } else {
                 match entry.map(|entry| entry.provenance) {
                     None | Some(Provenance::Local(LocalTrust::Pending)) => {
@@ -379,6 +388,7 @@ fn read_pairing_candidates(
                 name,
                 platform,
                 state,
+                pairing_ended,
             });
         }
         Ok(PairingCandidates {

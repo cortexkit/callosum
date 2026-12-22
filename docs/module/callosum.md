@@ -201,7 +201,9 @@ the one in front of you. The two computers must already be paired.
   computers approves it. To stop a pending removal, run `ck callosum devices
   removal-cancel <id>`.
 
-Removal from the account is permanent; see "Security".
+The removal stays on record; see "Security". You can add a removed computer again
+with `ck account login`, and then you have to pair it again with your other
+computers. `ck account login --pair` does both in one step.
 
 ### Turn a sharing switch on or off
 
@@ -672,6 +674,9 @@ You can also run each command as `ck-callosum <command>`, for example when
 - `ck callosum withdraw`: withdraws this computer's pending enrollment.
 - `ck callosum login (--token <token> | --token-file <token path>) --account-key-id <id> --account-key-pubkey <hex>`:
   repairs or imports a device token that your account already issued.
+- `ck callosum join accept-new-key`: accepts the new signing key of your account on
+  a signed-out computer, after you reset the account. It asks you to verify it's
+  you.
 - `ck callosum pair --qr --class <phone|sim|app> [--group <group>]`:
   pairs a phone, simulator or desktop app by scanning or pasting the QR text,
   entering four words, and approving the pairing through the daemon.
@@ -771,13 +776,16 @@ reasons, separated by `;`. The reasons are:
   at least one link is down. Check this computer's network.
 - **The device connection service refused the connection.** The CortexKit cloud
   refused this computer. When there are no paired devices, this makes health
-  failing. Check that the computer is still enrolled in your account. If it was
-  removed, enroll it again.
+  failing. Check that the computer is still enrolled in your account.
 - **Signed out: this computer's CortexKit account was deleted.** This is a
   normal signed-out state (`ok`), not a connection failure. Cloud discovery, relay
   and credential renewal stop. Local pairings, access lists and other local
   data stay. To connect this computer to a new account, run
   `ck account login --pair`. This does not restore the deleted account.
+- **This computer was removed from your account.** This is a normal signed-out
+  state (`ok`). Local pairings, access lists and other local data stay. To add the
+  computer again and pair it with your other computers again, run
+  `ck account login --pair`.
 - **Device activity history could not be verified.** The record of device calls
   failed its integrity check. Keep a copy of the store file and report the
   problem.

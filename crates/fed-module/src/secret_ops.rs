@@ -7,7 +7,11 @@ use serde_json::{json, Value};
 use subc_client_rs::HandlerOutcome;
 use subc_protocol::Principal;
 
-use crate::{rdv_renew::Renewal, secret_source::SecretSource};
+use crate::{
+    rdv_renew::Renewal,
+    secret_source::{SecretSource, SignedOut},
+};
+use cortexkit_fed_client::renewal::{CheckedCredential, CredentialStanding};
 
 pub const ENROLL: &str = "callosum.enroll";
 pub const LOGIN: &str = "callosum.login";
@@ -79,8 +83,12 @@ pub struct Context {
     renewal: Arc<Renewal>,
     // Enrollment, login and withdrawal share staged state. Serialize local
     // operations so one invocation cannot publish or delete another's journal.
-    writer: tokio::sync::Mutex<()>,
+    pub(crate) writer: tokio::sync::Mutex<()>,
 }
+
+/// How long a local operation waits for the service to say whether this computer is still in
+/// its account. A person is waiting in front of it.
+const STANDING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl Context {
     pub fn new(
@@ -121,6 +129,39 @@ impl Context {
     pub fn with_vault(mut self, vault: Arc<dyn crate::subc::LocalManagementCall>) -> Self {
         self.vault = Some(vault);
         self
+    }
+
+    /// Ask the service once about the current credential.
+    pub(crate) async fn credential_standing(&self) -> CredentialStanding {
+        tokio::time::timeout(STANDING_TIMEOUT, self.renewal.standing())
+            .await
+            .unwrap_or(CredentialStanding::Unanswered)
+    }
+
+    pub(crate) async fn sign_out(
+        self: &Arc<Self>,
+        credential: CheckedCredential,
+        reason: SignedOut,
+    ) -> Result<(), String> {
+        let context = Arc::clone(self);
+        crate::blocking::run_blocking("computer sign-out", move || {
+            context.sign_out_now(&credential, reason);
+        })
+        .await
+        .map_err(|error| error.to_string())
+    }
+
+    /// Reads and writes the store and the vault, so never call it on an async worker.
+    pub(crate) fn sign_out_now(&self, credential: &CheckedCredential, reason: SignedOut) {
+        match reason {
+            SignedOut::AccountDeleted => self
+                .secrets
+                .sign_out_deleted_account(&credential.account_id),
+            SignedOut::DeviceRemoved => self
+                .secrets
+                .sign_out_removed_computer(&credential.device_token),
+        };
+        self.renewal.host_signed_out();
     }
 
     pub async fn handle(
@@ -179,6 +220,8 @@ impl Context {
                 );
             }
         }
+        let self_revoke = operation == REMOVE
+            && params["target"].as_str() == Some(&self.secrets.keypair().public().to_hex());
         // A computer join in progress owns the next sign-in on this computer. Another one
         // now would be replaced when the join installs, or would replace the join's.
         if matches!(operation, ENROLL | LOGIN) {
@@ -210,6 +253,20 @@ impl Context {
         };
         match result {
             Ok(Ok(value)) => {
+                // The service may finish the removal before it closes the connection, or
+                // while there is none. A removal it hasn't finished is found later, when it
+                // refuses this computer's connection.
+                if self_revoke && value["state"] == "retiring" {
+                    if let CredentialStanding::Removed(credential) =
+                        self.credential_standing().await
+                    {
+                        if let Err(error) =
+                            self.sign_out(credential, SignedOut::DeviceRemoved).await
+                        {
+                            tracing::warn!(target: "secret-source", %error, "could not sign out the removed computer yet");
+                        }
+                    }
+                }
                 HandlerOutcome::Response(serde_json::to_vec(&value).expect("local operation reply"))
             }
             Ok(Err(OperationError::Failed(message))) => error("fed_operation_failed", &message),

@@ -3,7 +3,8 @@
 //!
 //! `ck account` drives the cloud requests and signs with the account machine key, which the
 //! vault holds. Connected Devices' own keys never leave this process, so `ck account` calls
-//! these direct-only operations (`ck callosum join material|proofs|adopt|status|cancel`):
+//! these direct-only operations (`ck callosum join material|proofs|adopt|status|cancel`, and
+//! `accept-new-key`, which a person runs):
 //!
 //! 1. `material`: this computer's public keys, platform, push-seal key and capabilities, staged
 //!    before the browser sign-in so a missing Connected Devices fails before it.
@@ -15,6 +16,9 @@
 //! 4. `status`: one status round of that enrollment, collecting and installing once it is
 //!    approved. `ck account` calls it each time it checks its own half.
 //! 5. `cancel`: stop the join and discard its staged key; after `adopt`, withdraw it.
+//! 6. `accept_new_key`: after the person verified it's them, forget the account signing key
+//!    that this computer kept when it was signed out, so that a join of an account that was
+//!    reset can finish.
 //!
 //! Who may call: any program the person runs, as for `ck callosum enroll`. The local user is
 //! the boundary: the vault signs with the account machine key for any program of that user,
@@ -27,24 +31,29 @@
 
 use std::{sync::Arc, time::Duration};
 
-use cortexkit_fed_client::enrollment::{
-    EnrollmentError, EnrollmentOutcome, EnrollmentStore, PairJoinState, PendingEnrollment,
-    PushSealProvider,
+use cortexkit_fed_client::{
+    enrollment::{
+        EnrollmentError, EnrollmentOutcome, EnrollmentStore, PairJoinState, PendingEnrollment,
+        PushSealProvider,
+    },
+    renewal::CredentialStanding,
 };
 use fed_core::rdv::{
     approval_wire::EnrollmentView,
     device_approval::{Challenge, PairApprovalFingerprint, PairMetadata, PairProof, PairProofTag},
     message::{prove_pair_lines, MessageError},
-    FED_SERVE_CAPABILITY,
+    AccountSigningKeyPin, FED_SERVE_CAPABILITY,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use subc_client_rs::HandlerOutcome;
+use subc_client_rs::{HandlerOutcome, OperatorConfirmError};
+use subc_protocol::Principal;
 
 use crate::{
     secret_ops::Context,
-    secret_source::PushSealVault,
+    secret_source::{PushSealVault, SignedOut},
     subc::{LocalManagementCall, OwnKeyReadError},
+    trust_confirmation as confirmation,
 };
 
 pub const MATERIAL: &str = "callosum.join_material";
@@ -52,6 +61,9 @@ pub const PROOFS: &str = "callosum.join_proofs";
 pub const ADOPT: &str = "callosum.join_adopt";
 pub const STATUS: &str = "callosum.join_status";
 pub const CANCEL: &str = "callosum.join_cancel";
+pub const ACCEPT_NEW_KEY: &str = "callosum.join_accept_new_key";
+
+const ACCEPT_NEW_KEY_PROMPT: &str = "Accept the new signing key of your CortexKit account on this computer? Say yes only if you reset the account. Otherwise somebody may be pretending to be the account service.";
 
 /// The vault credentials holding an account machine key are named
 /// `signing:ck-account-machine:<n>`. `ck account login` mints the next number when the
@@ -151,15 +163,63 @@ struct AdoptParams {
 #[serde(deny_unknown_fields)]
 struct NoParams {}
 
+/// Why a join step was refused, for `detail.reason`. The list is closed: `ck account`
+/// shows its own sentence for each, so a new reason needs a change there first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RefusalReason {
+    /// This computer is signed in to an account that still has it.
+    AlreadyJoined,
+    /// Another join or enrollment is saved here and waits to be approved.
+    AlreadyWaiting,
+    /// The vault has no account machine key under that id, or doesn't let it be read.
+    NoMachineKey,
+    /// The step needs material or proofs that this computer doesn't have.
+    NoMaterial,
+    /// The input is about another computer, key, account or join than this one.
+    Mismatch,
+    /// The input is malformed.
+    InvalidRequest,
+    /// The join ended: cancelled, refused or expired.
+    Ended,
+    /// The account presents another signing key than the one this computer knows.
+    AccountKeyMismatch,
+}
+
 enum JoinError {
-    /// The step cannot succeed with this input or in this state.
-    Refused(String, Option<Value>),
+    /// The step cannot succeed with this input or in this state. The detail holds what is
+    /// reported beside the reason.
+    Refused(RefusalReason, String, Option<Value>),
     /// The vault, the store or the cloud did not answer; retrying may succeed.
     Unavailable(String),
 }
 
-fn refused(message: impl Into<String>) -> JoinError {
-    JoinError::Refused(message.into(), None)
+use RefusalReason::{
+    AccountKeyMismatch, AlreadyJoined, AlreadyWaiting, Ended, InvalidRequest, Mismatch,
+    NoMachineKey, NoMaterial,
+};
+
+fn refused(reason: RefusalReason, message: impl Into<String>) -> JoinError {
+    JoinError::Refused(reason, message.into(), None)
+}
+
+fn refused_enrollment(
+    reason: RefusalReason,
+    message: impl Into<String>,
+    enrollment_id: &str,
+) -> JoinError {
+    JoinError::Refused(
+        reason,
+        message.into(),
+        Some(json!({ "enrollment_id": enrollment_id })),
+    )
+}
+
+/// The error body of a refused join step.
+pub(crate) fn refusal_detail(reason: RefusalReason, detail: Option<Value>) -> Value {
+    let mut detail = detail.unwrap_or_else(|| json!({}));
+    detail["reason"] = json!(reason);
+    detail
 }
 
 fn unavailable(message: impl ToString) -> JoinError {
@@ -194,12 +254,23 @@ pub(crate) async fn handle(
             Ok(_) => cancel(context).await,
             Err(refusal) => Err(refusal),
         },
-        _ => return error(REFUSED, "unknown join operation", None),
+        _ => Err(refused(InvalidRequest, "unknown join operation")),
     };
+    outcome(result)
+}
+
+fn outcome(result: Result<Value, JoinError>) -> HandlerOutcome {
     match result {
         Ok(value) => HandlerOutcome::Response(serde_json::to_vec(&value).expect("join reply")),
-        Err(JoinError::Refused(message, detail)) => error(REFUSED, &message, detail),
-        Err(JoinError::Unavailable(message)) => error("fed_target_unavailable", &message, None),
+        Err(JoinError::Refused(reason, message, detail)) => HandlerOutcome::ErrorWithDetail {
+            code: REFUSED.into(),
+            message,
+            detail: refusal_detail(reason, detail),
+        },
+        Err(JoinError::Unavailable(message)) => HandlerOutcome::Error {
+            code: "fed_target_unavailable".into(),
+            message,
+        },
     }
 }
 
@@ -213,7 +284,7 @@ pub(crate) async fn in_flight(context: &Arc<Context>) -> Result<bool, String> {
     })
     .await
     .map_err(|error| match error {
-        JoinError::Refused(message, _) | JoinError::Unavailable(message) => message,
+        JoinError::Refused(_, message, _) | JoinError::Unavailable(message) => message,
     })?;
     if attempt.is_some() {
         return Ok(true);
@@ -227,21 +298,7 @@ pub(crate) async fn in_flight(context: &Arc<Context>) -> Result<bool, String> {
 
 fn decode<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, JoinError> {
     serde_json::from_value(params)
-        .map_err(|error| refused(format!("invalid join parameters: {error}")))
-}
-
-fn error(code: &str, message: &str, detail: Option<Value>) -> HandlerOutcome {
-    match detail {
-        Some(detail) => HandlerOutcome::ErrorWithDetail {
-            code: code.into(),
-            message: message.into(),
-            detail,
-        },
-        None => HandlerOutcome::Error {
-            code: code.into(),
-            message: message.into(),
-        },
-    }
+        .map_err(|error| refused(InvalidRequest, format!("invalid join parameters: {error}")))
 }
 
 fn vault(context: &Context) -> Result<&Arc<dyn LocalManagementCall>, JoinError> {
@@ -264,13 +321,15 @@ fn valid_machine_key_id(id: &str) -> bool {
 /// This computer's account machine key under `id`, as the vault holds it.
 async fn machine_key(context: &Context, id: &str) -> Result<String, JoinError> {
     if !valid_machine_key_id(id) {
-        return Err(refused(format!(
-            "machine_key_id must look like {MACHINE_KEY_PREFIX}<n>"
-        )));
+        return Err(refused(
+            InvalidRequest,
+            format!("machine_key_id must look like {MACHINE_KEY_PREFIX}<n>"),
+        ));
     }
     match crate::subc::read_own_public_key(vault(context)?.as_ref(), id).await {
         Ok((public, _)) => Ok(public),
         Err(OwnKeyReadError::NotFound(_)) => Err(refused(
+            NoMachineKey,
             "this computer has no account machine key under that id, or no read grant on it; \
              sign in with ck account first",
         )),
@@ -351,16 +410,50 @@ fn credential_present(context: &Context) -> Result<bool, JoinError> {
     }
 }
 
-async fn material(context: &Arc<Context>, params: MaterialParams) -> Result<Value, JoinError> {
-    if credential_present(context)? {
-        return Err(refused("this computer has already joined an account"));
+fn already_joined() -> JoinError {
+    refused(AlreadyJoined, "this computer has already joined an account")
+}
+
+/// Clears the way for a join: a sign-in can be left here although the account no longer has
+/// this computer, because a removal reaches it only while it is connected and it may have
+/// been off. The service decides. A sign-in that still counts refuses the join.
+async fn leave_former_account(context: &Arc<Context>) -> Result<(), JoinError> {
+    if !credential_present(context)? {
+        return Ok(());
     }
+    let (credential, reason) = match context.credential_standing().await {
+        CredentialStanding::Removed(credential) => (credential, SignedOut::DeviceRemoved),
+        CredentialStanding::AccountDeleted(credential) => (credential, SignedOut::AccountDeleted),
+        CredentialStanding::Unanswered => {
+            return Err(unavailable(
+                "the cloud did not answer whether this computer is still in its account",
+            ))
+        }
+        // Any other refusal, such as a replaced token, doesn't prove that the account no
+        // longer has this computer.
+        _ => return Err(already_joined()),
+    };
+    context
+        .sign_out(credential, reason)
+        .await
+        .map_err(unavailable)?;
+    if credential_present(context)? {
+        return Err(already_joined());
+    }
+    Ok(())
+}
+
+async fn material(context: &Arc<Context>, params: MaterialParams) -> Result<Value, JoinError> {
+    // First, because the service may not be asked with the old credential while an enrollment
+    // of this computer's keys waits.
     if let Some(saved) = client(context).saved_pending().await.map_err(unavailable)? {
-        return Err(JoinError::Refused(
-            "this computer is already waiting for a join to be approved".into(),
-            Some(json!({"enrollment_id": saved.enrollment.enrollment_id})),
+        return Err(refused_enrollment(
+            AlreadyWaiting,
+            "this computer is already waiting for a join to be approved",
+            &saved.enrollment.enrollment_id,
         ));
     }
+    leave_former_account(context).await?;
     machine_key(context, &params.machine_key_id).await?;
     let context_for_store = Arc::clone(context);
     let push_key = blocking("stage join material", move || {
@@ -435,21 +528,29 @@ async fn material(context: &Arc<Context>, params: MaterialParams) -> Result<Valu
 }
 
 async fn proofs(context: &Arc<Context>, params: ProofsParams) -> Result<Value, JoinError> {
-    let field = |error: fed_core::rdv::device_approval::Error| refused(error.to_string());
+    let field =
+        |error: fed_core::rdv::device_approval::Error| refused(InvalidRequest, error.to_string());
     let context_for_store = Arc::clone(context);
     let mut attempt = blocking("read join attempt", move || {
         read_attempt(&context_for_store)
     })
     .await?
-    .ok_or_else(|| refused("no join material is staged; call join material first"))?;
+    .ok_or_else(|| {
+        refused(
+            NoMaterial,
+            "no join material is staged; call join material first",
+        )
+    })?;
     if params.machine_key_id != attempt.machine_key_id {
         return Err(refused(
+            Mismatch,
             "the machine key id is not the one join material was staged for",
         ));
     }
     let vault_machine = machine_key(context, &attempt.machine_key_id).await?;
     if params.machine_ed25519_pubkey_hex != vault_machine {
         return Err(refused(
+            Mismatch,
             "the machine key is not this computer's account machine key",
         ));
     }
@@ -462,6 +563,7 @@ async fn proofs(context: &Arc<Context>, params: ProofsParams) -> Result<Value, J
     .map_err(field)?;
     if metadata.sha256_hex() != params.metadata_sha256 {
         return Err(refused(
+            Mismatch,
             "the metadata hash does not match this computer's material and that name",
         ));
     }
@@ -477,6 +579,7 @@ async fn proofs(context: &Arc<Context>, params: ProofsParams) -> Result<Value, J
     .map_err(field)?;
     if fingerprint.approval_fingerprint_hex() != params.pair_approval_fingerprint {
         return Err(refused(
+            Mismatch,
             "the pair fingerprint does not cover this computer's keys",
         ));
     }
@@ -502,7 +605,7 @@ async fn proofs(context: &Arc<Context>, params: ProofsParams) -> Result<Value, J
     .map_err(|error| match error {
         // The key provider may answer next time; anything else is the input.
         MessageError::Provider(error) => unavailable(error),
-        other => refused(other.to_string()),
+        other => refused(InvalidRequest, other.to_string()),
     })?;
     // Record what was signed before the proofs leave, so `adopt` can tell this
     // registration from any other.
@@ -527,7 +630,8 @@ async fn proofs(context: &Arc<Context>, params: ProofsParams) -> Result<Value, J
 
 async fn adopt(context: &Arc<Context>, params: AdoptParams) -> Result<Value, JoinError> {
     let view = params.enrollment;
-    view.validate().map_err(refused)?;
+    view.validate()
+        .map_err(|error| refused(InvalidRequest, error))?;
     let keys = context.secrets.keypair();
     let ed25519 = keys
         .cloud_signing_public_hex()
@@ -539,16 +643,17 @@ async fn adopt(context: &Arc<Context>, params: AdoptParams) -> Result<Value, Joi
         || view.state != params.status
     {
         return Err(refused(
+            Mismatch,
             "the enrollment is not a computer pair of this computer's keys",
         ));
     }
     if credential_present(context)? {
-        return Err(refused("this computer has already joined an account"));
+        return Err(already_joined());
     }
     let machine = view
         .machine
         .clone()
-        .ok_or_else(|| refused("a computer pair names its machine key"))?;
+        .ok_or_else(|| refused(InvalidRequest, "a computer pair names its machine key"))?;
     let context_for_store = Arc::clone(context);
     let attempt = blocking("read join attempt", move || {
         read_attempt(&context_for_store)
@@ -562,12 +667,15 @@ async fn adopt(context: &Arc<Context>, params: AdoptParams) -> Result<Value, Joi
                 .signed
                 .iter()
                 .find(|signed| signed.challenge_id == params.challenge_id)
-                .ok_or_else(|| refused("this computer made no proofs for that challenge"))?;
+                .ok_or_else(|| {
+                    refused(Mismatch, "this computer made no proofs for that challenge")
+                })?;
             if signed.account != view.account
                 || signed.machine_ed25519_pubkey_hex != machine.ed25519_pubkey_hex
                 || signed.name != view.device_name
             {
                 return Err(refused(
+                    Mismatch,
                     "the enrollment is not the one this computer made its proofs for",
                 ));
             }
@@ -578,11 +686,16 @@ async fn adopt(context: &Arc<Context>, params: AdoptParams) -> Result<Value, Joi
         None => match client.saved_pending().await.map_err(unavailable)? {
             Some(saved) if saved.enrollment.enrollment_id == view.enrollment_id => saved
                 .push_seal_pubkey_hex
-                .ok_or_else(|| refused("the saved join has no sealing key"))?,
-            _ => return Err(refused("this computer made no proofs for a join")),
+                .ok_or_else(|| refused(NoMaterial, "the saved join has no sealing key"))?,
+            _ => {
+                return Err(refused(
+                    NoMaterial,
+                    "this computer made no proofs for a join",
+                ))
+            }
         },
     };
-    let already_saved = client
+    let adopted = client
         .adopt(PendingEnrollment {
             enrollment: view,
             enrollment_token: params.device_enrollment_token,
@@ -590,12 +703,25 @@ async fn adopt(context: &Arc<Context>, params: AdoptParams) -> Result<Value, Joi
             control_url: context.control_url.clone(),
             push_seal_pubkey_hex: Some(push_key),
         })
-        .await
-        .map_err(|error| match error {
-            // The handover itself is wrong; nothing was saved.
-            EnrollmentError::Invalid(message) => refused(message),
-            other => unavailable(other),
-        })?;
+        .await;
+    let already_saved = match adopted {
+        Ok(already_saved) => already_saved,
+        // The handover itself is wrong; nothing was saved.
+        Err(EnrollmentError::Invalid(message)) => {
+            let other_waits = client
+                .saved_pending()
+                .await
+                .map_err(unavailable)?
+                .is_some_and(|saved| saved.enrollment.enrollment_id != enrollment_id);
+            let reason = if other_waits {
+                AlreadyWaiting
+            } else {
+                Mismatch
+            };
+            return Err(refused(reason, message));
+        }
+        Err(other) => return Err(unavailable(other)),
+    };
     let context_for_store = Arc::clone(context);
     blocking("clear join attempt", move || {
         write_attempt(&context_for_store, None)
@@ -636,18 +762,20 @@ async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
                 "enrollment_id": result.enrollment_id,
                 "account": result.account,
             })),
-            Some(result) => Err(JoinError::Refused(
+            Some(result) => Err(refused_enrollment(
+                Ended,
                 format!(
                     "the join ended: {}",
                     result.reason.as_deref().unwrap_or("refused")
                 ),
-                Some(json!({"enrollment_id": result.enrollment_id})),
+                &result.enrollment_id,
             )),
             None => Ok(json!({"state": "none"})),
         };
     };
     if saved.enrollment.roster != "pair" {
         return Err(refused(
+            AlreadyWaiting,
             "an ordinary enrollment is waiting on this computer, not a computer join",
         ));
     }
@@ -685,17 +813,29 @@ async fn status(context: &Arc<Context>) -> Result<Value, JoinError> {
         // The writer lock is held since the record above was read, so it can't have
         // gone; report it as unavailable rather than guess what happened.
         Ok(None) => Err(unavailable("the join's record changed; check again")),
-        Err(EnrollmentError::Terminal { message, .. }) => Err(JoinError::Refused(
-            message,
-            Some(json!({"enrollment_id": enrollment_id})),
-        )),
-        Err(
-            error @ (EnrollmentError::ActiveCredentialMismatch
-            | EnrollmentError::AccountKeyMismatch { .. }),
-        ) => Err(JoinError::Refused(
+        Err(EnrollmentError::Terminal { message, .. }) => {
+            Err(refused_enrollment(Ended, message, &enrollment_id))
+        }
+        Err(error @ EnrollmentError::ActiveCredentialMismatch) => Err(refused_enrollment(
+            Mismatch,
             format!("{error}; stop this join with ck callosum join cancel"),
-            Some(json!({"enrollment_id": enrollment_id})),
+            &enrollment_id,
         )),
+        Err(error @ EnrollmentError::AccountKeyMismatch { .. }) => {
+            let acceptable = acceptable_key(context, Some(&saved.enrollment.account)).await?;
+            Err(refused_enrollment(
+                AccountKeyMismatch,
+                if acceptable.is_some() {
+                    "The signing key of this account has changed since this computer was \
+                     removed. If you reset the account, run ck callosum join \
+                     accept-new-key. If you didn't, stop and ask for help."
+                        .to_owned()
+                } else {
+                    format!("{error}; stop this join with ck callosum join cancel")
+                },
+                &enrollment_id,
+            ))
+        }
         // Anything else leaves the join saved, so the next round may pass.
         Err(error) => Err(unavailable(error)),
     }
@@ -710,6 +850,7 @@ async fn cancel(context: &Arc<Context>) -> Result<Value, JoinError> {
     if let Some(saved) = client.saved_pending().await.map_err(unavailable)? {
         if saved.enrollment.roster != "pair" {
             return Err(refused(
+                AlreadyWaiting,
                 "an ordinary enrollment is waiting on this computer, not a computer join",
             ));
         }
@@ -735,6 +876,143 @@ async fn cancel(context: &Arc<Context>) -> Result<Value, JoinError> {
     })
     .await?;
     Ok(json!({"cancelled": stopped || discarded}))
+}
+
+/// The account signing key that a person may give up here: the one kept when this computer
+/// was removed, unless the saved join is for another account, which it doesn't concern.
+async fn acceptable_key(
+    context: &Arc<Context>,
+    joining: Option<&str>,
+) -> Result<Option<KeptKey>, JoinError> {
+    let context = Arc::clone(context);
+    let kept = blocking("read kept account key", move || {
+        context.secrets.signed_out_key().map_err(unavailable)
+    })
+    .await?;
+    Ok(kept.filter(|(account, _)| joining.is_none_or(|joining| joining == account)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcceptParams {
+    /// Set by `ck callosum` when it repeats the call after a typed confirmation.
+    confirm: Option<String>,
+}
+
+/// Accept that the account now has another signing key. The person verifies that it's them
+/// first, because nobody else can tell a reset account from a false account service.
+pub async fn accept_new_key<F, Fut>(
+    context: Option<Arc<Context>>,
+    caller: Option<&Principal>,
+    value: &Value,
+    operator: F,
+) -> HandlerOutcome
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), OperatorConfirmError>>,
+{
+    if let Err(refusal) = crate::device_approvals::authorize(caller) {
+        return refusal;
+    }
+    let Some(context) = context else {
+        return crate::sharing::error(
+            "fed_not_ready",
+            "rendezvous is not configured or the daemon is still starting",
+        );
+    };
+    let params: AcceptParams =
+        match decode(value.get("params").cloned().unwrap_or_else(|| json!({}))) {
+            Ok(params) => params,
+            Err(refusal) => return outcome(Err(refusal)),
+        };
+    let ticket = match params
+        .confirm
+        .as_deref()
+        .map(confirmation::claim)
+        .transpose()
+    {
+        Ok(ticket) => ticket,
+        Err(refusal) => return refusal,
+    };
+    // The prompt can stay open for minutes, so the lock that serializes the join steps is
+    // not held meanwhile. What was confirmed is compared again before anything changes.
+    let offered = {
+        let _writer = context.writer.lock().await;
+        match key_to_accept(&context).await {
+            Ok((_, key)) => key,
+            Err(refusal) => return outcome(Err(refusal)),
+        }
+    };
+    if let Some((account, pin)) = &offered {
+        let binding = format!(
+            "accept new account key {} {account} {pin:?}",
+            context.secrets.keypair().public().to_hex()
+        );
+        if ticket
+            .as_ref()
+            .is_some_and(|ticket| !ticket.matches(&binding))
+        {
+            return confirmation::stale();
+        }
+        if let Err(refusal) = confirmation::authorize(
+            operator(ACCEPT_NEW_KEY_PROMPT.into()).await,
+            ACCEPT_NEW_KEY_PROMPT,
+            binding,
+            ticket.as_ref(),
+        ) {
+            return refusal;
+        }
+    } else if ticket.is_some() {
+        return confirmation::stale();
+    }
+    let _writer = context.writer.lock().await;
+    let (waiting, current) = match key_to_accept(&context).await {
+        Ok(found) => found,
+        Err(refusal) => return outcome(Err(refusal)),
+    };
+    if current != offered {
+        return confirmation::stale();
+    }
+    if let Some((account, pin)) = current {
+        let store = context.secrets.store();
+        let forgotten = blocking("forget kept account key", move || {
+            store
+                .forget_removed_account_key(&account, &pin)
+                .map_err(unavailable)
+        })
+        .await;
+        match forgotten {
+            Ok(true) => {
+                tracing::info!(target: "secret-source", "The person accepted a new signing key for the account that this computer was signed out of.");
+            }
+            Ok(false) => return confirmation::stale(),
+            Err(error) => return outcome(Err(error)),
+        }
+    }
+    if !waiting {
+        return outcome(Ok(json!({"state": "none"})));
+    }
+    // The saved join was refused for its key, so the service's poll delay doesn't apply.
+    *crate::lock_poison::lock(&context.join_poll_floor) = None;
+    outcome(status(&context).await)
+}
+
+type KeptKey = (String, AccountSigningKeyPin);
+
+/// Whether an enrollment is saved here, and the kept key that accepting would give up.
+async fn key_to_accept(context: &Arc<Context>) -> Result<(bool, Option<KeptKey>), JoinError> {
+    let saved = client(context).saved_pending().await.map_err(unavailable)?;
+    if credential_present(context)? {
+        return Err(refused(
+            AlreadyJoined,
+            "this computer is signed in to its account, so there is no new key to accept",
+        ));
+    }
+    let account = saved
+        .as_ref()
+        .map(|saved| saved.enrollment.account.as_str());
+    let key = acceptable_key(context, account).await?;
+    Ok((saved.is_some(), key))
 }
 
 // Tested end to end with the scripted rendezvous in `cli::device_approval` (`join_flow`).

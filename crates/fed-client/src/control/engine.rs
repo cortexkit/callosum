@@ -153,6 +153,17 @@ pub trait ControlHooks: Send + Sync {
         false
     }
 
+    /// The service said that this device was removed from its account. `bearer`
+    /// is the credential it was asked about: a host that signs out must leave a
+    /// credential installed meanwhile alone, even for the same account. Return
+    /// `true` once no credential is left, to keep watching for a new sign-in.
+    /// After `false`, the runner goes on as it does after any other refusal. By
+    /// default this reports [`TerminalReason::DeviceRemoved`] to
+    /// [`Self::terminal`]. It is called once for each removal the service reports.
+    async fn device_removed(&self, account: &str, _bearer: &str) -> bool {
+        self.terminal(account, TerminalReason::DeviceRemoved).await
+    }
+
     /// Read pending device-joined acknowledgments in publication order.
     async fn ack_outbox(&self) -> Result<Vec<String>, ControlError> {
         Ok(Vec::new())
@@ -236,7 +247,8 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
     }
 
     /// Run until cancellation, a pinned account-key mismatch, or an account
-    /// deletion not handled by the host. Pass `None`
+    /// deletion not handled by the host. A removal of this device is reported to
+    /// the host and never ends the run by itself. Pass `None`
     /// for candidates on a dial-only device; it will not publish addresses or
     /// send candidate exchange requests. Cancel and await this future to let
     /// in-progress registry commits finish before reopening the store. Dropping
@@ -251,6 +263,8 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
     ) {
         let mut deleted_accounts = renewal.deleted_account_changes();
         deleted_accounts.mark_changed();
+        let mut withdrawals = renewal.withdrawals();
+        withdrawals.mark_changed();
         loop {
             let stop = self.shutdown.child_token();
             let client = ControlClient {
@@ -270,25 +284,54 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
             let scheduled = renewal.run_scheduled(&stop, Some(enabled));
             tokio::pin!(control);
             tokio::pin!(scheduled);
-            let deleted_account = tokio::select! {
-                biased;
-                account = deleted_account(&mut deleted_accounts) => {
-                    stop.cancel();
-                    control.await;
-                    scheduled.await;
-                    Some(account)
-                }
-                account = &mut control => {
-                    stop.cancel();
-                    scheduled.await;
-                    account
-                }
-                () = &mut scheduled => {
-                    stop.cancel();
-                    control.await
+            let mut signed_out = false;
+            let deleted_account = loop {
+                tokio::select! {
+                    biased;
+                    account = deleted_account(&mut deleted_accounts) => {
+                        stop.cancel();
+                        control.await;
+                        scheduled.await;
+                        break Some(account);
+                    }
+                    withdrawal = withdrawal(&mut withdrawals, renewal) => {
+                        // Unlike after a deletion, control isn't stopped first:
+                        // a host that ignores the removal keeps its connection
+                        // loop and its backoff exactly as they are.
+                        let left = match withdrawal {
+                            Withdrawal::SignedOut => true,
+                            Withdrawal::Removed(credential) => {
+                                self.host
+                                    .device_removed(
+                                        &credential.account_id,
+                                        &credential.device_token,
+                                    )
+                                    .await
+                            }
+                        };
+                        if left {
+                            signed_out = true;
+                            stop.cancel();
+                            control.await;
+                            scheduled.await;
+                            break None;
+                        }
+                    }
+                    account = &mut control => {
+                        stop.cancel();
+                        scheduled.await;
+                        break account;
+                    }
+                    () = &mut scheduled => {
+                        stop.cancel();
+                        break control.await;
+                    }
                 }
             };
             reactive_work.drain().await;
+            if signed_out {
+                continue;
+            }
             let Some(account) = deleted_account else {
                 return;
             };
@@ -331,6 +374,7 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                 let mut healthy_since = None;
                 let mut credential_replaced = false;
                 let mut rejected_bearer = None;
+                let mut refused_bearer = None;
                 let prepared = match waiting {
                     Ok(true) => {
                         not_enrolled = false;
@@ -394,6 +438,8 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                             Err(ControlError::Terminal(TerminalReason::AccountDeleted))
                         ) {
                             return decode_device_token_account_id(&credential.device_token).ok();
+                        } else if result.as_ref().is_err_and(bearer_refused) {
+                            refused_bearer = Some(credential.device_token);
                         }
                         result
                     }
@@ -454,6 +500,20 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                         }
                     }
                 }
+                if let Some(bearer) = &refused_bearer {
+                    // The wait below still follows, so a refused attempt asks
+                    // at most once and never dials sooner.
+                    tokio::select! {
+                        () = self.shutdown.cancelled() => return None,
+                        () = check_refused_bearer(
+                            renewal,
+                            &self.credentials,
+                            self.shutdown,
+                            bearer,
+                            reactive_work,
+                        ) => {},
+                    }
+                }
                 // Jitter spreads reconnects over 80–120% of the capped delay.
                 let wait = backoff.mul_f64(1.0 + (rand::random::<f64>() - 0.5) * 0.4);
                 backoff = (backoff * 2).min(CONTROL_BACKOFF_CAP);
@@ -476,6 +536,32 @@ async fn deleted_account(changes: &mut watch::Receiver<Option<String>>) -> Strin
         }
     }
     std::future::pending().await
+}
+
+async fn withdrawal(
+    changes: &mut watch::Receiver<Option<Withdrawal>>,
+    renewal: &Renewal,
+) -> Withdrawal {
+    while changes.changed().await.is_ok() {
+        if let Some(withdrawal) = renewal.take_withdrawal() {
+            return withdrawal;
+        }
+    }
+    std::future::pending().await
+}
+
+async fn check_refused_bearer(
+    renewal: &Renewal,
+    credentials: &Arc<dyn ControlCredentials>,
+    shutdown: &CancellationToken,
+    refused: &str,
+    work: &Arc<Work>,
+) {
+    // The host may have signed out or in since that attempt. Its new state
+    // decides then, not this refusal.
+    if current_token(credentials, shutdown, work).await.as_deref() == Some(refused) {
+        renewal.check_after_refused_connection(refused, work).await;
+    }
 }
 
 impl<H: ControlHooks> ControlClient<'_, H> {

@@ -592,10 +592,29 @@ pub enum RendezvousHealth {
     NotEnrolled,
     #[serde(rename = "account_deleted")]
     AccountDeleted,
+    /// This computer was removed from its account and signed out.
+    #[serde(rename = "device_removed")]
+    DeviceRemoved,
     #[serde(rename = "waiting_for_approval")]
     WaitingForApproval,
     #[serde(rename = "account_key_mismatch")]
     AccountKeyMismatch,
+}
+
+impl RendezvousHealth {
+    /// The one-line reason while this computer is signed out of an account it
+    /// had joined. That is a normal state, not a failure.
+    fn signed_out_summary(self) -> Option<&'static str> {
+        match self {
+            Self::AccountDeleted => {
+                Some("Signed out: this computer's CortexKit account was deleted.")
+            }
+            Self::DeviceRemoved => Some(
+                "This computer was removed from your account. To add it again, run ck account login.",
+            ),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]

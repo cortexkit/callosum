@@ -1309,6 +1309,278 @@ async fn open_via_op(
         .unwrap()
 }
 
+impl Computer {
+    fn pairing(&self) -> Arc<crate::computer_pairing::LocalPairing> {
+        crate::computer_pairing::LocalPairing::from_store(
+            self.store_path.clone(),
+            Arc::clone(&self.store),
+            self.key(),
+        )
+    }
+
+    /// How `peer` is offered, in the list and when it is looked up alone.
+    fn offered(&self, peer: PublicKey) -> String {
+        let listed = crate::store::rdv_cli_pairing_candidates(&self.store_path, self.key())
+            .unwrap()
+            .devices
+            .into_iter()
+            .find(|device| device.public_key == peer)
+            .unwrap();
+        let single = crate::store::rdv_cli_pairing_candidate(
+            &self.store_path,
+            self.key(),
+            &peer.fingerprint(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(listed, single);
+        listed.state.as_str().to_owned()
+    }
+
+    fn ceremony(&self, peer: PublicKey) -> i64 {
+        self.store.roster_ceremony_counter(peer).unwrap().unwrap()
+    }
+
+    fn sign_in_token(&self, token_id: &str) -> String {
+        let claims = serde_json::json!({
+            "account_id": "account-a", "x25519_pubkey_hex": self.key().to_hex(),
+            "token_id": token_id, "token_version": "1", "expires_at_ms": "4102444800000",
+        });
+        format!("{}.test", URL_SAFE_NO_PAD.encode(claims.to_string()))
+    }
+
+    /// Sign in again to the same account, as after `ending` ended the first sign-in.
+    fn sign_in_again(
+        &self,
+        ending: impl FnOnce(&crate::secret_source::SecretSource),
+        token_id: &str,
+    ) {
+        let secrets = crate::secret_source::SecretSource::from_keypair(
+            Arc::clone(&self.keypair),
+            Arc::clone(&self.store),
+        );
+        secrets
+            .initialize_credential(&self.dir.join("credential.json"))
+            .unwrap();
+        let pin = secrets
+            .authentication_credential()
+            .unwrap()
+            .account_signing_key;
+        ending(&secrets);
+        secrets
+            .publish_sign_in(self.sign_in_token(token_id), pin)
+            .unwrap();
+    }
+
+    fn rejoin_after_removal(&self) {
+        self.sign_in_again(
+            |secrets| assert!(secrets.sign_out_removed_computer(&secrets.token().unwrap())),
+            "after-removal",
+        );
+    }
+
+    /// What this computer receives when `peer` is removed and joins again: the
+    /// tombstone, then a snapshot whose row says so.
+    async fn observe_rejoin_of(&self, peer: PublicKey, name: &str) {
+        use fed_core::rdv::{DecimalString, LocalTombstoneRecord, RegistryRow};
+        assert!(
+            self.runtime
+                .apply_tombstone(&LocalTombstoneRecord {
+                    x25519_pubkey_hex: peer.to_hex(),
+                    enrollment_id: "enrollment-old".into(),
+                    generation: DecimalString::from(1),
+                    supersession_generation: Some(DecimalString::from(3)),
+                    issued_at_ms: DecimalString::from(1),
+                })
+                .await
+        );
+        assert_eq!(self.offered(peer), "unavailable");
+        let row = |key: PublicKey, name: &str, rejoined: bool| RegistryRow {
+            x25519_pubkey_hex: key.to_hex(),
+            ed25519_pubkey_hex: "22".repeat(32),
+            name: name.into(),
+            platform: "linux".into(),
+            capabilities: vec![fed_core::rdv::FED_SERVE_CAPABILITY.into()],
+            candidates: Vec::new(),
+            last_seen_ms: DecimalString::from(4_102_444_700_000),
+            online: true,
+            reenrolled_after_tombstone: rejoined,
+            enrollment_id: if rejoined {
+                "enrollment-new"
+            } else {
+                "enrollment-own"
+            }
+            .into(),
+            supersession_generation: Some(DecimalString::from(if rejoined { 5 } else { 1 })),
+        };
+        let binding = self.store.qr_account_binding().unwrap();
+        assert!(
+            self.runtime
+                .apply_registry_snapshot_retaining(
+                    &[
+                        row(self.key(), "This computer", false),
+                        row(peer, name, true)
+                    ],
+                    2,
+                    binding,
+                    &Default::default(),
+                )
+                .await
+        );
+    }
+}
+
+/// Both operators confirm; returns once both computers report the pairing.
+async fn pair_computers(a: &Computer, b: &Computer) {
+    *a.hub.test_hooks.direct_candidates.lock().unwrap() = Some(vec![b.addr.to_string()]);
+    a.hub.test_hooks.no_dial.store(false, Ordering::SeqCst);
+    // The operations a person uses, so every check in front of the store runs too.
+    let id_b = open_via_op(&b.pairing(), &b.hub, a.key()).await;
+    let id_a = open_via_op(&a.pairing(), &a.hub, b.key()).await;
+    let is_code = |state: &WatchState| matches!(state, WatchState::Code { .. });
+    a.wait_status(id_a, is_code).await;
+    b.wait_status(id_b, is_code).await;
+    for (computer, id) in [(b, id_b), (a, id_a)] {
+        assert!(matches!(
+            confirm(computer, id, true).await,
+            subc_client_rs::HandlerOutcome::Response(_)
+        ));
+    }
+    for (computer, id) in [(a, id_a), (b, id_b)] {
+        let state = computer.wait_status(id, WatchState::is_terminal).await;
+        assert!(matches!(state, WatchState::Paired { .. }), "{state:?}");
+    }
+}
+
+/// One of two paired computers is removed and joins the account again. Its own
+/// row still says verified, and the other one still has its paired device, so
+/// both halves have to let a new ceremony through. Either computer can be the
+/// one that dials.
+#[tokio::test]
+async fn paired_computers_pair_again_after_one_of_them_rejoined_the_account() {
+    for dialer_rejoins in [true, false] {
+        let (a, b) = pair().await;
+        pair_computers(&a, &b).await;
+        assert_eq!(
+            (a.offered(b.key()), b.offered(a.key())),
+            ("paired".into(), "paired".into())
+        );
+        let (rejoined, other) = if dialer_rejoins { (&a, &b) } else { (&b, &a) };
+        let before = [
+            rejoined.ceremony(other.key()),
+            other.ceremony(rejoined.key()),
+        ];
+        // A switch and an access choice of the old pairing.
+        for (computer, peer) in [(rejoined, other.key()), (other, rejoined.key())] {
+            let conn = rusqlite::Connection::open(&computer.store_path).unwrap();
+            for insert in [
+                "INSERT INTO peer_sharing (peer_pubkey_hex, module, share, approved_operations, approved_digest) VALUES (?1, 'notes', 'list', '[]', 'digest')",
+                "INSERT INTO device_access_choices (peer_pubkey_hex, pairing_id, position, choice) VALUES (?1, 'old-pairing', 1, '{}')",
+            ] {
+                conn.execute(insert, [peer.to_hex()]).unwrap();
+            }
+        }
+
+        rejoined.rejoin_after_removal();
+        other
+            .observe_rejoin_of(rejoined.key(), "Rejoined computer")
+            .await;
+        assert_eq!(
+            rejoined.roster(other.key()).unwrap().0,
+            "local_verified",
+            "only what is offered changes, not the row"
+        );
+        assert_eq!(rejoined.offered(other.key()), "available");
+        assert_eq!(other.offered(rejoined.key()), "available");
+        assert_eq!(
+            other.paired_devices().len(),
+            1,
+            "its device row is still there"
+        );
+
+        pair_computers(&a, &b).await;
+        for ((computer, peer), old) in [(rejoined, other.key()), (other, rejoined.key())]
+            .into_iter()
+            .zip(before)
+        {
+            assert!(computer.ceremony(peer) > old, "a new pairing has a new id");
+            assert_eq!(computer.offered(peer), "paired");
+            assert_eq!(
+                computer.roster(peer).unwrap().1.as_deref(),
+                Some("computer")
+            );
+            assert_eq!(computer.paired_devices().len(), 1);
+            let left: i64 = rusqlite::Connection::open(&computer.store_path)
+                .unwrap()
+                .query_row(
+                    "SELECT (SELECT COUNT(*) FROM peer_sharing WHERE peer_pubkey_hex = ?1 AND module = 'notes')
+                          + (SELECT COUNT(*) FROM device_access_choices WHERE peer_pubkey_hex = ?1)",
+                    [peer.to_hex()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                left, 0,
+                "sharing and access start over, as at any new pairing"
+            );
+        }
+    }
+}
+
+/// Only a removal ends the pairings here. Another sign-in, also one after the
+/// account was deleted, leaves them as they are, and a computer that is still
+/// paired can't be paired over.
+#[tokio::test]
+async fn a_sign_in_without_a_removal_keeps_computers_paired() {
+    for deleted in [false, true] {
+        let (a, b) = pair().await;
+        pair_computers(&a, &b).await;
+        a.sign_in_again(
+            |secrets| {
+                if deleted {
+                    assert!(secrets.sign_out_deleted_account("account-a"));
+                    // The account can't come back, so only its record is dropped here to
+                    // sign in to an account whose list has the same computers.
+                    a.store
+                        .record_deleted_account("another-account", now_ms())
+                        .unwrap();
+                }
+            },
+            "another-sign-in",
+        );
+        assert_eq!(a.offered(b.key()), "paired");
+        assert!(matches!(
+            a.hub.open(b.key()),
+            Err(CpairOpenError::Refused(
+                crate::store::CpairOpenRefusal::NotAvailable
+            ))
+        ));
+    }
+}
+
+/// A later sign-in that isn't a rejoin keeps what the rejoin remembered, and a
+/// desktop app or a revoked computer is never offered because of it.
+#[tokio::test]
+async fn a_remembered_pairing_opens_nothing_else() {
+    let (a, b) = pair().await;
+    pair_computers(&a, &b).await;
+    a.rejoin_after_removal();
+    a.sign_in_again(|_| {}, "repaired-token");
+    assert_eq!(a.offered(b.key()), "available");
+    let set = |sql: &str| {
+        rusqlite::Connection::open(&a.store_path)
+            .unwrap()
+            .execute(sql, [b.key().to_hex()])
+            .unwrap();
+    };
+    set("UPDATE roster SET device_class = 'app' WHERE peer_pubkey_hex = ?1");
+    assert_eq!(a.offered(b.key()), "unavailable");
+    assert!(a.hub.open(b.key()).is_err());
+    set("UPDATE roster SET device_class = 'computer', provenance = 'local_revoked' WHERE peer_pubkey_hex = ?1");
+    assert_eq!(a.offered(b.key()), "unavailable");
+    assert!(a.hub.open(b.key()).is_err());
+}
+
 async fn to_code(a: &Computer, b: &Computer) -> (i64, i64) {
     *a.hub.test_hooks.direct_candidates.lock().unwrap() = Some(vec![b.addr.to_string()]);
     a.hub.test_hooks.no_dial.store(false, Ordering::SeqCst);

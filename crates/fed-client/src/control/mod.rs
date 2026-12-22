@@ -41,7 +41,7 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::renewal::{CheckOutcome, Renewal, TerminalReason};
+use crate::renewal::{CheckOutcome, Renewal, TerminalReason, Withdrawal};
 
 mod check;
 pub(crate) mod engine;

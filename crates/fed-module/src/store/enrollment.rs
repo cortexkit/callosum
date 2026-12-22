@@ -1,6 +1,17 @@
 //! Public enrollment state, kept separately from the daemon's bearer token.
 use super::*;
 
+/// Kept in the enrollment state table: why this computer is signed out, until
+/// its next sign-in. At most one of these exists at a time.
+pub(crate) const DELETED_ACCOUNT: &str = "deleted_account";
+pub(crate) const REMOVED_FROM_ACCOUNT: &str = "removed_from_account";
+
+/// Kept in the enrollment state table: the computers that were paired here when
+/// this computer joined an account again after a removal, each with the id of
+/// that pairing. Entries are never deleted: a new pairing has a new id, so an
+/// entry stops applying by itself.
+pub(crate) const PAIRINGS_BEFORE_REJOIN: &str = "pairings_before_rejoin";
+
 impl FedStore {
     pub(crate) fn mark_enrollment_submission(&self, public_hex: &str) -> Result<(), StoreError> {
         self.store.with_conn(|conn| {
@@ -172,10 +183,11 @@ impl FedStore {
             if read_field(tx, join)?.is_some_and(|result| result["state"] == "active") {
                 tx.execute("DELETE FROM fed_enrollment_state WHERE name = ?1", [join])?;
             }
-            tx.execute(
-                "DELETE FROM fed_enrollment_state WHERE name = 'deleted_account'",
-                [],
-            )?;
+            if read_field(tx, REMOVED_FROM_ACCOUNT)?.is_some() {
+                let pairings = super::cpair::current_pairings(tx)?;
+                write_fields(tx, &[(PAIRINGS_BEFORE_REJOIN, pairings)])?;
+            }
+            clear_sign_out_records(tx)?;
             write_fields(tx, fields)
         })
     }
@@ -186,18 +198,53 @@ impl FedStore {
         deleted_at_ms: u64,
     ) -> Result<(), StoreError> {
         with_write_transaction(self, |tx| {
-            tx.execute("DELETE FROM fed_enrollment_state WHERE name IN ('account_signing_key', 'account_id')", [])?;
-            let join = crate::pair_join::RESULT_FIELD;
-            if read_field(tx, join)?.is_some_and(|result| result["state"] == "active") {
-                tx.execute("DELETE FROM fed_enrollment_state WHERE name = ?1", [join])?;
-            }
-            write_fields(
+            record_sign_out(
                 tx,
-                &[(
-                    "deleted_account",
-                    serde_json::json!({"account_id": account_id, "deleted_at_ms": deleted_at_ms}),
-                )],
+                DELETED_ACCOUNT,
+                serde_json::json!({"account_id": account_id, "deleted_at_ms": deleted_at_ms}),
             )
+        })
+    }
+
+    /// Record that this computer was removed from an account, which it may join
+    /// again. Because that account can come back, its signing key stays pinned
+    /// here: a join of the same account must present the same key.
+    pub(crate) fn record_removed_computer(
+        &self,
+        account_id: &str,
+        removed_at_ms: u64,
+    ) -> Result<(), StoreError> {
+        with_write_transaction(self, |tx| {
+            let mut record =
+                serde_json::json!({"account_id": account_id, "removed_at_ms": removed_at_ms});
+            if let Some(pin) = read_field(tx, "account_signing_key")? {
+                record["account_signing_key"] = pin;
+            }
+            record_sign_out(tx, REMOVED_FROM_ACCOUNT, record)
+        })
+    }
+
+    /// Forget the signing key that the record of a removal keeps, if the record
+    /// still names this account and this key.
+    pub(crate) fn forget_removed_account_key(
+        &self,
+        account_id: &str,
+        pin: &fed_core::rdv::AccountSigningKeyPin,
+    ) -> Result<bool, StoreError> {
+        with_write_transaction(self, |tx| {
+            let Some(mut record) = read_field(tx, REMOVED_FROM_ACCOUNT)? else {
+                return Ok(false);
+            };
+            if record["account_id"] != account_id
+                || record["account_signing_key"] != serde_json::json!(pin)
+            {
+                return Ok(false);
+            }
+            if let Some(record) = record.as_object_mut() {
+                record.remove("account_signing_key");
+            }
+            write_fields(tx, &[(REMOVED_FROM_ACCOUNT, record)])?;
+            Ok(true)
         })
     }
 
@@ -307,6 +354,32 @@ impl FedStore {
     }
 }
 
+fn clear_sign_out_records(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM fed_enrollment_state WHERE name IN (?1, ?2)",
+        [DELETED_ACCOUNT, REMOVED_FROM_ACCOUNT],
+    )?;
+    Ok(())
+}
+
+/// Replace the public account state with the record of why it ended.
+fn record_sign_out(
+    conn: &rusqlite::Connection,
+    name: &str,
+    record: serde_json::Value,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM fed_enrollment_state WHERE name IN ('account_signing_key', 'account_id')",
+        [],
+    )?;
+    let join = crate::pair_join::RESULT_FIELD;
+    if read_field(conn, join)?.is_some_and(|result| result["state"] == "active") {
+        conn.execute("DELETE FROM fed_enrollment_state WHERE name = ?1", [join])?;
+    }
+    clear_sign_out_records(conn)?;
+    write_fields(conn, &[(name, record)])
+}
+
 fn write_fields(
     conn: &rusqlite::Connection,
     fields: &[(&str, serde_json::Value)],
@@ -321,7 +394,7 @@ fn write_fields(
     Ok(())
 }
 
-fn read_field(
+pub(super) fn read_field(
     conn: &rusqlite::Connection,
     name: &str,
 ) -> rusqlite::Result<Option<serde_json::Value>> {

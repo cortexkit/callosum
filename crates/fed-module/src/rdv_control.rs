@@ -32,6 +32,7 @@ use crate::{
     rdv_relay::{RelayControlReceiver, RelayGrantTicket},
     rdv_renew::Renewal,
     runtime::{CandidatePublicationHealth, RendezvousHealth, RendezvousRuntime, Shared},
+    secret_source::SignedOut,
     wan_mapping::{
         BoundInterface, IgdPortMapper, NativeIgdPortMapper, ObservedAddressEcho,
         PortMappingController, ReachabilityMemory, ReachabilityProbe, RendezvousAddressEcho,
@@ -265,13 +266,8 @@ impl ControlCredentials for CallosumCredentials {
             .optional_authentication_credential()
             .map_err(ControlError::LocalCredential)?
         else {
-            if secrets
-                .deleted_account_id()
-                .is_ok_and(|account| account.is_some())
-            {
-                self.0
-                    .health
-                    .set_rendezvous(RendezvousHealth::AccountDeleted);
+            if let Ok(Some(reason)) = secrets.signed_out() {
+                self.0.health.set_rendezvous(signed_out_health(reason));
             }
             return Err(ControlError::NotEnrolled);
         };
@@ -306,6 +302,13 @@ fn control_credential(credential: RendezvousCredential) -> ControlCredential {
     ControlCredential {
         device_token: credential.device_token,
         account_signing_key: credential.account_signing_key,
+    }
+}
+
+fn signed_out_health(reason: SignedOut) -> RendezvousHealth {
+    match reason {
+        SignedOut::AccountDeleted => RendezvousHealth::AccountDeleted,
+        SignedOut::DeviceRemoved => RendezvousHealth::DeviceRemoved,
     }
 }
 
@@ -349,6 +352,27 @@ impl ControlHooks for CallosumControl<'_> {
             return true;
         }
         false
+    }
+
+    async fn device_removed(&self, _account: &str, bearer: &str) -> bool {
+        let Ok(secrets) = self.shared.secrets() else {
+            return false;
+        };
+        let health = Arc::clone(&self.shared.health);
+        let bearer = bearer.to_owned();
+        crate::blocking::run_blocking("removed computer sign-out", move || {
+            if secrets.sign_out_removed_computer(&bearer) {
+                health.set_rendezvous(RendezvousHealth::DeviceRemoved);
+            }
+            // The local operation that found the removal may have signed out
+            // already. A newer sign-in keeps its connection.
+            matches!(secrets.optional_authentication_credential(), Ok(None))
+        })
+        .await
+        .unwrap_or_else(|error| {
+            tracing::error!(target: "rdv-control", %error, "could not sign out the removed computer");
+            false
+        })
     }
 
     fn credential_error(&self, invalid: bool) {

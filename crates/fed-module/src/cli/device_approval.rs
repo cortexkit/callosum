@@ -653,7 +653,23 @@ pub(crate) fn daemon_remove(
         )
         .map_err(cli_error)?
     } else if params.target.as_deref() == Some(&device.public().to_hex()) {
-        self_revoke(&http, &device, &identity.account_id, input).map_err(cli_error)?
+        let view = self_revoke(&http, &device, &identity.account_id, input).map_err(cli_error)?;
+        // Only a finished removal of exactly this computer ends its sign-in.
+        if view.state == "removed"
+            && view.kind == "revoke"
+            && view.account == identity.account_id
+            && view.target_roster == "rendezvous"
+            && view.target_device_id == identity.x25519_pubkey_hex
+        {
+            context.sign_out_now(
+                &cortexkit_fed_client::renewal::CheckedCredential {
+                    account_id: identity.account_id.clone(),
+                    device_token: token.clone(),
+                },
+                crate::secret_source::SignedOut::DeviceRemoved,
+            );
+        }
+        view
     } else {
         let view = initiate_removal(
             &http,

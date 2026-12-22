@@ -469,9 +469,12 @@ fn enrollment_refuses_changed_account_pin_without_writes() {
         assert!(message.contains("account_key_mismatch"));
         assert!(message.contains(&format!("{:?}", old_pin.key_id)));
         assert!(message.contains(&format!("{:?}", reply.account_signing_key.key_id)));
-        assert!(message.contains("fresh interactive login"));
-        assert!(message.contains("explicit local reset"));
-        assert!(message.contains("not implemented"));
+        assert!(message.contains("enrollment cannot reset the pin"));
+        assert!(message.contains(
+            "If this computer is signed out and you reset the account, run `ck callosum join accept-new-key`"
+        ));
+        assert!(message.contains("If you did not reset it, stop and ask for help."));
+        assert!(message.contains("no command yet for a computer that is still signed in"));
         assert_eq!(
             install_file_bytes(&dir),
             before,
@@ -2657,8 +2660,12 @@ mod join_flow {
         let request = proofs_request(&material, &machine, "Studio computer");
         let other_machine = proofs_request(&material, &ed25519_hex(9), "Studio computer");
         assert_eq!(
-            call(&h, PROOFS, other_machine).await.unwrap_err().0,
-            REFUSED
+            call(&h, PROOFS, other_machine).await.unwrap_err().1["detail"],
+            json!({"reason": "mismatch"})
+        );
+        assert_eq!(
+            call(&h, PROOFS, json!({})).await.unwrap_err().1["detail"],
+            json!({"reason": "invalid_request"})
         );
         let mut other_name = request.clone();
         other_name["name"] = json!("Another name");
@@ -2726,7 +2733,10 @@ mod join_flow {
         // While that join waits, no second one can start.
         let (code, refusal) = call(&h, MATERIAL, material_params()).await.unwrap_err();
         assert_eq!(code, REFUSED);
-        assert_eq!(refusal["detail"]["enrollment_id"], ID);
+        assert_eq!(
+            refusal["detail"],
+            json!({"reason": "already_waiting", "enrollment_id": ID})
+        );
         assert_eq!(server.finish(), 2);
     }
 
@@ -3335,9 +3345,486 @@ mod join_flow {
                 .is_none());
             let (code, result) = call(&h, STATUS, json!({})).await.unwrap_err();
             assert_eq!(code, REFUSED);
-            assert_eq!(result["detail"]["enrollment_id"], ID);
+            assert_eq!(
+                result["detail"],
+                json!({"reason": "ended", "enrollment_id": ID})
+            );
             assert_eq!(result["message"], format!("the join ended: {reason}"));
             assert_eq!(server.finish(), 1);
+        }
+    }
+
+    /// Joining again after the account no longer has this computer.
+    mod joining_again {
+        use super::*;
+
+        const TOKEN_ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FB4";
+        const RENEWAL_CHALLENGE: &str = "/v1/device/token/renew/challenge";
+
+        /// A device token of this computer. `Step` compares static bearers.
+        fn token(device: &DeviceKeypair, account: &str, token_id: &str) -> &'static str {
+            let claims = json!({
+                "account_id": account, "x25519_pubkey_hex": device.public().to_hex(),
+                "token_id": token_id, "token_version": "1", "expires_at_ms": "2000000000000",
+            });
+            Box::leak(
+                format!(
+                    "{}.seal",
+                    URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
+                )
+                .into_boxed_str(),
+            )
+        }
+
+        fn sign_in(h: &Harness, token: &str) {
+            h.context
+                .secrets
+                .publish_sign_in(token.into(), active().account_signing_key)
+                .unwrap();
+        }
+
+        fn self_removal(device: &DeviceKeypair, state: &str) -> Vec<Step> {
+            let challenge = d_challenge(&removal(device, "pending"), device, "authorize");
+            vec![
+                Step::post("/v1/device/removals/self/challenge", challenge).bearer(None),
+                Step::post(
+                    "/v1/device/removals/self",
+                    json!({"removal": removal(device, state)}),
+                )
+                .bearer(None),
+            ]
+        }
+
+        async fn remove_this_computer(h: &Harness) -> Value {
+            let own = removal(&h.device, "pending");
+            call(
+                h,
+                crate::secret_ops::REMOVE,
+                json!({
+                    "target": own.target_device_id,
+                    "confirmed": {
+                        "id": own.target_device_id, "ed25519": own.ed25519_pubkey_hex,
+                        "fingerprint": own.target_approval_fingerprint,
+                    },
+                    "code": own.validate().unwrap(),
+                }),
+            )
+            .await
+            .unwrap()
+        }
+
+        #[tokio::test]
+        async fn a_computer_that_removed_itself_can_join_again() {
+            let device = Arc::new(DeviceKeypair::generate().unwrap());
+            let server = Server::new(self_removal(&device, "removed"));
+            let h = harness_with_device(&server.url, Some(ed25519_hex(6)), device);
+            sign_in(&h, token(&h.device, ACCOUNT, TOKEN_ID));
+
+            assert_eq!(remove_this_computer(&h).await["state"], "removed");
+            let material = call(&h, MATERIAL, material_params())
+                .await
+                .expect("a removed computer must be able to join again");
+            assert_eq!(
+                material["x25519_pubkey_hex"],
+                h.device.public().to_hex(),
+                "it joins with the key it had"
+            );
+            assert_eq!(server.finish(), 2, "the removal's answer is proof enough");
+            let record = h
+                .context
+                .secrets
+                .store()
+                .enrollment_field("removed_from_account")
+                .unwrap()
+                .unwrap();
+            assert_eq!(record["account_id"], ACCOUNT);
+            assert!(record["removed_at_ms"].as_u64().unwrap() > 0);
+            assert!(!h._dir.credential().exists());
+        }
+
+        fn renewal_challenge(token: &'static str) -> Step {
+            Step::post(
+                RENEWAL_CHALLENGE,
+                json!({"challenge_id": CHALLENGE, "nonce": NONCE, "expires_at_ms": "2000000000000"}),
+            )
+            .bearer(Some(token))
+            .check(|request| assert_eq!(request.body, Value::Null))
+        }
+
+        fn signed_out(h: &Harness) -> Option<crate::secret_source::SignedOut> {
+            h.context.secrets.signed_out().unwrap()
+        }
+
+        /// A removal that the service has recorded but not finished isn't proof by itself;
+        /// the check that follows it is.
+        #[tokio::test]
+        async fn a_removal_that_is_still_retiring_is_checked_once() {
+            for (removed, expected) in [
+                (true, Some(crate::secret_source::SignedOut::DeviceRemoved)),
+                (false, None),
+            ] {
+                let device = Arc::new(DeviceKeypair::generate().unwrap());
+                let token = token(&device, ACCOUNT, TOKEN_ID);
+                let mut steps = self_removal(&device, "retiring");
+                steps.push(if removed {
+                    renewal_challenge(token).refusal(401, "device_removed")
+                } else {
+                    renewal_challenge(token)
+                });
+                let server = Server::new(steps);
+                let h = harness_with_device(&server.url, Some(ed25519_hex(6)), device);
+                sign_in(&h, token);
+                assert_eq!(remove_this_computer(&h).await["state"], "retiring");
+                assert_eq!(signed_out(&h), expected);
+                assert_eq!(h.context.secrets.token().is_ok(), !removed);
+                assert_eq!(server.finish(), 3);
+            }
+        }
+
+        /// The computer was off when it was removed, so the join is its first contact. A
+        /// deleted account ends the same way, with its own reason.
+        #[tokio::test]
+        async fn joining_finds_out_that_the_old_sign_in_is_over() {
+            use crate::secret_source::SignedOut;
+            for (status, code, expected) in [
+                (401, "device_removed", SignedOut::DeviceRemoved),
+                (403, "account_deleted", SignedOut::AccountDeleted),
+            ] {
+                let device = Arc::new(DeviceKeypair::generate().unwrap());
+                let token = token(&device, ACCOUNT, TOKEN_ID);
+                let server = Server::new(vec![renewal_challenge(token).refusal(status, code)]);
+                let h = harness_with_device(&server.url, Some(ed25519_hex(6)), device);
+                sign_in(&h, token);
+                let peer = DeviceKeypair::generate().unwrap().public();
+                let trust =
+                    crate::roster::RosterEntry::local(crate::roster::LocalTrust::Verified, 1);
+                let store = h.context.secrets.store();
+                store.roster_upsert(peer, trust.clone()).unwrap();
+
+                call(&h, MATERIAL, material_params()).await.expect(code);
+                assert_eq!(signed_out(&h), Some(expected), "{code}");
+                assert!(!h._dir.credential().exists(), "{code}");
+                assert_eq!(
+                    store
+                        .enrollment_field("removed_from_account")
+                        .unwrap()
+                        .is_some(),
+                    expected == SignedOut::DeviceRemoved,
+                    "only a removal may be recorded as one: {code}"
+                );
+                assert_eq!(
+                    store.roster_entry(peer).unwrap(),
+                    Some(trust),
+                    "a sign-out keeps the paired devices: {code}"
+                );
+                assert_eq!(server.finish(), 1, "{code}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_member_and_a_replaced_token_stay_joined() {
+            for refusal in [None, Some("revoked"), Some("auth_failed")] {
+                let device = Arc::new(DeviceKeypair::generate().unwrap());
+                let token = token(&device, ACCOUNT, TOKEN_ID);
+                let step = renewal_challenge(token);
+                let server = Server::new(vec![match refusal {
+                    Some(code) => step.refusal(401, code),
+                    None => step,
+                }]);
+                let h = harness_with_device(&server.url, Some(ed25519_hex(6)), device);
+                sign_in(&h, token);
+                let (code, reply) = call(&h, MATERIAL, material_params()).await.unwrap_err();
+                assert_eq!(code, REFUSED);
+                assert_eq!(reply["detail"], json!({"reason": "already_joined"}));
+                assert_eq!(
+                    reply["message"],
+                    "this computer has already joined an account"
+                );
+                assert_eq!(h.context.secrets.token().unwrap(), token, "{refusal:?}");
+                assert_eq!(server.finish(), 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn a_service_that_does_not_answer_leaves_the_join_to_be_tried_again() {
+            // The second listener accepts a connection and never answers.
+            let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+            let silent_url = format!("http://{}/", silent.local_addr().unwrap());
+            for url in ["http://127.0.0.1:9", &silent_url] {
+                let h = harness(url, Some(ed25519_hex(6)));
+                let token = token(&h.device, ACCOUNT, TOKEN_ID);
+                sign_in(&h, token);
+                let (code, _) = tokio::time::timeout(
+                    Duration::from_secs(25),
+                    call(&h, MATERIAL, material_params()),
+                )
+                .await
+                .expect("the check must give up before the HTTP client does")
+                .unwrap_err();
+                assert_eq!(code, "fed_target_unavailable");
+                assert_eq!(h.context.secrets.token().unwrap(), token);
+                assert_eq!(signed_out(&h), None);
+            }
+        }
+
+        /// The token's own expiry decides nothing: the service answers for the device, and
+        /// a refusal it never gives there leaves the question open.
+        #[tokio::test]
+        async fn an_expired_token_is_judged_by_the_service_alone() {
+            for (refusal, expected, reason) in [
+                (None, REFUSED, json!({"reason": "already_joined"})),
+                (
+                    Some("device_token_expired"),
+                    "fed_target_unavailable",
+                    Value::Null,
+                ),
+            ] {
+                let device = Arc::new(DeviceKeypair::generate().unwrap());
+                let claims = json!({
+                    "account_id": ACCOUNT, "x25519_pubkey_hex": device.public().to_hex(),
+                    "token_id": TOKEN_ID, "token_version": "1", "expires_at_ms": "1",
+                });
+                let token: &'static str = Box::leak(
+                    format!(
+                        "{}.seal",
+                        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
+                    )
+                    .into_boxed_str(),
+                );
+                let step = renewal_challenge(token);
+                let server = Server::new(vec![match refusal {
+                    Some(code) => step.refusal(401, code),
+                    None => step,
+                }]);
+                let h = harness_with_device(&server.url, Some(ed25519_hex(6)), device);
+                sign_in(&h, token);
+                let (code, reply) = call(&h, MATERIAL, material_params()).await.unwrap_err();
+                assert_eq!(code, expected);
+                assert_eq!(reply["detail"], reason);
+                assert_eq!(h.context.secrets.token().unwrap(), token);
+                assert_eq!(signed_out(&h), None);
+                assert_eq!(server.finish(), 1);
+            }
+        }
+
+        fn ready_pair(device: &DeviceKeypair, machine: &str) -> EnrollmentView {
+            let mut view = pair_view(device, machine, "active");
+            view.state_version = "2".into();
+            view.access_ready = false;
+            view
+        }
+
+        /// One status round that collects the credential, signed by `key`.
+        fn collect(
+            device: &DeviceKeypair,
+            machine: &str,
+            token: &str,
+            key: &AccountSigningKeyPair,
+        ) -> Vec<Step> {
+            let ready = ready_pair(device, machine);
+            let credential = ActiveEnrollment {
+                enrollment_id: ID.into(),
+                device_token: token.into(),
+                token_expires_at_ms: DecimalString::from(2000000000000),
+                account_signing_key: key.pin(),
+                registry_snapshot: enrollment_snapshot(key),
+            };
+            vec![
+                Step::get(&path(""), status(&ready)),
+                Step::post(&path("/proof/challenge"), p_challenge(&ready, "collect")),
+                Step::post(&path("/collect"), EnrollmentSuccess::Active(credential)),
+            ]
+        }
+
+        async fn accept(
+            h: &Harness,
+            params: Value,
+            answer: Result<(), subc_client_rs::OperatorConfirmError>,
+        ) -> (subc_client_rs::HandlerOutcome, bool) {
+            let asked = std::cell::Cell::new(false);
+            let outcome = crate::pair_join::accept_new_key(
+                Some(h.context.clone()),
+                Some(&Principal::Direct),
+                &json!({ "params": params }),
+                |prompt| {
+                    asked.set(true);
+                    assert!(prompt.chars().count() <= crate::trust_confirmation::MAX_PROMPT_CHARS);
+                    async move { answer }
+                },
+            )
+            .await;
+            (outcome, asked.get())
+        }
+
+        fn replied(outcome: subc_client_rs::HandlerOutcome) -> Value {
+            match outcome {
+                subc_client_rs::HandlerOutcome::Response(bytes) => {
+                    serde_json::from_slice(&bytes).unwrap()
+                }
+                other => panic!("unexpected outcome {other:?}"),
+            }
+        }
+
+        fn removed_with_saved_join(h: &Harness, machine: &str) {
+            let old = token(&h.device, ACCOUNT, TOKEN_ID);
+            sign_in(h, old);
+            assert!(h.context.secrets.sign_out_removed_computer(old));
+            seed_pending(h, machine);
+        }
+
+        /// The account can be joined again with the key it had. Its sign-in ends the record.
+        #[tokio::test]
+        async fn the_same_account_is_joined_again_with_its_known_key() {
+            let machine = ed25519_hex(6);
+            let device = Arc::new(DeviceKeypair::generate().unwrap());
+            let key = AccountSigningKeyPair::from_seed("account-key", [7; 32]);
+            let new = token(&device, ACCOUNT, "01ARZ3NDEKTSV4RRFFQ69G5FB5");
+            let server = Server::new(collect(&device, &machine, new, &key));
+            let h = harness_with_device(&server.url, Some(machine.clone()), device);
+            removed_with_saved_join(&h, &machine);
+            assert_eq!(
+                call(&h, STATUS, json!({})).await.unwrap(),
+                json!({"state": "active", "enrollment_id": ID, "account": ACCOUNT})
+            );
+            assert_eq!(h.context.secrets.token().unwrap(), new);
+            assert_eq!(signed_out(&h), None);
+            assert_eq!(server.finish(), 3);
+        }
+
+        #[tokio::test]
+        async fn a_changed_account_key_needs_the_persons_consent() {
+            use subc_client_rs::OperatorConfirmError;
+
+            let machine = ed25519_hex(6);
+            let device = Arc::new(DeviceKeypair::generate().unwrap());
+            let key = AccountSigningKeyPair::from_seed("reset-key", [8; 32]);
+            let new = token(&device, ACCOUNT, "01ARZ3NDEKTSV4RRFFQ69G5FB5");
+            let mut steps = collect(&device, &machine, new, &key);
+            steps.extend(collect(&device, &machine, new, &key));
+            steps.extend(collect(&device, &machine, new, &key));
+            let server = Server::new(steps);
+            let h = harness_with_device(&server.url, Some(machine.clone()), device);
+            removed_with_saved_join(&h, &machine);
+            let refused_for_key = |result: Result<Value, (String, Value)>| {
+                let (code, refusal) = result.unwrap_err();
+                assert_eq!(code, REFUSED);
+                assert_eq!(
+                    refusal,
+                    json!({
+                        "message": "The signing key of this account has changed since this computer was removed. If you reset the account, run ck callosum join accept-new-key. If you didn't, stop and ask for help.",
+                        "detail": {"reason": "account_key_mismatch", "enrollment_id": ID},
+                    })
+                );
+            };
+            refused_for_key(call(&h, STATUS, json!({})).await);
+
+            let (declined, asked) =
+                accept(&h, json!({}), Err(OperatorConfirmError::Declined)).await;
+            assert!(asked);
+            assert!(
+                matches!(declined, subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_operator_confirmation_refused")
+            );
+            // Declining changed nothing: the key is still checked, and the join still waits.
+            refused_for_key(call(&h, STATUS, json!({})).await);
+
+            // Without a prompt on this computer, the person types yes in the terminal.
+            let (typed, _) = accept(
+                &h,
+                json!({}),
+                Err(OperatorConfirmError::PresenceUnsupportedPlatform),
+            )
+            .await;
+            let subc_client_rs::HandlerOutcome::ErrorWithDetail { code, detail, .. } = typed else {
+                panic!("expected a typed confirmation")
+            };
+            assert_eq!(code, crate::trust_confirmation::TYPED_REQUIRED);
+            let (accepted, _) = accept(
+                &h,
+                json!({"confirm": detail["confirm"]}),
+                Err(OperatorConfirmError::PresenceUnsupportedPlatform),
+            )
+            .await;
+            assert_eq!(
+                replied(accepted),
+                json!({"state": "active", "enrollment_id": ID, "account": ACCOUNT}),
+                "accepting finishes the saved join"
+            );
+            assert_eq!(h.context.secrets.token().unwrap(), new);
+            assert_eq!(server.finish(), 9);
+        }
+
+        #[tokio::test]
+        async fn accepting_a_new_key_is_only_for_a_signed_out_computer() {
+            let h = harness("http://127.0.0.1:9", Some(ed25519_hex(6)));
+            let refusal = crate::pair_join::accept_new_key(
+                Some(h.context.clone()),
+                Some(&Principal::Unverified),
+                &json!({}),
+                |_| async { panic!("nobody may be asked for another caller") },
+            )
+            .await;
+            assert!(
+                matches!(refusal, subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_not_authorized")
+            );
+
+            let old = token(&h.device, ACCOUNT, TOKEN_ID);
+            sign_in(&h, old);
+            let (outcome, asked) = accept(&h, json!({}), Ok(())).await;
+            assert!(!asked, "a signed-in computer has nothing to accept");
+            let subc_client_rs::HandlerOutcome::ErrorWithDetail { code, detail, .. } = outcome
+            else {
+                panic!("expected a refusal")
+            };
+            assert_eq!(code, REFUSED);
+            assert_eq!(detail, json!({"reason": "already_joined"}));
+
+            let secrets = &h.context.secrets;
+            secrets.sign_out_removed_computer(old);
+            // A saved join of another account doesn't concern the kept key.
+            let mut other = seed_pending(&h, &ed25519_hex(6));
+            other.enrollment.account = "01ARZ3NDEKTSV4RRFFQ69G5FB1".into();
+            cortexkit_fed_client::enrollment::EnrollmentStore::write_pending(
+                secrets.as_ref(),
+                &serde_json::to_vec(&other).unwrap(),
+            )
+            .unwrap();
+            let (_, asked) = accept(&h, json!({}), Ok(())).await;
+            assert!(!asked);
+            assert!(secrets.signed_out_key().unwrap().is_some());
+
+            cortexkit_fed_client::enrollment::EnrollmentStore::delete_pending(secrets.as_ref())
+                .unwrap();
+            let (outcome, asked) = accept(&h, json!({}), Ok(())).await;
+            assert!(asked);
+            assert_eq!(replied(outcome), json!({"state": "none"}));
+            assert_eq!(secrets.signed_out_key().unwrap(), None);
+            assert_eq!(
+                signed_out(&h),
+                Some(crate::secret_source::SignedOut::DeviceRemoved),
+                "only the key is given up"
+            );
+        }
+
+        #[test]
+        fn refusal_reasons_are_the_documented_list() {
+            use crate::pair_join::RefusalReason::*;
+            let documentation = include_str!("../../../../docs/push-wire.md");
+            for (reason, name) in [
+                (AlreadyJoined, "already_joined"),
+                (AlreadyWaiting, "already_waiting"),
+                (NoMachineKey, "no_machine_key"),
+                (NoMaterial, "no_material"),
+                (Mismatch, "mismatch"),
+                (InvalidRequest, "invalid_request"),
+                (Ended, "ended"),
+                (AccountKeyMismatch, "account_key_mismatch"),
+            ] {
+                assert_eq!(json!(reason), name);
+                assert!(
+                    documentation.contains(&format!("| `{name}` |")),
+                    "push-wire must list {name}"
+                );
+            }
         }
     }
 }

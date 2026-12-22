@@ -1224,6 +1224,8 @@ empty device token returns the typed `not_enrolled` refusal, while an unreadable
 or invalid credential returns `credential_invalid`. When the cloud deletes this
 computer's account, the daemon discards its credential and returns
 `account_deleted` with detail `{"account_id":"…"}` until a new join succeeds.
+A computer that was removed from its account has no credential either and returns
+`not_enrolled`.
 The query is local-only and
 is refused to federation peers even if an expose list names it.
 
@@ -1322,7 +1324,7 @@ A failure reported by the cloud or the enrollment client returns
 `fed_operation_failed` with its message. A local failure to complete the
 operation returns `fed_target_unavailable`.
 
-## Local computer join: `callosum.join_material`, `join_proofs`, `join_adopt`, `join_status`, `join_cancel`
+## Local computer join: `callosum.join_material`, `join_proofs`, `join_adopt`, `join_status`, `join_cancel`, `join_accept_new_key`
 
 These give `ck account` this computer's half when it adds the whole computer to an
 account with one sign-in and one approval (a "computer pair" in CortexKit Account
@@ -1334,10 +1336,24 @@ success, 3 when the step is refused, and 4 when the daemon, vault or cloud did n
 answer, so the same call may pass later; on 3 and 4 it prints
 `{"error":{"code","message","detail"?}}`, also when the input is refused.
 
-The five operations follow the rules of the section above: direct caller only,
+The operations follow the rules of the section above: direct caller only,
 never federated, run one at a time with enrollment, login and withdrawal. A refusal
 is `fed_join_refused`; an unanswered vault, store or cloud is
-`fed_target_unavailable`. The boundary is the local user: any program the person
+`fed_target_unavailable`. Every `fed_join_refused` carries `detail.reason`, one of
+this closed list. `detail` keeps its other members, such as `enrollment_id`.
+
+| `detail.reason` | Meaning |
+| --- | --- |
+| `already_joined` | This computer is signed in to an account. |
+| `already_waiting` | An enrollment is already saved here and waits for approval. |
+| `no_machine_key` | The vault has no account machine key under that id, or doesn't let callosum read it. |
+| `no_material` | No join material or proofs are kept here for this step. |
+| `mismatch` | The request is about another computer, key, account, name or join. |
+| `invalid_request` | The request is malformed. |
+| `ended` | The join was cancelled or refused, or it expired. |
+| `account_key_mismatch` | The account has another signing key than the one this computer knows. |
+
+The boundary is the local user: any program the person
 runs can call them, and the vault signs with the account machine key for any such
 program.
 
@@ -1354,9 +1370,14 @@ another sign-in over the join.
   "capabilities"}`. `rendezvous_url` is the https base this computer's device
   half uses; the registration goes there. The push-seal key is staged and stays
   the same on every retry until a join is adopted or cancelled. It refuses when
-  this computer already has a credential, when a join is already waiting (with
-  `detail.enrollment_id`), and when the vault holds no key under that id, so `ck
+  a join is already waiting (with `detail.enrollment_id`), when this computer is
+  still in an account, and when the vault holds no key under that id, so `ck
   account` calls it before the sign-in page opens.
+  If this computer has a credential, callosum first asks the cloud once whether
+  it still counts, for at most 5 seconds. If the computer was removed or the
+  account was deleted, this computer signs out of it and the call goes on. An
+  expired credential of a computer that is still in the account still counts. If the cloud doesn't answer, the call returns
+  `fed_target_unavailable` and nothing changes.
 - `callosum.join_proofs` takes exactly `{"machine_key_id","account","flow_id",
   "challenge_id","nonce","expires_at_ms","server_eph_x25519_pubkey",
   "pair_approval_fingerprint","metadata_sha256","machine_ed25519_pubkey_hex",
@@ -1387,7 +1408,10 @@ another sign-in over the join.
   last join ended: `active` again, or `fed_join_refused` with
   `detail.enrollment_id` for a join that ended (cancelled, refused or expired);
   `{"state":"none"}` when no join has run since the last `join_material`. A cloud
-  that does not answer is `fed_target_unavailable`, with the join kept. Nothing
+  that does not answer is `fed_target_unavailable`, with the join kept. If this
+  computer was signed out of the same account before and the account's signing key
+  has changed since, the call is refused with `account_key_mismatch`. The join
+  stays saved until the person accepts the new key or cancels the join. Nothing
   else polls a saved join, so `ck account` calls this each time it checks its own
   half. While the daemon is running, a call before the saved join's poll delay
   elapses answers `pending` without another cloud request.
@@ -1395,6 +1419,18 @@ another sign-in over the join.
   the attempt and discards the staged push-seal key; after adopt it withdraws the
   saved join from the cloud, which discards the key with it. It replies
   `{"cancelled": true}`, or `false` when there was nothing to stop.
+- `callosum.join_accept_new_key` takes `{}` and accepts the new signing key of the
+  account that this computer was signed out of. A person runs it as `ck callosum
+  join accept-new-key`, after resetting the account. Callosum first asks the
+  person to verify that it's them. Where the computer has no prompt for that, it
+  refuses with `fed_operator_typed_confirmation_required`, and the call is
+  repeated with the `confirm` token from `detail` after a typed yes. A declined
+  confirmation is `fed_operator_confirmation_refused` (exit status 3) and changes
+  nothing. Callosum then forgets only the key it kept for that account, runs one
+  status round of the saved join and answers as `join_status` does. With no join
+  saved it replies `{"state":"none"}`, and the person runs `ck account login`. It
+  asks nothing if no key is kept for the saved join's account. On a computer that
+  is signed in it is refused with `already_joined`.
 
 ## Local device approvals: `callosum.device_approvals_read`, `callosum.device_approvals_watch`, `callosum.device_approval_answer`
 
@@ -2142,6 +2178,19 @@ approval. `null` does not prove the cloud connection is up. Detailed errors stay
 in local diagnostics; desktop and terminal readers should display this reason
 without using it as an authorization decision. Older builds omit the field.
 
+### Signed-out health in `health.check`
+
+`rendezvous` and `account` name why a computer is signed out of an account that it
+had joined. Health stays `ok`, and the summary is one of these sentences:
+
+| `rendezvous` and `account` | Summary |
+| --- | --- |
+| `account_deleted` | Signed out: this computer's CortexKit account was deleted. |
+| `device_removed` | This computer was removed from your account. To add it again, run ck account login. |
+
+The state survives a restart and ends with the next sign-in. A computer that never
+joined an account reports `not_enrolled`, without a summary.
+
 ### Identity health in `health.check`
 
 The nullable `identity_error` metric carries only two fixed safe strings:
@@ -2528,9 +2577,14 @@ bytes are pinned in `test-vectors/computer-pairing-ops-v8/`.
 The rows are the account registry names the `ck callosum pair` picker lists,
 limited to computer platforms (`macos`, `windows`, `linux`), without this
 computer's own key, ordered by name. `name` passes through
-`fed_core::pairing::display_safe`. `state` is `available` (no roster row, or a
-pending one), `paired` (effectively verified on the roster) or `unavailable`
-(tombstoned, or revoked, dissolved or suspended on the roster). `registry` is
+`fed_core::pairing::display_safe`. `state` is `available` (no roster row, a
+pending one, or a pairing that ended because this computer was removed from the
+account and joined it again), `paired` (effectively verified on the roster) or `unavailable`
+(tombstoned, or revoked, dissolved or suspended on the roster). When this computer
+joins again after a removal, it remembers which computers were paired with it. The
+other computers drop their half when they see the re-enrollment, so each of these
+is `available` until it is paired again; its roster row stays as it is until then.
+`registry` is
 `waiting`, with no devices, until this computer holds a signed account device
 list for its selected credential. Other params receive `fed_bad_request`; a
 store failure receives `fed_target_unavailable`.
@@ -2586,7 +2640,8 @@ slice of that folder).
 hex>}` and replies `{"window_id": <integer>, "expires_at_ms": <integer>}`. The
 fingerprint must name a computer that `pairing_candidates_read` reports as
 `available` and that the profile doesn't already name; otherwise the reply is
-`fed_bad_request`. Opening ends any older computer pairing window, and its
+`fed_bad_request`. A computer that is still named from a pairing that ended when
+one of the two computers was removed and joined the account again is accepted. Opening ends any older computer pairing window, and its
 sessions get `bye {code:"fed_pairing_expired"}`. The window lives five minutes.
 Its role (dialer or acceptor) is frozen from the two keys, and the target's
 registry coordinates are pinned for the grant. A computer with no machine id
@@ -2983,6 +3038,7 @@ it.
 | `callosum.join_adopt` | Direct caller (`ck account`) | Never federated |
 | `callosum.join_status` | Direct caller (`ck account`) | Never federated |
 | `callosum.join_cancel` | Direct caller (`ck account`) | Never federated |
+| `callosum.join_accept_new_key` | Direct caller (`ck` commands) | Never federated |
 | `callosum.devices_read` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.devices_watch` | Direct caller (`ck` terminal app, desktop app) | Never federated |
 | `callosum.sharing_set` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |

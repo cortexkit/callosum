@@ -310,7 +310,7 @@ impl SecretSource {
         }
         {
             let mut state = source.token.lock().unwrap_or_else(|p| p.into_inner());
-            source.restore_deleted_account(&mut state)?;
+            source.restore_sign_out(&mut state)?;
         }
         source
             .store

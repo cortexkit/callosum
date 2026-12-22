@@ -841,13 +841,19 @@ impl HealthState {
     ) -> (HealthStatus, Option<String>, serde_json::Value) {
         // The snapshot takes several std mutexes; keep it off async workers.
         let health = Arc::clone(self);
-        let (issues, metrics) = run_blocking("health snapshot", move || {
-            (health.issues(), health.snapshot())
+        let (issues, signed_out, metrics) = run_blocking("health snapshot", move || {
+            let rendezvous = *crate::lock_poison::lock(&health.rendezvous);
+            (
+                health.issues(),
+                rendezvous.signed_out_summary(),
+                health.snapshot(),
+            )
         })
         .await
         .unwrap_or_else(|error| {
             (
                 HealthIssues::default(),
+                None,
                 serde_json::json!({"error": error.to_string()}),
             )
         });
@@ -869,16 +875,16 @@ impl HealthState {
         } else {
             HealthStatus::Ok
         };
-        let summary = issues.summary(identity_ready).or_else(|| {
-            (metrics["account"] == "account_deleted")
-                .then(|| "Signed out: this computer's CortexKit account was deleted.".to_owned())
-        });
+        let summary = issues
+            .summary(identity_ready)
+            .or_else(|| signed_out.map(str::to_owned));
         (status, summary, metrics)
     }
 
     pub fn set_rendezvous(&self, status: RendezvousHealth) {
         let mut current = crate::lock_poison::lock(&self.rendezvous);
-        if *current == RendezvousHealth::AccountDeleted && status == RendezvousHealth::NotEnrolled {
+        // Not being signed in is what every sign-out looks like; keep the reason.
+        if current.signed_out_summary().is_some() && status == RendezvousHealth::NotEnrolled {
             return;
         }
         *current = status;
@@ -888,6 +894,7 @@ impl HealthState {
                 | RendezvousHealth::Disabled
                 | RendezvousHealth::NotEnrolled
                 | RendezvousHealth::AccountDeleted
+                | RendezvousHealth::DeviceRemoved
                 | RendezvousHealth::WaitingForApproval
         ) {
             self.set_rendezvous_credential_error(false);
@@ -1321,6 +1328,7 @@ impl HealthState {
             "account": match rendezvous {
                 RendezvousHealth::NotEnrolled => Some("not_enrolled"),
                 RendezvousHealth::AccountDeleted => Some("account_deleted"),
+                RendezvousHealth::DeviceRemoved => Some("device_removed"),
                 _ => None,
             },
             "rendezvous": rendezvous,
