@@ -252,6 +252,22 @@ impl LocalCatalog {
         }
         self
     }
+
+    /// The catalog as it is while `module` restarts: listed, but without a
+    /// process to pin to.
+    #[cfg(test)]
+    pub(crate) fn with_restarting(mut self, module: &str) -> Self {
+        let entry = Arc::make_mut(&mut self.phone_declarations)
+            .get_mut(module)
+            .unwrap();
+        (entry.incarnation, entry.spawn) = (None, None);
+        self.drain_offers = Some(CatalogDrainOffers {
+            sharing: self.sharing.clone(),
+            phone_declarations: Arc::clone(&self.phone_declarations),
+            modules: Arc::new([module.to_owned()].into()),
+        });
+        self
+    }
 }
 
 #[derive(Debug, Clone)]

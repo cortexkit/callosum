@@ -10,18 +10,8 @@ fn answers() -> Arc<FakeDispatch> {
     }))
 }
 
-fn restarting(mut catalog: LocalCatalog, module: &str) -> LocalCatalog {
-    let entry = Arc::make_mut(&mut catalog.phone_declarations)
-        .get_mut(module)
-        .unwrap();
-    entry.incarnation = None;
-    entry.spawn = None;
-    catalog.drain_offers = Some(crate::subc::CatalogDrainOffers {
-        sharing: Default::default(),
-        phone_declarations: Default::default(),
-        modules: Arc::new([module.to_owned()].into()),
-    });
-    catalog
+fn restarting(catalog: LocalCatalog, module: &str) -> LocalCatalog {
+    catalog.with_restarting(module)
 }
 
 /// A module that registered by itself: running, but without a process the

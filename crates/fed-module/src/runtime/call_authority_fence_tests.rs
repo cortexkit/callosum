@@ -105,11 +105,7 @@ async fn a_read_that_waited_out_a_restart_uses_the_current_authority() {
         let catalog = catalog.borrow().as_ref().unwrap().as_ref().unwrap().clone();
         (*catalog).clone()
     };
-    let mut restarting = running.clone();
-    let entry = Arc::make_mut(&mut restarting.phone_declarations)
-        .get_mut("remote")
-        .unwrap();
-    (entry.incarnation, entry.spawn) = (None, None);
+    let restarting = running.clone().with_restarting("remote");
     let (catalog, catalog_rx) = watch::channel(Some(Ok(Arc::new(restarting))));
     let (out, mut incoming) = mpsc::channel(2);
     let forwarder = Forwarder::with_execution_budget_and_authority(
