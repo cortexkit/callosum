@@ -251,12 +251,6 @@ struct FleetLease {
     cancelled: CancellationToken,
 }
 
-#[derive(Default)]
-struct Fence {
-    active: Option<FleetLease>,
-    generation: u64,
-}
-
 pub struct FleetCarrier {
     store: Arc<FedStore>,
     machine: String,
@@ -271,7 +265,15 @@ pub struct FleetCarrier {
     hub: Option<Arc<hub::FleetHub>>,
     signer: Option<Arc<dyn FleetSigner>>,
     identity_read: tokio::sync::Mutex<()>,
-    fence: Mutex<Fence>,
+    /// Asks for an early fleet read after one that failed.
+    identity_retry: tokio::sync::Notify,
+    /// The fleet this computer is in, for readers. Only [`Self::set_fleet`]
+    /// changes it, with `fence` held.
+    current: watch::Sender<Option<FleetLease>>,
+    /// Orders fleet changes against store writes made for a fleet. It counts
+    /// the fleets so far, and is held across those writes, so only blocking
+    /// threads take it.
+    fence: Mutex<u64>,
     keybook: Mutex<keybook::ComputerHistory>,
     results: Mutex<status::Results>,
     delivering: Mutex<Option<delivery::InFlight>>,
@@ -308,6 +310,8 @@ impl FleetCarrier {
             bucket: hub.clone().map(|hub| hub as Arc<dyn FleetBucket>),
             hub,
             identity_read: tokio::sync::Mutex::new(()),
+            identity_retry: tokio::sync::Notify::new(),
+            current: watch::Sender::new(None),
             fence: Mutex::default(),
             keybook: Mutex::default(),
             results: Mutex::default(),
@@ -328,11 +332,22 @@ impl FleetCarrier {
     }
 
     fn active(&self) -> Option<FleetLease> {
-        self.fence
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .active
-            .clone()
+        self.current.borrow().clone()
+    }
+
+    fn is_current(&self, lease: &FleetLease) -> bool {
+        self.current
+            .borrow()
+            .as_ref()
+            .is_some_and(|active| active.generation == lease.generation)
+    }
+
+    /// Run `write` if `lease` is still the current fleet, and keep the fleet
+    /// from changing until it returns. It can wait for a store write, so call
+    /// it from a blocking thread only.
+    fn while_current<T>(&self, lease: &FleetLease, write: impl FnOnce() -> T) -> Option<T> {
+        let _fence = self.fence.lock().unwrap_or_else(|p| p.into_inner());
+        self.is_current(lease).then(write)
     }
 
     fn signal(&self) {

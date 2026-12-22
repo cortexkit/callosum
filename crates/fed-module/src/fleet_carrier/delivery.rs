@@ -20,6 +20,8 @@ use super::{
 use crate::{blocking::run_blocking, store::SeenFleetContainer};
 
 const FLEET_REFRESH: Duration = Duration::from_secs(3600);
+const IDENTITY_RETRY: Duration = Duration::from_secs(1);
+const IDENTITY_RETRY_MAX: Duration = Duration::from_secs(60);
 const DELIVERY_RETRY: Duration = Duration::from_secs(600);
 const REOPEN: Duration = Duration::from_secs(5);
 
@@ -49,49 +51,75 @@ impl FleetCarrier {
         }
     }
 
+    /// Read the fleet hourly, and soon again after a read that failed.
     async fn refresh_identity(self: &Arc<Self>) {
-        let mut hourly = tokio::time::interval(FLEET_REFRESH);
-        hourly.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut backoff = IDENTITY_RETRY;
+        let mut next = Instant::now();
         loop {
-            hourly.tick().await;
-            self.refresh_fleet().await;
-        }
-    }
-
-    pub(super) async fn refresh_fleet(self: &Arc<Self>) {
-        let _read = self.identity_read.lock().await;
-        let current = self.identity.current().await;
-        let carrier = self.clone();
-        let _ = run_blocking("fleet identity fence", move || carrier.set_fleet(current)).await;
-    }
-
-    pub(super) fn set_fleet(&self, current: Result<Option<String>, String>) {
-        let mut fence = self.fence.lock().unwrap_or_else(|p| p.into_inner());
-        if matches!((&fence.active, &current), (Some(old), Ok(Some(id))) if old.id == *id) {
-            return;
-        }
-        if let Some(old) = fence.active.take() {
-            old.cancelled.cancel();
-        }
-        if let Ok(current) = current {
-            match self.store.fleet_drop_other_outboxes(current.as_deref()) {
-                Ok(()) => {
-                    if let Some(id) = current {
-                        fence.generation = fence.generation.wrapping_add(1);
-                        fence.active = Some(FleetLease {
-                            id,
-                            generation: fence.generation,
-                            cancelled: CancellationToken::new(),
-                        });
+            tokio::select! {
+                () = tokio::time::sleep_until(next) => {
+                    if self.refresh_fleet().await {
+                        backoff = IDENTITY_RETRY;
+                        next = Instant::now() + FLEET_REFRESH;
+                    } else {
+                        next = Instant::now() + backoff;
+                        backoff = (backoff * 2).min(IDENTITY_RETRY_MAX);
                     }
                 }
-                Err(error) => {
-                    tracing::warn!(target: "runtime", %error, "could not fence the old fleet's outbox")
+                () = self.identity_retry.notified() => {
+                    next = next.min(Instant::now() + backoff);
                 }
             }
         }
-        self.recut();
-        self.signal();
+    }
+
+    /// Read which fleet this computer is in. Returns whether the answer is in
+    /// force; a failed read changes nothing.
+    pub(super) async fn refresh_fleet(self: &Arc<Self>) -> bool {
+        let _read = self.identity_read.lock().await;
+        let current = self.identity.current().await;
+        let carrier = self.clone();
+        run_blocking("fleet identity fence", move || carrier.set_fleet(current))
+            .await
+            .unwrap_or(false)
+    }
+
+    /// A vault that can't answer hasn't said that this computer left its
+    /// fleet, so only a successful read ends the current one.
+    pub(super) fn set_fleet(&self, current: Result<Option<String>, String>) -> bool {
+        let current = match current {
+            Ok(current) => current,
+            Err(error) => {
+                tracing::debug!(target: "runtime", %error, "could not read the current fleet; keeping the last answer");
+                return false;
+            }
+        };
+        let mut generation = self.fence.lock().unwrap_or_else(|p| p.into_inner());
+        let old = self.active();
+        let unchanged = old.as_ref().map(|old| &old.id) == current.as_ref();
+        if unchanged && old.is_some() {
+            return true;
+        }
+        if let Some(old) = old {
+            old.cancelled.cancel();
+            self.current.send_replace(None);
+        }
+        let fenced = self.store.fleet_drop_other_outboxes(current.as_deref());
+        if let Err(error) = &fenced {
+            tracing::warn!(target: "runtime", %error, "could not fence the old fleet's outbox");
+        } else {
+            *generation = generation.wrapping_add(1);
+            self.current.send_replace(current.map(|id| FleetLease {
+                id,
+                generation: *generation,
+                cancelled: CancellationToken::new(),
+            }));
+        }
+        if !unchanged {
+            self.recut();
+            self.signal();
+        }
+        fenced.is_ok()
     }
 
     async fn track_keys(self: &Arc<Self>) {
@@ -191,15 +219,12 @@ impl FleetCarrier {
         let lease = lease.clone();
         run_blocking("verify fleet results", move || {
             let keys = carrier.book()?;
-            let fence = carrier.fence.lock().unwrap_or_else(|p| p.into_inner());
-            if !fence
-                .active
-                .as_ref()
-                .is_some_and(|active| active.generation == lease.generation)
-            {
+            let mut results = carrier.results.lock().unwrap_or_else(|p| p.into_inner());
+            // Checked with the results held: a later fleet's results replace
+            // these, never the other way round.
+            if !carrier.is_current(&lease) {
                 return Ok::<_, String>(());
             }
-            let mut results = carrier.results.lock().unwrap_or_else(|p| p.into_inner());
             if results.fleet != lease.id {
                 *results = super::status::Results::default();
                 results.fleet.clone_from(&lease.id);
@@ -412,32 +437,29 @@ impl FleetCarrier {
         self: &Arc<Self>,
         lease: &FleetLease,
         delivery: &Delivery,
-    ) -> Result<bool, String> {
+    ) -> Result<(), String> {
         let carrier = self.clone();
         let lease = lease.clone();
         let hash = delivery.hash.clone();
         let guard = delivery.guard.clone();
         run_blocking("fleet delivery receipt", move || {
-            let fence = carrier.fence.lock().unwrap_or_else(|p| p.into_inner());
-            if !fence
-                .active
-                .as_ref()
-                .is_some_and(|active| active.generation == lease.generation)
-            {
-                return Ok(false);
-            }
-            let guards = carrier.guards.borrow();
-            if guards.get(&guard.module) != Some(&guard) {
-                return Ok(false);
-            }
             carrier
-                .store
-                .fleet_delivered(&lease.id, &hash, &guard.token(), fed_core::time::now_ms())
-                .map_err(|error| error.to_string())?;
-            Ok(true)
+                .while_current(&lease, || {
+                    if !carrier.is_live(&guard) {
+                        return Ok(());
+                    }
+                    carrier.store.fleet_delivered(
+                        &lease.id,
+                        &hash,
+                        &guard.token(),
+                        fed_core::time::now_ms(),
+                    )
+                })
+                .unwrap_or(Ok(()))
         })
         .await
         .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
     }
 
     pub(super) fn scan(

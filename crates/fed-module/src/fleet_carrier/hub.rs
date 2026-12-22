@@ -113,7 +113,9 @@ impl FleetHub {
             };
             if connected && client.hub().is_some() {
                 // Bind a fresh cut to a fleet read made on this connection epoch.
-                carrier.refresh_fleet().await;
+                if !carrier.refresh_fleet().await {
+                    carrier.identity_retry.notify_one();
+                }
                 if session.state.has_changed().unwrap_or(true)
                     || session.changes.has_changed().unwrap_or(true)
                 {

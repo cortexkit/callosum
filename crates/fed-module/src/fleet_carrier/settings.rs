@@ -279,28 +279,24 @@ impl FleetCarrier {
         let carrier = self.clone();
         let lease = lease.clone();
         let changed = run_blocking("fleet settings answers", move || {
-            let fence = carrier.fence.lock().unwrap_or_else(|p| p.into_inner());
-            if !fence
-                .active
-                .as_ref()
-                .is_some_and(|active| active.generation == lease.generation)
-            {
-                return Ok(false);
-            }
-            let mut changed = false;
-            for entry in answers {
-                changed |= carrier
-                    .store
-                    .fleet_write_report(FleetReportWrite {
-                        answer: &entry.answer,
-                        answer_bytes: &entry.canonical,
-                        record: &entry.record,
-                        seq: None,
-                        incarnation: GUARD,
-                    })
-                    .map_err(|error| error.to_string())?;
-            }
-            Ok::<_, String>(changed)
+            carrier
+                .while_current(&lease, || {
+                    let mut changed = false;
+                    for entry in answers {
+                        changed |= carrier
+                            .store
+                            .fleet_write_report(FleetReportWrite {
+                                answer: &entry.answer,
+                                answer_bytes: &entry.canonical,
+                                record: &entry.record,
+                                seq: None,
+                                incarnation: GUARD,
+                            })
+                            .map_err(|error| error.to_string())?;
+                    }
+                    Ok::<_, String>(changed)
+                })
+                .unwrap_or(Ok(false))
         })
         .await
         .map_err(|error| DeliveryError::Local(error.to_string()))?

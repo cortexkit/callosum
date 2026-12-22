@@ -35,6 +35,15 @@ pub(crate) struct FleetPublication {
 }
 
 impl FedStore {
+    /// Occupy the store's writer while `hold` runs.
+    #[cfg(test)]
+    pub(crate) fn hold_writer_for_test(&self, hold: impl FnOnce()) -> Result<(), StoreError> {
+        self.store.with_conn(|_| {
+            hold();
+            Ok(())
+        })
+    }
+
     pub(crate) fn fleet_seen(
         &self,
         fleet: &str,

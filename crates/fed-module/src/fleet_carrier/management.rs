@@ -151,8 +151,7 @@ async fn handle_request(
         return if method == KEYBOOK_READ {
             let carrier = carrier.clone();
             run_blocking("fleet key book", move || {
-                let guards = carrier.guards.borrow();
-                if guards.get(&guard.module) != Some(&guard) {
+                if !carrier.is_live(&guard) {
                     return Err(Error::denied());
                 }
                 carrier
@@ -237,19 +236,22 @@ impl FleetCarrier {
         guard: &Guard,
         action: impl FnOnce() -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let fence = self.fence.lock().unwrap_or_else(|p| p.into_inner());
-        if !fence
-            .active
-            .as_ref()
-            .is_some_and(|active| active.generation == lease.generation)
-        {
-            return Err(Error::not_ready());
-        }
-        let guards = self.guards.borrow();
-        if guards.get(&guard.module) != Some(guard) {
-            return Err(Error::denied());
-        }
-        action()
+        // Writes for one guard are ordered by the fence, so a report from a
+        // replaced spawn that passes the check below is written before any
+        // report from its successor.
+        self.while_current(lease, || {
+            if self.is_live(guard) {
+                action()
+            } else {
+                Err(Error::denied())
+            }
+        })
+        .unwrap_or_else(|| Err(Error::not_ready()))
+    }
+
+    /// Whether `guard` is still the registered spawn of its module.
+    pub(super) fn is_live(&self, guard: &Guard) -> bool {
+        self.guards.borrow().get(&guard.module) == Some(guard)
     }
 
     pub(super) async fn report(

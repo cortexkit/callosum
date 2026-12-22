@@ -581,7 +581,7 @@ async fn fleet_carrier_settings_fleet_change_fences_late_reply_and_remaining_bat
     let (entries, lookups): (Vec<_>, Vec<_>) = (1..=65).map(|id| setting(&device, id, id)).unzip();
     let carrier = fixture.carrier.clone();
     *daemon.before_reply.lock().unwrap() = Some(Box::new(move || {
-        carrier.set_fleet(Ok(Some("new-fleet".into())))
+        carrier.set_fleet(Ok(Some("new-fleet".into())));
     }));
     let carrier = &fixture.carrier;
     let cut = carrier

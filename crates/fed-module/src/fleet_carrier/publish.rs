@@ -259,30 +259,30 @@ impl FleetCarrier {
                 }
             };
             let carrier = self.clone();
-            let generation = lease.generation;
-            let fleet = lease.id.clone();
+            let lease = lease.clone();
             let pending = pending.clone();
             run_blocking("acknowledge fleet publication", move || {
-                let fence = carrier.fence.lock().unwrap_or_else(|p| p.into_inner());
-                if !fence.active.as_ref().is_some_and(|active| {
-                    active.generation == generation && !active.cancelled.is_cancelled()
-                }) {
-                    return Ok(());
+                let saved = carrier.while_current(&lease, || {
+                    if lease.cancelled.is_cancelled() {
+                        return Ok(());
+                    }
+                    if let Some(revision) = revision {
+                        carrier
+                            .store
+                            .fleet_answer_published(&lease.id, &pending, revision, &bytes)
+                    } else {
+                        carrier.store.fleet_revoke_published(
+                            &lease.id,
+                            &pending,
+                            &key,
+                            &fingerprint(&bytes),
+                        )
+                    }
+                });
+                if let Some(saved) = saved {
+                    saved.map_err(|error| PublishError::Retry(error.to_string()))?;
+                    carrier.signal();
                 }
-                let result = if let Some(revision) = revision {
-                    carrier
-                        .store
-                        .fleet_answer_published(&fleet, &pending, revision, &bytes)
-                } else {
-                    carrier.store.fleet_revoke_published(
-                        &fleet,
-                        &pending,
-                        &key,
-                        &fingerprint(&bytes),
-                    )
-                };
-                result.map_err(|error| PublishError::Retry(error.to_string()))?;
-                carrier.signal();
                 Ok(())
             })
             .await
