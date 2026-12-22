@@ -2848,8 +2848,8 @@ key was deleted, or `{"state":"none"}` if the pairing already held no key. A
 retry of the same effect replays the recorded reply. After removal, status
 returns `none` and the app's `approval_key_fingerprint` disappears from the
 `claustrum` projection of `paired_devices_read` and `paired_devices_watch`.
-The paired-device watch is notified of that change. Phone rows never include
-this field. Production samples are in `test-vectors/desktop-approver-v2.2/`.
+The paired-device watch is notified of that change. A phone's row loses its
+approval-key members in the same way. Production samples are in `test-vectors/desktop-approver-v2.2/`.
 
 For `consent/v1`, Connected Devices can file a `config_plan` card when a phone
 has a key registered with release-build proof (fed-wire.md §3.6.1), or a paired
@@ -3009,8 +3009,12 @@ record or a Desktop with a confirmed key. The computer returns `unavailable`
 with `not_connected` immediately if there is no such device. Otherwise, it
 notifies eligible devices with open opted-in watches and holds the request
 until `expires_at_ms` even when no watch is open. Disconnecting the last watch
-does not end the hold. A new request past 32 holds returns `unavailable` with
-`busy`; holds do not survive a computer process restart.
+does not end the hold. The daemon can have at most 16 requests open with
+Connected Devices at once, counting held any-device requests, device-route
+requests and settings approvals together: the client library answers the next
+one with the error `resource_exhausted`. Connected Devices' own limit is higher
+and applies if that one is raised: a new request past 32 holds returns
+`unavailable` with `busy`. Holds do not survive a computer process restart.
 
 At the start of the hold, Connected Devices asks Agent Coordination
 (`prefrontal`) to send one plain "A confirmation is waiting" alert to each
