@@ -1,0 +1,31 @@
+{
+  "cases": [
+    {
+      "caller": "trusted desktop route",
+      "name": "status_absent",
+      "reply": {
+        "computer": "358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd166254",
+        "registered": false
+      },
+      "request": {
+        "method": "callosum.local_approval_key_status",
+        "params": {}
+      }
+    },
+    {
+      "caller": "trusted desktop route",
+      "name": "status_registered",
+      "reply": {
+        "computer": "358072d6365880d1aeea329adf9121383851ed21a28e3b75e965d0d2cd166254",
+        "fingerprint": "550baec2e009d8c4ba938306605e9c55657d613e13ee25e208736c90567b6d88",
+        "registered": true,
+        "registered_at_ms": 100
+      },
+      "request": {
+        "method": "callosum.local_approval_key_status",
+        "params": {}
+      }
+    }
+  ],
+  "version": "1.2"
+}
