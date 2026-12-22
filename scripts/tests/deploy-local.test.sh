@@ -34,7 +34,22 @@ case "$name" in
         echo refs/remotes/origin/HEAD
         [ "$CK_TEST_CASE" = ahead ] || echo refs/remotes/origin/master ;;
     esac ;;
-  cargo) mkdir -p target/release; printf 'new binary\n' >target/release/ck-callosum ;;
+  cargo)
+    case "$1" in
+      metadata) printf '%s\n' '{"packages":[{"name":"fed-module","version":"0.1.0"}]}' ;;
+      tree) printf '%s\n' 'fed-module v0.1.0|' 'cortexkit-fed-client v0.1.0|' ;;
+      build)
+        printf '%s' "${CARGO_ENCODED_RUSTFLAGS:-}" >"$CK_TEST_DIR/rustflags"
+        mkdir -p target/release
+        cat >target/release/ck-callosum <<'BIN'
+#!/bin/sh
+# new binary
+echo 'ck-callosum 0.1.0 (000000000000)'
+BIN
+        chmod 755 target/release/ck-callosum ;;
+      *) exit 2 ;;
+    esac ;;
+  rustc) [ "$1" = --print ] && echo '/mock-sysroot' ;;
   nm) : ;;
   lldb) exit 1 ;;
   codesign)
@@ -90,7 +105,7 @@ PY
 esac
 MOCK
 chmod +x "$scratch/bin/mock"
-for name in uname git cargo nm lldb codesign sleep ck sqlite3; do
+for name in uname git cargo rustc nm lldb codesign sleep ck sqlite3; do
   ln -s mock "$scratch/bin/$name"
 done
 failed=0
@@ -98,8 +113,11 @@ run_case() {
   export CK_TEST_CASE="$1" CK_TEST_DIR="$scratch/$1"
   local repo="$CK_TEST_DIR/repo" data
   data="$CK_TEST_DIR/home/.local/share/cortexkit/callosum"
-  mkdir -p "$repo/scripts" "$CK_TEST_DIR/home/.local/share/cortexkit/bin" "$data"
+  mkdir -p "$repo/scripts/release" "$CK_TEST_DIR/home/.local/share/cortexkit/bin" "$data"
   cp "$root/scripts/deploy-local.sh" "$repo/scripts/deploy-local.sh"
+  cp "$root/scripts/release-build.sh" "$repo/scripts/release-build.sh"
+  cp "$root/scripts/check-release-binaries.sh" "$repo/scripts/check-release-binaries.sh"
+  cp "$root/scripts/release/assets.py" "$root/scripts/release/stores.json" "$repo/scripts/release/"
   # Stands in for Subconscious's record writer in the sibling checkout.
   mkdir -p "$CK_TEST_DIR/subconscious/scripts/fleet/lib"
   cat >"$CK_TEST_DIR/subconscious/scripts/fleet/lib/dev_origin_record.py" <<'PY'
@@ -143,6 +161,10 @@ ENV
       if [ "$status" != 0 ] || [ ! -f "$repo/target/release/ck-callosum" ]; then
         echo "FAIL $test_name: clean local master did not deploy"; failed=1; return
       fi
+      if ! grep -q -- '--remap-path-prefix=.*=/callosum' "$CK_TEST_DIR/rustflags" \
+        || ! grep -q -- '--remap-path-prefix=.*=/cargo' "$CK_TEST_DIR/rustflags"; then
+        echo "FAIL $test_name: deploy build did not remap build paths"; failed=1; return
+      fi
       if [ "$1" = ahead ] && ! grep -q "isn't pushed yet" "$CK_TEST_DIR/output"; then
         echo "FAIL $test_name: unpushed commit warning missing"; failed=1; return
       fi
@@ -161,7 +183,7 @@ ENV
       fi ;;
     flaky_reads)
       test_name=deploy_local_tolerates_failed_informational_reads
-      if [ "$status" != 0 ] || [ "$(<"$CK_TEST_DIR/home/.local/share/cortexkit/bin/ck-callosum")" != 'new binary' ] \
+      if [ "$status" != 0 ] || ! grep -q 'new binary' "$CK_TEST_DIR/home/.local/share/cortexkit/bin/ck-callosum" \
         || ! grep -q 'admitted ledger rows: unavailable' "$CK_TEST_DIR/output" || [ ! -e "$CK_TEST_DIR/status-failed-once" ]; then
         echo "FAIL $test_name: a failed status or count read rolled back a healthy deploy"; failed=1; return
       fi ;;
@@ -184,7 +206,7 @@ ENV
       fi ;;
     migration_during_stop|stop_failed|stop_unconfirmed)
       test_name="deploy_local_rollback_refused_$1"
-      if [ "$status" = 0 ] || [ "$(<"$CK_TEST_DIR/home/.local/share/cortexkit/bin/ck-callosum")" != 'new binary' ] \
+      if [ "$status" = 0 ] || ! grep -q 'new binary' "$CK_TEST_DIR/home/.local/share/cortexkit/bin/ck-callosum" \
         || [ "$(<"$CK_TEST_DIR/lifecycle")" != "$(printf 'record:%040d\nrestart\nstop' 1)" ]; then
         echo "FAIL $test_name: rollback replaced or started a binary without a safe stopped schema"; failed=1; return
       fi
@@ -195,7 +217,7 @@ ENV
       fi ;;
     advanced_schema|no_backup|unknown_schema)
       test_name="deploy_local_rollback_refused_$1"
-      if [ "$status" = 0 ] || [ "$(<"$CK_TEST_DIR/home/.local/share/cortexkit/bin/ck-callosum")" != 'new binary' ] || ! grep -q 'rollback refused:' "$CK_TEST_DIR/output"; then
+      if [ "$status" = 0 ] || ! grep -q 'new binary' "$CK_TEST_DIR/home/.local/share/cortexkit/bin/ck-callosum" || ! grep -q 'rollback refused:' "$CK_TEST_DIR/output"; then
         echo "FAIL $test_name: unsafe or unavailable rollback not explicitly refused"; failed=1; return
       fi ;;
   esac

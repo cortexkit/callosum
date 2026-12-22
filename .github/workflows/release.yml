@@ -154,6 +154,14 @@ jobs:
           tar -xJf "$zigbuild.tar.xz"
           printf '%s\n' "$RUNNER_TEMP/$zig" "$RUNNER_TEMP/$zigbuild" >> "$GITHUB_PATH"
 
+      # cc-rs passes source paths to the C compiler, which records them in the
+      # short (8.3) form of the user folder (RUNNER~1) where compiler remap flags
+      # do not match. Building from a Cargo home outside the user folder keeps
+      # those C file paths free of the user name.
+      - name: Keep crate sources outside the user folder
+        if: runner.os == 'Windows'
+        run: echo 'CARGO_HOME=C:\cargo' >> "$GITHUB_ENV"
+
       - name: Build and inspect the production binary
         run: |
           case "${RELEASE_TARGET##*-}:$RUNNER_ARCH" in
@@ -245,7 +253,7 @@ jobs:
           program-name: Callosum
           archive: target/release-assets/ck-callosum-${{ matrix.target }}.zip
 
-      - name: Verify the packaged binary and checksum the final ZIP
+      - name: Check build paths, verify the packaged binary and checksum the final ZIP
         run: python scripts/release/assets.py verify-target target/release-assets "$RELEASE_TARGET" "$RELEASE_VERSION" "$RELEASE_REVISION"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

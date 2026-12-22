@@ -159,7 +159,9 @@ if [ "$ahead" -gt 0 ]; then
 fi
 
 echo "deploy-local: building ${head:0:7}"
-cargo build --locked --release -p fed-module --bin ck-callosum
+# Shares release-build.sh so local deploys remap build-machine paths out of the
+# binary and pass the same binary checks as the release.
+bash scripts/release-build.sh
 
 # The existing executable has no manifest CLI. Bind its supported schema to a
 # private snapshot only when provenance says the running image matches it.
