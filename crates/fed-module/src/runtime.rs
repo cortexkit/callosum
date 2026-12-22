@@ -2752,6 +2752,7 @@ source_files!(
         "runtime/pure_call_terminal_tests.rs",
         "runtime/local_caller_outcomes_tests.rs",
         "runtime/push_targets_tests_01_tests.rs",
+        "runtime/qr_client_pairing_tests.rs",
         "runtime/qr_pairing_integrity_tests.rs",
         "runtime/qr_pairing_tests.rs",
         "runtime/qr_polling_tests.rs",

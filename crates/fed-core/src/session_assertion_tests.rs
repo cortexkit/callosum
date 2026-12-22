@@ -115,6 +115,19 @@ mod session_assertion {
         }
     }
 
+    /// This side can't check the Android form yet. It takes the place of the
+    /// first frame like any bad proof, and the session goes on without a mark.
+    #[tokio::test]
+    async fn android_form_marks_nothing_and_the_session_continues() {
+        let android = crate::pairing::SessionProof::AndroidKey {
+            signature: vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01],
+        }
+        .frame()
+        .unwrap();
+        let events = events_before_call(&[android, assertion_frame(ASSERTION)]).await;
+        assert!(assertions(&events).is_empty(), "{events:?}");
+    }
+
     #[tokio::test]
     async fn assertion_after_another_first_frame_is_ignored() {
         let keepalive = encode_frame(&keepalive_header(None), &[]).unwrap();

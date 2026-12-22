@@ -572,7 +572,38 @@ pub async fn initiate<S: AsyncRead + AsyncWrite + Unpin>(
     local: Arc<dyn IdentityProvider>,
     responder_static: PublicKey,
 ) -> Result<NoiseSession, TransportError> {
-    initiate_with(stream, local, responder_static, NOISE_PATTERN, PROLOGUE).await
+    initiate_with(
+        stream,
+        local,
+        responder_static,
+        NOISE_PATTERN,
+        PROLOGUE,
+        None,
+    )
+    .await
+}
+
+/// The phone's side of a pairing by QR code (fed-wire §3.6): IKpsk1 with the
+/// key derived from the secret in the code. A computer that refuses sends
+/// nothing, so a wrong or used secret can't be told from a lost connection.
+/// `handshake_hash` of the returned session is the input of
+/// [`confirmation_words`](crate::pairing::confirmation_words).
+pub async fn initiate_qr_pairing<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    local: Arc<dyn IdentityProvider>,
+    computer: PublicKey,
+    window_secret: &[u8; 32],
+) -> Result<NoiseSession, TransportError> {
+    let psk = crate::pairing::derive_psk(computer, window_secret);
+    initiate_with(
+        stream,
+        local,
+        computer,
+        crate::pairing::PAIRING_PATTERN,
+        PROLOGUE,
+        Some(&psk),
+    )
+    .await
 }
 
 /// Dial-side handshake of a computer pairing session (fed-wire §3.8): the
@@ -589,6 +620,7 @@ pub async fn initiate_computer_pairing<S: AsyncRead + AsyncWrite + Unpin>(
         responder_static,
         crate::cpair::CPAIR_PATTERN,
         crate::cpair::CPAIR_PROLOGUE,
+        None,
     )
     .await
 }
@@ -604,7 +636,15 @@ pub async fn initiate_remote_pairing<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> Result<NoiseSession, TransportError> {
     let prologue = crate::remote_pair::prologue(purpose, mode)
         .map_err(|_| TransportError::HandshakePayload)?;
-    initiate_with(stream, local, responder_static, NOISE_PATTERN, &prologue).await
+    initiate_with(
+        stream,
+        local,
+        responder_static,
+        NOISE_PATTERN,
+        &prologue,
+        None,
+    )
+    .await
 }
 
 async fn initiate_with<S: AsyncRead + AsyncWrite + Unpin>(
@@ -613,12 +653,15 @@ async fn initiate_with<S: AsyncRead + AsyncWrite + Unpin>(
     responder_static: PublicKey,
     pattern: &str,
     prologue: &[u8],
+    psk: Option<&[u8; 32]>,
 ) -> Result<NoiseSession, TransportError> {
     let result = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         let mut hs = ProviderHandshake::build(local, pattern, prologue, |builder| {
-            builder
-                .remote_public_key(responder_static.as_bytes())?
-                .build_initiator()
+            let builder = builder.remote_public_key(responder_static.as_bytes())?;
+            match psk {
+                Some(psk) => builder.psk(1, psk)?.build_initiator(),
+                None => builder.build_initiator(),
+            }
         })?;
 
         // -> e, es, s, ss   (no payload, §3.1)

@@ -635,6 +635,106 @@ async fn computer_result_frame_vectors_match_plaintext_and_records() {
     }
 }
 
+/// Every recorded pairing session, read by the phone in one piece and byte by
+/// byte.
+#[test]
+fn phone_reads_every_recorded_verdict_and_refuses_everything_else() {
+    let frames: Value = serde_json::from_str(include_str!(
+        "../../../../test-vectors/fed-pairing-v1/frames.json"
+    ))
+    .unwrap();
+    let mut seen = 0;
+    for case in frames["cases"].as_array().unwrap() {
+        if case["session"] != "pairing" {
+            continue;
+        }
+        seen += 1;
+        let expected = match case["expected"]["phone_outcome"].as_str().unwrap() {
+            "granted" => Ok(PairingVerdict::Granted),
+            "declined" => Ok(PairingVerdict::Declined),
+            "expired" => Ok(PairingVerdict::Expired),
+            "protocol_violation" => Err(VerdictViolation),
+            other => panic!("unknown outcome {other}"),
+        };
+        let frame = case["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|record| record["direction"] == "computer_to_phone")
+            .map(|record| bytes(&record["plaintext_frame_hex"]))
+            .unwrap();
+        for chunk in [frame.len(), 1] {
+            let mut reader = VerdictReader::default();
+            let read = frame
+                .chunks(chunk)
+                .find_map(|chunk| reader.feed(chunk).transpose())
+                .expect("a complete frame decides");
+            assert_eq!(read, expected, "{} in chunks of {chunk}", case["id"]);
+        }
+    }
+    assert_eq!(seen, 11);
+}
+
+#[test]
+fn a_verdict_with_trailing_bytes_or_a_long_header_is_refused() {
+    let mut two = granted_frame();
+    two.extend(granted_frame());
+    assert_eq!(VerdictReader::default().feed(&two), Err(VerdictViolation));
+    assert_eq!(
+        VerdictReader::default().feed(&1025u32.to_le_bytes()),
+        Err(VerdictViolation)
+    );
+    for partial in 0..granted_frame().len() {
+        assert_eq!(
+            VerdictReader::default().feed(&granted_frame()[..partial]),
+            Ok(None)
+        );
+    }
+}
+
+/// The phone's initiator against the computer's own responder.
+#[tokio::test]
+async fn qr_initiator_completes_only_with_the_secret_of_the_window() {
+    use crate::{
+        identity::DeviceKeypair,
+        transport::{initiate_qr_pairing, read_handshake_record, TransportError},
+    };
+    let phone = std::sync::Arc::new(DeviceKeypair::generate().unwrap());
+    let computer = std::sync::Arc::new(DeviceKeypair::generate().unwrap());
+    let psk = derive_psk(computer.public(), &[5; 32]);
+    for (secret, admitted) in [([5; 32], true), ([6; 32], false)] {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let responder = async {
+            let msg1 = read_handshake_record::<96>(&mut server).await.unwrap();
+            let candidate = pairing_trial(&msg1, computer.clone(), Some(&psk)).unwrap();
+            let noise = match candidate {
+                Some(handshake) => {
+                    assert_eq!(handshake.initiator_static, phone.public());
+                    let completed = handshake.finish().unwrap();
+                    Some(completed.send_message2(&mut server).await.unwrap())
+                }
+                None => None,
+            };
+            drop(server);
+            noise
+        };
+        let (initiated, responded) = tokio::join!(
+            initiate_qr_pairing(&mut client, phone.clone(), computer.public(), &secret),
+            responder,
+        );
+        assert_eq!(responded.is_some(), admitted);
+        if admitted {
+            let (phone, computer) = (initiated.unwrap(), responded.unwrap());
+            assert_eq!(
+                confirmation_words(&phone.handshake_hash()),
+                confirmation_words(&computer.handshake_hash())
+            );
+        } else {
+            assert!(matches!(initiated, Err(TransportError::Io(_))));
+        }
+    }
+}
+
 /// The crate ships its own copy of the word list so it builds from crates.io;
 /// it must stay identical to the published test vectors.
 #[test]
