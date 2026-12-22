@@ -3022,9 +3022,19 @@ and applies if that one is raised: a new request past 32 holds returns
 At the start of the hold, Connected Devices asks Agent Coordination
 (`prefrontal`) to send one plain "A confirmation is waiting" alert to each
 eligible opted-in phone that did not get the watch notice. Desktops do not get
-this alert. A phone whose watch closes later does not get another chance at an
-alert for the same request. The alert is only a hint to reconnect: it has no
-request summary or approval action.
+this alert. The alert is only a hint to reconnect: it has no request summary or
+approval action.
+
+A phone that was sent the request can still get the alert later, if its
+connection is lost (no authenticated traffic for three keepalive intervals, or a
+transport error) while the request is unanswered: it may never have shown the
+request. The alert goes out when the computer notices the loss, with the
+request's original expiry. Each phone gets at most one alert per request, so a
+person can be alerted about a request they already saw. None is sent when the
+phone unsubscribed or said goodbye, when Connected Devices itself ended the
+watch or the session, when another live watch of that phone was sent the
+request, when the phone's pairing, key or opt-in has changed, when less than
+ten seconds are left, or during a daemon drain.
 
 Connected Devices calls `push.confirmation_waiting` on its own local management
 route (`reserved:callosum`), not through a paired device's route. It sends the
@@ -3719,3 +3729,4 @@ by the test-vector set that publishes them.
 | `push-submit-vectors-v3.0` | Made `callosum.push_submit` refuse payload version `0x01` as an unknown version before network I/O, because the iOS client no longer opens it, and moved the accepted and validation samples to version `0x02`. |
 | Waiting calls retired | Removed waiting calls, their result notices and the `deferred-v1` feature, and removed callosum's tool-provider operations (`role.describe`, `tool.catalog`) and the `federation_call_*` tools. |
 | `push-submit-vectors-v3.3` | Added the fixed `confirmation_waiting` alert with a required expiry; its silent withdrawal can be sent after the deadline. |
+| Late confirmation alert | A phone whose connection is lost before it answers a shared confirmation or review gets its one `push.confirmation_waiting` alert when the loss is noticed. Before, a notice handed to a dead connection counted as delivered and the phone got no alert. No new wire vocabulary. |

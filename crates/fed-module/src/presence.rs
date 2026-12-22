@@ -42,6 +42,11 @@ const MAX_PENDING: usize = 8;
 const MAX_HELD: usize = 32;
 const MAX_ALERT_LIFECYCLES: usize = MAX_HELD * 2;
 const ALERT_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Least time a request must have left for an alert after a lost connection.
+/// Handing the alert over can take [`ALERT_CALL_TIMEOUT`], and the person then
+/// has to open the app, which connects and shows the request. With less time
+/// the alert would lead to a request that is gone.
+const LATE_ALERT_MIN_LEFT: Duration = Duration::from_secs(10);
 const CONFIRMATION_WAITING: &str = "push.confirmation_waiting";
 const CONFIRMATION_ENDED: &str = "push.confirmation_ended";
 pub(crate) const MAX_REPLAY_NOTICES: usize = MAX_HELD + MAX_PENDING;
@@ -414,7 +419,12 @@ struct Pending {
     now_ms: fn() -> u64,
     cancel: CancellationToken,
     finished: oneshot::Sender<RequestResult>,
+    alerts: Weak<Alerts>,
 }
+
+/// One request's alerts. Dropping one tells Agent Coordination to withdraw it
+/// from the phone, so the task that waits for the request owns them all.
+type Alerts = Mutex<Vec<ConfirmationAlert>>;
 
 enum Recipients {
     Device(CurrentPhone),
@@ -429,6 +439,9 @@ struct Recipient {
     // A reached device that may still answer. Closing its watch does not clear
     // this flag, because the answer can arrive just after; losing the key does.
     active: bool,
+    phone: bool,
+    // This phone got its one alert for the request, or the attempt was dropped.
+    alerted: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -507,6 +520,12 @@ impl Pending {
             .expect("serialize presence notice")
     }
 
+    fn remaining(&self) -> Duration {
+        let fields = self.request.fields();
+        Duration::from_millis(fields.expires_at_ms.saturating_sub((self.now_ms)()))
+            .min(self.deadline.saturating_duration_since(Instant::now()))
+    }
+
     fn due(&self) -> Option<End> {
         if self.cancel.is_cancelled() {
             Some(End::Withdrawn)
@@ -581,10 +600,12 @@ impl Ended {
 type Sender = mpsc::Sender<Vec<u8>>;
 
 struct Watching {
+    id: u64,
     owner: CurrentPhone,
     sender: Sender,
     options: WatchOptions,
-    seen_reviews: HashSet<String>,
+    // Open shared requests and reviews whose notice this watch took.
+    sent: HashSet<String>,
     // Removing the device's key also cleared the opt-in this watch opened
     // with, so the watch gets no shared request until the app opens a new one.
     opt_in_cleared: bool,
@@ -618,6 +639,7 @@ struct State {
     ended: VecDeque<Ended>,
     ended_refs: VecDeque<EndedRef>,
     watches: Vec<Watching>,
+    next_watch: u64,
     // Woken when a request for one device ends.
     device_request_ended: Arc<Notify>,
 }
@@ -657,6 +679,17 @@ impl State {
         sent
     }
 
+    fn send_shared(&mut self, owner: &CurrentPhone, request_id: &str, bytes: Vec<u8>) -> bool {
+        let sent = self.send(owner, Purpose::AnyDevice, bytes);
+        // A watch that could not take the notice is gone from the list now.
+        for watch in &mut self.watches {
+            if watch.receives(owner, Purpose::AnyDevice) {
+                watch.sent.insert(request_id.to_owned());
+            }
+        }
+        sent
+    }
+
     fn watched(&self, owner: &CurrentPhone, purpose: Purpose) -> bool {
         self.watches
             .iter()
@@ -681,7 +714,7 @@ impl State {
             if watch.sender.try_send(bytes.to_vec()).is_err() {
                 return false;
             }
-            watch.seen_reviews.insert(request_id.to_owned());
+            watch.sent.insert(request_id.to_owned());
             sent = true;
             true
         });
@@ -697,12 +730,17 @@ impl State {
     ) {
         if !matches!(purpose, Purpose::Review(_)) {
             self.send(owner, purpose, bytes);
+            for watch in &mut self.watches {
+                if watch.owner == *owner {
+                    watch.sent.remove(request_id);
+                }
+            }
             return;
         }
         self.watches.retain_mut(|watch| {
             !watch.sender.is_closed()
                 && (watch.owner != *owner
-                    || !watch.seen_reviews.remove(request_id)
+                    || !watch.sent.remove(request_id)
                     || watch.sender.try_send(bytes.clone()).is_ok())
         });
     }
@@ -1127,6 +1165,7 @@ impl PresenceRegistry {
             return RequestResult::unavailable("bad_request");
         };
         let (finished, end) = oneshot::channel();
+        let alerts = Arc::<Alerts>::default();
         let request_ref = req.is_any().then(|| self.request_ref(fields.id));
         let pending = Pending {
             digest: match review {
@@ -1143,14 +1182,17 @@ impl PresenceRegistry {
             now_ms: self.now_ms,
             cancel: cancel.clone(),
             finished,
+            alerts: Arc::downgrade(&alerts),
         };
         let unreached_phones = match self.insert(pending, candidates) {
             Ok(phones) => phones,
             Err(reason) => return RequestResult::unavailable(reason),
         };
         drop(key_guard);
-        let alerts: Vec<_> = match (req.computer_name(), request_ref.as_deref()) {
-            (Some(computer_name), Some(request_ref)) => unreached_phones
+        if let (Some(computer_name), Some(request_ref)) =
+            (req.computer_name(), request_ref.as_deref())
+        {
+            let started: Vec<_> = unreached_phones
                 .into_iter()
                 .filter_map(|peer| {
                     self.start_confirmation_alert(
@@ -1160,9 +1202,12 @@ impl PresenceRegistry {
                         || peer.fingerprint(),
                     )
                 })
-                .collect(),
-            _ => Vec::new(),
-        };
+                .collect();
+            alerts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend(started);
+        }
         let result = self.wait_for_end(&req, cancel, deadline, end).await;
         drop(alerts);
         result
@@ -1400,20 +1445,23 @@ impl PresenceRegistry {
                                     opted_in,
                                     opted_in
                                         && current
-                                        && state.send(
+                                        && state.send_shared(
                                             owner,
-                                            purpose,
+                                            &id,
                                             pending.notice_bytes(&self.computer, owner),
                                         ),
                                 )
                             };
-                            if phone && can_alert && !reached {
+                            let alerted = phone && can_alert && !reached;
+                            if alerted {
                                 unreached_phones.push(owner.peer);
                             }
                             Recipient {
                                 binding,
                                 reached,
                                 active: reached,
+                                phone,
+                                alerted,
                             }
                         })
                         .collect(),
@@ -1520,7 +1568,7 @@ impl PresenceRegistry {
     }
 
     fn open_watch(
-        &self,
+        self: &Arc<Self>,
         peer: PublicKey,
         counter: u64,
         options: WatchOptions,
@@ -1549,11 +1597,14 @@ impl PresenceRegistry {
         // A reconnect can replay the whole hold set alongside its own
         // device-route requests before the transport starts reading.
         let (sender, receiver) = mpsc::channel(MAX_REPLAY_NOTICES);
+        state.next_watch += 1;
+        let id = state.next_watch;
         let mut watch = Watching {
+            id,
             owner,
             sender,
             options,
-            seen_reviews: HashSet::new(),
+            sent: HashSet::new(),
             opt_in_cleared: false,
         };
         state.forget_closed_watches();
@@ -1593,15 +1644,130 @@ impl PresenceRegistry {
                 .sender
                 .try_send(bytes)
                 .expect("initial notices fit the watch queue");
-            if is_review {
-                watch.seen_reviews.insert(request_id.clone());
+            if is_review || pending.request.is_any() {
+                watch.sent.insert(request_id.clone());
             }
         }
         state.watches.push(watch);
         Ok(Box::new(Watch {
+            registry: Arc::downgrade(self),
+            id,
             receiver,
             reviews: options.review_cap.is_some(),
         }))
+    }
+
+    /// The connection under this watch failed. A phone that was sent a request
+    /// just before may never have read it, and nothing else would tell the
+    /// person that it waits.
+    fn watch_lost(self: &Arc<Self>, id: u64) {
+        let lost = {
+            let Ok(mut state) = lock_or_refuse(&self.state) else {
+                return;
+            };
+            let Some(index) = state.watches.iter().position(|watch| watch.id == id) else {
+                return;
+            };
+            state.watches.remove(index)
+        };
+        if lost.sent.is_empty() {
+            return;
+        }
+        let registry = Arc::clone(self);
+        self.tasks.spawn(async move {
+            const READ: &str = "presence alert device lookup";
+            // In order with key changes, and with a reconnect: once the phone
+            // has a new watch, the request is shown there and needs no alert.
+            let key_guard = Arc::clone(&registry.key_gate).lock_owned().await;
+            let read = crate::blocking::run_blocking(READ, move || {
+                let _key_guard = key_guard;
+                let candidate = registry
+                    .store
+                    .presence_candidates(Some(lost.owner.peer))?
+                    .into_iter()
+                    .find(|candidate| {
+                        candidate.phone && candidate.pairing_id == lost.owner.pairing_id
+                    });
+                if let Some(candidate) = candidate {
+                    registry.alert_after_loss(&lost.owner, candidate, &lost.sent);
+                }
+                Ok::<_, StoreError>(())
+            })
+            .await;
+            match read {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => _ = read_failed(READ, error),
+                Err(error) => _ = read_failed(READ, error),
+            }
+        });
+    }
+
+    /// Give the phone its one alert for each of these requests that is still
+    /// open and unanswered.
+    fn alert_after_loss(
+        &self,
+        owner: &CurrentPhone,
+        candidate: PresenceCandidate,
+        sent: &HashSet<String>,
+    ) {
+        // During a drain the phone could not open a watch to see the request.
+        if self.drain.is_draining() {
+            return;
+        }
+        let (opted_in, review_cap) = (candidate.opted_in, candidate.review_cap);
+        let binding = DeviceBinding::from(candidate);
+        let Ok(mut state) = lock_or_refuse(&self.state) else {
+            return;
+        };
+        let State {
+            pending, watches, ..
+        } = &mut *state;
+        for id in sent {
+            let Some(request) = pending.get_mut(id) else {
+                continue;
+            };
+            let shown_elsewhere = watches.iter().any(|watch| {
+                watch.owner == *owner && !watch.sender.is_closed() && watch.sent.contains(id)
+            });
+            let still_wanted = match request.request.purpose() {
+                Purpose::Review(_) => review_fits(
+                    review_cap,
+                    request.notice_bytes(&self.computer, owner).len(),
+                ),
+                _ => opted_in,
+            };
+            if shown_elsewhere
+                || !still_wanted
+                || request.due().is_some()
+                || request.remaining() < LATE_ALERT_MIN_LEFT
+            {
+                continue;
+            }
+            let Recipients::AnyDevice(devices) = &mut request.recipients else {
+                continue;
+            };
+            let (Some(device), Some(computer_name), Some(request_ref), Some(alerts)) = (
+                devices.iter_mut().find(|device| {
+                    device.phone && device.active && !device.alerted && device.binding == binding
+                }),
+                request.request.computer_name(),
+                request.request_ref.as_deref(),
+                request.alerts.upgrade(),
+            ) else {
+                continue;
+            };
+            device.alerted = true;
+            let alert = self.start_confirmation_alert(
+                computer_name,
+                request.request.fields().expires_at_ms,
+                request_ref,
+                || owner.peer.fingerprint(),
+            );
+            alerts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend(alert);
+        }
     }
 
     /// While a request for exactly this device is open, a future that resolves
@@ -1964,6 +2130,8 @@ impl Refusal {
 }
 
 struct Watch {
+    registry: Weak<PresenceRegistry>,
+    id: u64,
     receiver: mpsc::Receiver<Vec<u8>>,
     reviews: bool,
 }
@@ -1980,6 +2148,14 @@ impl ModuleWatch for Watch {
 
     fn unsubscribe(&mut self) {
         self.receiver.close();
+    }
+
+    fn session_lost(&mut self) {
+        // The registry forgets a closed watch, and with it what it was sent.
+        if let Some(registry) = self.registry.upgrade() {
+            registry.watch_lost(self.id);
+        }
+        self.unsubscribe();
     }
 
     async fn next(&mut self) -> Option<Vec<u8>> {

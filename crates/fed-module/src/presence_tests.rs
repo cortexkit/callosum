@@ -3525,3 +3525,203 @@ async fn presence_drain_withdraws_open_requests_and_writes_their_rows() {
     assert_eq!(notice(&mut *watch).await["ended"], "withdrawn");
     assert_eq!(presence_rows(&f), [Some("unavailable".to_owned())]);
 }
+
+/// Wait until the registry has handled a watch it was told was lost.
+async fn loss_handled(g: &AnyFixture) {
+    // The handling starts by taking the key gate, which is first come, first
+    // served, and holds it until any alert has been started.
+    tokio::task::yield_now().await;
+    drop(g.f.registry.key_gate.lock().await);
+}
+
+#[tokio::test]
+async fn presence_alert_follows_a_lost_connection_exactly_once() {
+    let mut g = AnyFixture::new();
+    let mut calls = AlertCalls::install(&mut g, WaitingReply::Sent, 8);
+    let mut watch = g.watch(g.f.phone, true).await;
+    let cancel = CancellationToken::new();
+    let mut task = g.start(141, cancel.clone());
+    let shown = any_notice(&mut task, &mut *watch).await;
+    calls.no_more().await;
+
+    watch.session_lost();
+    drop(watch);
+    let (waiting, _, _) = calls.next("push.confirmation_waiting").await;
+    assert_eq!(waiting["device"], g.f.phone.fingerprint());
+    for member in ["request_ref", "computer", "computer_name", "expires_at_ms"] {
+        assert_eq!(waiting[member], shown[member], "{member}");
+    }
+
+    // One alert per phone and request, however often the connection drops.
+    let mut again = g.watch(g.f.phone, true).await;
+    assert_eq!(any_notice(&mut task, &mut *again).await, shown);
+    again.session_lost();
+    loss_handled(&g).await;
+    calls.no_more().await;
+
+    cancel.cancel();
+    assert_eq!(any_reply(task).await.reply, unavailable("withdrawn"));
+    let (ended, _, _) = calls.next("push.confirmation_ended").await;
+    assert_alert_ended(&waiting, &ended);
+    calls.no_more().await;
+}
+
+#[tokio::test]
+async fn presence_alert_after_a_loss_waits_for_the_last_watch() {
+    let mut g = AnyFixture::new();
+    let mut calls = AlertCalls::install(&mut g, WaitingReply::Sent, 8);
+    let mut old = g.watch(g.f.phone, true).await;
+    let mut task = g.start(142, CancellationToken::new());
+    let shown = any_notice(&mut task, &mut *old).await;
+    // The phone reconnected before the loss of its old connection was noticed.
+    let mut new = g.watch(g.f.phone, true).await;
+    assert_eq!(any_notice(&mut task, &mut *new).await, shown);
+    old.session_lost();
+    loss_handled(&g).await;
+    calls.no_more().await;
+
+    new.session_lost();
+    let (waiting, _, _) = calls.next("push.confirmation_waiting").await;
+    assert_eq!(waiting["request_ref"], shown["request_ref"]);
+    assert_eq!(g.f.answer(unsigned(&shown)).await, json!({}));
+    any_reply(task).await;
+    let (ended, _, _) = calls.next("push.confirmation_ended").await;
+    assert_alert_ended(&waiting, &ended);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum NoLateAlert {
+    Unsubscribed,
+    Desktop,
+    OptedOut,
+    AlreadyAlerted,
+    NearlyExpired,
+    Draining,
+}
+
+/// Lose a watch that was sent a request in a case that sends no late alert.
+async fn no_late_alert(case: NoLateAlert) {
+    let mut g = AnyFixture::new();
+    let mut calls = AlertCalls::install(&mut g, WaitingReply::Sent, 8);
+    g.vouch_p256();
+    let device = match case {
+        NoLateAlert::Desktop => g.app,
+        _ => g.f.phone,
+    };
+    let mut watch = g.watch(device, true).await;
+    let mut request = g.daemon_request(150, ANY_NAME);
+    if case == NoLateAlert::NearlyExpired {
+        let left = LATE_ALERT_MIN_LEFT - Duration::from_secs(1);
+        request.expires_at_ms = fed_core::time::now_ms() + left.as_millis() as u64;
+    }
+    if case == NoLateAlert::AlreadyAlerted {
+        watch.unsubscribe();
+    }
+    let registry = Arc::clone(&g.f.registry);
+    let cancel = CancellationToken::new();
+    let hold = cancel.clone();
+    let mut task = tokio::spawn(async move {
+        registry
+            .request_inner(Request::AnyDevice(request), hold)
+            .await
+    });
+    if case == NoLateAlert::AlreadyAlerted {
+        calls.next("push.confirmation_waiting").await;
+        watch = g.watch(device, true).await;
+    }
+    any_notice(&mut task, &mut *watch).await;
+    match case {
+        NoLateAlert::Unsubscribed => watch.unsubscribe(),
+        NoLateAlert::OptedOut => drop(g.watch(device, false).await),
+        NoLateAlert::Draining => assert!(g.f.registry.drain.begin_draining()),
+        _ => {}
+    }
+    if case != NoLateAlert::Unsubscribed {
+        watch.session_lost();
+    }
+    drop(watch);
+    loss_handled(&g).await;
+    calls.no_more().await;
+    cancel.cancel();
+    any_reply(task).await;
+    if case == NoLateAlert::AlreadyAlerted {
+        calls.next("push.confirmation_ended").await;
+    }
+    calls.no_more().await;
+}
+
+#[tokio::test]
+async fn presence_no_late_alert_after_unsubscribe() {
+    no_late_alert(NoLateAlert::Unsubscribed).await;
+}
+
+#[tokio::test]
+async fn presence_no_late_alert_after_an_answer() {
+    use futures_util::FutureExt;
+
+    let mut g = AnyFixture::new();
+    let mut calls = AlertCalls::install(&mut g, WaitingReply::Sent, 8);
+    let mut watch = g.watch(g.f.phone, true).await;
+    let mut task = g.start(151, CancellationToken::new());
+    let shown = any_notice(&mut task, &mut *watch).await;
+
+    // The answer arrived first and still waits to be checked when the loss is
+    // noticed. The alert must wait for it, and then finds nothing to send.
+    let gate = g.f.registry.key_gate.lock().await;
+    let mut answer = std::pin::pin!(g.f.answer(unsigned(&shown)));
+    assert!(answer.as_mut().now_or_never().is_none());
+    watch.session_lost();
+    drop(watch);
+    calls.no_more().await;
+    drop(gate);
+    assert_eq!(answer.await, json!({}));
+    any_reply(task).await;
+    loss_handled(&g).await;
+    calls.no_more().await;
+}
+
+#[tokio::test]
+async fn presence_no_late_alert_for_a_desktop() {
+    no_late_alert(NoLateAlert::Desktop).await;
+}
+
+#[tokio::test]
+async fn presence_no_late_alert_after_opting_out() {
+    no_late_alert(NoLateAlert::OptedOut).await;
+}
+
+#[tokio::test]
+async fn presence_no_second_alert_after_the_first() {
+    no_late_alert(NoLateAlert::AlreadyAlerted).await;
+}
+
+#[tokio::test]
+async fn presence_no_late_alert_just_before_expiry() {
+    no_late_alert(NoLateAlert::NearlyExpired).await;
+}
+
+#[tokio::test]
+async fn presence_no_late_alert_during_a_drain() {
+    no_late_alert(NoLateAlert::Draining).await;
+}
+
+#[tokio::test]
+async fn presence_alert_follows_a_lost_connection_during_a_review() {
+    let mut g = AnyFixture::new();
+    let mut calls = AlertCalls::install(&mut g, WaitingReply::Sent, 8);
+    Arc::get_mut(&mut g.f.registry).unwrap().now_ms = || REVIEW_TEST_NOW;
+    let mut watch = review_watch(&g, g.f.phone, REVIEW_TEST_CAP).await;
+    let cancel = CancellationToken::new();
+    let task = start_review(&g, review_request(160, None, None), cancel.clone());
+    let shown = notice(&mut *watch).await;
+    watch.session_lost();
+    let (waiting, bytes, _) = calls.next("push.confirmation_waiting").await;
+    assert_eq!(waiting["request_ref"], shown["request_ref"]);
+    assert_eq!(waiting["expires_at_ms"], REVIEW_TEST_EXPIRES);
+    let summary = shown["summary"].as_str().unwrap();
+    assert!(!String::from_utf8(bytes).unwrap().contains(summary));
+    cancel.cancel();
+    join_review(task).await;
+    let (ended, _, _) = calls.next("push.confirmation_ended").await;
+    assert_alert_ended(&waiting, &ended);
+}

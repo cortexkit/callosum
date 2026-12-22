@@ -654,6 +654,79 @@
         tokio::time::timeout(Duration::from_secs(30), task).await.unwrap().unwrap();
         harness.cleanup();
     }
+    /// Close a session with one open watch and return whether the module side
+    /// was told that the connection was lost.
+    #[cfg(test)]
+    async fn watch_lost_when(peer_says_goodbye: bool) -> bool {
+        use tokio::io::AsyncWriteExt;
+
+        let mut harness =
+            Harness::new(&[FEATURE_MGMT_V1, fed_core::session::FEATURE_SUBSCRIBE_V1]).await;
+        let (session, events, _dispatch, routes) = watch_session(&mut harness);
+        let task = tokio::spawn(session.run(events));
+        let mut frames = vec![fed_core::frame::encode_frame(
+            br#"{"type":"subscribe","id":1,"module":"quota","op":"usage.watch"}"#,
+            b"{}",
+        )
+        .unwrap()];
+        if peer_says_goodbye {
+            frames.push(
+                fed_core::frame::encode_frame(br#"{"type":"bye","code":"fed_shutdown"}"#, b"")
+                    .unwrap(),
+            );
+        }
+        for (sent, frame) in frames.iter().enumerate() {
+            if sent == 1 {
+                routes.wait_requests(1).await;
+                assert_eq!(
+                    next_subscription_frame(&mut harness).await.header,
+                    FedHeader::Open { id: 1 }
+                );
+            }
+            harness
+                .peer_noise
+                .send_all(&mut harness.peer_stream, frame)
+                .await
+                .unwrap();
+        }
+        if !peer_says_goodbye {
+            assert_eq!(
+                next_subscription_frame(&mut harness).await.header,
+                FedHeader::Open { id: 1 }
+            );
+            harness.peer_stream.shutdown().await.unwrap();
+        }
+        let reason = tokio::time::timeout(Duration::from_secs(30), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            matches!(reason, CloseReason::PeerBye { .. }),
+            peer_says_goodbye,
+            "{reason:?}"
+        );
+        assert!(routes.watch(0).unsubscribed());
+        let lost = routes.watch(0).session_lost();
+        harness.cleanup();
+        lost
+    }
+
+    #[tokio::test]
+    async fn a_watch_learns_that_its_connection_was_lost() {
+        assert!(watch_lost_when(false).await);
+        assert!(!watch_lost_when(true).await);
+        for (reason, lost) in [
+            (CloseReason::Stale, true),
+            (CloseReason::TransportClosed { code: None }, true),
+            (CloseReason::LocalOverload { queue: "events" }, false),
+            (CloseReason::Violation { what: "test".into() }, false),
+            (CloseReason::LocalBye { code: "fed_shutdown".into() }, false),
+            (CloseReason::LocalClose { code: "fed_admission_fenced".into() }, false),
+        ] {
+            assert_eq!(connection_lost(&reason), lost, "{reason:?}");
+        }
+    }
+
     #[cfg(test)]
     fn subscription_rows(harness: &Harness, id: u64) -> Vec<(String, Option<String>)> {
         let conn = rusqlite::Connection::open(harness.root.join("store.db")).unwrap();

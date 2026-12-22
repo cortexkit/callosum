@@ -261,6 +261,21 @@ pub(super) fn mint_connection_attempt_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
+/// Whether the connection failed under the session. A goodbye from the peer or
+/// any close this side decided is not a loss: the peer knows, or is still there.
+pub(super) fn connection_lost(reason: &CloseReason) -> bool {
+    match reason {
+        CloseReason::Stale
+        | CloseReason::Transport { .. }
+        | CloseReason::TransportClosed { .. } => true,
+        CloseReason::PeerBye { .. }
+        | CloseReason::LocalOverload { .. }
+        | CloseReason::Violation { .. }
+        | CloseReason::LocalBye { .. }
+        | CloseReason::LocalClose { .. } => false,
+    }
+}
+
 pub(super) fn classify_close(reason: &CloseReason, carrier: CarrierKind) -> SessionCloseClass {
     match reason {
         CloseReason::LocalOverload { queue } => {
@@ -1217,7 +1232,9 @@ impl PeerSession {
         retention.close_reachable_time_async().await;
         // The session can carry no more frames: release every subscription's
         // module side and record its end as `session_closed`.
-        self.subscriptions.close_session().await;
+        self.subscriptions
+            .close_session(connection_lost(&close_reason))
+            .await;
         self.log_missing_session_assertion().await;
         #[cfg(test)]
         {

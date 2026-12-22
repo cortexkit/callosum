@@ -552,6 +552,11 @@ pub(crate) trait ModuleWatch: Send + 'static {
     }
     /// Cancel the held request, freeing its route credit.
     fn unsubscribe(&mut self);
+    /// Cancel it because the connection to the device was lost, so the device
+    /// may never have read the last notices.
+    fn session_lost(&mut self) {
+        self.unsubscribe();
+    }
     /// The module's next notice body, in the order it sent them. `None` once
     /// the module side ended; every notice sent before the end comes first.
     async fn next(&mut self) -> Option<Vec<u8>>;
@@ -1068,13 +1073,19 @@ struct RelayQueue {
 }
 
 struct HeldSubscription {
-    /// Asks the watcher task to unsubscribe the module side; the inner sender
-    /// acknowledges that it did. Dropping it also makes the watcher unsubscribe.
-    stop: oneshot::Sender<oneshot::Sender<()>>,
+    /// Asks the watcher task to unsubscribe the module side. Dropping it also
+    /// makes the watcher unsubscribe.
+    stop: oneshot::Sender<Stop>,
     _slot: SubscriptionSlot,
 }
 
-type StopRequest = oneshot::Receiver<oneshot::Sender<()>>;
+struct Stop {
+    /// Told once the module side is unsubscribed.
+    done: oneshot::Sender<()>,
+    session_lost: bool,
+}
+
+type StopRequest = oneshot::Receiver<Stop>;
 
 impl ServedSubscription {
     #[allow(clippy::too_many_arguments)]
@@ -1130,7 +1141,7 @@ impl ServedSubscription {
 
     /// Unsubscribe the module side first, which frees its route credit, then
     /// give back the limit slot. True only for the first call.
-    async fn release(&self) -> bool {
+    async fn release(&self, session_lost: bool) -> bool {
         let held = self
             .held
             .lock()
@@ -1140,10 +1151,10 @@ impl ServedSubscription {
             return false;
         };
         let HeldSubscription { stop, _slot: slot } = held;
-        let (ack, acked) = oneshot::channel();
-        if stop.send(ack).is_ok() {
+        let (done, unsubscribed) = oneshot::channel();
+        if stop.send(Stop { done, session_lost }).is_ok() {
             // An error means the watcher already saw the module end first.
-            let _ = acked.await;
+            let _ = unsubscribed.await;
         }
         drop(slot);
         true
@@ -1207,12 +1218,16 @@ fn spawn_watcher(
         // acknowledge so the release can go on to queue `end`.
         fn stopped(
             mut watch: Box<dyn ModuleWatch>,
-            request: Result<oneshot::Sender<()>, oneshot::error::RecvError>,
+            request: Result<Stop, oneshot::error::RecvError>,
         ) {
-            watch.unsubscribe();
+            if request.as_ref().is_ok_and(|stop| stop.session_lost) {
+                watch.session_lost();
+            } else {
+                watch.unsubscribe();
+            }
             drop(watch);
-            if let Ok(ack) = request {
-                let _ = ack.send(());
+            if let Ok(stop) = request {
+                let _ = stop.done.send(());
             }
         }
         let end = loop {
@@ -1348,6 +1363,9 @@ pub(crate) struct SubscriptionRelay {
     /// rotation, the daemon's drain, or the session closing). No subscription
     /// opens after that. Only changed with `entries` locked.
     closing: AtomicBool,
+    /// Set before the subscriptions end with `session_closed` when neither
+    /// side chose to close the session.
+    session_lost: AtomicBool,
     lane: StdMutex<LaneState>,
     lane_wake: Arc<Notify>,
     /// Refusals decided while handling an inbound frame, written in order by
@@ -1390,6 +1408,7 @@ impl SubscriptionRelay {
             batch_offers: std::sync::OnceLock::new(),
             entries: StdMutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
+            session_lost: AtomicBool::new(false),
             lane: StdMutex::new(LaneState::default()),
             lane_wake: Arc::new(Notify::new()),
             refusals,
@@ -1980,7 +1999,11 @@ impl SubscriptionRelay {
             }
         };
         if let Some(reason) = ending {
-            watch.unsubscribe();
+            if self.lost_with(reason) {
+                watch.session_lost();
+            } else {
+                watch.unsubscribe();
+            }
             drop(watch);
             drop(stop);
             self.finish(id, &served, reason).await;
@@ -2106,7 +2129,7 @@ impl SubscriptionRelay {
         if !drains {
             served.discard();
         }
-        if !served.release().await {
+        if !served.release(self.lost_with(reason)).await {
             if drains {
                 // Never leave a draining entry behind in the relay.
                 self.settle_drain(id, served);
@@ -2196,8 +2219,9 @@ impl SubscriptionRelay {
         for served in &ended {
             served.discard();
         }
+        let lost = self.lost_with(reason);
         let released =
-            futures_util::future::join_all(ended.iter().map(|served| served.release())).await;
+            futures_util::future::join_all(ended.iter().map(|served| served.release(lost))).await;
         let ended: Vec<Arc<ServedSubscription>> = ended
             .into_iter()
             .zip(released)
@@ -2217,6 +2241,13 @@ impl SubscriptionRelay {
         for served in &ended {
             self.announce_end(served, reason, Vec::new()).await;
         }
+    }
+
+    /// Whether a subscription ending with `reason` ends because the
+    /// connection was lost. One the device unsubscribed just before keeps the
+    /// reason it ended with.
+    fn lost_with(&self, reason: &str) -> bool {
+        reason == END_SESSION_CLOSED && self.session_lost.load(Ordering::Acquire)
     }
 
     fn record_end(&self, served: &ServedSubscription, reason: &str) {
@@ -2366,7 +2397,10 @@ impl SubscriptionRelay {
     /// The session is gone: release every subscription's module side and
     /// record each as ended `session_closed`, without frames. Refusals still
     /// queued are written first, so none loses its audit row with the relay.
-    pub(crate) async fn close_session(&self) {
+    /// `lost` says that the connection failed, rather than either side ending
+    /// the session.
+    pub(crate) async fn close_session(&self, lost: bool) {
+        self.session_lost.store(lost, Ordering::Release);
         self.flush_refusals().await;
         self.end_all(END_SESSION_CLOSED).await;
     }
@@ -2908,6 +2942,7 @@ pub(crate) mod test_support {
     /// What the test can see and do to one accepted module subscription.
     pub(crate) struct WatchProbe {
         unsubscribed: Arc<AtomicBool>,
+        session_lost: Arc<AtomicBool>,
         notices: StdMutex<Option<mpsc::UnboundedSender<Vec<u8>>>>,
         sent: AtomicUsize,
         taken: Arc<AtomicUsize>,
@@ -2917,6 +2952,11 @@ pub(crate) mod test_support {
     impl WatchProbe {
         pub(crate) fn unsubscribed(&self) -> bool {
             self.unsubscribed.load(Ordering::SeqCst)
+        }
+
+        /// Whether it was released because the connection was lost.
+        pub(crate) fn session_lost(&self) -> bool {
+            self.session_lost.load(Ordering::SeqCst)
         }
 
         /// Send one notice from the module side.
@@ -2945,6 +2985,7 @@ pub(crate) mod test_support {
 
     struct ScriptedWatch {
         unsubscribed: Arc<AtomicBool>,
+        session_lost: Arc<AtomicBool>,
         notices: mpsc::UnboundedReceiver<Vec<u8>>,
         taken: Arc<AtomicUsize>,
         end: Option<oneshot::Receiver<ModuleWatchEnd>>,
@@ -2954,6 +2995,11 @@ pub(crate) mod test_support {
     impl ModuleWatch for ScriptedWatch {
         fn unsubscribe(&mut self) {
             self.unsubscribed.store(true, Ordering::SeqCst);
+        }
+
+        fn session_lost(&mut self) {
+            self.session_lost.store(true, Ordering::SeqCst);
+            self.unsubscribe();
         }
 
         async fn next(&mut self) -> Option<Vec<u8>> {
@@ -3117,6 +3163,7 @@ pub(crate) mod test_support {
             let taken = Arc::new(AtomicUsize::new(0));
             let probe = Arc::new(WatchProbe {
                 unsubscribed: Arc::new(AtomicBool::new(false)),
+                session_lost: Arc::new(AtomicBool::new(false)),
                 notices: StdMutex::new(Some(notices)),
                 sent: AtomicUsize::new(0),
                 taken: Arc::clone(&taken),
@@ -3126,6 +3173,7 @@ pub(crate) mod test_support {
             Ok((
                 Box::new(ScriptedWatch {
                     unsubscribed: Arc::clone(&probe.unsubscribed),
+                    session_lost: Arc::clone(&probe.session_lost),
                     notices: notices_rx,
                     taken,
                     end: Some(ended),
@@ -3876,7 +3924,7 @@ mod tests {
             if class == Some("computer") {
                 fixture.expect_open(1).await;
                 assert_eq!(fixture.routes.requests().len(), 1);
-                fixture.relay.close_session().await;
+                fixture.relay.close_session(false).await;
             } else {
                 fixture
                     .expect_refused_undispatched(1, FED_NOT_EXPOSED)
@@ -4365,7 +4413,7 @@ mod tests {
             fixture.expect_refused(13, FED_SUBSCRIPTION_LIMIT).await;
             assert_eq!(fixture.routes.requests().len(), 13);
 
-            fixture.relay.close_session().await;
+            fixture.relay.close_session(false).await;
             assert_eq!(fixture.limits.live(&fixture.fp()), 0);
             if session < 3 {
                 let next = fixture.reconnect();
@@ -4385,7 +4433,7 @@ mod tests {
         }
         first.relay.on_unsubscribe(0).await;
         first.expect_end(0, END_UNSUBSCRIBED).await;
-        first.relay.close_session().await;
+        first.relay.close_session(false).await;
         first.limits.empty_bucket_for_test(&first.fp(), 2);
 
         let mut next = first.reconnect();
@@ -4405,7 +4453,7 @@ mod tests {
             first.subscribe(id).await;
             first.expect_open(id).await;
         }
-        first.relay.close_session().await;
+        first.relay.close_session(false).await;
         first.routes.wait_closes(1).await;
         assert!(!first.limits.route_open(&first.fp(), MODULE));
 
@@ -4452,7 +4500,7 @@ mod tests {
             first.subscribe(id).await;
             first.expect_open(id).await;
         }
-        first.relay.close_session().await;
+        first.relay.close_session(false).await;
 
         let mut next = first.reconnect();
         first.cleanup();
@@ -4460,7 +4508,7 @@ mod tests {
             next.subscribe_to(id, METER, WATCH, BODY).await;
             next.expect_open(id).await;
         }
-        next.relay.close_session().await;
+        next.relay.close_session(false).await;
         next.limits.empty_bucket_for_test(&next.fp(), 2);
 
         let mut last = next.reconnect();
@@ -4486,7 +4534,7 @@ mod tests {
         )]));
         first.subscribe(0).await;
         first.expect_open(0).await;
-        first.relay.close_session().await;
+        first.relay.close_session(false).await;
 
         let mut next = first.reconnect();
         first.cleanup();
@@ -4766,7 +4814,7 @@ mod tests {
             assert!(fixture.routes.requests().is_empty());
 
             if close_session {
-                fixture.relay.close_session().await;
+                fixture.relay.close_session(false).await;
             } else {
                 fixture.relay.on_unsubscribe(1).await;
                 fixture.expect_refused(1, FED_CANCELLED).await;
@@ -5238,7 +5286,7 @@ mod tests {
             !probe.unsubscribed(),
             "teardown is left to the session close"
         );
-        fixture.relay.close_session().await;
+        fixture.relay.close_session(false).await;
         assert!(probe.unsubscribed());
         assert_eq!(fixture.limits.live(&fixture.fp()), 0);
         assert_eq!(
@@ -5958,7 +6006,7 @@ mod tests {
         fixture.open(1).await;
         fixture.open(2).await;
         assert_eq!(fixture.health_counts(), (2, 0, 0));
-        fixture.relay.close_session().await;
+        fixture.relay.close_session(false).await;
         fixture.nothing_sent();
         for id in [1, 2] {
             let rows = full_audit_rows(&fixture.dir, id);
