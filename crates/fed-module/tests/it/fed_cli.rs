@@ -204,13 +204,7 @@ fn help_at_every_command_level_without_a_store() {
         ),
         (
             "pair",
-            &[
-                "--qr",
-                "--class",
-                "--group",
-                "--attest",
-                "--computer",
-            ],
+            &["--qr", "--class", "--group", "--attest", "--computer"],
         ),
         ("peer", &["set-profile", "access"]),
         ("peer set-profile", &["--peer", "--profile"]),
