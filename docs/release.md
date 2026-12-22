@@ -16,7 +16,9 @@
 The workflow builds only `ck-callosum` on native runners for macOS ARM64, Linux
 x64 and ARM64, and Windows x64 and ARM64. It checks that
 test features and debug information are absent and that the archived binary
-reports the expected version and commit prefix. The macOS binaries use a
+reports the expected version and commit prefix. The build remaps compiler
+source paths off the build machine, and the release rejects any archive whose
+binary still contains a user home, CI or checkout path. The macOS binaries use a
 Developer ID Application signature, hardened runtime and the `ck-callosum`
 identifier. Apple must accept each macOS ZIP for notarization; Gatekeeper can
 look up its ticket online.

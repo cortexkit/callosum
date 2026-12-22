@@ -30,17 +30,51 @@ if [[ "$platform" == Linux ]]; then
     release_dir="${CARGO_TARGET_DIR:-target}/$rust_target/release"
 fi
 
+# Panic locations can carry absolute source paths from the build machine. Cargo
+# home may not exist yet on a fresh runner, but it still needs a remapping rule.
+repo_root=$(pwd -P)
+cargo_home=${CARGO_HOME:-$HOME/.cargo}
+rust_library="$(rustc --print sysroot | tr -d '\r')/lib/rustlib/src/rust/library"
+rustflags=()
+if [[ ${CARGO_ENCODED_RUSTFLAGS+x} ]]; then
+    IFS=$'\x1f' read -r -a rustflags <<< "$CARGO_ENCODED_RUSTFLAGS"
+elif [[ -n ${RUSTFLAGS:-} ]]; then
+    read -r -a rustflags <<< "$RUSTFLAGS"
+fi
+suffix=""
+case "$platform" in
+    MINGW*|MSYS*|CYGWIN*)
+        suffix=.exe
+        # Setting CARGO_ENCODED_RUSTFLAGS replaces the target rustflags from
+        # .cargo/config.toml, so static CRT linking must be repeated here.
+        rustflags+=(-C target-feature=+crt-static)
+        repo_root=$(cygpath -am "$repo_root")
+        cargo_home=$(cygpath -am "$cargo_home")
+        rust_library=$(cygpath -am "$rust_library")
+        export MSYS2_ENV_CONV_EXCL="${MSYS2_ENV_CONV_EXCL:+$MSYS2_ENV_CONV_EXCL;}CARGO_ENCODED_RUSTFLAGS"
+        ;;
+esac
+remap_rust_path() {
+    rustflags+=("--remap-path-prefix=$1=$2")
+    if [[ -n "$suffix" ]]; then
+        rustflags+=("--remap-path-prefix=${1//\//\\}=$2")
+    fi
+}
+remap_rust_path "$repo_root" /callosum
+remap_rust_path "$cargo_home" /cargo
+remap_rust_path "$rust_library" /rust/library
+# Unit separators keep paths containing spaces in single rustc arguments.
+encoded_flags=$(IFS=$'\x1f'; printf '%s' "${rustflags[*]}")
+
 echo "Building ck-callosum $version at $revision"
 CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=debuginfo \
+    CARGO_ENCODED_RUSTFLAGS="$encoded_flags" \
     cargo "${build[@]}" --no-default-features -p fed-module --bin ck-callosum
 
 after_revision=$(git rev-parse HEAD)
 dirty=$(git status --porcelain --untracked-files=all)
 [[ "$after_revision" == "$revision" && -z "$dirty" ]] || die "the checkout changed during the build; expected clean $revision"
 
-binary="$release_dir/ck-callosum"
-case "$platform" in
-    MINGW*|MSYS*|CYGWIN*) binary+=.exe ;;
-esac
+binary="$release_dir/ck-callosum$suffix"
 bash scripts/check-release-binaries.sh "$binary"
 "$python" "$assets" verify-binary "$binary" "$version" "$revision"

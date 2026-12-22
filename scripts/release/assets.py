@@ -126,11 +126,39 @@ def reported_commit(revision):
     return revision[:12]
 
 
+def check_build_paths(executable, checkout):
+    # Help texts and docs show placeholders such as /Users/<name>; only a real
+    # account folder name followed by a separator names a machine's folders.
+    name = rb"[^/\\\x00-\x20\x7f<>\"']+[/\\]"
+    boundary = rb"(?![A-Za-z0-9._-])"
+    checkout_root = rb"[/\\]".join(re.escape(part) for part in os.fsencode(checkout.as_posix()).split(b"/"))
+    roots = (
+        ("/Users/", rb"(?<![A-Za-z]:)/Users/" + name, 0),
+        ("/home/", rb"/home/" + name, 0),
+        ("drive:\\Users\\", rb"[A-Za-z]:[/\\]Users[/\\]" + name, re.IGNORECASE),
+        ("drive:\\a\\", rb"[A-Za-z]:[/\\]a[/\\](?=[^/\\\x00-\x20\x7f<>\"'])", re.IGNORECASE),
+        ("build checkout", checkout_root + boundary, re.IGNORECASE if checkout.drive else 0),
+    )
+    data = executable.read_bytes()
+    examples = []
+    for label, root, flags in roots:
+        if match := re.search(root + rb"[ -~]{0,120}", data, flags):
+            examples.append(f"{label}: {match[0].decode('utf-8', errors='backslashreplace')}")
+    if examples:
+        raise ValueError(f"{executable.name} contains build paths ({'; '.join(examples)})")
+
+
 def verify_version(executable, version, revision, label):
     reported = subprocess.check_output([str(executable), "--version"], text=True, timeout=15).strip()
     if reported != f"{BINARY} {version} ({reported_commit(revision)})":
         raise ValueError(f"{label}: unexpected --version for {version} at {revision}: {reported!r}")
     print(f"{label}: {reported}")
+
+
+def verify_binary(args):
+    executable = args.executable.resolve()
+    check_build_paths(executable, SCRIPTS.parent)
+    verify_version(executable, args.version, args.revision, str(args.executable))
 
 
 def verify_target(args):
@@ -141,6 +169,10 @@ def verify_target(args):
         with archive.open(member) as source, executable.open("xb") as destination:
             shutil.copyfileobj(source, destination)
         executable.chmod(0o755)
+        try:
+            check_build_paths(executable, SCRIPTS.parent)
+        except ValueError as error:
+            raise ValueError(f"{path}: {error}") from error
         if args.target.startswith("darwin-"):
             subprocess.run(["bash", str(SCRIPTS / "release/macos-sign-notarize.sh"), "verify", str(executable)],
                            check=True, timeout=30)
@@ -237,7 +269,7 @@ def main():
         elif args.command == "pack":
             pack(args)
         elif args.command == "verify-binary":
-            verify_version(args.executable.resolve(), args.version, args.revision, str(args.executable))
+            verify_binary(args)
         elif args.command == "verify-target":
             verify_target(args)
         elif args.command == "assemble":

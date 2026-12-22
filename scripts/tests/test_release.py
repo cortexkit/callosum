@@ -4,7 +4,7 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import runpy
 import shutil
 import subprocess
@@ -67,6 +67,39 @@ printf '%s\\n' 'ck-callosum {version} ({stamp})'
         self.fixture_binary(version, stamp)
         executable(self.source / "ck-callosum-test-vault", "#!/bin/sh\nexit 9\n")
         return self.pack("linux-x64")
+
+    def test_refuses_to_checksum_a_package_with_a_build_path(self):
+        for leaked in (
+            b"/Users/builduser/.cargo/registry/src/lib.rs",
+            os.fsencode(assets.SCRIPTS.parent / "crates/fed-module/src/main.rs"),
+            rb"C:\Users\builder\project\src\main.rs",
+        ):
+            with self.subTest(leaked=leaked[:40]):
+                image = self.source / "ck-callosum"
+                image.write_bytes(
+                    (f"#!/bin/sh\n[ \"$1\" = --version ] || exit 2\n"
+                     f"printf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'\n").encode()
+                    + b"# " + leaked + b"\n"
+                )
+                image.chmod(0o755)
+                archive = self.archive("linux-x64")
+                archive.unlink(missing_ok=True)
+                archive = self.pack("linux-x64")
+                with self.assertRaisesRegex(ValueError, "contains build paths") as failure:
+                    self.verify("linux-x64")
+                self.assertIn(leaked.decode(), str(failure.exception))
+                self.assertIn(archive.name, str(failure.exception))
+                self.assertFalse(archive.with_suffix(".zip.sha256").exists())
+
+    def test_allows_placeholder_paths_in_package_text(self):
+        executable(self.source / "ck-callosum", f'''#!/bin/sh
+# Docs examples: /Users/<name>/project and C:\\Users\\<name>\\file and /home/<name>/x
+[ "$1" = --version ] || exit 2
+printf '%s\\n' 'ck-callosum {VERSION} ({REVISION[:12]})'
+''')
+        archive = self.pack("linux-x64")
+        self.verify("linux-x64")
+        self.assertTrue(archive.with_suffix(".zip.sha256").exists())
 
     def test_package_contains_only_the_main_binary_and_notices_and_checksums_its_zip(self):
         archive = self.build_fixture()
@@ -274,6 +307,63 @@ printf '%s\\n' 'ck-callosum {version} ({stamp})'
         self.assertEqual(steps[check]["with"]["archive"], "target/release-assets/ck-callosum-${{ matrix.target }}.zip")
 
 
+class BuildPathsTest(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.exe = Path(scratch.name) / "ck-callosum"
+
+    def check(self, data, checkout=Path("/work/repo")):
+        self.exe.write_bytes(data)
+        assets.check_build_paths(self.exe, checkout)
+
+    def test_reports_each_kind_of_build_machine_path(self):
+        cases = (
+            (b"\0/Users/runner/.cargo/registry/src/lib.rs\0", Path("/work/repo"), "/Users/runner/"),
+            (b"\0/Users/ufukaltinok/src/main.rs\0", Path("/work/repo"), "/Users/ufukaltinok/"),
+            (b"\0/home/runner/work/repo/src/main.rs\0", Path("/work/repo"), "/home/runner/"),
+            (b"\0/home/ubuntu/.cargo/registry/src/lib.rs\0", Path("/work/repo"), "/home/ubuntu/"),
+            (rb"C:\Users\runneradmin\.cargo\lib.rs", Path("/work/repo"), "C:\\Users\\runneradmin\\"),
+            (b"C:/Users/Alice/AppData/cargo/lib.rs", Path("/work/repo"), "C:/Users/Alice/"),
+            (rb"c:\users\RUNNER~1\.cargo\lib.rs", Path("/work/repo"), "c:\\users\\RUNNER~1\\"),
+            (rb"D:\a\callosum\callosum\src\main.rs", Path("/work/repo"), "D:\\a\\callosum"),
+            (b"e:/a/callosum/src/main.rs", Path("/work/repo"), "e:/a/callosum"),
+            (b"\0/work/repo/src/main.rs\0", Path("/work/repo"), "/work/repo"),
+            (b"\0/work/repo\0", Path("/work/repo"), "/work/repo"),
+            (rb"E:\work\repo\src\main.rs", PureWindowsPath("E:/work/repo"), "E:\\work\\repo"),
+            (rb"e:\WORK\REPO\src\main.rs", PureWindowsPath("E:/work/repo"), "e:\\WORK\\REPO"),
+        )
+        for data, checkout, expected in cases:
+            with self.subTest(expected=expected, checkout=str(checkout)):
+                self.exe.write_bytes(data)
+                with self.assertRaisesRegex(ValueError, "contains build paths") as failure:
+                    assets.check_build_paths(self.exe, checkout)
+                self.assertIn(expected, str(failure.exception))
+                self.assertIn("ck-callosum", str(failure.exception))
+
+    def test_allows_remapped_paths_and_documentation_placeholders(self):
+        self.check(b"\0".join((
+            b"/cargo/registry/src/lib.rs",
+            b"/callosum/crates/fed-module/src/main.rs",
+            b"/rust/library/core/src/panicking.rs",
+            b"/Users/<name>",
+            b"/Users/<name>/project",
+            rb"Use C:\Users\<name>\.config",
+            b"C:/Users/<name>/x",
+            rb"D:\a\<repo>\src\main.rs",
+            b"E:/a/<repo>/src",
+            b"/home/<name>/project",
+            b"/home/<name>",
+            b"/Users//project",
+            b"/home//project",
+            b"C:\\a",
+            b"/work/repository/src/main.rs",
+            b"/work/repo-notes/readme.md",
+            b"/work/repo2/src/main.rs",
+        )), checkout=Path("/work/repo"))
+        self.check(rb"E:\work\repository\src\main.rs", checkout=PureWindowsPath("E:/work/repo"))
+
+
 class ReleaseScriptsTest(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -307,14 +397,29 @@ esac
   build)
     [ "$*" = 'build --locked --release --no-default-features -p fed-module --bin ck-callosum' ] || exit 91
     [ "$CARGO_PROFILE_RELEASE_STRIP:$CARGO_PROFILE_RELEASE_DEBUG" = debuginfo:0 ] || exit 92
+    printf '%s' "${{CARGO_ENCODED_RUSTFLAGS-}}" > flags.encoded
+    printf '%s' "${{MSYS2_ENV_CONV_EXCL-}}" > flags.msys
     touch built
     ;;
   zigbuild)
     [ "$*" = "zigbuild --locked --release --target $RUST_TARGET.2.28 --no-default-features -p fed-module --bin ck-callosum" ] || exit 91
     [ "$CARGO_PROFILE_RELEASE_STRIP:$CARGO_PROFILE_RELEASE_DEBUG" = debuginfo:0 ] || exit 92
+    printf '%s' "${{CARGO_ENCODED_RUSTFLAGS-}}" > flags.encoded
     touch zigbuilt
     ;;
   *) exit 93 ;;
+esac
+''')
+        self.tool("rustc", '''case "$1" in
+  -vV) printf 'host: x86_64-unknown-linux-gnu\\n' ;;
+  --print) printf '%s\\n' "${MOCK_SYSROOT:-/mock/sysroot}" ;;
+  *) exit 1 ;;
+esac
+''')
+        self.tool("cygpath", '''[ "$1" = -am ] || exit 95
+case "$2" in
+  /*) printf 'D:%s\\n' "$2" ;;
+  *) printf '%s\\n' "$2" ;;
 esac
 ''')
         self.tool("uname", 'echo "${MOCK_PLATFORM:-Linux}"\n')
@@ -331,8 +436,9 @@ printf '  0x0020:   Name: GLIBC_2.9  Flags: none  Version: 3\\n'
         return executable(self.bin / name, "#!/bin/sh\nset -eu\n" + script)
 
     def run_script(self, name, *args, **env):
+        merged = {key: value for key, value in dict(self.env, **env).items() if value is not None}
         return subprocess.run(["bash", str(self.scripts / name), *map(str, args)], cwd=self.root,
-                              env=dict(self.env, **env), capture_output=True, text=True, timeout=15)
+                              env=merged, capture_output=True, text=True, timeout=15)
 
     def assert_failed(self, result, error):
         self.assertNotEqual(result.returncode, 0, result.stdout)
@@ -356,12 +462,64 @@ printf '  0x0020:   Name: GLIBC_2.9  Flags: none  Version: 3\\n'
                 image = self.target.parent / triple / "release" / self.image.name
                 image.parent.mkdir(parents=True)
                 self.image.replace(image)
-                result = self.run_script("release-build.sh", RUST_TARGET=triple)
+                result = self.run_script("release-build.sh", RUST_TARGET=triple, CARGO_HOME=None)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertTrue((self.root / "zigbuilt").is_file())
                 (self.root / "zigbuilt").unlink()
                 self.assertIn(f"ck-callosum {VERSION} ({REVISION[:12]})", result.stdout)
+                flags = (self.root / "flags.encoded").read_text().split("\x1f")
+                repo = os.path.realpath(self.root)
+                self.assertIn(f"--remap-path-prefix={repo}=/callosum", flags)
+                self.assertIn(f"--remap-path-prefix={Path.home()}/.cargo=/cargo", flags)
+                self.assertIn("--remap-path-prefix=/mock/sysroot/lib/rustlib/src/rust/library=/rust/library", flags)
                 image.replace(self.image)
+
+    def test_remap_flags_preserve_caller_flags_and_paths_with_spaces(self):
+        cargo_home = str(self.root / "cargo home")
+        result = self.run_script("release-build.sh", MOCK_PLATFORM="Darwin",
+                                 CARGO_HOME=cargo_home, CARGO_ENCODED_RUSTFLAGS="-C\x1flink-arg=--as-needed")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        flags = (self.root / "flags.encoded").read_text().split("\x1f")
+        self.assertEqual(flags[:2], ["-C", "link-arg=--as-needed"])
+        repo = os.path.realpath(self.root)
+        self.assertIn(f"--remap-path-prefix={repo}=/callosum", flags)
+        self.assertIn(f"--remap-path-prefix={cargo_home}=/cargo", flags)
+        self.assertIn("--remap-path-prefix=/mock/sysroot/lib/rustlib/src/rust/library=/rust/library", flags)
+        self.assertNotIn("target-feature=+crt-static", flags)
+
+    def test_remap_flags_read_space_separated_rustflags(self):
+        result = self.run_script("release-build.sh", MOCK_PLATFORM="Darwin",
+                                 CARGO_ENCODED_RUSTFLAGS=None, RUSTFLAGS="-C opt-level=3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        flags = (self.root / "flags.encoded").read_text().split("\x1f")
+        self.assertEqual(flags[:2], ["-C", "opt-level=3"])
+
+    def test_windows_remap_keeps_crt_static_and_maps_slash_and_backslash_paths(self):
+        image = self.target / "ck-callosum.exe"
+        self.image.replace(image)
+        cargo_home = "D:/cargo home"
+        result = self.run_script("release-build.sh", MOCK_PLATFORM="MINGW64_NT-10.0-20348",
+                                 RUST_TARGET="x86_64-pc-windows-msvc", CARGO_HOME=cargo_home,
+                                 CARGO_ENCODED_RUSTFLAGS="-C\x1fopt-level=3", MSYS2_ENV_CONV_EXCL="KEEP_ME")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        flags = (self.root / "flags.encoded").read_text().split("\x1f")
+        self.assertEqual(flags[:2], ["-C", "opt-level=3"])
+        self.assertIn("-C", flags)
+        self.assertIn("target-feature=+crt-static", flags)
+        repo_win = "D:" + os.path.realpath(self.root)
+        for source, target in ((repo_win, "/callosum"),
+                               (cargo_home, "/cargo"),
+                               ("D:/mock/sysroot/lib/rustlib/src/rust/library", "/rust/library")):
+            self.assertIn(f"--remap-path-prefix={source}={target}", flags)
+            self.assertIn(f"--remap-path-prefix={source.replace('/', chr(92))}={target}", flags)
+        self.assertEqual((self.root / "flags.msys").read_text(), "KEEP_ME;CARGO_ENCODED_RUSTFLAGS")
+
+    def test_release_build_stops_when_binary_contains_a_build_path(self):
+        with self.image.open("a") as image:
+            image.write("# /Users/builduser/.cargo/registry/src/lib.rs\n")
+        result = self.run_script("release-build.sh", MOCK_PLATFORM="Darwin")
+        self.assert_failed(result, "contains build paths")
+        self.assertIn("/Users/builduser/", result.stderr)
 
     def test_dirty_tree_or_test_feature_is_rejected_before_build(self):
         dirty = self.root / "dirty"
