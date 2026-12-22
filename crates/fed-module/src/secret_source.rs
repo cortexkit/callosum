@@ -673,21 +673,17 @@ impl SecretSource {
         let Ok(account) = enrollment_account(bearer) else {
             return false;
         };
-        let (name, at_field, sentence) = match reason {
-            SignedOut::DeviceRemoved => (
-                REMOVED_FROM_ACCOUNT,
-                "removed_at_ms",
-                "This computer was removed from your account and signed out. To add it again, run ck account login.",
-            ),
-            SignedOut::SignInExpired => (
-                SIGN_IN_EXPIRED,
-                "expired_at_ms",
-                "The sign-in of this computer expired, so it was signed out. To sign in again, run ck account login.",
-            ),
+        let (name, at_field) = match reason {
+            SignedOut::DeviceRemoved => (REMOVED_FROM_ACCOUNT, "removed_at_ms"),
+            SignedOut::SignInExpired => (SIGN_IN_EXPIRED, "expired_at_ms"),
             SignedOut::AccountDeleted => return false,
         };
         self.fence_cloud_session(&mut state);
-        tracing::info!(target: "secret-source", "{sentence}");
+        if reason == SignedOut::DeviceRemoved {
+            tracing::info!(target: "secret-source", "This computer was removed from your account and signed out. To add it again, run ck account login.");
+        } else {
+            tracing::info!(target: "secret-source", "The sign-in of this computer expired, so it was signed out. To sign in again, run ck account login.");
+        }
         // The record comes first: a credential that is gone without one looks
         // lost, and then neither a join nor health could tell what to do.
         // Without it the bearer stays, and the next check finds the same again.
