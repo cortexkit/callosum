@@ -85,6 +85,15 @@ const AWAIT_MARGIN: Duration = Duration::from_secs(5);
 /// before its wait bound, so a failing Cingulate is not called in a tight loop.
 const RETRY_PAUSE: Duration = Duration::from_secs(1);
 
+/// After one of these Approvals never answers for the card again, so neither a
+/// wait on it nor a report about it is repeated.
+const FINAL_CARD_CODES: [&str; 4] = [
+    "elicitation_expired",
+    "elicitation_not_found",
+    "elicitation_requester_refused",
+    "elicitation_invalid_request",
+];
+
 /// The HELLO `control_ops` callosum adds beyond the SDK's own, given whether
 /// `consent/v1` is served. The SDK adapter passes [`CONSENT_V1_SERVED`].
 pub fn extra_control_ops(consent_served: bool) -> Vec<&'static str> {
@@ -122,6 +131,14 @@ impl ConsentReply {
 pub struct ServiceError {
     pub code: Option<String>,
     pub message: String,
+}
+
+impl ServiceError {
+    fn ends_card(&self) -> bool {
+        self.code
+            .as_deref()
+            .is_some_and(|code| FINAL_CARD_CODES.contains(&code))
+    }
 }
 
 /// One management call to another local module, as callosum. Production
@@ -435,6 +452,14 @@ impl ConsentHandler {
                 .await
             {
                 Ok(record) => record,
+                Err(error) if error.ends_card() => {
+                    // The daemon knows only approved and declined, so this
+                    // line is the only place that says nobody declined.
+                    tracing::warn!(target: "consent",
+                        code = error.code.as_deref().unwrap_or("none"),
+                        "the approval card can no longer be answered; declining the settings change");
+                    return Settled::Declined;
+                }
                 Err(error) => {
                     tracing::debug!(target: "consent",
                         code = error.code.as_deref().unwrap_or("none"),
@@ -497,15 +522,7 @@ impl ConsentHandler {
                 Ok(_) => unconfirmed_report = None,
                 Err(error) => {
                     let code = error.code.as_deref();
-                    if matches!(
-                        code,
-                        Some(
-                            "elicitation_expired"
-                                | "elicitation_not_found"
-                                | "elicitation_requester_refused"
-                                | "elicitation_invalid_request"
-                        )
-                    ) {
+                    if error.ends_card() {
                         tracing::warn!(target: "consent", code,
                             "could not reopen the approval card after a refused approval");
                         return Settled::Declined;

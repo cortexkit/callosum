@@ -2808,3 +2808,25 @@ async fn the_control_request_hook_decodes_serves_and_encodes() {
     .await;
     assert_eq!(undecodable.unwrap_err().0, "invalid_request");
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_await_for_a_card_that_is_gone_ends_at_once() {
+    for code in FINAL_CARD_CODES {
+        let cingulate = FakeCingulate::new(move |method, _, _| match method {
+            "consent.request" => filed(),
+            "consent.await" => Reply::Now(Err(ServiceError {
+                code: Some(code.into()),
+                message: "no such card".into(),
+            })),
+            other => panic!("unexpected {other}"),
+        });
+        let request = request();
+        let started = Instant::now();
+        let reply = handler(Arc::clone(&cingulate), true)
+            .handle(request.clone(), BUDGET, CancellationToken::new())
+            .await;
+        assert_eq!(reply, declined(&request), "{code}");
+        assert_eq!(cingulate.params("consent.await").len(), 1, "{code}");
+        assert_eq!(started.elapsed(), Duration::ZERO, "{code}");
+    }
+}
