@@ -1184,6 +1184,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "fed-app-stdio"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cortexkit-fed-client",
+ "cortexkit-fed-core",
+ "futures-util",
+ "hex",
+ "reqwest",
+ "rustls",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "fed-module"
 version = "0.1.0"
 dependencies = [
@@ -1208,6 +1227,7 @@ dependencies = [
  "default-net",
  "der",
  "ed25519-dalek",
+ "fed-app-stdio",
  "fed-module",
  "futures-util",
  "hex",

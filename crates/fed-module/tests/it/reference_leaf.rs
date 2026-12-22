@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 
+mod app_stdio;
 mod fixture;
-mod memory;
 
 use std::{net::SocketAddr, path::Path, sync::Arc, time::Duration};
 
 use cortexkit_fed_client::{
+    control::RegistryUpdateView,
     remote_pairing::{
         BatchHandle, BatchHooks, PairingDetails, PairingHooks, PairingRecord, PairingState,
         PairingTarget, RemotePairing, RemotePairingStore,
@@ -13,6 +14,7 @@ use cortexkit_fed_client::{
     ClientCoordinator, ClientStore, LeafDialConfig, LeafSessionError, OriginCallError,
     OriginRequest, OriginSession, ReconnectingSession, SendLogState, Terminal, Watch, WatchError,
 };
+use fed_app_stdio::MemoryStore;
 use fed_core::{
     frame::{CallFrameKind, CallSurface, EffectRef},
     identity::{DeviceKeypair, PublicKey},
@@ -37,7 +39,6 @@ use crate::common::{
     modeflip,
 };
 use fixture::Carrier;
-use memory::MemoryStore;
 
 const WAIT: Duration = Duration::from_secs(30);
 const CALL_MS: u64 = 30_000;
@@ -64,7 +65,17 @@ impl BatchLeaf {
         target: RegistryRow,
     ) -> Self {
         let store = Arc::new(MemoryStore::new());
-        store.seed_batch(confirmer, Self::ACCOUNT, target);
+        store.pin_peer(confirmer).unwrap();
+        store
+            .apply_registry_view(
+                Self::ACCOUNT,
+                RegistryUpdateView::Snapshot {
+                    server_seq: 1,
+                    rows: vec![target],
+                    retained: Default::default(),
+                },
+            )
+            .unwrap();
         let leaf = Arc::new(Leaf::new(store.clone()));
         let mut config = LeafDialConfig::new(device.clone(), "Reference phone".into(), confirmer);
         config.direct = vec![confirmer_addr];

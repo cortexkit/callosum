@@ -140,6 +140,9 @@ subc-config = "0.2"
 # features; the normal (release) build graph never sees it.
 fed-module = { path = ".", features = ["fault-hooks"] }
 cortexkit-fed-client = { path = "../fed-client", features = ["test-probes"] }
+# The paired app that end-to-end tests drive over stdin and stdout, and the
+# in-memory device storage it shares with the reference client in the tests.
+fed-app-stdio = { path = "../app-stdio" }
 snow = { workspace = true }
 rusqlite = { workspace = true, features = ["hooks"] }
 cortexkit-test-support = "0.1.1"

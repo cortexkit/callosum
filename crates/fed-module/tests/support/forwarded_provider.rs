@@ -152,6 +152,16 @@ impl Handler {
         let request: Value = serde_json::from_slice(&body).unwrap();
         match request["method"].as_str() {
             Some("read") => HandlerOutcome::Response(br#"{"daemon":"target"}"#.to_vec()),
+            Some("change") if request["params"]["refuse"] == true => {
+                HandlerOutcome::ErrorWithDetail {
+                    code: "example_refused".into(),
+                    message: "the example module refused".into(),
+                    detail: json!({"why":"asked to"}),
+                }
+            }
+            Some("change") => HandlerOutcome::Response(
+                serde_json::to_vec(&json!({"changed":request["params"]})).unwrap(),
+            ),
             Some("watch") => {
                 self.control.notify(Event::LeafOpened).await;
                 ctx.emit(br#"{"event":"daemon-watch"}"#.to_vec())
@@ -189,12 +199,16 @@ fn leaf_manifest() -> ModuleManifest {
     let mut manifest = ModuleManifest::builder(LEAF, "1.0.0")
         .protocol_ver(subc_protocol::PROTOCOL_VERSION)
         .provides(vec![ProviderRole::ManagementSurface {
-            operations: ["read", "echo_bytes", "watch"]
+            operations: ["read", "echo_bytes", "watch", "change"]
                 .into_iter()
                 .map(|name| ManagementOperation {
                     name: name.into(),
                     description: None,
-                    kind: ManagementOperationKind::Query,
+                    kind: if name == "change" {
+                        ManagementOperationKind::Mutate
+                    } else {
+                        ManagementOperationKind::Query
+                    },
                 })
                 .collect(),
             config_schema: json!({"type":"object"}),
