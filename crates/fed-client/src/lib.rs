@@ -18,6 +18,8 @@ mod leaf_dialer;
 mod leaf_session;
 mod link_check;
 mod origin;
+pub mod proof;
+pub mod qr_pairing;
 mod race;
 mod recovery;
 mod relay_pipe;

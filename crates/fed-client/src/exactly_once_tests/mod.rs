@@ -40,6 +40,8 @@ use tokio::{
 mod check_now;
 #[path = "dial/ordinary.rs"]
 mod dial_ordinary;
+#[path = "qr_pairing.rs"]
+mod qr_pairing;
 #[path = "dial/racing.rs"]
 mod racing;
 #[path = "remote_pairing/device.rs"]
@@ -340,6 +342,12 @@ impl<const MACHINE_IDS: bool> ClientStore for MemoryStore<MACHINE_IDS> {
     }
 
     fn pin_peer(&self, peer: PublicKey) -> Result<(), StoreError> {
+        if self
+            .fail_next_pair_commit
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StoreError::Backend("injected pin write failure".into()));
+        }
         self.state.lock().unwrap().pins.insert(peer);
         Ok(())
     }
