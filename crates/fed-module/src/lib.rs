@@ -30,6 +30,7 @@ pub const DEVICES_WATCH_OPERATION: &str = "callosum.devices_watch";
 pub const PAIRING_QR_OPEN_OPERATION: &str = "callosum.pairing_qr_open";
 pub const PAIRING_QR_WATCH_OPERATION: &str = "callosum.pairing_qr_watch";
 pub const PAIRING_QR_CONFIRM_OPERATION: &str = "callosum.pairing_qr_confirm";
+pub const PAIRING_QR_CANCEL_OPERATION: &str = "callosum.pairing_qr_cancel";
 
 /// Local management query listing the account's computers this one could pair with.
 pub const PAIRING_CANDIDATES_READ_OPERATION: &str = "callosum.pairing_candidates_read";

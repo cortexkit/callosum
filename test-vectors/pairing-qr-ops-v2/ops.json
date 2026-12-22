@@ -1,0 +1,142 @@
+{
+  "cases": [
+    {
+      "id": "without-group",
+      "outcome": {
+        "response": {
+          "expires_at_ms": 1792500300000,
+          "qr_payload": "<exact QR text>",
+          "window_id": 42
+        }
+      },
+      "request": {
+        "method": "callosum.pairing_qr_open",
+        "params": {
+          "class": "phone"
+        }
+      }
+    },
+    {
+      "id": "named-group",
+      "outcome": {
+        "response": {
+          "expires_at_ms": 1792500300000,
+          "qr_payload": "<exact QR text>",
+          "window_id": 42
+        }
+      },
+      "request": {
+        "method": "callosum.pairing_qr_open",
+        "params": {
+          "class": "app",
+          "expose_profile": "mobile"
+        }
+      }
+    },
+    {
+      "id": "unknown-group",
+      "outcome": {
+        "error": {
+          "code": "fed_bad_request",
+          "message": "unknown expose profile \"missing\""
+        }
+      },
+      "request": {
+        "method": "callosum.pairing_qr_open",
+        "params": {
+          "class": "phone",
+          "expose_profile": "missing"
+        }
+      }
+    },
+    {
+      "id": "cancel-open",
+      "outcome": {
+        "response": {
+          "result": "cancelled"
+        }
+      },
+      "request": {
+        "method": "callosum.pairing_qr_cancel",
+        "params": {
+          "window_id": 42
+        }
+      }
+    },
+    {
+      "id": "cancel-already-ended",
+      "outcome": {
+        "error": {
+          "code": "fed_pairing_not_pending",
+          "message": "QR window has already ended"
+        }
+      },
+      "request": {
+        "method": "callosum.pairing_qr_cancel",
+        "params": {
+          "window_id": 42
+        }
+      }
+    },
+    {
+      "id": "cancel-pending",
+      "outcome": {
+        "response": {
+          "result": "cancelled"
+        }
+      },
+      "request": {
+        "method": "callosum.pairing_qr_cancel",
+        "params": {
+          "window_id": 42
+        }
+      }
+    },
+    {
+      "id": "cancel-unknown-window",
+      "outcome": {
+        "error": {
+          "code": "fed_pairing_not_found",
+          "message": "QR window not found"
+        }
+      },
+      "request": {
+        "method": "callosum.pairing_qr_cancel",
+        "params": {
+          "window_id": 4242
+        }
+      }
+    },
+    {
+      "id": "cancel-unknown-field",
+      "outcome": {
+        "error": {
+          "code": "fed_bad_request",
+          "message": "invalid QR pairing params"
+        }
+      },
+      "request": {
+        "method": "callosum.pairing_qr_cancel",
+        "params": {
+          "extra": true,
+          "window_id": 42
+        }
+      }
+    },
+    {
+      "id": "cancel-non-direct-caller",
+      "outcome": {
+        "error": {
+          "code": "fed_not_authorized",
+          "message": "QR pairing requires a direct caller"
+        }
+      },
+      "request": {
+        "method": "callosum.pairing_qr_cancel",
+        "params": {
+          "window_id": 42
+        }
+      }
+    }
+  ]
+}

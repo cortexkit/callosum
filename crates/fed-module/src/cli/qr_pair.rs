@@ -212,7 +212,7 @@ async fn run_daemon(purpose: Purpose) -> Result<(), CliError> {
             .saturating_sub(unix_now_ms())
             .saturating_add(crate::store::QR_PENDING_MS),
     );
-    tokio::time::timeout(remaining, async {
+    let watch_until_end = tokio::time::timeout(remaining, async {
         while let Some(event) = watch.events().recv().await {
             let notice: Value = serde_json::from_slice(&event).map_err(failure)?;
             match notice["state"].as_str() {
@@ -267,11 +267,57 @@ async fn run_daemon(purpose: Purpose) -> Result<(), CliError> {
             }
         }
         Err(failure("pairing watch ended"))
-    })
-    .await
-    .map_err(|_| failure("window expired"))??;
+    });
+    tokio::pin!(watch_until_end);
+    tokio::select! {
+        result = &mut watch_until_end => {
+            result.map_err(|_| failure("window expired"))??;
+        }
+        signal = tokio::signal::ctrl_c() => {
+            signal.map_err(|error| failure(format!("could not listen for Ctrl-C: {error}")))?;
+            // Leaving the process without cancelling would leave the code valid
+            // until its deadline, so end the window on the daemon first. Ctrl-C
+            // works at every step here, including while typing words or while a
+            // confirmation prompt is open (cancel withdraws that prompt).
+            if cancel_window_for_interrupt(id, |method, params| {
+                ops.call_management(method, params)
+            })
+            .await?
+            {
+                println!("\nCancelled. No device was paired.");
+            } else {
+                return Err(failure("window already ended"));
+            }
+            return Ok(());
+        }
+    }
     println!("{success}");
     Ok(())
+}
+
+/// Call `callosum.pairing_qr_cancel` for window `id` on Ctrl-C. Returns `true`
+/// when this call cancelled the window and `false` when it had already ended
+/// (`fed_pairing_not_pending`). Bounded so Ctrl-C cannot hang on a stuck daemon.
+async fn cancel_window_for_interrupt<F, Fut>(id: i64, call: F) -> Result<bool, CliError>
+where
+    F: FnOnce(&'static str, Value) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, subc_protocol::ErrorBody>>,
+{
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        call(
+            crate::PAIRING_QR_CANCEL_OPERATION,
+            serde_json::json!({"window_id": id}),
+        ),
+    )
+    .await
+    .map_err(|_| failure("cancelling the window timed out"))?;
+    match reply {
+        Ok(reply) if reply["result"].as_str() == Some("cancelled") => Ok(true),
+        Ok(_) => Err(failure("unexpected cancel response")),
+        Err(error) if error.code == "fed_pairing_not_pending" => Ok(false),
+        Err(error) => Err(failure(format!("{} ({})", error.message, error.code))),
+    }
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -284,6 +330,50 @@ pub(crate) struct OpenedWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn ctrl_c_cancel_calls_pairing_qr_cancel_and_maps_outcomes() {
+        let cancelled = cancel_window_for_interrupt(42, |method, params| async move {
+            assert_eq!(method, "callosum.pairing_qr_cancel");
+            assert_eq!(params, serde_json::json!({"window_id": 42}));
+            Ok(serde_json::json!({"result": "cancelled"}))
+        })
+        .await
+        .unwrap();
+        assert!(cancelled);
+
+        let already_ended = cancel_window_for_interrupt(42, |method, params| async move {
+            assert_eq!(method, crate::PAIRING_QR_CANCEL_OPERATION);
+            assert_eq!(params, serde_json::json!({"window_id": 42}));
+            Err(subc_protocol::ErrorBody::new(
+                "fed_pairing_not_pending",
+                "QR window has already ended",
+            ))
+        })
+        .await
+        .unwrap();
+        assert!(!already_ended);
+
+        let failed = cancel_window_for_interrupt(42, |_, _| async {
+            Err(subc_protocol::ErrorBody::new(
+                "fed_target_unavailable",
+                "could not cancel QR window",
+            ))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(failed.exit_code, EXIT_FAILURE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ctrl_c_cancel_times_out_on_a_hung_daemon() {
+        let error = cancel_window_for_interrupt(42, |_, _| {
+            std::future::pending::<Result<Value, subc_protocol::ErrorBody>>()
+        })
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error}");
+    }
+
     #[test]
     fn qr_coloured_rendering_wraps_one_module_in_a_quiet_zone() {
         let light = "\x1b[37;47m▀";

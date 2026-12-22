@@ -2219,12 +2219,12 @@ returns `fed_operator_confirmation_stale`; discard the token and start over.
 The second request still checks operator presence. A timeout, decline, or other
 prompt error is not permission to use typed confirmation.
 
-## Local QR pairing: `callosum.pairing_qr_open`, `pairing_qr_watch`, `pairing_qr_confirm`
+## Local QR pairing: `callosum.pairing_qr_open`, `pairing_qr_watch`, `pairing_qr_confirm`, `pairing_qr_cancel`
 
-The `ck` terminal and `ck callosum pair --qr` use these operations.
-All three require the daemon-stamped `Principal::Direct`;
+The desktop app's Add a phone page, the `ck` terminal and `ck callosum pair --qr`
+use these operations. All four require the daemon-stamped `Principal::Direct`;
 module, unverified and absent principals receive `fed_not_authorized`. A JSON
-`principal` is not authority. All three are never federated (`fed_not_exposed`),
+`principal` is not authority. All four are never federated (`fed_not_exposed`),
 even when explicitly exposed. Params are objects with exactly the fields below;
 missing fields, wrong types and unknown fields receive `fed_bad_request`.
 
@@ -2256,7 +2256,8 @@ do not replace the existing window. The QR expires after five minutes; a
 claimed handshake has the existing two-minute confirmation deadline.
 
 See [`pairing-qr-ops-v1`](../test-vectors/pairing-qr-ops-v1) for generated open
-requests and outcomes with and without a group.
+requests and outcomes with and without a group; [`pairing-qr-ops-v2`](../test-vectors/pairing-qr-ops-v2)
+includes those cases plus generated `pairing_qr_cancel` requests and outcomes.
 
 For `pair --qr --attest`, pass `attest` (the fingerprint of a verified paired
 phone) instead of `class` and `expose_profile`. Only that phone can claim the
@@ -2379,9 +2380,9 @@ the CLI's failed comparison and grant nothing. Repeating confirmation on a
 terminal window returns `fed_pairing_not_pending`, without prompting again.
 While one confirmation of a window is in progress, another for the same window
 returns `fed_pairing_busy` without prompting. If the window ends while the
-prompt is open (cancelled, replaced, past its deadline, or its device's
-connection closed), callosum withdraws the prompt request and returns
-`fed_pairing_not_pending`.
+prompt is open (cancelled by `pairing_qr_cancel` or `pairing_cancel`, replaced,
+past its deadline, or its device's connection closed), callosum withdraws the
+prompt request and returns `fed_pairing_not_pending`.
 Words are never logged or reflected in errors.
 
 The subc daemon applies a 30-second operator-prompt backoff after a person
@@ -2410,8 +2411,82 @@ from another refusal and use the supplied remaining duration before retrying.
 Other typed refusals: `fed_not_ready` during startup or without a listener,
 `fed_target_unavailable` on store/profile/encoding failures or unavailable LAN
 hints, `fed_bad_request` for an unknown exposure group, `fed_pairing_not_found`
-when watching an unknown window, and `fed_pairing_not_pending` before confirming
-any window that is not currently pending.
+when watching or cancelling an unknown window, and `fed_pairing_not_pending`
+before confirming any window that is not currently pending.
+
+### Cancel (mutate)
+
+Request and reply bodies on callosum's local management surface:
+
+```json
+{"method":"callosum.pairing_qr_cancel","params":{"window_id":42}}
+```
+
+```json
+{"result":"cancelled"}
+```
+
+`pairing_qr_cancel` ends an active QR pairing window early without opening a
+system prompt (`operator.confirm` is never called, and a `confirm` param is
+`fed_bad_request` like any unknown field). It has the same caller rule as open,
+watch and confirm: only `Principal::Direct` (`fed_not_authorized` otherwise,
+including a paired device session or another module), never federated
+(`fed_not_exposed` even when exposed), and strict `{"window_id": <integer>}`
+params (`fed_bad_request` on missing or non-object `params`, and on missing,
+wrong-type or unknown fields). Its manifest
+kind is `mutate` and it is not a watch operation. Because cancelling only takes
+access away, it is allowed at the Locked (`access_changes_from: "app_only"`)
+safety level for a direct caller; it is not refused with `fed_app_only`.
+
+- A window in `open` ends at once: its code can no longer claim a handshake from
+  that moment, its pairing secret (PSK) is erased as on expiry, and its store
+  state becomes `declined`.
+- A window in `claimed` or `pending` (a phone has claimed it or waits for
+  confirmation) is declined, as blank words in `pairing_qr_confirm` decline it:
+  its store state becomes `declined`, and a phone in quarantine is sent the
+  `declined` pairing result frame (the same one blank words send). A phone stuck
+  between claim and pending can never advance to pending afterwards.
+- Both cases reply `{"result":"cancelled"}`. The watch on that window receives
+  the terminal notice `{"state":"declined"}` and then ends with StreamEnd.
+
+A window that has already ended (`granted`, `declined` or `expired`, including
+one past its lifetime or confirmation deadline that is retired as expired on
+this call) returns `fed_pairing_not_pending` and changes nothing further: no
+state change and no new audit row. A pairing that was already granted is never
+taken back by cancel; its roster grant stays in place. A `window_id` with no
+window row returns `fed_pairing_not_found`. A store or task failure returns
+`fed_target_unavailable`; before the pairing runtime is installed it returns
+`fed_not_ready`.
+
+Racing a confirmation of the same window:
+
+- While a confirmation of the window has its system prompt open, the cancel
+  wins: the window ends `declined`, that prompt request is withdrawn (the same
+  end-of-window rule described under Confirm above), and the confirmation
+  answers `fed_pairing_not_pending`.
+- Once a confirmation has been approved and is committing in the store, cancel
+  serializes behind that commit rather than undoing it. If the commit granted
+  the window (or otherwise ended it), cancel then answers
+  `fed_pairing_not_pending` and the committed result stands.
+
+The audit row written when a window is cancelled is the `pair_qr` audit row a
+declined window writes today (decision and outcome `declined`, with the blank
+typed-words audit hash). Two cancels at the same moment, like a second cancel
+later, never write a second cancel audit row: exactly one transition wins.
+
+This works for `--attest` windows too (`open`, `claimed` and `pending`): it ends
+the window without recording a release-build proof or changing the phone's
+class or group, and a prompt open for an attest-only confirmation is withdrawn
+the same way.
+
+`ck callosum pair --qr` uses this operation on Ctrl-C (while waiting for a claim,
+entering the words, or awaiting confirmation) instead of leaving the window
+valid until expiry. When this call cancels the window the CLI prints that it
+cancelled and no device was paired; if the window had already ended the CLI
+reports `window already ended`.
+
+See [`pairing-qr-ops-v2`](../test-vectors/pairing-qr-ops-v2) for generated cancel
+requests and outcomes alongside the v1 open cases.
 
 ### Scripted-operator daemon verification
 
@@ -2922,6 +2997,7 @@ it.
 | `callosum.pairing_qr_open` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.pairing_qr_watch` | Direct caller (`ck` terminal app) | Never federated |
 | `callosum.pairing_qr_confirm` | Direct caller (`ck` terminal app) | Never federated |
+| `callosum.pairing_qr_cancel` | Direct caller (`ck` terminal app, desktop app), no prompt | Never federated |
 | `callosum.pairing_candidates_read` | Direct caller (`ck` terminal app, desktop app) | Never federated |
 | `callosum.pairing_candidates_watch` | Direct caller (`ck` terminal app, desktop app) | Never federated |
 | `callosum.unpair` | Direct caller (`ck` terminal app, desktop app) | Never federated |

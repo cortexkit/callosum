@@ -55,10 +55,11 @@ use fed_module::{
     PAIRED_DEVICES_READ_OPERATION, PAIRED_DEVICES_WATCH_OPERATION, PAIRING_CANCEL_OPERATION,
     PAIRING_CANDIDATES_READ_OPERATION, PAIRING_CANDIDATES_WATCH_OPERATION,
     PAIRING_COMPUTER_CONFIRM_OPERATION, PAIRING_COMPUTER_OPEN_OPERATION,
-    PAIRING_COMPUTER_WATCH_OPERATION, PAIRING_QR_CONFIRM_OPERATION, PAIRING_QR_OPEN_OPERATION,
-    PAIRING_QR_WATCH_OPERATION, PEER_KEYS_WATCH_OPERATION, PUSH_DEVICE_READ_OPERATION,
-    PUSH_SUBMIT_OPERATION, PUSH_TARGETS_READ_OPERATION, REMOTE_PROVIDERS_READ_OPERATION,
-    REMOTE_PROVIDERS_WATCH_OPERATION, RENAME_OPERATION, SHARING_SET_OPERATION, UNPAIR_OPERATION,
+    PAIRING_COMPUTER_WATCH_OPERATION, PAIRING_QR_CANCEL_OPERATION, PAIRING_QR_CONFIRM_OPERATION,
+    PAIRING_QR_OPEN_OPERATION, PAIRING_QR_WATCH_OPERATION, PEER_KEYS_WATCH_OPERATION,
+    PUSH_DEVICE_READ_OPERATION, PUSH_SUBMIT_OPERATION, PUSH_TARGETS_READ_OPERATION,
+    REMOTE_PROVIDERS_READ_OPERATION, REMOTE_PROVIDERS_WATCH_OPERATION, RENAME_OPERATION,
+    SHARING_SET_OPERATION, UNPAIR_OPERATION,
 };
 use fed_module::{device_approvals, devices_read, trust_management};
 use fed_module::{
@@ -628,6 +629,11 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                 ManagementOperation {
                     name: PAIRING_QR_CONFIRM_OPERATION.to_string(),
                     description: Some("Confirms a pending QR pairing after operator approval and word verification; direct operator only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: PAIRING_QR_CANCEL_OPERATION.to_string(),
+                    description: Some("Ends an active local QR pairing window without pairing or prompting; direct operator only.".into()),
                     kind: ManagementOperationKind::Mutate,
                 },
                 ManagementOperation {
@@ -2234,6 +2240,18 @@ impl ModuleHandler for FedModuleHandler {
                             .await
                     }
                 }
+            }
+            PAIRING_QR_CANCEL_OPERATION => {
+                if let Err(refusal) = fed_module::pairing_qr::authorize(caller.as_ref()) {
+                    finish!(operation.clone(), refusal);
+                }
+                // Cancelling only takes access away, so unlike open and
+                // confirm it needs neither a system prompt nor permission to
+                // widen access (`allow_widening` is not checked).
+                let Some(pairing) = self.state.pairing_qr.get() else {
+                    finish!(operation.clone(), fed_module::pairing_qr::not_listening());
+                };
+                pairing.cancel(caller.as_ref(), &request.value).await
             }
             REMOTE_PROVIDERS_READ_OPERATION => {
                 if let Err(refusal) = remote_providers::authorize_read(caller.as_ref()) {
@@ -4057,6 +4075,7 @@ mod tests {
             (PAIRING_QR_OPEN_OPERATION, "mutate"),
             (PAIRING_QR_WATCH_OPERATION, "query"),
             (PAIRING_QR_CONFIRM_OPERATION, "mutate"),
+            (PAIRING_QR_CANCEL_OPERATION, "mutate"),
         ] {
             assert_eq!(
                 operations.iter().find(|op| op["name"] == name).unwrap()["kind"],
@@ -4068,6 +4087,239 @@ mod tests {
             "watch"
         );
         assert!(local_manifest("callosum").is_watch_operation(PAIRING_QR_WATCH_OPERATION));
+        assert!(!local_manifest("callosum").is_watch_operation(PAIRING_QR_CANCEL_OPERATION));
+    }
+
+    /// Drive `callosum.pairing_qr_cancel` through the real management dispatch,
+    /// route principal lookup and store, on a bound store with active windows.
+    #[tokio::test]
+    async fn pairing_qr_cancel_dispatch_reaches_store_and_checks_caller() {
+        use fed_core::identity::DeviceKeypair;
+        use subc_client_rs::test_support::ModuleHarness;
+        use subc_client_rs::{RouteBindRequest, RouteHandle};
+        use subc_protocol::{BindIdentity, FrameType, Principal, RouteTarget};
+
+        fn now_ms() -> u64 {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+        }
+
+        let root = temp_dir("qr-cancel-dispatch");
+        let desc = descriptor(&root);
+        let cortexkit_store_types::StorageBackend::Sqlite { path } = &desc.backend else {
+            unreachable!("test descriptor uses sqlite")
+        };
+        let db_path = PathBuf::from(path);
+        let store = Arc::new(FedStore::open(&desc).unwrap());
+        store
+            .set_enrollment_fields(&[
+                ("account_id", json!("account-qr-cancel")),
+                (
+                    "account_signing_key",
+                    json!({"key_id":"k1","ed25519_pubkey_hex":"11".repeat(32)}),
+                ),
+            ])
+            .unwrap();
+        store
+            .qr_select_credential(Some(&root.join("credential.json")), now_ms())
+            .unwrap();
+        let binding = store.qr_account_binding().unwrap().unwrap();
+        let phone = DeviceKeypair::generate().unwrap().public();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute("INSERT INTO qr_account_snapshot VALUES (1, ?1)", [&binding])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO qr_account_devices (peer_pubkey_hex, name) VALUES (?1, 'Phone')",
+            [phone.to_hex()],
+        )
+        .unwrap();
+
+        let seed_window = |state: &str| -> i64 {
+            let now = now_ms() as i64;
+            conn.execute(
+                "INSERT INTO qr_pairing_windows (psk, device_class, expose_group, opened_at_ms, expires_at_ms, state) VALUES (randomblob(32), 'phone', 'mobile', ?1, ?2, 'open')",
+                rusqlite::params![now, now + 300_000],
+            )
+            .unwrap();
+            let id = conn.last_insert_rowid();
+            if state != "open" {
+                assert!(store.qr_claim(id, phone, "192.0.2.1:80", now_ms()).unwrap());
+                if state == "pending" {
+                    assert!(store.qr_pending(id, &[7u8; 32]).unwrap());
+                }
+            }
+            id
+        };
+
+        let health = Arc::new(HealthState::default());
+        let listener = bind_startup_listener(Some("127.0.0.1:0"), &health)
+            .await
+            .unwrap()
+            .listener
+            .unwrap();
+        let pairing = fed_module::pairing_qr::PairingQr::from_store(
+            db_path.clone(),
+            Arc::clone(&store),
+            listener,
+        );
+        let handler = test_handler();
+        *handler.state.store.lock().unwrap() = Some(Arc::clone(&store));
+        assert!(handler.state.pairing_qr.set(pairing).is_ok());
+        let state = Arc::clone(&handler.state);
+        drop(handler);
+
+        let mut module = ModuleHarness::start(
+            move |_handle| FedModuleHandler {
+                state: Arc::clone(&state),
+            },
+            Vec::new(),
+        )
+        .await;
+        let bind = |channel: u16, principal: Option<Principal>| {
+            let request = RouteBindRequest::new(
+                RouteHandle::detached(channel, 1),
+                RouteTarget::ManagementSurface {
+                    module_id: "callosum".into(),
+                },
+                BindIdentity::new("test", "test"),
+            );
+            match principal {
+                Some(principal) => request.with_principal(principal),
+                None => request,
+            }
+        };
+        let direct = module.bind_route(bind(21, Some(Principal::Direct))).await;
+        let other_module = module
+            .bind_route(bind(
+                22,
+                Some(Principal::Reserved {
+                    module_id: "another-module".into(),
+                }),
+            ))
+            .await;
+        let unverified = module
+            .bind_route(bind(23, Some(Principal::Unverified)))
+            .await;
+        let anonymous = module.bind_route(bind(24, None)).await;
+
+        let call =
+            |method: &str, params: serde_json::Value| json!({"method":method,"params":params});
+        async fn send(
+            module: &mut ModuleHarness,
+            route: RouteHandle,
+            body: serde_json::Value,
+        ) -> (FrameType, serde_json::Value) {
+            let corr = module
+                .send_request(route, serde_json::to_vec(&body).unwrap())
+                .await;
+            let reply =
+                tokio::time::timeout(Duration::from_secs(30), module.read_reply(route, corr))
+                    .await
+                    .expect("management reply within 30 s");
+            let value = serde_json::from_slice(&reply.body).unwrap_or(serde_json::Value::Null);
+            (reply.header.ty, value)
+        }
+
+        let open_id = seed_window("open");
+        for route in [other_module, unverified, anonymous] {
+            let (ty, body) = send(
+                &mut module,
+                route,
+                call(PAIRING_QR_CANCEL_OPERATION, json!({"window_id":open_id})),
+            )
+            .await;
+            assert_eq!(ty, FrameType::Error);
+            assert_eq!(body["code"], "fed_not_authorized", "{body}");
+        }
+        // A JSON principal field never turns another caller into a direct one.
+        let (ty, body) = send(
+            &mut module,
+            other_module,
+            json!({"method":PAIRING_QR_CANCEL_OPERATION,"params":{"window_id":open_id},"principal":"direct"}),
+        )
+        .await;
+        assert_eq!(ty, FrameType::Error);
+        assert_eq!(body["code"], "fed_not_authorized");
+        assert_eq!(
+            store
+                .qr_session_window(open_id, now_ms())
+                .unwrap()
+                .unwrap()
+                .state,
+            "open"
+        );
+
+        for bad_params in [
+            json!({}),
+            json!({"window_id":"1"}),
+            json!({"window_id":1.5}),
+            json!({"window_id":open_id,"extra":true}),
+            json!([open_id]),
+            serde_json::Value::Null,
+        ] {
+            let (ty, body) = send(
+                &mut module,
+                direct,
+                call(PAIRING_QR_CANCEL_OPERATION, bad_params),
+            )
+            .await;
+            assert_eq!(ty, FrameType::Error);
+            assert_eq!(body["code"], "fed_bad_request", "{body}");
+        }
+        let (ty, body) = send(
+            &mut module,
+            direct,
+            call(
+                PAIRING_QR_CANCEL_OPERATION,
+                json!({"window_id":open_id + 10_000}),
+            ),
+        )
+        .await;
+        assert_eq!(ty, FrameType::Error);
+        assert_eq!(body["code"], "fed_pairing_not_found");
+
+        for state_name in ["open", "claimed", "pending"] {
+            let id = if state_name == "open" {
+                open_id
+            } else {
+                seed_window(state_name)
+            };
+            let (ty, body) = send(
+                &mut module,
+                direct,
+                call(PAIRING_QR_CANCEL_OPERATION, json!({"window_id":id})),
+            )
+            .await;
+            assert_eq!(ty, FrameType::Response, "{body}");
+            assert_eq!(body, json!({"result":"cancelled"}));
+            let row = store.qr_session_window(id, now_ms()).unwrap().unwrap();
+            assert_eq!(row.state, "declined");
+            assert_eq!(row.psk, [0u8; 32]);
+
+            let (ty, body) = send(
+                &mut module,
+                direct,
+                call(PAIRING_QR_CANCEL_OPERATION, json!({"window_id":id})),
+            )
+            .await;
+            assert_eq!(ty, FrameType::Error);
+            assert_eq!(body["code"], "fed_pairing_not_pending");
+        }
+        let audit_rows: Vec<String> = conn
+            .prepare("SELECT decision FROM fed_audit WHERE tool = 'pair_qr' ORDER BY row_id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(audit_rows, vec!["declined"; 3]);
+
+        drop(conn);
+        module.shutdown().await;
+        drop(store);
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]
@@ -4512,10 +4764,26 @@ mod tests {
         let body = |method, params| json!({"method":method,"params":params});
         calls.push((
             direct,
-            body(pairing[0].0, pairing[0].1.clone()),
+            body(PAIRING_QR_OPEN_OPERATION, json!({"class":"phone"})),
             "fed_not_ready",
         ));
         expected.push((pairing[0].0, "direct", "fed_not_ready"));
+        calls.push((
+            direct,
+            body(PAIRING_QR_CANCEL_OPERATION, json!({"window_id":1})),
+            "fed_not_ready",
+        ));
+        expected.push((PAIRING_QR_CANCEL_OPERATION, "direct", "fed_not_ready"));
+        calls.push((
+            prefrontal,
+            body(PAIRING_QR_CANCEL_OPERATION, json!({"window_id":1})),
+            "fed_not_authorized",
+        ));
+        expected.push((
+            PAIRING_QR_CANCEL_OPERATION,
+            "reserved:prefrontal",
+            "fed_not_authorized",
+        ));
         let apply_app_only = calls.len();
         for (method, params) in pairing {
             calls.push((direct, body(method, params.clone()), "fed_app_only"));
@@ -4538,6 +4806,11 @@ mod tests {
             body(UNPAIR_OPERATION, json!({"fingerprint":"42".repeat(16)})),
             "fed_not_ready",
         ));
+        calls.push((
+            direct,
+            body(PAIRING_QR_CANCEL_OPERATION, json!({"window_id":1})),
+            "fed_not_ready",
+        ));
         expected.extend([
             (
                 PAIRING_COMPUTER_CONFIRM_OPERATION,
@@ -4545,6 +4818,7 @@ mod tests {
                 "fed_not_ready",
             ),
             (UNPAIR_OPERATION, "direct", "fed_not_ready"),
+            (PAIRING_QR_CANCEL_OPERATION, "direct", "fed_not_ready"),
         ]);
         for method in [
             fed_module::local_approval_key::REGISTER,

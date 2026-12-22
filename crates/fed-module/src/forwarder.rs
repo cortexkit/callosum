@@ -145,6 +145,7 @@ pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::PAIRING_QR_OPEN_OPERATION,
     crate::PAIRING_QR_WATCH_OPERATION,
     crate::PAIRING_QR_CONFIRM_OPERATION,
+    crate::PAIRING_QR_CANCEL_OPERATION,
     crate::PAIRING_CANDIDATES_READ_OPERATION,
     crate::PAIRING_CANDIDATES_WATCH_OPERATION,
     crate::UNPAIR_OPERATION,
@@ -11326,6 +11327,7 @@ mod tests {
             crate::PAIRING_QR_OPEN_OPERATION,
             crate::PAIRING_QR_WATCH_OPERATION,
             crate::PAIRING_QR_CONFIRM_OPERATION,
+            crate::PAIRING_QR_CANCEL_OPERATION,
         ] {
             let profile = profile_with_expose(&format!(
                 r#"{{ "module": "callosum", "operation": "{op}" }}"#
