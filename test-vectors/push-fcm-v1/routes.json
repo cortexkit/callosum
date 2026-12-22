@@ -1,0 +1,187 @@
+{
+  "register": [
+    {
+      "name": "accepted_case_is_kept",
+      "service_has_google_credential": true,
+      "request": {
+        "method": "POST",
+        "path": "/v1/push/route",
+        "body": {
+          "environment": "fcm",
+          "platform_token": "cSyntheticInstallation-ID_01",
+          "seal_key_fingerprint": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+        }
+      },
+      "status": 200,
+      "reply": {
+        "ok": true
+      },
+      "stored_token": "cSyntheticInstallation-ID_01"
+    },
+    {
+      "name": "one_character",
+      "service_has_google_credential": true,
+      "request": {
+        "method": "POST",
+        "path": "/v1/push/route",
+        "body": {
+          "environment": "fcm",
+          "platform_token": "a",
+          "seal_key_fingerprint": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+        }
+      },
+      "status": 200,
+      "reply": {
+        "ok": true
+      },
+      "stored_token": "a"
+    },
+    {
+      "name": "256_characters",
+      "service_has_google_credential": true,
+      "request": {
+        "method": "POST",
+        "path": "/v1/push/route",
+        "body": {
+          "environment": "fcm",
+          "platform_token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "seal_key_fingerprint": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+        }
+      },
+      "status": 200,
+      "reply": {
+        "ok": true
+      },
+      "stored_token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "257_characters",
+      "service_has_google_credential": true,
+      "request": {
+        "method": "POST",
+        "path": "/v1/push/route",
+        "body": {
+          "environment": "fcm",
+          "platform_token": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "seal_key_fingerprint": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+        }
+      },
+      "status": 400,
+      "reply": {
+        "error": "bad_platform_token"
+      },
+      "stored_token": null
+    },
+    {
+      "name": "colon_of_an_old_registration_token",
+      "service_has_google_credential": true,
+      "request": {
+        "method": "POST",
+        "path": "/v1/push/route",
+        "body": {
+          "environment": "fcm",
+          "platform_token": "abc:def",
+          "seal_key_fingerprint": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+        }
+      },
+      "status": 400,
+      "reply": {
+        "error": "bad_platform_token"
+      },
+      "stored_token": null
+    },
+    {
+      "name": "no_credential_yet",
+      "service_has_google_credential": false,
+      "request": {
+        "method": "POST",
+        "path": "/v1/push/route",
+        "body": {
+          "environment": "fcm",
+          "platform_token": "cSyntheticInstallation-ID_01",
+          "seal_key_fingerprint": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+        }
+      },
+      "status": 400,
+      "reply": {
+        "error": "bad_environment"
+      },
+      "stored_token": null
+    },
+    {
+      "name": "wrong_spelling",
+      "service_has_google_credential": true,
+      "request": {
+        "method": "POST",
+        "path": "/v1/push/route",
+        "body": {
+          "environment": "FCM",
+          "platform_token": "cSyntheticInstallation-ID_01",
+          "seal_key_fingerprint": "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e"
+        }
+      },
+      "status": 400,
+      "reply": {
+        "error": "bad_environment"
+      },
+      "stored_token": null
+    }
+  ],
+  "delete": [
+    {
+      "name": "own_route",
+      "routes_before": [
+        "fcm"
+      ],
+      "request": {
+        "method": "DELETE",
+        "path": "/v1/push/route",
+        "body": {
+          "environment": "fcm"
+        }
+      },
+      "status": 200,
+      "reply": {
+        "ok": true
+      },
+      "routes_after": []
+    },
+    {
+      "name": "no_such_route",
+      "routes_before": [],
+      "request": {
+        "method": "DELETE",
+        "path": "/v1/push/route",
+        "body": {
+          "environment": "fcm"
+        }
+      },
+      "status": 200,
+      "reply": {
+        "ok": true
+      },
+      "routes_after": []
+    },
+    {
+      "name": "only_that_issuer",
+      "routes_before": [
+        "production",
+        "sandbox"
+      ],
+      "request": {
+        "method": "DELETE",
+        "path": "/v1/push/route",
+        "body": {
+          "environment": "sandbox"
+        }
+      },
+      "status": 200,
+      "reply": {
+        "ok": true
+      },
+      "routes_after": [
+        "production"
+      ]
+    }
+  ]
+}

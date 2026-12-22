@@ -1,0 +1,342 @@
+[
+  {
+    "name": "accepted",
+    "sent_at_ms": "1800000000000",
+    "stored_route_is_still_the_sent_one": true,
+    "stored_registered_at_ms": "1799999999999",
+    "google": {
+      "status": 200,
+      "body": {
+        "name": "projects/synthetic/messages/1"
+      }
+    },
+    "reply": {
+      "ok": true
+    },
+    "route": "kept"
+  },
+  {
+    "name": "unregistered",
+    "sent_at_ms": "1800000000000",
+    "stored_route_is_still_the_sent_one": true,
+    "stored_registered_at_ms": "1799999999999",
+    "google": {
+      "status": 404,
+      "body": {
+        "error": {
+          "code": 404,
+          "message": "synthetic",
+          "status": "NOT_FOUND",
+          "details": [
+            {
+              "@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError",
+              "errorCode": "UNREGISTERED"
+            }
+          ]
+        }
+      }
+    },
+    "reply": {
+      "ok": false,
+      "error": "no_route",
+      "retryable": false
+    },
+    "route": "deleted"
+  },
+  {
+    "name": "unregistered_but_replaced",
+    "sent_at_ms": "1800000000000",
+    "stored_route_is_still_the_sent_one": false,
+    "stored_registered_at_ms": "1799999999999",
+    "google": {
+      "status": 404,
+      "body": {
+        "error": {
+          "code": 404,
+          "message": "synthetic",
+          "status": "NOT_FOUND",
+          "details": [
+            {
+              "@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError",
+              "errorCode": "UNREGISTERED"
+            }
+          ]
+        }
+      }
+    },
+    "reply": {
+      "ok": false,
+      "error": "upstream_rejected",
+      "retryable": false,
+      "observed_status": 404
+    },
+    "route": "kept"
+  },
+  {
+    "name": "unregistered_but_registered_again",
+    "sent_at_ms": "1800000000000",
+    "stored_route_is_still_the_sent_one": true,
+    "stored_registered_at_ms": "1800000000000",
+    "google": {
+      "status": 404,
+      "body": {
+        "error": {
+          "code": 404,
+          "message": "synthetic",
+          "status": "NOT_FOUND",
+          "details": [
+            {
+              "@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError",
+              "errorCode": "UNREGISTERED"
+            }
+          ]
+        }
+      }
+    },
+    "reply": {
+      "ok": false,
+      "error": "upstream_rejected",
+      "retryable": false,
+      "observed_status": 404
+    },
+    "route": "kept"
+  },
+  {
+    "name": "not_found_without_the_code",
+    "sent_at_ms": "1800000000000",
+    "stored_route_is_still_the_sent_one": true,
+    "stored_registered_at_ms": "1799999999999",
+    "google": {
+      "status": 404,
+      "body": {
+        "error": {
+          "code": 404,
+          "message": "synthetic",
+          "status": "NOT_FOUND"
+        }
+      }
+    },
+    "reply": {
+      "ok": false,
+      "error": "upstream_rejected",
+      "retryable": false,
+      "observed_status": 404
+    },
+    "route": "kept"
+  },
+  {
+    "name": "sender_id_mismatch",
+    "sent_at_ms": "1800000000000",
+    "stored_route_is_still_the_sent_one": true,
+    "stored_registered_at_ms": "1799999999999",
+    "google": {
+      "status": 403,
+      "body": {
+        "error": {
+          "code": 403,
+          "message": "synthetic",
+          "status": "PERMISSION_DENIED",
+          "details": [
+            {
+              "@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError",
+              "errorCode": "SENDER_ID_MISMATCH"
+            }
+          ]
+        }
+      }
+    },
+    "reply": {
+      "ok": false,
+      "error": "token_rejected",
+      "retryable": false,
+      "observed_status": 403
+    },
+    "route": "kept"
+  },
+  {
+    "name": "permission_denied",
+    "sent_at_ms": "1800000000000",
+    "stored_route_is_still_the_sent_one": true,
+    "stored_registered_at_ms": "1799999999999",
+    "google": {
+      "status": 403,
+      "body": {
+        "error": {
+          "code": 403,
+          "message": "synthetic",
+          "status": "PERMISSION_DENIED"
+        }
+      }
+    },
+    "reply": {
+      "ok": false,
+      "error": "upstream_rejected",
+      "retryable": false,
+      "observed_status": 403
+    },
+    "route": "kept"
+  },
+  {
+    "name": "invalid_argument",
+    "sent_at_ms": "1800000000000",
+    "stored_route_is_still_the_sent_one": true,
+    "stored_registered_at_ms": "1799999999999",
+    "google": {
+      "status": 400,
+      "body": {
+        "error": {
+          "code": 400,
+          "message": "synthetic",
+          "status": "INVALID_ARGUMENT",
+          "details": [
+            {
+              "@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError",
+              "errorCode": "INVALID_ARGUMENT"
+            }
+          ]
+        }
+      }
+    },
+    "reply": {
+      "ok": false,
+      "error": "upstream_rejected",
+      "retryable": false,
+      "observed_status": 400
+    },
+    "route": "kept"
+  },
+  {
+    "name": "unauthenticated",
+    "sent_at_ms": "1800000000000",
+    "stored_route_is_still_the_sent_one": true,
+    "stored_registered_at_ms": "1799999999999",
+    "google": {
+      "status": 401,
+      "body": {
+        "error": {
+          "code": 401,
+          "message": "synthetic",
+          "status": "UNAUTHENTICATED",
+          "details": [
+            {
+              "@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError",
+              "errorCode": "THIRD_PARTY_AUTH_ERROR"
+            }
+          ]
+        }
+      }
+    },
+    "reply": {
+      "ok": false,
+      "error": "upstream_rejected",
+      "retryable": false,
+      "observed_status": 401
+    },
+    "route": "kept"
+  },
+  {
+    "name": "quota_exceeded",
+    "sent_at_ms": "1800000000000",
+    "stored_route_is_still_the_sent_one": true,
+    "stored_registered_at_ms": "1799999999999",
+    "google": {
+      "status": 429,
+      "body": {
+        "error": {
+          "code": 429,
+          "message": "synthetic",
+          "status": "RESOURCE_EXHAUSTED",
+          "details": [
+            {
+              "@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError",
+              "errorCode": "QUOTA_EXCEEDED"
+            }
+          ]
+        }
+      }
+    },
+    "reply": {
+      "ok": false,
+      "error": "upstream_unavailable",
+      "retryable": true,
+      "observed_status": 429
+    },
+    "route": "kept"
+  },
+  {
+    "name": "unavailable",
+    "sent_at_ms": "1800000000000",
+    "stored_route_is_still_the_sent_one": true,
+    "stored_registered_at_ms": "1799999999999",
+    "google": {
+      "status": 503,
+      "body": {
+        "error": {
+          "code": 503,
+          "message": "synthetic",
+          "status": "UNAVAILABLE",
+          "details": [
+            {
+              "@type": "type.googleapis.com/google.firebase.fcm.v1.FcmError",
+              "errorCode": "UNAVAILABLE"
+            }
+          ]
+        }
+      }
+    },
+    "reply": {
+      "ok": false,
+      "error": "upstream_unavailable",
+      "retryable": true,
+      "observed_status": 503
+    },
+    "route": "kept"
+  },
+  {
+    "name": "unreadable_body",
+    "sent_at_ms": "1800000000000",
+    "stored_route_is_still_the_sent_one": true,
+    "stored_registered_at_ms": "1799999999999",
+    "google": {
+      "status": 404,
+      "text": "<html>"
+    },
+    "reply": {
+      "ok": false,
+      "error": "upstream_rejected",
+      "retryable": false,
+      "observed_status": 404
+    },
+    "route": "kept"
+  },
+  {
+    "name": "unreachable",
+    "sent_at_ms": "1800000000000",
+    "stored_route_is_still_the_sent_one": true,
+    "stored_registered_at_ms": "1799999999999",
+    "google": {
+      "unreachable": true
+    },
+    "reply": {
+      "ok": false,
+      "error": "upstream_unavailable",
+      "retryable": true
+    },
+    "route": "kept"
+  },
+  {
+    "name": "no_answer_in_time",
+    "sent_at_ms": "1800000000000",
+    "stored_route_is_still_the_sent_one": true,
+    "stored_registered_at_ms": "1799999999999",
+    "google": {
+      "timeout": true
+    },
+    "reply": {
+      "ok": false,
+      "error": "upstream_indeterminate",
+      "retryable": true
+    },
+    "route": "kept"
+  }
+]

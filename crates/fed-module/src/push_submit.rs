@@ -603,6 +603,36 @@ mod tests {
         }
     }
 
+    /// A sender uses the same operation for an Android phone, and the push
+    /// service receives exactly what its own samples expect.
+    #[test]
+    fn android_samples_pass_through_unchanged() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-vectors/push-fcm-v1/messages.json");
+        let cases: Vec<Value> =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let mut checked = 0;
+        for case in &cases {
+            // The service's own notices have no submit request.
+            let Some(submit) = case.get("submit") else {
+                continue;
+            };
+            let mut params = submit.as_object().unwrap().clone();
+            let target = params.remove("x25519_pubkey_hex").unwrap();
+            params.insert("target_x25519_pubkey_hex".into(), target);
+            let now = case["now_ms"].as_str().unwrap().parse().unwrap();
+            let request = json!({"method": PUSH_SUBMIT_OPERATION, "params": params});
+            assert_eq!(
+                request_value(&request, || now).as_ref(),
+                Ok(submit),
+                "{}",
+                case["name"]
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 12);
+    }
+
     fn invalid() -> Vec<Value> {
         let cases = vec![
             ("target_x25519_pubkey_hex", json!("AB".repeat(32))),

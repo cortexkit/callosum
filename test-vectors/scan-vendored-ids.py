@@ -513,6 +513,36 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated push-targets v1.2 vectors)",
         "source_path": "crates/fed-module/src/push_targets.rs",
     },
+    "test-vectors/push-fcm-v1/README.md": {
+        "sha256": "b6bce675f69b6192f397192630b5d77de5d0c1fdd1971efd20c692ad92493a10",
+        "source_repo": "callosum (push-fcm-v1 samples, written by generate.py)",
+        "source_path": "test-vectors/push-fcm-v1/generate.py",
+    },
+    "test-vectors/push-fcm-v1/SHA256SUMS": {
+        "sha256": "8f0012a003ccdc9e7c59f19536c15da4ef15a16d338bbe05e902b3104c74d965",
+        "source_repo": "callosum (push-fcm-v1 samples, written by generate.py)",
+        "source_path": "test-vectors/push-fcm-v1/generate.py",
+    },
+    "test-vectors/push-fcm-v1/answers.json": {
+        "sha256": "d4cd04ffca1fef6b4ab0c411e3a3334d12a1b5150f5533bcfda00de477ffa0aa",
+        "source_repo": "callosum (push-fcm-v1 samples, written by generate.py)",
+        "source_path": "test-vectors/push-fcm-v1/generate.py",
+    },
+    "test-vectors/push-fcm-v1/generate.py": {
+        "sha256": "b1c6fd22c5d0761820a5df53dc465e348807d2bdeb6b3aa35288e8dc9852c103",
+        "source_repo": "callosum (push-fcm-v1 samples, written by generate.py)",
+        "source_path": "test-vectors/push-fcm-v1/generate.py",
+    },
+    "test-vectors/push-fcm-v1/messages.json": {
+        "sha256": "67e2e487902cb82013c8fc21fb0575553d82d5b4e3c84682079189f4345599fa",
+        "source_repo": "callosum (push-fcm-v1 samples, written by generate.py)",
+        "source_path": "test-vectors/push-fcm-v1/generate.py",
+    },
+    "test-vectors/push-fcm-v1/routes.json": {
+        "sha256": "3b5dccb23c7d37719c7099b724b627d2922c05956c67f80f7720f3950c1816f3",
+        "source_repo": "callosum (push-fcm-v1 samples, written by generate.py)",
+        "source_path": "test-vectors/push-fcm-v1/generate.py",
+    },
     "test-vectors/devices-local-network-v1/README.md": {
         "sha256": "b6b05001a56652efe15b0a958a7ac6c32bfb67967b7a0ac3ff4c64626d0d2eea",
         "source_repo": "callosum (devices-local-network-v1 vectors)",

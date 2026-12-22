@@ -122,6 +122,25 @@ an operation that ran, could not have had an effect, and says so nowhere. The
 result is an enrolled, permitted device that receives nothing until its next
 launch.
 
+**Issuers.** `environment` names the platform that issued the token, and a route
+is one per device and issuer:
+
+| `environment` | Issuer | `platform_token` |
+| --- | --- | --- |
+| `sandbox`, `production` | Apple, the two APNs environments | 32 to 200 hex characters, even length; stored in lower case |
+| `fcm` | Google, Firebase Cloud Messaging | the app's Firebase Installation ID: 1 to 256 characters of `A-Z a-z 0-9 _ -`; opaque, stored exactly as sent |
+
+A phone may have an Apple route for a test build and one for a release build at
+the same time. With `fcm` there's one route: a new installation ID replaces the
+old one, also when a test build replaces a release build. The service refuses an
+issuer that it has no credential for with `bad_environment`, so a phone never
+registers a route that can't deliver.
+
+**An Android phone registers its route also whenever it connects to a computer,**
+beside every launch and every foreground. It doesn't register while the person
+doesn't allow notifications, because an urgent message that shows nothing makes
+Google treat the app's later messages as less urgent.
+
 ### 3.1a Sealing-key fingerprint at registration
 
 The cloud holds two values for a device, and they refresh in opposite ways:
@@ -251,9 +270,9 @@ The response is a discriminated union, not a shape with nullable fields:
 | `{ state: "no_route", reason: "delivery_fenced" }` | The target has routes, but every one is latched disabled (`delivery_disabled != 0`). A latched route survives a matching fingerprint refresh, so re-registering does not clear it; re-enroll the device instead. |
 | `{ state: "ready", push_seal_pubkey, routes }` | The key and every deliverable `{ environment, platform_token }` route are present. |
 
-`environment` names the platform that issued the token. A reader accepts any
-well-formed name (1–32 of `a-z 0-9 _ -`), so that a new platform's routes don't
-wait for every computer to be updated. Which names exist is the service's
+`environment` names the platform that issued the token (§3.1). A reader accepts
+any well-formed name (1–32 of `a-z 0-9 _ -`), so that a new platform's routes
+don't wait for every computer to be updated. Which names exist is the service's
 decision; it refuses others with `bad_environment`.
 
 **`no_route` with a reason and `no_route` without one are different states with
@@ -395,6 +414,12 @@ the device public key, inside that transaction, alongside device removal and
 queued-message disposal. The key scopes the delete to that device while removing
 every environment's row. A rollback restores the routes with the rest of the
 revocation, and a committed revocation cannot leave a receive-side route behind.
+
+**A device can delete its own route:** `DELETE /v1/push/route` with exactly
+`{"environment":"<issuer>"}` and the device's own bearer token. The reply is
+`{"ok":true}`, also when there's no such route, so the device can repeat it. It
+deletes only that issuer's route of that device. An Android phone does this when
+the person takes the permission for notifications away.
 
 ### 3.3 Route restoration
 
@@ -608,6 +633,27 @@ environment hazard from §8 item 1, arriving through a different door.
 So class 3 is refused, recorded and **left alone**. Deletion requires positive
 evidence of death; "not retryable" is not that evidence.
 
+The names above are Apple's. **Google's answers fall into the same classes:**
+
+| Google answers | Reply to the sender | Route |
+| --- | --- | --- |
+| 200 | `{"ok":true}` | stays |
+| 404 with error code `UNREGISTERED` | `no_route` | deleted, under the rule below |
+| 403 with `SENDER_ID_MISMATCH` | `token_rejected` | stays: it proves a wrong project, not a dead phone |
+| 429, any 5xx, or no connection came about | `upstream_unavailable`, retryable | stays |
+| no answer in time | `upstream_indeterminate`, retryable | stays |
+| anything else: 400, 401, another 403, a 404 without that code | `upstream_rejected` | stays |
+
+The reply carries the platform's HTTP status in `observed_status`, as for Apple.
+A sender that shows it names the platform by the route's `environment`.
+
+**Google's 404 has no time,** so the 410 timestamp rule can't apply. The service
+notes its own time before it sends, and deletes the route only when the stored
+row still has the same issuer and token and was registered before that moment.
+Equality means "do not delete", and the sender gets `upstream_rejected` then. One
+gap remains: an app that registers the same ID again in those few seconds loses
+the route until its next registration.
+
 #### The 410 timestamp rule
 
 A `410` carries a timestamp: when the platform confirmed the token was no longer
@@ -795,6 +841,63 @@ destination buckets are debited together or not at all. Typed refusals use the
 HTTP 200 `{ok:false,error,retryable,...}` envelope; success is `{ok:true}`, and
 APNs 410 remains `no_route`.
 
+### 4.3b The message to an Android phone
+
+For a route with `environment: "fcm"` the service sends the same submit request
+as a data message. The submit request and its refusals don't differ, so a sender
+needs no knowledge of the platform.
+
+```json
+{"message": {
+  "fid": "<platform_token>",
+  "data": {"v": "1", "kind": "<kind>", "level": "<interruption_level>", "id": "<collapse_id>", "cks": "<sealed blob>"},
+  "android": {"priority": "HIGH", "ttl": "604800s"}
+}}
+```
+
+- **There's no `notification` member.** With one, Android would show the fixed text
+  without starting the app, and the real text could never replace it.
+- **Every value in `data` is a string.** `v` is the version of this shape. An app
+  ignores a message with another version, and ignores members it doesn't know.
+- `cks` is the sealed blob in standard base64 with padding, as for Apple.
+- **`priority`** is `HIGH` for the alert kinds and `NORMAL` for `retraction` and
+  `resolved`.
+- **`ttl`** is seven days. For `confirmation_waiting` it's the whole seconds left
+  until `expires_at_ms`, rounded down, at least `1s`.
+- **No `collapse_key`:** Google limits such messages to one every three minutes
+  after a burst. The app uses `id` as the notification's tag instead.
+- **No `direct_boot_ok`:** before the first unlock after a restart the app has
+  neither its keys nor its storage.
+- The service measures the exact JSON it sends against 4,096 bytes and answers
+  `too_large` above that.
+
+The service's own notices about the account, which name no computer and carry
+nothing sealed, use
+`"data": {"v": "1", "server_notice": "<kind>", "id": "<notice_id>"}` with `HIGH` and
+seven days. The app shows `A security action is waiting for review` and reads the
+signed notice from the service.
+
+**The app draws every alert itself.** It opens `cks` with the same code and keys as
+every sealed message, and then:
+
+| What it finds | What it shows |
+| --- | --- |
+| an alert it can open | its real title and text |
+| an alert it can't open | title `Alfonso` and the fixed text of the kind (§4.3a), word for word |
+| an unknown `kind` | title `Alfonso` and the text of `notice` |
+| a replay of a message it has already handled | nothing |
+| an alert older than, or as old as, the newest event it knows for this item | nothing |
+| `retraction` or `resolved` | nothing; it removes the notification with this `id` |
+
+Google doesn't keep the order of messages, so an alert can arrive after its own
+withdrawal. The event time inside the sealed blob decides, compared for each item
+and computer. `confirmation_waiting` is the exception, because its alert and its
+withdrawal come from different clocks: once ended, it stays ended until
+`expires_at_ms`. The app may forget an event time after 30 days.
+
+The samples in [`test-vectors/push-fcm-v1/`](../test-vectors/push-fcm-v1/README.md)
+pin the routes, the messages and the answers.
+
 ### 4.4 Alerting is required through kind
 
 Every submission explicitly selects an alert or silent kind; there is no default.
@@ -805,7 +908,8 @@ not only when the sender guesses the app is in the background.
 ### 4.5 What this surface promises
 
 **A delivery attempt, not a withdrawal.** Silent wakes are best-effort on iOS and
-may be dropped under low power, so push cannot guarantee a retraction at all.
+may be dropped under low power. On Android they wait until a sleeping phone next
+wakes up. So push cannot guarantee a retraction at all.
 
 The device's reconciliation on open is the guarantee; push is the fast path.
 Reading the retract endpoint as authoritative produces exactly the interface this
@@ -3859,3 +3963,4 @@ the test-vector set that publishes them.
 | Shared reviews nobody can show | An any-device review that finds a connected device, but none that can show it, is now answered `review_unsupported` instead of `not_connected`, as for a review sent to one device. |
 | `computers-read-v1.3`, `computer-pairing-ops-v8` | Added Engram-only pairing and account facts to `callosum.computers_read` and the computer-only automatic `engram/backup-join` share. Existing computer lookup callers keep the same replies. |
 | `devices-local-network-v1` | Added the optional `self.local_network` member of `callosum.devices_read` and `callosum.devices_watch`, which says that macOS refuses `ck-callosum` the local network. |
+| `push-fcm-v1`, `push-submit-vectors-v3.4` | Added Android phones over Firebase Cloud Messaging: the issuer `fcm`, `DELETE /v1/push/route`, the data message and Google's answers (§3.1, §3.2, §4.1a, §4.3b). Readers of routes accept any well-formed issuer name. |
