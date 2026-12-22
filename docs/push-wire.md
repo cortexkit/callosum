@@ -2950,7 +2950,9 @@ has `answered_device` and no `answered_surface`. For an approval, Connected
 Devices checks that the route matches the signed version and that a paired
 answer's device equals its signed `device_fingerprint`. A mismatch is reported
 as an unverified approval. See `test-vectors/config-consent-vectors-v8.0/` for
-examples.
+examples. `test-vectors/config-consent-vectors-v8.1/` adds cards for a module
+restart, for changes that wait for the core service to restart, and for a hidden
+value.
 
 Connected Devices advertises `presence-request/v1`. The daemon sends it a
 `presence.request` to verify the person on the device that opened the route.
