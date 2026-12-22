@@ -61,7 +61,7 @@ fn approval(predecessor: bool, machine: bool) -> Approval {
         },
         approver: X_ACTOR.parse().unwrap(),
         approver_generation: "4".parse().unwrap(),
-        actor_key_id: ComputerActorKeyId,
+        actor_key_id: ComputerActorKeyId.into(),
         challenge: challenge(),
     }
 }
@@ -103,7 +103,7 @@ fn removal(kind: RemovalKind, self_revoke: bool, machine: bool) -> Removal {
             .parse()
             .unwrap(),
         actor_approval_generation: if self_revoke { "3" } else { "4" }.parse().unwrap(),
-        actor_key_id: ComputerActorKeyId,
+        actor_key_id: ComputerActorKeyId.into(),
         challenge: challenge(),
     }
 }

@@ -1458,6 +1458,22 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
             "rendezvous.json": "d92b4fee2290182bb99480f146580eedbff0d524fe3ce9d3b408bde5fceb97e1",
         }.items()
     },
+    **{
+        f"test-vectors/device-approval-phone/{name}": {
+            "sha256": digest,
+            "source_repo": "cortexkit-cloud@c0c37ea0 (device-approval-phone-v1)",
+            "source_path": f"test-vectors/device-approval-phone/{name}",
+        }
+        for name, digest in {
+            "README.md": "2eaeaf6a9ed9df3ce7763d6a1caac917501866f73dc1f8f4e47e073fcda69a9c",
+            "SHA256SUMS": "5f394a9d9342e475d8ff4847c2e780a047a682f17f42c2f12fdd6533bae46405",
+            "generate.py": "66e43ea3e3784b08fa8610c0ce22bb659ca6c5b64619c1115662a1c6eb792bde",
+            "phone.json": "05a33e06f4a4d27fc49ea6d5389d6be5ed7346767fd1b74d47932446b861feb2",
+            "reads.json": "f57cba51448a66cef6e6b6c36c7d151632cae75308f63729d71d0a4f68d1e29f",
+            "requirements.txt": "46f02894b39f89d0b979741ca89157c1490fc4b1c3a136c954aa89ba6bab646d",
+            "routes.json": "604c43bdc8782d5b9dc6257da24bb36bb8cf34768d05f6ec37740ba4125ff5fe",
+        }.items()
+    },
     "test-vectors/device-approval-server/enroll-flow.json": {
         "sha256": "8556df675150789cf3139df97206e5e23171e00aaf59a2aaea25636b321c24f1",
         "source_repo": "cortexkit-cloud (enroll-flow-vectors-v1)",

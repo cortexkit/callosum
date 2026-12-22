@@ -8,15 +8,21 @@
 //! target roster (in views, notices and approval transcripts), never as an approver, actor,
 //! removal target or predecessor roster.
 //!
+//! A computer answers a card with its Ed25519 device key. A phone answers with a P-256 key in
+//! its secure hardware, under its own `ck-phone-` tags; [`ActorKeyId`] says which of the two
+//! signs. The phone's registration lines tie that P-256 key to the phone's enrolled device.
+//!
 //! These builders encode bytes, not authorization decisions. Callers must still bind the
 //! fields to stored challenge context and check eligibility, expiry and single use.
 
 use std::{fmt, str::FromStr};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use curve25519_dalek::edwards::CompressedEdwardsY;
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
+use super::approval_key::P256PublicKey;
 use crate::strict_json::MAX_SAFE_INT;
 
 const FINGERPRINT_DOMAIN: &str = "ck-device-fingerprint-v1";
@@ -46,6 +52,10 @@ pub enum Error {
     PairPlatform,
     /// Capabilities that are not sorted, unique and non-empty.
     PairCapabilities,
+    /// A P-256 key that isn't an uncompressed point on the curve.
+    P256Key,
+    /// A signature in another form than the one the service accepts, or by another key.
+    Signature,
 }
 
 impl fmt::Display for Error {
@@ -103,7 +113,12 @@ impl FromStr for Ed25519PublicKey {
     fn from_str(s: &str) -> Result<Self, Error> {
         let hex: Hex32 = s.parse()?;
         let key = VerifyingKey::from_bytes(&hex.bytes()).map_err(|_| Error::Ed25519Key)?;
-        if key.is_weak() {
+        // The library also reads y values above the field's prime. The account service refuses
+        // those second spellings of a point, and one key must have one fingerprint.
+        let canonical = CompressedEdwardsY(hex.bytes())
+            .decompress()
+            .is_some_and(|point| point.compress().0 == hex.bytes());
+        if !canonical || key.is_weak() {
             return Err(Error::Ed25519Key);
         }
         Ok(Self(hex))
@@ -211,6 +226,40 @@ impl FromStr for ComputerActorKeyId {
     }
 }
 
+/// The key that signs an approval or removal line, as the line's `actor_key_id` names it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ActorKeyId {
+    /// The computer's Ed25519 device key, written as `-`.
+    Computer,
+    /// The phone's registered P-256 approval key.
+    Phone(Ulid),
+}
+
+impl From<ComputerActorKeyId> for ActorKeyId {
+    fn from(_: ComputerActorKeyId) -> Self {
+        Self::Computer
+    }
+}
+
+impl FromStr for ActorKeyId {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self, Error> {
+        if s == "-" {
+            return Ok(Self::Computer);
+        }
+        s.parse().map(Self::Phone).map_err(|_| Error::ActorKeyId)
+    }
+}
+
+impl ActorKeyId {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Computer => "-",
+            Self::Phone(id) => &id.0,
+        }
+    }
+}
+
 /// The roster determines the identifier grammar, including for predecessors.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DeviceId {
@@ -307,6 +356,13 @@ impl Transcript {
         signature: &Signature,
     ) -> Result<(), ed25519_dalek::SignatureError> {
         key.verify_strict(self.as_bytes(), signature)
+    }
+
+    /// Checks raw Ed25519 bytes, for callers that hold a device key as bytes.
+    pub fn verify_ed25519(&self, key: &[u8; 32], signature: &[u8; 64]) -> Result<(), Error> {
+        let key = VerifyingKey::from_bytes(key).map_err(|_| Error::Ed25519Key)?;
+        self.verify(&key, &Signature::from_bytes(signature))
+            .map_err(|_| Error::Signature)
     }
 }
 
@@ -543,15 +599,17 @@ pub struct Approval {
     pub predecessor: Predecessor,
     pub approver: X25519PublicKey,
     pub approver_generation: PositiveDecimal,
-    pub actor_key_id: ComputerActorKeyId,
+    pub actor_key_id: ActorKeyId,
     pub challenge: Challenge,
 }
 
 impl Approval {
     pub fn build(&self, action: ApprovalAction) -> Result<Transcript, Error> {
-        let tag = match action {
-            ApprovalAction::Approve => "ck-device-approval-v1",
-            ApprovalAction::Cancel => "ck-device-cancel-v1",
+        let tag = match (action, &self.actor_key_id) {
+            (ApprovalAction::Approve, ActorKeyId::Computer) => "ck-device-approval-v1",
+            (ApprovalAction::Cancel, ActorKeyId::Computer) => "ck-device-cancel-v1",
+            (ApprovalAction::Approve, ActorKeyId::Phone(_)) => "ck-phone-device-approval-v1",
+            (ApprovalAction::Cancel, ActorKeyId::Phone(_)) => "ck-phone-device-cancel-v1",
         };
         let (predecessor_id, generation, approval_fingerprint) = match &self.predecessor {
             Predecessor::Addition => ("-", "-".to_owned(), "-"),
@@ -589,7 +647,7 @@ impl Approval {
             "rendezvous",
             &self.approver.0 .0,
             &self.approver_generation.0 .0.to_string(),
-            "-",
+            self.actor_key_id.as_str(),
             &self.challenge.id.0,
             &self.challenge.nonce.0,
             &self.challenge.expires_at_ms.0.to_string(),
@@ -673,7 +731,7 @@ pub struct Removal {
     pub target_approval_fingerprint: Hex32,
     pub actor: X25519PublicKey,
     pub actor_approval_generation: PositiveDecimal,
-    pub actor_key_id: ComputerActorKeyId,
+    pub actor_key_id: ActorKeyId,
     pub challenge: Challenge,
 }
 
@@ -687,9 +745,13 @@ impl Removal {
         if self.kind == RemovalKind::RotateToken && matches!(self.target, DeviceId::Machine(_)) {
             return Err(Error::RotationRoster);
         }
-        let tag = match action {
-            RemovalAction::Authorize => "ck-device-removal-authorize-v1",
-            RemovalAction::Cancel => "ck-device-removal-cancel-v1",
+        let tag = match (action, &self.actor_key_id) {
+            (RemovalAction::Authorize, ActorKeyId::Computer) => "ck-device-removal-authorize-v1",
+            (RemovalAction::Cancel, ActorKeyId::Computer) => "ck-device-removal-cancel-v1",
+            (RemovalAction::Authorize, ActorKeyId::Phone(_)) => {
+                "ck-phone-device-removal-authorize-v1"
+            }
+            (RemovalAction::Cancel, ActorKeyId::Phone(_)) => "ck-phone-device-removal-cancel-v1",
         };
         let kind = match self.kind {
             RemovalKind::Revoke => "revoke",
@@ -710,11 +772,54 @@ impl Removal {
             "rendezvous",
             &self.actor.0 .0,
             &self.actor_approval_generation.0 .0.to_string(),
-            "-",
+            self.actor_key_id.as_str(),
             &self.challenge.id.0,
             &self.challenge.nonce.0,
             &self.challenge.expires_at_ms.0.to_string(),
         ]))
+    }
+}
+
+/// The key that signs one of the two lines of a phone's approval-key registration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PhoneKeyProof {
+    /// The phone's enrolled Ed25519 device key.
+    Device,
+    /// The new P-256 approval key. The tag says `enclave` for every phone.
+    ApprovalKey,
+}
+
+/// Registers a phone's P-256 approval key: one body under two tags, each signed by its own
+/// key, so neither key can be registered without the other's consent.
+pub struct PhoneKeyRegistration {
+    pub account: Ulid,
+    pub lifecycle_generation: Decimal,
+    pub device: X25519PublicKey,
+    pub approval_generation: PositiveDecimal,
+    pub phone_key_id: Ulid,
+    pub key: P256PublicKey,
+    pub challenge: Challenge,
+}
+
+impl PhoneKeyRegistration {
+    pub fn build(&self, proof: PhoneKeyProof) -> Transcript {
+        let tag = match proof {
+            PhoneKeyProof::Device => "ck-phone-action-key-register-device-v1",
+            PhoneKeyProof::ApprovalKey => "ck-phone-action-key-register-enclave-v1",
+        };
+        transcript(&[
+            tag,
+            "account.cortexkit.io",
+            &self.account.0,
+            &self.lifecycle_generation.0.to_string(),
+            &self.device.0 .0,
+            &self.approval_generation.0 .0.to_string(),
+            &self.phone_key_id.0,
+            &self.key.to_hex(),
+            &self.challenge.id.0,
+            &self.challenge.nonce.0,
+            &self.challenge.expires_at_ms.0.to_string(),
+        ])
     }
 }
 
@@ -723,3 +828,6 @@ mod tests;
 
 #[cfg(test)]
 mod pair_vectors_tests;
+
+#[cfg(test)]
+mod phone_vectors_tests;
