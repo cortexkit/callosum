@@ -1972,7 +1972,11 @@ async fn remote_pair_android_proof_reaches_the_roster_and_only_a_genuine_one_ear
         })
         .await
         .unwrap();
-        let stored = rig.fixture.store.android_proof(rig.device.public()).unwrap();
+        let stored = rig
+            .fixture
+            .store
+            .android_proof(rig.device.public())
+            .unwrap();
         assert_eq!(stored.map(|proof| proof.state), state);
         let accepted = state == Some(ProofState::Accepted);
         let marks: (bool, bool) = rig

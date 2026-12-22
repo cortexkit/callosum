@@ -1657,18 +1657,26 @@ affected.
 
 `release_build` is `true` only while the device's current session has proved a
 release build: its first frame after `hello` was a `session_assertion` (fed-wire
-§3.6.1) that verified against the App Attest key recorded for an iOS `phone` row at
-pairing, and the advanced assertion counter was stored durably before the
-session was marked. It is `false` for every other device and session: no
+§3.6.1) that verified against the key recorded for a `phone` row at pairing. For
+App Attest, the advanced assertion counter was stored durably before the session
+was marked. A session of an Android phone whose proof was withdrawn reads
+`false`. It is `false` for every other device and session: no
 recorded key, a class other than `phone`, no assertion or one that was not the
 first frame, a failed check or replayed counter, and before the first session.
 A new session starts `false`, and the mark ends with the session that earned
 it; it is never persisted and never changes `device_class`.
 
 `pairing_release_build: true` is separate pairing-time evidence: this phone's
-roster records a verified production App Attest proof from QR or remote
+roster records an accepted App Attest or Android proof from QR or remote
 pairing. The field is omitted without that proof. It does not assert anything
 about the current session or take the place of `release_build`.
+
+`proof` is there only for a phone that sent an Android proof in its current
+pairing: `{"state","reason"}` with the states and reasons of
+`callosum.own_proof_read`. It says why such a phone can't approve. Rows of
+iPhones, simulators, apps and computers never have it, and a phone without a
+proof neither. `callosum.devices_watch` sends a notice when it changes.
+[`android-proof-v1`](../test-vectors/android-proof-v1) has a row for each state.
 
 `self.fingerprint` is this computer's own static-key fingerprint (32 lowercase
 hex), from the same key the WAN listener serves with. `self.account_name` is
@@ -2049,6 +2057,39 @@ other extra param gets `fed_bad_request`.
 See [`device-access-v1`](../test-vectors/device-access-v1) for generated
 desktop and phone replies, watch notices and refusals.
 
+#### A phone's own proof of the genuine app: `callosum.own_proof_read`
+
+`callosum.own_proof_read {}` is a query that every paired phone may call, also
+one without a proof. It is always in a phone's catalog. It answers about the
+calling phone only and needs no exposure entry:
+
+```json
+{"state":"refused","reason":"unlocked"}
+```
+
+| `state` | `reason` | Meaning |
+|---|---|---|
+| `accepted` | absent | The phone may approve. An iPhone with a recorded App Attest key reads this, too. |
+| `waiting` | `list_too_old` | The proof is right, but the computer has no copy of Google's list of withdrawn keys, or one older than 7 days. It decides by itself as soon as it has the list. |
+| `refused` | `unlocked` | The bootloader is unlocked, or the system isn't verified. |
+| `refused` | `not_hardware` | The key isn't in secure hardware that Google vouches for. |
+| `refused` | `revoked` | A certificate of the chain was on Google's list at the pairing. |
+| `refused` | `other_app` | The key belongs to an app that isn't ours. |
+| `refused` | `invalid` | Another check failed. |
+| `refused` | `list_too_old` | The proof waited 30 days for the list. |
+| `withdrawn` | `revoked` | Accepted once, and on the list later. The phone keeps the actions that modules declare, and can't approve. |
+| `none` | absent | This computer has no proof of the phone. |
+
+The way back from `refused` and `withdrawn` is an attest-only window
+(`ck callosum pair --qr --attest <fingerprint>`) or a new pairing. When the state
+changes, the computer ends the phone's session like at a key rotation, so a phone
+that reads once in each session is never behind. Readers accept further members
+and take an unknown `state` for one that allows nothing.
+
+Simulators, desktop apps and computers get `fed_not_exposed`. A param of any
+name gets `fed_bad_request`, and an unreadable store `fed_target_unavailable`.
+[`android-proof-v1`](../test-vectors/android-proof-v1) has every answer.
+
 ### Watching the inventory: `callosum.devices_watch`
 
 The desktop app and the `ck` terminal can follow device status instead of
@@ -2345,6 +2386,12 @@ See that directory's README for regeneration and reader rules.
 ```json
 {"result":"granted"}
 ```
+
+If the phone sent an Android proof, the reply also has `proof` with the state and
+reason that were recorded, as in `callosum.devices_read`:
+`{"result":"granted","proof":{"state":"waiting","reason":"list_too_old"}}`. An
+attest-only window with a refused Android proof ends without a prompt, because
+nothing is granted. Its reply is `mismatch` with the `proof` that says why.
 
 The window must first be pending. A blank answer declines it; for an
 attest-only window callosum checks the four words before asking the operator.
@@ -3013,13 +3060,14 @@ caller. A local call answers `fed_bad_request`, as an unknown method does.
 
 | Operation | Local callers | Federation |
 | --- | --- | --- |
-| `callosum.consent_key_register` | None | Peers only: a roster phone whose current session's release-build proof (App Attest on iOS) verified, without an exposure entry (fed-wire.md §8.3) |
+| `callosum.consent_key_register` | None | Peers only: a roster phone whose current session has the release-build mark (fed-wire.md §3.6.1), without an exposure entry (§8.3). A phone with an Android proof gets `attestation_required`, because its key's own certificates can't be checked yet |
 | `callosum.consent_key_status` | None | Peers only: a current app pairing, or a phone that may call `callosum.consent_key_register` |
 | `callosum.consent_key_remove` | None | Peers only: the same caller rule as `callosum.consent_key_status`, over the device's own session; never forwarded or re-exported |
 | `callosum.presence_watch` | None | Peers only: the same caller rule as `callosum.consent_key_status`, over `subscribe` |
 | `callosum.presence_answer` | None | Peers only: the same caller rule as `callosum.consent_key_status`; advertised as a query |
 | `callosum.presence_request_status` | None | Peers only: offered alongside `callosum.presence_answer`; a query served on that device's own session, never forwarded or re-exported |
-| `callosum.own_declared_operations_read` | None | Peers only: roster phones and simulators, without an exposure entry; rows only for a release-proven phone |
+| `callosum.own_declared_operations_read` | None | Peers only: roster phones and simulators, without an exposure entry; rows only for a release-proven phone, also one whose Android proof was withdrawn |
+| `callosum.own_proof_read` | None | Peers only: every roster phone, without an exposure entry; answers about the calling phone only |
 | `callosum.own_declared_operations_watch` | None | Peers only: same caller rule as `callosum.own_declared_operations_read`, over `subscribe` |
 
 Register and status include `computer` (this computer's static public
@@ -3970,3 +4018,4 @@ the test-vector set that publishes them.
 | `computers-read-v1.3`, `computer-pairing-ops-v8` | Added Engram-only pairing and account facts to `callosum.computers_read` and the computer-only automatic `engram/backup-join` share. Existing computer lookup callers keep the same replies. |
 | `devices-local-network-v1` | Added the optional `self.local_network` member of `callosum.devices_read` and `callosum.devices_watch`, which says that macOS refuses `ck-callosum` the local network. |
 | `push-fcm-v1`, `push-submit-vectors-v3.4` | Added Android phones over Firebase Cloud Messaging: the issuer `fcm`, `DELETE /v1/push/route`, the data message and Google's answers (§3.1, §3.2, §4.1a, §4.3b). Readers of routes accept any well-formed issuer name. |
+| `android-proof-v1` | Added `callosum.own_proof_read` for phones, and the member `proof` for phones with an Android proof in the rows of `callosum.devices_read` and `callosum.devices_watch` and in the reply of `callosum.pairing_qr_confirm`. Rows and replies for every other device keep their bytes. |

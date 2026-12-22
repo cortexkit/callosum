@@ -2330,8 +2330,8 @@ mod rendezvous;
 use rendezvous::*;
 
 mod roster;
-use roster::*;
 pub(crate) use roster::SessionProofRow;
+use roster::*;
 pub use roster::{roster_cli_effective_verified, BuildClass, RosterAttestation};
 
 mod send_log;

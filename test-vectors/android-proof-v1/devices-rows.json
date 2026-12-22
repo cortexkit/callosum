@@ -1,0 +1,70 @@
+{
+  "accepted": {
+    "away_since_ms": null,
+    "device_class": "phone",
+    "fingerprint": "82dab32a9aedffb4925a762f879f6fdd",
+    "last_seen_unix_ms": null,
+    "name": "Example phone",
+    "pairing_release_build": true,
+    "proof": {
+      "state": "accepted"
+    },
+    "release_build": false,
+    "shares": [],
+    "since_unix_ms": 0,
+    "subscriptions_live": 0,
+    "trust": "verified",
+    "tunnel": "dialing"
+  },
+  "refused": {
+    "away_since_ms": null,
+    "device_class": "phone",
+    "fingerprint": "82dab32a9aedffb4925a762f879f6fdd",
+    "last_seen_unix_ms": null,
+    "name": "Example phone",
+    "proof": {
+      "reason": "unlocked",
+      "state": "refused"
+    },
+    "release_build": false,
+    "shares": [],
+    "since_unix_ms": 0,
+    "subscriptions_live": 0,
+    "trust": "verified",
+    "tunnel": "dialing"
+  },
+  "waiting": {
+    "away_since_ms": null,
+    "device_class": "phone",
+    "fingerprint": "82dab32a9aedffb4925a762f879f6fdd",
+    "last_seen_unix_ms": null,
+    "name": "Example phone",
+    "proof": {
+      "reason": "list_too_old",
+      "state": "waiting"
+    },
+    "release_build": false,
+    "shares": [],
+    "since_unix_ms": 0,
+    "subscriptions_live": 0,
+    "trust": "verified",
+    "tunnel": "dialing"
+  },
+  "withdrawn": {
+    "away_since_ms": null,
+    "device_class": "phone",
+    "fingerprint": "82dab32a9aedffb4925a762f879f6fdd",
+    "last_seen_unix_ms": null,
+    "name": "Example phone",
+    "proof": {
+      "reason": "revoked",
+      "state": "withdrawn"
+    },
+    "release_build": false,
+    "shares": [],
+    "since_unix_ms": 0,
+    "subscriptions_live": 0,
+    "trust": "verified",
+    "tunnel": "dialing"
+  }
+}
