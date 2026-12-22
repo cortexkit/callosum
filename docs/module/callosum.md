@@ -750,5 +750,6 @@ devices still connect directly. Nothing needs to change; you can set
 - Check the health summary for a reason that applies to every device, such as
   the vault or the network.
 - If the health summary says paired devices can't use this computer, restart
-  Connected Devices. While connecting, it didn't learn in time which calls the
-  CortexKit daemon supports, and it asks again only on a new connection.
+  Connected Devices. When it last connected to the CortexKit daemon, the
+  daemon's answer about which calls it supports came too late, and Connected
+  Devices asks only once per connection.

@@ -3,11 +3,12 @@
 //! A call is pinned to one process of its module, and the daemon lists a
 //! restarting module without a process to pin to. A declared change goes out
 //! at once all the same, because its ledger row stops it from running twice.
-//! A read has no such row, and giving it one would let it overtake a change
-//! that is still on its way and fence it off. So a read waits, in its own
-//! dispatch task, until the module has a process again. Authority, exposure
-//! and the module's operations can all change meanwhile, so the read is then
-//! checked and placed as if it had just arrived.
+//! A read has no such row. With one, a read could overtake a change that is
+//! still on its way, and the ledger refuses a change older than its newest
+//! row. So a read waits, in its own dispatch task, until the module has a
+//! process again. Authority, exposure and the module's operations can all
+//! change meanwhile, so the read is then checked and placed as if it had just
+//! arrived.
 
 use super::*;
 

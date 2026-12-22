@@ -17,7 +17,8 @@ pub(super) struct FleetHub {
     sessions: Sessions,
 }
 
-/// The session requests use, if the hub is connected for a known fleet.
+/// The hub session that requests are sent on. It is empty while the hub isn't
+/// connected or this computer's fleet isn't known.
 struct Sessions(watch::Sender<Option<Session>>);
 
 /// A bus client, as far as keeping a session needs one.
@@ -138,10 +139,10 @@ impl Sessions {
         self.0.send_replace(None);
     }
 
-    /// Follow one client after another. A client retries lost connections by
-    /// itself, but not a first refusal, and it stops for good after a refusal
-    /// it considers final. The hub can grant this computer access after
-    /// either, so a new client asks again later.
+    /// Follow one client after another. A client reconnects by itself after a
+    /// lost connection. It doesn't when its first connection is refused, or
+    /// when a later refusal is one it doesn't retry. The hub can still grant
+    /// this computer access after that, so a new client asks again later.
     async fn keep_connected<C: HubConnection, F: Future<Output = Result<C, Error>>>(
         &self,
         carrier: &Arc<FleetCarrier>,

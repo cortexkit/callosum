@@ -698,8 +698,8 @@ async fn fleet_carrier_settings_failed_hub_read_is_not_an_empty_fleet() {
     );
 }
 
-/// One slow answer from the daemon must not end settings delivery until the
-/// next cut, which can be days away.
+/// One slow answer from the daemon must not stop settings delivery until the
+/// hub connection is next opened again, which can be days away.
 #[tokio::test(start_paused = true)]
 async fn fleet_carrier_settings_resume_after_a_reply_that_came_too_late() {
     let daemon = Arc::new(Daemon::new(&[FLEET_DELIVER_OP]));
