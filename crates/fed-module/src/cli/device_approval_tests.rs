@@ -469,9 +469,12 @@ fn enrollment_refuses_changed_account_pin_without_writes() {
         assert!(message.contains("account_key_mismatch"));
         assert!(message.contains(&format!("{:?}", old_pin.key_id)));
         assert!(message.contains(&format!("{:?}", reply.account_signing_key.key_id)));
-        assert!(message.contains("fresh interactive login"));
-        assert!(message.contains("explicit local reset"));
-        assert!(message.contains("not implemented"));
+        assert!(message.contains("enrollment cannot reset the pin"));
+        assert!(message.contains(
+            "If this computer is signed out and you reset the account, run `ck callosum join accept-new-key`"
+        ));
+        assert!(message.contains("If you did not reset it, stop and ask for help."));
+        assert!(message.contains("no command yet for a computer that is still signed in"));
         assert_eq!(
             install_file_bytes(&dir),
             before,
