@@ -57,6 +57,9 @@ cortexkit-store-types = { workspace = true }
 cortexkit-log = { workspace = true }
 cortexkit-doctor = "=0.4.2"
 cortexkit-lease = { workspace = true }
+# Reads a volume's free space before the store file is rewritten. Already in the
+# lock through subc-transport.
+subc-os = "0.1.69"
 cortexkit-claustrum-client = { workspace = true, features = ["consumer"] }
 cortexkit-bus-client = { workspace = true }
 cortexkit-fleet-records = "=0.2.0"

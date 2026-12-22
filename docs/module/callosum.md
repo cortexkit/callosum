@@ -474,6 +474,10 @@ Applies without restarting.
 Default: `500000`; range: `1000` to `100000000`. The number of call records at which old
 entries start being pruned. Applies without restarting.
 
+Pruning frees space inside the store file for new entries, but doesn't shrink the
+file. When at least half of the file, and at least 64 MB, is unused, Connected
+Devices shrinks it the next time it starts, if the disk has room for the copy.
+
 ### Devices
 
 The same limits apply to every device. Connection limits apply only to new

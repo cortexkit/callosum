@@ -373,3 +373,58 @@ fn pairing_retention_preserves_obligations_and_recent_diagnostics() {
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// Pruned audit rows leave their pages in the file, which backups copy whole.
+/// Only opening the store to serve shrinks the file: an offline command must
+/// not rewrite a store the daemon may be about to open.
+#[test]
+fn serving_open_returns_unused_pages_and_keeps_the_audit_chain() {
+    let root = temp_dir("compaction");
+    let size = || std::fs::metadata(root.join("store.db")).unwrap().len();
+    let event = |seq| AuditEvent {
+        ts_unix_ms: 1,
+        peer_fingerprint: "peer".into(),
+        incarnation: "incarnation".into(),
+        seq,
+        module: "module".into(),
+        tool: "tool".into(),
+        decision: "allowed".into(),
+        outcome: Some("response".into()),
+        duration_ms: Some(1),
+        detail: None,
+    };
+    let store = FedStore::open(&descriptor(&root)).unwrap();
+    for seq in 0..50 {
+        store.append_audit(&event(seq)).unwrap();
+    }
+    store
+        .store
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE filler (body BLOB);
+                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 80)
+                 INSERT INTO filler SELECT zeroblob(1048576) FROM n;
+                 DROP TABLE filler;",
+            )
+        })
+        .unwrap();
+    drop(store);
+    let before = size();
+    assert!(before > 80 * 1024 * 1024);
+    drop(FedStore::open(&descriptor(&root)).unwrap());
+    assert_eq!(size(), before, "an offline open leaves the file alone");
+
+    let store = FedStore::open_for_serving(&descriptor(&root)).unwrap();
+    assert!(size() < 8 * 1024 * 1024, "{} bytes are left", size());
+    assert!(matches!(
+        store.verify_audit_chain().unwrap(),
+        AuditChainState::Intact
+    ));
+    store.append_audit(&event(50)).unwrap();
+    assert!(matches!(
+        store.verify_audit_chain().unwrap(),
+        AuditChainState::Intact
+    ));
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
