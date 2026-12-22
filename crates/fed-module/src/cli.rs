@@ -707,9 +707,16 @@ async fn confirm_trust_op(
             continue;
         }
         if retry || refusal.code != crate::trust_confirmation::TYPED_REQUIRED {
+            let message = if method == crate::remote_pairing_batch::BATCH_OPEN
+                && refusal.code == "fed_prompt_too_long"
+            {
+                crate::remote_pairing_batch::PROMPT_TOO_LONG_MESSAGE
+            } else {
+                &refusal.message
+            };
             return Err(CliError::new(
                 EXIT_FAILURE,
-                format!("{} ({})", refusal.message, refusal.code),
+                format!("{message} ({})", refusal.code),
             ));
         }
         let detail = refusal

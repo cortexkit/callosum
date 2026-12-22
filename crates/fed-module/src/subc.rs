@@ -5278,6 +5278,54 @@ pub(crate) mod scripted_daemon {
     pub(crate) const FIRST_ROUTE_CHANNEL: u16 = 5;
     pub(crate) const ROUTE_EPOCH: u32 = 1;
 
+    #[cfg(test)]
+    pub(crate) async fn register_module<H: subc_client_rs::ModuleHandler>(
+        dir: &std::path::Path,
+        handler: H,
+        ops: &[&str],
+    ) -> (
+        subc_client_rs::ModuleHandle,
+        subc_client_rs::ModuleServeFuture,
+        tokio::net::TcpStream,
+    ) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let path = write_connection_file(dir, listener.local_addr().unwrap(), "0.58.3");
+        let manifest =
+            subc_protocol::manifest::ModuleManifest::builder("callosum", "1.0.0").build();
+        let (module, stream) = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::join!(
+                subc_client_rs::serve_with_handle(&path, manifest, handler),
+                async {
+                    let mut stream = authenticated(&listener).await;
+                    let hello = read_frame(&mut stream).await.unwrap().unwrap();
+                    assert_eq!(hello.header.ty, FrameType::Hello);
+                    let body = serde_json::to_vec(&subc_protocol::ModuleHelloAckBody {
+                        resume_token: None,
+                        negotiated_ver: subc_protocol::PROTOCOL_VERSION,
+                        subc_ops: ops.iter().map(|op| (*op).to_owned()).collect(),
+                        subc_capabilities: Vec::new(),
+                        storage: None,
+                        machine_id: None,
+                    })
+                    .unwrap();
+                    write_frame(
+                        &mut stream,
+                        &reply(FrameType::HelloAck, 0, 0, hello.header.corr, body),
+                    )
+                    .await
+                    .unwrap();
+                    stream
+                }
+            )
+        })
+        .await
+        .unwrap();
+        let (handle, serve) = module.unwrap();
+        (handle, serve, stream)
+    }
+
     pub(crate) struct ScriptedDaemon {
         received: mpsc::UnboundedReceiver<Frame>,
         send: mpsc::UnboundedSender<OutgoingFrame>,
