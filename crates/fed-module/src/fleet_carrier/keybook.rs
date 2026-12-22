@@ -36,16 +36,21 @@ pub(super) struct FleetKeyBook {
 /// removal, which can only take permissions away, so the keys of computers
 /// that have left are safe here, and their old removals still need them.
 #[derive(Clone, Copy)]
-pub(super) struct RecordKeys<'a>(&'a FleetKeyBook);
+pub(super) struct RecordKeys<'a> {
+    book: &'a FleetKeyBook,
+    departed: bool,
+}
 
 impl KeyBook for RecordKeys<'_> {
     fn device(&self, fingerprint: &str) -> Option<DeviceKey> {
-        self.0.devices.get(fingerprint).cloned()
+        self.book.devices.get(fingerprint).cloned()
     }
 
     fn computer(&self, box_id: &str) -> Vec<[u8; 32]> {
-        let keys: BTreeSet<_> = [&self.0.computers, &self.0.departed]
+        let departed = self.departed.then_some(&self.book.departed);
+        let keys: BTreeSet<_> = [Some(&self.book.computers), departed]
             .into_iter()
+            .flatten()
             .filter_map(|keys| keys.get(box_id))
             .flatten()
             .copied()
@@ -78,7 +83,18 @@ impl KeyBook for ResultKeys<'_> {
 
 impl FleetKeyBook {
     pub(super) fn records(&self) -> RecordKeys<'_> {
-        RecordKeys(self)
+        RecordKeys {
+            book: self,
+            departed: true,
+        }
+    }
+
+    /// [`Self::records`] without the keys of computers that have left.
+    pub(super) fn current_records(&self) -> RecordKeys<'_> {
+        RecordKeys {
+            book: self,
+            departed: false,
+        }
     }
 
     pub(super) fn results(&self) -> ResultKeys<'_> {

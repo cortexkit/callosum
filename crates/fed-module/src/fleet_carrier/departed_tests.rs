@@ -164,6 +164,37 @@ fn fleet_carrier_held_removal_is_checked_again_only_when_a_departed_key_appears(
     assert_eq!(checks, 2, "an unchanged book checks nothing again");
 }
 
+/// A computer can change its key after it left. The key kept here doesn't fit
+/// its later removals, and they must be held, not dropped as forged.
+#[test]
+fn fleet_carrier_departed_computers_removal_with_a_later_key_is_held() {
+    let fixture = Fixture::new();
+    let carrier = &fixture.carrier;
+    let lease = carrier.active().unwrap();
+    let guards = fixture.guards.borrow().clone();
+    let [kept, later] = [33, 34].map(|seed| SigningKey::from_bytes(&[seed; 32]));
+    let mut inventory = Inventory::default();
+    let removal = revoke(2, Computers::Fleet, GRANT_ID);
+    inventory.load(&lease, vec![signed_by_computer(&removal, &later)]);
+    let mut book = FleetKeyBook::default();
+    let public = kept.verifying_key().to_bytes();
+    book.add_departed(
+        SELF,
+        BTreeMap::from([(OTHER.into(), BTreeSet::from([public]))]),
+    );
+    let sweep = carrier
+        .sweep(&lease, &guards, &mut inventory, book.clone())
+        .unwrap();
+    assert!(sweep.deliveries.is_empty() && sweep.blocked.contains(ISSUER));
+
+    // Paired again with the old key, the same bytes are a wrong signature.
+    book.computers = std::mem::take(&mut book.departed);
+    let sweep = carrier
+        .sweep(&lease, &guards, &mut inventory, book)
+        .unwrap();
+    assert!(sweep.deliveries.is_empty() && !sweep.blocked.contains(ISSUER));
+}
+
 #[test]
 fn departed_keys_never_verify_a_grant_or_a_setting() {
     let key = SigningKey::from_bytes(&[33; 32]);

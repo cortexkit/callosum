@@ -325,17 +325,32 @@ impl FleetCarrier {
     ) -> Result<Checked, String> {
         #[cfg(test)]
         self.checks.fetch_add(1, Ordering::SeqCst);
-        let (decision, payload) = prefilter(
-            bytes,
-            Context {
-                expected_kinds: PERMISSIONS,
-                fleet_id: &lease.id,
-                machine_id: &self.machine,
-                now_ms: now,
-                keys: &book.records(),
-                first_apply: false,
-            },
-        );
+        let decide = |keys| {
+            prefilter(
+                bytes,
+                Context {
+                    expected_kinds: PERMISSIONS,
+                    fleet_id: &lease.id,
+                    machine_id: &self.machine,
+                    now_ms: now,
+                    keys: &keys,
+                    first_apply: false,
+                },
+            )
+        };
+        let (mut decision, mut payload) = decide(book.current_records());
+        if matches!(
+            decision,
+            Decision::Hold(Refusal::SignerUnknown) | Decision::Drop(Refusal::SignatureInvalid)
+        ) {
+            // The signer may have left. An old key that doesn't fit proves
+            // nothing: the computer can have changed its key after leaving, so
+            // the first decision stands and its removal is still held.
+            let departed = decide(book.records());
+            if departed.0 != Decision::Drop(Refusal::SignatureInvalid) {
+                (decision, payload) = departed;
+            }
+        }
         let (record, outcome, dropped) = match decision {
             Decision::Deliver(record) => (Some(record), "deliver", false),
             Decision::Hold(reason) => (decode_record(bytes), reason.code(), false),
