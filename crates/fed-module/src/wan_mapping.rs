@@ -567,6 +567,10 @@ impl ReachabilityMemory for StoredReachabilityMemory {
 pub(crate) trait IgdPortMapper: Send {
     type Gateway: Clone + Eq + Send + Sync;
 
+    /// Take the interfaces that the caller just read, to find the one that
+    /// reaches the router without reading them again.
+    fn set_interface_snapshot(&mut self, _interfaces: crate::rdv_control::InterfaceTable) {}
+
     async fn discover(&mut self) -> Result<(), DiscoveryError>;
     fn current_gateway(&self) -> Option<&Self::Gateway>;
     async fn map_tcp(
@@ -1154,6 +1158,10 @@ impl NativeIgdPortMapper {
 impl IgdPortMapper for NativeIgdPortMapper {
     type Gateway = Arc<NativeGateway>;
 
+    fn set_interface_snapshot(&mut self, interfaces: crate::rdv_control::InterfaceTable) {
+        self.interfaces = Some(interfaces);
+    }
+
     async fn discover(&mut self) -> Result<(), DiscoveryError> {
         let options = igd_next::SearchOptions {
             timeout: Some(IGD_DISCOVERY_TIMEOUT),
@@ -1307,15 +1315,6 @@ pub(crate) struct PortMappingController<C: IgdPortMapper, E, M> {
 
 type WallClock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
-impl<E, M> PortMappingController<NativeIgdPortMapper, E, M> {
-    pub(crate) fn set_interface_snapshot(
-        &mut self,
-        interfaces: crate::rdv_control::InterfaceTable,
-    ) {
-        self.client.interfaces = Some(interfaces);
-    }
-}
-
 impl<C, E, M> PortMappingController<C, E, M>
 where
     C: IgdPortMapper,
@@ -1422,6 +1421,13 @@ where
             );
             held.renew_at = now;
         }
+    }
+
+    pub(crate) fn set_interface_snapshot(
+        &mut self,
+        interfaces: crate::rdv_control::InterfaceTable,
+    ) {
+        self.client.set_interface_snapshot(interfaces);
     }
 
     pub(crate) fn state(&self) -> &MappingState {

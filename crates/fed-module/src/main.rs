@@ -34,7 +34,8 @@ use fed_module::peer_keys::{self, local_peer_keys_read};
 use fed_module::peer_keys::{handle_local_peer_keys_read, peer_keys_response, PEER_KEYS_LOOKUP};
 use fed_module::presence::PresenceRegistry;
 use fed_module::rdv_control::{
-    bind_startup_listener, spawn_control_client, spawn_local_candidate_advertiser, StartupListener,
+    bind_startup_listener, spawn_control_client, spawn_local_candidate_advertiser, LocalNetwork,
+    StartupListener,
 };
 use fed_module::rdv_relay::relay_control_channel;
 use fed_module::runtime::device_access;
@@ -109,7 +110,7 @@ async fn replay_tombstones_then_bind(
     store: &Arc<FedStore>,
     tombstones: &[LocalTombstoneRecord],
     listen_addr: Option<&str>,
-    health: &HealthState,
+    health: &Arc<HealthState>,
 ) -> Result<StartupListener, String> {
     for record in tombstones {
         #[cfg(test)]
@@ -130,7 +131,7 @@ async fn replay_roster_then_bind(
     runtime: &Arc<RendezvousRuntime>,
     tombstones: &[LocalTombstoneRecord],
     listen_addr: Option<&str>,
-    health: &HealthState,
+    health: &Arc<HealthState>,
 ) -> Result<StartupListener, String> {
     let entries = store
         .roster_entries()
@@ -1313,49 +1314,54 @@ async fn run_module(
     router
         .remote_pairing()
         .configure_notices(shared.dispatch.clone());
+    // Connections are accepted only once a device is paired or a QR pairing
+    // window is open; until then the address is held, and nobody is asked
+    // whether Callosum may use the local network.
+    let local_network = LocalNetwork::watch(&shared, bound_listener).await;
     let listener_task = if let Some(listener) = listener {
+        listener.listen_if_needed(&local_network);
         // Report the socket's address, not the profile's: port zero asks the OS
-        // to choose a port, which is only known after the listener binds. The
-        // address is informational, so failing to read it leaves the health
-        // field null instead of stopping a listener that is already bound.
-        match listener.local_addr() {
-            Ok(listen_addr) => {
-                let _ = handler_state.listen_addr.set(listen_addr);
-                if let cortexkit_store_types::StorageBackend::Sqlite { path } = &descriptor.backend
-                {
-                    let _ = handler_state.pairing_qr.set(
-                        fed_module::pairing_qr::PairingQr::from_store(
-                            PathBuf::from(path),
-                            Arc::clone(&store),
-                            listen_addr,
-                        ),
-                    );
-                }
-                tracing::info!(target: "callosum", "fed listener on {listen_addr}");
-            }
-            Err(error) => {
-                tracing::warn!(target: "callosum",
-                    "fed listener bound, but its address is unreadable: {error}"
-                );
-            }
+        // to choose a port, which is only known after the bind.
+        let listen_addr = listener.local_addr();
+        let _ = handler_state.listen_addr.set(listen_addr);
+        if let cortexkit_store_types::StorageBackend::Sqlite { path } = &descriptor.backend {
+            let _ = handler_state
+                .pairing_qr
+                .set(fed_module::pairing_qr::PairingQr::from_store(
+                    PathBuf::from(path),
+                    Arc::clone(&store),
+                    Arc::clone(&listener),
+                ));
         }
+        let network = local_network.clone();
+        let keypair = Arc::clone(&keypair);
+        let pinned = shared.profile.peers.iter().map(|p| p.public_key).collect();
+        let router = Arc::clone(&router);
+        let accept_shutdown = shutdown.clone();
+        let health = Arc::clone(&shared.health);
         Some(spawn_wan_listener(
-            run_listener(
-                listener,
-                Arc::clone(&keypair),
-                shared.profile.peers.iter().map(|p| p.public_key).collect(),
-                Arc::clone(&router),
-                probe_watch,
-                shutdown.clone(),
-                Arc::clone(&shared.health),
-            ),
+            async move {
+                let Some(listener) = listener.opened(network, &accept_shutdown).await else {
+                    return;
+                };
+                run_listener(
+                    listener,
+                    keypair,
+                    pinned,
+                    router,
+                    probe_watch,
+                    accept_shutdown,
+                    health,
+                )
+                .await;
+            },
             shutdown.clone(),
         ))
     } else {
         None
     };
     let (candidate_updates, advertiser_task) =
-        spawn_local_candidate_advertiser(Arc::clone(&shared), bound_listener).await;
+        spawn_local_candidate_advertiser(Arc::clone(&shared), local_network).await;
     let _ = handler_state
         .candidate_updates
         .set(candidate_updates.clone());
@@ -1740,6 +1746,15 @@ impl FedModuleHandlerState {
             .startup_stage
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = stage;
+    }
+
+    /// The address this process holds for direct connections. `None` when it
+    /// couldn't be opened: another program may answer there.
+    fn held_listen_addr(&self) -> Option<std::net::SocketAddr> {
+        self.listen_addr
+            .get()
+            .copied()
+            .filter(|_| !self.health.listen_failed())
     }
 }
 
@@ -2195,13 +2210,7 @@ impl ModuleHandler for FedModuleHandler {
                     finish!(operation.clone(), fed_module::settings::app_only_refusal());
                 }
                 let Some(pairing) = self.state.pairing_qr.get() else {
-                    finish!(
-                        operation.clone(),
-                        HandlerOutcome::Error {
-                            code: "fed_not_ready".into(),
-                            message: "QR pairing listener is not ready".into(),
-                        }
-                    );
+                    finish!(operation.clone(), fed_module::pairing_qr::not_listening());
                 };
                 match request.method.as_str() {
                     PAIRING_QR_OPEN_OPERATION => {
@@ -2308,7 +2317,7 @@ impl ModuleHandler for FedModuleHandler {
                     runtime.as_ref(),
                     caller.as_ref(),
                     &request.value,
-                    self.state.listen_addr.get().copied(),
+                    self.state.held_listen_addr(),
                     move || {
                         candidate_updates
                             .as_ref()
@@ -2503,7 +2512,7 @@ impl ModuleHandler for FedModuleHandler {
                         runtime.as_ref(),
                         caller.as_ref(),
                         &request.value,
-                        self.state.listen_addr.get().copied(),
+                        self.state.held_listen_addr(),
                         self.state
                             .candidate_updates
                             .get()
@@ -2788,7 +2797,7 @@ impl ModuleHandler for FedModuleHandler {
                 .map_or(&[], Vec::as_slice),
         );
         metrics["listen_addr"] =
-            serde_json::json!(self.state.listen_addr.get().map(ToString::to_string));
+            serde_json::json!(self.state.held_listen_addr().map(|addr| addr.to_string()));
         // Read-summary rows the store could not commit, and how many reads a
         // long store outage dropped from the audit summaries.
         let store = self
@@ -5476,7 +5485,7 @@ mod tests {
                     &store,
                     &[record],
                     Some(&address.to_string()),
-                    &HealthState::default(),
+                    &Arc::new(HealthState::default()),
                 )
                 .await
             }
@@ -5497,7 +5506,7 @@ mod tests {
         release_tx.send(()).unwrap();
 
         let listener = replay.await.unwrap().unwrap().listener.unwrap();
-        assert_eq!(listener.local_addr().unwrap(), address);
+        assert_eq!(listener.local_addr(), address);
         assert!(store.rdv_is_tombstoned(key).unwrap());
         drop(listener);
         // SQLite handles must close before Windows can delete their files.
@@ -5521,9 +5530,10 @@ mod tests {
             .expect("a taken listen port must not stop startup");
 
         assert!(startup.listener.is_none());
-        assert_eq!(startup.bound.address(), None);
-        assert!(!startup.bound.announces_on_local_network(true));
-        assert_eq!(startup.bound.port_to_map(), None);
+        let bound = startup.bound.borrow().clone();
+        assert_eq!(bound.address(), None);
+        assert!(!bound.announces_on_local_network(true));
+        assert_eq!(bound.port_to_map(), None);
         let (status, summary, metrics) = health.report_async().await;
         assert_eq!(status, subc_protocol::session::HealthStatus::Degraded);
         assert_eq!(

@@ -188,6 +188,11 @@ mod logger_name_tests {
             "rdv-control",
         ),
         (
+            "rdv_control/local_network.rs",
+            include_str!("rdv_control/local_network.rs"),
+            "rdv-control",
+        ),
+        (
             "rdv_control/device_notices.rs",
             include_str!("rdv_control/device_notices.rs"),
             "rdv-control",

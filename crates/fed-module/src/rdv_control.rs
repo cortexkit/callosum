@@ -223,6 +223,7 @@ pub mod test_log {
 
 // Candidate enumeration and NAT mapping are Callosum-only serving concerns.
 include!("rdv_control/candidates.rs");
+include!("rdv_control/local_network.rs");
 
 pub fn spawn_control_client(
     shared: Arc<Shared>,

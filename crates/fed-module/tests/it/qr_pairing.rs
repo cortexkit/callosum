@@ -22,6 +22,17 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// A device that is paired already, so that the daemon accepts connections:
+/// these tests write their QR windows into the store themselves, and only a
+/// window opened through the daemon makes it listen.
+fn paired_device() -> (serde_json::Value, String) {
+    let key = DeviceKeypair::generate().unwrap().public().to_hex();
+    (
+        json!({"name":"Paired already","public_key_hex":key,"verified":true,"bind_identity":{"session":"paired-already"}}),
+        key,
+    )
+}
+
 fn seed_window(conn: &rusqlite::Connection, psk: &[u8; 32]) -> i64 {
     let now = i64::try_from(now_ms()).unwrap();
     conn.execute(
@@ -65,8 +76,9 @@ async fn seeded_account_phone_pairs_through_daemon_accept_path() {
     let body=URL_SAFE_NO_PAD.encode(json!({"account_id":"qr-test-account","x25519_pubkey_hex":local.public().to_hex(),"token_id":"seeded","token_version":"1","expires_at_ms":"4102444800000"}).to_string());
     let cred=serde_json::from_value(json!({"device_token":format!("{body}.seeded"),"account_signing_key":{"key_id":"seeded","ed25519_pubkey_hex":"11".repeat(32)}})).unwrap();
     fed_module::rdv_control::write_credential(&credential, &cred).unwrap();
+    let (paired, _) = paired_device();
     let fixture = rig_profile(
-        json!({"device_key_path":key_path,"listen_addr":"127.0.0.1:0","peers":[],"expose_profiles":{"mobile":{"expose":[]}},"rendezvous":{"account":true,"control_url":"wss://127.0.0.1:9","relay_base_url":"wss://127.0.0.1:9/relay","device_token_path":credential}}),
+        json!({"device_key_path":key_path,"listen_addr":"127.0.0.1:0","peers":[paired],"expose_profiles":{"mobile":{"expose":[]}},"rendezvous":{"account":true,"control_url":"wss://127.0.0.1:9","relay_base_url":"wss://127.0.0.1:9/relay","device_token_path":credential}}),
     );
     let subc = ckdev_binary(PathBuf::from(
         std::env::var_os("CALLOSUM_OPERATOR_TEST_DAEMON")
@@ -205,8 +217,9 @@ async fn pairing_qr_management_scripted_operator_and_subscription() {
     let body = URL_SAFE_NO_PAD.encode(json!({"account_id":"qr-management","x25519_pubkey_hex":local.public().to_hex(),"token_id":"seeded","token_version":"1","expires_at_ms":"4102444800000"}).to_string());
     let cred = serde_json::from_value(json!({"device_token":format!("{body}.seeded"),"account_signing_key":{"key_id":"seeded","ed25519_pubkey_hex":"11".repeat(32)}})).unwrap();
     fed_module::rdv_control::write_credential(&credential, &cred).unwrap();
+    let (paired, paired_key) = paired_device();
     let fixture = rig_profile(
-        json!({"device_key_path":key_path,"listen_addr":"127.0.0.1:0","peers":[],"expose_profiles":{"mobile":{"expose":[]}},"rendezvous":{"account":true,"control_url":"wss://127.0.0.1:9","relay_base_url":"wss://127.0.0.1:9/relay","device_token_path":credential}}),
+        json!({"device_key_path":key_path,"listen_addr":"127.0.0.1:0","peers":[paired],"expose_profiles":{"mobile":{"expose":[]}},"rendezvous":{"account":true,"control_url":"wss://127.0.0.1:9","relay_base_url":"wss://127.0.0.1:9/relay","device_token_path":credential}}),
     );
     let script = keys.join("operator-script");
     std::fs::write(&script, "decline\nunavailable\nhang\napprove\napprove\n").unwrap();
@@ -314,8 +327,8 @@ async fn pairing_qr_management_scripted_operator_and_subscription() {
                 );
                 let grants: i64 = conn
                     .query_row(
-                        "SELECT COUNT(*) FROM roster WHERE provenance='local_verified'",
-                        [],
+                        "SELECT COUNT(*) FROM roster WHERE provenance='local_verified' AND peer_pubkey_hex != ?1",
+                        [&paired_key],
                         |r| r.get(0),
                     )
                     .unwrap();

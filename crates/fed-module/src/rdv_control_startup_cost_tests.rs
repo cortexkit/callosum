@@ -465,7 +465,7 @@ impl IgdPortMapper for SilentIgd {
     }
 }
 
-struct NoEcho;
+pub(super) struct NoEcho;
 
 #[async_trait::async_trait]
 impl ObservedAddressEcho for NoEcho {
@@ -486,7 +486,7 @@ impl ReachabilityProbe for NoEcho {
     }
 }
 
-struct NoMemory;
+pub(super) struct NoMemory;
 
 #[async_trait::async_trait]
 impl ReachabilityMemory for NoMemory {

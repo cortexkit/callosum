@@ -691,18 +691,35 @@ async fn start_daemon_inner(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     if subc_jsonc["modules"].get("callosum").is_some() {
-        wait_for_callosum_listener(&daemon, deadline.saturating_duration_since(Instant::now()))
-            .await;
+        // Not every rig has a paired device, and Callosum accepts no
+        // connection without one.
+        wait_for_callosum_address(
+            &daemon,
+            deadline.saturating_duration_since(Instant::now()),
+            false,
+        )
+        .await;
     }
     daemon
 }
 
-/// Read the OS-bound fed address from a fresh health probe, then verify TCP
-/// readiness. Registration can precede binding, and a replacement gets a new
-/// port, so neither the profile nor a cached supervisor health row is enough.
+/// The address of a Callosum that accepts connections. The rig must have a
+/// paired device, or an open QR window, since nothing listens before that.
 pub(crate) async fn wait_for_callosum_listener(
     daemon: &DaemonRig,
     setup_timeout: Duration,
+) -> String {
+    wait_for_callosum_address(daemon, setup_timeout, true).await
+}
+
+/// Read the OS-bound fed address from a fresh health probe, and with
+/// `accepting` also verify TCP readiness. Registration can precede binding,
+/// and a replacement gets a new port, so neither the profile nor a cached
+/// supervisor health row is enough.
+pub(crate) async fn wait_for_callosum_address(
+    daemon: &DaemonRig,
+    setup_timeout: Duration,
+    accepting: bool,
 ) -> String {
     let mut last_health = Value::Null;
     let ready = tokio::time::timeout(setup_timeout, async {
@@ -728,7 +745,7 @@ pub(crate) async fn wait_for_callosum_listener(
                 .as_str()
                 .and_then(|address| address.parse::<std::net::SocketAddr>().ok());
             if let Some(address) = address.filter(|address| address.port() != 0) {
-                if TcpStream::connect(address).await.is_ok() {
+                if !accepting || TcpStream::connect(address).await.is_ok() {
                     let listen_addr = address.to_string();
                     record_rig_listener(&listen_addr, daemon.child.id());
                     return listen_addr;

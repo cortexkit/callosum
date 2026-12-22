@@ -54,7 +54,9 @@ There is no command that generates or upgrades a key.
    `cortexkit-claustrum-client` 0.13.0) and managed callosum storage as in §4.
 2. Callosum accepts direct incoming connections on every network, on port
    7841, by default. To use another address, set the listen address in desktop
-   Settings (`/network/listen_address`). Set it empty to dial out only. If the
+   Settings (`/network/listen_address`). Set it empty to dial out only. The
+   port is reserved at startup, but connections are accepted only once a device
+   is paired or a QR pairing code is open. If the
    port is busy or can't be opened, callosum still starts, uses the relay only,
    and its health names the address.
 3. Start callosum under the subc daemon. After registration, callosum connects
@@ -433,7 +435,20 @@ written so you can set them in desktop Settings.
 ### LAN mDNS discovery
 
 A listening computer advertises `_cortexkit._tcp` on the local network by
-default. Turn off **Announce on the local network** in desktop Settings to
+default, but only while it has a paired device:
+
+| What | Starts | Stops |
+|---|---|---|
+| Accepting direct connections | the first device is paired, or a QR pairing code is opened | when callosum exits |
+| The mDNS announcement | the first device is paired | the last device is removed |
+| Router port mapping (UPnP) | the first device is paired | the last device is removed |
+
+So a computer with no paired device uses none of the three, and a dial to its
+listen port is refused. When they start, your computer may ask whether
+Callosum may use the local network: macOS asks about finding devices on local
+networks, and the Windows firewall about incoming connections.
+
+Turn off **Announce on the local network** in desktop Settings to
 avoid announcing on a shared network. The daemon setting is:
 
 ```json

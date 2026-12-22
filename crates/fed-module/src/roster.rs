@@ -469,6 +469,7 @@ pub struct RosterAuthority {
     /// `trust_restore_unconfirmed` table.
     restore_unconfirmed: Mutex<HashSet<PublicKey>>,
     restore_poison_logged: AtomicBool,
+    trust_changes: tokio::sync::watch::Sender<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -520,12 +521,42 @@ impl RosterAuthority {
 
     pub fn publish(&self, peer: PublicKey, entry: RosterEntry) {
         let (mut entries, _) = self.lock_entries();
-        let replace = entries
-            .get(&peer)
-            .is_none_or(|current| entry.roster_version >= current.roster_version);
-        if replace {
-            entries.insert(peer, entry);
+        let current = entries.get(&peer);
+        let trusted = current.is_some_and(RosterEntry::effective_verified);
+        if current.is_some_and(|current| entry.roster_version < current.roster_version) {
+            return;
         }
+        let changed = trusted != entry.effective_verified();
+        entries.insert(peer, entry);
+        drop(entries);
+        if changed {
+            self.note_trust_changed();
+        }
+    }
+
+    /// Raised after the entries here gained or lost a device that is
+    /// effectively verified, so a reader it wakes always finds the change.
+    /// The store's pairing signal can come before the entries are updated.
+    pub(crate) fn trust_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.trust_changes.subscribe()
+    }
+
+    fn note_trust_changed(&self) {
+        self.trust_changes
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
+    /// The devices other than `own` that are effectively verified.
+    pub(crate) fn trusted_peers_except(&self, own: PublicKey) -> Vec<PublicKey> {
+        let (entries, poisoned) = self.lock_entries();
+        if poisoned {
+            return Vec::new();
+        }
+        entries
+            .iter()
+            .filter(|(peer, entry)| **peer != own && entry.effective_verified())
+            .map(|(peer, _)| *peer)
+            .collect()
     }
 
     pub fn entry(&self, peer: PublicKey) -> Option<RosterEntry> {
@@ -544,6 +575,10 @@ impl RosterAuthority {
             return false;
         }
         entries.remove(&peer);
+        drop(entries);
+        if expected.effective_verified() {
+            self.note_trust_changed();
+        }
         true
     }
 
@@ -681,6 +716,41 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+
+    /// Readers of `trust_changes` start and stop using the local network, so
+    /// they wake for a device gaining or losing trust and for nothing else.
+    #[test]
+    fn trust_changes_follow_only_gained_and_lost_trust() {
+        let authority = RosterAuthority::new();
+        let mut changes = authority.trust_changes();
+        let peer = fed_core::identity::DeviceKeypair::generate()
+            .unwrap()
+            .public();
+        let own = fed_core::identity::DeviceKeypair::generate()
+            .unwrap()
+            .public();
+        for (trust, version, changed, trusted) in [
+            (LocalTrust::Pending, 1, false, false),
+            (LocalTrust::Verified, 2, true, true),
+            (LocalTrust::Verified, 3, false, true),
+            (LocalTrust::Revoked, 1, false, true),
+            (LocalTrust::Revoked, 4, true, false),
+            (LocalTrust::Verified, 5, true, true),
+        ] {
+            authority.publish(peer, RosterEntry::local(trust, version));
+            assert_eq!(
+                changes.has_changed().unwrap(),
+                changed,
+                "{trust:?} at version {version}"
+            );
+            changes.borrow_and_update();
+            assert_eq!(!authority.trusted_peers_except(own).is_empty(), trusted);
+        }
+        assert!(authority.trusted_peers_except(peer).is_empty());
+        let current = authority.entry(peer).unwrap();
+        assert!(authority.withdraw_if(peer, &current));
+        assert!(changes.has_changed().unwrap());
+    }
 
     /// The complete truth table for the one authority every consumer routes
     /// through. OrgGrant states are unminted until ingestion lands, but the
