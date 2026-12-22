@@ -154,7 +154,8 @@ fn recorded_phone_lines_and_signatures_match() {
         let key: P256PublicKey = key.parse().unwrap();
         key.verify(line.as_bytes(), &signature.parse().unwrap())
             .unwrap();
-        // The key store's own signature may hold the higher `s`; sending uses the lower one.
+        // A signature is valid with either of two `s` numbers. A key store may return the
+        // higher one; the service accepts only the lower one.
         let raw = hex::decode(text(row, "raw_signature_hex")).unwrap();
         let der = p256::ecdsa::Signature::from_slice(&raw).unwrap().to_der();
         let sent = P256Signature::from_der(der.as_bytes()).unwrap();

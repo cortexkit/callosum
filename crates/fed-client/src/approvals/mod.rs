@@ -166,7 +166,7 @@ pub enum Answer {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CardNow {
     /// It still waits. This card may differ from the one that was answered.
-    Waiting(Card),
+    Waiting(Box<Card>),
     /// It no longer waits, because someone answered it or its time came. The service names
     /// the resulting state of a removal; an approved device and a refused one both just leave
     /// the list.
@@ -296,7 +296,7 @@ impl ApprovalClient {
         let mut pending = PendingCards::default();
         for row in devices.into_iter().chain(removals) {
             match row.read {
-                Read::Waiting(card) => pending.cards.push(card),
+                Read::Waiting(card) => pending.cards.push(*card),
                 Read::Settled { .. } => {}
                 Read::Unreadable => pending.unreadable.push(UnreadableCard {
                     kind: row.kind,
@@ -513,7 +513,7 @@ impl ApprovalClient {
     ) -> Result<Outcome, ApprovalError> {
         match self.now(device_token, card).await {
             CardNow::Unknown(_) => Err(error),
-            CardNow::Waiting(listed) if listed == *card => Err(error),
+            CardNow::Waiting(listed) if *listed == *card => Err(error),
             now => Ok(Outcome::Changed { now }),
         }
     }
@@ -635,7 +635,7 @@ struct Row {
 }
 
 enum Read {
-    Waiting(Card),
+    Waiting(Box<Card>),
     Settled { state: String },
     Unreadable,
 }
@@ -657,7 +657,7 @@ impl Row {
                     let code = view.validate().ok()?;
                     let state = view.state.clone();
                     (view.account == account)
-                        .then(|| (state, Card::Device(DeviceCard { view, code })))
+                        .then_some((state, Card::Device(DeviceCard { view, code })))
                 }),
             CardKind::Removal => {
                 serde_json::from_value::<RemovalView>(value)
@@ -666,12 +666,12 @@ impl Row {
                         let code = view.validate().ok()?;
                         let state = view.state.clone();
                         (view.account == account)
-                            .then(|| (state, Card::Removal(RemovalCard { view, code })))
+                            .then_some((state, Card::Removal(RemovalCard { view, code })))
                     })
             }
         };
         let read = match read {
-            Some((state, card)) if state == "pending" => Read::Waiting(card),
+            Some((state, card)) if state == "pending" => Read::Waiting(Box::new(card)),
             Some((state, _)) => Read::Settled { state },
             None => Read::Unreadable,
         };

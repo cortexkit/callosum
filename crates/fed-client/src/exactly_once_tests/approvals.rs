@@ -399,7 +399,7 @@ async fn approvals_read_recorded_refusals_and_refuse_recorded_bad_answers() {
                 let Ok(Outcome::Unconfirmed { now, .. }) = result else {
                     panic!("{name} {case}: {result:?}");
                 };
-                assert_eq!(now, CardNow::Waiting(card.clone()));
+                assert_eq!(now, CardNow::Waiting(Box::new(card.clone())));
             } else {
                 let Err(ApprovalError::Refused(refusal)) = result else {
                     panic!("{name} {case}: {result:?}");
@@ -764,7 +764,7 @@ async fn approvals_read_the_list_again_when_a_reply_is_lost() {
     // After it, the outcome is what the list says, and the answer isn't sent again.
     let empty = ok(json!({"enrollments": [], "cursor": null}));
     for (listed, expected) in [
-        (None, CardNow::Waiting(card.clone())),
+        (None, CardNow::Waiting(Box::new(card.clone()))),
         (Some(empty), CardNow::NotWaiting { state: None }),
         (
             Some(Reply::Lost),
@@ -831,7 +831,7 @@ async fn approvals_a_changed_card_comes_back_without_a_signature() {
         service.set(text(&route["challenge_request"], "path"), [reply.clone()]);
         let person = Person::new();
         let result = decide(&service, &card, choice, &person).await.unwrap();
-        let now = CardNow::Waiting(expected);
+        let now = CardNow::Waiting(Box::new(expected));
         assert_eq!(result, Outcome::Changed { now }, "{reply:?}");
         assert_eq!((person.asked(), service.posts().len()), (0, 1));
     }
@@ -855,7 +855,7 @@ async fn approvals_a_changed_card_comes_back_without_a_signature() {
         service.set(decision, [answer(409, json!({ "error": code }))]);
         let person = Person::new();
         let result = decide(&service, &card, choice, &person).await.unwrap();
-        let now = CardNow::Waiting(card);
+        let now = CardNow::Waiting(Box::new(card));
         assert_eq!(result, Outcome::Changed { now });
         assert_eq!((person.asked(), service.posts().len()), (1, 2));
     }
@@ -913,7 +913,7 @@ async fn approvals_an_answer_after_the_challenge_expired_is_thrown_away() {
         if in_time {
             assert!(matches!(outcome, Outcome::DeviceDecided(_)), "{outcome:?}");
         } else {
-            let now = CardNow::Waiting(card);
+            let now = CardNow::Waiting(Box::new(card));
             assert_eq!(outcome, Outcome::Changed { now });
             assert_eq!(service.posts().len(), 1, "the late signature was sent");
         }
@@ -948,7 +948,7 @@ async fn approvals_an_open_prompt_ends_with_the_challenge() {
     let outcome = guarded(client.decide(&token, &key, &card, answer, &signer))
         .await
         .unwrap();
-    let now = CardNow::Waiting(card);
+    let now = CardNow::Waiting(Box::new(card));
     assert_eq!(outcome, Outcome::Changed { now });
     assert_eq!(closed.load(Ordering::SeqCst), 1);
     assert_eq!(service.posts().len(), 1);
