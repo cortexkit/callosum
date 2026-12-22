@@ -30,7 +30,7 @@
   {
     "params": {
       "collapse_id": "thread:1",
-      "environment": "other",
+      "environment": "Production",
       "interruption_level": "active",
       "kind": "delivery",
       "sealed_payload_base64": "AgICAgICAgICAg==",
@@ -38,7 +38,7 @@
     },
     "refusal": {
       "code": "fed_bad_request",
-      "message": "params.environment must be sandbox or production"
+      "message": "params.environment must be 1-32 lowercase letters, digits, '_' or '-'"
     }
   },
   {

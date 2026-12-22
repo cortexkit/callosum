@@ -50,16 +50,19 @@ cases on v2; worker replies and transport responses unchanged), and
 `push-submit-vectors-v3.1` (adds the `room_mention` alert kind to `requests.json`
 and `accepted.json`; other files unchanged), and `push-submit-vectors-v3.2`
 (appends the `notice` and `notice_summary` alert kinds to `requests.json` and
-`accepted.json`; every earlier entry and the other files are unchanged).
+`accepted.json`; every earlier entry and the other files are unchanged), and
+`push-submit-vectors-v3.4` (in `refusals.json` only: the local op now relays any
+well-formed issuer name in `environment`, so the refused example is `Production`
+instead of `other`, with its new message). `v3.3` is a separate folder.
 Tags are immutable: a change to any file is a new tag. Tags
 are published after review; generating vectors does not create a tag.
 
-SHA-256 of each file for `push-submit-vectors-v3.2`:
+SHA-256 of each file for `push-submit-vectors-v3.4`:
 
 | File | SHA-256 |
 | --- | --- |
 | `accepted.json` | `3732096c8a5d4924aa37bf50a04c88dca77eea31fd9df8fb42770dfababf5f74` |
-| `refusals.json` | `1ed700633d6ad31dfbf7a0b99c57365d6140c7b8ed5dec634dd2bee3586bd6ea` |
+| `refusals.json` | `50e9c60fd2c75299ded39935c65fe7a26e8d9ae7b26fa2fd6195da6e9439cea9` |
 | `requests.json` | `b0e0e1ab6b4dcdb2c487c195625bc75d82e61f5b36fb4a888f0ca6e1f91be501` |
 | `responses.json` | `522535c4e16a80d6b332fc7ae851fea26b255c9ce918a3587e9121743266b759` |
 | `sealed-versions.json` | `18ce774c0fbfdb8b2da84893c5a238002ce79162868ae1ab28109455a88efd5b` |

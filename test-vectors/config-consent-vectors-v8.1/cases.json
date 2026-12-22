@@ -837,25 +837,12 @@
               {
                 "kind": "subc_jsonc",
                 "new": {
-                  "modules": {
-                    "example-module": {
-                      "program": "/home/example/program",
-                      "registration_channel": true
-                    }
-                  },
-                  "port": 4200,
-                  "version": 1
+                  "port": 4200
                 },
                 "old": {
-                  "modules": {
-                    "example-module": {
-                      "program": "/home/example/program",
-                      "registration_channel": true
-                    }
-                  },
-                  "port": 4100,
-                  "version": 1
-                }
+                  "port": 4100
+                },
+                "reason": "Only what differs is shown. Everything else in it stays the same."
               }
             ]
           },
@@ -1592,6 +1579,454 @@
         "v": "ck-config-consent-local/v1"
       },
       "name": "credential_reference",
+      "outcome": "approved"
+    },
+    {
+      "answer": {
+        "answer_seq": 1,
+        "answered_choice_id": "approve",
+        "answered_surface": "operator_app",
+        "elicitation_id": "el_1",
+        "kind": "config_plan",
+        "signature_b64url": "MEUCIQCeFgzXj9DwjcV867Gha1Twm8bVZZiz-qLxC3zswtOhWwIgZ2-POAzOPno5bQUgly6xRYwiVUzNsIN_Ch86hTOGTMs",
+        "state": "answered",
+        "statement": "eyJiYXNlX3JldmlzaW9uIjoiMSIsImNvbXB1dGVyIjoiMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMTAxMDEwMSIsImRlY2lzaW9uIjoiYXBwcm92ZWQiLCJlbGljaXRhdGlvbl9pZCI6ImVsXzEiLCJpc3N1ZWRfYXRfbXMiOiIxNzYzMTAwMDAyMDAwIiwibG9jYWxfa2V5X2ZpbmdlcnByaW50IjoiZDEyZmIyYTY5NTNmNzFjYTFkYjJiYjM4NTM3MDllMWFmYTE4MzViODNjMGRkMTEzYjY0ZWVhZGVkZGViNDkxMyIsInBsYW5fZGlnZXN0Ijoic2hhMjU2Ojk5ZGE1OTlmMzMzNWY5NTNhNTdiZDFiMmQyYTQ0YjYzNjkwYTY1YmJhMjVhMWM5OWFlM2ZmYzk2N2U3OTM4MTUiLCJyb3VuZCI6IjAiLCJ2IjoiY2stY29uZmlnLWNvbnNlbnQtbG9jYWwvdjEifQ"
+      },
+      "card": {
+        "base_revision": "1",
+        "consent_request_params": {
+          "binding": {
+            "base_revision": "1",
+            "correlation": "000102030405060708090a0b0c0d0e0f",
+            "input_vector": {
+              "inputs": {
+                "module:\"example-module\"": {
+                  "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "state": "present"
+                },
+                "settings-files": {
+                  "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "state": "present"
+                },
+                "subc.jsonc": {
+                  "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "state": "present"
+                }
+              }
+            },
+            "plan_digest": "sha256:99da599f3335f953a57bd1b2d2a44b63690a65bba25a1c99ae3ffc967e793815"
+          },
+          "config_plan": {
+            "apply": {
+              "modules": [
+                {
+                  "deferred_live_fields": [],
+                  "explanation": "The complete generation activates only after every required transition and readiness check finishes.",
+                  "module_id": "example-module",
+                  "transition": "live",
+                  "waits_for_daemon_restart": false,
+                  "waits_for_next_start": false,
+                  "whole_generation": true
+                }
+              ],
+              "operation": "change",
+              "review": null,
+              "rollback_to": null
+            },
+            "base_revision": "1",
+            "changes": [
+              {
+                "apply": "live",
+                "module_id": "example-module",
+                "new": 4,
+                "new_source": "user",
+                "old": 1,
+                "old_source": "user",
+                "path": "/limit"
+              },
+              {
+                "apply": "live",
+                "module_id": "example-module",
+                "new": 9,
+                "new_source": "user",
+                "old": 1,
+                "old_source": "user",
+                "path": "/second_limit"
+              }
+            ],
+            "plan_digest": "sha256:99da599f3335f953a57bd1b2d2a44b63690a65bba25a1c99ae3ffc967e793815"
+          },
+          "dedup_key": "101112131415161718191a1b1c1d1e1f",
+          "expires_in_ms": 300000,
+          "kind": "config_plan"
+        },
+        "elicitation_id": "el_1",
+        "expires_at_ms": 1763100300000,
+        "filed_at_ms": 1763100000000,
+        "plan_digest": "sha256:99da599f3335f953a57bd1b2d2a44b63690a65bba25a1c99ae3ffc967e793815",
+        "round": 0
+      },
+      "daemon_request": {
+        "base_revision": 1,
+        "input_vector": {
+          "inputs": {
+            "module:\"example-module\"": {
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "state": "present"
+            },
+            "settings-files": {
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "state": "present"
+            },
+            "subc.jsonc": {
+              "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "state": "present"
+            }
+          }
+        },
+        "plan": {
+          "active_generations": {
+            "{\"module\":\"example-module\",\"project\":null}": 1
+          },
+          "base_generation": 1,
+          "base_revision": 1,
+          "changeset": {
+            "affected_projects": [],
+            "apply_plan": {
+              "edit_plan": {
+                "unstamped": false,
+                "write_back": [
+                  {
+                    "candidate_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "expected": {
+                      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                      "state": "present"
+                    },
+                    "module_id": "example-module",
+                    "path": "/home/example/cortexkit/example-module.jsonc",
+                    "plan_time_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                  }
+                ]
+              },
+              "module_transitions": {
+                "example-module": {
+                  "deferred_live_fields": [],
+                  "explanation": "The complete generation activates only after every required transition and readiness check finishes.",
+                  "transition": "live",
+                  "waits_for_daemon_restart": false,
+                  "waits_for_next_start": false,
+                  "whole_generation": true
+                }
+              },
+              "operation": "change",
+              "previous": {
+                "\"Daemon\"": {
+                  "kind": "value",
+                  "value": {
+                    "state": {
+                      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                      "state": "present"
+                    },
+                    "value": {
+                      "kind": "value",
+                      "value": {
+                        "modules": {
+                          "example-module": {
+                            "program": "/home/example/program",
+                            "registration_channel": true
+                          }
+                        },
+                        "version": 1
+                      }
+                    }
+                  }
+                },
+                "{\"Declaration\":\"example-module\"}": {
+                  "kind": "value",
+                  "value": {
+                    "state": {
+                      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                      "state": "present"
+                    },
+                    "value": {
+                      "kind": "value",
+                      "value": {
+                        "op": "config.declare",
+                        "project_dirs": [],
+                        "schema": {
+                          "$schema": "https://json-schema.org/draft/2020-12/schema",
+                          "properties": {
+                            "limit": {
+                              "default": 1,
+                              "description": "Limit",
+                              "type": "integer"
+                            },
+                            "second_limit": {
+                              "default": 1,
+                              "description": "Second limit",
+                              "type": "integer"
+                            }
+                          },
+                          "type": "object",
+                          "unevaluatedProperties": false,
+                          "x-ck-apply": "live",
+                          "x-ck-layers": [
+                            "user"
+                          ]
+                        },
+                        "user_file": "/home/example/cortexkit/example-module.jsonc"
+                      }
+                    }
+                  }
+                },
+                "{\"Entry\":\"example-module\"}": {
+                  "kind": "value",
+                  "value": {
+                    "state": {
+                      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                      "state": "present"
+                    },
+                    "value": {
+                      "kind": "value",
+                      "value": {
+                        "program": "/home/example/program",
+                        "registration_channel": true
+                      }
+                    }
+                  }
+                },
+                "{\"Layer\":{\"module\":\"example-module\",\"path\":\"/home/example/cortexkit/example-module.jsonc\"}}": {
+                  "kind": "value",
+                  "value": {
+                    "state": {
+                      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                      "state": "present"
+                    },
+                    "value": {
+                      "kind": "value",
+                      "value": {
+                        "limit": 1,
+                        "second_limit": 1
+                      }
+                    }
+                  }
+                },
+                "{\"Program\":{\"module\":\"example-module\",\"path\":\"/home/example/program\"}}": {
+                  "kind": "value",
+                  "value": {
+                    "state": {
+                      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                      "state": "present"
+                    },
+                    "value": {
+                      "kind": "value",
+                      "value": {
+                        "file": {
+                          "device": "1",
+                          "inode": "1",
+                          "platform": "unix"
+                        },
+                        "length": 15,
+                        "path": "/home/example/program",
+                        "raw": "sha256:868d6bd28d3a6fa8e5ab189904db15df65f49ea4369735a771678aad32ab23b4"
+                      }
+                    }
+                  }
+                }
+              },
+              "review": null,
+              "reviewed_programs": {
+                "example-module": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+              },
+              "rollback_to": null,
+              "snapshot": {
+                "\"Daemon\"": {
+                  "kind": "value",
+                  "value": {
+                    "state": {
+                      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                      "state": "present"
+                    },
+                    "value": {
+                      "kind": "value",
+                      "value": {
+                        "modules": {
+                          "example-module": {
+                            "program": "/home/example/program",
+                            "registration_channel": true
+                          }
+                        },
+                        "version": 1
+                      }
+                    }
+                  }
+                },
+                "{\"Declaration\":\"example-module\"}": {
+                  "kind": "value",
+                  "value": {
+                    "state": {
+                      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                      "state": "present"
+                    },
+                    "value": {
+                      "kind": "value",
+                      "value": {
+                        "op": "config.declare",
+                        "project_dirs": [],
+                        "schema": {
+                          "$schema": "https://json-schema.org/draft/2020-12/schema",
+                          "properties": {
+                            "limit": {
+                              "default": 1,
+                              "description": "Limit",
+                              "type": "integer"
+                            },
+                            "second_limit": {
+                              "default": 1,
+                              "description": "Second limit",
+                              "type": "integer"
+                            }
+                          },
+                          "type": "object",
+                          "unevaluatedProperties": false,
+                          "x-ck-apply": "live",
+                          "x-ck-layers": [
+                            "user"
+                          ]
+                        },
+                        "user_file": "/home/example/cortexkit/example-module.jsonc"
+                      }
+                    }
+                  }
+                },
+                "{\"Entry\":\"example-module\"}": {
+                  "kind": "value",
+                  "value": {
+                    "state": {
+                      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                      "state": "present"
+                    },
+                    "value": {
+                      "kind": "value",
+                      "value": {
+                        "program": "/home/example/program",
+                        "registration_channel": true
+                      }
+                    }
+                  }
+                },
+                "{\"Layer\":{\"module\":\"example-module\",\"path\":\"/home/example/cortexkit/example-module.jsonc\"}}": {
+                  "kind": "value",
+                  "value": {
+                    "state": {
+                      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                      "state": "present"
+                    },
+                    "value": {
+                      "kind": "value",
+                      "value": {
+                        "limit": 4,
+                        "second_limit": 9
+                      }
+                    }
+                  }
+                },
+                "{\"Program\":{\"module\":\"example-module\",\"path\":\"/home/example/program\"}}": {
+                  "kind": "value",
+                  "value": {
+                    "state": {
+                      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                      "state": "present"
+                    },
+                    "value": {
+                      "kind": "value",
+                      "value": {
+                        "file": {
+                          "device": "1",
+                          "inode": "1",
+                          "platform": "unix"
+                        },
+                        "length": 15,
+                        "path": "/home/example/program",
+                        "raw": "sha256:868d6bd28d3a6fa8e5ab189904db15df65f49ea4369735a771678aad32ab23b4"
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "fields": [
+              {
+                "apply": "live",
+                "module_id": "example-module",
+                "new": {
+                  "kind": "value",
+                  "value": 4
+                },
+                "new_source": "user",
+                "old": {
+                  "kind": "value",
+                  "value": 1
+                },
+                "old_source": "user",
+                "path": "/limit",
+                "project_id": null,
+                "reasons": []
+              },
+              {
+                "apply": "live",
+                "module_id": "example-module",
+                "new": {
+                  "kind": "value",
+                  "value": 9
+                },
+                "new_source": "user",
+                "old": {
+                  "kind": "value",
+                  "value": 1
+                },
+                "old_source": "user",
+                "path": "/second_limit",
+                "project_id": null,
+                "reasons": []
+              }
+            ],
+            "launch_manifests": {},
+            "policy_changes": []
+          },
+          "daemon_incarnation": "example-daemon",
+          "input_vector": {
+            "inputs": {
+              "module:\"example-module\"": {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "state": "present"
+              },
+              "settings-files": {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "state": "present"
+              },
+              "subc.jsonc": {
+                "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "state": "present"
+              }
+            }
+          }
+        },
+        "plan_digest": "sha256:99da599f3335f953a57bd1b2d2a44b63690a65bba25a1c99ae3ffc967e793815",
+        "protocol": "consent/v1"
+      },
+      "local_statement": {
+        "base_revision": "1",
+        "computer": "0101010101010101010101010101010101010101010101010101010101010101",
+        "decision": "approved",
+        "elicitation_id": "el_1",
+        "issued_at_ms": "1763100002000",
+        "local_key_fingerprint": "d12fb2a6953f71ca1db2bb3853709e1afa1835b83c0dd113b64eeadeddeb4913",
+        "plan_digest": "sha256:99da599f3335f953a57bd1b2d2a44b63690a65bba25a1c99ae3ffc967e793815",
+        "round": "0",
+        "v": "ck-config-consent-local/v1"
+      },
+      "name": "two_settings_edited",
       "outcome": "approved"
     }
   ],

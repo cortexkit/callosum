@@ -598,6 +598,9 @@ mod tests {
             let request = json!({"method": PUSH_SUBMIT_OPERATION, "params": params});
             assert!(request_value(&request, || 0).is_ok(), "{issuer}");
         }
+        for name in ["", "FCM", "web push", &"x".repeat(33)] {
+            assert!(!is_token_issuer(name), "{name:?}");
+        }
     }
 
     fn invalid() -> Vec<Value> {
@@ -605,8 +608,6 @@ mod tests {
             ("target_x25519_pubkey_hex", json!("AB".repeat(32))),
             ("target_x25519_pubkey_hex", json!("ab")),
             ("environment", json!("Production")),
-            ("environment", json!("")),
-            ("environment", json!("x".repeat(33))),
             ("sealed_payload_base64", json!("")),
             ("sealed_payload_base64", json!("AgICAgICAgICAg=")),
             ("sealed_payload_base64", json!("AgICAgICAgIC-_")),

@@ -3270,9 +3270,9 @@ fn validate_push_device_reply(body: &[u8]) -> Result<(), String> {
                                 .and_then(Value::as_str)
                                 .is_some_and(push_submit::is_token_issuer)
                                 || route
-                                .get("platform_token")
-                                .and_then(Value::as_str)
-                                .is_none_or(str::is_empty)
+                                    .get("platform_token")
+                                    .and_then(Value::as_str)
+                                    .is_none_or(str::is_empty)
                         })
                 })
             {
