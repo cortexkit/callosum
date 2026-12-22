@@ -226,6 +226,14 @@ impl LocalCatalog {
         })
     }
 
+    /// Whether the daemon lists the module as starting or restarting. A module
+    /// the daemon doesn't supervise has no pin either, but it is running.
+    pub(crate) fn is_restarting(&self, module: &str) -> bool {
+        self.drain_offers
+            .as_ref()
+            .is_some_and(|offers| offers.modules.contains(module))
+    }
+
     #[cfg(test)]
     pub(crate) fn with_test_registrations(mut self) -> Self {
         let declarations = Arc::make_mut(&mut self.phone_declarations);

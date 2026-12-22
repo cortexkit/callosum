@@ -16,6 +16,21 @@ fn restarting(mut catalog: LocalCatalog, module: &str) -> LocalCatalog {
         .unwrap();
     entry.incarnation = None;
     entry.spawn = None;
+    catalog.drain_offers = Some(crate::subc::CatalogDrainOffers {
+        sharing: Default::default(),
+        phone_declarations: Default::default(),
+        modules: Arc::new([module.to_owned()].into()),
+    });
+    catalog
+}
+
+/// A module that registered by itself: running, but without a process the
+/// daemon knows.
+fn unsupervised(mut catalog: LocalCatalog, module: &str) -> LocalCatalog {
+    Arc::make_mut(&mut catalog.phone_declarations)
+        .get_mut(module)
+        .unwrap()
+        .spawn = None;
     catalog
 }
 
@@ -147,6 +162,44 @@ async fn a_declared_read_of_a_known_change_is_refused_while_its_module_restarts(
     let refusal = test.reply("the stale declaration's refusal").await;
     assert_eq!(error_code(&refusal), FED_MUTABILITY_STALE);
     assert_eq!(test.dispatch.calls.load(Ordering::SeqCst), 0);
+    test.finish();
+}
+
+/// The daemon doesn't supervise the module, so it never gets a process to pin
+/// to. Waiting for one would hold every read until its deadline.
+#[tokio::test]
+async fn a_read_of_an_unsupervised_module_goes_out_through_the_ledger() {
+    let mut test = Restarting::new("unsupervised-read", 4);
+    test.publish(unsupervised(two_modules(2), "stub"));
+    test.call(stub_read(1)).await;
+    let answer = test.reply("the read's answer").await;
+    assert_eq!(answer.kind, "response");
+    assert!(matches!(
+        test.store.ledger_lookup("fp", &effect(1)).unwrap(),
+        LedgerAnswer::Recorded { .. }
+    ));
+
+    test.publish(unsupervised(
+        tool_catalog(3, WireExecutionMode::Mutating),
+        "stub",
+    ));
+    test.call(stub_read(2)).await;
+    let refusal = test.reply("the stale declaration's refusal").await;
+    assert_eq!(error_code(&refusal), FED_MUTABILITY_STALE);
+    assert_eq!(test.dispatch.calls.load(Ordering::SeqCst), 1);
+    test.finish();
+}
+
+/// A waiting read has no ledger row, so it can't take the unpinned way.
+#[tokio::test]
+async fn a_waiting_read_is_refused_when_its_module_comes_back_unsupervised() {
+    let mut test = Restarting::new("restart-unsupervised", 1);
+    test.call(stub_read(1)).await;
+    test.publish(unsupervised(two_modules(2), "stub"));
+    let refusal = test.reply("the waiting read's refusal").await;
+    assert_eq!(error_code(&refusal), FED_TARGET_UNAVAILABLE);
+    assert_eq!(test.dispatch.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(test.budget.available_permits(), 1);
     test.finish();
 }
 

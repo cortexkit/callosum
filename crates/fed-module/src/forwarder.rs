@@ -584,8 +584,9 @@ pub struct PreparedDispatch {
 #[derive(Clone)]
 pub(crate) enum RelayTarget {
     Pinned(RouteTargetPin),
-    /// Sent once, recorded in the ledger first: the daemon has no pins, or a
-    /// declared change goes to a module that is restarting.
+    /// Sent once, recorded in the ledger first: the daemon has no pins, the
+    /// daemon doesn't supervise the module, or a declared change goes to a
+    /// module that is restarting.
     Unpinned,
     /// A read of a module the daemon lists without a process, because it is
     /// restarting. It waits for one and is never sent unpinned.
@@ -2511,17 +2512,16 @@ impl<D: LocalDispatch> Forwarder<D> {
 
         let declared_pure =
             matches!(call.mutating, Some(false)) || (!self.effects_v1 && call.mutating.is_none());
+        let pins = self.dispatch.supports_target_pins();
         let relay_target = if approval_call || own_declared_operation_call || batch_offer {
             None
         } else {
-            let pins = self.dispatch.supports_target_pins();
+            let catalog = catalog.filter(|_| pins);
+            let restarting = catalog.is_some_and(|catalog| catalog.is_restarting(&call.module));
             Some(
-                match catalog
-                    .filter(|_| pins)
-                    .and_then(|catalog| catalog.target_pin(&call.module))
-                {
+                match catalog.and_then(|catalog| catalog.target_pin(&call.module)) {
                     Some(pin) => RelayTarget::Pinned(pin),
-                    None if pins && declared_pure => RelayTarget::Restarting,
+                    None if restarting && declared_pure => RelayTarget::Restarting,
                     None => RelayTarget::Unpinned,
                 },
             )
@@ -2568,9 +2568,10 @@ impl<D: LocalDispatch> Forwarder<D> {
                 "target module cannot be pinned on this session",
             ));
         }
-        // Only a daemon without pins can leave a declared read unpinned; there
-        // the serving ledger records the call instead.
-        if declared_pure && requires_ledger && !unpinned {
+        // A daemon without pins can't prove that the module this catalog lists
+        // is the one that gets the call, so there the serving ledger records
+        // the call instead of refusing it.
+        if declared_pure && requires_ledger && (pins || !unpinned) {
             return Err(PreAdmissionRefusal::new(
                 &canonical.name,
                 FED_MUTABILITY_STALE,

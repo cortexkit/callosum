@@ -165,8 +165,8 @@ impl<D: LocalDispatch> Forwarder<D> {
         }
     }
 
-    /// Check `call` once the catalog lists its module with a process again, or
-    /// no longer lists it at all. Never returns while the module restarts.
+    /// Check `call` once the catalog no longer lists its module as restarting,
+    /// or no longer lists it at all. Never returns before that.
     async fn checked_after_restart(
         &self,
         peer: &Peer,
@@ -177,13 +177,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             // Marked as seen before the check, so a catalog published during
             // the check wakes the wait below.
             let settled = match catalog.borrow_and_update().as_ref() {
-                Some(Ok(catalog)) => {
-                    catalog.target_pin(&call.module).is_some()
-                        || !catalog
-                            .modules
-                            .iter()
-                            .any(|module| module.module_id == call.module)
-                }
+                Some(Ok(catalog)) => !catalog.is_restarting(&call.module),
                 _ => false,
             };
             if settled {
@@ -193,6 +187,19 @@ impl<D: LocalDispatch> Forwarder<D> {
                         relay_target: Some(RelayTarget::Restarting),
                         ..
                     }) => {}
+                    // An unpinned call needs a ledger row, and this read was
+                    // admitted without one.
+                    Ok(CheckedCall {
+                        relay_target: Some(RelayTarget::Unpinned),
+                        canonical,
+                        ..
+                    }) => {
+                        return Err(PreAdmissionRefusal::new(
+                            &canonical.name,
+                            FED_TARGET_UNAVAILABLE,
+                            TARGET_UNAVAILABLE_MESSAGE,
+                        ))
+                    }
                     checked => return checked,
                 }
             }
