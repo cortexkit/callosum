@@ -52,6 +52,7 @@ use crate::store::FaultPoint;
 mod audit_queue;
 mod canonical;
 mod effect_registry;
+mod restart_wait;
 
 pub(crate) use audit_queue::AuditJob;
 pub use canonical::{canonicalize_call_body, CanonicalCall};
@@ -64,6 +65,7 @@ pub use effect_registry::{EffectRegistry, RingAdmission};
 use effect_registry::{
     LedgeredHold, OtherCopy, Promotion, PureReservationGuard, ReserveError, SessionOwner,
 };
+use restart_wait::{RestartWait, ResumedRead};
 
 const FED_DISPATCH_AMBIGUOUS: &str = "fed_dispatch_ambiguous";
 const FED_MUTABILITY_STALE: &str = "fed_mutability_stale";
@@ -577,14 +579,19 @@ pub struct PreparedDispatch {
 #[derive(Clone)]
 pub(crate) enum RelayTarget {
     Pinned(RouteTargetPin),
+    /// Sent once, recorded in the ledger first: the daemon has no pins, or a
+    /// declared change goes to a module that is restarting.
     Unpinned,
+    /// A read of a module the daemon lists without a process, because it is
+    /// restarting. It waits for one and is never sent unpinned.
+    Restarting,
 }
 
 impl RelayTarget {
     pub(crate) fn pin(&self) -> Option<&RouteTargetPin> {
         match self {
             Self::Pinned(pin) => Some(pin),
-            Self::Unpinned => None,
+            Self::Unpinned | Self::Restarting => None,
         }
     }
 }
@@ -1399,6 +1406,8 @@ struct DispatchTask<D> {
     /// Held until the terminal is queued, so a membership drain cannot
     /// finish before the terminal reaches the session.
     final_start_guard: Option<InboundDispatchGuard>,
+    /// Set for a read of a restarting module, which waits before it is sent.
+    restart_wait: Option<RestartWait<D>>,
 }
 
 /// An inbound `call` as the session layer hands it over.
@@ -1937,12 +1946,7 @@ impl<D: LocalDispatch> Forwarder<D> {
         // Refresh peer authority without adopting a replacement session's
         // generation. The final-start fence rechecks this handoff before pure
         // dispatch or ledger admission; durable admission may still await I/O.
-        if let Some(authority) = &self.authority {
-            call.authority_snapshot = DispatchAuthoritySnapshot {
-                session_generation: call.authority_snapshot.session_generation,
-                ..authority.authority_snapshot()
-            };
-        }
+        self.refresh_authority(&mut call);
         let call_meta = CallMeta::from(&call);
         let decision = timings
             .measure(
@@ -2027,106 +2031,44 @@ impl<D: LocalDispatch> Forwarder<D> {
             && (matches!(call.mutating, Some(true))
                 || matches!(relay_target, Some(RelayTarget::Unpinned)));
 
-        let module_window = self
-            .local_catalog_rx
-            .borrow()
-            .as_ref()
-            .and_then(|catalog| catalog.as_ref().ok())
-            .and_then(|catalog| {
-                catalog
-                    .modules
-                    .iter()
-                    .find(|module| module.module_id == call.module)
-            })
-            .map(|module| {
-                if surface_kind == CallSurfaceKind::Management {
-                    module.management_concurrency
-                } else {
-                    module
-                        .concurrency
-                        .unwrap_or(fed_core::catalog::WireConcurrency::Serial)
-                }
-            })
-            .map_or(1, |concurrency| match concurrency {
-                fed_core::catalog::WireConcurrency::Serial => 1,
-                fed_core::catalog::WireConcurrency::ModuleManaged => 32,
-                fed_core::catalog::WireConcurrency::StatelessParallel => 1024,
-            });
-        let scope_guard = if let Some(authority) = &self.authority {
-            match authority.begin_scope_dispatch() {
-                Some(guard) => Some(Arc::new(guard)),
-                None => {
+        let mut prepared = if matches!(relay_target, Some(RelayTarget::Restarting)) {
+            // Placed once its module is back.
+            PreparedDispatch {
+                relay_target,
+                ..Default::default()
+            }
+        } else {
+            match self
+                .place_call(
+                    peer,
+                    &call,
+                    surface_kind,
+                    &canonical.name,
+                    relay_target,
+                    received_at,
+                    &mut timings,
+                )
+                .await
+            {
+                Ok(prepared) => prepared,
+                // Placement can take seconds, long enough for a copy of this
+                // effect on another session to be admitted or recorded.
+                Err((code, message)) => {
                     return Some(
                         self.refuse_unless_other_copy(
                             peer,
                             &call,
                             &call_meta,
                             &canonical.name,
-                            "fed_busy",
-                            "scope rename is pending",
-                            None,
-                        )
-                        .await,
-                    )
-                }
-            }
-        } else {
-            None
-        };
-        // Calls with no attribution retain peer-level admission and the SDK's route
-        // window. Claim placement must not change the ledger's quota decision.
-        let mut prepared = if call.on_behalf_of.is_none() && call.origin.is_none() {
-            PreparedDispatch::default()
-        } else {
-            let placement = timings
-                .measure(
-                    PeerDispatchStage::ClaimPlacement,
-                    tokio::time::timeout_at(
-                        (received_at + Duration::from_millis(call.deadline_ms))
-                            .min(tokio::time::Instant::now() + CLAIM_PLACEMENT_BUDGET),
-                        self.dispatch.prepare_claim(
-                            &call.module,
-                            surface_kind,
-                            call.on_behalf_of.as_ref(),
-                            call.origin.as_ref(),
-                            peer.max_in_flight.min(64) as usize,
-                            module_window,
-                            relay_target.as_ref().and_then(RelayTarget::pin),
-                        ),
-                    ),
-                )
-                .await
-                .unwrap_or(Err("fed_busy"));
-            match placement {
-                Ok(prepared) => prepared,
-                Err(code) => {
-                    // Every placement refusal tells the peer the call never
-                    // ran. Placement can take seconds, long enough for a copy
-                    // of this effect on another session to be admitted or
-                    // recorded, so the classification made before it is
-                    // read again first.
-                    if let Some(decision) = self.answer_for_other_copy(&call_meta).await {
-                        return self.existing_call_frame(peer, &call, decision).await;
-                    }
-                    return Some(
-                        self.refuse(
-                            peer,
-                            &call,
-                            &canonical.name,
                             code,
-                            "claim placement unavailable",
+                            message,
+                            None,
                         )
                         .await,
                     );
                 }
             }
         };
-        prepared._scope_guard = scope_guard;
-        prepared.relay_target = relay_target;
-        prepared.declaration_fence = call
-            .authority_snapshot
-            .declaration_only_fence(peer, &call.module, surface_kind, &canonical.name)
-            .cloned();
 
         #[cfg(test)]
         if let Some(authority) = &self.authority {
@@ -2551,11 +2493,16 @@ impl<D: LocalDispatch> Forwarder<D> {
         let relay_target = if approval_call || own_declared_operation_call || batch_offer {
             None
         } else {
+            let pins = self.dispatch.supports_target_pins();
             Some(
-                catalog
-                    .filter(|_| self.dispatch.supports_target_pins())
+                match catalog
+                    .filter(|_| pins)
                     .and_then(|catalog| catalog.target_pin(&call.module))
-                    .map_or(RelayTarget::Unpinned, RelayTarget::Pinned),
+                {
+                    Some(pin) => RelayTarget::Pinned(pin),
+                    None if pins && declared_pure => RelayTarget::Restarting,
+                    None => RelayTarget::Unpinned,
+                },
             )
         };
         // When the target can be pinned, keep the caller's mutation declaration
@@ -2600,6 +2547,8 @@ impl<D: LocalDispatch> Forwarder<D> {
                 "target module cannot be pinned on this session",
             ));
         }
+        // Only a daemon without pins can leave a declared read unpinned; there
+        // the serving ledger records the call instead.
         if declared_pure && requires_ledger && !unpinned {
             return Err(PreAdmissionRefusal::new(
                 &canonical.name,
@@ -3262,7 +3211,8 @@ impl<D: LocalDispatch> Forwarder<D> {
         }
 
         prepared.timings = Some(timings);
-        let task = self.dispatch_task(
+        let waits = matches!(prepared.relay_target, Some(RelayTarget::Restarting));
+        let mut task = self.dispatch_task(
             &call,
             surface_kind,
             canonical,
@@ -3271,6 +3221,14 @@ impl<D: LocalDispatch> Forwarder<D> {
             final_start_guard,
             prepared,
         );
+        if waits {
+            // The read uses no scope until it is placed, so it must not hold
+            // up a scope rename for the length of a restart.
+            if let Some(guard) = task.final_start_guard.as_mut() {
+                guard.release_scope();
+            }
+            task.restart_wait = Some(RestartWait::new(self, peer, call, received_at));
+        }
         tokio::spawn(Self::run_pure(task, permit, reservation));
         None
     }
@@ -3313,6 +3271,7 @@ impl<D: LocalDispatch> Forwarder<D> {
             started: received_at,
             peer_max_body_bytes: self.peer_max_body_bytes,
             final_start_guard,
+            restart_wait: None,
         }
     }
 
@@ -3345,33 +3304,63 @@ impl<D: LocalDispatch> Forwarder<D> {
             started,
             peer_max_body_bytes,
             final_start_guard,
+            restart_wait,
             ..
         } = task;
         let mut execution_permit = Some(execution_permit);
         // Isolate dispatch so a panic becomes an unknown outcome rather
         // than killing the task that audits and replies to the peer.
         let dispatch_body = body;
-        let mut dispatch_task = tokio::spawn({
+        let mut dispatch_task: tokio::task::JoinHandle<
+            Result<DispatchOutcome, Box<OutboundCallFrame>>,
+        > = tokio::spawn({
             let dispatch = Arc::clone(&dispatch);
             let effect = effect.clone();
             let module = module.clone();
             let call_name = call_name.clone();
             async move {
-                dispatch
+                let (body, prepared, _guard) = match restart_wait {
+                    None => (dispatch_body, prepared, None),
+                    Some(wait) => {
+                        drop(dispatch_body);
+                        let timings = prepared
+                            .timings
+                            .unwrap_or_else(|| PeerDispatchTimings::from_started(started));
+                        let ResumedRead {
+                            canonical,
+                            prepared,
+                            _guard,
+                        } = wait.resume(timings).await?;
+                        (canonical.bytes, prepared, _guard)
+                    }
+                };
+                Ok(dispatch
                     .call_prepared(
                         &effect,
                         &module,
                         &call_name,
                         surface_kind,
-                        dispatch_body,
+                        body,
                         payload_len.is_some(),
                         prepared,
                     )
-                    .await
+                    .await)
             }
         });
         let outcome = tokio::select! {
-            outcome = &mut dispatch_task => TerminalChoice::Dispatched(joined_dispatch_outcome(outcome)),
+            joined = &mut dispatch_task => match joined {
+                Ok(Ok(outcome)) => TerminalChoice::Dispatched(outcome),
+                Ok(Err(refusal)) => {
+                    // Refused after waiting out a restart, before anything was
+                    // sent: the same answer and audit row as at admission.
+                    reservation.release();
+                    drop(execution_permit.take());
+                    let refusal = refusal.with_wire_handoff(final_start_guard);
+                    let _ = audit_queue.send(AuditJob::Terminal(refusal)).await;
+                    return;
+                }
+                Err(error) => TerminalChoice::Dispatched(joined_dispatch_outcome(Err(error))),
+            },
             () = tokio::time::sleep(deadline) => TerminalChoice::Deadline,
             () = cancel.cancelled() => TerminalChoice::Cancelled,
             () = shutdown.cancelled() => TerminalChoice::Shutdown,
@@ -4839,6 +4828,10 @@ mod tests {
 
     mod route_drain {
         include!("forwarder_route_drain_tests.rs");
+    }
+
+    mod restart_wait_tests {
+        include!("forwarder_restart_wait_tests.rs");
     }
 
     mod local_management_policy {

@@ -3938,15 +3938,23 @@ impl InboundAdmissionPermit {
     }
 }
 
-impl Drop for InboundDispatchGuard {
-    fn drop(&mut self) {
+impl InboundDispatchGuard {
+    /// Stop holding up a scope rename. The guard still counts as an inbound
+    /// dispatch, so a membership drain keeps waiting for the call's answer.
+    pub(crate) fn release_scope(&mut self) {
+        if std::mem::take(&mut self.scope) {
+            self.release(false, true);
+        }
+    }
+
+    fn release(&self, inbound: bool, scope: bool) {
         let Some(authority) = self.authority.upgrade() else {
             return;
         };
         let (mut state, poisoned) = authority.lock_for_drop();
-        let mut valid =
-            PeerAdmission::checked_obligation_change(&mut state.inbound_dispatches, false);
-        if self.scope {
+        let mut valid = !inbound
+            || PeerAdmission::checked_obligation_change(&mut state.inbound_dispatches, false);
+        if scope {
             valid &= PeerAdmission::checked_obligation_change(&mut state.scope_dispatches, false);
         }
         if !valid {
@@ -3961,6 +3969,12 @@ impl Drop for InboundDispatchGuard {
         if !valid {
             authority.catalog_authority_changed.notify_waiters();
         }
+    }
+}
+
+impl Drop for InboundDispatchGuard {
+    fn drop(&mut self) {
+        self.release(true, self.scope);
     }
 }
 

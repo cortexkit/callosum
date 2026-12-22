@@ -61,6 +61,7 @@ pub(crate) enum PeerDispatchStage {
     RelayAudit,
     RelayReply,
     PreForwarder,
+    ModuleRestart,
 }
 
 /// Keep route preparation separate from the SDK wait, which includes a lazy
@@ -68,7 +69,7 @@ pub(crate) enum PeerDispatchStage {
 #[derive(Clone)]
 pub(crate) struct PeerDispatchTimings {
     started: tokio::time::Instant,
-    elapsed: [Duration; 15],
+    elapsed: [Duration; 16],
 }
 
 impl PeerDispatchTimings {
@@ -79,7 +80,7 @@ impl PeerDispatchTimings {
     pub(crate) fn from_started(started: tokio::time::Instant) -> Self {
         let mut timings = Self {
             started,
-            elapsed: [Duration::ZERO; 15],
+            elapsed: [Duration::ZERO; 16],
         };
         // Receipt precedes the session's confirmation/watermark work. Preserve
         // that gap as well as the awaits measured by the forwarder itself.
@@ -130,10 +131,10 @@ impl PeerDispatchTimings {
             CallSurfaceKind::Tool => "tool",
             CallSurfaceKind::Management => "management",
         };
-        let [scope, rebind, window, bind_route, rebind2, call, lookup, claim_placement, admission, permit, final_start, relay_route_lock, relay_audit, relay_reply, pre_forwarder] =
+        let [scope, rebind, window, bind_route, rebind2, call, lookup, claim_placement, admission, permit, final_start, relay_route_lock, relay_audit, relay_reply, pre_forwarder, module_restart] =
             self.elapsed.map(|d| d.as_millis());
         tracing::info!(target: "subc",
-            "slow peer {operation} module={module} op={op} surface={surface} peer={peer} total_ms={} pre_forwarder_ms={pre_forwarder} lookup_ms={lookup} claim_placement_ms={claim_placement} admission_ms={admission} permit_ms={permit} final_start_ms={final_start} relay_route_lock_ms={relay_route_lock} relay_audit_ms={relay_audit} relay_reply_ms={relay_reply} scope_ms={scope} rebind_ms={rebind} window_ms={window} bind_route_ms={bind_route} rebind2_ms={rebind2} call_ms={call}",
+            "slow peer {operation} module={module} op={op} surface={surface} peer={peer} total_ms={} pre_forwarder_ms={pre_forwarder} lookup_ms={lookup} claim_placement_ms={claim_placement} admission_ms={admission} permit_ms={permit} final_start_ms={final_start} module_restart_ms={module_restart} relay_route_lock_ms={relay_route_lock} relay_audit_ms={relay_audit} relay_reply_ms={relay_reply} scope_ms={scope} rebind_ms={rebind} window_ms={window} bind_route_ms={bind_route} rebind2_ms={rebind2} call_ms={call}",
             total.as_millis()
         );
     }
