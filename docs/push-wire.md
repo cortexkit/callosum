@@ -1572,8 +1572,9 @@ whose `expose_profile` names it.
 ### Named sharing switches: `callosum.sharing_set` and `peer-sharing/v1`
 
 Pairing or re-pairing a computer turns on the automatic shares `claustrum/vault`,
-`ckbus/hub`, `entorhinal/hub-move` and `prefrontal/alfonso-coordination` in the
-same store transaction as its verified roster grant. Pairing already carries the
+`ckbus/hub`, `entorhinal/hub-move`, `prefrontal/alfonso-coordination` and
+`astrocyte/spending-figures` in the same store transaction as its verified
+roster grant. Pairing already carries the
 operator's approval, so these defaults need no separate confirmation. Phone,
 simulator, desktop-app and unknown-class pairing do not enable them, nor does a
 later class edit. No other sharing switch is enabled by pairing. The operator,
