@@ -877,17 +877,20 @@ nothing sealed, use
 seven days. The app shows `A security action is waiting for review` and reads the
 signed notice from the service.
 
-**The app draws every alert itself.** It opens `cks` with the same code and keys as
-every sealed message, and then:
+**The app draws every alert itself.** `kind` and `id` stand outside the seal, so
+only what it can open may change a notification that is already there. It opens
+`cks` with the same code and keys as every sealed message, and compares the
+sealed notification ID with `id`:
 
-| What it finds | What it shows |
+| What it finds | What it does |
 | --- | --- |
-| an alert it can open | its real title and text |
-| an alert it can't open | title `Alfonso` and the fixed text of the kind (§4.3a), word for word |
-| an unknown `kind` | title `Alfonso` and the text of `notice` |
-| a replay of a message it has already handled | nothing |
+| an alert that opens, with the same ID | shows its real title and text |
+| an alert that doesn't open, or with another ID | shows the title `Alfonso` and the fixed text of the kind (§4.3a), word for word; if a notification with this `id` is already there, leaves it as it is |
+| the same with an unknown `kind` | uses the fixed text of `notice` |
+| a replay of a message that it has already handled | nothing |
 | an alert older than, or as old as, the newest event it knows for this item | nothing |
-| `retraction` or `resolved` | nothing; it removes the notification with this `id` |
+| `retraction` or `resolved` that opens, with the same ID | removes the notification with this `id`, and remembers the event time |
+| `retraction` or `resolved` that doesn't open, or with another ID | nothing |
 
 Google doesn't keep the order of messages, so an alert can arrive after its own
 withdrawal. The event time inside the sealed blob decides, compared for each item
@@ -896,7 +899,7 @@ withdrawal come from different clocks: once ended, it stays ended until
 `expires_at_ms`. The app may forget an event time after 30 days.
 
 The samples in [`test-vectors/push-fcm-v1/`](../test-vectors/push-fcm-v1/README.md)
-pin the routes, the messages and the answers.
+pin the routes, the messages, the answers and what the app does.
 
 ### 4.4 Alerting is required through kind
 

@@ -1,0 +1,692 @@
+{
+  "keys": {
+    "phone_private_key_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+    "phone_public_key_hex": "0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20",
+    "sender_public_key_hex": "7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13",
+    "sender_key_id_hex": "d19bf3f082782c87"
+  },
+  "cases": [
+    {
+      "name": "alert",
+      "now_ms": "1700000010000",
+      "messages": [
+        {
+          "data": {
+            "v": "1",
+            "kind": "delivery",
+            "level": "active",
+            "id": "el_1736.a033b79e34025474",
+            "cks": "AtGb8/CCeCyHi8IEwf73KT2GWeCPnIlxVcdDSpA2xdRzxIlKPTdWOG9YjiVE1bIFfiKQDrNyUbwSFzDj5/Kx6mQ5/JafhU5piGKFjuEenqzw0Natva++IhM8Z2WAQf+zXg1K5K8gC6jsncmDD6dyAwqq6degS5aYUsbw5YXm6b+tmcRtko/RYZpVtV20Wd9T54t3JvgQJ73o8kxkBR+ce/QMyOoRN8TkM8aZytPIRH2z/S1CT7vh7XsoRjkvwmGjTX1bizsVQLLZWKHcsAKeDLrhh7JCNePV19y0B7ZTjNE+LgyR6Zr4xfS443ijlGVvwkvbzwm0CkL2CXtAxvUuyRGMWgsaEJYm7iFW38Tqjbs="
+          },
+          "opens": true,
+          "plaintext": {
+            "elicitationId": "el_1736",
+            "eventAtMs": 1700000000000,
+            "kind": "elicitation",
+            "machineId": "machine-from-hello",
+            "notificationId": "el_1736.a033b79e34025474",
+            "cardKind": "config_plan",
+            "subject": "Grace in project CortexKit"
+          },
+          "result": "show_sealed",
+          "on_screen": {
+            "el_1736.a033b79e34025474": "sealed"
+          }
+        }
+      ]
+    },
+    {
+      "name": "alert_that_does_not_open",
+      "now_ms": "1700000010000",
+      "messages": [
+        {
+          "data": {
+            "v": "1",
+            "kind": "delivery",
+            "level": "active",
+            "id": "el_1736.a033b79e34025474",
+            "cks": "AtGb8/CCeCyHogOQ6JgCeTrZsXOhRNe/+W0swS4MRnJJyBR6/gkmuwwic1oRVxZgu5fimBm9Q1tDMF4VAtxsVGszllxromk2QQCY6qfBk54TwgJY/C9ZtmzfQTM3pYzpLutlFPDxAsfiIlDAivfzVAXMCZY6120IfpZfS2ve8i3a+VsjfS2biKW6C963J2YOnAewxG1HdY92lpfltA3Oer/EbzeDAnq+0pW6sV6rxzxUUyDjYkUvfHpaoFYreljxCNyjh/SkhHXHxcjgG5o4qF8ePUmQF3MSX9vpGJoK9WG5YkeKFJLHZX4V0spJQEaRmte4T97GN14pn+Rzj2rWsCntV+znH+93K6yNZrGUIyw="
+          },
+          "opens": false,
+          "result": "show_fixed",
+          "on_screen": {
+            "el_1736.a033b79e34025474": "A decision needs you"
+          }
+        }
+      ]
+    },
+    {
+      "name": "alert_from_an_unknown_sender",
+      "now_ms": "1700000010000",
+      "messages": [
+        {
+          "data": {
+            "v": "1",
+            "kind": "delivery",
+            "level": "active",
+            "id": "el_1736.a033b79e34025474",
+            "cks": "Ahm9GV+Pqey5OHnV3icCiv6Dv+SDQU8rdhi/NkEGfFkURym7w74OoH/QvDOtPXwBP7moxJa/GaysDUwqcgeJ0LkihcMyxCFQeP4w35y3P2KIp+8SOf15Iy/5QIQlJGzARXEfJCgCYk1rcXr3bnkxNd+onKE8WGkY5DuoUvTGxXM4zLqAyWTfTPqLT4a0vPeKVIyKWMym9jRVZVXqgVWoHplM1/VVUXt0Myc7qT3AB4en7RC0MiIKO3yLKzOpc4Sp9wGucNhexfEGjz2CUzVvzNeAKWJRX76Tch/oxpwccGbTayZw9DLIa4rwcVPyzl1UYy7Yq1JORQW7Y/Tp6T9Qq/RFfADx6cMHWds+8XIJ75I="
+          },
+          "opens": false,
+          "result": "show_fixed",
+          "on_screen": {
+            "el_1736.a033b79e34025474": "A decision needs you"
+          }
+        }
+      ]
+    },
+    {
+      "name": "alert_whose_sealed_id_differs",
+      "now_ms": "1700000010000",
+      "messages": [
+        {
+          "data": {
+            "v": "1",
+            "kind": "delivery",
+            "level": "active",
+            "id": "el_1737.a033b79e34025474",
+            "cks": "AtGb8/CCeCyHslzhGBkVBiL7kXUuXFHlGzuQo7yQ0Kinq+wCc6oj+HYSYjRkDP4RWzim2LMk1DZuqSmCFM72tl4RBweEeAVbi+EagswQCkf1nCV8NbGEt47nn4LR4riCMHjMee+JLGQKZDWis/uMr7pGWP1LOrI9JAN0dM3cM72qCp7wIt1uGCspts3P3vEcsUHIFUI0Tvl5pgWpxEkGYxxWuVFqqlGUakcOS7Y58JKyc4UPOWFDT+nfh02JW1PVIO2Dy8Ih96znGD5RPtiJMtubAo0CJIhHCSmcfBIIncUMyQ2wzuau/etk6dHOyZ57jGcvZofrqgbjL+Kvama2b1M3DbgFswpLvUPsQuWhItc="
+          },
+          "opens": true,
+          "plaintext": {
+            "elicitationId": "el_1736",
+            "eventAtMs": 1700000000000,
+            "kind": "elicitation",
+            "machineId": "machine-from-hello",
+            "notificationId": "el_1736.a033b79e34025474",
+            "cardKind": "config_plan",
+            "subject": "Grace in project CortexKit"
+          },
+          "result": "show_fixed",
+          "on_screen": {
+            "el_1737.a033b79e34025474": "A decision needs you"
+          }
+        }
+      ]
+    },
+    {
+      "name": "broken_alert_leaves_the_good_one",
+      "now_ms": "1700000010000",
+      "messages": [
+        {
+          "data": {
+            "v": "1",
+            "kind": "delivery",
+            "level": "active",
+            "id": "el_1736.a033b79e34025474",
+            "cks": "AtGb8/CCeCyHdD0PNLM/f5q2gfT5cTx4goSlCE3l4vBdi0Zcze+u3gcafENvMJAnwEoL049EQDreRjpMJtsx3JOUXrnmEV8bTvkaLGHilsPSIehw4M7q2q42K7GD4gjTYFsYUAcRxg63p48cfR1ocx+0+GJGryByAUQUHWP+XEmNwBRuxDmPBLRn5gp51TYqs1PFRskkTUXszdbU34fVucp++YKNz8Iy0anZEO3ZrOQi5TKfmybGmOOXLu8SvPXdF+ZeFWW1SbfYB7KLep3AFkEVqx1lQL0b6D+KDZW3Jaccu/BZdVuMQCtZLe2ZTYR8/TVvnfdXBP01y2rjGb1Rd1QF/IH6S1eU7r9KTdqjl84="
+          },
+          "opens": true,
+          "plaintext": {
+            "elicitationId": "el_1736",
+            "eventAtMs": 1700000000000,
+            "kind": "elicitation",
+            "machineId": "machine-from-hello",
+            "notificationId": "el_1736.a033b79e34025474",
+            "cardKind": "config_plan",
+            "subject": "Grace in project CortexKit"
+          },
+          "result": "show_sealed",
+          "on_screen": {
+            "el_1736.a033b79e34025474": "sealed"
+          }
+        },
+        {
+          "data": {
+            "v": "1",
+            "kind": "delivery",
+            "level": "active",
+            "id": "el_1736.a033b79e34025474",
+            "cks": "AtGb8/CCeCyHlbD7Doqk+TjExkx/trKUy6RdKqVne6bEXsrMtkAM6TvUgEuRZ+FjqBU48iLDw3dns2qVruK0ogN4x07fQ4OunMLI6vUqwK57jbm2rAuNIF4LyyZEk7kXOLDPpUnxJMymyy1kVebdfXAqV8ve6Qf+9UlCWKi81I/Vj1q8ZSNcdktKcY64OEb8xJK4PJmez4wXim500amm0yB8Bk2MpbdxrpcxQTrEvTfL/paB4DQZ5Kiy3fDFjw8pF3CxsQ/qHmIXZveXRKodauYYeX3Q1a0kyNl4CfDs9CTUenOp1WJDhLpDbSJYu3E2/LY52C+jfhaUDPtN2/nGs6+GpOexxqL2G8MQ4vifR+s="
+          },
+          "opens": false,
+          "result": "nothing",
+          "on_screen": {
+            "el_1736.a033b79e34025474": "sealed"
+          }
+        }
+      ]
+    },
+    {
+      "name": "good_alert_replaces_the_fixed_text",
+      "now_ms": "1700000010000",
+      "messages": [
+        {
+          "data": {
+            "v": "1",
+            "kind": "delivery",
+            "level": "active",
+            "id": "el_1736.a033b79e34025474",
+            "cks": "AtGb8/CCeCyHHKm/5vpr7ds9Mv1E8Qnyg8vRlVcQ1kG53P/1N2AqYQAJhxWJjK5l7pUfnMjHkfbg5jdcpVLb8MKWQ/Q8/kjRDZPhJXKeJLmdmw9JDlVmVsJZhQm+8S5xuA48vfLTAQTmRMoqIfEQLyuEESWmIlvy/NDdj4xg2kiC16Egcf/o/3Qe0mbWDLWP2nCRDEm6cDJLrM2lsH/KGoVVOnNEouo2mtETKtNMbyqQ9QxtgDNcAtJvJ9gnChWjFw2KTe1waV+l1d8qGfRxDdXFjHo4I4PvPicl5UbDCINDatFFX1B6VJB+45gTq7rcAyQ59I+HGWWTnKVCD7u5+GFeD7fZdbElF57DBw5D0qk="
+          },
+          "opens": false,
+          "result": "show_fixed",
+          "on_screen": {
+            "el_1736.a033b79e34025474": "A decision needs you"
+          }
+        },
+        {
+          "data": {
+            "v": "1",
+            "kind": "delivery",
+            "level": "active",
+            "id": "el_1736.a033b79e34025474",
+            "cks": "AtGb8/CCeCyHbK97zNQ8HL/Lvg8yCoy5E/d9ZH/Q6ctC7QO/StUl1ivWrIjeAYJcWkUA6W7XE3y4PIsEEgChSS3ktfK8pEqQd9xABpDWX0ql98FVWMO/fo3pGj6VvNJhkGhMdQB5wfcZ4eM7537UyvtMs+iwPnGQrWQlrDL4AUSCTOO/WHWkQbrTk5VidLHvt+uPVbfenKt3zLrLpmppnXPV0R4IUihDSXEwI0l5yfnl8QnPPXJqceWhp8e03nshxaSwwyqe6FYWjbjSCxNru+iYmIkZ5WhkG++S1EpQFc8YUH5xkKMOu0i5O8YWxl+atPyjvl0iHgDOl5nxFkJiUyc4h0Ze0PEEW0vnIVLag7o="
+          },
+          "opens": true,
+          "plaintext": {
+            "elicitationId": "el_1736",
+            "eventAtMs": 1700000000001,
+            "kind": "elicitation",
+            "machineId": "machine-from-hello",
+            "notificationId": "el_1736.a033b79e34025474",
+            "cardKind": "config_plan",
+            "subject": "Grace in project CortexKit"
+          },
+          "result": "show_sealed",
+          "on_screen": {
+            "el_1736.a033b79e34025474": "sealed"
+          }
+        }
+      ]
+    },
+    {
+      "name": "withdrawal",
+      "now_ms": "1700000010000",
+      "messages": [
+        {
+          "data": {
+            "v": "1",
+            "kind": "delivery",
+            "level": "active",
+            "id": "el_1736.a033b79e34025474",
+            "cks": "AtGb8/CCeCyHZc5GTY4wwSQSAxy6VDXvsr/ZnAaWsCpaK66X8V2B2VromaBD449BO1fGZNd7dQLabRSnWyAPymDJflxBFBQjd2Di/A9YUWcckB+lmOBtQZwGDd/ejMZv2kTiyRkWrwINCQwadbV2AWf/onjdALQ/wT0V1mHG4+52hRTjmbX7hmL3uKVpVY18bXa5ovYb711gR1Foln2iXGF1g348LvxkErDE6fiwocH9FpQoDi0D1B9jP9idk8A+A2uKPh5uLvC4BOG06FZyWDP51ZS9B/o+MhQph2Hw/uiul6Rw5KY9g9uGpxELo9xO1dThwgr1X1yACayr2MAvYPx2/tk64te40nFgtepY2aU="
+          },
+          "opens": true,
+          "plaintext": {
+            "elicitationId": "el_1736",
+            "eventAtMs": 1700000000000,
+            "kind": "elicitation",
+            "machineId": "machine-from-hello",
+            "notificationId": "el_1736.a033b79e34025474",
+            "cardKind": "config_plan",
+            "subject": "Grace in project CortexKit"
+          },
+          "result": "show_sealed",
+          "on_screen": {
+            "el_1736.a033b79e34025474": "sealed"
+          }
+        },
+        {
+          "data": {
+            "v": "1",
+            "kind": "retraction",
+            "level": "active",
+            "id": "el_1736.a033b79e34025474",
+            "cks": "AtGb8/CCeCyHuHlw6H4TUzDfogtMzx8d7r57OBCWUEJ/0HKGndixFTaoLeRZ9zaVUt0AgHYZLErUm9ZuyJdGDXhyucR023uYOMdCEiP0Hj9iLuc6boLhT/2oF6zahTc/sET8UaMby9J0LD8v7zQ4EZi4CKXIPGdPcAcUgOKVpz8/BAit6i6ZWu+hRRfgyElD9eNm7k6KwtePvK1aLqlKpiBzG58VvNY1RO7+wRrk/SWbGecsbetGqXDZujcL2Ujnz40ofMTwdVJl2aCNe6wg"
+          },
+          "opens": true,
+          "plaintext": {
+            "elicitationId": "el_1736",
+            "eventAtMs": 1700000000001,
+            "kind": "retraction",
+            "machineId": "machine-from-hello",
+            "notificationId": "el_1736.a033b79e34025474"
+          },
+          "result": "remove",
+          "on_screen": {}
+        }
+      ]
+    },
+    {
+      "name": "withdrawal_that_does_not_open",
+      "now_ms": "1700000010000",
+      "messages": [
+        {
+          "data": {
+            "v": "1",
+            "kind": "delivery",
+            "level": "active",
+            "id": "el_1736.a033b79e34025474",
+            "cks": "AtGb8/CCeCyHPh71Kcy2TCrK5G2PzR9JLEsZLPMaS49K9F9gwOkjPWzyI/PlqonSp22rg+CkYayRR7Is14hvCCM8gX1huhYiv0nZ01Rsr7u6Qp4CXnfDACKoQXFd7U3d6cPtReBTYr0Xy89vZnd1Hz645hSPFOL5heX9zE6AdyTyxcXCq+WTqsmi1Im/lEDdD8WkIY7VqImCr0Xm12ukZVy0LnWHI2bT1K7ZtpI/P1TPs4paH9FqC/FYuk4ypVlSD/z/vwna1luvKx5GziwzsYJNz57NB4d0Fgm3jB4gvaq0ayOOy9k/B0D199QvtA1K668t2KAP5zjiXSSgbWPxLFRpPwb2mHyr/AWMO3R+paU="
+          },
+          "opens": true,
+          "plaintext": {
+            "elicitationId": "el_1736",
+            "eventAtMs": 1700000000000,
+            "kind": "elicitation",
+            "machineId": "machine-from-hello",
+            "notificationId": "el_1736.a033b79e34025474",
+            "cardKind": "config_plan",
+            "subject": "Grace in project CortexKit"
+          },
+          "result": "show_sealed",
+          "on_screen": {
+            "el_1736.a033b79e34025474": "sealed"
+          }
+        },
+        {
+          "data": {
+            "v": "1",
+            "kind": "retraction",
+            "level": "active",
+            "id": "el_1736.a033b79e34025474",
+            "cks": "AtGb8/CCeCyHR1i2bqpQT09rY31JIy1h1j0z6265sdtvf3/Ywk1itTrR7zKCn+QA4EOchkkxnE1KegvhX4HDVpma3eHrQMzAgO0V8dXTJx2NOvW2Lk8Nc/MICQ6xhoxDVosEo356ZcIdXKVE7EeKDti7OZ+2A30mbTkVri6n9YptENhR/0Xr4HUquLrrIHcQz6/p9axZ50XMcKZxf9e+NTagcnGbFR2ilLsrBjJpnOKtBmqxksI7J8MymLx5/i8vLwuRGtSI7skLZTp/bbDW"
+          },
+          "opens": false,
+          "result": "nothing",
+          "on_screen": {
+            "el_1736.a033b79e34025474": "sealed"
+          }
+        }
+      ]
+    },
+    {
+      "name": "withdrawal_whose_sealed_id_differs",
+      "now_ms": "1700000010000",
+      "messages": [
+        {
+          "data": {
+            "v": "1",
+            "kind": "delivery",
+            "level": "active",
+            "id": "el_1736.a033b79e34025474",
+            "cks": "AtGb8/CCeCyHkbleZw4v5xNjwWq5L84rJh0OGHIuSgXfF3yrd4KyxDg7oVe22fzaf1LeN6ATHH3MtAgSozZDiklB+XlMnakaSL/jHi43WAadyUR0hB2wDwQeR+KRQdY3RAcYd2sa4tDf8bA7ooViMaKk6MfkWIhu+kBmPQu2ZwhRJhG9Nbt6k5TQGQx1lwJHdZmvR8Qtejd8CbFjRAMghMpu/kfxlflOZel6dZ2zamD/7pPV7/43H2JXurWYHftSXwoYWFc+XaXUHwKvkYsLXsd0MA5KAhwNDSiyksYy7A7H3KyUlM1jEZNv59FJeqyf7FeJ108R5sUSNlgKxYvVru7+97ZnSiYuagKEDu/gaxg="
+          },
+          "opens": true,
+          "plaintext": {
+            "elicitationId": "el_1736",
+            "eventAtMs": 1700000000000,
+            "kind": "elicitation",
+            "machineId": "machine-from-hello",
+            "notificationId": "el_1736.a033b79e34025474",
+            "cardKind": "config_plan",
+            "subject": "Grace in project CortexKit"
+          },
+          "result": "show_sealed",
+          "on_screen": {
+            "el_1736.a033b79e34025474": "sealed"
+          }
+        },
+        {
+          "data": {
+            "v": "1",
+            "kind": "retraction",
+            "level": "active",
+            "id": "el_1736.a033b79e34025474",
+            "cks": "AtGb8/CCeCyH2B618ACHMjWMkV/jS4kNjh0eJu8F0tvCOuvGxNNLVEJhwTuh8WquH6hSnNGe9ZqjTrxrhf+753SYjQWvw3k58J8dp+XphinlYfYvKf4uvcqUQH3Y5mxn5DebEPiiUR1U4ShOJqrCWl/C1Uc4lD9lJlM3zFEGA5zvJ5qyBMYQwT+s2UVVe6yYwU1MZYmFBLrTgCa2fRWwPFYgnl4emFNoXXvNiQtreFc1gt6IzecthEFc1PNtMbHW4tsJqSYZEsdVe9v7QOP2"
+          },
+          "opens": true,
+          "plaintext": {
+            "elicitationId": "el_1737",
+            "eventAtMs": 1700000000001,
+            "kind": "retraction",
+            "machineId": "machine-from-hello",
+            "notificationId": "el_1737.a033b79e34025474"
+          },
+          "result": "nothing",
+          "on_screen": {
+            "el_1736.a033b79e34025474": "sealed"
+          }
+        }
+      ]
+    },
+    {
+      "name": "alert_after_its_withdrawal",
+      "now_ms": "1700000010000",
+      "messages": [
+        {
+          "data": {
+            "v": "1",
+            "kind": "retraction",
+            "level": "active",
+            "id": "el_1736.a033b79e34025474",
+            "cks": "AtGb8/CCeCyH6QR4OmtK7d+upGtI2ZLOpftFYKyj5L6qrNlUFkP5PWAdj3WRq2EE44KhdDJCJBsdqyW6YZuryaIu3u4xei5dKnAXHrQHA8E4dglWS4swXLjabzRG1eFFSGkQOQ+2McPcU48g60h0bTrhr+2/Eowm37whVo9cuprhJ+QgPmyK+6TEbwsvbz9QIWvL2b2EEMSleg7ngW6T7e6aP+ZEZMXNVTqG8pPkWNM9YNu2zia+nXj5SKRPsunq7ClSs+AX2pq1B5OIt7uB"
+          },
+          "opens": true,
+          "plaintext": {
+            "elicitationId": "el_1736",
+            "eventAtMs": 1700000000001,
+            "kind": "retraction",
+            "machineId": "machine-from-hello",
+            "notificationId": "el_1736.a033b79e34025474"
+          },
+          "result": "nothing",
+          "on_screen": {}
+        },
+        {
+          "data": {
+            "v": "1",
+            "kind": "delivery",
+            "level": "active",
+            "id": "el_1736.a033b79e34025474",
+            "cks": "AtGb8/CCeCyHB6W0eXK/VTbi67VU9hdiykXY++W2Q0fHvDvVyYpxTCubx2jlT0DwooNAIShDSVkKdKEuGd6QbWYrO5FG99Sar+sj8hbK8+Aw220JPMJ27qig/SUiudF8nU8D5+Av0YKpyR6TCbVN6M2ml3Y6QfyBzrltZfbloUZTAEDLtoNFkXPX1IibbeS5raDgXzkCgocC8Gb6Jlj9G1FTKMxy+28VscffwmuOn3f0rSDlSlbdz2VyWmWepdxLLKx0k7VDahyM2dXRI9suGYDkyePlJZxEzQw12/ZaskiSTp4uPKH2Q+Z7lmb/OrBYuhN2/dp9OZiw40r11vT0DCWNdMzh7V4A/rUQbpj+Fn8="
+          },
+          "opens": true,
+          "plaintext": {
+            "elicitationId": "el_1736",
+            "eventAtMs": 1700000000000,
+            "kind": "elicitation",
+            "machineId": "machine-from-hello",
+            "notificationId": "el_1736.a033b79e34025474",
+            "cardKind": "config_plan",
+            "subject": "Grace in project CortexKit"
+          },
+          "result": "nothing",
+          "on_screen": {}
+        }
+      ]
+    },
+    {
+      "name": "asked_again_after_a_withdrawal",
+      "now_ms": "1700000010000",
+      "messages": [
+        {
+          "data": {
+            "v": "1",
+            "kind": "delivery",
+            "level": "active",
+            "id": "el_1736.a033b79e34025474",
+            "cks": "AtGb8/CCeCyHXXoMGBZLC1PoHHsOMEdxbs9vr5jSrE9w578mKscL6xzKqjkPPQAw63FognRHMqwa+2XtvGQbfrTLQMJOdEfY6nqEkWJEl2Tby/oVkwKA/gP2pSKhvm/9OvGZ+uXKjlyNo8bwY3JrFcghbR5sWrRpp5SF79KOIcmTIk985ntavfjfwOP2UFeqnNRZ/yjZmvdl5Ul04oqii2okocNGQhohaNJ7lNOab7O5/TAl+ZNfoazCI43YU45EM8pX1zTapAJasrM9h4z7ObXdKBAmvDGw00Oz+rme7CoT8v1fw4LyKL8FPFHbgHryGI4vLIUxp8ul9A0+A/Mv+khBvQLhsywI4uETQeIJvN8="
+          },
+          "opens": true,
+          "plaintext": {
+            "elicitationId": "el_1736",
+            "eventAtMs": 1700000000000,
+            "kind": "elicitation",
+            "machineId": "machine-from-hello",
+            "notificationId": "el_1736.a033b79e34025474",
+            "cardKind": "config_plan",
+            "subject": "Grace in project CortexKit"
+          },
+          "result": "show_sealed",
+          "on_screen": {
+            "el_1736.a033b79e34025474": "sealed"
+          }
+        },
+        {
+          "data": {
+            "v": "1",
+            "kind": "retraction",
+            "level": "active",
+            "id": "el_1736.a033b79e34025474",
+            "cks": "AtGb8/CCeCyH4MHvsgsN+0u+gZHUo4clQnIVM8bKzLUCM+XHzevD70M9lrJvrZMkqs+PLV71C4ABeEVptI8TCQd60AGwBaek+LAovtE/hKI/Q4yX4ll1/8JajS2u/6BLTTmPIRTMXB1Lsu3zHPHhESgOa86im7uw8IlAcoXN8KAgaKwdNCGY+F469Y+op2UO2rgxw7QVjuNWjXhe1bi1WUjD9Kjs5qdl/LGfDaYH/59RNxGrlD3JVHimOdT6Y5p8URvG+C681cnChsZQgyMo"
+          },
+          "opens": true,
+          "plaintext": {
+            "elicitationId": "el_1736",
+            "eventAtMs": 1700000000001,
+            "kind": "retraction",
+            "machineId": "machine-from-hello",
+            "notificationId": "el_1736.a033b79e34025474"
+          },
+          "result": "remove",
+          "on_screen": {}
+        },
+        {
+          "data": {
+            "v": "1",
+            "kind": "delivery",
+            "level": "active",
+            "id": "el_1736.a033b79e34025474",
+            "cks": "AtGb8/CCeCyHIaM3cVWX+i/saZUs6OCz+VKNAaDm0zu4rLKy1xvisnZAFNYj/MRjgtwSwZT+/Ort9gnWip8FQcQq/zbHsC8pKdnsUpa3URth/sM/sA/kkwLQjNJn4yJv1c++F8cNKTHTrUQL3xwJ/NpYL/O+OUCFJVTzjOet1C23/WO8BPEyARe7p8AVbABcEcg8FsaKC2mf8ZOaQ6fO3eL9/cwJHhpoq00yCv307ClknR2isj+Qnbop7+sKOj2woOzAfvcpOwXLdeWFMjD7SitiZ73HeXCetcKb2NPD79LfRO9nUjtCNZlrE6mGw6QYkDvKV+J12wFt868q5E1gIN4Ergz0DGo/rXT20sugz8g="
+          },
+          "opens": true,
+          "plaintext": {
+            "elicitationId": "el_1736",
+            "eventAtMs": 1700000000002,
+            "kind": "elicitation",
+            "machineId": "machine-from-hello",
+            "notificationId": "el_1736.a033b79e34025474",
+            "cardKind": "config_plan",
+            "subject": "Grace in project CortexKit"
+          },
+          "result": "show_sealed",
+          "on_screen": {
+            "el_1736.a033b79e34025474": "sealed"
+          }
+        }
+      ]
+    },
+    {
+      "name": "same_card_id_on_two_computers",
+      "now_ms": "1700000010000",
+      "messages": [
+        {
+          "data": {
+            "v": "1",
+            "kind": "delivery",
+            "level": "active",
+            "id": "el_1736.a033b79e34025474",
+            "cks": "AtGb8/CCeCyHa9iieRE+7sjXPvHfyAPOdZY5qd65SuZZiHrl/tV9nnJjFpkyqepZhouH3ZxhWorhY6TnAuAMIvfB6Zx3uhhPkCEpziooXEI+esD041Mn/QbSI8rEhwj87PeYpV2DaBCTb3KpAbmBT5VRhx4oMRv3wfmxFvLxh9eQE8sK7WWWxmqGEBbpJukKMGlubHINGpXSlvzEfmee+6NLVZZLixYlycjpBMxAHtASP4/+wsc74W93r7gMuM97MnGwN/1BqDk4IgPr3khtRDILwfjJns/AAetWfoY3cTMCsrsT9KS4U2WarR9xec4pOwewEo/X0crUFAP01wFlhsyQOOIOeKdoY5SCqMnfaXI="
+          },
+          "opens": true,
+          "plaintext": {
+            "elicitationId": "el_1736",
+            "eventAtMs": 1700000000000,
+            "kind": "elicitation",
+            "machineId": "machine-from-hello",
+            "notificationId": "el_1736.a033b79e34025474",
+            "cardKind": "config_plan",
+            "subject": "Grace in project CortexKit"
+          },
+          "result": "show_sealed",
+          "on_screen": {
+            "el_1736.a033b79e34025474": "sealed"
+          }
+        },
+        {
+          "data": {
+            "v": "1",
+            "kind": "delivery",
+            "level": "active",
+            "id": "el_1736.807ae35e0ef0b99a",
+            "cks": "AtGb8/CCeCyHl+brQWyS2JK6WS97UGEWiXlEWz6GjEDsIyYSIJa5az6+6Ft9aC2nZXyJGq2Wsn20VAJa/pB1zeVa5AAmY7i4ROnTWvRlUehaogPXLatCf66YfvlNrWsREvq+PlNkbh1/0FdvXu9O6N+fQtGUpuKrWPxdKKYQwk7GBhHkFbUPp+j3nLCh1P+ElYtUuCHeHAMtHQT2djazlk3G6YkH62NfchQtdbTjq7l4wPoZIB8zB19Eiu25T4jYnddOO2mcIQhk9kcFIbiwvQe9YmK1vP3b5NmcaysKtY4cQCd1keYTL4jyIb9WsNhZse6tuGU4OGY3PMlwR0FUv/Nl20pi20MxUJ1GPV8="
+          },
+          "opens": true,
+          "plaintext": {
+            "elicitationId": "el_1736",
+            "eventAtMs": 1700000000000,
+            "kind": "elicitation",
+            "machineId": "another-machine",
+            "notificationId": "el_1736.807ae35e0ef0b99a",
+            "cardKind": "config_plan",
+            "subject": "Grace in project CortexKit"
+          },
+          "result": "show_sealed",
+          "on_screen": {
+            "el_1736.a033b79e34025474": "sealed",
+            "el_1736.807ae35e0ef0b99a": "sealed"
+          }
+        },
+        {
+          "data": {
+            "v": "1",
+            "kind": "retraction",
+            "level": "active",
+            "id": "el_1736.a033b79e34025474",
+            "cks": "AtGb8/CCeCyHnUb8q5nAcB32+v/DXX2Z5wVkrXjNQOWjy+MBBX5PpWh0+r4S4UE+j2O+WHukmJYbayVBXTdxpycwEhbhPuK4GjeQej+imS45gjC2+Ct4uNBDSAgoGiHwyEUaG1QaM8u3vOsI9Yc56pOq/TfLAe8Fqdw3jeRHu2p+uyaQGrnUQKmVH6d1Uzhzm/T9BSbAAhT8Y92Tn8GAYw3gKNZ5whEvzmj+7eFoHLpQYbg1fqXvNFpT0a4nV1EjGdCYOMq4hgWwmKTYad+3"
+          },
+          "opens": true,
+          "plaintext": {
+            "elicitationId": "el_1736",
+            "eventAtMs": 1700000000001,
+            "kind": "retraction",
+            "machineId": "machine-from-hello",
+            "notificationId": "el_1736.a033b79e34025474"
+          },
+          "result": "remove",
+          "on_screen": {
+            "el_1736.807ae35e0ef0b99a": "sealed"
+          }
+        }
+      ]
+    },
+    {
+      "name": "unknown_kind_that_does_not_open",
+      "now_ms": "1700000010000",
+      "messages": [
+        {
+          "data": {
+            "v": "1",
+            "kind": "kind_from_the_future",
+            "level": "active",
+            "id": "el_1736.a033b79e34025474",
+            "cks": "AtGb8/CCeCyHN5XmdrdX53uy3N14/CQhyXClm2cUXL3WaggxCRVTA0CB+xaiWJ28OzQHCAK1QFciVYvW+F7ChqtHxaLtZ8we++4GZvS2i1GRLubLhdsUj7OKg18GpGVvYfFVRVjQjhnE7jBcKJA2wRFe6PADbTKDkfEuMWfaIqzZS+Ip8Bd1Vw2/NUSKi3957bAHX+jAptcJPmfkKOBS8ECcCQTiR5JGRsWRxHtjAIXeHoB+cmzboaDLHlI8cmX+CkBaVc5s+kN8DN6/PQGTvMb/5PmH5XiLePSGIXgukDzdkvS1dfiR7sQO/RYtkUGXAMCTZVLmaGpILferdJL4fIFvznKMCCybuH0VFgm3wUs="
+          },
+          "opens": false,
+          "result": "show_fixed",
+          "on_screen": {
+            "el_1736.a033b79e34025474": "You have a new notice"
+          }
+        }
+      ]
+    },
+    {
+      "name": "confirmation",
+      "now_ms": "1700000010000",
+      "messages": [
+        {
+          "data": {
+            "v": "1",
+            "kind": "confirmation_waiting",
+            "level": "active",
+            "id": "48015eabe73ea52cc26e6c0ded49f9b67b8088d98a4e8db7d84a682a0fadedd5",
+            "cks": "AtGb8/CCeCyHPeYTVHSRHYCSTACePMzWhBIG5AwxyVnqkVDO2Ue6JV1RxqrWho1hryckCA6wuIGTV0BJzI6gQyT8PKq5KthoSYquNq1m3lZbXPjyCiXnnm/tIsnvCBRqQtstuytdF+Lu5U7k/jaD5SabyWlIU8VvQWJfJyKWZr4Z1j0giCWC4eS2k2YmF927EMrKrvNc3K6EiPyksKZLT46VUBE/H0oK8TOySpRWRwvEOpP0xtIckCWuXGDMsAmNillhNPPdhUzEhi86moZIQv3aZ3D2x8AUjANscT9NrGZ6c+k0FKUOcmF2Ai6i15JLNXr/dbxBXjdvf2PoF+hLR477lHAifQJT3toHKj6rUv2xm+V3vKFqKbz6aGB8JJF4dsvRdeppeWU0d/FVpgB6x937kapGRIkS0bUbCpyM/SpJKtpC6QNq6GzwNJeOh5OM2i2GHiruXhc+Bca1XnOLrqWLFGu8k1m6NrK9vOpoIhzcto3+W2korjVPRgc="
+          },
+          "opens": true,
+          "plaintext": {
+            "computer": "22f952e0e97bf8e1ae553cec603b0dc30157d1f6c554c7070286474027ff0800",
+            "eventAtMs": 1700000000000,
+            "kind": "confirmation_waiting",
+            "notificationId": "48015eabe73ea52cc26e6c0ded49f9b67b8088d98a4e8db7d84a682a0fadedd5",
+            "request_ref": "3f2a9c41d07b5e86a1c4f9e20d6b7a53",
+            "computer_name": "Studio",
+            "expires_at_ms": 1700000290000
+          },
+          "result": "show_sealed",
+          "on_screen": {
+            "48015eabe73ea52cc26e6c0ded49f9b67b8088d98a4e8db7d84a682a0fadedd5": "sealed"
+          }
+        },
+        {
+          "data": {
+            "v": "1",
+            "kind": "resolved",
+            "level": "active",
+            "id": "48015eabe73ea52cc26e6c0ded49f9b67b8088d98a4e8db7d84a682a0fadedd5",
+            "cks": "AtGb8/CCeCyHQVZ1il8Lk2hI6Otn9XD+1PMNEaX0rjGr+fu/wlMianiRbeEIWqCynTgHHkehjIuT0o4hRa7DvvJvRFjGrmgpP0HJYrO96WvnMlROH4hPQhgtlgmQS8Rvp81Y53wXtgIHO9bRM4GAP+atFBj7WPjpC73nDjd9saue3zeJdq0CE7zlSqddm7ULqL2ApRYMIVolqg9mNVkr9O+wGbCkdJGbd7vZRbmdE+wUgfkxY/W2aHpO6gTM9Ro3qfkeHSswDPtY+PfJ3E3ZMnGICclMCMEZk2Zmj/AY4z8IQvrRR3yW4ZoA+4mIYZjKpdztaW0O79AZ+i3NRhtL2LAmeHqwvCh5edSK+tu0cKOOZ+khA9QGDptf91YQLOUvYzu+dZavVaAU6GgJ9zOaB1L7uSoY5X+uOw=="
+          },
+          "opens": true,
+          "plaintext": {
+            "computer": "22f952e0e97bf8e1ae553cec603b0dc30157d1f6c554c7070286474027ff0800",
+            "eventAtMs": 1700000000005,
+            "kind": "resolved",
+            "notificationId": "48015eabe73ea52cc26e6c0ded49f9b67b8088d98a4e8db7d84a682a0fadedd5",
+            "request_ref": "3f2a9c41d07b5e86a1c4f9e20d6b7a53"
+          },
+          "result": "remove",
+          "on_screen": {}
+        }
+      ]
+    },
+    {
+      "name": "confirmation_ended_with_an_older_clock",
+      "now_ms": "1700000010000",
+      "messages": [
+        {
+          "data": {
+            "v": "1",
+            "kind": "resolved",
+            "level": "active",
+            "id": "48015eabe73ea52cc26e6c0ded49f9b67b8088d98a4e8db7d84a682a0fadedd5",
+            "cks": "AtGb8/CCeCyHKcuW90T5ajwGHcOuq/Bhq8tjO2PfHzy0LlE/6mUIbwnMNafnACHSeiQf5jtnCaL6c3lTCPiXGTZHR3CARNq2Bx9oCIOClHIU/xoEuegwy0Hcti7ZQxAHsaxX+BE0Q1ildF5s1AiRGAy0exvLGiw87o+Xl72SoYqnxxb1BDZEMqCveLKoOygvM5+/LA62biR64Ebid2qRSDvPfBstuoi+CoqIBDnSvwPETDeWny4VB2DDX5Mj3Mfs2RD4E9H0+USB8xpAXLIQQ2/kcfhmIBjsJIFWNg3O/vqqq35HdUGTI09YqOs/YFdIlbMpnoIAynl2oLyuTPgQkmG94/X1JZ+N53S1T7UGWErWDcOyoSwyz43JeJwUa7WHtLDipIWrHReVpHOHmnq3feNOnKWwpIv3rg=="
+          },
+          "opens": true,
+          "plaintext": {
+            "computer": "22f952e0e97bf8e1ae553cec603b0dc30157d1f6c554c7070286474027ff0800",
+            "eventAtMs": 1699999995000,
+            "kind": "resolved",
+            "notificationId": "48015eabe73ea52cc26e6c0ded49f9b67b8088d98a4e8db7d84a682a0fadedd5",
+            "request_ref": "3f2a9c41d07b5e86a1c4f9e20d6b7a53"
+          },
+          "result": "nothing",
+          "on_screen": {}
+        },
+        {
+          "data": {
+            "v": "1",
+            "kind": "confirmation_waiting",
+            "level": "active",
+            "id": "48015eabe73ea52cc26e6c0ded49f9b67b8088d98a4e8db7d84a682a0fadedd5",
+            "cks": "AtGb8/CCeCyH8oQdWph5OcC7Vywbo0E3bJg7NvwDha2YI2zKGVu/WVyw9r0uv6VMvniLPZ8WJBd6iRiiAidA20C98lkt8sV1JkzspstQOAEFApOATUy6vgA2F0+1fTQ7vW5NCU7o8wpGx7W+EA+P2z5eJnxRAkWoJ/+EWwpaI0+wvw3lKx0igLLxhKLoBZd6zl6tK5utF12AMGcrW63LBlkWVzwyQppxlRn/slerKPaZvGr2BDZqqAHETd9j3lXUHb2kSMTCb6tZ++gaLiVLRmgCbCthy1Yrzt5SQDUSDMwP5sTp7er+2CpMcrsEcaUVqYXShuKOhHtKpPBXKDIm/1ayP/g3wM83nWhdpp6fpGGMqiWU2Xl9GfAnqzVhT3N3oO+u7OMPAGQNIwDbKTDoQX2W5506+KQG3McznUnOfcmVu/AII42+MHA2GyNucXRW8UCwGjbywUA19jujC0mD526l4ruInIlpSHhPq8uzumxTfcTJ8DVMvOqfZ7I="
+          },
+          "opens": true,
+          "plaintext": {
+            "computer": "22f952e0e97bf8e1ae553cec603b0dc30157d1f6c554c7070286474027ff0800",
+            "eventAtMs": 1700000000000,
+            "kind": "confirmation_waiting",
+            "notificationId": "48015eabe73ea52cc26e6c0ded49f9b67b8088d98a4e8db7d84a682a0fadedd5",
+            "request_ref": "3f2a9c41d07b5e86a1c4f9e20d6b7a53",
+            "computer_name": "Studio",
+            "expires_at_ms": 1700000290000
+          },
+          "result": "nothing",
+          "on_screen": {}
+        }
+      ]
+    },
+    {
+      "name": "replayed_alert",
+      "now_ms": "1700000010000",
+      "messages": [
+        {
+          "data": {
+            "v": "1",
+            "kind": "delivery",
+            "level": "active",
+            "id": "el_1736.a033b79e34025474",
+            "cks": "AtGb8/CCeCyHi8IEwf73KT2GWeCPnIlxVcdDSpA2xdRzxIlKPTdWOG9YjiVE1bIFfiKQDrNyUbwSFzDj5/Kx6mQ5/JafhU5piGKFjuEenqzw0Natva++IhM8Z2WAQf+zXg1K5K8gC6jsncmDD6dyAwqq6degS5aYUsbw5YXm6b+tmcRtko/RYZpVtV20Wd9T54t3JvgQJ73o8kxkBR+ce/QMyOoRN8TkM8aZytPIRH2z/S1CT7vh7XsoRjkvwmGjTX1bizsVQLLZWKHcsAKeDLrhh7JCNePV19y0B7ZTjNE+LgyR6Zr4xfS443ijlGVvwkvbzwm0CkL2CXtAxvUuyRGMWgsaEJYm7iFW38Tqjbs="
+          },
+          "opens": true,
+          "plaintext": {
+            "elicitationId": "el_1736",
+            "eventAtMs": 1700000000000,
+            "kind": "elicitation",
+            "machineId": "machine-from-hello",
+            "notificationId": "el_1736.a033b79e34025474",
+            "cardKind": "config_plan",
+            "subject": "Grace in project CortexKit"
+          },
+          "result": "show_sealed",
+          "on_screen": {
+            "el_1736.a033b79e34025474": "sealed"
+          }
+        },
+        {
+          "data": {
+            "v": "1",
+            "kind": "delivery",
+            "level": "active",
+            "id": "el_1736.a033b79e34025474",
+            "cks": "AtGb8/CCeCyHi8IEwf73KT2GWeCPnIlxVcdDSpA2xdRzxIlKPTdWOG9YjiVE1bIFfiKQDrNyUbwSFzDj5/Kx6mQ5/JafhU5piGKFjuEenqzw0Natva++IhM8Z2WAQf+zXg1K5K8gC6jsncmDD6dyAwqq6degS5aYUsbw5YXm6b+tmcRtko/RYZpVtV20Wd9T54t3JvgQJ73o8kxkBR+ce/QMyOoRN8TkM8aZytPIRH2z/S1CT7vh7XsoRjkvwmGjTX1bizsVQLLZWKHcsAKeDLrhh7JCNePV19y0B7ZTjNE+LgyR6Zr4xfS443ijlGVvwkvbzwm0CkL2CXtAxvUuyRGMWgsaEJYm7iFW38Tqjbs="
+          },
+          "opens": true,
+          "plaintext": {
+            "elicitationId": "el_1736",
+            "eventAtMs": 1700000000000,
+            "kind": "elicitation",
+            "machineId": "machine-from-hello",
+            "notificationId": "el_1736.a033b79e34025474",
+            "cardKind": "config_plan",
+            "subject": "Grace in project CortexKit"
+          },
+          "result": "nothing",
+          "on_screen": {
+            "el_1736.a033b79e34025474": "sealed"
+          }
+        }
+      ]
+    }
+  ]
+}

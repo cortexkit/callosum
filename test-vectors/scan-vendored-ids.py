@@ -514,33 +514,38 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-module/src/push_targets.rs",
     },
     "test-vectors/push-fcm-v1/README.md": {
-        "sha256": "b6bce675f69b6192f397192630b5d77de5d0c1fdd1971efd20c692ad92493a10",
-        "source_repo": "callosum (push-fcm-v1 samples, written by generate.py)",
+        "sha256": "b3e162755e0bb79e09c1333f0909aec9dbad5348d9925246ca957d06844e016f",
+        "source_repo": "callosum (push-fcm-v1 samples)",
         "source_path": "test-vectors/push-fcm-v1/generate.py",
     },
     "test-vectors/push-fcm-v1/SHA256SUMS": {
-        "sha256": "8f0012a003ccdc9e7c59f19536c15da4ef15a16d338bbe05e902b3104c74d965",
-        "source_repo": "callosum (push-fcm-v1 samples, written by generate.py)",
+        "sha256": "fe4868d8db33a8f460f4f4ee74e1d514b6c03acb2d8652fa8b8345d1a57965e1",
+        "source_repo": "callosum (push-fcm-v1 samples)",
         "source_path": "test-vectors/push-fcm-v1/generate.py",
     },
     "test-vectors/push-fcm-v1/answers.json": {
         "sha256": "d4cd04ffca1fef6b4ab0c411e3a3334d12a1b5150f5533bcfda00de477ffa0aa",
-        "source_repo": "callosum (push-fcm-v1 samples, written by generate.py)",
+        "source_repo": "callosum (push-fcm-v1 samples)",
         "source_path": "test-vectors/push-fcm-v1/generate.py",
     },
     "test-vectors/push-fcm-v1/generate.py": {
-        "sha256": "b1c6fd22c5d0761820a5df53dc465e348807d2bdeb6b3aa35288e8dc9852c103",
-        "source_repo": "callosum (push-fcm-v1 samples, written by generate.py)",
+        "sha256": "158bc157bc8b8f9926561e0b5b5d7f21fe1a547a8303f6769e6f1245c3be40d8",
+        "source_repo": "callosum (push-fcm-v1 samples)",
         "source_path": "test-vectors/push-fcm-v1/generate.py",
     },
     "test-vectors/push-fcm-v1/messages.json": {
         "sha256": "67e2e487902cb82013c8fc21fb0575553d82d5b4e3c84682079189f4345599fa",
-        "source_repo": "callosum (push-fcm-v1 samples, written by generate.py)",
+        "source_repo": "callosum (push-fcm-v1 samples)",
+        "source_path": "test-vectors/push-fcm-v1/generate.py",
+    },
+    "test-vectors/push-fcm-v1/reader.json": {
+        "sha256": "4e234b62e145233d6c2c2789d081c4fbaf12df7fdc10d795a84924a5289ae5fc",
+        "source_repo": "callosum (push-fcm-v1 samples)",
         "source_path": "test-vectors/push-fcm-v1/generate.py",
     },
     "test-vectors/push-fcm-v1/routes.json": {
         "sha256": "3b5dccb23c7d37719c7099b724b627d2922c05956c67f80f7720f3950c1816f3",
-        "source_repo": "callosum (push-fcm-v1 samples, written by generate.py)",
+        "source_repo": "callosum (push-fcm-v1 samples)",
         "source_path": "test-vectors/push-fcm-v1/generate.py",
     },
     "test-vectors/devices-local-network-v1/README.md": {

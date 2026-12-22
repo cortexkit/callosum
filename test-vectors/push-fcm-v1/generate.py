@@ -218,8 +218,10 @@ files = {
         ("routes.json", routes()),
     ]
 }
-readme = (HERE / "README.md").read_bytes()
-digests = {name: text.encode() for name, text in files.items()} | {"README.md": readme}
+digests = {name: text.encode() for name, text in files.items()}
+# Written by hand, or sealed once with random keys.
+for name in ("README.md", "reader.json"):
+    digests[name] = (HERE / name).read_bytes()
 files["SHA256SUMS"] = "".join(
     f"{hashlib.sha256(data).hexdigest()}  {name}\n" for name, data in sorted(digests.items())
 )
