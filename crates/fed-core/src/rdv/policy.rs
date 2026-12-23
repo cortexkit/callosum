@@ -128,6 +128,18 @@ fn classify_address(
         }
         return Ok(Some(socket));
     }
+    // A Tailscale interface can have an address of its own without a network
+    // around it, so sharing a tailnet shows only in having such an address.
+    if is_tailnet_ip(socket.ip()) {
+        return if own_private_subnets
+            .iter()
+            .any(|own| is_tailnet_ula(own.network()))
+        {
+            Ok(Some(socket))
+        } else {
+            Err(CandidateRejectReason::NotOwnPrivateSubnet)
+        };
+    }
     if !is_private_lan_ip(socket.ip()) {
         return Err(CandidateRejectReason::NotPrivateLan);
     }
@@ -296,15 +308,6 @@ fn dialable(
     address: Option<&str>,
     own_networks: &[PrivateSubnet],
 ) -> Option<SocketAddr> {
-    if kind == CandidateKind::Lan {
-        let socket = SocketAddr::from_str(address?).ok()?;
-        // A Tailscale interface has an address of its own but no network around
-        // it, so sharing a tailnet shows only in having such an address.
-        if is_tailnet_ip(socket.ip()) {
-            let in_tailnet = own_networks.iter().any(|own| is_tailnet_ula(own.network()));
-            return (in_tailnet && socket.port() != 0).then_some(socket);
-        }
-    }
     classify_address(kind, address, true, own_networks).ok()?
 }
 

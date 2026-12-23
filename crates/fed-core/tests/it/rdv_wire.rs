@@ -1370,6 +1370,26 @@ fn candidate_hygiene_table_and_dial_order_follow_the_spec() {
         classify_candidate(&lan_public, true, std::slice::from_ref(&subnet)),
         CandidateDisposition::Rejected(CandidateRejectReason::NotPrivateLan)
     ));
+    // Tailscale gives an interface single addresses, so no network of this
+    // device contains another device's address.
+    let tailnet = PrivateSubnet::new("fd7a:115c:a1e0::5".parse().unwrap(), 128).unwrap();
+    for addr in ["100.101.102.103:7841", "[fd7a:115c:a1e0::20]:7841"] {
+        let candidate = lan_candidate(addr);
+        assert!(matches!(
+            classify_candidate(&candidate, true, &[subnet.clone(), tailnet.clone()]),
+            CandidateDisposition::Accepted(_)
+        ));
+        assert!(matches!(
+            classify_candidate(&candidate, false, std::slice::from_ref(&tailnet)),
+            CandidateDisposition::Rejected(CandidateRejectReason::UnverifiedPeerLanBlocked)
+        ));
+        // A phone company's NAT uses the same IPv4 range as Tailscale.
+        let carrier = PrivateSubnet::new("100.70.1.2".parse().unwrap(), 10).unwrap();
+        assert!(matches!(
+            classify_candidate(&candidate, true, &[subnet.clone(), carrier]),
+            CandidateDisposition::Rejected(CandidateRejectReason::NotOwnPrivateSubnet)
+        ));
+    }
     assert!(matches!(
         classify_candidate(&public_ok, true, std::slice::from_ref(&subnet)),
         CandidateDisposition::Accepted(_)

@@ -1846,10 +1846,14 @@ never by an ad-hoc vendor denylist:
   Callosum publishes such an address only from an interface that also
   carries the Tailscale unique local address (ULA) prefix
   `fd7a:115c:a1e0::/48`, so it names a tailnet address rather than a
-  carrier's NAT pool. The address is not RFC 1918, so a dialer that applies
-  only the own-subnet rule above, callosum included, never dials it. It serves
-  dialers that know they share the tailnet. Each such address takes one of the
-  device's `lan` slots.
+  carrier's NAT pool. Each such address takes one of the device's `lan` slots.
+- **Sharing a tailnet.** A Tailscale interface can have an address without a
+  subnet around it, so the own-subnet rule above can't show that two devices
+  share a tailnet. A dialer that has an address in `fd7a:115c:a1e0::/48` itself
+  MAY dial a verified peer's `lan` candidates in that prefix and in
+  `100.64.0.0/10`. A dialer without one MUST NOT dial either, and an own
+  address in `100.64.0.0/10` alone is no evidence, because it can come from a
+  carrier. Callosum and `cortexkit-fed-client` do this.
 - **Unverified peer:** the `lan` class is not dialed at all, only public and
   relay. This closes the SSRF and port-scan hole: a malicious sibling device
   cannot make the dialer probe internal addresses.
