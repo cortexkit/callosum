@@ -69,6 +69,19 @@ impl Instance {
         }
     }
 
+    /// Wait until this computer has taken the app's session over. The app counts
+    /// as connected a moment earlier, and a computer that stops in between ends
+    /// the connection without a goodbye.
+    async fn session_is_open(&self, app: PublicKey) {
+        timeout(LIMIT, async {
+            while self.shared.health.peer_snapshot(app)["tunnel"] != "established" {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the computer never took the session over");
+    }
+
     /// Stop as the daemon has it done: drain notices first, then the shutdown.
     async fn stop(self, notices: &[RouteCloseReason]) {
         let drain = self.shared.health.serving_drain();
@@ -112,6 +125,8 @@ async fn statuses_across(notices: &[RouteCloseReason]) -> Vec<LinkStatus> {
         next(&link, &LinkStatus::Connecting).await,
         LinkStatus::Connected
     );
+
+    first.session_is_open(app.public()).await;
 
     // Watched during the stop, because the link soon tries again.
     let (left, ()) = tokio::join!(next(&link, &LinkStatus::Connected), first.stop(notices));
