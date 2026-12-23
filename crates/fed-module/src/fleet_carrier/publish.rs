@@ -49,7 +49,7 @@ pub(super) async fn sign_via_vault(
     decode_sign_reply(&reply)
 }
 
-/// Codes that mean the vault could not answer right now (restarting, not yet
+/// Codes that mean the vault could not sign right now (restarting, not yet
 /// serving the operation, or the route dropped), so the answer is retried soon.
 /// Every other code is the vault's decision and is retried hourly.
 fn transient_sign_code(code: &str) -> bool {
@@ -65,6 +65,9 @@ fn transient_sign_code(code: &str) -> bool {
             | "not_ready"
             | "busy"
             | "deadline"
+            // The vault saves that it reported a result when it has our reply, and
+            // signs only what it has saved. Our request can be faster than that.
+            | "result_not_reported"
     ) || code.starts_with("route_")
 }
 
@@ -639,6 +642,7 @@ mod tests {
             ("unknown_method", "validation", short),
             ("unknown_operation", "validation", short),
             ("busy", "transient", short),
+            ("result_not_reported", "permanent", short),
             ("wrong_fleet", "policy", HOURLY),
             ("wrong_fleet", "policy", HOURLY),
         ] {
