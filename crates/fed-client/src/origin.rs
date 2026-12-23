@@ -217,7 +217,9 @@ pub enum OriginCallError {
     OutcomeUnknown {
         /// The original effect ID; allocating a fresh ID may repeat an effect.
         effect: EffectRef,
-        /// The reason the origin could not determine the outcome.
+        /// Why nobody knows the outcome, for the app to act on.
+        cause: UnknownCause,
+        /// The same in words, for a log.
         reason: String,
     },
     /// A terminal replay omitted its body.
@@ -228,6 +230,44 @@ pub enum OriginCallError {
     Ambiguous,
     /// Origin coordination, persistence, or queueing failed.
     Coordinator(CoordinatorError),
+}
+
+/// Why the outcome of a call isn't known; see
+/// [`OriginCallError::OutcomeUnknown`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UnknownCause {
+    /// The computer didn't answer before the deadline. The connection was still
+    /// there.
+    DeadlinePassed,
+    /// The connection ended before the answer came. For a change, the next
+    /// connection didn't bring the outcome before the deadline either.
+    ConnectionEnded,
+    /// The computer can't say whether the change ran. Nobody will find out any
+    /// more, so only a look at the change's effect helps.
+    NobodyKnows,
+    /// The app has stopped the coordinator.
+    Stopped,
+    /// This device failed, for example its store. The computer may well have
+    /// answered.
+    DeviceFailed,
+    /// The answer to a read was too long for this session, and the computer
+    /// left it out.
+    AnswerLeftOut,
+}
+
+impl UnknownCause {
+    /// The cause in an error that ended the wait for the outcome.
+    fn of(error: &OriginCallError) -> Self {
+        match error {
+            OriginCallError::Deadline => Self::DeadlinePassed,
+            OriginCallError::SessionClosed => Self::ConnectionEnded,
+            OriginCallError::Ambiguous => Self::NobodyKnows,
+            OriginCallError::BodyOmitted => Self::AnswerLeftOut,
+            OriginCallError::Coordinator(CoordinatorError::Stopped) => Self::Stopped,
+            _ => Self::DeviceFailed,
+        }
+    }
 }
 
 impl OriginCallError {
@@ -308,7 +348,7 @@ impl fmt::Display for OriginCallError {
             Self::InvalidDeadline => "deadline is outside the allowed range",
             Self::Deadline => "call deadline elapsed",
             Self::SessionClosed => "call session closed",
-            Self::OutcomeUnknown { effect, reason } => {
+            Self::OutcomeUnknown { effect, reason, .. } => {
                 return write!(
                     f,
                     "call outcome unknown: {reason} [effect:{}:{}]",
@@ -1122,17 +1162,16 @@ impl<S: ClientStore> ClientCoordinator<S> {
         };
         let reply = wait_reply(&self.work, answer_by, reply).await;
         cancel.effect = None;
-        let reply = reply.map_err(|error| OriginCallError::OutcomeUnknown {
-            effect: effect.clone(),
-            reason: error.to_string(),
-        })?;
-        if reply.body_omitted {
-            return Err(OriginCallError::OutcomeUnknown {
-                effect,
-                reason: OriginCallError::BodyOmitted.to_string(),
-            });
+        match reply {
+            Ok(reply) if !reply.body_omitted => Ok(reply.terminal),
+            Ok(_) => Err(OriginCallError::BodyOmitted),
+            Err(error) => Err(error),
         }
-        Ok(reply.terminal)
+        .map_err(|error| OriginCallError::OutcomeUnknown {
+            effect,
+            cause: UnknownCause::of(&error),
+            reason: error.to_string(),
+        })
     }
 
     /// Log, send once, and settle a catalog-mutating request. If the answer is
@@ -1337,9 +1376,10 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 let Ok(mut handoff) = handoff.lock() else {
                     return Err(OriginCallError::StateUnavailable);
                 };
+                let error = OriginCallError::from(error);
                 Err(match handoff.expire() {
-                    Some(effect) => unknown_mutation(effect, error.to_string()),
-                    None => error.into(),
+                    Some(effect) => unknown_mutation(effect, UnknownCause::of(&error), &error),
+                    None => error,
                 })
             }
         }
@@ -1531,8 +1571,12 @@ impl Caller {
         }
     }
 
-    fn unknown(&mut self, reason: &dyn fmt::Display) {
-        self.answer(|effect| Err(unknown_mutation(effect, reason.to_string())));
+    fn unknown(&mut self, error: &OriginCallError) {
+        self.unknown_because(UnknownCause::of(error), error);
+    }
+
+    fn unknown_because(&mut self, cause: UnknownCause, error: &OriginCallError) {
+        self.answer(|effect| Err(unknown_mutation(effect, cause, error)));
     }
 
     fn settled(&mut self, settlement: RecoverySettlement) {
@@ -1643,7 +1687,7 @@ impl<S: ClientStore> QueuedMutation<S> {
                             if !work.is_stopped() {
                                 session.close();
                             }
-                            caller.unknown(&error);
+                            caller.unknown(&error.into());
                         }
                         None => {}
                     }
@@ -1677,7 +1721,7 @@ impl<S: ClientStore> QueuedMutation<S> {
         // During shutdown the driver owns the farewell; fencing here would cut
         // off its pending bye.
         if work.is_stopped() {
-            return caller.unknown(&CoordinatorError::Stopped);
+            return caller.unknown(&CoordinatorError::Stopped.into());
         }
         // Revoke this exact transport before letting go of the place. A session
         // that rotates takes no more changes, and its successor settles the row.
@@ -1689,14 +1733,19 @@ impl<S: ClientStore> QueuedMutation<S> {
         if !caller.waits() {
             return;
         }
+        // From here on the caller's time runs out because the connection did.
         if answer_by.has_passed() {
-            return caller.unknown(&OriginCallError::Deadline);
+            let error = OriginCallError::Deadline;
+            return caller.unknown_because(UnknownCause::ConnectionEnded, &error);
         }
         // The next connection takes over this call and answers only once it has
         // asked the peer for the call's recorded outcome and saved it. A closed
         // transport by itself proves nothing about whether the call ran.
         match wait_recovered(&session, &work, answer_by, recovered).await {
             Ok(settlement) => caller.settled(settlement),
+            Err(error @ OriginCallError::Deadline) => {
+                caller.unknown_because(UnknownCause::ConnectionEnded, &error);
+            }
             Err(error) => caller.unknown(&error),
         }
     }
@@ -1712,14 +1761,24 @@ fn recovered_outcome(effect: EffectRef, settlement: RecoverySettlement) -> Chang
         RecoverySettlement::NotSent => Err(OriginCallError::NotSent),
         RecoverySettlement::Ambiguous => Err(unknown_mutation(
             effect,
-            OriginCallError::Ambiguous.to_string(),
+            UnknownCause::NobodyKnows,
+            &OriginCallError::Ambiguous,
         )),
     }
 }
 
-fn unknown_mutation(effect: EffectRef, reason: String) -> OriginCallError {
+fn unknown_mutation(
+    effect: EffectRef,
+    cause: UnknownCause,
+    error: &OriginCallError,
+) -> OriginCallError {
+    let reason = error.to_string();
     tracing::warn!(target: "fed_client", incarnation = %effect.incarnation, seq = effect.seq, detail = %reason, "mutation outcome unknown");
-    OriginCallError::OutcomeUnknown { effect, reason }
+    OriginCallError::OutcomeUnknown {
+        effect,
+        cause,
+        reason,
+    }
 }
 
 async fn send_call_cancel(

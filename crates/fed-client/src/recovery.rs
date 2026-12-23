@@ -298,6 +298,8 @@ pub struct TestRecoveryProbe {
     pub watermarks: std::sync::atomic::AtomicUsize,
     /// Settlement units that started on the blocking pool.
     pub settle_units: std::sync::atomic::AtomicUsize,
+    /// The most outcome bytes that waited together for their settlement.
+    pub held_bytes: std::sync::atomic::AtomicUsize,
 }
 
 /// Admission-accounting notifications. These do not decide whether an effect
@@ -595,6 +597,16 @@ pub async fn reconcile_peer<S: ClientStore, A: RecoveryAccounting, O: RecoveryWa
         if let Some(probe) = permit.probe.as_ref() {
             completions += batch.len();
             probe.progress.send_replace((completions, begun));
+            let held = batch
+                .iter()
+                .map(|(_, _, answer)| match answer {
+                    Ok(StatusQueryAnswer::Recorded { body, .. }) => body.len(),
+                    _ => 0,
+                })
+                .sum();
+            probe
+                .held_bytes
+                .fetch_max(held, std::sync::atomic::Ordering::Relaxed);
         }
         let settlements = {
             let admission = Arc::clone(&context.admission);

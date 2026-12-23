@@ -10,7 +10,7 @@ use cortexkit_fed_client::{
     MutationVerdict, OperationDelivery, OperationKind, OriginCallError, OriginRequest,
     OriginSession, PeerEpoch, PendingStatusQueries, ReconcileResult, SendLogRow, SendLogState,
     SettlementTransition, StatusQueryAnswer, StoreError, StoreIdentity, Terminal,
-    ToolExecutionMode, UnrecordedSettlement, WatchError,
+    ToolExecutionMode, UnknownCause, UnrecordedSettlement, WatchError,
 };
 use fed_core::{
     cpair::MachineId,
@@ -1267,6 +1267,13 @@ async fn unary_chunk(
         .await
 }
 
+fn unknown_cause(error: &OriginCallError) -> UnknownCause {
+    match error {
+        OriginCallError::OutcomeUnknown { cause, .. } => *cause,
+        other => panic!("the outcome is known: {other:?}"),
+    }
+}
+
 /// One change after the other.
 fn in_turn() -> ChangeOrder {
     ChangeOrder::InTurn(String::new())
@@ -1652,6 +1659,7 @@ async fn lost_written_pure_call_carries_effect_tag() {
     let sent = timeout(GUARD, call).await.unwrap().unwrap().unwrap_err();
     let unsent = unary_chunk(&client, &session).await.unwrap_err();
     assert!(matches!(unsent, OriginCallError::SessionClosed));
+    assert_eq!(unknown_cause(&sent), UnknownCause::ConnectionEnded);
     assert!(
         sent.to_string()
             .ends_with(&format!("[effect:{}:{}]", effect.incarnation, effect.seq)),

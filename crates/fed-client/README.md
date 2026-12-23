@@ -94,6 +94,9 @@ what became of the change. Changes that have to wait for this one are sent only
 when that is known. If the computer doesn't answer that either, the library
 connects again and asks then.
 
+`OutcomeUnknown` has a `cause` for your app, such as a passed deadline or a lost
+connection, and a `reason` in words for a log.
+
 ## Several changes at once
 
 Up to 4 changes to one computer are out at the same time. Each call says with

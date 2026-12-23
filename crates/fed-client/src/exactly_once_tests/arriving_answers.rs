@@ -201,6 +201,18 @@ fn catalog(padding: usize) -> Vec<u8> {
     .unwrap()
 }
 
+/// An answer whose body didn't fit into the session.
+pub(super) fn reply_without_body(effect: &EffectRef) -> Vec<u8> {
+    call_frame_header(
+        &effect.incarnation,
+        effect.seq,
+        "response",
+        true,
+        true,
+        true,
+    )
+}
+
 pub(super) fn reply(effect: &EffectRef) -> Vec<u8> {
     call_frame_header(
         &effect.incarnation,
@@ -225,7 +237,7 @@ pub(super) fn recorded(effect: &EffectRef) -> Vec<u8> {
 }
 
 /// A call that also reports how long it took.
-fn read(
+pub(super) fn read(
     client: &Arc<Client>,
     session: &OriginSession,
 ) -> JoinHandle<(Result<Terminal, OriginCallError>, Duration)> {
@@ -273,6 +285,10 @@ pub(super) fn assert_given_up<T: std::fmt::Debug>(
     assert!(
         matches!(&result, Err(OriginCallError::OutcomeUnknown { effect, .. }) if effect == call),
         "{result:?}"
+    );
+    assert_eq!(
+        unknown_cause(&result.unwrap_err()),
+        UnknownCause::DeadlinePassed
     );
 }
 

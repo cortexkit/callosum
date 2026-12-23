@@ -2,7 +2,10 @@
 //! on a paused clock, and it notes every change that reaches it.
 
 use super::{
-    arriving_answers::{assert_took, recorded, reply, secs, Change, Keys, Opening, SlowComputer},
+    arriving_answers::{
+        assert_took, read, recorded, reply, reply_without_body, secs, Change, Keys, Opening,
+        SlowComputer,
+    },
     *,
 };
 use tokio::time::{advance, sleep, Instant};
@@ -305,7 +308,8 @@ async fn a_connection_that_breaks_in_a_frame_leaves_each_of_four_changes_its_own
     let error = told_that_it_failed(fourth, MutationVerdict::DidNotRun).await;
     assert!(matches!(error, OriginCallError::NotSent), "{error:?}");
     computer.send(&not_found(&third_effect, false), b"").await;
-    told_that_it_failed(third, MutationVerdict::Unknown).await;
+    let error = told_that_it_failed(third, MutationVerdict::Unknown).await;
+    assert_eq!(unknown_cause(&error), UnknownCause::NobodyKnows);
     computer.send(&recorded(&second_effect), b"done").await;
     told_that_it_ran(second).await;
     assert!(!first.is_finished() && !opening.is_finished());
@@ -340,7 +344,8 @@ async fn an_open_change_is_not_confirmed_when_later_ones_settle_first() {
     };
     tokio::join!(pair.client.shutdown(), ends);
     let (first, _) = out.pop().unwrap();
-    told_that_it_failed(first, MutationVerdict::Unknown).await;
+    let error = told_that_it_failed(first, MutationVerdict::Unknown).await;
+    assert_eq!(unknown_cause(&error), UnknownCause::Stopped);
     pair.client = Arc::new(Client::new(Arc::clone(&pair.client.store)));
     let opening = pair.reconnect().await;
     pair.computer.asked_about(&last_effect).await;
@@ -527,4 +532,45 @@ async fn a_new_connection_waits_for_the_store_work_of_a_session_that_is_gone() {
     pair.computer.asked_about(&effect).await;
     pair.computer.send(&not_found(&effect, true), b"").await;
     pair.goes_on(opening, 2).await;
+}
+
+/// The other causes are checked where the tests above and those of a single
+/// change bring them about.
+#[tokio::test(start_paused = true)]
+async fn an_unknown_outcome_tells_a_lost_connection_from_a_failure_of_this_device() {
+    let mut pair = Pair::new().await;
+    // The answer can't be saved.
+    let (change, effect) = pair.out(named("a")).await;
+    pair.client
+        .store
+        .state
+        .lock()
+        .unwrap()
+        .recorded_settlement_failures = 1;
+    pair.computer.send(&reply(&effect), b"done").await;
+    let error = told_that_it_failed(change, MutationVerdict::Unknown).await;
+    assert_eq!(unknown_cause(&error), UnknownCause::DeviceFailed);
+    let opening = pair.reconnect().await;
+    pair.computer.asked_about(&effect).await;
+    pair.computer.send(&recorded(&effect), b"done").await;
+    pair.goes_on(opening, 2).await;
+
+    // No new connection comes before the deadline.
+    let start = Instant::now();
+    let change = pair.change_with(named("a"), 0, SHORT_MS);
+    pair.arrives().await;
+    pair.computer.hang_up();
+    let error = told_that_it_failed(change, MutationVerdict::Unknown).await;
+    assert_took(start.elapsed(), Duration::from_millis(SHORT_MS));
+    assert_eq!(unknown_cause(&error), UnknownCause::ConnectionEnded);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_read_whose_answer_was_left_out_says_so() {
+    let mut pair = Pair::new().await;
+    let reading = read(&pair.client, &pair.session);
+    let effect = pair.computer.call().await;
+    pair.computer.send(&reply_without_body(&effect), b"").await;
+    let error = reading.await.unwrap().0.unwrap_err();
+    assert_eq!(unknown_cause(&error), UnknownCause::AnswerLeftOut);
 }

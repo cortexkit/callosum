@@ -1372,6 +1372,128 @@
         drop(store);
         std::fs::remove_dir_all(root).ok();
     }
+    /// Recovery settles rows in the order of their answers, so some can be
+    /// settled while an earlier one is still open. A new change waits for all.
+    #[cfg(test)]
+    #[tokio::test]
+    async fn no_new_change_goes_out_while_one_row_is_open() {
+        let (root, store, mut manager, prepared, mut peer_wire, health) =
+            first_clean_activation_fixture().await;
+        let peer_fp = manager.peer().public_key.fingerprint();
+        let shutdown = manager.runtime.shared.shutdown.clone();
+        let epoch = prepared.negotiated.peer_ledger_epoch.clone();
+        let effects: Vec<_> = (0..3)
+            .map(|_| {
+                let effect = EffectRef {
+                    incarnation: store.incarnation().to_string(),
+                    seq: store.next_seq().unwrap(),
+                };
+                store
+                    .send_log_intent(&peer_fp, INC_B, &epoch, &effect, "remote", "mutate")
+                    .unwrap();
+                effect
+            })
+            .collect();
+        let handler = Arc::new(ReexportHandler {
+            session: manager.link.session.clone(),
+            admission: Arc::clone(&manager.link.admission),
+            settings: manager.runtime.shared.settings.clone(),
+            health: Arc::clone(&health),
+            peer_name: "peer".to_string(),
+            outbound: Arc::clone(&manager.link.outbound),
+            store: Arc::clone(&store),
+            peer_fp: peer_fp.clone(),
+            remote_module: "remote".to_string(),
+            route_surfaces: Arc::new(StdMutex::new(HashMap::new())),
+            route_claims: StdMutex::default(),
+            claim_names: None,
+            vault_callers: StdMutex::new(HashSet::new()),
+            tool_modes: HashMap::from([("mutate".to_string(), WireExecutionMode::Mutating)]),
+            ops_modes: HashMap::new(),
+            watch_ops: HashSet::new(),
+            mutating_lane: Arc::clone(&manager.runtime.mutating_lane),
+            live_recovery: manager.link.live_recovery(),
+            deadline_ms: 60_000,
+            provider_generation: 0,
+            metadata_parse_count: AtomicU64::new(0),
+        });
+
+        let answers = async {
+            for effect in &effects {
+                let frame = peer_wire.next_effect_frame(Duration::from_secs(30)).await;
+                assert!(
+                    matches!(&frame.header, FedHeader::EffectStatus { effect: asked } if asked == effect),
+                    "expected the question about {effect:?}, got {:?}",
+                    frame.header
+                );
+            }
+            let call = tokio::spawn(async move {
+                handler
+                    .handle_request(CancellationToken::new(), call_body("mutate"))
+                    .await
+            });
+            for (index, effect) in effects.iter().enumerate().rev() {
+                assert!(
+                    peer_wire
+                        .no_effect_frame_for(Duration::from_millis(100))
+                        .await,
+                    "a change went out while {} rows were open",
+                    index + 1
+                );
+                assert!(!call.is_finished(), "the change waits");
+                let header = effect_status_result_header(
+                    &effect.incarnation,
+                    effect.seq,
+                    &epoch,
+                    EffectStatusKind::NotFound,
+                    None,
+                    false,
+                    true,
+                );
+                peer_wire
+                    .noise
+                    .send_all(&mut peer_wire.stream, &encode_frame(&header, &[]).unwrap())
+                    .await
+                    .unwrap();
+                timeout(Duration::from_secs(30), async {
+                    while store.send_log_get(effect).unwrap().unwrap().state != "not_sent" {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("each row settles with its own answer");
+            }
+            call
+        };
+        let (active, call) = tokio::join!(
+            manager.activate_prepared_with_recovery(
+                prepared,
+                ActivationRecovery::SynchronousReconnect,
+                None,
+            ),
+            answers,
+        );
+        let active = active.expect("the session must activate once every row is settled");
+        let frame = peer_wire.next_effect_frame(Duration::from_secs(30)).await;
+        let FedHeader::Call { effect, .. } = frame.header else {
+            panic!("expected the change, got {:?}", frame.header);
+        };
+        assert!(effect.seq > effects[2].seq);
+        peer_wire.send_terminal(&effect, b"recorded").await;
+        assert_eq!(
+            call.await.unwrap(),
+            subc_client_rs::HandlerOutcome::Response(b"recorded".to_vec())
+        );
+
+        peer_wire.send_bye().await;
+        timeout(Duration::from_secs(30), active.task)
+            .await
+            .expect("activated session did not close")
+            .unwrap();
+        shutdown.cancel();
+        drop((manager, store));
+        std::fs::remove_dir_all(root).ok();
+    }
     // This unit test drives reconcile_peer directly: it proves that recovery
     // emits an effect_status query for an unsettled row and settles from
     // the answer. It does NOT prove that PeerSession::run holds catalog/call
