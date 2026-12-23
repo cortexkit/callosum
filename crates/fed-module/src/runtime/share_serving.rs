@@ -5,7 +5,9 @@ use crate::device_access::Operation;
 use crate::forwarder::{
     LocalDispatch, PreparedDispatch, RelayTarget, SurfaceDispatch, FED_NOT_READY,
 };
-use crate::store::{AuditEvent, PairingProof, ShareAdmit, ShareReply, ShareRequest};
+use crate::store::{
+    AuditEvent, PairingProof, ShareAdmit, ShareReply, ShareRequest, StoredPairingProof,
+};
 use fed_core::share::*;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
@@ -113,7 +115,8 @@ impl PeerAdmission {
     /// allow is allowed by the module's own declaration, if `facts` and the
     /// current state fulfil that rule (see [`Self::share_declared_locked`]).
     /// With `expected`, the authority of an earlier check, nothing that check
-    /// rested on may have changed since.
+    /// rested on may have changed since. A call that would be allowed anew is
+    /// refused as retryable then.
     pub(super) fn share_authorize(
         &self,
         peer: &Peer,
@@ -141,7 +144,6 @@ impl PeerAdmission {
             || !local.allows_new
             || !self.new_session_allowed_locked(&state, unix_now_ms())
             || !Self::effective_verified_locked(&state)
-            || (was_listed && changed)
         {
             return Err("fed_not_exposed");
         }
@@ -171,10 +173,7 @@ impl PeerAdmission {
         // The call is allowed now, but not by what allowed it before: the
         // module has a new process, say, or the phone was paired again. A new
         // attempt is judged and placed on the new state.
-        if expected
-            .and_then(|expected| expected.declared.as_ref())
-            .is_some_and(|before| changed || declared.as_ref() != Some(before))
-        {
+        if expected.is_some_and(|expected| changed || declared != expected.declared) {
             return Err(FED_NOT_READY);
         }
         let share_generation = state.share_generation;
@@ -284,14 +283,17 @@ impl PeerAdmission {
             return Err(refusal);
         };
         let proof = match &facts.proof {
-            StoredPairingProof::Absent => return Err(refusal),
+            Some(StoredPairingProof::Absent) => return Err(refusal),
             // The state here still belongs to the pairing before this proof,
             // and so do the person's choices in it.
-            StoredPairingProof::Accepted(proof) if proof.roster_version != entry.roster_version => {
+            Some(StoredPairingProof::Accepted(proof))
+                if proof.roster_version != entry.roster_version =>
+            {
                 return Err(FED_NOT_READY)
             }
-            StoredPairingProof::Unreadable => return Err(FED_NOT_READY),
-            StoredPairingProof::Accepted(proof) => proof.clone(),
+            None => return Err(FED_NOT_READY),
+            Some(StoredPairingProof::Waiting) => None,
+            Some(StoredPairingProof::Accepted(proof)) => Some(proof.clone()),
         };
         let Some(catalog) = facts.catalog.as_ref() else {
             return Err(FED_NOT_READY);
@@ -306,10 +308,11 @@ impl PeerAdmission {
         if let Some(fence) = fence {
             // Grants are installed before the catalog that they came from is
             // published. Until then, no route can be pinned to their process.
-            return if fence.matches_catalog(catalog, module) {
-                Ok(DeclaredShare { fence, proof })
-            } else {
-                Err(FED_NOT_READY)
+            return match proof {
+                Some(proof) if fence.matches_catalog(catalog, module) => {
+                    Ok(DeclaredShare { fence, proof })
+                }
+                _ => Err(FED_NOT_READY),
             };
         }
         let declared_before_restart = Self::restart_offers_locked(state, SHARE_PROOF_LEVEL)
@@ -337,21 +340,12 @@ impl PeerAdmission {
 /// operations, but its route never carries the mark of a proven session.
 const SHARE_PROOF_LEVEL: ProofLevel = ProofLevel::OffersOnly;
 
-/// What the store says about the proof that came with a phone's pairing.
-#[derive(Debug, Default)]
-pub(super) enum StoredPairingProof {
-    #[default]
-    Absent,
-    /// The read failed, so nothing is known. It never allows a call.
-    Unreadable,
-    Accepted(PairingProof),
-}
-
 /// What a share call is judged by besides the peer's admission state. It is
 /// read first, because no store read may happen under the admission lock.
 #[derive(Default)]
 pub(super) struct ShareFacts {
-    pub(super) proof: StoredPairingProof,
+    /// `None` if it wasn't read or the read failed. It never allows a call.
+    pub(super) proof: Option<StoredPairingProof>,
     /// `None` until the local catalog has been read.
     pub(super) catalog: Option<Arc<LocalCatalog>>,
 }
@@ -367,15 +361,15 @@ impl ShareFacts {
     ) -> Self {
         let proof = if fed_core::profile::PHONE_SHARE_OPERATIONS.contains(&(module, method)) {
             match store.pairing_proof(peer) {
-                Ok(proof) => proof.map_or(StoredPairingProof::Absent, StoredPairingProof::Accepted),
+                Ok(proof) => Some(proof),
                 Err(error) => {
                     tracing::warn!(target: "runtime", peer_id = %peer.fingerprint(), %error,
                         "could not read a phone's proof of the genuine app for a share call");
-                    StoredPairingProof::Unreadable
+                    None
                 }
             }
         } else {
-            StoredPairingProof::Absent
+            Some(StoredPairingProof::Absent)
         };
         Self { proof, catalog }
     }
@@ -597,12 +591,19 @@ async fn serve_until_close(
                     let admission = Arc::clone(&admission);
                     let budget = Arc::clone(&budget);
                     let epoch = epoch.clone();
+                    let attempt = shared.store.share_attempt(peer.public_key.fingerprint(), &share_id);
                     pending = Some(tokio::spawn(async move {
                         let _ownership = ownership;
-                        call(
-                        Arc::clone(&shared), Arc::clone(&peer), Arc::clone(&admission), Arc::clone(&budget),
-                        epoch.clone(), share_id, module, frame.body, framed,
-                    ).await }));
+                        // Asked before this attempt looks at the record: another one
+                        // that ended earlier has left its row there.
+                        let only_one = attempt.is_only_one();
+                        let reply = call(shared, peer, admission, budget, epoch, share_id, module, frame.body, framed).await?;
+                        Ok(if reply.never_ran && !only_one {
+                            ShareReply::in_progress()
+                        } else {
+                            reply
+                        })
+                    }));
                 }
                 Some(SessionEvent::Closed(reason)) => {
                     return match reason {
@@ -839,11 +840,6 @@ async fn call(
             committed_at,
         ),
     };
-    let dispatch = Arc::new(
-        PeerDispatch::with_identity_provider(Arc::clone(&shared.dispatch), identity)
-            .with_federated_peer(peer.public_key)
-            .with_release_proof(&proof_of_call),
-    );
     let effect = fed_core::frame::EffectRef {
         incarnation: id.clone(),
         seq: attempt,
@@ -871,10 +867,7 @@ async fn call(
         .await
         .ok()
         .and_then(Result::ok)
-        .unwrap_or(ShareFacts {
-            proof: StoredPairingProof::Unreadable,
-            catalog: None,
-        })
+        .unwrap_or_default()
     } else {
         ShareFacts::default()
     };
@@ -884,23 +877,52 @@ async fn call(
         } else {
             admission
                 .share_authorize(&peer, &module, &method, &facts, Some(&authority))
-                .map_err(|code| {
-                    if code == FED_NOT_READY {
-                        code
-                    } else {
-                        "fed_not_exposed"
-                    }
-                })
+                .map_err(fence_code)
         };
     let (state, reply) = match final_check {
         Err(code) => ("not_run", ShareReply::error(code, true)),
         Ok(authority) => {
             let declared = authority.declared.is_some();
-            let future = match authority.declared {
+            let fence = authority
+                .declared
+                .as_ref()
+                .map(|declared| declared.fence.clone());
+            // The call can still wait a long time for its turn at the module and
+            // for a route. So whether it may go is asked again when both are
+            // there. Without an answer here, the call never got that far.
+            let sent = Arc::new(std::sync::OnceLock::<Result<(), &'static str>>::new());
+            let dispatch =
+                PeerDispatch::with_identity_provider(Arc::clone(&shared.dispatch), identity)
+                    .with_federated_peer(peer.public_key)
+                    .with_release_proof(&proof_of_call)
+                    .with_send_check({
+                        let (sent, admission, peer) =
+                            (Arc::clone(&sent), Arc::clone(&admission), Arc::clone(&peer));
+                        let (module, method) = (module.clone(), method.clone());
+                        move || {
+                            let allowed = if declared && proof_of_call.level() != SHARE_PROOF_LEVEL
+                            {
+                                Err(FED_NOT_READY)
+                            } else {
+                                admission
+                                    .share_authorize(
+                                        &peer,
+                                        &module,
+                                        &method,
+                                        &facts,
+                                        Some(&authority),
+                                    )
+                                    .map(drop)
+                                    .map_err(fence_code)
+                            };
+                            sent.set(allowed).is_ok() && allowed.is_ok()
+                        }
+                    });
+            let future = match fence {
                 // Only the process whose declaration allowed the call may get it.
                 // The dispatch opens a route to exactly that process and sends the
                 // call once, as it does for the app's own session.
-                Some(DeclaredShare { fence, .. }) => {
+                Some(fence) => {
                     let pin = catalog
                         .filter(|_| dispatch.supports_target_pins())
                         .and_then(|catalog| catalog.target_pin(&module));
@@ -937,18 +959,24 @@ async fn call(
                 }
                 result = &mut future => Some(result),
             };
-            match outcome {
-                Some(crate::forwarder::DispatchOutcome::NotExposed) => {
-                    // This is the final authority fence, before any byte is sent, so it proves definitive non-dispatch.
+            use crate::forwarder::DispatchOutcome;
+            match (outcome, sent.get().copied()) {
+                // The dispatch stopped, because the check above said no.
+                (_, Some(Err(code))) => ("not_run", ShareReply::error(code, true)),
+                // The time was up while the call still waited for its turn or its
+                // route. Its dispatch isn't polled again, so it's never sent.
+                (None, None) => ("not_run", ShareReply::error(FED_NOT_READY, true)),
+                // Every other refusal of the dispatch comes before the hand-over, too.
+                (Some(DispatchOutcome::NotExposed), _) => {
                     ("not_run", ShareReply::error("fed_not_exposed", true))
                 }
                 // Share result frames have no binary marker (fed-wire
                 // §8.10), so a module's binary flag does not travel on a share
                 // reply. The shareable operations reply with JSON.
-                Some(crate::forwarder::DispatchOutcome::Response { body, .. }) => {
+                (Some(DispatchOutcome::Response { body, .. }), _) => {
                     ("recorded", cap_outcome(ShareResultKind::Response, body))
                 }
-                Some(crate::forwarder::DispatchOutcome::ModuleError(body)) => (
+                (Some(DispatchOutcome::ModuleError(body)), _) => (
                     "recorded",
                     cap_outcome(
                         ShareResultKind::Error,
@@ -961,7 +989,7 @@ async fn call(
                 // fall through to ambiguous below.
                 // If a declaration allowed the call, the process that made it is
                 // most likely gone, so the phone hears that it can try again.
-                Some(crate::forwarder::DispatchOutcome::NotDispatched(..)) => {
+                (Some(DispatchOutcome::NotDispatched(..)), _) => {
                     let code = if declared {
                         FED_NOT_READY
                     } else {
@@ -1014,6 +1042,15 @@ async fn call(
         return Ok(ShareReply::error(ERR_DISPATCH_AMBIGUOUS, false));
     }
     Ok(reply)
+}
+
+/// After admission, a refusal no longer tells which part of the exposure ended.
+fn fence_code(code: &'static str) -> &'static str {
+    if code == FED_NOT_READY {
+        code
+    } else {
+        "fed_not_exposed"
+    }
 }
 
 fn cap_outcome(kind: ShareResultKind, body: Vec<u8>) -> ShareReply {
