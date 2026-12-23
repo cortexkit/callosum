@@ -103,6 +103,7 @@ async fn registration_hook_observes_flushed_teardown_logs_before_returning() {
     assert!(!log_handle.fallback_active());
     let path = log_handle.path();
     let dispatch = tracing::Dispatch::new(tracing_subscriber::registry().with(layer));
+    let _second = fed_module::rdv_control::test_log::second_subscriber();
     let (handler, connection_end) = registration_handler();
     let hook = tokio::spawn(
         {
@@ -110,8 +111,8 @@ async fn registration_hook_observes_flushed_teardown_logs_before_returning() {
             async move {
                 handler.on_connection_end(ConnectionEnd::Goodbye).await;
                 let log = std::fs::read_to_string(path).unwrap();
-                assert!(log.contains("tearing down: registration connection closed"));
-                assert!(log.contains("teardown complete after"));
+                assert!(log.contains(r#"tearing down detail="registration connection closed""#));
+                assert!(log.contains("teardown complete elapsed_ms=0"));
             }
         }
         .with_subscriber(dispatch.clone()),
@@ -122,8 +123,8 @@ async fn registration_hook_observes_flushed_teardown_logs_before_returning() {
         .unwrap();
     assert!(!hook.is_finished());
     tracing::dispatcher::with_default(&dispatch, || {
-        tracing::info!(target: "callosum", "tearing down: registration connection closed");
-        tracing::info!(target: "callosum", "teardown complete after 0 ms");
+        tracing::info!(target: "callosum", detail = "registration connection closed", "tearing down");
+        tracing::info!(target: "callosum", elapsed_ms = 0, "teardown complete");
     });
     assert_eq!(log_handle.swallowed_writes(), 0);
     finish_registration_teardown(Some(log_handle), &handler.state.registration_teardown);

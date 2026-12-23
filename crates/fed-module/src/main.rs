@@ -804,7 +804,8 @@ fn open_boot_store(
     // later import of it skips the machine comparison, exactly as for a store
     // served by a daemon that predates the id.
     if let Err(error) = record_daemon_machine_id(&store, machine_id) {
-        tracing::warn!(target: "callosum", "{error}; continuing without it");
+        tracing::warn!(target: "callosum", %error,
+            "could not record this computer's machine id; continuing without it");
     }
     // The backup catalog only tells engram what to copy, so failing to write
     // it is logged rather than fatal: federation keeps running unbacked.
@@ -814,11 +815,13 @@ fn open_boot_store(
             .unwrap_or_else(|| std::path::Path::new("."));
         match fed_module::store::ensure_engram_catalog(store_dir) {
             Ok(true) => {
-                tracing::info!(target: "callosum", "wrote engram backup catalog in {}", store_dir.display())
+                tracing::info!(target: "callosum", path = %store_dir.display(),
+                    "wrote the backup catalog for Engram")
             }
             Ok(false) => {}
             Err(error) => {
-                tracing::warn!(target: "callosum", "could not write engram backup catalog in {}: {error}", store_dir.display())
+                tracing::warn!(target: "callosum", path = %store_dir.display(), %error,
+                    "could not write the backup catalog for Engram")
             }
         }
     }
@@ -1160,11 +1163,8 @@ async fn run_module(
     .map_err(|e| e.to_string())?
     .map_err(|e| format!("read restored devices awaiting the account registry: {e}"))?;
     if !restore_unconfirmed.is_empty() {
-        tracing::warn!(target: "callosum",
-            "{} device(s) restored from a trust backup stay refused until the account's \
-             registry lists them or they are paired again",
-            restore_unconfirmed.len()
-        );
+        tracing::warn!(target: "callosum", count = restore_unconfirmed.len(),
+            "devices restored from a trust backup stay refused until the account's registry lists them or they are paired again");
     }
     let roster = fed_module::roster::RosterAuthority::new();
     roster.set_restore_unconfirmed(restore_unconfirmed);
@@ -1459,7 +1459,7 @@ async fn run_module(
     // the log goes silent after the last request and cannot rule the module
     // in or out.
     let teardown_started = std::time::Instant::now();
-    tracing::info!(target: "callosum", "tearing down: {cause}");
+    tracing::info!(target: "callosum", detail = %cause, "tearing down");
     shutdown.cancel();
     assertion_grace_sweeper.abort();
     let tasks = ServeTasks {
@@ -1492,16 +1492,14 @@ async fn run_module(
             drain_cpair,
             async {
                 if let Some(remote_pairing) = shared.remote_pairing.get() {
-                    if !remote_pairing.drain(SERVE_SHUTDOWN_TIMEOUT).await {
-                        tracing::warn!(target: "callosum", "remote pairing tasks did not end within the shutdown budget; pending entries will recover at startup");
-                    }
+                    let ended = remote_pairing.drain(SERVE_SHUTDOWN_TIMEOUT).await;
+                    log_unfinished_remote_pairings(ended);
                 }
             },
             async {
                 if let Some(presence) = shared.dispatch.presence() {
-                    if !presence.drain(SERVE_SHUTDOWN_TIMEOUT).await {
-                        tracing::warn!(target: "callosum", "confirmation tasks did not end within the shutdown budget; some audit rows may be missing");
-                    }
+                    let ended = presence.drain(SERVE_SHUTDOWN_TIMEOUT).await;
+                    log_unfinished_confirmations(ended);
                 }
             },
             await_share_upkeep(share_upkeep, SERVE_SHUTDOWN_TIMEOUT),
@@ -1511,11 +1509,8 @@ async fn run_module(
     })
     .await;
     if share_upkeep_stopped {
-        tracing::info!(
-            target: "callosum",
-            "teardown complete after {} ms",
-            teardown_started.elapsed().as_millis()
-        );
+        tracing::info!(target: "callosum", elapsed_ms = teardown_started.elapsed().as_millis(),
+            "teardown complete");
     }
     result
 }
@@ -1610,17 +1605,32 @@ impl ServeTasks {
     }
 }
 
+fn log_unfinished_remote_pairings(ended: bool) {
+    if !ended {
+        tracing::warn!(target: "callosum", "remote pairing tasks did not end within the shutdown budget; pending entries will recover at startup");
+    }
+}
+
+fn log_unfinished_confirmations(ended: bool) {
+    if !ended {
+        tracing::warn!(target: "callosum", "confirmation tasks did not end within the shutdown budget; some audit rows may be missing");
+    }
+}
+
 async fn await_serve_task(name: &str, mut task: tokio::task::JoinHandle<()>, bound: Duration) {
     match tokio::time::timeout(bound, &mut task).await {
         Ok(Ok(())) => {}
         // Teardown cancels some of these tasks itself, so a cancellation
         // here is expected; only a panic is an error.
         Ok(Err(error)) if error.is_cancelled() => {
-            tracing::debug!(target: "callosum", "{name} cancelled during teardown")
+            tracing::debug!(target: "callosum", task = name,
+                "a background task was cancelled during teardown")
         }
-        Ok(Err(error)) => tracing::error!(target: "callosum", "{name} stopped: {error}"),
+        Ok(Err(error)) => tracing::error!(target: "callosum", task = name, %error,
+            "a background task stopped with an error"),
         Err(_) => {
-            tracing::warn!(target: "callosum", "{name} shutdown timed out; aborting");
+            tracing::warn!(target: "callosum", task = name,
+                "a background task did not end in time; aborting it");
             task.abort();
             let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
         }
@@ -1631,7 +1641,8 @@ async fn await_share_upkeep(task: tokio::task::JoinHandle<()>, bound: Duration) 
     match tokio::time::timeout(bound, task).await {
         Ok(Ok(())) => true,
         Ok(Err(error)) => {
-            tracing::error!(target: "callosum", "share upkeep stopped: {error}");
+            tracing::error!(target: "callosum", %error,
+                "the upkeep of shares stopped with an error");
             true
         }
         Err(_) => {
@@ -1683,7 +1694,7 @@ fn sigterm_stream() -> Option<tokio::signal::unix::Signal> {
     match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
         Ok(signal) => Some(signal),
         Err(error) => {
-            tracing::warn!(target: "callosum", "cannot listen for SIGTERM: {error}");
+            tracing::warn!(target: "callosum", %error, "cannot listen for the stop signal SIGTERM");
             None
         }
     }
@@ -1845,8 +1856,8 @@ fn log_local_management_call(
 ) {
     let caller = local_caller_detail(caller);
     let outcome = local_outcome_label(outcome);
-    tracing::debug!(target: "callosum",
-        "local {operation} caller {caller} {outcome} in {elapsed_ms}ms");
+    tracing::debug!(target: "callosum", operation, caller, outcome, elapsed_ms,
+        "a call from a local module ended");
 }
 
 #[async_trait::async_trait]
@@ -2890,11 +2901,9 @@ impl ModuleHandler for FedModuleHandler {
             let deadline_unix_ms = deadline
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |since| since.as_millis());
-            tracing::info!(target: "callosum",
-                "drain notice from the daemon ({reason:?}, deadline {deadline_unix_ms} unix ms): \
-                 refusing new peer calls; {} admitted mutating call(s) still to record",
-                drain.ledgered_in_flight()
-            );
+            tracing::info!(target: "callosum", detail = ?reason, deadline_at_ms = deadline_unix_ms,
+                count = drain.ledgered_in_flight(),
+                "drain notice from the daemon: refusing new calls from peers; the count is the calls that still have to be recorded");
         }
         let store = self
             .state
@@ -3168,7 +3177,8 @@ async fn read_push_device(
 }
 
 fn push_device_lookup_error(error: String) -> HandlerOutcome {
-    tracing::warn!(target: "callosum", "callosum.push_device_read failed: {error}");
+    tracing::warn!(target: "callosum", %error,
+        "could not read the devices that can receive a push");
     push_device_read_unavailable()
 }
 
@@ -3354,7 +3364,8 @@ fn handle_local_effect_status_value(store: &FedStore, value: &Value) -> HandlerO
             local_effect_status_response(row, &effect.incarnation, store.effect_incarnation())
         }
         Err(e) => {
-            tracing::error!(target: "callosum", "fed.effect_status send-log lookup failed: {e}");
+            tracing::error!(target: "callosum", error = %e,
+                "could not look up a call in the send log to answer for its outcome");
             return HandlerOutcome::Error {
                 code: "fed_internal".to_string(),
                 message: "send-log lookup failed".to_string(),
@@ -4579,10 +4590,9 @@ mod tests {
     pub(super) static MANAGEMENT_CALL_LOG: tokio::sync::Mutex<()> =
         tokio::sync::Mutex::const_new(());
 
-    /// Every local management call leaves one `callosum` DEBUG line starting
-    /// `local ` with
-    /// the operation, the caller, the outcome and the elapsed time, and never
-    /// with params or body text. Driven through the real serve path (route
+    /// Every local management call leaves one `callosum` DEBUG line with the
+    /// operation, the caller, the outcome and the elapsed time, and never with
+    /// params or body text. Driven through the real serve path (route
     /// bind, request, reply) so the log wiring itself is what is tested, not a
     /// formatting helper.
     #[tokio::test]
@@ -4931,8 +4941,8 @@ mod tests {
                 record.target == "callosum"
                     && record
                         .message
-                        .strip_prefix("local ")
-                        .and_then(|message| message.split_once(" caller "))
+                        .strip_prefix("a call from a local module ended operation=")
+                        .and_then(|message| message.split_once(" caller="))
                         .is_some_and(|(operation, _)| {
                             expected.iter().any(|(wanted, _, _)| operation == *wanted)
                         })
@@ -4956,7 +4966,7 @@ mod tests {
                     panic!("no log line for {operation} {caller} {outcome}: {local:?}")
                 });
             assert!(
-                line.message.contains(" in ") && line.message.ends_with("ms"),
+                line.message.contains(" elapsed_ms="),
                 "the line carries the elapsed time: {}",
                 line.message
             );

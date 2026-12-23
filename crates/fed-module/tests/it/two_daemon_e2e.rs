@@ -790,8 +790,8 @@ fn callosum_log(data_home: &Path) -> String {
 /// Wait until callosum's log shows `cause` as a teardown cause followed by the
 /// teardown's completion line, and panic naming what is missing otherwise.
 async fn wait_for_teardown_logged(data_home: &Path, cause: &str) {
-    let started = format!("tearing down: {cause}");
-    let completed = "teardown complete after";
+    let started = format!("tearing down detail=\"{cause}\"");
+    let completed = "teardown complete elapsed_ms=";
     // The connection-end hook allows main up to 20 s to tear down and flush
     // its logs before the SDK exits. Bound the positive wait outside that
     // budget so a stalled teardown still produces a named test failure.
@@ -1063,15 +1063,17 @@ async fn call_origin_and_claims_cross_two_daemons_in_provider_scope_stamps() {
         (&rig.origin, rig.serving_fp.as_str()),
         (&rig.serving, &origin_key.fingerprint()),
     ] {
-        let prefix = format!("({}) settled features [", &peer[..8]);
+        let hello = format!("settled the features of the session peer_id={peer} ");
         let deadline = Instant::now() + SETUP_TIMEOUT;
         loop {
             let log = callosum_log(&daemon.rig.join("data"));
             let mut seen = false;
             for features in log.lines().filter_map(|line| {
-                line.split_once(&prefix)?
+                line.split_once(&hello)?
                     .1
-                    .split_once(']')
+                    .split_once(" features=\"")?
+                    .1
+                    .split_once('"')
                     .map(|(features, _)| features)
             }) {
                 seen = true;
