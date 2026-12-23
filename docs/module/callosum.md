@@ -117,9 +117,13 @@ is paired all the same, but can't approve anything. `ck callosum peer access
 The phone can then use the actions that modules offer to phones. To allow more,
 add `--group <group>` with the name of a permission group. Use `--class app` for
 the desktop app, or `--class sim` for a simulator, which gets only what its group
-allows. QR pairing needs an
-enrolled computer that the device can reach on your local network. If the
+allows. If the
 device has no camera, copy and paste the printed `ckpair:` text instead.
+
+QR pairing needs an enrolled computer. The phone connects to it directly if it can
+reach it, and otherwise through your account, for example from mobile data to a
+rented server. For that, the computer must be online in your account, and so must
+the phone.
 
 ### Pair two computers
 
@@ -367,12 +371,10 @@ When these start, your computer may ask for permission:
   notes that in the device list for apps to show; Windows and Linux have no
   such setting that it could read.
 - **Windows** may ask in its firewall whether to allow incoming connections. If
-  you say no, your devices connect through the relay, and pairing a phone with
-  a QR code may not work.
+  you say no, your devices connect through the relay.
 
-Pairing another computer from your account's list, or through a computer you
-have already paired, doesn't need direct connections: it also works through
-the relay.
+Pairing doesn't need direct connections. With a QR code, from your account's list or
+through a computer you have already paired, it also works through the relay.
 
 ### Router port mapping
 
@@ -940,15 +942,17 @@ account doesn't count at all.
 
 ### A phone can't connect
 
-- For QR pairing, the phone must reach this computer on the local network.
-  Check that both are on the same network and that `/network/listen_address`
-  isn't empty. If Windows asked whether to allow incoming connections, they must
-  be allowed. If it still fails, pair from your account's list instead.
+- For QR pairing, the phone connects directly if it can reach this computer, and
+  otherwise through your account. If neither works, check that this computer is
+  online in your account (its [health](#health) says so if it isn't) and that the
+  phone is signed in to the same account. An older phone app may only connect directly: then both must be
+  on the same network, `/network/listen_address` must not be empty, and if Windows
+  asked whether to allow incoming connections, they must be allowed.
 - If the QR code expired (after five minutes), run the command again. If the
   command says a device used the code but wasn't added, someone may have
   photographed the code: run it again.
-- Check that the computer's firewall allows inbound TCP on the port in
-  `/network/listen_address`.
+- For direct connections, check that the computer's firewall allows inbound TCP on
+  the port in `/network/listen_address`.
 - If the phone app was reinstalled and its stored keys were cleared, the phone
   has a new key and is a new device to Connected Devices. Pair it again.
 

@@ -2414,7 +2414,13 @@ its device-access switches; simulators have no eligible declarations. If given,
 --group <group>` (also `--expose-profile`). The group adds to the declarations;
 an unknown group returns `fed_bad_request` without replacing the current window.
 A signed, account-bound device snapshot
-and a LAN IPv4 listener are required. The payload is the exact encoded string
+is required, and at least one way for a phone to use the code: a LAN IPv4 address
+that accepts connections, which then goes into the code, or a connection to the
+account service, over which the phone opens a relay pipe (fed-wire §3.6). With only
+the second, the code holds no address. With neither, the answer is
+`fed_target_unavailable` with a message that names both, and no window opens. While
+callosum still starts, the answer is `fed_not_ready`, so that a code doesn't leave
+out an address that comes a moment later. The payload is the exact encoded string
 the CLI renders, accepted by the existing QR decoder, not an image or a second
 envelope. It contains a fresh pairing secret: render it locally, never log it.
 `window_id` is a positive JSON integer, and `expires_at_ms` is Unix milliseconds.
@@ -2477,10 +2483,11 @@ Notices are current state followed by changes, not a replay log:
 the intermediate handshake claim. `fingerprint` is always the full 32-character
 lowercase hex key fingerprint, never null. `device_name` is the account registry
 name passed through `display_safe`, or JSON `null` when no name is available;
-an empty name stays empty. `source_addr` is the source IP without a port for
-both `claimed` and `foreign_attempt` (IPv6 has no socket brackets). No fallback
+an empty name stays empty. For both `claimed` and `foreign_attempt`, `source_addr`
+is an IP without a port (IPv6 has no socket brackets), or the word `relay` for a
+device that came over the account's relay. No fallback
 device name or source address is invented. A pending claim missing a peer key
-or valid source IP is a store inconsistency: callosum logs an ERROR and emits
+or valid source is a store inconsistency: callosum logs an ERROR and emits
 `expired` instead of `claimed`, then ends the stream.
 Each foreign source is reported at most once per subscription. The only terminal
 notices are `granted`, `declined`, and `expired`; exactly one is emitted, then the
@@ -2498,7 +2505,8 @@ every 2 seconds, which finds changes made by another process such as a CLI
 command. Unsubscribe, route loss or connection loss cancels the handler and
 stops reading without a terminal notice or declining the window.
 
-`test-vectors/pairing-qr-watch/events.json` pins exact serialized StreamData
+`test-vectors/pairing-qr-watch/events.json`, and `test-vectors/pairing-qr-watch-v2/events.json`
+with the two `relay` notices added, pin exact serialized StreamData
 bodies generated from the production typed builder, including null and present
 device names. Field order is fixed: `state` first, then `source_addr` for
 `foreign_attempt`; for `claimed`, `device_name`, `source_addr`, `fingerprint`.
@@ -4495,3 +4503,4 @@ the test-vector set that publishes them.
 | `android-proof-v1.1` | Added `session_proven` to the reply of `callosum.own_proof_read`: whether the session that asks is proven. The other samples of `android-proof-v1` are unchanged. |
 | Full account | Named what `cloud_code` `activation_pending` means when a join is approved. No message changes. |
 | `computer-pairing-ops-v10` | Added the optional `app` of `callosum.pairing_computer_confirm`, and the optional `window_id` of `callosum.remote_pairing_batch_open` and `callosum.approval_key_confirm`, so that Alfonso needs one question instead of three for a new computer. Without these members nothing changes. |
+| `pairing-qr-watch-v2` | A QR pairing can come over the account's relay: `source_addr` in `callosum.pairing_qr_watch` is then the word `relay`, and `callosum.pairing_qr_open` shows a code without an address if this computer is connected to the account service. |

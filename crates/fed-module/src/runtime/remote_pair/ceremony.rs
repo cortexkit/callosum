@@ -18,6 +18,12 @@ pub(crate) enum Accepted {
     Status(StatusGuard, Instant),
 }
 
+/// What the first message on an unpaired device's relay pipe turned out to be.
+pub(crate) enum RelayPurpose {
+    Remote(Accepted),
+    Qr(crate::qr_pairing::Pending),
+}
+
 pub(crate) struct LegGuard {
     pub(super) window: Arc<TargetWindow>,
     pub(super) id: String,
@@ -208,6 +214,8 @@ impl RemotePairHub {
         )
     }
 
+    /// Whether to take the pipe that `device`, which isn't admitted to ordinary
+    /// sessions, opened: for this ceremony, for its status or for a QR pairing.
     pub(crate) async fn redeem(&self, ticket: &RelayGrantTicket, device: PublicKey) -> bool {
         self.config.get().is_some_and(|config| {
             RelayNoiseRole::for_side(ticket.grant().side) == RelayNoiseRole::Responder
@@ -216,57 +224,81 @@ impl RemotePairHub {
                     device.as_bytes(),
                     config.keypair.public().as_bytes(),
                 ) == Ok(wire::Mode::DeviceRelay)
-        }) && (self.live_target(device) || self.status_candidate(device).await)
+        }) && (self.live_target(device)
+            || self.status_candidate(device).await
+            || self.qr_window_admits(device, false).await)
     }
 
     pub(crate) fn accept_relay(self: &Arc<Self>, ticket: RelayGrantTicket, device: PublicKey) {
         let hub = Arc::clone(self);
         self.spawn_tracked(async move {
-            let Ok(permit) = hub.relay_half_open.try_acquire() else {
+            let Some(pipe_slot) = hub.relay_slot(device) else {
                 return;
             };
-            if !hub
-                .relay_openers
-                .lock()
-                .is_ok_and(|mut openers| openers.insert(device))
-            {
-                return;
-            }
-            let opener = RelayOpener { hub: &hub, device };
             let Some(config) = hub.config.get() else {
                 return;
             };
-            let establishment = async {
-                let mut stream = connect_relay_carrier_for_pairing(
+            let hold = Instant::now() + Duration::from_secs(wire::HOLD_S);
+            let first_message = async {
+                let connect = connect_relay_carrier_for_pairing(
                     &config.keypair,
                     device,
                     &ticket,
                     Some(&hub.store),
-                )
-                .await
-                .ok()?;
+                );
+                let mut stream = tokio::time::timeout_at(hold, connect).await.ok()?.ok()?;
                 let accepted = Instant::now();
-                let msg1 = read_handshake_record::<96>(&mut stream).await.ok()?;
-                let (noise, slot) = hub
-                    .try_remote_accept(
-                        &mut stream,
-                        &msg1,
-                        &config.keypair,
-                        wire::Mode::DeviceRelay,
-                        accepted,
-                        Some(device),
-                    )
-                    .await?;
-                Some((stream, noise, slot))
+                let first_by = hub.first_message_deadline(device, false, hold).await;
+                let read = read_handshake_record::<96>(&mut stream);
+                let msg1 = tokio::time::timeout_at(first_by, read).await.ok()?.ok()?;
+                let answer_by = if first_by > hold {
+                    Instant::now() + HANDSHAKE_TIMEOUT
+                } else {
+                    hold
+                };
+                Some((stream, msg1, accepted, answer_by))
+            };
+            let establishment = async {
+                let (mut stream, msg1, accepted, answer_by) = first_message.await?;
+                let answer = async {
+                    let remote = hub
+                        .try_remote_accept(
+                            &mut stream,
+                            &msg1,
+                            &config.keypair,
+                            wire::Mode::DeviceRelay,
+                            accepted,
+                            Some(device),
+                        )
+                        .await;
+                    let (noise, purpose) = match remote {
+                        Some((noise, slot)) => (noise, RelayPurpose::Remote(slot)),
+                        None => {
+                            let (noise, pending) = hub
+                                .try_qr_accept(&mut stream, &msg1, &config.keypair, device, false)
+                                .await?;
+                            (noise, RelayPurpose::Qr(pending))
+                        }
+                    };
+                    Some((noise, purpose))
+                };
+                let (noise, purpose) = tokio::time::timeout_at(answer_by, answer).await.ok()??;
+                Some((stream, noise, purpose))
             };
             let admitted = tokio::select! {
                 biased;
                 () = config.shutdown.cancelled() => return,
-                result = tokio::time::timeout(Duration::from_secs(wire::HOLD_S), establishment) => result,
+                admitted = establishment => admitted,
             };
-            drop((opener, permit));
-            if let Ok(Some((stream, noise, slot))) = admitted {
-                hub.run_accepted(stream, noise, slot).await;
+            drop(pipe_slot);
+            match admitted {
+                Some((stream, noise, RelayPurpose::Remote(slot))) => {
+                    hub.run_accepted(stream, noise, slot).await;
+                }
+                Some((stream, noise, RelayPurpose::Qr(pending))) => {
+                    hub.spawn_qr_quarantine(stream, noise, pending);
+                }
+                None => {}
             }
         });
     }
@@ -908,19 +940,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
         .unwrap_or(Err(GrantFailure::Refused(EndFailure::untyped(
             "grant_worker_failed",
         ))))
-    }
-}
-
-struct RelayOpener<'a> {
-    hub: &'a RemotePairHub,
-    device: PublicKey,
-}
-
-impl Drop for RelayOpener<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut openers) = self.hub.relay_openers.lock() {
-            openers.remove(&self.device);
-        }
     }
 }
 

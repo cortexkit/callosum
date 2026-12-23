@@ -93,7 +93,8 @@ impl Rig {
     }
 
     fn with_keys(confirmer: DeviceKeypair, device: DeviceKeypair) -> Self {
-        let fixture = Fixture::new();
+        let mut fixture = Fixture::new();
+        fixture.local = crate::runtime::stand_in_relay::signing(&fixture.local);
         fixture.seed(&[device.public(), confirmer.public()]);
         let store = &fixture.store;
         store
@@ -1751,6 +1752,70 @@ async fn expect_typed_done(link: &mut Link, expected: wire::Window, bye: wire::B
     assert!(
         matches!(link.next().await, FedHeader::RemotePairDone { window, outcome: wire::DoneOutcome::NotGranted } if window == expected)
     );
+}
+
+/// The computer shows a QR code while another computer adds the same phone.
+/// The phone's first message says which of the two it means.
+#[tokio::test]
+async fn a_relay_pipe_serves_the_pairing_that_its_first_message_names() {
+    use crate::runtime::stand_in_relay::{relay_ticket, stand_in_relay};
+    use fed_core::rdv::PipeSide;
+    let rig = Rig::with_keys(
+        DeviceKeypair::generate().unwrap(),
+        DeviceKeypair::generate_for_app().unwrap(),
+    );
+    let (device, own) = (Arc::new(rig.device.clone()), rig.fixture.local.public());
+    let mut link = rig.control().await;
+    let window = rig.open_window(&mut link).await;
+    let qr = rig.fixture.open();
+    let pipe = || async {
+        let (relay, _relay) = stand_in_relay().await;
+        rig.hub.accept_relay(
+            relay_ticket(relay, PipeSide::B, device.public()),
+            device.public(),
+        );
+        let ticket = relay_ticket(relay, PipeSide::A, own);
+        let opened =
+            cortexkit_fed_client::open_relay_pipe(&*device, &*device, own, &ticket, |_| {});
+        timeout(WAIT, opened).await.unwrap().unwrap()
+    };
+
+    let mut remote = pipe().await;
+    let mode = wire::Mode::DeviceRelay;
+    let mut noise =
+        initiate_remote_pairing(&mut remote, device.clone(), own, wire::Purpose::Pair, mode)
+            .await
+            .expect("the ceremony of the other computer");
+    let mut bytes = Vec::new();
+    timeout(WAIT, noise.recv_chunk(&mut remote, &mut bytes))
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, frame) = wire::Decoder::new().feed(&bytes).unwrap();
+    assert!(
+        matches!(frame, Some(wire::ReceivedFrame::Frame(Frame::Window(binding))) if binding.window == window)
+    );
+    assert_eq!(rig.fixture.row(qr).state, "open");
+    assert_eq!(rig.hub.qr_trials.window_trials_for_test(qr), None);
+
+    let mut scanned = pipe().await;
+    fed_core::transport::initiate_qr_pairing(
+        &mut scanned,
+        device.clone(),
+        own,
+        &rig.fixture.secret,
+    )
+    .await
+    .expect("the QR pairing");
+    let row = rig.fixture.row(qr);
+    assert_eq!(
+        (row.state.as_str(), row.peer),
+        ("pending", Some(device.public()))
+    );
+    assert!(rig.hub.live_target(device.public()));
+    rig.shutdown.cancel();
+    drop((remote, scanned));
+    assert!(rig.hub.drain(WAIT).await);
 }
 
 #[tokio::test]

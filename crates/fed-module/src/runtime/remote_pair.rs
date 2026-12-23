@@ -24,11 +24,13 @@ use tokio_util::task::TaskTracker;
 
 #[path = "remote_pair/ceremony.rs"]
 mod ceremony;
-pub(crate) use ceremony::Accepted;
+pub(crate) use ceremony::{Accepted, RelayPurpose};
 #[path = "remote_pair/approval_key.rs"]
 pub(crate) mod approval_key;
 #[path = "remote_pair/arbiter.rs"]
 mod arbiter;
+#[path = "remote_pair/qr_relay.rs"]
+mod qr_relay;
 pub use approval_key::handle_approval_key_confirm;
 #[path = "remote_pair/batch.rs"]
 pub(crate) mod batch;
@@ -373,8 +375,12 @@ pub struct RemotePairHub {
     targets: Mutex<HashMap<PublicKey, Arc<TargetWindow>>>,
     status: Mutex<HashMap<PublicKey, Instant>>,
     status_active: Mutex<std::collections::HashSet<PublicKey>>,
+    /// Relay pipes of unpaired devices in their handshake, whether for this
+    /// ceremony or for a QR pairing.
     relay_half_open: tokio::sync::Semaphore,
     relay_openers: Mutex<std::collections::HashSet<PublicKey>>,
+    /// Failed QR trials, counted for the listener and for relay pipes together.
+    pub(crate) qr_trials: Arc<crate::qr_pairing::TrialLimits>,
     pub(crate) confirmer: confirmer::Confirmer,
     arbiter: arbiter::Arbiter,
     pub(crate) batches: batch::Coordinator,
@@ -438,6 +444,7 @@ impl RemotePairHub {
             status_active: Mutex::default(),
             relay_half_open: tokio::sync::Semaphore::new(crate::runtime::LISTENER_HALF_OPEN_CAP),
             relay_openers: Mutex::default(),
+            qr_trials: Arc::default(),
             confirmer: confirmer::Confirmer::default(),
             arbiter: arbiter::Arbiter::default(),
             batches: batch::Coordinator::default(),

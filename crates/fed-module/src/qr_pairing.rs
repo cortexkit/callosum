@@ -1,8 +1,10 @@
-//! Listener-only QR admission and quarantine. No pairing socket is handed to a
-//! hello exchange or session driver until a later, ordinary pinned dial.
+//! QR admission and quarantine, for a direct connection and for a relay pipe.
+//! No pairing connection is handed to a hello exchange or session driver until
+//! a later, ordinary pinned dial.
 use std::{
     collections::HashMap,
-    net::IpAddr,
+    fmt,
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -15,6 +17,7 @@ use fed_core::{
     pairing::{
         confirmation_words, pairing_trial, plain_ik_trial, typed_words_audit_hash,
         PairingAttestation, PendingFrames, PlainIkTrial, ProofChallenge, ReceivedProof,
+        ResponderHandshake,
     },
     transport::{read_handshake_record, NoiseSession, RecordReader},
 };
@@ -174,8 +177,65 @@ const GLOBAL_FAILED_TRIALS: u32 = 256;
 /// Sources with a failed trial in the current period that are tracked at once.
 const TRACKED_TRIAL_SOURCES: usize = 4096;
 
+/// What the listener shows, logs and stores as the source of an attempt that
+/// came over the account's relay, where a direct one has an address.
+pub(crate) const RELAY_SOURCE: &str = "relay";
+
+/// Where a pairing attempt comes from.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Source {
+    Address(SocketAddr),
+    /// A relay pipe, opened by the device that its grant names. The pipe's
+    /// far end is the relay itself, so there is no address of the device.
+    Relay(PublicKey),
+}
+
+impl Source {
+    /// The source without a port, which changes with every connection.
+    fn host(self) -> String {
+        match self {
+            Self::Address(address) => address.ip().to_string(),
+            Self::Relay(_) => RELAY_SOURCE.into(),
+        }
+    }
+}
+
+impl fmt::Display for Source {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Address(address) => address.fmt(f),
+            Self::Relay(_) => f.write_str(RELAY_SOURCE),
+        }
+    }
+}
+
+/// What failed trials are counted by. An address is keyed as the listener keys
+/// it, so an IPv6 host can't get a fresh count by rotating addresses inside its
+/// /64. Behind a relay every device has the relay's address, so the device
+/// itself is counted: the account service vouches for its key in the grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum TrialSource {
+    Address(IpAddr),
+    Device(PublicKey),
+}
+
+impl From<IpAddr> for TrialSource {
+    fn from(address: IpAddr) -> Self {
+        Self::Address(crate::listener_rate::source_key(address))
+    }
+}
+
+impl From<Source> for TrialSource {
+    fn from(source: Source) -> Self {
+        match source {
+            Source::Address(address) => address.ip().into(),
+            Source::Relay(device) => Self::Device(device),
+        }
+    }
+}
+
 struct FailedTrials {
-    sources: HashMap<IpAddr, (Instant, u32)>,
+    sources: HashMap<TrialSource, (Instant, u32)>,
     global: Option<(Instant, u32)>,
     window: Option<(i64, i64)>,
 }
@@ -272,12 +332,10 @@ impl TrialLimits {
         }
     }
     /// Whether a trial from `source` may use the open window's PSK, and, when
-    /// `failed`, record that a trial from it failed. Sources are keyed as the
-    /// listener keys them, so an IPv6 host can't get a fresh count by
-    /// rotating addresses inside its /64. Only a failure creates a source's
-    /// entry: the check made before every trial records nothing.
-    fn allowed(&self, source: IpAddr, failed: bool) -> bool {
-        let source = crate::listener_rate::source_key(source);
+    /// `failed`, record that a trial from it failed. Only a failure creates a
+    /// source's entry: the check made before every trial records nothing.
+    fn allowed(&self, source: impl Into<TrialSource>, failed: bool) -> bool {
+        let source = source.into();
         let now = Instant::now();
         let mut limits = self.failures.lock().unwrap_or_else(|e| e.into_inner());
         limits
@@ -428,7 +486,7 @@ pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     local: &DeviceKeypair,
     pins: &[PublicKey],
     store: Arc<FedStore>,
-    source: std::net::SocketAddr,
+    source: SocketAddr,
     limits: &TrialLimits,
 ) -> Result<Accepted, AcceptError> {
     accept_with_computer_pairing(
@@ -444,6 +502,235 @@ pub(crate) async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     .await
 }
 
+/// One message 1 tried against the open window, before anything is claimed or
+/// answered. The same for every carrier.
+struct WindowTrial {
+    window: Option<QrWindow>,
+    /// Whether the limiters admitted this source.
+    allowed: bool,
+    /// The window's failed trials before this one, if a trial was reserved.
+    reserved: Option<i64>,
+}
+
+/// Try message 1 with the secret of the open window, if `admits` accepts that
+/// window. Without a usable one the same work is done with a dummy secret, so
+/// a refusal takes as long either way.
+async fn window_trial(
+    message1: &[u8; 96],
+    local: &Arc<DeviceKeypair>,
+    store: &Arc<FedStore>,
+    source: Source,
+    limits: &TrialLimits,
+    admits: impl Fn(&QrWindow) -> bool,
+) -> Result<(WindowTrial, Option<ResponderHandshake>), AcceptError> {
+    let lookup = store.clone();
+    #[cfg(test)]
+    limits.record_work(TrialWork::WindowRead);
+    let window = blocking(move || lookup.qr_trial_window(now_ms()))
+        .await?
+        .filter(admits);
+    let allowed = limits.allowed(source, false);
+    let reserved = window
+        .as_ref()
+        .filter(|_| allowed)
+        .and_then(|row| limits.reserve_window_trial(row));
+    let usable = reserved.is_some();
+    let psk = window.as_ref().filter(|_| usable).map(|row| &row.psk);
+    #[cfg(test)]
+    limits.record_work(TrialWork::PairingTrial {
+        dummy_psk: psk.is_none(),
+    });
+    let handshake = pairing_trial(message1, local.clone(), psk).map_err(|e| e.to_string())?;
+    let trial = WindowTrial {
+        window,
+        allowed,
+        reserved,
+    };
+    Ok((trial, handshake))
+}
+
+impl WindowTrial {
+    /// Hand the reserved trial back, for a message that was no guess at the
+    /// secret.
+    fn release(&self, limits: &TrialLimits) {
+        if let (Some(row), Some(_)) = (self.window.as_ref(), self.reserved) {
+            limits.release_window_trial(row.id);
+        }
+    }
+
+    /// Count a failed trial against its source and everybody together. The
+    /// caller stores the window's count with [`record_failed_trial`].
+    fn refuse(self, source: Source, limits: &TrialLimits) -> AcceptError {
+        limits.allowed(source, true);
+        // Persist only reserved trials: once the window budget is exhausted,
+        // further dummy trials must not queue unbounded background writes.
+        AcceptError::Refused {
+            counter: self
+                .window
+                .and_then(|row| self.reserved.map(|previous| (row.id, previous + 1))),
+        }
+    }
+
+    /// Claim the window for the device that `handshake` authenticated, and
+    /// only then answer with message 2.
+    async fn claim<S: AsyncRead + AsyncWrite + Unpin>(
+        self,
+        handshake: ResponderHandshake,
+        stream: &mut S,
+        own: PublicKey,
+        store: Arc<FedStore>,
+        source: Source,
+        limits: &TrialLimits,
+    ) -> Result<(NoiseSession, Pending), AcceptError> {
+        #[cfg(test)]
+        if let Some(barrier) = &limits.before_claim {
+            barrier.wait().await;
+        }
+        let id = self.window.as_ref().ok_or("missing pairing window")?.id;
+        // The monotonic deadline starts no later than the durable claim;
+        // neither disk latency nor inbound traffic can extend it.
+        let deadline = Instant::now() + Duration::from_millis(QR_PENDING_MS);
+        let peer = handshake.initiator_static;
+        let failed_trials = self.reserved.ok_or("missing trial reservation")?;
+        let claim = store.clone();
+        let (outcome, guard) = blocking(move || {
+            let outcome = claim.qr_claim_with_failed_trials(
+                id,
+                peer,
+                &source.to_string(),
+                now_ms(),
+                failed_trials,
+            )?;
+            let guard = outcome.claimed.then(|| HandshakeClaim {
+                store: claim,
+                id,
+                armed: true,
+            });
+            Ok((outcome, guard))
+        })
+        .await?;
+        let Some(mut guard) = guard else {
+            if outcome.foreign_attempt_recorded {
+                tracing::warn!(target: "runtime", window_id = id, peer_id = %peer.fingerprint(),
+                    address = %source.host(),
+                    "refused a QR pairing with a device that isn't on this account; the window stays open");
+            }
+            limits.allowed(source, true);
+            return Err("pairing claim refused".into());
+        };
+        // The name comes from the account's device list; filter it like any
+        // displayed name so a control character or newline in it can't
+        // forge a log line.
+        let device_name = fed_core::pairing::display_safe(
+            outcome
+                .device_name
+                .as_deref()
+                .unwrap_or("(no name from the registry)"),
+        );
+        tracing::info!(target: "runtime", window_id = id, peer_id = %peer.fingerprint(),
+            name = %device_name, address = %source,
+            "a device claimed a QR pairing window; waiting up to 120 s for the operator to type the words");
+        let completed = handshake.finish().map_err(|e| e.to_string())?;
+        let handshake_hash = completed.handshake_hash;
+        let digest =
+            typed_words_audit_hash(&confirmation_words(&completed.handshake_hash).join(" "));
+        let pending_store = store.clone();
+        if !blocking(move || pending_store.qr_pending(id, &digest)).await? {
+            return Err("pairing window replaced".into());
+        }
+        let noise = match completed.send_message2(stream).await {
+            Ok(noise) => noise,
+            Err(error) => {
+                let retirement = retire_disconnected(store, id);
+                guard.armed = false;
+                let _ = retirement.await;
+                return Err(error.to_string().into());
+            }
+        };
+        guard.armed = false;
+        let pending = Pending {
+            id,
+            deadline,
+            handshake_hash,
+            own,
+        };
+        Ok((noise, pending))
+    }
+}
+
+/// Store the count of a window's failed trials. This runs in the background, so
+/// a slow write can't tell the other side that a window is open.
+pub(crate) fn record_failed_trial(store: Arc<FedStore>, counter: Option<(i64, i64)>) {
+    let Some((id, failed_trials)) = counter else {
+        return;
+    };
+    drop(crate::blocking::start_blocking(
+        "QR failed trial counter",
+        move || {
+            if let Err(error) = store.qr_failed_trial(id, failed_trials) {
+                tracing::debug!(target: "runtime", %error,
+                    "QR refusal counter write failed");
+            }
+        },
+    ));
+}
+
+/// Whether the open window is one that `device` may claim over a relay pipe.
+/// `paired` says that this computer already trusts the device. Such a device
+/// has nothing to pair, so only an attest-only window that names it counts;
+/// otherwise its pipe could use up a window meant for a new phone.
+pub(crate) fn admits_relay_device(window: &QrWindow, device: PublicKey, paired: bool) -> bool {
+    match window.attest_target {
+        Some(target) => target == device,
+        None => !paired,
+    }
+}
+
+/// Try message 1 of a relay pipe as a QR pairing. `device` is the device that
+/// the pipe's grant names; see [`admits_relay_device`] for `paired`.
+#[allow(clippy::too_many_arguments)] // The same inputs as a direct connection, and the grant's device.
+pub(crate) async fn accept_over_relay<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    message1: &[u8; 96],
+    local: &Arc<DeviceKeypair>,
+    store: Arc<FedStore>,
+    device: PublicKey,
+    paired: bool,
+    limits: &TrialLimits,
+) -> Result<(NoiseSession, Pending), AcceptError> {
+    // An unpaired device can still believe that it is paired, and then it asks
+    // for ordinary sessions, too. Those are no guesses at the code's secret and
+    // must not use up its trials.
+    if !paired {
+        #[cfg(test)]
+        limits.record_work(TrialWork::PlainIkTrial);
+        if let PlainIkTrial::Unknown(key) =
+            plain_ik_trial(message1, local.clone(), &[]).map_err(|e| e.to_string())?
+        {
+            return Err(AcceptError::Unknown(key));
+        }
+    }
+    let source = Source::Relay(device);
+    let (trial, handshake) = window_trial(message1, local, &store, source, limits, |window| {
+        admits_relay_device(window, device, paired)
+    })
+    .await?;
+    let Some(handshake) = handshake else {
+        return Err(trial.refuse(source, limits));
+    };
+    // A claim uses the window up, so this comes first: whoever holds the secret
+    // but not the key that opened the pipe must not be able to spend it.
+    if handshake.initiator_static != device {
+        tracing::warn!(target: "runtime", window_id = trial.window.as_ref().map(|row| row.id),
+            peer_id = %device.fingerprint(), address = %source,
+            "refused a QR pairing whose key isn't the one of the device that opened the relay pipe; the window stays open");
+        return Err(trial.refuse(source, limits));
+    }
+    trial
+        .claim(handshake, stream, local.public(), store, source, limits)
+        .await
+}
+
 /// [`accept`], with the computer pairing trial (fed-wire §3.8) after both
 /// §3.6 trials refuse: a message 1 neither of them takes is tried once more
 /// under the computer pairing prologue, whether or not a window is open.
@@ -455,7 +742,7 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
     local: &Arc<DeviceKeypair>,
     pins: &[PublicKey],
     store: Arc<FedStore>,
-    source: std::net::SocketAddr,
+    source: SocketAddr,
     limits: &TrialLimits,
     cpair: Option<(&crate::cpair_runtime::CpairHub, Instant)>,
     remote_pairing: Option<(&Arc<crate::remote_pair_runtime::RemotePairHub>, Instant)>,
@@ -483,181 +770,85 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
         PlainIkTrial::Unknown(key) => return Err(AcceptError::Unknown(key)),
         PlainIkTrial::Failed => {}
     }
-    let lookup = store.clone();
-    #[cfg(test)]
-    limits.record_work(TrialWork::WindowRead);
-    let window = blocking(move || lookup.qr_trial_window(now_ms())).await?;
-    let allowed = limits.allowed(source.ip(), false);
-    let previous_trials = window
-        .as_ref()
-        .filter(|_| allowed)
-        .and_then(|row| limits.reserve_window_trial(row));
-    let usable = previous_trials.is_some();
-    let psk = window.as_ref().filter(|_| usable).map(|row| &row.psk);
-    #[cfg(test)]
-    limits.record_work(TrialWork::PairingTrial {
-        dummy_psk: psk.is_none(),
-    });
-    match pairing_trial(&message1, local.clone(), psk).map_err(|e| e.to_string())? {
-        Some(handshake) => {
-            #[cfg(test)]
-            if let Some(barrier) = &limits.before_claim {
-                barrier.wait().await;
-            }
-            let id = window.as_ref().ok_or("missing pairing window")?.id;
-            // The monotonic deadline starts no later than the durable claim;
-            // neither disk latency nor inbound traffic can extend it.
-            let deadline = Instant::now() + Duration::from_millis(QR_PENDING_MS);
-            let peer = handshake.initiator_static;
-            let failed_trials = previous_trials.ok_or("missing trial reservation")?;
-            let claim = store.clone();
-            let (outcome, guard) = blocking(move || {
-                let outcome = claim.qr_claim_with_failed_trials(
-                    id,
-                    peer,
-                    &source.to_string(),
-                    now_ms(),
-                    failed_trials,
-                )?;
-                let guard = outcome.claimed.then(|| HandshakeClaim {
-                    store: claim,
-                    id,
-                    armed: true,
-                });
-                Ok((outcome, guard))
-            })
+    let source = Source::Address(source);
+    let (trial, handshake) =
+        window_trial(&message1, local, &store, source, limits, |_| true).await?;
+    if let Some(handshake) = handshake {
+        let (noise, pending) = trial
+            .claim(handshake, stream, local.public(), store, source, limits)
             .await?;
-            let Some(mut guard) = guard else {
-                if outcome.foreign_attempt_recorded {
-                    tracing::warn!(target: "runtime", window_id = id, peer_id = %peer.fingerprint(),
-                        address = %source.ip(),
-                        "refused a QR pairing with a device that isn't on this account; the window stays open");
-                }
-                limits.allowed(source.ip(), true);
-                return Err("pairing claim refused".into());
-            };
-            // The name comes from the account's device list; filter it like any
-            // displayed name so a control character or newline in it can't
-            // forge a log line.
-            let device_name = fed_core::pairing::display_safe(
-                outcome
-                    .device_name
-                    .as_deref()
-                    .unwrap_or("(no name from the registry)"),
-            );
-            tracing::info!(target: "runtime", window_id = id, peer_id = %peer.fingerprint(),
-                name = %device_name, address = %source,
-                "a device claimed a QR pairing window; waiting up to 120 s for the operator to type the words");
-            let completed = handshake.finish().map_err(|e| e.to_string())?;
-            let handshake_hash = completed.handshake_hash;
-            let digest =
-                typed_words_audit_hash(&confirmation_words(&completed.handshake_hash).join(" "));
-            let pending_store = store.clone();
-            if !blocking(move || pending_store.qr_pending(id, &digest)).await? {
-                return Err("pairing window replaced".into());
+        return Ok(Accepted {
+            noise,
+            pending: Some(pending),
+            cpair: None,
+            remote_pairing: None,
+        });
+    }
+    // A message that computer or remote pairing takes, or that an account
+    // computer sent before its window was open, was never a guess at the QR
+    // secret: hand its QR trial back.
+    let mut account_device = false;
+    if let Some((hub, accepted_at)) = cpair {
+        // The limiters gate computer pairing too: a limited source
+        // runs the same trial and gets the same zero bytes.
+        match crate::cpair_runtime::try_accept_trial(
+            stream,
+            &message1,
+            local,
+            hub,
+            accepted_at,
+            trial.allowed,
+        )
+        .await
+        {
+            crate::cpair_runtime::CpairTrial::Accepted(accepted) => {
+                let (noise, accepted) = *accepted;
+                trial.release(limits);
+                return Ok(Accepted {
+                    noise,
+                    pending: None,
+                    cpair: Some(accepted),
+                    remote_pairing: None,
+                });
             }
-            let noise = match completed.send_message2(stream).await {
-                Ok(noise) => noise,
-                Err(error) => {
-                    let retirement = retire_disconnected(store, id);
-                    guard.armed = false;
-                    let _ = retirement.await;
-                    return Err(error.to_string().into());
-                }
-            };
-            guard.armed = false;
-            Ok(Accepted {
-                noise,
-                pending: Some(Pending {
-                    id,
-                    deadline,
-                    handshake_hash,
-                    own: local.public(),
-                }),
-                cpair: None,
-                remote_pairing: None,
-            })
-        }
-        None => {
-            // A message that computer or remote pairing takes, or that an
-            // account computer sent before its window was open, was never a
-            // guess at the QR secret: hand its QR trial back.
-            let release_trial = || {
-                if let (Some(row), Some(_)) = (window.as_ref(), previous_trials) {
-                    limits.release_window_trial(row.id);
-                }
-            };
-            let mut account_device = false;
-            if let Some((hub, accepted_at)) = cpair {
-                // The limiters gate computer pairing too: a limited source
-                // runs the same trial and gets the same zero bytes.
-                match crate::cpair_runtime::try_accept_trial(
-                    stream,
-                    &message1,
-                    local,
-                    hub,
-                    accepted_at,
-                    allowed,
-                )
-                .await
-                {
-                    crate::cpair_runtime::CpairTrial::Accepted(accepted) => {
-                        let (noise, accepted) = *accepted;
-                        release_trial();
-                        return Ok(Accepted {
-                            noise,
-                            pending: None,
-                            cpair: Some(accepted),
-                            remote_pairing: None,
-                        });
-                    }
-                    crate::cpair_runtime::CpairTrial::RefusedAccountDevice => {
-                        account_device = true;
-                    }
-                    crate::cpair_runtime::CpairTrial::Refused => {}
-                }
+            crate::cpair_runtime::CpairTrial::RefusedAccountDevice => {
+                account_device = true;
             }
-            if let Some((hub, accepted_at)) =
-                remote_pairing.filter(|(hub, _)| hub.ready() && allowed)
-            {
-                if let Some((noise, accepted)) = hub
-                    .try_remote_accept(
-                        stream,
-                        &message1,
-                        local,
-                        fed_core::remote_pair::Mode::Direct,
-                        accepted_at,
-                        None,
-                    )
-                    .await
-                {
-                    release_trial();
-                    return Ok(Accepted {
-                        noise,
-                        pending: None,
-                        cpair: None,
-                        remote_pairing: Some(accepted),
-                    });
-                }
-            }
-            if account_device {
-                // An account computer that holds its key dialed before its
-                // window opened (or while another handshake held it). It
-                // proved who it is, so it is neither a failed trial for its
-                // source nor one against the QR window; the limiter keeps
-                // counting every trial that didn't authenticate.
-                release_trial();
-                return Err(AcceptError::Refused { counter: None });
-            }
-            limits.allowed(source.ip(), true);
-            // Persist only reserved trials: once the window budget is exhausted,
-            // further dummy trials must not queue unbounded background writes.
-            Err(AcceptError::Refused {
-                counter: window
-                    .and_then(|row| previous_trials.map(|previous| (row.id, previous + 1))),
-            })
+            crate::cpair_runtime::CpairTrial::Refused => {}
         }
     }
+    if let Some((hub, accepted_at)) = remote_pairing.filter(|(hub, _)| hub.ready() && trial.allowed)
+    {
+        if let Some((noise, accepted)) = hub
+            .try_remote_accept(
+                stream,
+                &message1,
+                local,
+                fed_core::remote_pair::Mode::Direct,
+                accepted_at,
+                None,
+            )
+            .await
+        {
+            trial.release(limits);
+            return Ok(Accepted {
+                noise,
+                pending: None,
+                cpair: None,
+                remote_pairing: Some(accepted),
+            });
+        }
+    }
+    if account_device {
+        // An account computer that holds its key dialed before its
+        // window opened (or while another handshake held it). It
+        // proved who it is, so it is neither a failed trial for its
+        // source nor one against the QR window; the limiter keeps
+        // counting every trial that didn't authenticate.
+        trial.release(limits);
+        return Err(AcceptError::Refused { counter: None });
+    }
+    Err(trial.refuse(source, limits))
 }
 
 /// How long past the 120 s deadline the session waits for the store to say

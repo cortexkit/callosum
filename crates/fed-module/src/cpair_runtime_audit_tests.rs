@@ -5,6 +5,7 @@
 // `cpair_runtime::tests::audit`.
 
 use super::*;
+use crate::runtime::stand_in_relay::{relay_ticket, stand_in_relay};
 use fed_core::cpair::CPAIR_HEADER_MAX;
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -534,95 +535,6 @@ async fn an_oversized_header_is_refused_before_it_is_buffered() {
 }
 
 // ---- coverage: the relay grant path and the dialer's candidates ----
-
-const RELAY_PIPE: &str = "01JTESTREAYZPJPE0000000000";
-
-fn relay_ticket(
-    relay: SocketAddr,
-    side: fed_core::rdv::PipeSide,
-    peer: PublicKey,
-) -> crate::rdv_relay::RelayGrantTicket {
-    use fed_core::rdv::{DecimalString, RelayGrant};
-    crate::rdv_relay::relay_ticket_for_test(
-        "account-a".into(),
-        format!("ws://{relay}"),
-        true,
-        RelayGrant {
-            of_seq: None,
-            server_seq: DecimalString::new("1").unwrap(),
-            pipe_id: RELAY_PIPE.into(),
-            relay_url: format!("ws://{relay}/v1/pipe/{RELAY_PIPE}"),
-            pipe_token: URL_SAFE_NO_PAD.encode(b"pipe-token"),
-            side,
-            peer: peer.to_hex(),
-            issued_at_ms: DecimalString::new("1700000000000").unwrap(),
-            expires_at_ms: DecimalString::new("4102444800000").unwrap(),
-        },
-    )
-}
-
-/// A stand-in relay: both sides' setup (challenge, hello, ready) as rdv-wire
-/// §7.2 frames them, then every data message is passed to the other side.
-async fn stand_in_relay() -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    use fed_core::rdv::{canonical_json, DecimalString, RelayChallenge, RelayReady, ServerMessage};
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::{accept_async, tungstenite::Message};
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move {
-        let mut sides = Vec::new();
-        for _ in 0..2 {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut ws = accept_async(stream).await.unwrap();
-            let challenge = RelayChallenge {
-                challenge_id: "01JCHALLENGE000000000000000".into(),
-                nonce: "55".repeat(32),
-                server_eph_x25519_pubkey: DeviceKeypair::generate().unwrap().public().to_hex(),
-                expires_at_ms: DecimalString::from(4102444800000_u64),
-            };
-            ws.send(Message::Text(
-                canonical_json(&ServerMessage::RelayChallenge(challenge))
-                    .unwrap()
-                    .into(),
-            ))
-            .await
-            .unwrap();
-            let _hello = ws.next().await.unwrap().unwrap();
-            sides.push(ws);
-        }
-        for ws in &mut sides {
-            ws.send(Message::Text(
-                canonical_json(&ServerMessage::RelayReady(RelayReady {
-                    server_seq: Some(DecimalString::from(2)),
-                }))
-                .unwrap()
-                .into(),
-            ))
-            .await
-            .unwrap();
-        }
-        let second = sides.pop().unwrap();
-        let first = sides.pop().unwrap();
-        let (mut first_tx, mut first_rx) = first.split();
-        let (mut second_tx, mut second_rx) = second.split();
-        let one = async {
-            while let Some(Ok(message)) = first_rx.next().await {
-                if message.is_binary() && second_tx.send(message).await.is_err() {
-                    return;
-                }
-            }
-        };
-        let two = async {
-            while let Some(Ok(message)) = second_rx.next().await {
-                if message.is_binary() && first_tx.send(message).await.is_err() {
-                    return;
-                }
-            }
-        };
-        tokio::join!(one, two);
-    });
-    (addr, task)
-}
 
 /// Two computers with no direct candidate pair through the relay: the
 /// dialer asks for a pipe through its rendezvous control, the acceptor gets

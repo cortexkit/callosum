@@ -2420,6 +2420,10 @@ impl LiveRecovery {
 pub(crate) mod qr_pairing_tests;
 
 #[cfg(test)]
+#[path = "runtime/stand_in_relay_tests.rs"]
+pub(crate) mod stand_in_relay;
+
+#[cfg(test)]
 pub(crate) use tests::{
     assert_group_free_pairing_access, desktop_held_vault_exchanges, desktop_peer_exchanges,
     held_vault_dispatch_case,
@@ -2496,6 +2500,10 @@ pub(crate) mod tests {
 
     mod android_proof_tests {
         include!("runtime/android_proof_tests.rs");
+    }
+
+    mod qr_relay_tests {
+        include!("runtime/qr_relay_tests.rs");
     }
 
     mod restart_goodbye_tests {
@@ -2755,6 +2763,7 @@ source_files!(
         "runtime/remote_pair.rs",
         "runtime/remote_pair/approval_key.rs",
         "runtime/remote_pair/ceremony.rs",
+        "runtime/remote_pair/qr_relay.rs",
         "runtime/remote_pair/confirmer.rs",
         "runtime/remote_pair/arbiter.rs",
         "runtime/remote_pair/batch.rs",
@@ -2821,6 +2830,8 @@ source_files!(
         "runtime/qr_pairing_integrity_tests.rs",
         "runtime/qr_pairing_tests.rs",
         "runtime/qr_polling_tests.rs",
+        "runtime/qr_relay_tests.rs",
+        "runtime/stand_in_relay_tests.rs",
         "runtime/registry_batching_tests.rs",
         "runtime/registry_snapshot_tests.rs",
         "runtime/relay_manager_progress_tests.rs",

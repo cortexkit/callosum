@@ -86,17 +86,7 @@ pub(crate) async fn inspect_listener_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 // Closing the socket precedes even scheduling the durable
                 // counter, so a slow write cannot reveal an open window.
                 drop(stream);
-                if let Some((id, failed_trials)) = counter {
-                    drop(crate::blocking::start_blocking(
-                        "QR failed trial counter",
-                        move || {
-                            if let Err(error) = store.qr_failed_trial(id, failed_trials) {
-                                tracing::debug!(target: "runtime", %error,
-                                    "QR refusal counter write failed");
-                            }
-                        },
-                    ));
-                }
+                crate::qr_pairing::record_failed_trial(store, counter);
                 return Err(ListenerHandshakeError::Pairing(
                     "first message refused".into(),
                 ));
@@ -191,6 +181,9 @@ pub async fn run_listener(
     shutdown: CancellationToken,
     health: Arc<HealthState>,
 ) {
+    // Relay pipes count their failed trials here, too, so nobody gets a second
+    // budget by changing the carrier.
+    let pairing_limits = Arc::clone(&router.remote_pairing().qr_trials);
     run_listener_with_pairing_limits(
         listener,
         keypair,
@@ -198,7 +191,7 @@ pub async fn run_listener(
         router,
         probe_watch,
         shutdown,
-        Arc::new(crate::qr_pairing::TrialLimits::default()),
+        pairing_limits,
         health,
     )
     .await;
