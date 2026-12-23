@@ -298,15 +298,29 @@ pub fn control_connect_error(error: tokio_tungstenite::tungstenite::Error) -> Co
             401 => return ControlError::ServerRefused(UPGRADE_UNAUTHORIZED),
             403 => return ControlError::ServerRefused("HTTP 403 on the control upgrade"),
             426 => {
-                return ControlError::ServerRefused(
-                    "HTTP 426 on the control upgrade (no common rdv-wire version)",
-                )
+                // The status alone says "too old". Only a service that names
+                // nothing but older versions is itself the older side.
+                let newest = newest_service_version(response.body().as_deref());
+                return ControlError::NoCommonVersion(match newest {
+                    Some(newest) if newest < RDV_VERSION => OlderSide::Them,
+                    _ => OlderSide::Us,
+                });
             }
             _ => {}
         }
     }
     ControlError::Protocol(format!("websocket connect: {error}"))
 }
+
+/// The newest version of the rendezvous protocol that the answer to a refused
+/// upgrade names (rdv-wire "Versioning").
+fn newest_service_version(body: Option<&[u8]>) -> Option<u64> {
+    let body: Value = serde_json::from_slice(body?).ok()?;
+    let names = body["supported_versions"].as_array()?;
+    let number = |name: &Value| name.as_str()?.strip_prefix("rdv-v")?.parse().ok();
+    names.iter().filter_map(number).max()
+}
+
 pub fn parse_device_token_claims(token: &str) -> Result<DeviceTokenClaims, ControlError> {
     // Renewal reads the same token with the same decoder, so the control
     // session never dials with a token renewal would refuse to read, or the

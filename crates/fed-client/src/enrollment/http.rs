@@ -3,7 +3,7 @@ use fed_core::rdv::{
     EnrollRequest, MessageError, MAX_LAN_CANDIDATES, MAX_PUBLIC_CANDIDATES, MAX_REGISTRY_DEVICES,
     MAX_RELAY_CANDIDATES,
 };
-use reqwest::{Client, Response, Url};
+use reqwest::{Client, Response, StatusCode, Url};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
@@ -151,6 +151,9 @@ impl Http {
             .await
             .map_err(|_| EnrollmentError::Transport)?;
         let status = response.status();
+        if status == StatusCode::UPGRADE_REQUIRED {
+            return Err(EnrollmentError::AppTooOld.into());
+        }
         let retry = retry_after(&response);
         let limit = if status.is_success() && stage == "enrollment" {
             MAX_ACTIVE_REPLY_BODY
@@ -234,6 +237,9 @@ impl Http {
             .map_err(|_| EnrollmentError::Transport)?;
         let retry = retry_after(&response);
         let status = response.status();
+        if status == StatusCode::UPGRADE_REQUIRED {
+            return Err(EnrollmentError::AppTooOld);
+        }
         let limit = if status.is_success() && body.is_some() && path.ends_with("/collect") {
             MAX_ACTIVE_REPLY_BODY
         } else {
@@ -435,6 +441,32 @@ mod tests {
                 matches!(result, Err(EnrollmentError::Invalid(ref message)) if *message == size_error(limit)),
                 "{path}: unexpected response: {result:?}"
             );
+        }
+    }
+
+    /// The status alone says it, and a new device isn't sent again.
+    #[tokio::test]
+    async fn an_app_that_is_too_old_hears_it_at_every_step_of_joining() {
+        for body in [r#"{"error":"client_too_old"}"#, "not JSON"] {
+            let http = with_reply("426 Upgrade Required", body.into()).await;
+            let request = EnrollRequest {
+                challenge_id: "test".into(),
+                ed25519_sig_hex: String::new(),
+                x25519_proof_hex: String::new(),
+                rotation_sig_hex: None,
+            };
+            let failure = http
+                .enroll("test-bearer", None, &request)
+                .await
+                .unwrap_err();
+            assert!(matches!(failure.error, EnrollmentError::AppTooOld));
+            assert!(failure.ask_again_after.is_none());
+
+            let http = with_reply("426 Upgrade Required", body.into()).await;
+            let polled = http
+                .request::<Value>("test-status", "test-bearer", None)
+                .await;
+            assert!(matches!(polled, Err(EnrollmentError::AppTooOld)));
         }
     }
 

@@ -1,6 +1,7 @@
 use super::*;
 use cortexkit_fed_client::control::{ControlHooks, ControlStatus};
 use cortexkit_fed_client::renewal::TerminalReason;
+use cortexkit_fed_client::OlderSide;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -258,6 +259,44 @@ async fn control_pending_gate_is_signal_driven_with_a_slow_fallback() {
         source.changed.send_replace(());
         tokio::time::resume();
         let _ws = cloud.accept_hello().await;
+        stop.cancel();
+    };
+    timeout(GUARD, async {
+        tokio::join!(client.run(&renewal, &mut requests, None), script);
+    })
+    .await
+    .unwrap();
+}
+
+/// The app hears it at the first refusal, and the loop goes on, because the
+/// service may speak an older version again.
+#[tokio::test]
+async fn control_names_a_missing_common_version_at_once_and_goes_on() {
+    let cloud = CloudScript::new().await;
+    let stop = CancellationToken::new();
+    let renewal = cloud.renewal();
+    let (statuses, mut reports) = mpsc::unbounded_channel();
+    let host = HookSignals {
+        statuses: Some(statuses),
+        ..HookSignals::default()
+    };
+    let client = ControlClient::new(
+        &cloud.config,
+        &cloud.identity,
+        &cloud.identity,
+        cloud.changing_credentials(false),
+        &host,
+        &stop,
+    );
+    let (_relay, mut requests) = relay_control_channel();
+    let script = async {
+        cloud.refuse_version().await;
+        assert_eq!(
+            reports.recv().await,
+            Some(ControlStatus::NoCommonVersion(OlderSide::Us))
+        );
+        let _ws = cloud.accept_hello().await;
+        assert_eq!(reports.recv().await, Some(ControlStatus::Connected));
         stop.cancel();
     };
     timeout(GUARD, async {

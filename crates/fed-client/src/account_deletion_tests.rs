@@ -399,6 +399,21 @@ async fn account_deletion_rendezvous_vectors() {
             check_status(route, 403, None, br#"{"error":"account_deleted"}"#),
             Err(DeletionError::Terminal(TerminalReason::AccountDeleted))
         );
+        assert_eq!(
+            check_status(route, 426, None, b"not JSON"),
+            Err(DeletionError::AppTooOld)
+        );
+    }
+    for challenge in [true, false] {
+        let reply = HttpReply {
+            status: 426,
+            retry_after_s: None,
+            body: b"not JSON".to_vec(),
+        };
+        assert_eq!(
+            renewal_reply_terminal(reply, challenge),
+            Some(TerminalReason::AppTooOld)
+        );
     }
     assert!(matches!(
         message_bytes(Message::Close(Some(CloseFrame {

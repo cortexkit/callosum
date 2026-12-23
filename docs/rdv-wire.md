@@ -27,10 +27,26 @@ This document is versioned independently of fed-wire. The control-WS
 subprotocol string is `rdv-v1`, and breaking changes change it.
 **Negotiation:** the WS upgrade MUST select exactly one subprotocol that the
 client offered. If the server supports none of them, it rejects the upgrade
-with HTTP 426 and a JSON body naming its supported versions; it never accepts
-the socket and speaks a different version. HTTP endpoints are versioned by path
-(`/v1/…`) and remain stable while supported. Appendix A lists the revisions of
-this document.
+with HTTP 426; it never accepts the socket and speaks a different version. It
+checks this before the device token. The body names the versions that it speaks,
+at least one:
+
+```json
+{"error":"upgrade_required","supported_versions":["rdv-v1"]}
+```
+
+HTTP endpoints are versioned by path (`/v1/…`) and remain stable while
+supported. When a route or a request format is retired, the old one answers
+HTTP 426 with `{"error":"client_too_old"}`. No route does so today.
+
+A client takes the status 426 alone to mean that it is too old itself. It MAY
+say that the service is the older side if every version in `supported_versions`
+is older than its own. On an HTTP endpoint it doesn't repeat the request. It
+keeps everything it has stored and signs nobody out, and it tells the person to
+update. It MAY go on trying the control connection at its longest pause. The
+relay (§7) offers and reads no subprotocol and never answers 426.
+
+Appendix A lists the revisions of this document.
 
 ---
 
@@ -924,9 +940,10 @@ Three codes of the table need care:
   MUST NOT show it as "merged".
 
 **After a signed request.** The service keeps the answer of a used challenge and
-returns it to the same signature, also after the challenge has expired. So a
-signed request can be repeated without a second signature, and it never counts
-twice.
+returns it to the same signature, also after the challenge has expired. It does
+so until seven days after the expiry; from then on the answer is
+`challenge_expired`. So a signed request can be repeated without a second
+signature, and it never counts twice.
 
 - A phone that gets no usable answer to a signed decision or key registration
   MUST send exactly the same request once more: the same route, `challenge_id`
@@ -2218,7 +2235,7 @@ Everything else from a device is `bad_request` or `4008`.
 | 4009 | frame cap exceeded |
 | 4010 | pressure: relay capacity policy, partition-equivalent (§7.2) |
 | 4011 | the account was deleted (control and relay; §3.3, §5.8) |
-| 426 (HTTP) | no common subprotocol version |
+| 426 (HTTP) | no common subprotocol version (control upgrade), or a retired HTTP endpoint ("Versioning") |
 
 ## 10. Companion changes to fed-wire
 
@@ -2547,4 +2564,4 @@ escapes.
 | r4 | Added the account-signed `hub_descriptor` that ck-bus reads (§6.4.2). |
 | r5 | Added account deletion: its two control notices and receipt behind the `account-deletion-v1` capability (§5.8), the `account_deleted` refusal on the control upgrade and renewal with the client's account-deleted state (§3.3), and close `4011` (§9). |
 | r6 | A dial-only device creates its X25519 key with byte 0 `00`, and a computer never does, so that a phone or app is always the side that may open a relay (§6.5.2). No message changed. |
-| r6, later amendment | A notice of §5.7 or §5.8 that a device can't read costs only that notice, not the session (§5.7). |
+| r6, later amendments | A notice of §5.7 or §5.8 that a device can't read costs only that notice, not the session (§5.7). The body of the HTTP 426 on the control upgrade, and HTTP 426 `client_too_old` for retired HTTP endpoints ("Versioning"). |

@@ -82,13 +82,24 @@ pub struct DeletionReadReply {
 #[non_exhaustive]
 pub enum DeletionError {
     StepUpRequired,
-    OrgAdminRequired { orgs: Vec<String> },
+    OrgAdminRequired {
+        orgs: Vec<String>,
+    },
     DeletionNotFound,
     Terminal(TerminalReason),
-    ApprovalUnavailable { retry_after_s: u64 },
-    RateLimited { retry_after_s: u64 },
+    ApprovalUnavailable {
+        retry_after_s: u64,
+    },
+    RateLimited {
+        retry_after_s: u64,
+    },
     Unavailable,
-    Refused { status: u16 },
+    /// The service no longer takes calls from a program this old (HTTP 426).
+    /// Only an update helps.
+    AppTooOld,
+    Refused {
+        status: u16,
+    },
     InvalidReply,
     InvalidAttestation,
     Transport,
@@ -111,6 +122,7 @@ impl fmt::Display for DeletionError {
             }
             Self::RateLimited { .. } => f.write_str("account deletion request limit reached"),
             Self::Unavailable => f.write_str("account deletion is unavailable for this account"),
+            Self::AppTooOld => f.write_str("this version is too old for the account service"),
             Self::Refused { status } => write!(f, "account deletion call refused (HTTP {status})"),
             Self::InvalidReply => f.write_str("invalid account deletion reply"),
             Self::InvalidAttestation => f.write_str("invalid account deletion attestation header"),
@@ -366,6 +378,9 @@ fn check_status(
 ) -> Result<(), DeletionError> {
     if status == 200 {
         return Ok(());
+    }
+    if status == 426 {
+        return Err(DeletionError::AppTooOld);
     }
     let value: Value = fed_core::strict_json::parse(body).unwrap_or(Value::Null);
     Err(match (status, value["error"].as_str()) {

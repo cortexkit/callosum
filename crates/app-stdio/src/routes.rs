@@ -12,7 +12,7 @@ use std::{
 use cortexkit_fed_client::{
     control::{account_binding_for_pin, RelayControlHandle},
     own_networks, AwayReason, ClientCoordinator, CoordinatorError, CredentialStore, LeafDialConfig,
-    LinkStatus, ReconnectingSession,
+    LinkStatus, OlderSide, ReconnectingSession,
 };
 use fed_core::{
     identity::{DeviceKeypair, PublicKey},
@@ -254,6 +254,8 @@ fn reason_name(status: &LinkStatus) -> Option<&'static str> {
             AwayReason::NotAnswering => "not_answering",
             AwayReason::ClosedWithoutAnswer => "closed_without_answer",
             AwayReason::NotPaired => "not_paired",
+            AwayReason::NoCommonVersion(OlderSide::Us) => "app_too_old",
+            AwayReason::NoCommonVersion(OlderSide::Them) => "computer_too_old",
             AwayReason::Failed => "failed",
             _ => "other",
         },

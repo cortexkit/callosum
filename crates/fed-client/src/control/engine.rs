@@ -60,6 +60,10 @@ pub enum ControlStatus {
     Unreachable,
     /// The service or local credential repeatedly refused a connection.
     Refused,
+    /// This library and the service share no version of their protocol. The
+    /// loop goes on, because the service may speak an older version again.
+    /// Reported at the first refusal.
+    NoCommonVersion(OlderSide),
     /// The pinned signing key did not match; the loop stopped.
     AccountKeyMismatch,
 }
@@ -493,11 +497,13 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                                 tracing::warn!(target: "rdv-control", repeated_failures, %error, "rendezvous control websocket unavailable");
                             }
                         }
-                        if refused {
-                            self.host.status(ControlStatus::Refused);
-                        } else {
-                            self.host.status(ControlStatus::Unreachable);
-                        }
+                        self.host.status(match error {
+                            ControlError::NoCommonVersion(older) => {
+                                ControlStatus::NoCommonVersion(older)
+                            }
+                            _ if refused => ControlStatus::Refused,
+                            _ => ControlStatus::Unreachable,
+                        });
                     }
                 }
                 if let Some(bearer) = &refused_bearer {

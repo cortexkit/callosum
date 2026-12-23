@@ -987,7 +987,7 @@ The **first fed-frame in each direction MUST be `hello`**; any other type first 
 }
 ```
 
-- **Version:** effective inner version = highest common entry of both `versions`. No common version → `bye {code:"fed_version_unsupported"}` + close (post-auth, so a typed error is safe — no oracle concern).
+- **Version:** effective inner version = highest common entry of both `versions`. No common version → `bye {code:"fed_version_unsupported"}` + close (post-auth, so a typed error is safe — no oracle concern). Each side has the other's `versions` by then, so it can tell a person who needs the update: the side whose highest entry is the lower one.
 - **Features:** capability-gated evolution, like subc's `control_ops`. A sender MUST NOT emit a non-v1-baseline type or field unless the peer advertised the governing feature. Unknown feature strings are ignored. The following features are defined:
   - **`on-behalf-v1`**: `call` headers may carry `on_behalf_of` (§8.11). Negotiated only when both hellos list it and `mgmt-v1`. A daemon-backed receiver lists it only when its daemon advertises `scope-federated/v1`.
   - **`call-origin-v1`**: `call` headers may carry `origin`, and run and flow claims may carry additional identity members (§8.12). Negotiated only when both hellos list `call-origin-v1`, `on-behalf-v1` and `mgmt-v1`. Callosum offers it only to paired computers, and only when it offers `on-behalf-v1` and its daemon advertises `scope-federated/v2`.

@@ -57,6 +57,9 @@ pub enum ApprovalError {
     /// This account can't be used any more. The only reason here is
     /// [`TerminalReason::AccountDeleted`].
     Terminal(TerminalReason),
+    /// The service no longer takes calls from a program this old (HTTP 426). Only an update
+    /// helps.
+    AppTooOld,
     /// The service refused the call.
     Refused(Refusal),
     /// The service's answer isn't one that belongs to this route.
@@ -102,6 +105,7 @@ impl fmt::Display for ApprovalError {
                     refusal.code, refusal.status
                 )
             }
+            Self::AppTooOld => "this version is too old for the account service",
             Self::InvalidReply => "the service's answer couldn't be read",
             Self::ChallengeMismatch => "the service asked to sign something else than was shown",
             Self::DeviceKey => "the device key couldn't sign",

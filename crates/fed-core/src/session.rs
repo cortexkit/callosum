@@ -53,6 +53,30 @@ use receive_clock::{ReceiveMeter, RECORD_GAP};
 /// Inner protocol versions this build speaks (fed-wire §6).
 pub const SUPPORTED_VERSIONS: &[u64] = &[1];
 
+/// Who has to be updated when two sides share no protocol version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OlderSide {
+    /// This program.
+    Us,
+    /// The other side.
+    Them,
+}
+
+impl OlderSide {
+    /// The side whose newest version is the lower one. `None` if the lists do
+    /// have a version in common, or if one of them is empty.
+    pub fn between(ours: &[u64], theirs: &[u64]) -> Option<Self> {
+        if ours.iter().any(|version| theirs.contains(version)) {
+            return None;
+        }
+        Some(if ours.iter().max()? < theirs.iter().max()? {
+            Self::Us
+        } else {
+            Self::Them
+        })
+    }
+}
+
 pub const FEATURE_MGMT_V1: &str = "mgmt-v1";
 /// Advertised only when the local daemon can place federated claim scopes.
 pub const FEATURE_ON_BEHALF_V1: &str = "on-behalf-v1";
@@ -1304,7 +1328,12 @@ async fn exchange_encoded_hello<S: AsyncRead + AsyncWrite + Unpin>(
         return Err(limits(HelloRangeError::BadVersions.to_string()));
     }
     let Some(version) = theirs.negotiate_version(SUPPORTED_VERSIONS) else {
-        return Err(HelloError::VersionUnsupported { deadline });
+        // Neither list is empty, so without a common version one side is older.
+        let older = OlderSide::between(SUPPORTED_VERSIONS, &theirs.versions);
+        return Err(HelloError::VersionUnsupported {
+            older: older.unwrap_or(OlderSide::Us),
+            deadline,
+        });
     };
     let peer_session_kind = theirs.session_kind().map_err(|e| limits(e.to_string()))?;
     let peer_bridge_id = theirs.bridge_id().map_err(|e| limits(e.to_string()))?;
@@ -1418,7 +1447,7 @@ pub enum HelloError {
     Timeout,
     Protocol { what: String, deadline: Instant },
     LimitsUnsupported { what: String, deadline: Instant },
-    VersionUnsupported { deadline: Instant },
+    VersionUnsupported { older: OlderSide, deadline: Instant },
 }
 
 impl HelloError {
@@ -1438,7 +1467,7 @@ impl HelloError {
         match self {
             Self::Protocol { deadline, .. }
             | Self::LimitsUnsupported { deadline, .. }
-            | Self::VersionUnsupported { deadline } => Some(*deadline),
+            | Self::VersionUnsupported { deadline, .. } => Some(*deadline),
             Self::Encode(_) | Self::Transport(_) | Self::Timeout => None,
         }
     }
@@ -8675,6 +8704,24 @@ mod tests {
             Some("fed_limits_unsupported"),
             "{field} = {shown} was refused as {error}, not as a limits violation"
         );
+    }
+
+    #[test]
+    fn the_side_with_the_lower_newest_version_is_the_older_one() {
+        use OlderSide::{Them, Us};
+        for (ours, theirs, older) in [
+            (&[1][..], &[2, 3][..], Some(Us)),
+            (&[2, 3], &[1], Some(Them)),
+            (&[1, 4], &[2, 3], Some(Them)),
+            (&[1, 2], &[2, 3], None),
+            (&[1], &[], None),
+        ] {
+            assert_eq!(
+                OlderSide::between(ours, theirs),
+                older,
+                "{ours:?} {theirs:?}"
+            );
+        }
     }
 
     /// fed-wire §6 lists a non-empty `versions` among the hello's valid

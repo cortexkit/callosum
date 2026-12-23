@@ -47,6 +47,7 @@ pub use coordinator::{
     check_feature_stability, ClientCoordinator, CoordinatorError, OriginSession,
 };
 pub use fed_core::catalog::{WireExecutionMode as ToolExecutionMode, WireOpKind as OperationKind};
+pub use fed_core::session::OlderSide;
 pub use leaf_dialer::{LeafDialConfig, ReconnectingSession, TargetRelayPairing};
 pub use leaf_session::LeafSessionError;
 pub use link_check::LinkCheck;

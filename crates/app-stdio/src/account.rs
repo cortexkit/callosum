@@ -5,9 +5,13 @@
 use std::{fmt, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
-use cortexkit_fed_client::control::{
-    relay_control_channel, ControlClient, ControlError, ControlHooks, ControlStatus,
-    RegistryMirror, RegistryUpdate, RelayControlError, RelayControlHandle, RelayControlReceiver,
+use cortexkit_fed_client::{
+    control::{
+        relay_control_channel, ControlClient, ControlError, ControlHooks, ControlStatus,
+        RegistryMirror, RegistryUpdate, RelayControlError, RelayControlHandle,
+        RelayControlReceiver,
+    },
+    OlderSide,
 };
 use fed_core::{
     identity::{DeviceKeypair, PublicKey},
@@ -159,6 +163,12 @@ fn ending(error: &ControlError) -> (&'static str, bool) {
             ("the saved sign-in can't be used", false)
         }
         ControlError::ServerRefused(_) => ("the service refused this device", true),
+        ControlError::NoCommonVersion(OlderSide::Us) => {
+            ("this program is too old for the service", true)
+        }
+        ControlError::NoCommonVersion(OlderSide::Them) => {
+            ("the service is too old for this program", true)
+        }
         ControlError::BadSignature(_) | ControlError::SignedPayloadParse(_) => {
             ("the service sent a message that couldn't be verified", true)
         }

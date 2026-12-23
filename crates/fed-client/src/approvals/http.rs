@@ -406,6 +406,9 @@ impl Http {
             .await
             .map_err(|_| ApprovalError::Transport)?;
         let status = response.status().as_u16();
+        if status == 426 {
+            return Err(ApprovalError::AppTooOld);
+        }
         let date_ms = response
             .headers()
             .get(header::DATE)

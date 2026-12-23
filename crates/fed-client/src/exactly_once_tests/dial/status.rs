@@ -10,9 +10,13 @@ use super::{
 use cortexkit_fed_client::{
     control::{relay_control_channel, RelayControlError},
     renewal::TerminalReason,
-    AwayReason, LeafDialConfig, LinkCheck, LinkStatus, ReconnectingSession,
+    AwayReason, LeafDialConfig, LinkCheck, LinkStatus, OlderSide, ReconnectingSession,
 };
-use fed_core::rdv::PipeSide;
+use fed_core::{
+    frame::{encode_frame, HelloAnnouncement},
+    rdv::PipeSide,
+    session::encode_hello,
+};
 use futures_util::SinkExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::{net::TcpListener, time::Instant};
@@ -101,6 +105,26 @@ async fn a_failed_setup_ranks_between_a_silent_close_and_no_answer() {
         assert_eq!(
             next(&link, &LinkStatus::Connecting).await,
             LinkStatus::Away(expected)
+        );
+    }
+}
+
+/// The computer proves its key, and its hello has no version of this library's.
+#[tokio::test(start_paused = true)]
+async fn a_missing_common_version_says_who_is_older() {
+    for (theirs, older) in [(2, OlderSide::Us), (0, OlderSide::Them)] {
+        // The other address closes without a word, which says less.
+        let mut rig = Rig::new(&[("computer", Site::Computer), ("other", Site::Closes)]);
+        let link = rig.client.reconnect_leaf(rig.config.clone()).unwrap();
+        let (mut stream, mut noise) = rig.authenticate().await;
+        let hello = encode_hello(&modern_hello(), &HelloAnnouncement::default());
+        let mut hello: serde_json::Value = serde_json::from_slice(&hello).unwrap();
+        hello["versions"] = serde_json::json!([theirs]);
+        let frame = encode_frame(&serde_json::to_vec(&hello).unwrap(), &[]).unwrap();
+        noise.send_chunk(&mut stream, &frame).await.unwrap();
+        assert_eq!(
+            next(&link, &LinkStatus::Connecting).await,
+            LinkStatus::Away(AwayReason::NoCommonVersion(older))
         );
     }
 }

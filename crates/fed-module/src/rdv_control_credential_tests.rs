@@ -6,6 +6,7 @@
 // retrying cannot fix are counted towards the `refused` health state instead
 // of reading as network loss.
 use super::*;
+use cortexkit_fed_client::OlderSide;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 
 fn real_now_ms() -> u64 {
@@ -433,7 +434,6 @@ fn service_refusals_count_towards_refused_health() {
     for (status, body) in [
         (401, serde_json::json!({"error":"revoked"})),
         (403, serde_json::json!({"error":"forbidden"})),
-        (426, serde_json::json!({"supported":["rdv-v2"]})),
     ] {
         let response = tokio_tungstenite::tungstenite::http::Response::builder()
             .status(status)
@@ -445,6 +445,25 @@ fn service_refusals_count_towards_refused_health() {
             "HTTP {status}: {error:?}"
         );
         assert_counts_towards_refused(&error, &format!("HTTP {status}"));
+    }
+    // Without a common version the status alone says that this side is too old,
+    // unless the service names nothing but older versions.
+    for (body, older) in [
+        (r#"{"error":"upgrade_required","supported_versions":["rdv-v2","rdv-v3"]}"#, OlderSide::Us),
+        (r#"{"error":"upgrade_required","supported_versions":["rdv-v0"]}"#, OlderSide::Them),
+        (r#"{"error":"client_too_old"}"#, OlderSide::Us),
+        ("", OlderSide::Us),
+    ] {
+        let response = tokio_tungstenite::tungstenite::http::Response::builder()
+            .status(426)
+            .body(Some(body.as_bytes().to_vec()))
+            .unwrap();
+        let error = control_connect_error(tokio_tungstenite::tungstenite::Error::Http(response));
+        assert!(
+            matches!(error, ControlError::NoCommonVersion(side) if side == older),
+            "{body}: {error:?}"
+        );
+        assert_counts_towards_refused(&error, body);
     }
     // Positive control: closes that are not refusals stay transient.
     for code in [4002, 1000] {

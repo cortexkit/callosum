@@ -41,9 +41,12 @@ pub enum ControlError {
     /// The account is gone; the session must not retry with its credential.
     Terminal(TerminalReason),
     /// The service refused this device: close 4001 (revoked), a close 4003
-    /// other than credential expiry, or HTTP 401, 403 or 426 on the upgrade.
+    /// other than credential expiry, or HTTP 401 or 403 on the upgrade.
     /// The label is built from the code alone, never from server text.
     ServerRefused(&'static str),
+    /// This library and the service share no version of their protocol (HTTP
+    /// 426 on the upgrade). [`OlderSide::Us`] means that the app needs an update.
+    NoCommonVersion(OlderSide),
     /// A signed control frame failed verification against the pinned account
     /// key. The frame is dropped and the session closes.
     BadSignature(String),
@@ -55,6 +58,7 @@ enum DeterministicRefusalReason {
     CandidateUpdate(String),
     LocalCredential(String),
     ServerRefused(&'static str),
+    NoCommonVersion,
     BadSignature,
 }
 
@@ -79,6 +83,7 @@ impl ConsecutiveDeterministicRefusal {
             ControlError::ServerRefused(label) => {
                 Some(DeterministicRefusalReason::ServerRefused(label))
             }
+            ControlError::NoCommonVersion(_) => Some(DeterministicRefusalReason::NoCommonVersion),
             // Verification detail can vary between frames; any repeated bad
             // signature is the same operator-visible problem.
             ControlError::BadSignature(_) => Some(DeterministicRefusalReason::BadSignature),
@@ -121,6 +126,12 @@ impl fmt::Display for ControlError {
             Self::NotEnrolled => write!(f, "this computer is not enrolled"),
             Self::LocalCredential(e) => write!(f, "{e}"),
             Self::ServerRefused(label) => write!(f, "rendezvous refused this device: {label}"),
+            Self::NoCommonVersion(OlderSide::Us) => {
+                write!(f, "rendezvous no longer speaks this program's version")
+            }
+            Self::NoCommonVersion(OlderSide::Them) => {
+                write!(f, "rendezvous doesn't speak this program's version yet")
+            }
             Self::BadSignature(e) => write!(f, "bad signed rendezvous message: {e}"),
             Self::Protocol(e) => write!(f, "{e}"),
             Self::SignedPayloadParse(e) => write!(f, "signed payload parse: {e}"),

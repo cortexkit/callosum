@@ -9,6 +9,7 @@ use std::{
 
 use fed_core::{
     identity::PublicKey,
+    session::{HelloError, OlderSide},
     time::{LastHeard, SleepClock},
     transport::TransportError,
 };
@@ -68,6 +69,10 @@ pub enum AwayReason {
     /// This device itself doesn't have the pairing, or not any more: the
     /// computer isn't saved here, or the account removed it.
     NotPaired,
+    /// The computer and this library share no version of their protocol, so one
+    /// of the two needs an update. [`OlderSide::Us`] is this app. The library
+    /// keeps trying, and connects once that is done.
+    NoCommonVersion(OlderSide),
     /// The computer answered, but setting up the session failed, or this
     /// device couldn't use its own key. The log has the details.
     Failed,
@@ -81,6 +86,8 @@ fn away_reason_code(reason: AwayReason) -> &'static str {
         AwayReason::NotAnswering => "not_answering",
         AwayReason::ClosedWithoutAnswer => "closed_without_answer",
         AwayReason::NotPaired => "not_paired",
+        AwayReason::NoCommonVersion(OlderSide::Us) => "app_too_old",
+        AwayReason::NoCommonVersion(OlderSide::Them) => "computer_too_old",
         AwayReason::Failed => "failed",
     }
 }
@@ -426,7 +433,8 @@ fn weight(reason: AwayReason) -> u8 {
         AwayReason::NotAnswering => 2,
         AwayReason::Failed => 3,
         AwayReason::ClosedWithoutAnswer => 4,
-        AwayReason::NotPaired => 5,
+        AwayReason::NoCommonVersion(_) => 5,
+        AwayReason::NotPaired => 6,
     }
 }
 
@@ -513,6 +521,9 @@ pub(crate) fn relay_failure(error: &LeafSessionError, account_connected: bool) -
 pub(crate) fn opening_failure(error: &LeafSessionError) -> Finding {
     Finding::Because(match error {
         LeafSessionError::NotAdmitted => AwayReason::NotPaired,
+        LeafSessionError::Hello(HelloError::VersionUnsupported { older, .. }) => {
+            AwayReason::NoCommonVersion(*older)
+        }
         _ => AwayReason::Failed,
     })
 }

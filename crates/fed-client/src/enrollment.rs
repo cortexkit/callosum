@@ -273,6 +273,10 @@ pub enum EnrollmentError {
     /// The account service couldn't be reached, or the connection broke off
     /// before its answer was complete. Trying again helps.
     Transport,
+    /// The service no longer takes requests from a program this old (HTTP 426).
+    /// Only an update helps. What was saved for joining stays, and the updated
+    /// app goes on with it.
+    AppTooOld,
     /// A pending-enrollment request was refused by the service.
     Refusal {
         /// The service's error code: 1 to 64 characters of `a-z`, `0-9` and `_`. It is
@@ -321,6 +325,7 @@ impl std::fmt::Display for EnrollmentError {
             Self::Store(error) => error.fmt(f),
             Self::Task(error) => error.fmt(f),
             Self::Transport => f.write_str("the account service couldn't be reached"),
+            Self::AppTooOld => f.write_str("this version is too old for the account service"),
             Self::Refusal { code, status, .. } => {
                 write!(f, "device approval refused: {code} (HTTP {status})")
             }

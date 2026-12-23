@@ -488,6 +488,21 @@ impl CloudScript {
         )
     }
 
+    /// Refuse the next connection as a service that speaks only newer versions.
+    #[allow(clippy::result_large_err)] // The handshake callback uses tungstenite's HTTP error type.
+    pub(super) async fn refuse_version(&self) {
+        let (tcp, _) = self.listener.accept().await.unwrap();
+        let body = r#"{"error":"upgrade_required","supported_versions":["rdv-v2"]}"#;
+        accept_hdr_async(tcp, |_: &Request, _: Response| {
+            Err(tokio_tungstenite::tungstenite::http::Response::builder()
+                .status(426)
+                .body(Some(body.into()))
+                .unwrap())
+        })
+        .await
+        .unwrap_err();
+    }
+
     // The handshake callback must use tungstenite's HTTP error type.
     #[allow(clippy::result_large_err)]
     pub(super) async fn accept_hello(&self) -> WebSocketStream<TcpStream> {

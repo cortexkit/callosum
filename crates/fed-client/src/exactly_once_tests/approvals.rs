@@ -1590,6 +1590,31 @@ async fn approvals_only_a_refusal_after_the_look_at_the_stored_answer_settles_a_
     .await;
 }
 
+/// A service that takes no more requests from this version is not asked again,
+/// whatever its answer says beside the status.
+#[tokio::test]
+async fn approvals_an_app_that_is_too_old_hears_it_and_does_not_repeat() {
+    for body in [
+        json!({"error": "client_too_old"}),
+        json!({"error": "other", "x": 1}),
+    ] {
+        let service = Service::new().await;
+        service.set(DEVICES, [answer(426, body.clone())]);
+        assert_eq!(list(&service).await, Err(ApprovalError::AppTooOld));
+
+        let route = route("removalAuthorize");
+        let (service, card, choice) = ready(&route).await;
+        service.set(
+            text(&route["decision_request"], "path"),
+            [answer(426, body)],
+        );
+        let person = Person::new();
+        let result = decide(&service, &card, choice, &person).await;
+        assert_eq!(result, Err(ApprovalError::AppTooOld));
+        service.assert_signed_requests(1, "too old");
+    }
+}
+
 #[tokio::test]
 async fn approvals_a_revoked_token_asks_for_a_new_one_on_every_route() {
     for path in [DEVICES, REMOVALS, LINKS] {

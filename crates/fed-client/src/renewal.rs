@@ -440,6 +440,9 @@ fn transcript(claims: &Claims, challenge: &Challenge) -> Result<Vec<u8>, Failure
     .into_bytes())
 }
 
+/// The service's code for a program that is too old for it.
+const CLIENT_TOO_OLD: &str = "client_too_old";
+
 fn parse_reply<T: serde::de::DeserializeOwned>(
     reply: HttpReply,
     challenge_step: bool,
@@ -457,6 +460,10 @@ fn parse_reply<T: serde::de::DeserializeOwned>(
     let decode = |site| RetryReason::http(site, reply.status, None);
     if reply.status == 200 {
         return decode_json(&reply.body, decode(json_site), decode(schema_site));
+    }
+    // The status alone decides, whatever the body says.
+    if reply.status == 426 {
+        return Err(Failure::Terminal(CLIENT_TOO_OLD.into()));
     }
     // rdv-wire.md gives a Retry-After header precedence over our backoff for
     // every retryable failure. A proxy or CDN in front of the service can
@@ -562,6 +569,9 @@ pub enum TerminalReason {
     /// have the key that it joined the account with. The person has to sign in
     /// again.
     SignatureInvalid,
+    /// The service no longer takes renewals from a program this old. Only an
+    /// update helps. Keep the sign-in: the updated app renews with it.
+    AppTooOld,
     /// Another terminal service refusal, carrying its protocol code.
     OtherRefusal(String),
     /// Renewal cannot run locally, with the site that reported the failure.
@@ -581,6 +591,7 @@ impl TerminalReason {
             "account_not_active" => Self::AccountNotActive,
             "account_deleted" => Self::AccountDeleted,
             "signature_invalid" => Self::SignatureInvalid,
+            CLIENT_TOO_OLD => Self::AppTooOld,
             _ => Self::OtherRefusal(code),
         }
     }
@@ -1185,10 +1196,10 @@ impl Renewal {
             Err(Failure::Terminal(code)) => {
                 state.refusal = Some(RetryReason::http(
                     "renew.refusal",
-                    if matches!(code.as_str(), "account_not_active" | "account_deleted") {
-                        403
-                    } else {
-                        401
+                    match code.as_str() {
+                        "account_not_active" | "account_deleted" => 403,
+                        CLIENT_TOO_OLD => 426,
+                        _ => 401,
                     },
                     Some(&code),
                 ));

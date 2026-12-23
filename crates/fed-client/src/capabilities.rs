@@ -28,6 +28,8 @@ pub enum CapabilitiesError {
     TokenExpired,
     /// The service did not recognize the capabilities route.
     NotSupported,
+    /// The service no longer takes requests from a program this old (HTTP 426).
+    AppTooOld,
     /// The service failed to store the capabilities.
     Internal,
     /// The request could not be completed or the service sent an unexpected reply.
@@ -55,6 +57,7 @@ impl fmt::Display for CapabilitiesError {
             Self::Revoked => "rendezvous device bearer revoked",
             Self::TokenExpired => "rendezvous device bearer expired",
             Self::NotSupported => "rendezvous capabilities update is not supported",
+            Self::AppTooOld => "this version is too old for the account service",
             Self::Internal => "rendezvous failed to store the device capabilities",
             Self::Transport => "rendezvous capabilities update failed to complete",
         })
@@ -141,6 +144,9 @@ pub(crate) fn device_route_url(control_url: &str, path: &str) -> Option<Url> {
 fn parse_reply(status: u16, body: &[u8]) -> Result<(), CapabilitiesError> {
     use CapabilitiesError::*;
 
+    if status == 426 {
+        return Err(AppTooOld);
+    }
     let value = fed_core::strict_json::parse(body).map_err(|_| Transport)?;
     let object = value.as_object().ok_or(Transport)?;
     if status == 200 && object.len() == 1 && value["ok"].as_bool() == Some(true) {
