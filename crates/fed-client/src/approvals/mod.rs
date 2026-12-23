@@ -26,6 +26,7 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use fed_core::{
     identity::{CloudSigner, PublicKey},
+    pairing::display_safe,
     profile::RendezvousConfig,
     rdv::{
         approval_key::P256Signature,
@@ -81,9 +82,17 @@ pub struct DeviceCard {
 
 impl DeviceCard {
     /// Everything to show. The name and platform are what the new device says about itself.
+    /// Show the name with [`Self::display_name`]; the raw one here is only for comparing.
     /// If `predecessor` is set, approving also retires that device; the card must say so.
     pub fn view(&self) -> &EnrollmentView {
         &self.view
+    }
+
+    /// The device's name without characters that are invisible or change the direction of the
+    /// text, with which a device could look like one the person knows. Empty if nothing else
+    /// is in the name; the card still has the platform and the code to show.
+    pub fn display_name(&self) -> String {
+        display_safe(&self.view.device_name)
     }
 
     /// The 12 digits, computed here from the device's full keys (`1234-5678-9012`). They
@@ -101,8 +110,15 @@ pub struct RemovalCard {
 }
 
 impl RemovalCard {
+    /// Everything to show. Show the name with [`Self::display_name`]; the raw one here is only
+    /// for comparing.
     pub fn view(&self) -> &RemovalView {
         &self.view
+    }
+
+    /// The device's name as in [`DeviceCard::display_name`].
+    pub fn display_name(&self) -> String {
+        display_safe(&self.view.device_name)
     }
 
     /// The 12 digits of the device to be removed, computed here from its full keys.

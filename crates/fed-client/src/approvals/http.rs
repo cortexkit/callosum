@@ -116,9 +116,8 @@ fn known_refusal(route: Route, status: u16, body: &Value) -> Option<ApprovalErro
     let body = body.as_object()?;
     let error = body.get("error")?.as_str()?;
     if let Some(message) = body.get("message") {
-        // Only the check of the device token itself adds a text, before any approval code
-        // runs. The text isn't kept.
-        if !message.is_string() || !matches!((status, error), (401, "auth_failed" | "revoked")) {
+        // Any refusal may carry a text. It isn't kept: it could repeat a token.
+        if !message.is_string() {
             return None;
         }
     }
@@ -212,6 +211,10 @@ impl Http {
         let mut builder = Client::builder()
             .timeout(REQUEST_LIMIT)
             .redirect(reqwest::redirect::Policy::none())
+            // A signed request that got no answer is sent once more. It needs a new connection
+            // for that: over HTTP/2, which another crate of the app can switch on in reqwest,
+            // both would share the same dead one.
+            .http1_only()
             .retry(reqwest::retry::never());
         if base.scheme() == "http" {
             // Without TLS the address is this machine's own; a proxy could carry the token

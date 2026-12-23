@@ -792,6 +792,33 @@ async fn approvals_a_bad_card_is_an_error_for_that_card_only() {
     }
 }
 
+/// A device chooses its own name, so the name to show has none of the characters that make it
+/// look like another one. The raw name stays what the service listed.
+#[tokio::test]
+async fn approvals_show_a_name_without_hidden_characters() {
+    let raw = "iPh\u{200b}one of \u{202e}Ada";
+    for (route, member) in [("approve", "enrollments"), ("removalAuthorize", "removals")] {
+        let mut view = self::route(route)["view"].clone();
+        view["device_name"] = json!(raw);
+        let service = Service::new().await;
+        let path = if member == "removals" {
+            REMOVALS
+        } else {
+            DEVICES
+        };
+        service.set(path, [ok(json!({member: [view], "cursor": null}))]);
+        let (shown, kept) = match only_card(&service).await {
+            Card::Device(card) => (card.display_name(), card.view().device_name.clone()),
+            Card::Removal(card) => (card.display_name(), card.view().device_name.clone()),
+        };
+        assert_eq!(
+            (shown.as_str(), kept.as_str()),
+            ("iPhone of Ada", raw),
+            "{route}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn approvals_read_the_list_again_when_a_reply_is_lost() {
     let route = route("approve");
@@ -1145,9 +1172,28 @@ async fn approvals_a_code_of_another_route_is_an_unreadable_answer() {
                 retry_after_s: None,
             }),
         ),
+        // A text beside any other refusal changes nothing either.
         (
             400,
             r#"{"error":"invalid_request","message":"why"}"#,
+            ApprovalError::Refused(Refusal {
+                code: "invalid_request",
+                status: 400,
+                retry_after_s: None,
+            }),
+        ),
+        (
+            503,
+            r#"{"error":"approval_unavailable","message":"soon","retry_after_s":3}"#,
+            ApprovalError::Refused(Refusal {
+                code: "approval_unavailable",
+                status: 503,
+                retry_after_s: Some(3),
+            }),
+        ),
+        (
+            400,
+            r#"{"error":"invalid_request","message":7}"#,
             ApprovalError::InvalidReply,
         ),
         (
