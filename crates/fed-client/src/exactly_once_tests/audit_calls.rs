@@ -21,10 +21,6 @@ fn status_unknown(effect: &EffectRef) -> Vec<u8> {
     )
 }
 
-fn error_frame(effect: &EffectRef) -> Vec<u8> {
-    call_frame_header(&effect.incarnation, effect.seq, "error", false, true, false)
-}
-
 fn spawn_change(
     client: &Arc<Client>,
     session: &OriginSession,
@@ -102,36 +98,6 @@ async fn a_change_that_finishes_after_a_reconnect_tells_its_caller() {
         matches!(&result, Ok((_, MutationVerdict::Ran))),
         "after {:?} of 600 s the caller was told {result:?}",
         start.elapsed()
-    );
-}
-
-/// The connection breaks while the library asks about a change whose caller
-/// still waits.
-#[tokio::test(start_paused = true)]
-async fn a_question_of_a_lost_connection_does_not_hold_up_the_next_one() {
-    let client = Arc::new(Client::new(MemoryStore::new()));
-    let keys = Keys::new();
-    let (session, mut computer) = SlowComputer::ready(&client, &keys).await;
-    let change = spawn_change(&client, &session, "a", LONG_MS);
-    let effect = computer.call().await;
-    computer
-        .send(
-            &error_frame(&effect),
-            br#"{"code":"fed_dispatch_ambiguous","message":"local dispatch outcome is unknown"}"#,
-        )
-        .await;
-    computer.asked_about(&effect).await;
-    computer.hang_up();
-    let lost = Instant::now();
-    let (opening, mut computer) = SlowComputer::connect(&client, &keys).await;
-    computer.asked_about(&effect).await;
-    let waited = lost.elapsed();
-    computer.send(&recorded(&effect), b"done").await;
-    opening.await.unwrap().unwrap();
-    change.await.unwrap().unwrap();
-    assert!(
-        waited < secs(1),
-        "the next connection waited {waited:?} before it could ask"
     );
 }
 

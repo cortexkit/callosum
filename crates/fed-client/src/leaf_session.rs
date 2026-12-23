@@ -443,8 +443,14 @@ impl<S: ClientStore> ClientCoordinator<S> {
         let work = Arc::clone(&self.work);
         let store = Arc::clone(&self.store);
         let history = Arc::clone(&self.catalog_history);
+        let unanswered = Arc::clone(&session.origin.pending);
         let route_task = self.work.spawn(async move {
-            let exit = match routing.await {
+            let ended = routing.await;
+            // Every answer that arrived has been routed, and nothing new can be
+            // asked on this session. Whoever still waits for an answer holds a
+            // place that the next session needs.
+            unanswered.lock().await.clear();
+            let exit = match ended {
                 // The account is gone, whatever the computer said.
                 LeafExit::AccountDeleted => LeafExit::AccountDeleted,
                 _ if peer_handle.peer_restarting() => LeafExit::Restarting,

@@ -1587,8 +1587,9 @@ impl Caller {
     /// caller and go on.
     ///
     /// `None` leaves the row to the next connection. That happens only after
-    /// the deadline, when the session is closed or rotating, or when the
-    /// coordinator stops.
+    /// the deadline, when the session is rotating or the coordinator stops. The
+    /// end of the session ends `settling` itself, which may still save an answer
+    /// that arrived before.
     async fn follow_up<T>(
         &mut self,
         session: &OriginSession,
@@ -1609,7 +1610,6 @@ impl Caller {
             biased;
             done = &mut settling => Some(done),
             () = work.stopping() => None,
-            () = session.closed() => None,
         }
     }
 }
