@@ -150,8 +150,9 @@ again; its rule only allowed an answer at the computer's own screen.
 service says that it can't ask, they print its message, which names what to do.
 They then end without opening a window: `pair --qr` with exit status 1, the
 other two with 2. They go on if a paired phone, or Alfonso on another computer,
-has an approval key and takes shared questions, because it can answer instead.
-They also go on if that can't be read, or if the service doesn't say.
+has an approval key and answers questions from other computers, because it can
+approve instead. They also go on if that can't be read, or if the service
+doesn't say.
 
 The CortexKit service accepts a typed `yes` only where it reports that the
 operating system has no prompt at all (`unsupported_platform`), which it doesn't

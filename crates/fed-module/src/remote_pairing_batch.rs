@@ -351,7 +351,8 @@ async fn confirm_review(
         Ok(_) => Ok(()),
         Err(OperatorReviewError::Refused { code, .. }) => {
             tracing::debug!(code, "batch operator review refused");
-            // Only codes that a plain prompt doesn't have arrive here.
+            // Only refusals of the review itself arrive here. One that any
+            // question can get, such as a decline, is `NotConfirmed`.
             Err(match code.as_str() {
                 // The Locked safety level allows this change only from the
                 // Alfonso app. A plain prompt has the reason `app_only` instead.
