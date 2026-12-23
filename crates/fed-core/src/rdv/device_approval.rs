@@ -16,7 +16,7 @@
 //! These builders encode bytes, not authorization decisions. Callers must still bind the
 //! fields to stored challenge context and check eligibility, expiry and single use.
 
-use std::{fmt, str::FromStr};
+use std::{collections::BTreeMap, fmt, str::FromStr};
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use curve25519_dalek::edwards::CompressedEdwardsY;
@@ -514,19 +514,21 @@ impl PairMetadata {
         hex::encode(Sha256::digest(self.canonical_json().as_bytes()))
     }
 
-    /// Keys are written in sorted order and every value is a string or a list of strings,
-    /// which is all RFC 8785 asks of this object; serde_json escapes only what RFC 8785 does.
+    /// Every value is a string or a list of strings, so sorted keys are all that
+    /// RFC 8785 asks of this object; serde_json escapes only what RFC 8785 does. A
+    /// `serde_json::Map` would keep the order of insertion if any crate in the
+    /// build switches on `preserve_order`.
     pub fn canonical_json(&self) -> String {
-        let mut object = serde_json::Map::new();
+        let mut object = BTreeMap::<&str, serde_json::Value>::new();
         if !self.capabilities.is_empty() {
-            object.insert("capabilities".into(), self.capabilities.clone().into());
+            object.insert("capabilities", self.capabilities.clone().into());
         }
-        object.insert("name".into(), self.name.clone().into());
-        object.insert("platform".into(), self.platform.clone().into());
+        object.insert("name", self.name.clone().into());
+        object.insert("platform", self.platform.clone().into());
         if let Some(key) = &self.push_seal_pubkey_hex {
-            object.insert("push_seal_pubkey_hex".into(), key.0.clone().into());
+            object.insert("push_seal_pubkey_hex", key.0.clone().into());
         }
-        serde_json::Value::Object(object).to_string()
+        serde_json::to_string(&object).expect("strings serialize")
     }
 }
 
