@@ -133,7 +133,12 @@ impl AppProof for AndroidProof {
         };
         Ok(Some(PairingProof::AndroidKey { chain }))
     }
-    async fn pairing_proof_settled(&self, _: PublicKey, _: ProofChallenge, outcome: PairingProofOutcome) {
+    async fn pairing_proof_settled(
+        &self,
+        _: PublicKey,
+        _: ProofChallenge,
+        outcome: PairingProofOutcome,
+    ) {
         self.settled.lock().unwrap().push(outcome);
     }
     async fn session_proof(
@@ -177,6 +182,7 @@ async fn scan(
         store: store.clone(),
         account_binding: "account-a".into(),
         addresses: vec![addr.to_string()],
+        relay: None,
         proof,
     };
     let result = tokio::time::timeout(

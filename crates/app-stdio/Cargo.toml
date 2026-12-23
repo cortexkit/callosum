@@ -26,6 +26,6 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 uuid = { workspace = true }
 
 [dev-dependencies]
-cortexkit-fed-client = { path = "../fed-client", features = ["store-tests"] }
+cortexkit-fed-client = { path = "../fed-client", features = ["store-tests", "test-probes"] }
 hex = { workspace = true }
 tokio = { workspace = true, features = ["process"] }

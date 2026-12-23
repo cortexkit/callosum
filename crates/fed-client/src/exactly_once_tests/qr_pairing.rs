@@ -4,6 +4,7 @@
 use super::*;
 use async_trait::async_trait;
 use cortexkit_fed_client::{
+    control::RelayControlHandle,
     proof::{
         AppProof, PairingProof, PairingProofOutcome, ProofChallenge, ProofError, SessionProof,
     },
@@ -13,6 +14,7 @@ use cortexkit_fed_client::{
     },
 };
 use fed_core::{
+    identity::CloudSigner,
     pairing::{
         confirmation_words, declined_frame, derive_psk, expired_frame, granted_frame,
         pairing_trial, QrPayload,
@@ -27,6 +29,9 @@ use tokio::{
     net::TcpListener,
     time::Instant,
 };
+
+#[path = "qr_pairing_relay.rs"]
+mod relay;
 
 const SECRET: [u8; 32] = [0x5a; 32];
 const ACCOUNT: &str = "qr-test-account";
@@ -53,8 +58,17 @@ async fn answer(
     computer: &Arc<DeviceKeypair>,
 ) -> Option<NoiseSession> {
     let msg1 = read_handshake_record::<96>(stream).await.ok()?;
+    answer_to(&msg1, stream, computer).await
+}
+
+/// [`answer`], for a first message that was read before.
+async fn answer_to(
+    msg1: &[u8; 96],
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    computer: &Arc<DeviceKeypair>,
+) -> Option<NoiseSession> {
     let psk = derive_psk(computer.public(), &SECRET);
-    let handshake = pairing_trial(&msg1, computer.clone(), Some(&psk)).unwrap()?;
+    let handshake = pairing_trial(msg1, computer.clone(), Some(&psk)).unwrap()?;
     let noise = handshake.finish().unwrap().send_message2(stream).await;
     Some(noise.unwrap())
 }
@@ -92,6 +106,7 @@ struct Phone {
     key: Arc<DeviceKeypair>,
     seen: Mutex<Vec<QrPairingProgress>>,
     hook: Option<Arc<Hook>>,
+    relay: Option<(RelayControlHandle, Arc<dyn CloudSigner>)>,
     person: Person,
     questions: Mutex<Vec<PairedComputer>>,
 }
@@ -103,6 +118,7 @@ impl Phone {
             key: keypair(),
             seen: Mutex::default(),
             hook: None,
+            relay: None,
             person: Person::Yes,
             questions: Mutex::default(),
         }
@@ -110,7 +126,11 @@ impl Phone {
 
     /// A phone whose account has this phone and `computer`.
     fn of_account(computer: PublicKey) -> Self {
-        let phone = Self::new();
+        Self::with_key(keypair(), computer)
+    }
+
+    fn with_key(key: Arc<DeviceKeypair>, computer: PublicKey) -> Self {
+        let phone = Self { key, ..Self::new() };
         phone.list(row(phone.key.public(), "android", false));
         phone.list(row(computer, "macos", true));
         phone
@@ -132,19 +152,23 @@ impl Phone {
         }
     }
 
-    async fn scan(&self, scan: String, addresses: Vec<String>) -> QrPairingResult {
-        let request = QrPairing {
+    fn request(&self, scan: String, addresses: Vec<String>) -> QrPairing<MemoryStore> {
+        QrPairing {
             scan,
             identity: self.key.clone(),
             store: self.store.clone(),
             account_binding: ACCOUNT.into(),
             addresses,
+            relay: self.relay.clone(),
             proof: self.hook.clone().map(|hook| hook as Arc<dyn AppProof>),
-        };
+        }
+    }
+
+    async fn scan(&self, scan: String, addresses: Vec<String>) -> QrPairingResult {
         timeout(
             GUARD,
             pair_by_qr(
-                request,
+                self.request(scan, addresses),
                 |step| self.seen.lock().unwrap().push(step),
                 |computer| self.ask(computer),
             ),
@@ -525,7 +549,11 @@ async fn qr_pairing_waits_130_seconds_for_the_result() {
 }
 
 /// Read the phone's frames until `expected` arrived completely.
-async fn expect_frame(stream: &mut DuplexStream, noise: &mut NoiseSession, expected: &[u8]) {
+async fn expect_frame(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    noise: &mut NoiseSession,
+    expected: &[u8],
+) {
     let mut bytes = Vec::new();
     while bytes.len() < expected.len() {
         noise.recv_chunk(stream, &mut bytes).await.unwrap();

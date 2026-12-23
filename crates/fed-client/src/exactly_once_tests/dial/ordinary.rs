@@ -268,9 +268,11 @@ impl TargetRelayPairing for Ceremony {
     }
 }
 
-pub(super) async fn accept_pipe(
-    listener: &TcpListener,
-) -> WsCarrier<tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>> {
+type RelaySocket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+/// The relay's side of a pipe that isn't ready yet: the device has proved its
+/// key, and the other device hasn't come.
+pub(super) async fn accept_one_side(listener: &TcpListener) -> RelaySocket {
     let (tcp, _) = listener.accept().await.unwrap();
     let mut ws = accept_async(tcp).await.unwrap();
     let challenge = ServerMessage::RelayChallenge(RelayChallenge {
@@ -287,6 +289,11 @@ pub(super) async fn accept_pipe(
         serde_json::from_str::<ClientMessage>(proof.to_text().unwrap()).unwrap(),
         ClientMessage::RelayHello(_)
     ));
+    ws
+}
+
+pub(super) async fn accept_pipe(listener: &TcpListener) -> WsCarrier<RelaySocket> {
+    let mut ws = accept_one_side(listener).await;
     let ready = ServerMessage::RelayReady(RelayReady { server_seq: None });
     ws.send(Message::Text(canonical_json(&ready).unwrap().into()))
         .await

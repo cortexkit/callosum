@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use cortexkit_fed_client::{
     control::account_binding_for_pin,
-    qr_pairing::{pair_by_qr, QrPairing, QrPairingFailure, QrPairingProgress, QrPairingResult},
+    qr_pairing::{
+        pair_by_qr, QrPairing, QrPairingFailure, QrPairingProgress, QrPairingResult, RELAY_ADDRESS,
+    },
     CredentialStore,
 };
 use fed_core::remote_pair::Decision;
@@ -66,6 +68,10 @@ pub(crate) async fn pair(
         store: device.store().clone(),
         account_binding: account_binding_for_pin(&account, &pin),
         addresses,
+        relay: device
+            .routes
+            .relay()
+            .map(|relay| (relay, device.identity.clone() as _)),
         proof: None,
     };
     // The library reports the words from inside its own work, where nothing
@@ -104,15 +110,23 @@ pub(crate) async fn pair(
         QrPairingResult::Paired(computer) | QrPairingResult::Proved(computer) => computer,
         other => return Err(ending(&other)),
     };
-    let hints = if given.contains(&computer.address) {
-        Hints::Given(vec![computer.address])
-    } else {
-        Hints::Learned(vec![computer.address])
-    };
     device
-        .dial(computer.key, hints)
+        .dial(computer.key, hints(&given, computer.address))
         .map_err(|error| Fault::new("failed", format!("couldn't dial the computer: {error}")))?;
     Ok(json!({ "computer": computer.key.fingerprint() }))
+}
+
+/// What a pairing teaches about where the computer is.
+fn hints(given: &[String], address: String) -> Hints {
+    if address == RELAY_ADDRESS {
+        // Nothing to dial. The account's device list brings the computer's
+        // addresses and says whether it takes the relay.
+        Hints::Learned(vec![])
+    } else if given.contains(&address) {
+        Hints::Given(vec![address])
+    } else {
+        Hints::Learned(vec![address])
+    }
 }
 
 fn ending(result: &QrPairingResult) -> Fault {
@@ -131,7 +145,7 @@ fn ending(result: &QrPairingResult) -> Fault {
         ),
         QrPairingResult::NoNetworkPath => (
             "no_network_path",
-            "none of the computer's addresses could be reached",
+            "the computer couldn't be reached, neither at its addresses nor over the account's relay",
         ),
         QrPairingResult::NotAPairingCode => {
             ("not_a_pairing_code", "the text isn't a pairing code")
