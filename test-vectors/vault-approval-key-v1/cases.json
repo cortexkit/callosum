@@ -1,0 +1,106 @@
+{
+  "cases": [
+    {
+      "caller": "reserved:claustrum",
+      "name": "registered",
+      "reply": {
+        "fingerprint": "550baec2e009d8c4ba938306605e9c55657d613e13ee25e208736c90567b6d88",
+        "registered": true,
+        "registered_at_ms": 100
+      },
+      "request": {
+        "method": "callosum.vault_approval_key_register",
+        "params": {
+          "public_key_b64url": "BAyQHUI8gxyoXifHPCY7oTJyG7nXqExPA4CypnVv1gEzHIhwI03sh4UEwXQUT6SxS2amUWkWBtgXPlW9N-OBVp4"
+        }
+      }
+    },
+    {
+      "caller": "reserved:claustrum",
+      "name": "the_same_key_again",
+      "reply": {
+        "fingerprint": "550baec2e009d8c4ba938306605e9c55657d613e13ee25e208736c90567b6d88",
+        "registered": true,
+        "registered_at_ms": 100
+      },
+      "request": {
+        "method": "callosum.vault_approval_key_register",
+        "params": {
+          "public_key_b64url": "BAyQHUI8gxyoXifHPCY7oTJyG7nXqExPA4CypnVv1gEzHIhwI03sh4UEwXQUT6SxS2amUWkWBtgXPlW9N-OBVp4"
+        }
+      }
+    },
+    {
+      "caller": "reserved:claustrum",
+      "error": {
+        "code": "fed_approval_key_exists",
+        "detail": {
+          "fingerprint": "550baec2e009d8c4ba938306605e9c55657d613e13ee25e208736c90567b6d88"
+        },
+        "message": "this computer already has another approval key"
+      },
+      "name": "another_key_is_registered",
+      "request": {
+        "method": "callosum.vault_approval_key_register",
+        "params": {
+          "public_key_b64url": "BFrLgo0eHo-I6C7TP5YjHaGUjRH39GKbBlZo8h3weDkyZiTOtsrnF52IMGdaoa1_65kpb7TEk8rQrPE_BTn6RRc"
+        }
+      }
+    },
+    {
+      "caller": "reserved:claustrum",
+      "name": "another_key_is_not_removed",
+      "reply": {
+        "removed": false
+      },
+      "request": {
+        "method": "callosum.vault_approval_key_remove",
+        "params": {
+          "fingerprint": "10cf91ff2ecc79d8c26fa9159f721df8baf8d88a31dd12883529471c2d1b0fe0"
+        }
+      }
+    },
+    {
+      "caller": "reserved:claustrum",
+      "name": "removed",
+      "reply": {
+        "removed": true
+      },
+      "request": {
+        "method": "callosum.vault_approval_key_remove",
+        "params": {
+          "fingerprint": "550baec2e009d8c4ba938306605e9c55657d613e13ee25e208736c90567b6d88"
+        }
+      }
+    },
+    {
+      "caller": "reserved:claustrum",
+      "name": "removed_before",
+      "reply": {
+        "removed": false
+      },
+      "request": {
+        "method": "callosum.vault_approval_key_remove",
+        "params": {
+          "fingerprint": "550baec2e009d8c4ba938306605e9c55657d613e13ee25e208736c90567b6d88"
+        }
+      }
+    },
+    {
+      "caller": "reserved:claustrum",
+      "name": "registered_after_a_removal",
+      "reply": {
+        "fingerprint": "10cf91ff2ecc79d8c26fa9159f721df8baf8d88a31dd12883529471c2d1b0fe0",
+        "registered": true,
+        "registered_at_ms": 100
+      },
+      "request": {
+        "method": "callosum.vault_approval_key_register",
+        "params": {
+          "public_key_b64url": "BFrLgo0eHo-I6C7TP5YjHaGUjRH39GKbBlZo8h3weDkyZiTOtsrnF52IMGdaoa1_65kpb7TEk8rQrPE_BTn6RRc"
+        }
+      }
+    }
+  ],
+  "version": "1"
+}

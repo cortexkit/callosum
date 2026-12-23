@@ -112,7 +112,7 @@ where
         }
         Some(REMOVE) if empty => {
             match run_blocking("local approval key remove", move || {
-                store.local_approval_key_remove(|| route.is_live())
+                store.local_approval_key_remove(None, || route.is_live())
             })
             .await
             {

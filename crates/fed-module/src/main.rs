@@ -696,6 +696,16 @@ fn local_manifest(module_id: &str) -> ModuleManifest {
                     description: Some("Removes the trusted desktop's local approval key.".into()),
                     kind: ManagementOperationKind::Mutate,
                 },
+                ManagementOperation {
+                    name: fed_module::vault_approval_key::REGISTER.into(),
+                    description: Some("Registers this computer's approval key that the vault keeps; vault only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
+                ManagementOperation {
+                    name: fed_module::vault_approval_key::REMOVE.into(),
+                    description: Some("Removes this computer's approval key that the vault kept; vault only.".into()),
+                    kind: ManagementOperationKind::Mutate,
+                },
             ].into_iter().chain(fed_module::remote_pairing::OPERATIONS.iter().chain(fed_module::remote_pairing_batch::OPERATIONS).map(|&(name, description, mutate)| ManagementOperation {
                 name: name.into(), description: Some(description.into()),
                 kind: if mutate { ManagementOperationKind::Mutate } else { ManagementOperationKind::Query },
@@ -2492,6 +2502,9 @@ impl ModuleHandler for FedModuleHandler {
                     &ctx,
                 )
                 .await
+            }
+            fed_module::vault_approval_key::REGISTER | fed_module::vault_approval_key::REMOVE => {
+                fed_module::vault_approval_key::handle(store, caller.as_ref(), &request.value).await
             }
             REMOTE_PAIRING_OPEN_OPERATION
             | REMOTE_PAIRING_WATCH_OPERATION

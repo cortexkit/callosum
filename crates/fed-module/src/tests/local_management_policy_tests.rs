@@ -155,6 +155,8 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
             "callosum.local_approval_key_remove",
             "trusted desktop route",
         ),
+        ("callosum.vault_approval_key_register", "reserved:claustrum"),
+        ("callosum.vault_approval_key_remove", "reserved:claustrum"),
         (
             "callosum.remote_pairing_batch_open",
             "direct caller or stamped trusted app",
@@ -276,6 +278,7 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 || body.contains("remote_pairing_batch::handle(")
                 || body.contains("remote_pair_runtime::handle_approval_key_confirm(")
                 || body.contains("local_approval_key::handle(")
+                || body.contains("vault_approval_key::handle(")
                 || body.contains("computers_read::handle_value(")
                 || body.contains("fleet_carrier::handle(")
                 || body.contains("push_targets::handle_value(")
@@ -362,6 +365,10 @@ fn every_management_arm_has_a_caller_policy_and_a_documented_federation_rule() {
                 }
                 "fed_module::local_approval_key::STATUS" => "callosum.local_approval_key_status",
                 "fed_module::local_approval_key::REMOVE" => "callosum.local_approval_key_remove",
+                "fed_module::vault_approval_key::REGISTER" => {
+                    "callosum.vault_approval_key_register"
+                }
+                "fed_module::vault_approval_key::REMOVE" => "callosum.vault_approval_key_remove",
                 "fed_module::remote_pairing_batch::BATCH_OPEN" => {
                     "callosum.remote_pairing_batch_open"
                 }

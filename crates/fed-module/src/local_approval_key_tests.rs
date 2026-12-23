@@ -353,7 +353,10 @@ async fn local_approval_key_typed_confirmation_is_bound_to_desktop_route_and_key
         trust_confirmation::STALE,
     );
     assert_eq!(
-        fixture.store.local_approval_key_remove(|| true).unwrap(),
+        fixture
+            .store
+            .local_approval_key_remove(None, || true)
+            .unwrap(),
         Some(true)
     );
     assert_error(

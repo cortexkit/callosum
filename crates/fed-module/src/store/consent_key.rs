@@ -690,14 +690,24 @@ impl FedStore {
         Ok(saved.map(|(row, _)| row))
     }
 
+    /// Remove the key, or only the one with the fingerprint `only`.
     pub(crate) fn local_approval_key_remove(
         &self,
+        only: Option<&str>,
         live: impl Fn() -> bool,
     ) -> Result<Option<bool>, StoreError> {
         let removed = self.store.with_conn(|conn| {
             let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             if !live() {
                 return Ok(None);
+            }
+            if let Some(only) = only {
+                let current = read_local_key(&tx)?;
+                if !current.is_some_and(|row| {
+                    crate::approval_public_key::key_fingerprint(row.key.as_bytes()) == only
+                }) {
+                    return Ok(Some(false));
+                }
             }
             let removed = remove_key(
                 &tx,

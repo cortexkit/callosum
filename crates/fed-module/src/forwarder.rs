@@ -158,6 +158,8 @@ pub(crate) const NEVER_FEDERATE_MANAGEMENT_OPERATIONS: &[&str] = &[
     crate::local_approval_key::REGISTER,
     crate::local_approval_key::STATUS,
     crate::local_approval_key::REMOVE,
+    crate::vault_approval_key::REGISTER,
+    crate::vault_approval_key::REMOVE,
     crate::remote_pairing_batch::BATCH_OPEN,
     crate::remote_pairing_batch::BATCH_WATCH,
     crate::remote_pairing_batch::BATCH_CANCEL,
@@ -11301,6 +11303,8 @@ mod tests {
             crate::local_approval_key::REGISTER,
             crate::local_approval_key::STATUS,
             crate::local_approval_key::REMOVE,
+            crate::vault_approval_key::REGISTER,
+            crate::vault_approval_key::REMOVE,
         ] {
             let profile = profile_with_expose(&format!(
                 r#"{{ "module": "callosum", "operation": "{op}" }}"#

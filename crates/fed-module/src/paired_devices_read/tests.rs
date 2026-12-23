@@ -2707,7 +2707,10 @@ async fn local_approval_key_cases() -> Vec<Value> {
     assert_approval_public_key(&replaced["self_app"], point.as_bytes(), "p256_sec1");
     assert_eq!(replaced["devices"], initial["devices"]);
     assert_eq!(
-        fixture.store.local_approval_key_remove(|| true).unwrap(),
+        fixture
+            .store
+            .local_approval_key_remove(None, || true)
+            .unwrap(),
         Some(true)
     );
     let removed = key_notice(&mut received, "removing the local app key").await;

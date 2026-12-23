@@ -3131,6 +3131,37 @@ The wording of a prompt is not part of the contract: these sets, and the
 `desktop-approver` ones, still call the app "Alfonso Desktop", its name when they
 were recorded. An app shows the text that arrives.
 
+### An approval key that the vault keeps
+
+Some computers have no key store that asks a person before it signs, for example
+Linux without a keyring. There the vault makes the approval key, keeps it and
+asks at every signature. It registers the key with these two operations. They
+are local only and accept only the daemon-stamped `reserved:claustrum`
+principal; every other caller receives `fed_not_authorized`. Neither asks the
+person. The question of `callosum.local_approval_key_register` is there because
+Callosum can't see how the desktop app's key is guarded; here the vault guards
+it.
+
+- `callosum.vault_approval_key_register {public_key_b64url}` accepts only a
+  65-byte uncompressed P-256 point, as unpadded base64url. Success is
+  `{"registered":true,"fingerprint":"<64 lowercase hex>","registered_at_ms":<Unix ms>}`.
+  The same key again returns the same reply and changes nothing, so a lost reply
+  is repaired by a repeat. It never replaces another key: that is refused with
+  `fed_approval_key_exists` and `detail {"fingerprint":"…"}`, the registered key.
+- `callosum.vault_approval_key_remove {fingerprint}` removes the key only if the
+  registered one has this fingerprint, and records the removal. It returns
+  `{"removed":true}` or `{"removed":false}`.
+
+A malformed key or fingerprint, or another member, is `fed_bad_request`.
+`fed_not_ready` and `fed_target_unavailable` are temporary.
+
+From then on it is this computer's desktop approval key like any other:
+`callosum.local_approval_key_status` names it, `self_app` carries it with
+`approval_key_source: "self"`, and `callosum.local_approval_key_register`
+replaces it after a confirmation. No reply says that the vault keeps it. The
+desktop app compares the fingerprint with its own key and with the vault's. See
+`test-vectors/vault-approval-key-v1/`.
+
 ### Local batch management on C
 
 These three operations are local only, never federated. They use the closed
@@ -3357,6 +3388,8 @@ it.
 | `callosum.remote_pairing_permission_set` | Direct caller | Never federated |
 | `callosum.approval_key_confirm` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
 | `callosum.local_approval_key_register` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
+| `callosum.vault_approval_key_register` | `reserved:claustrum` | Never federated |
+| `callosum.vault_approval_key_remove` | `reserved:claustrum` | Never federated |
 | `callosum.local_approval_key_status` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
 | `callosum.local_approval_key_remove` | Trusted desktop route with the daemon's `operator_app: alfonso-desktop` stamp | Never federated |
 | `callosum.vault_hold_clear` | Direct caller | Never federated |

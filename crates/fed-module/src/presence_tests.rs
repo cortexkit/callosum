@@ -3175,7 +3175,7 @@ impl StoreStall {
         let thread = std::thread::spawn(move || {
             // The removal asks this inside its transaction, and an answer of
             // "no longer live" leaves the store unchanged.
-            let removed = store.local_approval_key_remove(|| {
+            let removed = store.local_approval_key_remove(None, || {
                 entered.send(()).unwrap();
                 let _ = released.recv();
                 false

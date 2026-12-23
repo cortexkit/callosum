@@ -137,6 +137,7 @@ pub mod settings;
 pub mod store;
 pub mod subc;
 mod subscription;
+pub mod vault_approval_key;
 mod wan_mapping;
 
 pub use admission::{
