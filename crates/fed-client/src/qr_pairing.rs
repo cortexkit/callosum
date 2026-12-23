@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashSet,
+    fmt::Display,
     future::{ready, Future},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -190,9 +191,9 @@ pub enum QrPairingFailure {
 /// uses up the code.
 ///
 /// The first computer that proves it made this code gets the app's proof, if
-/// there is a hook, and only then are the words reported: a proof that arrives
-/// after the person has typed them is lost. The connection stays open until the
-/// computer's result, for 130 s at most.
+/// [`QrPairing::proof`] is set, and only then are the words reported: a proof
+/// that arrives after the person has typed them is lost. The connection stays
+/// open until the computer's result, for 130 s at most.
 ///
 /// Dropping the returned future cancels the pairing on both ways and saves
 /// nothing, unless `confirm` has already returned `Confirm`. A code works only
@@ -384,7 +385,7 @@ impl<S> Dialer<'_, S> {
             let stream = match connect_through(self.connector, &address).await {
                 Ok(stream) => stream,
                 Err(error) => {
-                    tracing::debug!(target: "fed_client", %address, %error, "QR pairing address failed");
+                    log_no_connection(&address, &error);
                     continue;
                 }
             };
@@ -398,8 +399,8 @@ impl<S> Dialer<'_, S> {
 
     async fn relay(&self) -> Result<Connected, QrPairingResult> {
         let computer = self.code.computer_key;
-        let failed = |error: &dyn std::fmt::Display| {
-            tracing::debug!(target: "fed_client", peer_id = %computer.fingerprint(), %error, "QR pairing got no connection over the relay");
+        let failed = |error: &dyn Display| {
+            log_no_connection(RELAY_ADDRESS, error);
             QrPairingResult::NoNetworkPath
         };
         let Some((control, signer)) = &self.request.relay else {
@@ -465,6 +466,10 @@ impl<S> Dialer<'_, S> {
             }
         }
     }
+}
+
+fn log_no_connection(address: &str, error: &dyn Display) {
+    tracing::debug!(target: "fed_client", %address, %error, "QR pairing address failed");
 }
 
 /// How the session ended, before the app and the store know about it.
