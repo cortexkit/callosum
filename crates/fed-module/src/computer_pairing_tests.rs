@@ -1922,7 +1922,9 @@ async fn pairing_prompt_fits_the_daemon_limit_for_computer_pairing() {
             "{summary}"
         );
         assert!(
-            summary.contains("add your phones, and Alfonso with sign-ins and keys"),
+            summary.contains(
+                "add your phones and Alfonso, to use sign-ins and keys and confirm things here"
+            ),
             "{summary}"
         );
         assert!(summary.contains(&name[..8]), "{summary}");
@@ -1984,7 +1986,7 @@ fn the_question_names_what_a_yes_allows_and_ends_with_the_digits() {
     let allowing = |name: &str| question(name, fingerprint, "482 913", true);
     assert_eq!(
         allowing("Ada's laptop"),
-        "Pair this computer with \"Ada's laptop\" (key 0123 4567)? It may then add your phones, and Alfonso with sign-ins and keys. Only if both computers show the code 482 913."
+        "Pair this computer with \"Ada's laptop\" (key 0123 4567)? It may then add your phones and Alfonso, to use sign-ins and keys and confirm things here. Only if both show 482 913."
     );
 
     let room = 200 - allowing("").chars().count();
@@ -1999,7 +2001,7 @@ fn the_question_names_what_a_yes_allows_and_ends_with_the_digits() {
         assert!(text.contains(&shown), "{text}");
         assert!(
             text.ends_with(
-                " It may then add your phones, and Alfonso with sign-ins and keys. Only if both computers show the code 482 913."
+                " It may then add your phones and Alfonso, to use sign-ins and keys and confirm things here. Only if both show 482 913."
             ),
             "{text}"
         );

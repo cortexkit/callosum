@@ -135,6 +135,16 @@ pub(crate) async fn pair_computer(
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    // The system's question has no room for these, so they stand above the
+    // questions here.
+    let shares_after = if automatic_shares.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nOnce paired, \"{name}\" can use these here: {}.",
+            automatic_shares.join(", ")
+        )
+    };
     let opened = ops
         .call(
             "callosum.pairing_computer_open",
@@ -188,7 +198,7 @@ pub(crate) async fn pair_computer(
                         question = Some(Question::AddDevices);
                         write!(
                             output,
-                            "Let \"{name}\" also add your phones and Alfonso to this computer?\nYou need this to use this computer from Alfonso there. [y/n]: "
+                            "Let \"{name}\" also add your phones and Alfonso to this computer?\nYou need this to use this computer from Alfonso there, and to confirm things for it. [y/n]: "
                         )
                         .map_err(io)?;
                         output.flush().map_err(io)?;
@@ -229,7 +239,7 @@ pub(crate) async fn pair_computer(
                 asked = true;
                 writeln!(
                     output,
-                    "Code: {}\nCheck that the other computer shows the same code.",
+                    "Code: {}\nCheck that the other computer shows the same code.{shares_after}",
                     event["code"].as_str().unwrap_or_default()
                 )
                 .map_err(io)?;
@@ -242,7 +252,7 @@ pub(crate) async fn pair_computer(
                     asked = true;
                     write!(
                         output,
-                        "Code: {}\nDo they match? [y/n]: ",
+                        "Code: {}{shares_after}\nDo they match? [y/n]: ",
                         event["code"].as_str().unwrap_or_default()
                     )
                     .map_err(io)?;

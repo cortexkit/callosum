@@ -377,7 +377,7 @@ where
                 if !allow_widening {
                     return crate::settings::app_only_refusal();
                 }
-                let summary = format!(
+                let mut summary = format!(
                     "May the computer with key {} confirm new {} for this computer?",
                     &params.fingerprint[..8],
                     match (permission.phone, permission.app) {
@@ -386,6 +386,11 @@ where
                         _ => "desktops",
                     }
                 );
+                if permission.app && !expected.app {
+                    // The other computer can vouch for the approval key of an
+                    // app that it added, and this computer doesn't ask again.
+                    summary.push_str(" The desktops can then confirm things here.");
+                }
                 let answer = crate::sharing::direct_confirmation(tokio::select! {
                     biased; () = &mut ended => Err(OperatorConfirmError::OperationInvalid),
                     result = prompt(summary) => result,

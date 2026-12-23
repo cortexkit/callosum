@@ -2808,10 +2808,12 @@ prompt. `match: true` first asks the daemon's operator confirmation with kind
 `enrollment`. The question is
 `Pair this computer with "<name>" (key <4 hex> <4 hex>)? Only if both computers show the code <NNN NNN>.`
 With `allow_remote_pairing: true` it is
-`Pair this computer with "<name>" (key <4 hex> <4 hex>)? It may then add your phones, and Alfonso with sign-ins and keys. Only if both computers show the code <NNN NNN>.`
+`Pair this computer with "<name>" (key <4 hex> <4 hex>)? It may then add your phones and Alfonso, to use sign-ins and keys and confirm things here. Only if both show <NNN NNN>.`
 If the question would exceed the daemon's 200-scalar limit, the name is shortened with an ellipsis; the key, the code and what the other computer may do stay whole. What a yes allows is what this question says,
 whichever program sent the request: see
-[What `allow_remote_pairing` allows](#what-allow_remote_pairing-allows). An approval counts as `confirmed_with: "prompt"`. The daemon's
+[What `allow_remote_pairing` allows](#what-allow_remote_pairing-allows). Every yes also turns on the
+`automatic_shares` that `pairing_candidates_read` lists. The question has no room
+for them, so a program shows them before it sends the request. An approval counts as `confirmed_with: "prompt"`. The daemon's
 answer that this platform has no prompt (`operator_presence_unavailable` with
 `reason: "unsupported_platform"`) leaves the direct caller's own answer as the
 operator act, `confirmed_with: "typed"`. Every other outcome, including a
@@ -2832,13 +2834,20 @@ open (the window is cancelled or replaced, the code's deadline passes, or the
 other computer declines or disconnects), callosum withdraws the prompt request
 and replies `fed_pairing_not_pending`. The grant writes the peer to the roster as
 a verified `computer` with the transcript's machine id, and adds a profile
-entry with no `expose_profile`, so a new computer peer is granted nothing.
+entry with no `expose_profile`. So a new computer peer is granted only its
+automatic shares and what `allow_remote_pairing` allows.
 
 #### What `allow_remote_pairing` allows
 
 The other computer may add phones and desktop apps to this one, as after
 `callosum.remote_pairing_permission_set` with both classes. The permission is
 saved in the same transaction as the pairing.
+
+With the permission for apps, the other computer can also vouch for the approval
+key of an app that it added (`callosum.approval_key_confirm`, fed-wire §3.10).
+Such an app can then confirm things for this computer. This computer doesn't ask
+again, so its question names that, too. The same holds for
+`callosum.remote_pairing_permission_set` with `app: true`.
 
 The question also names sign-ins and keys, so the first `app` that the other
 computer adds within ten minutes after the pairing starts without the vault hold
@@ -2913,7 +2922,10 @@ new device's side of the ceremony.
   attempt and replies `{}`. An obsolete attempt id gives `fed_pairing_expired`.
 - `callosum.remote_pairing_permission_set {fingerprint, phone, app}` sets T's
   permission for the paired computer. Both switches are booleans. Enabling
-  either requires local enrollment confirmation; disabling alone does not. A
+  either requires local enrollment confirmation; disabling alone does not. The
+  question is
+  `May the computer with key <8 hex> confirm new <phones and desktops|phones|desktops> for this computer?`,
+  followed by ` The desktops can then confirm things here.` when `app` is turned on. A
   missing confirmation, here and for `callosum.vault_hold_clear`, is refused as in
   [Why a confirmation is missing](#why-a-confirmation-is-missing). A
   Locked-level refusal (`operator_presence_unavailable` with reason `app_only`)
