@@ -184,6 +184,8 @@ async fn an_app_sees_no_restart_if_the_computer_stops_for_another_reason() {
 struct Network {
     address: SocketAddr,
     lost: Arc<watch::Sender<u64>>,
+    /// Nothing from the computer passes any more, but it doesn't notice.
+    stalled: Arc<watch::Sender<bool>>,
     connections: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -193,19 +195,35 @@ impl Network {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let lost = Arc::new(watch::channel(0).0);
+        let stalled = Arc::new(watch::channel(false).0);
+        let stalling = Arc::clone(&stalled);
         let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (losing, counting) = (Arc::clone(&lost), Arc::clone(&connections));
         tokio::spawn(async move {
             loop {
                 let (mut near, _) = listener.accept().await.unwrap();
                 counting.fetch_add(1, Ordering::SeqCst);
-                let mut losing = losing.subscribe();
+                let (mut losing, mut stalling) = (losing.subscribe(), stalling.subscribe());
                 tokio::spawn(async move {
                     let mut far = TcpStream::connect(computer).await.unwrap();
-                    tokio::select! {
-                        _ = tokio::io::copy_bidirectional(&mut near, &mut far) => {
-                            let _ = (near.shutdown().await, far.shutdown().await);
+                    let (mut near_read, mut near_write) = near.split();
+                    let (mut far_read, mut far_write) = far.split();
+                    let up = async {
+                        let _ = tokio::io::copy(&mut near_read, &mut far_write).await;
+                        let _ = far_write.shutdown().await;
+                    };
+                    let down = async {
+                        tokio::select! {
+                            _ = tokio::io::copy(&mut far_read, &mut near_write) => {
+                                let _ = near_write.shutdown().await;
+                            }
+                            _ = async { stalling.wait_for(|stalled| *stalled).await.map(drop) } => {
+                                std::future::pending::<()>().await;
+                            }
                         }
+                    };
+                    tokio::select! {
+                        _ = async { tokio::join!(up, down) } => {}
                         // Both sockets stay open, and nothing passes any more.
                         _ = losing.changed() => std::future::pending::<()>().await,
                     }
@@ -215,18 +233,22 @@ impl Network {
         Self {
             address,
             lost,
+            stalled,
             connections,
         }
     }
 
     fn lose(&self) {
         self.lost.send_modify(|count| *count += 1);
+        self.stalled.send_replace(false);
     }
 }
 
 /// How long an app is without a connection after its network changed, and how
 /// many connections it opened meanwhile.
-async fn time_to_reconnect_after_a_network_change() -> (Duration, usize) {
+///
+/// With `downloading`, a long answer is on its way to the app at that moment.
+async fn time_to_reconnect_after_a_network_change(downloading: bool) -> (Duration, usize) {
     let root = temp_dir("audit-network-change");
     let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
     let computer = Arc::new(DeviceKeypair::generate().unwrap());
@@ -247,13 +269,55 @@ async fn time_to_reconnect_after_a_network_change() -> (Duration, usize) {
     let session = link.session().await.unwrap();
     running.session_is_open(app.public()).await;
     // A change was on its way when the network changed.
-    let effect = EffectRef {
+    let mut effect = EffectRef {
         incarnation: app_store.local_identity().unwrap().incarnation,
         seq: app_store.next_sequence().unwrap(),
     };
-    app_store
-        .record_intent(session.peer_epoch(), &effect, "module", "change")
-        .unwrap();
+    if downloading {
+        effect.seq += 1;
+        let fingerprint = app.public().fingerprint();
+        store
+            .ledger_admit_typed(
+                &fingerprint,
+                &effect,
+                1 << 24,
+                4096,
+                1 << 30,
+                0,
+                None,
+                &mut || true,
+            )
+            .unwrap();
+        store
+            .ledger_record(
+                &fingerprint,
+                &effect,
+                "response",
+                &vec![b'x'; 12 << 20],
+                false,
+                0,
+            )
+            .unwrap();
+        session.wait_for_catalog_change(None).await.unwrap();
+        network.stalled.send_replace(true);
+        let (library, session) = (Arc::clone(&library), session.clone());
+        tokio::spawn(async move {
+            let request = cortexkit_fed_client::OriginRequest::Unary {
+                surface: CallSurface::Management,
+                body: br#"{"method":"photos.get","params":{}}"#.to_vec(),
+            };
+            let order = cortexkit_fed_client::ChangeOrder::Now;
+            library
+                .call_mutating(&session, "photos", request, order, 300_000)
+                .await
+        });
+        // The answer fills the connection.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    } else {
+        app_store
+            .record_intent(session.peer_epoch(), &effect, "module", "change")
+            .unwrap();
+    }
 
     network.lose();
     let before = network.connections.load(Ordering::SeqCst);
@@ -300,7 +364,7 @@ async fn time_to_reconnect_after_a_network_change() -> (Duration, usize) {
 async fn audit_an_app_is_back_soon_after_its_network_changed() {
     let mut runs = tokio::task::JoinSet::new();
     for _ in 0..12 {
-        runs.spawn(time_to_reconnect_after_a_network_change());
+        runs.spawn(time_to_reconnect_after_a_network_change(false));
     }
     let mut results = runs.join_all().await;
     results.sort();
@@ -311,5 +375,97 @@ async fn audit_an_app_is_back_soon_after_its_network_changed() {
     assert_eq!(
         slow, 0,
         "seconds without a connection, and dials: {results:?}"
+    );
+}
+
+/// The same while the computer sends a long answer. Whichever of the two
+/// connections the computer keeps, at least one app of six should be back soon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_an_app_is_back_soon_if_its_network_changed_during_a_long_answer() {
+    let mut runs = tokio::task::JoinSet::new();
+    for _ in 0..6 {
+        runs.spawn(time_to_reconnect_after_a_network_change(true));
+    }
+    let mut results = runs.join_all().await;
+    results.sort();
+    assert!(
+        results[0].0 < Duration::from_secs(10),
+        "seconds without a connection, and dials: {results:?}"
+    );
+}
+
+/// The person restores the app's files, and with them the same device key, from
+/// yesterday's backup. The app then gives out numbers a second time that it had
+/// used after the backup. A new change must not get the answer of the old one
+/// that had its number.
+#[tokio::test]
+async fn audit_a_new_change_after_a_restored_backup_gets_no_old_answer() {
+    use cortexkit_fed_client::{ChangeOrder, OriginRequest};
+    let root = temp_dir("audit-restored-backup");
+    let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+    let computer = Arc::new(DeviceKeypair::generate().unwrap());
+    let app = Arc::new(DeviceKeypair::generate().unwrap());
+    let mut paired = RosterEntry::local(LocalTrust::Verified, 1);
+    paired.device_class = Some(DeviceClass::App);
+    store.roster_upsert(app.public(), paired).unwrap();
+
+    // The backup: it has given out one number so far.
+    let restored = Arc::new(MemoryStore::new());
+    restored.pin_peer(computer.public()).unwrap();
+    let before = restored.next_sequence().unwrap();
+    // What the app did after the backup, as this computer recorded it.
+    let fingerprint = app.public().fingerprint();
+    for seq in before + 1..before + 5 {
+        let effect = EffectRef {
+            incarnation: restored.local_identity().unwrap().incarnation,
+            seq,
+        };
+        store
+            .ledger_admit_typed(
+                &fingerprint,
+                &effect,
+                1024,
+                4096,
+                1 << 30,
+                0,
+                None,
+                &mut || true,
+            )
+            .unwrap();
+        store
+            .ledger_record(
+                &fingerprint,
+                &effect,
+                "response",
+                br#"{"deleted":"yesterday"}"#,
+                false,
+                0,
+            )
+            .unwrap();
+    }
+
+    let any_port = SocketAddr::from(([127, 0, 0, 1], 0));
+    let running = Instance::start(&computer, &store, &root, app.public(), any_port).await;
+    let mut config = LeafDialConfig::new(app.clone(), "app".into(), computer.public());
+    config.direct = vec![running.address.to_string()].into();
+    let library = Arc::new(ClientCoordinator::new(restored));
+    let link = library.reconnect_leaf(config).unwrap();
+    let session = link.session().await.unwrap();
+    session.wait_for_catalog_change(None).await.unwrap();
+    let request = OriginRequest::Unary {
+        surface: CallSurface::Management,
+        body: br#"{"method":"notes.delete","params":{"id":"today"}}"#.to_vec(),
+    };
+    let result = library
+        .call_mutating_with_verdict(&session, "notes", request, ChangeOrder::Now, 20_000)
+        .await
+        .map(|(terminal, verdict)| (String::from_utf8(terminal.body).unwrap(), verdict));
+    link.shutdown().await;
+    running.stop(&[]).await;
+    drop(store);
+    let _ = std::fs::remove_dir_all(root);
+    assert!(
+        !matches!(&result, Ok((_, cortexkit_fed_client::MutationVerdict::Ran))),
+        "nobody ran this change, but the app was told {result:?}"
     );
 }
