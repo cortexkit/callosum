@@ -1203,11 +1203,13 @@ fn removing_a_voucher_with_a_key_of_its_own_records_each_key_once() {
 }
 
 #[test]
-fn opening_a_store_deletes_the_keys_of_devices_removed_from_the_account_earlier() {
-    let dir = temp_dir("consent-key-removed-earlier");
+fn opening_a_store_deletes_the_keys_of_pairings_that_ended_earlier() {
+    let dir = temp_dir("consent-key-ended-earlier");
     drop(FedStore::open(&descriptor(&dir)).unwrap());
     let path = dir.join("store.db");
-    let [phone, app, voucher, kept, returned, damaged] =
+    let [phone, app, voucher, kept, returned, damaged, reset_phone, reset_app] =
+        std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+    let [unclear, damaged_voucher] =
         std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
     for (peer, class) in [
         (phone, "phone"),
@@ -1216,6 +1218,10 @@ fn opening_a_store_deletes_the_keys_of_devices_removed_from_the_account_earlier(
         (kept, "phone"),
         (returned, "phone"),
         (damaged, "phone"),
+        (reset_phone, "phone"),
+        (reset_app, "app"),
+        (unclear, "app"),
+        (damaged_voucher, "computer"),
     ] {
         pair_as(&path, peer, class);
     }
@@ -1227,9 +1233,17 @@ fn opening_a_store_deletes_the_keys_of_devices_removed_from_the_account_earlier(
         (kept, None),
         (returned, None),
         (damaged, None),
+        (reset_phone, None),
+        (reset_app, Some(voucher)),
+        (unclear, Some(damaged_voucher)),
     ]
     .map(|(peer, voucher)| (peer, current_pairing(&store, peer), voucher));
-    for (peer, supersession) in [(phone, None), (app, None), (returned, Some(3))] {
+    for (peer, supersession) in [
+        (phone, None),
+        (app, None),
+        (returned, Some(3)),
+        (unclear, None),
+    ] {
         store
             .rdv_append_tombstone(&supersession_tombstone(peer, 1, supersession, "left"))
             .unwrap();
@@ -1237,7 +1251,15 @@ fn opening_a_store_deletes_the_keys_of_devices_removed_from_the_account_earlier(
     store
         .rdv_record_supersession(returned, 5, "new", 10)
         .unwrap();
+    // Neither a damaged row of the device nor one of its voucher may keep the
+    // store from opening.
     store.corrupt_rdv_supersession_for_test(damaged);
+    store.corrupt_rdv_supersession_for_test(damaged_voucher);
+    for peer in [reset_phone, reset_app] {
+        let version = store.roster_entry(peer).unwrap().unwrap().roster_version;
+        let pending = RosterEntry::local(LocalTrust::Pending, version);
+        store.roster_commit(peer, pending).unwrap();
+    }
     // An earlier version left the keys where they were.
     for (byte, (peer, pairing, voucher)) in (1..).zip(&owners) {
         seed_key(&store, (*peer, pairing), byte, *voucher);
@@ -1249,7 +1271,7 @@ fn opening_a_store_deletes_the_keys_of_devices_removed_from_the_account_earlier(
     let repaired = removals(&store);
     assert_eq!(
         repaired.keys().cloned().collect::<BTreeSet<_>>(),
-        BTreeSet::from([key_fingerprint(1), key_fingerprint(2)])
+        BTreeSet::from([1, 2, 6, 7].map(key_fingerprint))
     );
     assert!(repaired.values().all(|(_, kept)| *kept), "{repaired:?}");
     let owners: BTreeSet<_> = store
@@ -1260,7 +1282,7 @@ fn opening_a_store_deletes_the_keys_of_devices_removed_from_the_account_earlier(
         .collect();
     assert_eq!(
         owners,
-        BTreeSet::from([kept, returned, damaged].map(|peer| peer.to_hex()))
+        BTreeSet::from([kept, returned, damaged, unclear].map(|peer| peer.to_hex()))
     );
     drop(store);
 

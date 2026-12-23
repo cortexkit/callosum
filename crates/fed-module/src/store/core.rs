@@ -85,7 +85,7 @@ impl FedStore {
         backfill_rdv_tombstone_summaries(&store)?;
         super::consent_key::backfill_voucher_keys(&store)?;
         // Needs the tombstone summaries and the vouching computers.
-        super::consent_key::delete_keys_of_removed_devices(&store)?;
+        super::consent_key::delete_keys_of_ended_pairings(&store)?;
         if let cortexkit_store::StorageBackend::Sqlite { path } = &descriptor.backend {
             let store_dir = Path::new(path).parent().unwrap_or_else(|| Path::new("."));
             ensure_roster_retirement_journal(store_dir)?;
