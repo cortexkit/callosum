@@ -298,7 +298,7 @@ impl RendezvousRuntime {
     /// The peer's dialable candidates for the leaf bridge's direct dial, best
     /// first: its profile address, then fresh stored and live rendezvous
     /// candidates.
-    pub(super) fn peer_direct_candidates(
+    pub(crate) fn peer_direct_candidates(
         &self,
         key: PublicKey,
     ) -> Result<Vec<DirectCandidate>, StoreError> {
