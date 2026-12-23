@@ -15,6 +15,7 @@ use fed_core::{
     transport::{read_handshake_record, NoiseSession, HANDSHAKE_TIMEOUT},
 };
 use tokio::{sync::watch, task::JoinHandle, time::timeout};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     control::{RelayControlHandle, RelayGrantTicket},
@@ -85,7 +86,9 @@ impl LeafDialConfig {
 
 /// A reconnecting ordinary leaf link. Clones observe the same current session.
 /// Use one reconnecting link per peer on a coordinator. Dropping the last link
-/// handle stops that link without blocking; engine handover requires shutdown.
+/// handle stops that link without blocking, and says goodbye to the computer in
+/// the background; [`Self::close`] waits for that. Engine handover requires
+/// shutdown.
 pub struct ReconnectingSession<S> {
     engine: Arc<ClientCoordinator<S>>,
     current: watch::Receiver<LinkState>,
@@ -97,6 +100,7 @@ struct LinkControl {
     direct: watch::Sender<Vec<String>>,
     /// Counts requests to dial without waiting for the backoff.
     dial_now: watch::Sender<u64>,
+    stop: CancellationToken,
     /// The check in progress, or the last one.
     check: Mutex<Option<watch::Receiver<Option<LinkCheck>>>>,
 }
@@ -250,7 +254,8 @@ impl<S: ClientStore> ReconnectingSession<S> {
     /// also drop the returned future at any time; a check that has begun
     /// finishes on its own.
     pub async fn check_now(&self) -> LinkCheck {
-        if self.engine.work.is_stopped() {
+        // Without its task, nobody would dial.
+        if self.engine.work.is_stopped() || self.current.has_changed().is_err() {
             return LinkCheck::Ended;
         }
         let session = match &self.current.borrow().phase {
@@ -309,6 +314,22 @@ impl<S: ClientStore> ReconnectingSession<S> {
             .ok()?;
         *check = Some(result.clone());
         Some(result)
+    }
+
+    /// Stop this link for all its handles, say goodbye to the computer, and
+    /// wait until the connection has ended, for at most 10 seconds.
+    ///
+    /// Call this when your app goes to the background and the system may stop
+    /// it soon. A computer that gets no goodbye takes the end for a lost
+    /// connection, and may send an alert for a question that waits there. Other
+    /// links of the coordinator go on. When the app returns, start a new link
+    /// with [`ClientCoordinator::reconnect_leaf`]; it settles a change whose
+    /// outcome isn't known yet.
+    pub async fn close(&self) {
+        self.link.stop.cancel();
+        let mut current = self.current.clone();
+        // The task drops its end when it is done.
+        while current.changed().await.is_ok() {}
     }
 
     /// Fence new work on the entire coordinator and await its driver, origin
@@ -460,16 +481,22 @@ impl<S: ClientStore> ClientCoordinator<S> {
         let (report, receive) = LinkReport::new(config.peer, Arc::clone(&self.sleep_clock));
         let (direct, addresses) = watch::channel(config.direct.clone());
         let (dial_now, dial_requests) = watch::channel(0);
+        let stop = CancellationToken::new();
+        let stopped = stop.clone();
         let engine = Arc::clone(self);
         self.work.spawn(async move {
             // Shutdown ends the loop itself, between attempts or once the
             // connected session's route task has said goodbye; see
             // `reconnect_loop`.
-            tokio::select! {
+            let leaving = tokio::select! {
                 biased;
-                () = report.unused() => {},
-                () = engine.reconnect_loop(config, &report, addresses, dial_requests) => {},
-                () = report.end_restarts() => {},
+                () = report.unused() => true,
+                () = stopped.cancelled() => true,
+                () = engine.reconnect_loop(config, &report, addresses, dial_requests) => false,
+                () = report.end_restarts() => false,
+            };
+            if leaving {
+                report.say_goodbye().await;
             }
             report.close();
         })?;
@@ -479,6 +506,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
             link: Arc::new(LinkControl {
                 direct,
                 dial_now,
+                stop,
                 check: Mutex::new(None),
             }),
         })

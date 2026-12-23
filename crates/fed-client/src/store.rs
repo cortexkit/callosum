@@ -169,6 +169,28 @@ pub enum UnrecordedSettlement {
 /// blocking pool. A backend that acknowledges a write before it is durable
 /// breaks exactly-once. A read must not report uncommitted data, and must
 /// return an error when its result cannot be established.
+///
+/// # One store belongs to one device key
+///
+/// Computers keep what a device sent under the device's static key. If a device
+/// gets a new key, its first question about an old change finds nothing there,
+/// which reads as "this never ran" although it may have run. So when the device
+/// key is replaced or deleted, also when a person signs out and in again, start
+/// with an empty store and a new [`Self::local_identity`]. Delete the store
+/// before the key: an old store must never meet a new key, also not after a
+/// crash in between. Tell the person first about changes whose outcome is
+/// still open; nobody can find it out afterwards.
+///
+/// # What a store may forget
+///
+/// - The body of an outcome, one hour after it was settled, if no earlier
+///   change for the same computer is still open.
+/// - The whole row under the same condition, except two for each computer: the
+///   highest recorded change of each ledger epoch, which
+///   [`Self::recorded_sentinel`] needs, and the highest settled change, which
+///   [`Self::settled_watermark`] needs. Epochs other than the newest can go
+///   after 30 days.
+/// - Never an open change or a poisoned epoch.
 pub trait ClientStore: Send + Sync + 'static {
     /// Read the persisted incarnation and local ledger epoch together. If the
     /// store is new, both values must be durable before they are returned.
@@ -176,10 +198,14 @@ pub trait ClientStore: Send + Sync + 'static {
 
     /// Allocate a unique, increasing sequence in the local incarnation. The
     /// allocation is durable before success, even if no intent uses it.
+    ///
+    /// Gaps are fine, so a store may durably reserve a block of numbers and
+    /// give them out from memory. After a reopen it goes on behind the block.
     fn next_sequence(&self) -> Result<u64, StoreError>;
 
     /// Allocate the next catalog generation for this incarnation. It must be
-    /// durable before success; reopening the store must not reuse it.
+    /// durable before success; reopening the store must not reuse it. A store
+    /// may reserve blocks as for [`Self::next_sequence`].
     fn next_catalog_generation(&self) -> Result<u64, StoreError>;
 
     /// Atomically record the intent and both destination hello facts. Success

@@ -58,6 +58,8 @@
 //!   from [`credential_pin_digest`](crate::credential_pin_digest) is checked
 //!   before a token is used.
 //! - `renewal_blocked` is true while a started enrollment is waiting.
+//! - The store starts empty when the device gets a new key, and it forgets only
+//!   what [`ClientStore`] allows.
 
 use std::{fmt::Display, sync::Arc};
 

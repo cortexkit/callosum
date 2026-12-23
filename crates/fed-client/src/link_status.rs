@@ -225,7 +225,16 @@ impl LinkReport {
         self.update(|state| state.phase = LinkPhase::Terminal(reason));
     }
 
-    /// Close the session of a link that nobody holds any more.
+    /// Tell the computer that this device leaves on purpose.
+    pub(crate) async fn say_goodbye(&self) {
+        let session = match &self.state.borrow().phase {
+            LinkPhase::Connected(session) => session.as_ref().clone(),
+            _ => return,
+        };
+        session.leave().await;
+    }
+
+    /// Close the session of a link that has stopped.
     pub(crate) fn close(&self) {
         self.state.send_if_modified(|state| {
             let LinkPhase::Connected(session) = &state.phase else {

@@ -401,6 +401,47 @@ async fn a_dropped_wait_loses_no_change() {
     );
 }
 
+fn is_goodbye(reason: &Option<CloseReason>) -> bool {
+    matches!(reason, Some(CloseReason::PeerBye { code }) if code == "fed_shutdown")
+}
+
+/// An app that only drops its link has left on purpose, too, even if it still
+/// holds a session of the link.
+#[tokio::test(start_paused = true)]
+async fn dropping_the_last_handle_says_goodbye() {
+    let mut rig = Rig::new(&[("home", Site::Computer)]);
+    let (link, mut peer) = connected(&mut rig).await;
+    let session = link.session().await.unwrap();
+    drop(link);
+    let reason = peer_close_reason(&mut peer).await;
+    assert!(is_goodbye(&reason), "the computer saw {reason:?}");
+    assert!(matches!(
+        session.wait_for_catalog_change(Some(u64::MAX)).await,
+        Err(OriginCallError::SessionClosed)
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn close_stops_the_link_for_all_handles_and_waits_for_the_goodbye() {
+    let mut rig = Rig::new(&[("home", Site::Computer)]);
+    let (link, mut peer) = connected(&mut rig).await;
+    let other = link.clone();
+    link.close().await;
+    let reason = peer_close_reason(&mut peer).await;
+    assert!(is_goodbye(&reason), "the computer saw {reason:?}");
+    assert_eq!(other.status(), LinkStatus::Stopped);
+    assert_eq!(other.check_now().await, LinkCheck::Ended);
+    assert!(matches!(
+        other.session().await,
+        Err(CoordinatorError::Stopped)
+    ));
+    // Nothing is left to wait for.
+    other.close().await;
+
+    // The coordinator goes on, and a new link to the same computer connects.
+    connected(&mut rig).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_stopped_library_says_so_and_changes_no_more() {
     let mut rig = Rig::new(&[("home", Site::Computer)]);

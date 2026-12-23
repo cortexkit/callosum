@@ -22,12 +22,12 @@ use fed_core::{
 use tokio::{
     runtime::Handle,
     sync::{oneshot, Notify},
-    time::{timeout_at, Instant},
+    time::{timeout, timeout_at, Instant},
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    coordinator::{CatalogLease, OriginMutation, QUEUE_TIMEOUT},
+    coordinator::{CatalogLease, OriginMutation, QUEUE_TIMEOUT, SHUTDOWN_BYE},
     work::Work,
     ClientCoordinator, ClientStore, CoordinatorError, MutationVerdict, OperationKind,
     OriginSession, PendingStatusQueries, RecoverySettlement, RecoveryWaiters, Terminal,
@@ -675,6 +675,25 @@ impl OriginSession {
                     })
                     .is_ok()
             })
+    }
+
+    /// Say goodbye and wait until the session has ended. Without the goodbye,
+    /// the computer takes the end for a lost connection.
+    pub(crate) async fn leave(&self) {
+        let _ = timeout(QUEUE_TIMEOUT, async {
+            if self.handle.bye(SHUTDOWN_BYE).await.is_err() {
+                return;
+            }
+            loop {
+                // Register before checking, so the end cannot be missed.
+                let changed = self.origin.catalog_changed.notified();
+                if self.origin.state.lock().map_or(true, |state| state.closed) {
+                    return;
+                }
+                changed.await;
+            }
+        })
+        .await;
     }
 
     /// Report transport loss after routing any final frames. Pure waiters fail;
