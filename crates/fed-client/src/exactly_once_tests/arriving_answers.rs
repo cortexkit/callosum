@@ -6,27 +6,27 @@ use std::collections::VecDeque;
 use tokio::time::{sleep, Instant};
 
 const PATIENCE_MS: u64 = 5_000;
-const PATIENCE: Duration = Duration::from_millis(PATIENCE_MS);
+pub(super) const PATIENCE: Duration = Duration::from_millis(PATIENCE_MS);
 /// The clock stands still this long after the last byte of a long frame, and
 /// this long while a record is missing.
 const AFTER_LAST_BYTE: Duration = Duration::from_secs(1);
 const RECORD_GAP: Duration = Duration::from_secs(5);
 
-type Change = JoinHandle<Result<(Terminal, MutationVerdict), OriginCallError>>;
+pub(super) type Change = JoinHandle<Result<(Terminal, MutationVerdict), OriginCallError>>;
 type Opening = JoinHandle<Result<OriginSession, LeafSessionError>>;
 
-fn secs(count: u64) -> Duration {
+pub(super) fn secs(count: u64) -> Duration {
     Duration::from_secs(count)
 }
 
 /// The keys of one phone and one computer, for several connections.
-struct Keys {
+pub(super) struct Keys {
     phone: Arc<DeviceKeypair>,
     computer: Arc<DeviceKeypair>,
 }
 
 impl Keys {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             phone: Arc::new(DeviceKeypair::generate().unwrap()),
             computer: Arc::new(DeviceKeypair::generate().unwrap()),
@@ -34,7 +34,7 @@ impl Keys {
     }
 }
 
-struct SlowComputer {
+pub(super) struct SlowComputer {
     stream: DuplexStream,
     noise: NoiseSession,
     assembler: FrameAssembler,
@@ -42,7 +42,7 @@ struct SlowComputer {
 }
 
 impl SlowComputer {
-    async fn connect(client: &Arc<Client>, keys: &Keys) -> (Opening, Self) {
+    pub(super) async fn connect(client: &Arc<Client>, keys: &Keys) -> (Opening, Self) {
         let ((local, leaf_noise), (mut stream, mut noise)) =
             leaf_transport_with_keys(keys.phone.clone(), keys.computer.clone()).await;
         let computer = keys.computer.public();
@@ -71,7 +71,7 @@ impl SlowComputer {
     }
 
     /// Connect and make the catalog known. Nothing waits for recovery.
-    async fn ready(client: &Arc<Client>, keys: &Keys) -> (OriginSession, Self) {
+    pub(super) async fn ready(client: &Arc<Client>, keys: &Keys) -> (OriginSession, Self) {
         let (opening, mut computer) = Self::connect(client, keys).await;
         let session = opening.await.unwrap().unwrap();
         computer.send(&catalog_header(1), &catalog(0)).await;
@@ -79,7 +79,7 @@ impl SlowComputer {
         (session, computer)
     }
 
-    async fn send(&mut self, header: &[u8], body: &[u8]) {
+    pub(super) async fn send(&mut self, header: &[u8], body: &[u8]) {
         self.send_slowly(header, body, [Duration::ZERO]).await;
     }
 
@@ -101,7 +101,7 @@ impl SlowComputer {
     }
 
     /// The next frame that isn't about the connection itself.
-    async fn next(&mut self) -> FedHeader {
+    pub(super) async fn next(&mut self) -> FedHeader {
         loop {
             while let Some(frame) = self.frames.pop_front() {
                 if !matches!(
@@ -120,14 +120,21 @@ impl SlowComputer {
         }
     }
 
-    async fn call(&mut self) -> EffectRef {
+    pub(super) async fn receive(&mut self, bytes: &mut Vec<u8>) {
+        self.noise
+            .recv_chunk(&mut self.stream, bytes)
+            .await
+            .unwrap();
+    }
+
+    pub(super) async fn call(&mut self) -> EffectRef {
         match self.next().await {
             FedHeader::Call { effect, .. } => effect,
             other => panic!("expected a call, got {other:?}"),
         }
     }
 
-    async fn asked_about(&mut self, effect: &EffectRef) {
+    pub(super) async fn asked_about(&mut self, effect: &EffectRef) {
         assert!(matches!(self.next().await,
             FedHeader::EffectStatus { effect: asked } if asked == *effect));
     }
@@ -148,7 +155,7 @@ fn catalog(padding: usize) -> Vec<u8> {
     .unwrap()
 }
 
-fn reply(effect: &EffectRef) -> Vec<u8> {
+pub(super) fn reply(effect: &EffectRef) -> Vec<u8> {
     call_frame_header(
         &effect.incarnation,
         effect.seq,
@@ -159,7 +166,7 @@ fn reply(effect: &EffectRef) -> Vec<u8> {
     )
 }
 
-fn recorded(effect: &EffectRef) -> Vec<u8> {
+pub(super) fn recorded(effect: &EffectRef) -> Vec<u8> {
     effect_status_result_header(
         &effect.incarnation,
         effect.seq,
@@ -193,7 +200,7 @@ fn read(
     })
 }
 
-fn change(client: &Arc<Client>, session: &OriginSession) -> Change {
+pub(super) fn change(client: &Arc<Client>, session: &OriginSession) -> Change {
     let (client, session) = (Arc::clone(client), session.clone());
     tokio::spawn(async move {
         let request = OriginRequest::Unary {
@@ -206,14 +213,17 @@ fn change(client: &Arc<Client>, session: &OriginSession) -> Change {
     })
 }
 
-fn assert_took(actual: Duration, expected: Duration) {
+pub(super) fn assert_took(actual: Duration, expected: Duration) {
     assert!(
         actual >= expected && actual <= expected + Duration::from_millis(50),
         "took {actual:?} instead of {expected:?}"
     );
 }
 
-fn assert_given_up<T: std::fmt::Debug>(result: Result<T, OriginCallError>, call: &EffectRef) {
+pub(super) fn assert_given_up<T: std::fmt::Debug>(
+    result: Result<T, OriginCallError>,
+    call: &EffectRef,
+) {
     assert!(
         matches!(&result, Err(OriginCallError::OutcomeUnknown { effect, .. }) if effect == call),
         "{result:?}"

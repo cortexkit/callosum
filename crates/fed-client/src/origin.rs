@@ -6,6 +6,7 @@ use std::{
     fmt,
     future::Future,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use fed_core::{
@@ -34,6 +35,11 @@ use crate::{
     OriginSession, PendingStatusQueries, RecoverySettlement, RecoveryWaiters, Terminal,
     ToolExecutionMode, Watch, WatchError,
 };
+
+/// How long the answer to a change may still come after the caller's deadline.
+/// The peer has the same time limit but counts it from the arrival of the call,
+/// so its own `fed_deadline` comes a little after ours.
+const LATE_ANSWER_WAIT: Duration = Duration::from_secs(2);
 
 /// An owned view of the peer catalog applied to one session.
 /// Entries describe what the peer advertised, not a guarantee that a call will succeed.
@@ -183,7 +189,10 @@ pub enum OriginCallError {
     Deadline,
     /// The session closed before a call could be enqueued.
     SessionClosed,
-    /// A call was enqueued, but its outcome could not be established.
+    /// A call was enqueued, but its outcome could not be established in time.
+    /// A change may still have run, or run later. The library finds out by
+    /// itself and records the outcome in the store; it never sends the change
+    /// again. An outcome that comes after this error isn't reported.
     OutcomeUnknown {
         /// The original effect ID; allocating a fresh ID may repeat an effect.
         effect: EffectRef,
@@ -682,19 +691,23 @@ impl OriginSession {
     /// the computer takes the end for a lost connection.
     pub(crate) async fn leave(&self) {
         let _ = timeout(QUEUE_TIMEOUT, async {
-            if self.handle.bye(SHUTDOWN_BYE).await.is_err() {
-                return;
-            }
-            loop {
-                // Register before checking, so the end cannot be missed.
-                let changed = self.origin.catalog_changed.notified();
-                if self.origin.state.lock().map_or(true, |state| state.closed) {
-                    return;
-                }
-                changed.await;
+            if self.handle.bye(SHUTDOWN_BYE).await.is_ok() {
+                self.closed().await;
             }
         })
         .await;
+    }
+
+    /// Wait until [`Self::close`] was called.
+    async fn closed(&self) {
+        loop {
+            // Register before checking, so the end cannot be missed.
+            let changed = self.origin.catalog_changed.notified();
+            if self.origin.state.lock().map_or(true, |state| state.closed) {
+                return;
+            }
+            changed.await;
+        }
     }
 
     /// Report transport loss after routing any final frames. Pure waiters fail;
@@ -1101,9 +1114,16 @@ impl<S: ClientStore> ClientCoordinator<S> {
     ///
     /// `deadline_ms` is the time without an arriving answer, as in
     /// [`Self::call_unary`]; after a reconnect, the frames of the new session
-    /// count. Once the request is queued, a deadline that passes gives
-    /// [`OriginCallError::OutcomeUnknown`], and recovery still settles the
-    /// change later.
+    /// count.
+    ///
+    /// Once the request is queued, a deadline that passes gives
+    /// [`OriginCallError::OutcomeUnknown`]. The library then goes on by itself,
+    /// also if you drop this future: it waits up to 2 more seconds for the
+    /// computer's answer and then asks for the outcome. The session stays, with
+    /// its other calls and watches. The next change to this computer is sent
+    /// only when this one is settled, and its own deadline runs meanwhile. If
+    /// the computer doesn't answer the question either, the session closes, and
+    /// the next connection settles the change.
     pub async fn call_mutating(
         &self,
         session: &OriginSession,
@@ -1151,23 +1171,30 @@ impl<S: ClientStore> ClientCoordinator<S> {
         let module = module.to_owned();
         let handoff = Arc::new(Mutex::new(MutationHandoff::default()));
         let task_handoff = Arc::clone(&handoff);
+        let (report, reported) = oneshot::channel();
         // Recording can commit even after the caller drops its future. Keep
         // the lane and settle locally if cancellation beats queue handoff.
-        let task = self.work
-            .run_origin_task(async move {
-                let session = installed;
+        let task = self.work.spawn(async move {
+            let session = installed;
+            let queued = async {
                 let mut mutation = OriginMutation::record(
-                    &store, &work, &session, guard, module.clone(),
+                    &store,
+                    &work,
+                    &session,
+                    guard,
+                    module.clone(),
                     request.name.clone().unwrap_or_default(),
-                ).await?;
+                )
+                .await?;
                 let effect = mutation.effect().clone();
-                let recovered = match ReplyRegistration::register(&session.origin.recovered, &effect) {
-                    Ok(registration) => registration,
-                    Err(error) => {
-                        mutation.settle_never_written().await?;
-                        return Err(error);
-                    }
-                };
+                let recovered =
+                    match ReplyRegistration::register(&session.origin.recovered, &effect) {
+                        Ok(registration) => registration,
+                        Err(error) => {
+                            mutation.settle_never_written().await?;
+                            return Err(error);
+                        }
+                    };
                 let header = request.header(&session.origin, &module, &effect, true, deadline_ms);
                 let live = tokio::select! {
                     biased;
@@ -1183,24 +1210,50 @@ impl<S: ClientStore> ClientCoordinator<S> {
                     }
                 };
                 mutation.mark_queued();
-                let task = QueuedMutation {
-                    session: session.clone(), work: Arc::clone(&work), mutation, answer_by,
-                    caller_cancelled, live, recovered,
-                };
-                // After handoff, cancellation is only a wire hint. Keep
-                // waiting for the terminal or the end of the call's wait.
-                match work.run_origin_task(task.finish()).await {
-                    Ok(result) => result,
-                    Err(error) => {
+                Ok(QueuedMutation {
+                    session: session.clone(),
+                    work: Arc::clone(&work),
+                    mutation,
+                    answer_by,
+                    caller_cancelled,
+                    live,
+                    recovered,
+                })
+            }
+            .await;
+            match queued {
+                Err(error) => {
+                    let _ = report.send(Err(error));
+                    Ok(())
+                }
+                // The caller is answered through `report`, at its deadline at
+                // the latest. The task goes on until the row is settled or left
+                // to the next connection.
+                Ok(queued) => work
+                    .run_origin_task(queued.finish(report))
+                    .await
+                    .inspect_err(|_| {
+                        // Nothing on this session settles the row any more.
                         if !work.is_stopped() {
                             session.close();
                         }
-                        Err(unknown_mutation(effect, error.to_string()))
-                    }
-                }
-            });
-        tokio::pin!(task);
-        let ended = match timeout_at(deadline, &mut task).await {
+                    }),
+            }
+        });
+        let ended = async {
+            let task = task?;
+            if let Ok(result) = reported.await {
+                return Ok(result);
+            }
+            // The task failed before it could answer.
+            Err(match task.await {
+                Ok(Err(error)) => error,
+                Err(error) => CoordinatorError::TaskFailed(error),
+                Ok(Ok(())) => CoordinatorError::InvalidMutationState,
+            })
+        };
+        tokio::pin!(ended);
+        let ended = match timeout_at(deadline, &mut ended).await {
             Ok(ended) => ended,
             Err(_) => {
                 {
@@ -1213,9 +1266,9 @@ impl<S: ClientStore> ClientCoordinator<S> {
                     }
                 }
                 // The request is queued. Its task knows whether an answer is
-                // still arriving, also after a reconnect, and ends every one of
-                // its waits at the right time.
-                task.await
+                // still arriving, also after a reconnect, and reports at the
+                // right time.
+                ended.await
             }
         };
         match ended {
@@ -1252,7 +1305,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         if !(MIN_DEADLINE_MS..=MAX_DEADLINE_MS).contains(&deadline_ms) {
             return Err(OriginCallError::InvalidDeadline);
         }
-        let deadline = Instant::now() + std::time::Duration::from_millis(deadline_ms);
+        let deadline = Instant::now() + Duration::from_millis(deadline_ms);
         let wire = &session.origin;
         {
             let state = wire
@@ -1388,36 +1441,118 @@ struct QueuedMutation<S> {
     recovered: RegisteredReply<RecoverySettlement>,
 }
 
+type ChangeResult = Result<(Terminal, MutationVerdict), OriginCallError>;
+
+/// The caller of a queued change. It hears the result once, at its deadline at
+/// the latest; the change itself is followed up for longer.
+struct Caller {
+    report: Option<oneshot::Sender<ChangeResult>>,
+    effect: EffectRef,
+    answer_by: AnswerDeadline,
+}
+
+impl Caller {
+    fn waits(&self) -> bool {
+        self.report.is_some()
+    }
+
+    fn answer(&mut self, result: impl FnOnce(EffectRef) -> ChangeResult) {
+        if let Some(report) = self.report.take() {
+            // A caller that dropped the call wants no answer.
+            let _ = report.send(result(self.effect.clone()));
+        }
+    }
+
+    fn unknown(&mut self, reason: &dyn fmt::Display) {
+        self.answer(|effect| Err(unknown_mutation(effect, reason.to_string())));
+    }
+
+    fn settled(&mut self, settlement: RecoverySettlement) {
+        self.answer(|effect| recovered_outcome(effect, settlement));
+    }
+
+    /// Run `settling` to its end. If the deadline passes meanwhile, tell the
+    /// caller and go on.
+    ///
+    /// `None` leaves the row to the next connection. That happens only after
+    /// the deadline, when the session is closed or rotating, or when the
+    /// coordinator stops.
+    async fn follow_up<T>(
+        &mut self,
+        session: &OriginSession,
+        work: &Work,
+        settling: impl Future<Output = T>,
+    ) -> Option<T> {
+        tokio::pin!(settling);
+        if self.waits() {
+            if let Some(done) = self.answer_by.limit(&mut settling).await {
+                return Some(done);
+            }
+            self.unknown(&OriginCallError::Deadline);
+            if session.is_rotating() {
+                return None;
+            }
+        }
+        tokio::select! {
+            biased;
+            done = &mut settling => Some(done),
+            () = work.stopping() => None,
+            () = session.closed() => None,
+        }
+    }
+}
+
 impl<S: ClientStore> QueuedMutation<S> {
-    async fn finish(self) -> Result<(Terminal, MutationVerdict), OriginCallError> {
+    /// Settle the change, and hold its slot in the peer's lane until then, so
+    /// that no later change is sent before. Only if this session can't settle
+    /// it, the session ends and the recovery of the next one does.
+    async fn finish(self, report: oneshot::Sender<ChangeResult>) {
         let Self {
             session,
             work,
             mut mutation,
-            mut answer_by,
+            answer_by,
             caller_cancelled,
             live,
             recovered,
         } = self;
         let effect = mutation.effect().clone();
-        let (_live_registration, live) = live;
+        let mut caller = Caller {
+            report: Some(report),
+            effect: effect.clone(),
+            answer_by: answer_by.clone(),
+        };
+        let (_live_registration, mut live) = live;
         let (_recovery_registration, recovered) = recovered;
-        let reply = wait_reply(&work, answer_by.clone(), live);
-        tokio::pin!(reply);
-        let received = tokio::select! {
-            biased;
-            result = &mut reply => result,
-            () = caller_cancelled.cancelled() => {
-                // Queue at most one cancellation, but never delay a terminal
-                // or keep the lane past the call deadline waiting for queue space.
-                tokio::select! {
-                    biased;
-                    result = &mut reply => result,
-                    () = send_call_cancel(&work, &session.handle, &effect, answer_by.clone()) => reply.await,
+        let mut received = {
+            let reply = wait_reply(&work, answer_by.clone(), &mut live);
+            tokio::pin!(reply);
+            tokio::select! {
+                biased;
+                result = &mut reply => result,
+                () = caller_cancelled.cancelled() => {
+                    // Queue at most one cancellation, but never delay a terminal
+                    // or the deadline by waiting for queue space.
+                    tokio::select! {
+                        biased;
+                        result = &mut reply => result,
+                        () = send_call_cancel(&work, &session.handle, &effect, answer_by.clone()) => reply.await,
+                    }
                 }
             }
         };
-        match received {
+        if matches!(received, Err(OriginCallError::Deadline)) {
+            caller.unknown(&OriginCallError::Deadline);
+            if session.is_rotating() {
+                return;
+            }
+            let late = AnswerDeadline::new(
+                Instant::now() + LATE_ANSWER_WAIT,
+                session.handle.receive_clock(),
+            );
+            received = wait_reply(&work, late, &mut live).await;
+        }
+        let ask = match received {
             Ok(reply) => {
                 let advisory = if reply.body_omitted || !reply.terminal.binary {
                     crate::nonsettling_terminal(
@@ -1433,97 +1568,75 @@ impl<S: ClientStore> QueuedMutation<S> {
                         tracing::warn!(target: "fed_client", incarnation = %effect.incarnation, seq = effect.seq,
                             "binary error terminal cannot prove the mutation outcome");
                     }
-                    return match answer_by
-                        .limit(mutation.settle_live(reply.terminal, reply.body_omitted))
-                        .await
-                    {
-                        Some(result) => result.map_err(|error| {
+                    let settling = mutation.settle_live(reply.terminal, reply.body_omitted);
+                    match caller.follow_up(&session, &work, settling).await {
+                        Some(Ok(result)) => caller.answer(|_| Ok(result)),
+                        Some(Err(error)) => {
                             if !work.is_stopped() {
                                 session.close();
                             }
-                            unknown_mutation(effect, error.to_string())
-                        }),
-                        None => Err(expire_queued_mutation(&session, &work, effect)),
-                    };
+                            caller.unknown(&error);
+                        }
+                        None => {}
+                    }
+                    return;
                 }
-                // A terminal that leaves the session up is settled on it, under
-                // this mutation's lane slot, without closing the session.
-                if crate::settles_on_live_session(
+                crate::settles_on_live_session(
                     reply.terminal.kind,
                     &reply.terminal.body,
                     reply.body_omitted,
-                ) {
-                    match answer_by
-                        .limit(mutation.reconcile_live(&session.origin.pending))
-                        .await
-                    {
-                        Some(Ok(settlement)) => return recovered_outcome(effect, settlement),
-                        Some(Err(unsettled)) => mutation = *unsettled,
-                        None => return Err(expire_queued_mutation(&session, &work, effect)),
-                    }
-                }
-                // During shutdown the driver owns the farewell; fencing here
-                // would cut off its pending bye.
-                if work.is_stopped() {
-                    return Err(unknown_mutation(
-                        effect,
-                        CoordinatorError::Stopped.to_string(),
-                    ));
-                }
-                // Revoke this exact transport before releasing the lane.
-                session.close();
+                )
             }
-            Err(OriginCallError::SessionClosed) => {}
+            // A miss still proves that the change never ran: the peer reads the
+            // frames of a session in order and records a call before it reads
+            // the next frame. It can answer questions out of order only before
+            // its first catalog, and no call is sent before that.
+            Err(OriginCallError::Deadline) => true,
+            Err(OriginCallError::SessionClosed) => false,
             Err(error) => {
-                let timed_out = matches!(error, OriginCallError::Deadline);
-                if !work.is_stopped() && (!timed_out || !session.is_rotating()) {
-                    session.close();
-                }
-                if timed_out
-                    || matches!(
-                        error,
-                        OriginCallError::Coordinator(CoordinatorError::Stopped)
-                    )
-                {
-                    return Err(unknown_mutation(effect, error.to_string()));
-                }
+                caller.unknown(&error);
+                return;
             }
+        };
+        if ask {
+            let settling = mutation.reconcile_live(&session.origin.pending);
+            match caller.follow_up(&session, &work, settling).await {
+                Some(Ok(settlement)) => return caller.settled(settlement),
+                Some(Err(unsettled)) => mutation = *unsettled,
+                None => return,
+            }
+        }
+        // During shutdown the driver owns the farewell; fencing here would cut
+        // off its pending bye.
+        if work.is_stopped() {
+            return caller.unknown(&CoordinatorError::Stopped);
+        }
+        // Revoke this exact transport before releasing the lane. A session that
+        // rotates takes no more changes, and its successor settles the row.
+        if caller.waits() || !session.is_rotating() {
+            session.close();
         }
         // Recovery needs this same lane to read and settle the durable row.
         drop(mutation);
+        if !caller.waits() {
+            return;
+        }
         if answer_by.has_passed() {
-            return Err(unknown_mutation(
-                effect,
-                OriginCallError::Deadline.to_string(),
-            ));
+            return caller.unknown(&OriginCallError::Deadline);
         }
         // The next connection takes over this call and answers only once it has
         // asked the peer for the call's recorded outcome and saved it. A closed
         // transport by itself proves nothing about whether the call ran.
         match wait_recovered(&session, &work, answer_by, recovered).await {
-            Ok(settlement) => recovered_outcome(effect, settlement),
-            Err(error) => Err(unknown_mutation(effect, error.to_string())),
+            Ok(settlement) => caller.settled(settlement),
+            Err(error) => caller.unknown(&error),
         }
     }
 }
 
-fn expire_queued_mutation(
-    session: &OriginSession,
-    work: &Work,
-    effect: EffectRef,
-) -> OriginCallError {
-    if !work.is_stopped() && !session.is_rotating() {
-        session.close();
-    }
-    unknown_mutation(effect, OriginCallError::Deadline.to_string())
-}
-
 /// The caller's result for a mutation that recovery settled, on the live
 /// session or after a reconnect.
-fn recovered_outcome(
-    effect: EffectRef,
-    settlement: RecoverySettlement,
-) -> Result<(Terminal, MutationVerdict), OriginCallError> {
+fn recovered_outcome(effect: EffectRef, settlement: RecoverySettlement) -> ChangeResult {
     match settlement {
         RecoverySettlement::Recorded { kind, binary, body } => {
             Ok((Terminal { kind, binary, body }, MutationVerdict::Ran))
