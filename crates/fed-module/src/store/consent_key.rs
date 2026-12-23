@@ -667,7 +667,11 @@ pub(super) fn eligible_keys_before_removal(
             conn.prepare("SELECT pairing_id FROM consent_keys WHERE peer_pubkey_hex = ?1")?;
         for pairing in query.query_map([peer_hex], |row| row.get::<_, String>(0))? {
             if let Some(row) = read_registration(conn, peer_hex, &pairing?)? {
-                if fleet_records_conn(conn, peer_hex, &row)? {
+                // The device leaves whether or not this can be told: a damaged
+                // row, perhaps of the computer that vouched, must not hold up
+                // the removal. The key is kept then, which is safe, because a
+                // removed key verifies only what takes permissions away.
+                if fleet_records_conn(conn, peer_hex, &row).unwrap_or(true) {
                     keys.insert(row.bytes);
                 }
             }

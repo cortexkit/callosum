@@ -1016,8 +1016,9 @@ fn a_late_account_removal_leaves_the_key_of_a_device_paired_again() {
 
 /// A device that was removed from the account and enrolled again loses its
 /// pairing. This computer can learn of the two in either order, because it may
-/// have been away. The key must end with the pairing either way, and a removal
-/// that comes after a new pairing must not end anything.
+/// have been away. Either way the lost pairing's key must be deleted and
+/// recorded as removed. A removal that arrives after a new pairing must leave
+/// the new registration alone.
 #[test]
 fn a_reenrolled_devices_key_ends_with_its_pairing_in_every_order() {
     type Commit = fn(&FedStore, PublicKey, RosterEntry);
@@ -1202,6 +1203,44 @@ fn removing_a_voucher_with_a_key_of_its_own_records_each_key_once() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// An app's key is judged by the computer that vouched for it. When that can't
+/// be read, the app's own removal must be stored all the same.
+#[test]
+fn a_damaged_voucher_never_blocks_the_removal_of_its_app() {
+    for enrolled_again in [false, true] {
+        let dir = temp_dir("consent-key-damaged-voucher");
+        drop(FedStore::open(&descriptor(&dir)).unwrap());
+        let path = dir.join("store.db");
+        let [app, voucher] = std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+        pair_as(&path, app, "app");
+        pair_as(&path, voucher, "computer");
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        allow_vouching(&store, voucher);
+        seed_key(
+            &store,
+            (app, &current_pairing(&store, app)),
+            1,
+            Some(voucher),
+        );
+        store.corrupt_rdv_supersession_for_test(voucher);
+        assert!(store.rdv_is_tombstoned(voucher).is_err());
+
+        if enrolled_again {
+            let version = store.roster_entry(app).unwrap().unwrap().roster_version;
+            let pending = RosterEntry::local(LocalTrust::Pending, version);
+            store.roster_commit_with_exposure(app, pending).unwrap();
+        } else {
+            let removal = supersession_tombstone(app, 1, None, "left");
+            store.rdv_append_tombstone(&removal).unwrap();
+            assert!(store.rdv_is_tombstoned(app).unwrap());
+        }
+        assert_eq!(registrations(&store, app), vec![]);
+        assert!(removals(&store)[&key_fingerprint(1)].1);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 #[test]
 fn opening_a_store_deletes_the_keys_of_pairings_that_ended_earlier() {
     let dir = temp_dir("consent-key-ended-earlier");
@@ -1271,7 +1310,7 @@ fn opening_a_store_deletes_the_keys_of_pairings_that_ended_earlier() {
     let repaired = removals(&store);
     assert_eq!(
         repaired.keys().cloned().collect::<BTreeSet<_>>(),
-        BTreeSet::from([1, 2, 6, 7].map(key_fingerprint))
+        BTreeSet::from([1, 2, 6, 7, 8].map(key_fingerprint))
     );
     assert!(repaired.values().all(|(_, kept)| *kept), "{repaired:?}");
     let owners: BTreeSet<_> = store
@@ -1282,7 +1321,7 @@ fn opening_a_store_deletes_the_keys_of_pairings_that_ended_earlier() {
         .collect();
     assert_eq!(
         owners,
-        BTreeSet::from([kept, returned, damaged, unclear].map(|peer| peer.to_hex()))
+        BTreeSet::from([kept, returned, damaged].map(|peer| peer.to_hex()))
     );
     drop(store);
 
