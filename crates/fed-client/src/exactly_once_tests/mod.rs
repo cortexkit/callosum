@@ -40,6 +40,8 @@ use tokio::{
 mod approvals;
 #[path = "arriving_answers.rs"]
 mod arriving_answers;
+#[path = "audit_calls.rs"]
+mod audit_calls;
 #[path = "dial/check_now.rs"]
 mod check_now;
 #[path = "dial/contradiction.rs"]
