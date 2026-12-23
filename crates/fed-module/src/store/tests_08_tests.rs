@@ -102,3 +102,34 @@
         );
         std::fs::remove_dir_all(dir).ok();
     }
+
+    /// The rules that `cortexkit-fed-client` publishes for every store also hold
+    /// for this one, which keeps the changes that this computer sends.
+    mod client_store_rules {
+        use std::{path::PathBuf, sync::Arc};
+
+        use cortexkit_fed_client::{store_rules::StoreFiles, store_tests};
+
+        use super::{descriptor, temp_dir, FedStore};
+
+        struct Folder(PathBuf);
+
+        impl StoreFiles for Folder {
+            type Store = FedStore;
+
+            /// Not `open_for_serving`: at each start of the module that gives this
+            /// computer a new incarnation and epoch, so that a restored backup
+            /// never repeats a number. The rules here hold within one of them.
+            fn open(&self) -> Arc<FedStore> {
+                Arc::new(FedStore::open(&descriptor(&self.0)).unwrap())
+            }
+        }
+
+        impl Drop for Folder {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).ok();
+            }
+        }
+
+        store_tests!(ClientStore, Folder(temp_dir("client-store-rules")));
+    }

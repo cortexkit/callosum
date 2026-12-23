@@ -139,7 +139,7 @@ subc-config = "0.2"
 # A dev-dependency on this package is how a test build turns on one of its
 # features; the normal (release) build graph never sees it.
 fed-module = { path = ".", features = ["fault-hooks"] }
-cortexkit-fed-client = { path = "../fed-client", features = ["test-probes"] }
+cortexkit-fed-client = { path = "../fed-client", features = ["store-tests", "test-probes"] }
 # The paired app that end-to-end tests drive over stdin and stdout, and the
 # in-memory device storage it shares with the reference client in the tests.
 fed-app-stdio = { path = "../app-stdio" }
