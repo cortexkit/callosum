@@ -591,8 +591,10 @@ async fn route_open_abandon_records_non_dispatch_and_fences_both_call_classes() 
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// Two calls that need the same route share one opening. If the call that sent it
+/// is given up, the other one opens the route itself and doesn't fail with it.
 #[tokio::test]
-async fn route_open_cancelled_shared_opener_records_the_lost_answer_proof() {
+async fn a_call_opens_the_route_itself_if_the_call_that_was_opening_it_is_given_up() {
     let (consumer, mut daemon) =
         scripted_daemon::start_with_manual_route_opens("opening-guard-drop").await;
     let dispatch = crate::subc::PeerDispatch::new(
@@ -612,43 +614,24 @@ async fn route_open_cancelled_shared_opener_records_the_lost_answer_proof() {
     assert!(futures_util::poll!(&mut leader).is_pending());
     // Keep driving the opener through the SDK's server.describe round trip
     // until route.open is on the wire, then leave that open unanswered.
-    let _open = tokio::select! {
+    let _unanswered = tokio::select! {
         outcome = &mut leader => panic!("the unanswered route.open completed: {outcome:?}"),
         open = next_route_open(&mut daemon) => open,
     };
     let mut waiter =
         Box::pin(dispatch.call(&second_effect, "quota", CallSurfaceKind::Tool, body, false));
-    // Polling into the SDK's shared opening makes the drop deterministic: the
-    // waiter exists before the leader's OpeningGuard is cancelled.
+    // Polling makes the order certain: the second call waits for the shared
+    // opening before the first one is given up.
     assert!(futures_util::poll!(&mut waiter).is_pending());
     drop(leader);
-    let outcome = tokio::time::timeout(TERMINAL_HANG_GUARD, waiter)
-        .await
-        .unwrap();
-    assert!(
-        matches!(&outcome, DispatchOutcome::NotDispatched(detail, _) if detail.contains("route.open future was cancelled")),
-        "{outcome:?}"
-    );
-    let (store, dir) = temp_store("cancelled-opener-proof");
-    let (fwd, mut rx) = ledger_forwarder(
-        Arc::new(FakeDispatch::quick(outcome)),
-        Arc::clone(&store),
-        4,
-        64,
-        u64::MAX,
-        Duration::from_secs(30),
-    );
-    fwd.on_call(&proof_profile().peers[0], proof_call(1, true))
-        .await;
-    assert_eq!(
-        error_code(&proof_terminal(&mut rx).await),
-        "fed_target_unavailable"
-    );
-    assert_eq!(
-        store.ledger_lookup("fp", &effect(1)).unwrap(),
-        LedgerAnswer::NotDispatched
-    );
-    std::fs::remove_dir_all(dir).ok();
+    tokio::time::timeout(TERMINAL_HANG_GUARD, async {
+        tokio::select! {
+            outcome = &mut waiter => panic!("the call ended with the other one: {outcome:?}"),
+            _open = next_route_open(&mut daemon) => {}
+        }
+    })
+    .await
+    .expect("the waiting call sent no route.open of its own");
 }
 
 async fn data_plane_proof(
