@@ -856,7 +856,7 @@ impl ConnectionManager {
                     self.runtime.shared.health.set_for_peer(
                         self.peer().public_key,
                         &peer_name,
-                        "closed:tombstoned",
+                        health::TUNNEL_TOMBSTONED,
                     );
                     tokio::select! {
                         () = sleep(TOMBSTONED_BACKOFF) => {},
@@ -884,7 +884,7 @@ impl ConnectionManager {
                     self.runtime.shared.health.set_for_peer(
                         self.peer().public_key,
                         &peer_name,
-                        "closed:restore_unconfirmed",
+                        health::TUNNEL_RESTORE_UNCONFIRMED,
                     );
                     tokio::select! {
                         () = sleep(TOMBSTONED_BACKOFF) => {},
@@ -1699,7 +1699,7 @@ impl ConnectionManager {
         self.runtime.shared.health.set_for_peer(
             self.peer().public_key,
             &self.peer().name,
-            "closed:dormant_grace_elapsed",
+            health::TUNNEL_GRACE_ELAPSED,
         );
     }
 
@@ -2811,8 +2811,23 @@ impl ConnectionManager {
         // event before fencing the transport, or the queued BYE could be lost
         // and buffered callers would see EOF without an explicit refusal.
         let _ = handle.bye(code).await;
-        let _ = task.await;
-        self.link.admission.close(reason);
+        let ended = task.await;
+        let mut gate_reason = reason;
+        if let Ok(ended) = &ended {
+            self.runtime
+                .shared
+                .health
+                .note_session_end_for_peer(self.peer().public_key, ended);
+            // The gate keeps this reason until the next session. A peer that
+            // went away in the middle of activation is only absent, and must
+            // not look like one whose recovery failed.
+            if connection_lost(ended)
+                || matches!(ended, CloseReason::PeerBye { code } if code == SHUTDOWN_BYE)
+            {
+                gate_reason = "peer session closed";
+            }
+        }
+        self.link.admission.close(gate_reason);
     }
 
     async fn synchronous_recovery_barrier(
@@ -2915,6 +2930,10 @@ impl ConnectionManager {
         carrier: CarrierKind,
         mode: ProviderStopMode,
     ) -> SessionCloseClass {
+        self.runtime
+            .shared
+            .health
+            .note_session_end_for_peer(self.peer().public_key, reason);
         let protocol_fault = matches!(reason, CloseReason::Violation { .. })
             || matches!(reason, CloseReason::LocalBye { code } | CloseReason::LocalClose { code }
                 | CloseReason::PeerBye { code } if code == "fed_protocol_violation");
@@ -3090,7 +3109,7 @@ impl ConnectionManager {
                 self.runtime.shared.health.set_for_peer(
                     self.peer().public_key,
                     &name,
-                    "closed:tombstoned",
+                    health::TUNNEL_TOMBSTONED,
                 );
             }
             PeerControl::TombstoneCleared => {

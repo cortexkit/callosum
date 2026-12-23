@@ -61,6 +61,90 @@ impl Default for HealthState {
     }
 }
 
+/// The device was removed from the account.
+pub(super) const TUNNEL_TOMBSTONED: &str = "closed:tombstoned";
+/// The device came from a trust backup that nothing has confirmed yet, so this
+/// computer refuses it.
+pub(super) const TUNNEL_RESTORE_UNCONFIRMED: &str = "closed:restore_unconfirmed";
+/// The device didn't come back within the grace time after its session.
+pub(super) const TUNNEL_GRACE_ELAPSED: &str = "closed:dormant_grace_elapsed";
+
+/// What one device's connection state means for this computer's health.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// Connected, or within the grace time after a session.
+    Connected,
+    /// Not connected, and nothing is wrong: a phone sleeps, an app is closed,
+    /// a computer is switched off.
+    Absent,
+    /// Removed from the account, so it isn't a paired device any more.
+    Removed,
+    /// This computer refuses the device, however reachable it is.
+    Unavailable,
+}
+
+/// Whether the end of a session is a fault, rather than one of the ordinary
+/// ways a device goes away. A fault means one side broke the protocol or sent
+/// something the other can't accept, so waiting alone doesn't repair it.
+///
+/// Every reason is listed, so a new one doesn't compile until it is decided.
+pub(super) fn session_end_is_fault(reason: &CloseReason) -> bool {
+    match reason {
+        CloseReason::Violation { what: _ } => true,
+        CloseReason::PeerBye { code } => bye_names_fault(code),
+        // This side sends the removal code when the device was removed from
+        // the account. A removed device isn't a paired one that failed.
+        CloseReason::LocalBye { code } | CloseReason::LocalClose { code } => {
+            code != RECIPIENT_TOMBSTONED_BYE && bye_names_fault(code)
+        }
+        // A sleeping phone, a closed app and a lost network all end a session
+        // in one of these ways. An overload is this computer falling behind;
+        // the next connection starts with an empty queue.
+        CloseReason::Stale
+        | CloseReason::LocalOverload { queue: _ }
+        | CloseReason::TransportClosed { code: _ }
+        | CloseReason::Transport { what: _ } => false,
+    }
+}
+
+/// Whether a goodbye code says that the two sides can't work together: a broken
+/// protocol, versions or limits that don't fit, or a refused membership. Any
+/// other goodbye is an ordinary end, such as a shutdown, a rotation or a
+/// duplicate session, and so is a code this version doesn't know.
+fn bye_names_fault(code: &str) -> bool {
+    matches!(
+        code,
+        "fed_protocol_violation"
+            | "fed_version_unsupported"
+            | "fed_limits_unsupported"
+            | "fed_feature_downgrade"
+            | INCOMPATIBLE_DAEMON_BYE
+            | FED_SUSPENDED_BYE
+            | SENDER_MEMBERSHIP_FENCED_BYE
+            | RECIPIENT_TOMBSTONED_BYE
+    )
+}
+
+/// The tunnel label of an ended session.
+fn session_end_label(reason: &CloseReason) -> String {
+    format!("closed:{reason:?}")
+}
+
+/// Whether a computer's closed mutation gate only says that no session is ready
+/// yet: there is none, one is being set up, or the device isn't on the
+/// account's list. Any other reason keeps the gate closed however good the
+/// connection is.
+fn gate_waits_for_connection(reason: &str) -> bool {
+    matches!(
+        reason,
+        "peer session closed"
+            | "no active session"
+            | "peer entered dormant state"
+            | "session recovery has not completed"
+            | SNAPSHOT_ABSENT_BYE
+    )
+}
+
 impl TunnelState {
     fn from_label(label: String) -> Self {
         match label.as_str() {
@@ -90,12 +174,26 @@ impl TunnelState {
         }
     }
 
-    fn is_available(&self) -> bool {
-        matches!(self, Self::Established | Self::Dormant)
+    /// Whether entering this state drops a remembered fault: a good session
+    /// proves the connection works, and a device that is no longer paired has
+    /// no connection to repair.
+    fn forgets_faults(&self) -> bool {
+        matches!(self, Self::Established | Self::Unpaired) || self.standing() == Standing::Removed
     }
 
-    fn is_neutral(&self) -> bool {
-        matches!(self, Self::AwaitingDial | Self::Unpaired | Self::Away)
+    fn standing(&self) -> Standing {
+        match self {
+            Self::Established | Self::Dormant => Standing::Connected,
+            Self::Dialing | Self::AwaitingDial | Self::Away | Self::Unpaired => Standing::Absent,
+            Self::FedSuspended | Self::Other(_) => Standing::Unavailable,
+            Self::Closed(label) => match label.as_str() {
+                TUNNEL_TOMBSTONED => Standing::Removed,
+                TUNNEL_RESTORE_UNCONFIRMED => Standing::Unavailable,
+                // An ended session, or a grace time that is over. Whether the
+                // end was a fault is kept in `transport_fault`.
+                _ => Standing::Absent,
+            },
+        }
     }
 }
 
@@ -133,7 +231,7 @@ impl BusPublishHealth {
 #[derive(Default)]
 struct HealthIssues {
     failing: Option<&'static str>,
-    degraded: [Option<Cow<'static, str>>; 13],
+    degraded: [Option<Cow<'static, str>>; 12],
 }
 
 /// The health reason while audit rows go unrecorded. One plain line, well
@@ -258,15 +356,35 @@ impl HealthState {
 
     pub(super) fn set_away_for_peer(&self, peer: PublicKey, name: &str) {
         self.set_for_peer(peer, name, "away");
-        if let Some(entry) = self
-            .peers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get_mut(&peer)
-        {
-            entry.transport_fault = None;
+    }
+
+    /// Show that the device's session ended, and remember a fault.
+    pub(super) fn set_session_ended_for_peer(
+        &self,
+        peer: PublicKey,
+        name: &str,
+        reason: &CloseReason,
+    ) {
+        self.set_for_peer(peer, name, session_end_label(reason));
+        self.note_session_end_for_peer(peer, reason);
+    }
+
+    /// Remember that the device's session ended in a fault. It stays until the
+    /// next good session, because a later attempt that only waits proves
+    /// nothing. An ordinary end changes nothing, and neither does the end of a
+    /// session with a device that no longer counts as paired.
+    pub(super) fn note_session_end_for_peer(&self, peer: PublicKey, reason: &CloseReason) {
+        if !session_end_is_fault(reason) {
+            return;
+        }
+        let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = peers.get_mut(&peer) {
+            if !entry.tunnel.forgets_faults() {
+                entry.transport_fault = Some(session_end_label(reason));
+            }
         }
     }
+
     pub(super) fn set_computer_for_peer(&self, peer: PublicKey, name: &str, computer: bool) {
         self.last_seen_observer_for_peer(peer, name);
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
@@ -432,13 +550,8 @@ impl HealthState {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         let mut tunnel = TunnelState::from_label(tunnel.into());
         let computer = peers.get(&peer_key).is_some_and(|entry| entry.computer);
-        let transport_fault = if tunnel == TunnelState::Established {
+        let transport_fault = if tunnel.forgets_faults() {
             None
-        } else if computer
-            && matches!(tunnel, TunnelState::Closed(_))
-            && tunnel.as_label() != "closed:dormant_grace_elapsed"
-        {
-            Some(tunnel.as_label().to_owned())
         } else {
             peers
                 .get(&peer_key)
@@ -448,7 +561,7 @@ impl HealthState {
             && (matches!(
                 tunnel,
                 TunnelState::Dialing | TunnelState::AwaitingDial | TunnelState::Dormant
-            ) || tunnel.as_label() == "closed:dormant_grace_elapsed")
+            ) || tunnel.as_label() == TUNNEL_GRACE_ELAPSED)
         {
             tunnel = TunnelState::Away;
         }
@@ -1350,15 +1463,21 @@ impl HealthState {
         })
     }
 
-    /// Sleeping paired computers are neutral, like an accept-only phone waiting
-    /// for a dial. Transport absence is not a fault; a poisoned epoch, an
-    /// authority gate closed for a non-transport reason, and observed connection
-    /// faults remain loud even while the computer is away.
+    /// A device that isn't connected is no fault, whatever its class: a phone
+    /// sleeps, an app is closed, a computer is switched off. A device removed
+    /// from the account doesn't count at all.
     ///
-    /// The first boolean marks failure when no peer is available and at least
-    /// one is down (or there are no peers and rendezvous is refused), or the
-    /// account key does not match the saved key. The second
-    /// also includes dormant non-computers, retained transport/catalog faults,
+    /// A device is unavailable when this computer refuses it: its membership is
+    /// suspended, or it was restored from a trust backup and isn't confirmed.
+    /// A computer is also unavailable when its ledger epoch is poisoned (its
+    /// record of earlier calls contradicts this computer's), or its mutation
+    /// gate is closed for a reason other than the connection.
+    ///
+    /// The first boolean marks failure: nothing is connected and at least one
+    /// device is unavailable, there are no devices and rendezvous is refused,
+    /// or the account key does not match the saved key. The second also
+    /// includes an unavailable device beside a connected one, a session that
+    /// ended in a fault with no good session since, a refused catalog, and
     /// rendezvous, publication, profile, mapping, identity and audit problems.
     pub fn status(&self) -> (bool, bool) {
         let issues = self.issues();
@@ -1387,34 +1506,34 @@ impl HealthState {
             crate::wan_mapping::MappingState::Lost { degraded: true, .. }
         );
         let peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
-        let total = peers.len();
+        let mut total = 0;
         let mut available = false;
         let mut down = 0;
         let mut paired = 0;
         let mut paired_down = 0;
-        let mut dormant = false;
         let mut transport_fault = false;
         let mut catalog_refused = false;
         for peer in peers.values() {
-            let peer_available = peer.tunnel.is_available();
+            let standing = peer.tunnel.standing();
+            if standing == Standing::Removed {
+                continue;
+            }
+            total += 1;
             let pending_gate = peer.authority_gate.as_ref().is_some_and(|gate| match gate {
                 MutationGateState::Open => false,
                 MutationGateState::Closed(GateCloseReason::Other(reason)) => {
-                    reason != "peer session closed"
-                        && reason != "no active session"
-                        && reason != "peer entered dormant state"
+                    !gate_waits_for_connection(reason)
                 }
                 MutationGateState::Closed(GateCloseReason::PoisonedEpoch(_)) => true,
             });
-            let peer_down = (!peer_available && !peer.tunnel.is_neutral())
+            let peer_down = standing == Standing::Unavailable
                 || (peer.computer && (peer.poisoned_ledger_epoch.is_some() || pending_gate));
-            available |= peer_available;
+            available |= standing == Standing::Connected;
             down += usize::from(peer_down);
             if peer.tunnel != TunnelState::Unpaired {
                 paired += 1;
                 paired_down += usize::from(peer_down);
             }
-            dormant |= peer.tunnel == TunnelState::Dormant;
             transport_fault |= peer.transport_fault.is_some();
             catalog_refused |= peer.catalog_refusal_reason.is_some();
         }
@@ -1486,7 +1605,6 @@ impl HealthState {
                 catalog_refused.then_some(Cow::Borrowed(
                     "could not exchange shared feature lists with a paired device",
                 )),
-                dormant.then_some(Cow::Borrowed("a paired device's connection is paused")),
             ],
         }
     }

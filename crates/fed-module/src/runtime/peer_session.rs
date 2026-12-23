@@ -1543,10 +1543,10 @@ impl PeerSession {
                         tracing::info!(target: "runtime", "session with {} closed before startup barrier completed: {reason:?}", self.peer().name);
                         self.shared
                             .health
-                            .set_for_peer(
+                            .set_session_ended_for_peer(
                                 self.peer().public_key,
                                 &self.peer().name,
-                                format!("closed:{reason:?}"),
+                                &reason,
                             );
                         return Some(reason);
                     }
@@ -1873,10 +1873,10 @@ impl PeerSession {
             }
             Some(SessionEvent::Closed(reason)) => {
                 tracing::info!(target: "runtime", "session with {} closed: {reason:?}", self.peer().name);
-                self.shared.health.set_for_peer(
+                self.shared.health.set_session_ended_for_peer(
                     self.peer().public_key,
                     &self.peer().name,
-                    format!("closed:{reason:?}"),
+                    &reason,
                 );
                 Some(reason)
             }

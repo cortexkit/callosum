@@ -112,10 +112,10 @@
     }
     #[cfg(test)]
     #[test]
-    fn dormant_health_is_degraded_not_failing() {
+    fn dormant_health_is_ok() {
         let health = HealthState::default();
         health.set_dormant("peer-a", Instant::now() + Duration::from_secs(30));
-        assert_eq!(health.status(), (false, true));
+        assert_eq!(health.status(), (false, false));
         let snapshot = health.snapshot();
         assert_eq!(snapshot["peers"]["peer-a"]["tunnel"], "dormant");
         assert!(snapshot["peers"]["peer-a"]["deadline_unix_ms"].is_u64());
@@ -213,8 +213,7 @@
         // An accept-only peer (e.g. a phone that dials in) parks in
         // `awaiting_dial` forever by design while it waits for the remote to
         // dial. That idle steady state is NEUTRAL, not a failure: no dial
-        // attempt has failed (genuine failures surface as `dialing` transitions
-        // and `closed:<reason>`). The module must report Ok, not Failing: an
+        // attempt has failed. The module must report Ok, not Failing: an
         // intentional wait must not be misclassified as a failed tunnel.
         //
         // MUTATION CHECK: classifying `awaiting_dial` as DOWN (instead of
@@ -419,26 +418,26 @@
     }
     #[cfg(test)]
     #[test]
-    fn closed_peer_still_fails_when_alone() {
-        // A genuine tunnel failure with no working tunnel is still Failing: the
-        // down_count > 0 guard in the Failing verdict is preserved.
+    fn refused_peer_still_fails_when_alone() {
+        // A peer this computer refuses, with no working tunnel, is still
+        // Failing: the down_count > 0 guard in the Failing verdict is preserved.
         let health = HealthState::default();
-        health.set("peer-a", "closed:stale");
+        health.set("peer-a", "closed:restore_unconfirmed");
         assert_eq!(health.status(), (true, true));
     }
     #[cfg(test)]
     #[test]
-    fn closed_plus_awaiting_dial_is_still_failing() {
-        // A closed peer alongside a parked listener is STILL Failing, not
-        // Degraded. Reasoning: available == 0 (the closed peer is DOWN and the
+    fn refused_plus_awaiting_dial_is_still_failing() {
+        // A refused peer alongside a parked listener is STILL Failing, not
+        // Degraded. Reasoning: available == 0 (the refused peer is DOWN and the
         // awaiting_dial peer is only NEUTRAL — neither offers a working tunnel)
-        // and down_count > 0 (the closed peer is a real failure). The neutral
+        // and down_count > 0 (the refused peer is a real failure). The neutral
         // parked peer does not rescue the verdict: there is no working tunnel and
         // a real failure exists, so the module honestly reports Failing.
         // Neutrality only protects the all-parked idle-listener case, never a
         // module with an actual down peer.
         let health = HealthState::default();
-        health.set("peer-a", "closed:stale");
+        health.set("peer-a", "closed:restore_unconfirmed");
         health.set("peer-b", "awaiting_dial");
         assert_eq!(health.status(), (true, true));
     }
@@ -879,6 +878,117 @@
             own_record_hello: OwnRecordHello::default(),
         };
         (root, store, manager, prepared, peer_wire, health)
+    }
+    /// A phone's session ends, either because the phone went to sleep or by a
+    /// rotation that no new session follows. Health stays `ok` from the live
+    /// session until this computer waits for the phone's next dial.
+    #[cfg(test)]
+    #[tokio::test(start_paused = true)]
+    async fn health_stays_ok_when_a_phones_session_ends_and_its_grace_time_passes() {
+        #[track_caller]
+        fn assert_ok_in(health: &HealthState, tunnel: &str) {
+            let label = health.snapshot()["peers"]["peer"]["tunnel"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(label.starts_with(tunnel), "{label} is not {tunnel}");
+            assert_eq!(health.status(), (false, false), "health in {label}");
+        }
+
+        for rotation in [false, true] {
+            let (root, store, mut manager, prepared, mut peer, health) =
+                first_clean_activation_fixture().await;
+            let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+            entry.device_class = Some(DeviceClass::Phone);
+            manager.link.admission.publish_roster_entry(entry);
+            let (mut active, mut dormant) = (None, None);
+            manager
+                .admit_prepared(&mut active, &mut dormant, prepared)
+                .await;
+            let session = manager
+                .take_active_session(&mut active)
+                .expect("the phone's session must activate");
+            assert_ok_in(&health, "established");
+
+            if rotation {
+                let bye = serde_json::json!({"type": "bye", "code": FED_REKEY_BYE});
+                let bye = encode_frame(&serde_json::to_vec(&bye).unwrap(), &[]).unwrap();
+                peer.noise.send_all(&mut peer.stream, &bye).await.unwrap();
+            }
+            let _open = rotation.then_some(peer);
+            let reason = session.task.await.unwrap();
+            assert_ok_in(&health, "closed:");
+            let class = manager.after_session_close(&reason, session.carrier).await;
+            assert_ok_in(&health, "closed:");
+            if rotation {
+                assert!(matches!(class, SessionCloseClass::Rotation), "{reason:?}");
+                let started = tokio::time::Instant::now();
+                let mut waiting = manager.enter_dormant(session.negotiated);
+                assert_ok_in(&health, "dormant");
+                while let DormantTransition::Remain(state) = manager.run_dormant_turn(waiting).await
+                {
+                    assert_ok_in(&health, "dormant");
+                    waiting = state;
+                }
+                let grace = Duration::from_millis(manager.peer().reconnect_grace_ms);
+                assert!(started.elapsed() + Duration::from_secs(1) >= grace);
+                assert_ok_in(&health, "closed:dormant_grace_elapsed");
+            }
+            let parked = timeout(
+                Duration::from_secs(1),
+                manager.next_connection(&CandidateSet::default()),
+            )
+            .await;
+            assert!(parked.is_err(), "the manager must wait for the phone's dial");
+            assert_ok_in(&health, "awaiting_dial");
+
+            drop((manager, store));
+            std::fs::remove_dir_all(root).ok();
+        }
+    }
+    /// A computer that disappears while a new session with it is still being
+    /// activated is only absent: health must not stay failing until it returns.
+    #[cfg(test)]
+    #[tokio::test]
+    async fn health_stays_ok_when_a_computer_leaves_during_activation() {
+        let (root, store, mut manager, prepared, peer, health) =
+            first_clean_activation_fixture().await;
+        let mut entry = RosterEntry::local(LocalTrust::Verified, 1);
+        entry.device_class = Some(DeviceClass::Computer);
+        manager.link.admission.publish_roster_entry(entry);
+        // An unanswered request from an earlier session makes activation wait
+        // for the peer's answer, which never comes.
+        store
+            .send_log_intent(
+                &manager.peer().public_key.fingerprint(),
+                INC_B,
+                &prepared.negotiated.peer_ledger_epoch,
+                &EffectRef {
+                    incarnation: store.incarnation().to_string(),
+                    seq: 1,
+                },
+                "remote",
+                "mutate",
+            )
+            .unwrap();
+        drop(peer);
+        let session = manager
+            .activate_prepared_with_recovery(
+                prepared,
+                ActivationRecovery::SynchronousReconnect,
+                None,
+            )
+            .await;
+        assert!(session.is_none(), "activation must fail without the peer");
+        let snapshot = health.snapshot();
+        assert_eq!(
+            snapshot["peers"]["peer"]["gate_closed_reason"],
+            "peer session closed"
+        );
+        assert_eq!(health.status(), (false, false));
+
+        drop((manager, store));
+        std::fs::remove_dir_all(root).ok();
     }
     #[cfg(test)]
     #[tokio::test]
