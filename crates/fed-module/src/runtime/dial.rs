@@ -2893,8 +2893,12 @@ impl ConnectionManager {
         } else {
             ReconcileResult::Complete
         };
-        if result != ReconcileResult::Complete {
-            return result;
+        match result {
+            ReconcileResult::Complete => {}
+            // Between computers, a poisoned epoch keeps the session closed until
+            // the other computer presents a new one.
+            ReconcileResult::CompletePoisoned => return ReconcileResult::Incomplete,
+            ReconcileResult::Incomplete | ReconcileResult::SessionClosed => return result,
         }
         // The final scan is protected by the recovery lock, so activation cannot
         // observe Complete while a durable row or generation obligation remains.

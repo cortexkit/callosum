@@ -117,7 +117,6 @@ fn every_status_without_a_connection_has_a_name() {
         (NotAnswering, "not_answering"),
         (ClosedWithoutAnswer, "closed_without_answer"),
         (NotPaired, "not_paired"),
-        (RecordMismatch, "record_mismatch"),
         (Failed, "failed"),
     ];
     for (reason, name) in named {

@@ -3,10 +3,7 @@
 
 use std::{
     io,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -21,8 +18,7 @@ use tokio::{
 };
 
 use crate::{
-    dial::DialError, renewal::TerminalReason, CoordinatorError, LeafSessionError, OriginSession,
-    RelayDialError,
+    dial::DialError, renewal::TerminalReason, LeafSessionError, OriginSession, RelayDialError,
 };
 
 /// How long the announcement of a restart explains that a computer is away.
@@ -72,10 +68,6 @@ pub enum AwayReason {
     /// This device itself doesn't have the pairing, or not any more: the
     /// computer isn't saved here, or the account removed it.
     NotPaired,
-    /// The computer's record of changes contradicts this device's, as with
-    /// [`CoordinatorError::PoisonedEpoch`]. It lasts until the computer begins a
-    /// new record, which Callosum does each time it starts.
-    RecordMismatch,
     /// The computer answered, but setting up the session failed, or this
     /// device couldn't use its own key. The log has the details.
     Failed,
@@ -89,7 +81,6 @@ fn away_reason_code(reason: AwayReason) -> &'static str {
         AwayReason::NotAnswering => "not_answering",
         AwayReason::ClosedWithoutAnswer => "closed_without_answer",
         AwayReason::NotPaired => "not_paired",
-        AwayReason::RecordMismatch => "record_mismatch",
         AwayReason::Failed => "failed",
     }
 }
@@ -98,7 +89,6 @@ fn away_reason_code(reason: AwayReason) -> &'static str {
 pub(crate) enum LinkPhase {
     Disconnected,
     Connected(Box<OriginSession>),
-    PoisonedEpoch(String),
     Terminal(TerminalReason),
 }
 
@@ -128,7 +118,7 @@ impl LinkState {
         match &self.phase {
             LinkPhase::Connected(_) => LinkStatus::Connected,
             LinkPhase::Terminal(reason) => LinkStatus::Ended(reason.clone()),
-            LinkPhase::Disconnected | LinkPhase::PoisonedEpoch(_) => {
+            LinkPhase::Disconnected => {
                 if self.restarting.is_some() {
                     LinkStatus::Away(AwayReason::Restarting)
                 } else if let Some(failure) = &self.failure {
@@ -156,6 +146,8 @@ pub(crate) struct LinkReport {
     clock: Arc<dyn SleepClock>,
     /// Wakes [`Self::end_restarts`] when a computer announces a restart.
     restart_announced: Notify,
+    /// The ledger epoch whose contradiction the log has already.
+    contradicting_epoch: Mutex<Option<String>>,
 }
 
 impl LinkReport {
@@ -173,6 +165,7 @@ impl LinkReport {
             peer,
             clock,
             restart_announced: Notify::new(),
+            contradicting_epoch: Mutex::default(),
         };
         (report, receive)
     }
@@ -184,10 +177,6 @@ impl LinkReport {
 
     pub(crate) fn is_restarting(&self) -> bool {
         self.state.borrow().restarting.is_some()
-    }
-
-    pub(crate) fn is_poisoned(&self) -> bool {
-        matches!(self.state.borrow().phase, LinkPhase::PoisonedEpoch(_))
     }
 
     pub(crate) fn connected(&self, session: OriginSession) {
@@ -260,34 +249,15 @@ impl LinkReport {
         });
     }
 
-    /// Take in whether the computer's current ledger epoch is poisoned.
-    /// Returns whether that changed what the link knows.
-    fn observe_epoch(&self, epoch: &str, poisoned: bool) -> bool {
-        let mut changed = false;
-        self.update(|state| {
-            let known = match &state.phase {
-                LinkPhase::PoisonedEpoch(known) => Some(known.as_str() == epoch),
-                _ => None,
-            };
-            changed = if poisoned {
-                known != Some(true)
-            } else {
-                known == Some(false)
-            };
-            if poisoned {
-                state.phase = LinkPhase::PoisonedEpoch(epoch.to_owned());
-                state.failure = Some(Failure {
-                    reason: AwayReason::RecordMismatch,
-                    detail: CoordinatorError::PoisonedEpoch.to_string(),
-                });
-            } else if changed {
-                state.phase = LinkPhase::Disconnected;
-            }
-        });
-        if changed && poisoned {
-            tracing::error!(target: "fed_client", peer_id = %self.peer.fingerprint(), %epoch, "leaf activation refused for poisoned ledger epoch");
+    /// Log a contradiction once for each ledger epoch, not for each connection.
+    fn record_contradicts(&self, epoch: &str) {
+        let Ok(mut logged) = self.contradicting_epoch.lock() else {
+            return;
+        };
+        if logged.as_deref() != Some(epoch) {
+            log_contradicting_record(&self.peer.fingerprint(), epoch);
+            *logged = Some(epoch.to_owned());
         }
-        changed
     }
 
     /// Take an announced restart back when its time is over, also while a round
@@ -333,8 +303,6 @@ impl LinkReport {
         let peer = || self.peer.fingerprint();
         match news {
             None => {}
-            // Logged where the epoch was observed.
-            Some((AwayReason::RecordMismatch, _)) => {}
             Some((reason, Some(detail))) => {
                 tracing::info!(target: "fed_client", peer_id = %peer(), reason = away_reason_code(reason), detail = %detail, "no connection to the computer");
             }
@@ -343,6 +311,13 @@ impl LinkReport {
             }
         }
     }
+}
+
+/// Say in the log that a computer's record of changes contradicts this device's.
+/// Sessions go on, but somebody should find out why the computer lost records.
+pub(crate) fn log_contradicting_record(peer: &str, epoch: &str) {
+    tracing::error!(target: "fed_client", peer_id = %peer, %epoch,
+        "the computer's record of changes contradicts this device's; a change whose answer is lost stays unknown");
 }
 
 /// What one failed try says.
@@ -358,7 +333,6 @@ pub(crate) enum Finding {
 /// One round of tries, reported to its link while it runs.
 pub(crate) struct Round<'a> {
     report: &'a LinkReport,
-    new_epoch: AtomicBool,
     tries: Mutex<Tries>,
 }
 
@@ -375,20 +349,22 @@ impl<'a> Round<'a> {
     pub(crate) fn new(report: &'a LinkReport) -> Self {
         Self {
             report,
-            new_epoch: AtomicBool::new(false),
             tries: Mutex::default(),
         }
     }
 
-    pub(crate) fn epoch(&self, epoch: &str, poisoned: bool) {
-        if self.report.observe_epoch(epoch, poisoned) && !poisoned {
-            self.new_epoch.store(true, Ordering::Relaxed);
-        }
+    /// The computer's record of changes at this ledger epoch contradicts this
+    /// device's.
+    pub(crate) fn record_contradicts(&self, epoch: &str) {
+        self.report.record_contradicts(epoch);
     }
 
-    /// Whether the computer left a poisoned epoch behind.
-    pub(crate) fn found_new_epoch(&self) -> bool {
-        self.new_epoch.load(Ordering::Relaxed)
+    /// Whether the relay couldn't be asked, because the account connection was
+    /// down.
+    pub(crate) fn missed_account_connection(&self) -> bool {
+        self.tries
+            .lock()
+            .is_ok_and(|tries| tries.no_account_connection)
     }
 
     /// The computer said that it restarts.
@@ -451,7 +427,6 @@ fn weight(reason: AwayReason) -> u8 {
         AwayReason::Failed => 3,
         AwayReason::ClosedWithoutAnswer => 4,
         AwayReason::NotPaired => 5,
-        AwayReason::RecordMismatch => 6,
     }
 }
 
@@ -523,9 +498,6 @@ pub(crate) fn relay_failure(error: &LeafSessionError, account_connected: bool) -
 pub(crate) fn opening_failure(error: &LeafSessionError) -> Finding {
     Finding::Because(match error {
         LeafSessionError::NotAdmitted => AwayReason::NotPaired,
-        LeafSessionError::Coordinator(CoordinatorError::PoisonedEpoch) => {
-            AwayReason::RecordMismatch
-        }
         _ => AwayReason::Failed,
     })
 }

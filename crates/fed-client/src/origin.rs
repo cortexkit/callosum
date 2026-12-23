@@ -249,7 +249,6 @@ impl OriginCallError {
                 | CoordinatorError::EffectsUnsupported
                 | CoordinatorError::RecoveryRequired
                 | CoordinatorError::SessionReplaced
-                | CoordinatorError::PoisonedEpoch
                 | CoordinatorError::WriteTimedOut
                 | CoordinatorError::Send(_) => MutationVerdict::DidNotRun,
                 CoordinatorError::Terminal(_)
@@ -823,6 +822,10 @@ impl<O: RecoveryWaiters> RecoveryWaiters for SessionWaiters<O> {
         if let Some(host) = &self.host {
             host.poison_epoch(epoch);
         }
+    }
+
+    fn opens_poisoned_epochs(&self) -> bool {
+        true
     }
 
     async fn deliver(&self, effect: &EffectRef, settlement: RecoverySettlement) {

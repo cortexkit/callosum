@@ -30,7 +30,7 @@ use crate::{
     coordinator::{CatalogHistory, QUEUE_TIMEOUT},
     dial::{exchange_admitted_hello, AdmittedHelloError, DialError},
     link_check::Liveness,
-    link_status::Observer,
+    link_status::{log_contradicting_record, Observer},
     origin::Snapshot,
     pending_status_queries,
     proof::{make_session_proof, ProofChallenge},
@@ -39,7 +39,7 @@ use crate::{
     route_status_reply,
     work::Work,
     ClientCoordinator, ClientStore, CoordinatorError, OriginCallError, OriginSession,
-    PendingStatusQueries, ReconcileResult,
+    PendingStatusQueries,
 };
 
 /// Failure to establish an ordinary leaf session on an authenticated transport.
@@ -245,16 +245,6 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 Ok(_) => {}
             }
         }
-        let poisoned = self
-            .leaf_epoch_poisoned(fingerprint.clone(), negotiated.peer_ledger_epoch.clone())
-            .await?;
-        if let Some(round) = round {
-            round.epoch(&negotiated.peer_ledger_epoch, poisoned);
-        }
-        if poisoned {
-            return Err(CoordinatorError::PoisonedEpoch.into());
-        }
-
         let generation = self
             .store_call(ClientStore::next_catalog_generation)
             .await?;
@@ -330,19 +320,18 @@ impl<S: ClientStore> ClientCoordinator<S> {
             })
             .await;
         }
-        if matches!(
-            result,
-            Err(CoordinatorError::Recovery(
-                ReconcileResult::Incomplete | ReconcileResult::SessionClosed
-            ))
-        ) && self
-            .leaf_epoch_poisoned(fingerprint, negotiated.peer_ledger_epoch.clone())
-            .await?
-        {
-            if let Some(round) = round {
-                round.epoch(&negotiated.peer_ledger_epoch, true);
+        // Asked after recovery, which may just have found the contradiction,
+        // and also if recovery failed afterwards.
+        let epoch = negotiated.peer_ledger_epoch.clone();
+        let asked = (fingerprint.clone(), epoch.clone());
+        let poisoned = self
+            .store_call(move |store| store.is_epoch_poisoned(&asked.0, &asked.1))
+            .await;
+        if matches!(poisoned, Ok(true)) {
+            match round {
+                Some(round) => round.record_contradicts(&epoch),
+                None => log_contradicting_record(&fingerprint, &epoch),
             }
-            return Err(CoordinatorError::PoisonedEpoch.into());
         }
         let mut session = result?;
         session.leaf_peer = Some(peer);
@@ -491,15 +480,6 @@ impl<S: ClientStore> ClientCoordinator<S> {
         send_standalone_frame_bounded(stream, noise, &frame, Instant::now() + QUEUE_TIMEOUT)
             .await
             .map_err(|_| LeafSessionError::SessionClosed)
-    }
-
-    async fn leaf_epoch_poisoned(
-        &self,
-        fingerprint: String,
-        epoch: String,
-    ) -> Result<bool, CoordinatorError> {
-        self.store_call(move |store| store.is_epoch_poisoned(&fingerprint, &epoch))
-            .await
     }
 }
 

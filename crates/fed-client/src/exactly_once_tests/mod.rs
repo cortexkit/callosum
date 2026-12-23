@@ -42,6 +42,8 @@ mod approvals;
 mod arriving_answers;
 #[path = "dial/check_now.rs"]
 mod check_now;
+#[path = "dial/contradiction.rs"]
+mod contradiction;
 #[path = "dial/ordinary.rs"]
 mod dial_ordinary;
 #[path = "late_changes.rs"]
@@ -1000,7 +1002,7 @@ async fn feature_stability_refuses_downgrade_then_recovers_on_compatible_hello()
 }
 
 #[tokio::test]
-async fn durable_poison_survives_handover_and_fences_same_epoch_miss_and_watermark() {
+async fn durable_poison_survives_handover_and_keeps_same_epoch_miss_unknown_without_watermark() {
     let store = MemoryStore::new();
     let client = Arc::new(Client::new(Arc::clone(&store)));
     let mut original = Wire::connect(&client, true).await;
@@ -1041,20 +1043,13 @@ async fn durable_poison_survives_handover_and_fences_same_epoch_miss_and_waterma
     let reopened = Arc::new(Client::new(store));
     let mut reconnect = Wire::connect(&reopened, true).await;
     let install = reconnect.spawn_install(Arc::clone(&reopened));
-    reconnect.expect_status(&sentinel).await;
-    // This time the tripwire does not contradict the ledger; only the old,
-    // durable poison can stop the complete miss from proving non-execution.
-    reconnect
-        .status(&sentinel, EffectStatusKind::Recorded, true)
-        .await;
+    // The recorded change is not asked about again. Only the durable poison can
+    // stop the complete miss from proving non-execution.
     reconnect.expect_status(&effect).await;
     reconnect
         .status(&effect, EffectStatusKind::NotFound, true)
         .await;
-    assert!(matches!(
-        timeout(GUARD, install).await.unwrap().unwrap(),
-        Err(CoordinatorError::Recovery(ReconcileResult::Incomplete))
-    ));
+    assert!(timeout(GUARD, install).await.unwrap().unwrap().is_ok());
     assert!(matches!(
         row_state(&reopened, effect.clone()).await,
         SendLogState::Ambiguous
@@ -1139,22 +1134,15 @@ async fn failed_poison_write_is_retried_before_trusting_the_same_epoch() {
     assert_eq!(store.state.lock().unwrap().poison_failures, 0);
     drop(retry);
 
-    let mut retry = Wire::connect(&client, true).await;
-    let pass = retry.spawn_install(Arc::clone(&client));
-    retry.expect_status(&sentinel).await;
+    let retry = Wire::connect(&client, true).await;
+    // The session opens only once the poison is durable.
+    retry.install(&client).await;
     assert!(store
         .state
         .lock()
         .unwrap()
         .poisoned
         .contains(&(PEER.into(), EPOCH.into())));
-    retry
-        .status(&sentinel, EffectStatusKind::Recorded, true)
-        .await;
-    assert!(matches!(
-        timeout(GUARD, pass).await.unwrap().unwrap(),
-        Err(CoordinatorError::Recovery(ReconcileResult::Incomplete))
-    ));
     client.shutdown().await;
 }
 

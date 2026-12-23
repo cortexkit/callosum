@@ -168,8 +168,6 @@ pub enum CoordinatorError {
     Recovery(ReconcileResult),
     /// This session is no longer the coordinator's mutation session for the peer.
     SessionReplaced,
-    /// The destination's epoch contradicted a durable recorded outcome.
-    PoisonedEpoch,
     /// A settlement conflicted with the durable log.
     SettlementConflict,
     /// The session's writer did not accept the frame before its queue deadline.
@@ -203,7 +201,6 @@ impl fmt::Display for CoordinatorError {
             Self::RecoveryRequired => f.write_str("earlier mutations need recovery"),
             Self::Recovery(result) => write!(f, "session recovery did not complete: {result:?}"),
             Self::SessionReplaced => f.write_str("session was replaced"),
-            Self::PoisonedEpoch => f.write_str("peer ledger epoch is poisoned"),
             Self::SettlementConflict => {
                 f.write_str("settlement conflicts with the durable send log")
             }
@@ -514,7 +511,13 @@ impl<S: ClientStore> ClientCoordinator<S> {
                     &permit,
                 ) => result,
             };
-            if result != ReconcileResult::Complete {
+            // A poisoned epoch only means that a missing record proves nothing
+            // there. A new change has a new effect ID and is written once, so
+            // the session is safe to use.
+            if !matches!(
+                result,
+                ReconcileResult::Complete | ReconcileResult::CompletePoisoned
+            ) {
                 if permit.carrier_failed() {
                     handle.fence();
                     return Err(CoordinatorError::Recovery(ReconcileResult::SessionClosed));
@@ -714,11 +717,6 @@ impl<S: ClientStore> OriginMutation<S> {
                 let _held = held;
                 if intent_store.has_unsettled(&intent_peer.fingerprint)? {
                     return Err(CoordinatorError::RecoveryRequired);
-                }
-                if intent_store
-                    .is_epoch_poisoned(&intent_peer.fingerprint, &intent_peer.ledger_epoch)?
-                {
-                    return Err(CoordinatorError::PoisonedEpoch);
                 }
                 let effect = EffectRef {
                     incarnation: intent_store.local_identity()?.incarnation,

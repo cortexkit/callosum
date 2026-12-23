@@ -248,10 +248,6 @@ impl Device {
     fn link_fault(&self, error: &CoordinatorError) -> Fault {
         match error {
             CoordinatorError::Stopped => stopped(),
-            CoordinatorError::PoisonedEpoch => Fault::new(
-                "computer_record_conflict",
-                "the computer's record of changes contradicts this device's",
-            ),
             CoordinatorError::Terminal(_) => {
                 Fault::new("account_ended", "the account no longer accepts this device")
             }

@@ -569,7 +569,7 @@
             effect
         );
         send_not_found_status_at_epoch(&mut harness, &effect, "ledger-peer", true).await;
-        assert_eq!(recovery.await.unwrap(), ReconcileResult::Incomplete);
+        assert_eq!(recovery.await.unwrap(), ReconcileResult::CompletePoisoned);
 
         // Durable poison publication must synchronously revoke the carrying session and status.
         assert!(harness.handle.send(outbound_catalog(99)).await.is_err());

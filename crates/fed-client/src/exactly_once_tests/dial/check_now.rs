@@ -5,7 +5,7 @@ use super::{
     racing::{modern_hello, Rig, Site},
     *,
 };
-use cortexkit_fed_client::{LinkCheck, ReconnectingSession};
+use cortexkit_fed_client::{LeafDialConfig, LinkCheck, ReconnectingSession};
 use fed_core::time::SleepClock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::time::Instant;
@@ -333,4 +333,88 @@ async fn check_now_takes_no_proof_from_its_own_upload() {
     let (result, took) = check.await.unwrap();
     assert_eq!(result, LinkCheck::Dialing);
     assert_took(took, 10);
+}
+
+/// The times in milliseconds since `start` at which rounds of a link with one
+/// address began.
+fn rounds_after(rig: &Rig, start: Instant) -> Vec<u128> {
+    let opened = rig.net.opened.lock().unwrap();
+    opened
+        .iter()
+        .filter(|(_, at)| *at >= start)
+        .map(|(_, at)| (*at - start).as_millis())
+        .collect()
+}
+
+/// Let six rounds fail, and return within the long wait after them.
+async fn wait_out_six_rounds(rig: &Rig) {
+    while rig.net.opened.lock().unwrap().len() < 6 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // The relay is given up 5 seconds after a round began.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(rig.net.opened.lock().unwrap().len(), 6);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_link_dials_as_soon_as_the_account_connection_is_up() {
+    let mut rig = Rig::new(&[("home", Site::Refused)]);
+    let requests = rig.with_relay();
+    let _link = rig.client.reconnect_leaf(rig.config.clone()).unwrap();
+    wait_out_six_rounds(&rig).await;
+
+    let start = Instant::now();
+    requests.mark_connected();
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    // The pause after the first round is a short one again.
+    let rounds = rounds_after(&rig, start);
+    assert!(rounds[0] < 50, "{rounds:?}");
+    assert!((5800..6300).contains(&rounds[1]), "{rounds:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_account_connection_does_not_disturb_a_link_that_has_no_use_for_it() {
+    // A connected link, whose last round had failed before.
+    let mut rig = Rig::new(&[("home", Site::Refused)]);
+    let requests = rig.with_relay();
+    let link = rig.client.reconnect_leaf(rig.config.clone()).unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    rig.net.set("home", Site::Computer);
+    let _peer = rig.accept().await;
+    let current = session(&link).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let start = Instant::now();
+    requests.mark_connected();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(rounds_after(&rig, start).is_empty());
+    assert!(!current.handle.is_closed());
+
+    // A round that is running asks the relay itself. When it fails with the
+    // account connection up, the link waits as usual.
+    let mut rig = Rig::new(&[("home", Site::Dead)]);
+    let requests = rig.with_relay();
+    let start = Instant::now();
+    let _link = rig.client.reconnect_leaf(rig.config.clone()).unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    requests.mark_connected();
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let rounds = rounds_after(&rig, start);
+    assert_eq!(rounds.len(), 2, "{rounds:?}");
+    assert!((6300..6800).contains(&rounds[1]), "{rounds:?}");
+
+    // The device with the higher key never opens a relay.
+    let mut rig = Rig::new(&[("home", Site::Refused)]);
+    let requests = rig.with_relay();
+    let relay = rig.config.relay.take();
+    let (computer, leaf) = super::dial_ordinary::ordered_keys();
+    rig.store.pin_peer(computer.public()).unwrap();
+    rig.config = LeafDialConfig::new(Arc::new(leaf), "leaf".into(), computer.public());
+    rig.config.direct = vec!["home".into()];
+    rig.config.relay = relay;
+    let _link = rig.client.reconnect_leaf(rig.config.clone()).unwrap();
+    wait_out_six_rounds(&rig).await;
+    let start = Instant::now();
+    requests.mark_connected();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(rounds_after(&rig, start).is_empty());
 }

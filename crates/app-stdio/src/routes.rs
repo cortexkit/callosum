@@ -207,7 +207,6 @@ fn reason_name(status: &LinkStatus) -> Option<&'static str> {
             AwayReason::NotAnswering => "not_answering",
             AwayReason::ClosedWithoutAnswer => "closed_without_answer",
             AwayReason::NotPaired => "not_paired",
-            AwayReason::RecordMismatch => "record_mismatch",
             AwayReason::Failed => "failed",
             _ => "other",
         },

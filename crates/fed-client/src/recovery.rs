@@ -182,6 +182,10 @@ impl StatusQueryAnswer {
 pub enum ReconcileResult {
     /// All obligations are settled and the epoch is not poisoned.
     Complete,
+    /// All obligations are settled, but the epoch is poisoned: the peer's ledger
+    /// contradicts a recorded outcome. The host decides whether to open a
+    /// session there. Later misses at this epoch stay ambiguous.
+    CompletePoisoned,
     /// A log, reply, or epoch did not permit reconciliation.
     Incomplete,
     /// The session stopped before recovery finished.
@@ -308,6 +312,13 @@ pub trait RecoveryWaiters: Send + Sync {
     fn resolve_vacuous(&self, effect: &EffectRef);
     /// Immediately fence this epoch in the admission gate, even if the durable write fails.
     fn poison_epoch(&self, epoch: &str);
+    /// Whether this host opens sessions at a poisoned epoch and reports the
+    /// contradiction itself. Recovery then doesn't log it, and doesn't check a
+    /// poisoned epoch again: the poison stays whatever the peer answers, and an
+    /// answer that is missing or unclear must not refuse the session.
+    fn opens_poisoned_epochs(&self) -> bool {
+        false
+    }
     /// Deliver a durably acknowledged settlement to its waiter, if still owned.
     fn deliver(
         &self,
@@ -444,6 +455,7 @@ pub async fn reconcile_peer<S: ClientStore, A: RecoveryAccounting, O: RecoveryWa
         }
     }
 
+    let opens_poisoned = owner.is_some_and(RecoveryWaiters::opens_poisoned_epochs);
     let query_pacer = EffectStatusQueryPacer::new();
     // The highest recorded row is a same-epoch tripwire against false complete misses.
     // Its outcome is already durable locally, so an omitted response body still
@@ -466,7 +478,7 @@ pub async fn reconcile_peer<S: ClientStore, A: RecoveryAccounting, O: RecoveryWa
         }
         None => return ReconcileResult::Incomplete,
     };
-    if let Some(effect) = sentinel {
+    if let Some(effect) = sentinel.filter(|_| !(poisoned && opens_poisoned)) {
         let answer = match query_with_retries(
             &handle,
             &pending,
@@ -500,7 +512,9 @@ pub async fn reconcile_peer<S: ClientStore, A: RecoveryAccounting, O: RecoveryWa
                     "same-epoch complete miss for recorded sentinel {}:{}",
                     effect.incarnation, effect.seq
                 );
-                tracing::error!(target: "recovery", peer_id = %peer_fp, epoch = %peer_ledger_epoch, detail = reason.as_str(), "FED_LEDGER_EPOCH_POISON: the peer's ledger no longer has a change that this device recorded");
+                if !opens_poisoned {
+                    tracing::error!(target: "recovery", peer_id = %peer_fp, epoch = %peer_ledger_epoch, detail = reason.as_str(), "FED_LEDGER_EPOCH_POISON: the peer's ledger no longer has a change that this device recorded");
+                }
                 let latched = permit
                     .work
                     .recovery_poison
@@ -662,13 +676,16 @@ pub async fn reconcile_peer<S: ClientStore, A: RecoveryAccounting, O: RecoveryWa
     };
     match has_unsettled {
         Some(Ok(false))
-            if !poisoned
-                && context
-                    .owner
-                    .as_ref()
-                    .is_none_or(|owner| owner.effects().is_empty()) =>
+            if context
+                .owner
+                .as_ref()
+                .is_none_or(|owner| owner.effects().is_empty()) =>
         {
-            ReconcileResult::Complete
+            if poisoned {
+                ReconcileResult::CompletePoisoned
+            } else {
+                ReconcileResult::Complete
+            }
         }
         Some(_) | None => ReconcileResult::Incomplete,
     }

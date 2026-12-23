@@ -60,6 +60,15 @@ impl CheckGate {
         self.state.borrow().connected
     }
 
+    /// Wait until an authenticated control session is running.
+    pub(super) async fn wait_connected(&self) {
+        let _ = self
+            .state
+            .subscribe()
+            .wait_for(|state| state.connected)
+            .await;
+    }
+
     /// Ask for a check. While one runs, this joins it.
     pub(super) async fn check(&self) -> LinkCheck {
         let mut mine = 0;
