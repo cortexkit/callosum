@@ -3423,8 +3423,8 @@ impl PeerSession {
             .notify_waiters();
     }
 
-    /// A phone with an attested key whose session never sent a usable first
-    /// frame assertion still gets its one line per session, at close.
+    /// A phone whose session never sent a usable first frame assertion still
+    /// gets its one line per session, at close.
     async fn log_missing_session_assertion(&self) {
         if self.session_assertion_handled.load(Ordering::Acquire) || !self.is_phone() {
             return;
@@ -3437,10 +3437,17 @@ impl PeerSession {
                 .map(|row| row.is_some_and(|row| row.public_key.is_some()))
         })
         .await;
-        if matches!(attested, Ok(Ok(true))) {
-            self.log_release_build(
+        match attested {
+            Ok(Ok(true)) => self.log_release_build(
                 "release build not verified: no session assertion as the first frame",
-            );
+            ),
+            // Otherwise only the refusals of its calls show, as for a module
+            // that isn't there.
+            Ok(Ok(false)) => self.log_release_build(
+                "release build not verified: this computer has no accepted proof of the phone, \
+                 so it was offered only what its permission group lists",
+            ),
+            _ => {}
         }
     }
 }
