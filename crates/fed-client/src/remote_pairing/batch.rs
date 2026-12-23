@@ -660,7 +660,18 @@ impl<S: RemotePairingStore + RegistryStore> Run<S> {
             .map_err(BatchEnd::CouldNotStart)?;
         let ready = self
             .context
-            .call(move |store| store.begin_batch_pairing(start))
+            .call(move |store| {
+                // Nobody can ask for the result of an expired receipt any more,
+                // so it must not keep the computer out of a new pairing.
+                if let Some(old @ PairingRecord::Matched(receipt)) =
+                    store.pairing_record(start.target)?
+                {
+                    if !receipt.is_unexpired() {
+                        store.replace_pairing(&old, None)?;
+                    }
+                }
+                store.begin_batch_pairing(start)
+            })
             .await
             .map_err(store_end)?;
         if !ready {
@@ -693,7 +704,8 @@ impl<S: RemotePairingStore + RegistryStore> Run<S> {
                 };
                 let already_paired = target.is_some()
                     && (store.is_pinned(peer)?
-                        || matches!(store.pairing_record(peer)?, Some(PairingRecord::Matched(_))));
+                        || matches!(store.pairing_record(peer)?,
+                            Some(PairingRecord::Matched(receipt)) if receipt.is_unexpired()));
                 Ok((target, already_paired))
             })
             .await

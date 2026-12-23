@@ -80,9 +80,18 @@ pub trait AppProof: Send + Sync {
     ) -> Result<Option<PairingProof>, ProofError>;
 
     /// Called exactly once for each proof that [`Self::pairing_proof`] returned.
+    /// `challenge` is the one that the proof was made for. It tells two attempts
+    /// with the same computer apart: the news about the first can come after the
+    /// second has made its key.
+    ///
     /// The pairing waits for this call before it saves the computer and reports
     /// success, so the key is in place when the first session asks for it.
-    async fn pairing_proof_settled(&self, computer: PublicKey, outcome: PairingProofOutcome);
+    async fn pairing_proof_settled(
+        &self,
+        computer: PublicKey,
+        challenge: ProofChallenge,
+        outcome: PairingProofOutcome,
+    );
 
     /// Sign for one new session with the key that was accepted at this
     /// computer's pairing. The library waits 2 s at most, then drops the call,
@@ -100,14 +109,16 @@ pub trait AppProof: Send + Sync {
 pub(crate) struct ProofSettlement {
     hook: Option<Arc<dyn AppProof>>,
     computer: PublicKey,
+    challenge: ProofChallenge,
     if_dropped: PairingProofOutcome,
 }
 
 impl ProofSettlement {
-    fn new(hook: Arc<dyn AppProof>, computer: PublicKey) -> Self {
+    fn new(hook: Arc<dyn AppProof>, computer: PublicKey, challenge: ProofChallenge) -> Self {
         Self {
             hook: Some(hook),
             computer,
+            challenge,
             if_dropped: PairingProofOutcome::NotUsed,
         }
     }
@@ -128,9 +139,10 @@ impl ProofSettlement {
     /// the waiting pairing is cancelled.
     pub(crate) async fn settle(mut self, outcome: PairingProofOutcome) {
         if let Some(hook) = self.hook.take() {
-            let computer = self.computer;
+            let (computer, challenge) = (self.computer, self.challenge);
             let told = tokio::spawn(async move {
-                hook.pairing_proof_settled(computer, outcome).await;
+                hook.pairing_proof_settled(computer, challenge, outcome)
+                    .await;
             });
             if told.await.is_err() {
                 tracing::warn!(target: "fed_client", peer_id = %computer.fingerprint(), "the app failed while it handled the result of its proof");
@@ -144,9 +156,12 @@ impl Drop for ProofSettlement {
         let Some(hook) = self.hook.take() else {
             return;
         };
-        let (computer, outcome) = (self.computer, self.if_dropped);
+        let (computer, challenge, outcome) = (self.computer, self.challenge, self.if_dropped);
         if let Ok(runtime) = Handle::try_current() {
-            runtime.spawn(async move { hook.pairing_proof_settled(computer, outcome).await });
+            runtime.spawn(async move {
+                hook.pairing_proof_settled(computer, challenge, outcome)
+                    .await;
+            });
         }
     }
 }
@@ -176,7 +191,7 @@ pub(crate) async fn make_pairing_proof(
                 return;
             }
         };
-        let settlement = ProofSettlement::new(hook, computer);
+        let settlement = ProofSettlement::new(hook, computer, challenge);
         match proof.frame() {
             // If nobody waits any more, the returned settlement is dropped here.
             Ok(frame) => drop(answer.send((frame, settlement))),

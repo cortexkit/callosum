@@ -207,6 +207,10 @@ pub trait ClientStore: Send + Sync + 'static {
     ///
     /// Gaps are fine, so a store may durably reserve a block of numbers and
     /// give them out from memory. After a reopen it goes on behind the block.
+    ///
+    /// The library saves the intent of a change before it takes the number of the
+    /// next change. A number alone says nothing, because reads take numbers, too,
+    /// and never get a row.
     fn next_sequence(&self) -> Result<u64, StoreError>;
 
     /// Allocate the next catalog generation for this incarnation. It must be
@@ -265,6 +269,7 @@ pub trait ClientStore: Send + Sync + 'static {
     fn is_epoch_poisoned(&self, peer: &str, epoch: &str) -> Result<bool, StoreError>;
 
     /// Read the highest durably settled effect before the first unsettled one.
+    /// Go by the saved rows alone, never by the numbers that were given out.
     /// The client fences publication when the connected epoch is poisoned;
     /// callers must not advertise an unfenced value to such a session.
     fn settled_watermark(&self, peer: &str) -> Result<Option<EffectRef>, StoreError>;

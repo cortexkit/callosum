@@ -208,7 +208,12 @@ impl AppProof for Hooks {
         Ok(Some(self.proof.lock().unwrap().clone()))
     }
 
-    async fn pairing_proof_settled(&self, computer: PublicKey, outcome: PairingProofOutcome) {
+    async fn pairing_proof_settled(
+        &self,
+        computer: PublicKey,
+        _: ProofChallenge,
+        outcome: PairingProofOutcome,
+    ) {
         // Finishing late shows that the pairing waits for the app.
         tokio::time::sleep(Duration::from_millis(50)).await;
         let pinned = self.store.is_pinned(computer).unwrap();

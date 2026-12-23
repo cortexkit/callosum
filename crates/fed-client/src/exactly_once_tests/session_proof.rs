@@ -42,7 +42,7 @@ impl AppProof for Hook {
         unreachable!("a session is not a pairing")
     }
 
-    async fn pairing_proof_settled(&self, _: PublicKey, _: PairingProofOutcome) {
+    async fn pairing_proof_settled(&self, _: PublicKey, _: ProofChallenge, _: PairingProofOutcome) {
         unreachable!("a session is not a pairing")
     }
 

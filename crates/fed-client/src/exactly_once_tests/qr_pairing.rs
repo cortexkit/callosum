@@ -440,7 +440,13 @@ impl AppProof for Hook {
         }
     }
 
-    async fn pairing_proof_settled(&self, computer: PublicKey, outcome: PairingProofOutcome) {
+    async fn pairing_proof_settled(
+        &self,
+        computer: PublicKey,
+        challenge: ProofChallenge,
+        outcome: PairingProofOutcome,
+    ) {
+        assert_eq!(self.asked.lock().unwrap()[..], [(computer, challenge)]);
         // Finishing late shows that the pairing waits for the app.
         tokio::time::sleep(Duration::from_millis(50)).await;
         let pins = self.store.state.lock().unwrap().pins.len();

@@ -1593,3 +1593,27 @@ async fn batch_offers_a_computer_that_was_removed_and_joined_again() {
     ));
     fixture.engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn batch_pairs_again_after_a_receipt_has_expired() {
+    let fixture = Fixture::new();
+    let target = fixture.peer.public();
+    seed(&fixture, target, None, false);
+    let mut receipt = saved_receipt(&fixture);
+    receipt.matched_at -= Duration::from_secs(remote_pair::RECEIPT_LIFETIME_S);
+    fixture
+        .store
+        .state
+        .lock()
+        .unwrap()
+        .pairing
+        .insert(target, PairingRecord::Matched(receipt));
+
+    let mut script = Script::new(&fixture, &fixture.client(None), &[target]);
+    let (card, (accept, ack)) = script.choose(BatchDecision::AcceptAll).await;
+    assert_eq!(card[0].excluded, None);
+    assert_eq!(accept.targets, [wire_key(target)]);
+    assert_ne!(fixture.record(), Some(PairingRecord::Matched(receipt)));
+    ack.send(()).unwrap();
+    fixture.engine.shutdown().await;
+}

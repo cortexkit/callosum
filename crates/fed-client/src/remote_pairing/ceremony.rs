@@ -400,7 +400,12 @@ mod tests {
             Ok(None)
         }
 
-        async fn pairing_proof_settled(&self, _: PublicKey, _: PairingProofOutcome) {
+        async fn pairing_proof_settled(
+            &self,
+            _: PublicKey,
+            _: ProofChallenge,
+            _: PairingProofOutcome,
+        ) {
             unreachable!("no proof was made")
         }
 
