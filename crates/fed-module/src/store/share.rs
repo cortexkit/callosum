@@ -16,6 +16,7 @@ pub(crate) struct ShareStoreState {
     orphan_scan: Mutex<(u64, u64)>,
     prune_wake: Notify,
     live: Arc<Mutex<BTreeSet<String>>>,
+    attempts: Arc<Mutex<BTreeMap<ShareKey, usize>>>,
     #[cfg(test)]
     before_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
@@ -35,6 +36,7 @@ impl Default for ShareStoreState {
             orphan_scan: Mutex::new((0, 0)),
             prune_wake: Notify::new(),
             live: Arc::new(Mutex::new(BTreeSet::new())),
+            attempts: Arc::default(),
             #[cfg(test)]
             before_commit: Mutex::new(None),
             #[cfg(test)]
@@ -43,6 +45,41 @@ impl Default for ShareStoreState {
             cap_count_queries: AtomicU64::new(0),
             #[cfg(test)]
             maintenance_writers: AtomicU64::new(0),
+        }
+    }
+}
+
+/// The phone's fingerprint and the share id.
+type ShareKey = (String, String);
+
+/// One attempt of a share id, from the arrival of its request until it ended.
+///
+/// When a new connection replaces the phone's old one, an attempt from the old
+/// one goes on, and it can reach the record later than the new one's. Until it
+/// ends, "this id never ran" isn't certain, even if the record has no row.
+pub(crate) struct ShareAttempt {
+    key: ShareKey,
+    attempts: Arc<Mutex<BTreeMap<ShareKey, usize>>>,
+}
+
+impl ShareAttempt {
+    pub(crate) fn is_only_one(&self) -> bool {
+        self.attempts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&self.key)
+            == Some(&1)
+    }
+}
+
+impl Drop for ShareAttempt {
+    fn drop(&mut self) {
+        let mut attempts = self.attempts.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(count) = attempts.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                attempts.remove(&self.key);
+            }
         }
     }
 }
@@ -88,6 +125,14 @@ impl ShareReply {
             kind: ShareResultKind::Error,
             body: share_error_body(code, code),
             never_ran: never_ran && never_ran_allowed(code),
+        }
+    }
+
+    pub fn in_progress() -> Self {
+        Self {
+            kind: ShareResultKind::InProgress,
+            body: Vec::new(),
+            never_ran: false,
         }
     }
 }
@@ -176,6 +221,21 @@ impl FedStore {
         })
     }
 
+    pub(crate) fn share_attempt(&self, peer: String, id: &str) -> ShareAttempt {
+        let key = (peer, id.to_owned());
+        *self
+            .share
+            .attempts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(key.clone())
+            .or_default() += 1;
+        ShareAttempt {
+            key,
+            attempts: Arc::clone(&self.share.attempts),
+        }
+    }
+
     pub(crate) fn share_ready(&self) -> bool {
         self.share.ready.load(Ordering::Acquire)
     }
@@ -232,7 +292,7 @@ impl FedStore {
                     match state.as_str() {
                         "running" => {
                             if self.share.live.lock().unwrap_or_else(|p| p.into_inner()).contains(&owner) {
-                                return Ok(ShareAdmit::Reply(ShareReply { kind: ShareResultKind::InProgress, body: Vec::new(), never_ran: false }));
+                                return Ok(ShareAdmit::Reply(ShareReply::in_progress()));
                             }
                             let changed = tx.execute("UPDATE share_calls SET state='ambiguous' WHERE peer_fp=?1 AND share_id=?2 AND owner=?3 AND state='running'", params![request.peer, request.id, owner])?;
                             if changed != 1 { return Err(rusqlite::Error::ExecuteReturnedResults); }

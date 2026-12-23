@@ -1801,6 +1801,7 @@ pub struct PeerDispatch {
     own_declared_operations: Option<crate::runtime::declared_operations::OwnDeclaredOperations>,
     release_proof: Option<Arc<crate::runtime::ReleaseProof>>,
     batch_offers: Option<crate::remote_pairing_batch::PeerOffers>,
+    before_send: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 /// The shared consumer connection behind every [`PeerDispatch`].
@@ -2790,6 +2791,13 @@ struct CloseTestPause {
 
 #[cfg(test)]
 impl DispatchTestHooks {
+    fn stands_for_the_module(&self) -> bool {
+        self.scripted_outcome
+            .lock()
+            .expect("scripted dispatch lock poisoned")
+            .is_some()
+    }
+
     /// Record one dispatch, wait at the gate if one is set, and return the
     /// scripted outcome if one is set.
     async fn before_dispatch(
@@ -2916,6 +2924,7 @@ impl PeerDispatch {
             own_declared_operations: None,
             release_proof: None,
             batch_offers: None,
+            before_send: None,
         }
     }
 
@@ -2945,6 +2954,22 @@ impl PeerDispatch {
     pub(crate) fn with_release_proof(mut self, proof: &Arc<crate::runtime::ReleaseProof>) -> Self {
         self.release_proof = Some(Arc::clone(proof));
         self
+    }
+
+    /// Ask `allowed` once more when the call has its turn and its route, right
+    /// before it is handed over, with no wait in between. If it says no, the
+    /// call ends as `NotExposed` and nothing was sent. If it was never asked,
+    /// the call never got that far.
+    pub(crate) fn with_send_check(
+        mut self,
+        allowed: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.before_send = Some(Arc::new(allowed));
+        self
+    }
+
+    fn may_send(&self) -> bool {
+        self.before_send.as_ref().is_none_or(|allowed| allowed())
     }
 
     fn proof_level(&self) -> crate::runtime::ProofLevel {
@@ -3976,6 +4001,14 @@ impl LocalDispatch for PeerDispatch {
                 return outcome;
             }};
         }
+        // Runs before anything can act on the call, a module or this program.
+        macro_rules! check_send {
+            () => {
+                if !self.may_send() {
+                    finish!(DispatchOutcome::NotExposed);
+                }
+            };
+        }
         let identity = (self.identity)();
         if crate::remote_pairing_batch::offer_operation(module, surface, op) {
             if framed {
@@ -3990,6 +4023,7 @@ impl LocalDispatch for PeerDispatch {
                     message: "not an eligible remote pairing device".into()
                 });
             };
+            check_send!();
             finish!(offers.serve(op, &body).await);
         }
         let name = if module == "claustrum" || module == crate::consent_key::MODULE {
@@ -4011,6 +4045,7 @@ impl LocalDispatch for PeerDispatch {
             finish!(DispatchOutcome::NotExposed);
         }
         if crate::consent_key::is_phone_consent_key_call(module, surface, &name) {
+            check_send!();
             finish!(self.serve_consent_key_call(&body, framed).await);
         }
         if crate::consent_key::is_approval_operation(module, surface, &name) {
@@ -4028,6 +4063,7 @@ impl LocalDispatch for PeerDispatch {
                     None
                 ));
             };
+            check_send!();
             if name == crate::presence::REQUEST_STATUS {
                 finish!(
                     presence
@@ -4053,6 +4089,7 @@ impl LocalDispatch for PeerDispatch {
                     None
                 ));
             };
+            check_send!();
             finish!(operations.serve(&name, &body).await);
         }
         let declaration_fence = prepared.declaration_fence.take();
@@ -4196,6 +4233,11 @@ impl LocalDispatch for PeerDispatch {
         };
         #[cfg(test)]
         check_prepared_provider!();
+        // A scripted outcome stands for the module, so the hand-over is here.
+        #[cfg(test)]
+        if self.inner.test_hooks.stands_for_the_module() {
+            check_send!();
+        }
         #[cfg(test)]
         if let Some(outcome) = self
             .inner
@@ -4289,6 +4331,9 @@ impl LocalDispatch for PeerDispatch {
                             return DispatchOutcome::NotDispatched(reason, hint);
                         }
                     };
+                    if !self.may_send() {
+                        return DispatchOutcome::NotExposed;
+                    }
                     // Send once on the checked route. A managed call could
                     // resend without rechecking the declaration grant or, on
                     // an older daemon, after an unproven refusal.
@@ -4312,6 +4357,7 @@ impl LocalDispatch for PeerDispatch {
             finish!(outcome);
         }
 
+        check_send!();
         let reply = if framed {
             // The forwarder built `body` with the same codec, so it decodes;
             // failing here is a local bug, caught before anything is sent.

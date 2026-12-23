@@ -35,6 +35,17 @@ pub(crate) struct PairingProof {
     public_key: [u8; 65],
 }
 
+/// What the store holds about the proof of a phone's current pairing.
+#[derive(Debug)]
+pub(crate) enum StoredPairingProof {
+    /// None, or one that doesn't count.
+    Absent,
+    /// An Android proof that is right so far, but no copy of Google's list of
+    /// withdrawn keys was there to check it. It allows nothing yet.
+    Waiting,
+    Accepted(PairingProof),
+}
+
 fn pairing_roster_identity(
     conn: &rusqlite::Connection,
     key: PublicKey,
@@ -291,20 +302,23 @@ impl FedStore {
         })
     }
 
-    /// The accepted proof of the phone's current pairing, or `None` if it has
-    /// none that counts.
-    pub(crate) fn pairing_proof(
-        &self,
-        peer: PublicKey,
-    ) -> Result<Option<PairingProof>, StoreError> {
+    /// The proof of the genuine app that belongs to the phone's current pairing.
+    pub(crate) fn pairing_proof(&self, peer: PublicKey) -> Result<StoredPairingProof, StoreError> {
         self.store.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
             let peer_hex = peer.to_hex();
             let Some(entry) = roster_entry_conn(&tx, &peer_hex)?
                 .filter(|entry| entry.device_class == Some(DeviceClass::Phone))
             else {
-                return Ok(None);
+                return Ok(StoredPairingProof::Absent);
             };
+            let android = super::android_proof::stored_proof_conn(&tx, &peer_hex)?;
+            if android.as_ref().is_some_and(|proof| {
+                proof.state == crate::android_proof::ProofState::Waiting
+                    && proof.public_key.is_some()
+            }) {
+                return Ok(StoredPairingProof::Waiting);
+            }
             let (app_attest, key, build_class) = tx.query_row(
                 "SELECT attest_format IS NULL, attest_public_key, build_class
                  FROM roster WHERE peer_pubkey_hex = ?1",
@@ -318,18 +332,18 @@ impl FedStore {
                 },
             )?;
             let Some(key) = key.filter(|_| build_class.as_deref() == Some("production")) else {
-                return Ok(None);
+                return Ok(StoredPairingProof::Absent);
             };
             let public_key = key.try_into().map_err(|_| rusqlite::Error::InvalidQuery)?;
             if !app_attest
-                && !super::android_proof::stored_proof_conn(&tx, &peer_hex)?.is_some_and(|proof| {
+                && !android.is_some_and(|proof| {
                     proof.state == crate::android_proof::ProofState::Accepted
                         && proof.public_key == Some(public_key)
                 })
             {
-                return Ok(None);
+                return Ok(StoredPairingProof::Absent);
             }
-            Ok(Some(PairingProof {
+            Ok(StoredPairingProof::Accepted(PairingProof {
                 roster_version: entry.roster_version,
                 ceremony_counter: pairing_roster_identity(&tx, peer)?.0,
                 public_key,

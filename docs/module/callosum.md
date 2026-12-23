@@ -130,22 +130,23 @@ ck callosum pair --computer <name or fingerprint>
 ```
 
 The command waits for the other computer to take part. It then shows a
-comparison code and asks `Do they match? [y/n]:`. Answer `y` only if the code
-matches the one on the other computer.
+comparison code and lists what the other computer can use here once it's paired.
+Then it asks `Do they match? [y/n]:`. Answer `y` only if the code matches the one
+on the other computer.
 
 The command then asks whether the other computer may also add your phones and
 Alfonso to this computer:
 
 ```text
 Let "Ada's laptop" also add your phones and Alfonso to this computer?
-You need this to use this computer from Alfonso there. [y/n]:
+You need this to use this computer from Alfonso there, and to confirm things for it. [y/n]:
 ```
 
 If you answer `n`, the computers still pair, but the other one can't add any
 device here. To answer in advance, add `--allow` or `--no-allow` to the command.
 
-At the end, verify it's you when this computer asks. That question names
-everything you allow, and nothing is paired without your confirmation.
+At the end, verify it's you when this computer asks. That question repeats what
+the other computer may add, and nothing is paired without your confirmation.
 If a name matches more than one computer, the command lists the matches with
 their fingerprints. Use the fingerprint instead.
 
@@ -170,7 +171,8 @@ Both computers must be enrolled in the same account.
 That is all you do on the server. The laptop may then:
 
 - **Use the server** through the sharing switches listed above.
-- **Add your phones and Alfonso to the server.** To take this away, run
+- **Add your phones and Alfonso to the server.** They can then also confirm things
+  that the server asks. To take the right to add devices away, run
   `ck callosum remote-pair allow <laptop> --off` on the server.
 - **Let the first Alfonso that it adds use the server's sign-ins and keys.** This
   works for ten minutes after the pairing, and ends when Connected Devices restarts on the

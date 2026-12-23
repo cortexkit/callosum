@@ -4,7 +4,7 @@ use crate::device_access::{
     Source, Surface,
 };
 use crate::sharing::error;
-use crate::store::{DeviceAccessChoices, DeviceAccessEdit, DeviceAccessWrite};
+use crate::store::{DeviceAccessChoices, DeviceAccessEdit, DeviceAccessWrite, StoredPairingProof};
 use crate::subc::{PhoneAudience, PhoneOperationSurface};
 use fed_core::catalog::{WireExecutionMode, WireOpKind};
 use serde::Deserialize;
@@ -483,10 +483,10 @@ impl RendezvousRuntime {
             // proof that came with its pairing says what it will be offered.
             match self.shared.health.proof_level(key) {
                 ProofLevel::Full => ProofLevel::Full,
-                live => store
-                    .pairing_proof(key)
-                    .map_err(|_| unavailable())?
-                    .map_or(live, |_| ProofLevel::Full),
+                live => match store.pairing_proof(key).map_err(|_| unavailable())? {
+                    StoredPairingProof::Accepted(_) => ProofLevel::Full,
+                    StoredPairingProof::Waiting | StoredPairingProof::Absent => live,
+                },
             }
         } else {
             ProofLevel::None

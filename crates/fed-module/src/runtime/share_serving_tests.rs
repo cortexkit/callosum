@@ -597,7 +597,7 @@ async fn share_exposure_checks_body_method_and_share_profile_then_fences_again()
     reached.await.unwrap();
     h.admission.lock_state().share_generation += 1;
     release.send(()).unwrap();
-    error(&phone.next().await, "fed_not_exposed", true);
+    error(&phone.next().await, "fed_not_ready", true);
     assert_eq!(
         dispatch.dispatched_calls(),
         0,
@@ -1797,7 +1797,8 @@ async fn share_real_exposure_applier_fences_withdrawal_and_reexposure() {
         &[operation("messages.send")]
     );
     release.send(()).unwrap();
-    error(&phone.next().await, "fed_not_exposed", true);
+    // Allowed anew, but not by the list that admitted it: the phone may retry.
+    error(&phone.next().await, "fed_not_ready", true);
     assert_eq!(stored_share(&h.root, &id).0, "not_run");
     assert_eq!(
         dispatch.dispatched_calls(),
@@ -3373,7 +3374,6 @@ mod share_sheet {
             (DeviceClass::Phone, Proof::None),
             (DeviceClass::Phone, Proof::Development),
             (DeviceClass::Phone, Proof::AndroidWithdrawn),
-            (DeviceClass::Phone, Proof::AndroidWaiting),
             (DeviceClass::Sim, Proof::AppAttest),
             (DeviceClass::App, Proof::AppAttest),
             (DeviceClass::Computer, Proof::AppAttest),
@@ -3385,6 +3385,26 @@ mod share_sheet {
             assert!(sheet.received().is_empty());
             sheet.finish();
         }
+    }
+
+    /// Google's list can come any moment, so this isn't a no.
+    #[tokio::test]
+    async fn a_proof_that_waits_for_the_list_allows_nothing_yet() {
+        let mut sheet = ShareSheet::new(DeviceClass::Phone, Proof::AndroidWaiting).await;
+        let mut phone = sheet.phone().await;
+        let id = sheet.id();
+        error(&call(&mut phone, &id, CHAT, SEND).await, "fed_not_ready", true);
+        not_allowed(
+            &sheet.call(&mut phone, CHAT, NOT_SHAREABLE).await,
+            "waiting doesn't widen the fixed list",
+        );
+        sheet.switch(CHAT, SEND, false);
+        not_allowed(&sheet.call(&mut phone, CHAT, SEND).await, "switched off");
+        sheet.switch(CHAT, SEND, true);
+        assert!(sheet.received().is_empty());
+        sheet.prove(Proof::Android);
+        answered(&call(&mut phone, &id, CHAT, SEND).await, SEND);
+        sheet.finish();
     }
 
     #[tokio::test]
@@ -3643,25 +3663,89 @@ mod share_sheet {
         }
     }
 
-    /// The last check is over, but the call still waits for its route.
+    /// The check after admission is over, but the call still waits for its turn
+    /// or its route.
     #[tokio::test]
-    async fn a_withdrawal_after_the_last_check_stops_the_route() {
-        let mut sheet = ShareSheet::new(DeviceClass::Phone, Proof::Android).await;
-        let gate = sheet.session.shared.dispatch.gate_dispatches();
+    async fn whatever_ends_the_permission_before_the_call_is_sent_stops_it() {
+        for (listed, withdrawn, code) in [
+            (false, true, "fed_not_ready"),
+            (false, false, "fed_not_exposed"),
+            (true, false, "fed_not_exposed"),
+        ] {
+            let mut sheet = ShareSheet::new(DeviceClass::Phone, Proof::Android).await;
+            if listed {
+                sheet.list(&[(CHAT, SEND)]);
+            }
+            let gate = sheet.session.shared.dispatch.gate_dispatches();
+            let mut phone = sheet.phone().await;
+            let id = sheet.id();
+            send(&mut phone, &id, CHAT, SEND).await;
+            dispatched(&sheet.session.shared.dispatch, 1).await;
+            if withdrawn {
+                sheet.withdraw();
+                sheet
+                    .harness
+                    .store
+                    .management_signals
+                    .android_proofs()
+                    .state_changed(sheet.harness.peer_public);
+            } else {
+                sheet.switch(CHAT, SEND, false);
+            }
+            gate.add_permits(1);
+            error(&phone.next().await, code, true);
+            assert!(sheet.received().is_empty(), "listed: {listed}");
+            sheet.finish();
+        }
+    }
+
+    /// A call that never got its turn or its route in time was not sent, so the
+    /// phone may send it again under the same id.
+    #[tokio::test]
+    async fn a_call_that_only_waited_can_be_sent_again() {
+        for listed in [false, true] {
+            let mut sheet = ShareSheet::new(DeviceClass::Phone, Proof::AppAttest).await;
+            if listed {
+                sheet.list(&[(CHAT, SEND)]);
+            }
+            let gate = sheet.session.shared.dispatch.gate_dispatches();
+            let mut phone = sheet.phone().await;
+            let id = sheet.id();
+            send(&mut phone, &id, CHAT, SEND).await;
+            dispatched(&sheet.session.shared.dispatch, 1).await;
+            tokio::time::pause();
+            tokio::time::advance(SHARE_DISPATCH_BOUND + Duration::from_secs(1)).await;
+            tokio::time::resume();
+            error(&phone.next().await, "fed_not_ready", true);
+            assert_eq!(stored_share(&sheet.harness.root, &id).0, "not_run");
+            gate.add_permits(2);
+            answered(&call(&mut phone, &id, CHAT, SEND).await, SEND);
+            assert_eq!(sheet.received().len(), 1, "listed: {listed}");
+            sheet.finish();
+        }
+    }
+
+    /// An attempt from a connection that was replaced can still reach the
+    /// record, so until it ends nobody can say that the id never ran.
+    #[tokio::test]
+    async fn an_older_attempt_on_its_way_keeps_a_refusal_open() {
+        let mut sheet = ShareSheet::new(DeviceClass::Phone, Proof::AppAttest).await;
         let mut phone = sheet.phone().await;
-        let id = sheet.id();
-        send(&mut phone, &id, CHAT, SEND).await;
-        dispatched(&sheet.session.shared.dispatch, 1).await;
-        sheet.withdraw();
-        sheet
-            .harness
-            .store
-            .management_signals
-            .android_proofs()
-            .state_changed(sheet.harness.peer_public);
-        gate.add_permits(1);
-        error(&phone.next().await, "fed_not_ready", true);
-        assert!(sheet.received().is_empty());
+        let (id, other) = (sheet.id(), sheet.id());
+        let store = Arc::clone(&sheet.harness.store);
+        let older = store.share_attempt(sheet.harness.peer_public.fingerprint(), &id);
+        sheet.switch(CHAT, SEND, false);
+        let reply = call(&mut phone, &id, CHAT, SEND).await;
+        assert!(
+            matches!(
+                reply.header,
+                FedHeader::ShareResult { kind: ShareResultKind::InProgress, never_ran: false, .. }
+            ),
+            "{reply:?}"
+        );
+        not_allowed(&call(&mut phone, &other, CHAT, SEND).await, "another id");
+        drop(older);
+        not_allowed(&call(&mut phone, &id, CHAT, SEND).await, "nothing on its way");
         sheet.finish();
     }
 

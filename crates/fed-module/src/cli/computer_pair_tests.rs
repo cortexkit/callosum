@@ -663,20 +663,22 @@ async fn pair_computer_reports_only_the_local_grant_and_the_working_recovery() {
 /// it say the computer can't use anything yet.
 #[tokio::test]
 async fn pair_computer_success_lists_the_automatic_shares() {
-    for (shares, expected, refused) in [
+    for (shares, before, expected, refused) in [
         (
             serde_json::json!([
                 {"module": "claustrum", "share": "vault", "label": "Credential Vault",
                  "description": "Read and write shared secrets"},
                 {"module": "ckbus", "share": "hub", "label": "Message hub"},
             ]),
+            "same code.\nOnce paired, \"Build box\" can use these here: Credential Vault, Message hub.\nDo they match?",
             "It can use these here now: Credential Vault, Message hub.",
             "can't use anything",
         ),
         (
             serde_json::json!([]),
+            "same code.\nDo they match?",
             "It can't use anything here until you turn sharing on.",
-            "can use these here now",
+            "can use these here",
         ),
     ] {
         let mut ops = FakeOps::new(vec![
@@ -698,6 +700,7 @@ async fn pair_computer_success_lists_the_automatic_shares() {
         .await
         .unwrap());
         let output = String::from_utf8(output).unwrap();
+        assert!(output.contains(before), "{output}");
         assert!(output.contains(expected), "{output}");
         assert!(!output.contains(refused), "{output}");
     }
@@ -786,7 +789,7 @@ async fn the_terminal_is_read_only_while_a_line_is_waited_for() {
     assert_eq!(next.await, None, "the input was closed");
 }
 
-const ADD_DEVICES: &str = "Let \"Build box\" also add your phones and Alfonso to this computer?\nYou need this to use this computer from Alfonso there. [y/n]: ";
+const ADD_DEVICES: &str = "Let \"Build box\" also add your phones and Alfonso to this computer?\nYou need this to use this computer from Alfonso there, and to confirm things for it. [y/n]: ";
 
 /// Run the ceremony with these typed lines, after which the input is closed.
 /// Returns the confirmations sent and the output.

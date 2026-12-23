@@ -460,8 +460,10 @@ where
 
 /// The question that the daemon asks before this computer pairs. A yes allows
 /// exactly what it says, so it names everything that `allow_remote_pairing`
-/// lets the other computer do. The condition with the digits stands last,
-/// where a person reads it just before answering.
+/// lets the other computer do. That includes confirming things here: the other
+/// computer can vouch for the approval key of an app that it added, and this
+/// computer doesn't ask again. The condition with the digits stands last, where
+/// a person reads it just before answering.
 fn question(name: &str, fingerprint: &str, code: &str, allow_remote_pairing: bool) -> String {
     // Only the name is shortened if the text would exceed the daemon's limit.
     crate::trust_confirmation::fit_prompt(&[name], |names| {
@@ -471,12 +473,11 @@ fn question(name: &str, fingerprint: &str, code: &str, allow_remote_pairing: boo
             &fingerprint[..4],
             &fingerprint[4..8],
         );
-        let allowed = if allow_remote_pairing {
-            " It may then add your phones, and Alfonso with sign-ins and keys."
+        if allow_remote_pairing {
+            format!("{pair} It may then add your phones and Alfonso, to use sign-ins and keys and confirm things here. Only if both show {code}.")
         } else {
-            ""
-        };
-        format!("{pair}{allowed} Only if both computers show the code {code}.")
+            format!("{pair} Only if both computers show the code {code}.")
+        }
     })
 }
 
