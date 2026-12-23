@@ -1088,50 +1088,31 @@ async fn hub_ceremony_refuses_without_confirmation_and_increments_on_accept() {
 }
 
 #[tokio::test]
-async fn hub_peer_candidates_use_leaf_port_and_unpair_is_immediate() {
+async fn hub_read_lists_no_address_of_a_peer_hub_and_unpair_is_immediate() {
     use fed_core::rdv::{Candidate, CandidateKind, CandidateProvenance};
     let peer = peer();
     let f = crate::sharing::tests::setup(peer);
     let mut hub = announcement(&peer.fingerprint(), 1, B);
     hub.pin = Some(pin());
     receive(&f, peer, hub);
+    let address = |addr: &str| Candidate {
+        kind: CandidateKind::Public,
+        provenance: CandidateProvenance::Observed,
+        addr: Some(addr.into()),
+        generation: 1.into(),
+        observed_at_ms: 100.into(),
+        expires_at_ms: 9999999999999.into(),
+    };
     f.shared
         .store
-        .rdv_upsert_candidates(
-            peer,
-            &[Candidate {
-                kind: CandidateKind::Public,
-                provenance: CandidateProvenance::Observed,
-                addr: Some("8.8.8.8:7841".into()),
-                generation: 1.into(),
-                observed_at_ms: 100.into(),
-                expires_at_ms: 600100.into(),
-            }],
-        )
+        .rdv_upsert_candidates(peer, &[address("8.8.8.8:7841")])
         .unwrap();
-    assert_eq!(
-        f.runtime.hub_read().unwrap()["hub"]["candidates"],
-        json!([{"host": "8.8.8.8", "port": 7422, "kind": "public"}])
-    );
     f.runtime
-        .apply_live_candidates(
-            peer,
-            vec![Candidate {
-                kind: CandidateKind::Public,
-                provenance: CandidateProvenance::Observed,
-                addr: Some("1.1.1.1:7841".into()),
-                generation: 1.into(),
-                observed_at_ms: 100.into(),
-                expires_at_ms: 600100.into(),
-            }],
-        )
+        .apply_live_candidates(peer, vec![address("1.1.1.1:7841")])
         .await;
-    let addresses = f.runtime.hub_read().unwrap()["hub"]["candidates"]
-        .as_array()
-        .unwrap()
-        .clone();
-    assert_eq!(addresses.len(), 2);
-    assert!(addresses.contains(&json!({"host": "1.1.1.1", "port": 7422, "kind": "public"})));
+    let body = f.runtime.hub_read().unwrap();
+    assert_eq!(body["hub"]["source"], "peer");
+    assert_eq!(body["hub"]["candidates"], json!([]));
     f.shared.store.roster_delete(peer).unwrap();
     assert_eq!(
         f.runtime.hub_read().unwrap(),
@@ -1794,17 +1775,10 @@ fn self_choice_without_pin_is_projected_but_a_peer_choice_is_not() {
     let unpinned = announcement(A, 3, B);
     assert!(unpinned.pin.is_none());
     assert_eq!(
-        read_body(&unpinned, true, vec![]),
+        read_body(&unpinned, true),
         json!({"hub": {"source": "self", "fingerprint": A, "generation": "3", "candidates": []}})
     );
-    assert_eq!(
-        read_body(
-            &unpinned,
-            false,
-            vec![json!({"host": "192.168.1.46", "port": 7422, "kind": "lan"})]
-        ),
-        json!({"hub": null})
-    );
+    assert_eq!(read_body(&unpinned, false), json!({"hub": null}));
 }
 
 fn hub_vectors() -> Value {
@@ -1846,11 +1820,11 @@ fn hub_vectors() -> Value {
     } else {
         &computer
     };
-    json!({"version": "hub-v1", "hello_hub": cases,
+    json!({"version": "hub-v1.1", "hello_hub": cases,
         "tie_break": {"choices": [computer.choice.to_wire(), tied.choice.to_wire()], "winner": winner.choice.to_wire()},
-        "hub_read": {"none": read_body(&none, false, vec![]),
-            "self": read_body(&computer, true, vec![]),
-            "peer": read_body(&computer, false, vec![json!({"host": "192.168.1.46", "port": 7422, "kind": "lan"})])}})
+        "hub_read": {"none": read_body(&none, false),
+            "self": read_body(&computer, true),
+            "peer": read_body(&computer, false)}})
 }
 
 #[test]
@@ -1862,10 +1836,10 @@ fn hub_vectors_production_matches_published_samples() {
     if let Some(output) = std::env::var_os("HUB_VECTOR_OUTPUT") {
         let output = std::path::PathBuf::from(output);
         std::fs::create_dir_all(&output).unwrap();
-        std::fs::write(output.join("cases.json"), &bytes).unwrap();
+        std::fs::write(output.join("cases-v1.1.json"), &bytes).unwrap();
     } else {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/hub-v1/cases.json");
+            .join("../../test-vectors/hub-v1/cases-v1.1.json");
         assert_eq!(std::fs::read_to_string(path).unwrap(), bytes);
     }
 }

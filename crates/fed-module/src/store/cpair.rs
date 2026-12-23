@@ -752,6 +752,10 @@ impl FedStore {
     /// `typed`). Any refusal ends the window and writes nothing to the roster:
     /// `expired` past the deadline, `failed {device_changed}` otherwise. The
     /// refusal's text is for logs; read the window for how it ended.
+    ///
+    /// `allow_remote_pairing` lets the other computer add phones and apps here.
+    /// If the daemon's question said so (`prompt`), the first app that it adds
+    /// within ten minutes starts without the vault hold.
     #[allow(clippy::too_many_arguments)]
     pub fn cpair_grant(
         &self,
@@ -904,6 +908,18 @@ impl FedStore {
                 )?;
                 super::consent_key::voucher_after(tx, &hex, before)?;
             }
+            // Only the daemon's question names the sign-ins and keys. Where the
+            // system has no question, the person typed an answer without
+            // reading that, so the hold applies.
+            let first_app = if allow_remote_pairing && confirmed_with == "prompt" {
+                Some(tx.query_row(
+                    "SELECT ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1",
+                    [&hex],
+                    |row| sql_unsigned(row, 0),
+                )?)
+            } else {
+                None
+            };
             // Replacing the local grant also replaces its evidence. A result
             // from an older session must never confirm a later pairing.
             tx.execute(
@@ -926,7 +942,7 @@ impl FedStore {
                 ],
             )?;
             cpair_audit(tx, &row, "granted", Some(confirmed_with), now)?;
-            Ok(Ok(()))
+            Ok(Ok(first_app))
         });
         let granted = match granted {
             Ok(granted) => granted,
@@ -939,7 +955,8 @@ impl FedStore {
         };
         match granted {
             Err(reason) => Ok(CpairGrantOutcome::Refused(reason)),
-            Ok(()) => {
+            Ok(first_app) => {
+                self.first_apps.paired(peer, first_app);
                 self.management_signals.diagnostics_changed();
                 if device.is_some() {
                     self.management_signals.notify_device_configuration();

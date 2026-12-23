@@ -730,6 +730,107 @@ async fn pong_is_never_sequenced_before_or_after_the_barrier() {
     std::fs::remove_dir_all(root).ok();
 }
 
+/// The service sends a notice again on every new session until its receipt
+/// arrives. So one that this version can't read must not end the session, or the
+/// device would never stay connected again.
+#[tokio::test]
+async fn a_notice_that_cannot_be_read_is_dropped_and_the_session_continues() {
+    const ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let log_mark = install_test_logger();
+    let (root, shared, runtime) = test_runtime("unreadable-notice");
+    let account_key = AccountSigningKeyPair::from_seed("account-key-test", [48; 32]);
+    let other = DeviceKeypair::generate().unwrap().public();
+    let mut state = SessionState::new();
+    let mut sink = RecordingSink::default();
+    let mut payloads = vec![serde_json::to_value(empty_snapshot(1)).unwrap()];
+    let resolved = |kind: &str, id: &str, state: &str, notice_id: &str| {
+        serde_json::json!({"type": kind, "notice_id": notice_id, "server_seq": "2", id: ID,
+            "state": state, "state_version": "1"})
+    };
+    for (n, (kind, id, readable_state)) in [
+        ("device_approval", "enrollment_id", "active"),
+        ("device_removal", "removal_id", "removed"),
+        ("device_merge", "merge_id", "merged"),
+        ("account_deletion", "deletion_id", "cancelled"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let notice_id = format!("01ARZ3NDEKTSV4RRFFQ69G5F{n}V");
+        let kind_resolved = format!("{kind}_resolved");
+        let readable = resolved(&kind_resolved, id, readable_state, &notice_id);
+        parse_control_signed_payload(readable.clone()).expect("the notice as it is today");
+        let mut with_new_member = readable;
+        with_new_member["new_member"] = true.into();
+        payloads.push(with_new_member.clone());
+        // Its replay on a later session, and a state that isn't known yet.
+        payloads.push(with_new_member);
+        payloads.push(resolved(&kind_resolved, id, "new_state", &notice_id));
+        payloads.push(serde_json::json!({"type": format!("{kind}_pending"),
+            "notice_id": notice_id, "server_seq": "2"}));
+    }
+    for (seq, mut payload) in (1..).zip(payloads) {
+        payload["server_seq"] = seq.to_string().into();
+        let outcome = deliver_signed_value(
+            &runtime,
+            &shared,
+            &account_key,
+            &mut state,
+            &mut sink,
+            payload.clone(),
+        )
+        .await;
+        assert!(outcome.is_ok(), "{payload}: {outcome:?}");
+        assert_eq!(state.server_cursor.expected_next, Some(seq + 1));
+    }
+    assert!(sink.sent.is_empty(), "no receipt for a notice nobody saw");
+
+    let next = state.server_cursor.expected_next.unwrap();
+    let tombstone = |seq| match signed_tombstone_at_seq(&account_key, other, seq) {
+        ServerMessage::Signed(raw) => serde_json::to_value(raw.payload).unwrap(),
+        _ => unreachable!("signed_tombstone_at_seq builds a signed frame"),
+    };
+    deliver_signed_value(
+        &runtime,
+        &shared,
+        &account_key,
+        &mut state,
+        &mut sink,
+        tombstone(next),
+    )
+    .await
+    .expect("the next frame is processed");
+    assert!(shared.store.rdv_is_tombstoned(other).unwrap());
+
+    // What decides access still ends the session if it can't be read.
+    let mut unreadable = tombstone(next + 1);
+    unreadable["new_member"] = true.into();
+    let outcome = deliver_signed_value(
+        &runtime,
+        &shared,
+        &account_key,
+        &mut state,
+        &mut sink,
+        unreadable,
+    )
+    .await;
+    assert!(
+        matches!(outcome, Err(ControlError::SignedPayloadParse(_))),
+        "{outcome:?}"
+    );
+
+    let warnings = test_log_since(log_mark)
+        .into_iter()
+        .filter(|line| line.contains("dropping a notice from the account service"))
+        .count();
+    assert_eq!(warnings, 8, "one for each notice and type, however often it comes");
+
+    shared.shutdown.cancel();
+    drop(runtime);
+    drop(shared);
+    std::fs::remove_dir_all(root).ok();
+}
+
 #[tokio::test]
 async fn backlog_device_joined_without_join_event_id_is_dropped_and_the_session_continues() {
     let log_mark = install_test_logger();

@@ -153,7 +153,7 @@ Commands:
                 Accept your account's new signing key after you reset the account."),
         ("pair", _) => ("pair", " --qr --class <phone|sim|app> [--group <group>]
        ck callosum pair --qr --attest <fingerprint>
-       ck callosum pair --computer <name-or-fingerprint>
+       ck callosum pair --computer <name-or-fingerprint> [--allow | --no-allow]
 
 Enter the four words that the phone shows, then approve the pairing on this computer.
 
@@ -162,7 +162,14 @@ Enter the four words that the phone shows, then approve the pairing on this comp
   --group <group>              Also allow what this permission group lists. Without it,
                                the device can use what modules offer to such devices.
   --attest <fingerprint>       Verify the release build on an already paired phone.
-  --computer <name-or-fingerprint>  Pair with another computer by name or fingerprint."),
+  --computer <name-or-fingerprint>  Pair with another computer by name or fingerprint.
+                               Both computers show a code. If it's the same, this command
+                               asks whether the other computer may also add your phones
+                               and Alfonso to this computer.
+  --allow                      With --computer: answer that question with yes. The
+                               first Alfonso that the other computer adds within ten
+                               minutes can then also use the sign-ins and keys here.
+  --no-allow                   With --computer: answer that question with no."),
         ("share", _) => ("share", " <fingerprint> <module>/<share> on|off
 
 Turn access to a named share on or off for a paired device.

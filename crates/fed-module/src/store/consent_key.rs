@@ -296,7 +296,11 @@ pub(crate) fn presence_cli_device_can_approve(path: &Path) -> Result<bool, Store
     };
     let candidates = read(&mut conn)
         .map_err(|error| StoreError::Backend(format!("read devices that can approve: {error}")))?;
-    Ok(candidates.iter().any(|candidate| candidate.opted_in))
+    Ok(any_can_approve(&candidates))
+}
+
+fn any_can_approve(candidates: &[PresenceCandidate]) -> bool {
+    candidates.iter().any(|candidate| candidate.opted_in)
 }
 
 pub(super) fn decode_key(stored: Option<Vec<u8>>) -> Result<Option<ApprovalKey>, StoreError> {
@@ -945,6 +949,12 @@ impl FedStore {
             tx.commit()?;
             Ok(true)
         })
+    }
+
+    /// [`presence_cli_device_can_approve`] for the service itself, which has
+    /// the store open.
+    pub(crate) fn presence_device_can_approve(&self) -> Result<bool, StoreError> {
+        Ok(any_can_approve(&self.presence_candidates(None)?))
     }
 
     /// Read pairing, durable build proof, key and opt-in together. The phone's

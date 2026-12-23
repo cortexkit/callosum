@@ -103,6 +103,22 @@ pub(crate) fn refused_attempt(refusal: &OperatorConfirmError, after: &str) -> Ha
     }
 }
 
+/// The Locked safety level refused to ask a terminal about pairing a computer.
+/// A computer without a screen can have nothing that may answer instead, and
+/// then only another level leads on. `can_approve` says whether a paired device
+/// could answer; `None` means that this couldn't be read, so nothing is claimed.
+pub(crate) fn pairing_app_only(can_approve: Option<bool>) -> HandlerOutcome {
+    let mut message =
+        "At the safety level Locked, this can be confirmed only in the Alfonso app or on a phone"
+            .to_owned();
+    message.push_str(if can_approve == Some(false) {
+        ", and none is paired with this computer yet. Choose another level first with ck safety, pair, then go back to Locked."
+    } else {
+        "."
+    });
+    error(crate::sharing::APP_ONLY, &message)
+}
+
 /// Whether the message of a refusal with this code is written for the person
 /// who ran the command, so that a terminal shows it without the code.
 pub(crate) fn speaks_to_person(code: &str) -> bool {
@@ -111,7 +127,7 @@ pub(crate) fn speaks_to_person(code: &str) -> bool {
         REFUSED
             | BACKOFF
             | STALE
-            | "fed_operator_app_only"
+            | crate::sharing::APP_ONLY
             | "fed_app_only"
             | "fed_prompt_too_long"
     )

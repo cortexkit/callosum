@@ -354,7 +354,6 @@ impl FedStore {
     ) -> Result<(), StoreError> {
         let row = prepare_candidate_row(peer_pubkey, candidates)?;
         with_write_transaction(self, |tx| replace_candidate_row(tx, &row))?;
-        self.management_signals.addresses_changed();
         Ok(())
     }
 
@@ -380,7 +379,6 @@ impl FedStore {
             }
             Ok(())
         })?;
-        self.management_signals.addresses_changed();
         Ok(())
     }
 
@@ -738,7 +736,6 @@ impl FedStore {
     ) -> Result<(), StoreError> {
         self.store
             .with_conn(|conn| purge_candidates_absent_from(conn, present))?;
-        self.management_signals.addresses_changed();
         Ok(())
     }
 

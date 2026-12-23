@@ -1620,6 +1620,7 @@ pub use read_summary::ReadSummaryHealth;
 /// The fed-module's lease-guarded, migrated store.
 pub struct FedStore {
     pub(crate) remote_vault_fence: std::sync::Mutex<()>,
+    first_apps: remote_pair::FirstApps,
     #[cfg(test)]
     pub(crate) remote_pair_grant_busy: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     store: SqliteStore,

@@ -1480,6 +1480,21 @@ Each of the following payloads is a **closed object**: every listed member is
 required, no other member is allowed, and duplicate members are refused (§1.2).
 This overrides §1.2's tolerance of unknown members in signed payloads: for these
 six payloads and their embedded views, an unknown member is refused.
+
+**A notice that a device can't read costs only that notice.** If the signature is
+valid and the frame is in sequence, but the payload isn't one of the shapes below
+(for example, a newer service added a member or a state), the device drops the
+frame, consumes its `server_seq`, sends no receipt and keeps the session. The
+service sends the notice again on each new session, so ending the session would
+keep the device off the account, and a newer version of the device's program can
+still read it. This applies to these notices and to those of §5.8 only, because
+they decide nothing about access. Any other signed payload that can't be read ends
+the session.
+
+Devices built before 23 December 2026 end the session here, too, or at the next
+frame, again on each new session. So a new member or state needs a new capability token (§5.2), and only devices
+that advertise it receive it.
+
 The `type` member is the literal in the first column. Angle-bracket view names
 mean embedded JSON objects, never strings.
 
@@ -2532,3 +2547,4 @@ escapes.
 | r4 | Added the account-signed `hub_descriptor` that ck-bus reads (§6.4.2). |
 | r5 | Added account deletion: its two control notices and receipt behind the `account-deletion-v1` capability (§5.8), the `account_deleted` refusal on the control upgrade and renewal with the client's account-deleted state (§3.3), and close `4011` (§9). |
 | r6 | A dial-only device creates its X25519 key with byte 0 `00`, and a computer never does, so that a phone or app is always the side that may open a relay (§6.5.2). No message changed. |
+| r6, later amendment | A notice of §5.7 or §5.8 that a device can't read costs only that notice, not the session (§5.7). |
