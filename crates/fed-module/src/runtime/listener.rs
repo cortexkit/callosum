@@ -346,7 +346,7 @@ pub(super) async fn run_listener_with_pairing_limits(
                 }
                 Ok(Err(ListenerHandshakeError::Pairing(error))) => {
                     tracing::debug!(target: "runtime", address = %addr, %error,
-                        "inbound handshake for a pairing failed");
+                        "inbound handshake failed in the pairing listener");
                 }
                 // Silent like the half-open caps: a line per refusal would let
                 // a flooding source write to the log at its own rate.

@@ -1853,7 +1853,8 @@
         assert!(classifier.contains("CloseReason::LocalOverload { queue } =>"));
         assert!(classifier.contains("tracing::warn!"));
         assert!(classifier.contains("target: \"runtime\""));
-        assert!(classifier.contains("local receiver overload: queue={queue}"));
+        assert!(classifier.contains("queue,")
+            && classifier.contains("federation session closed due to local receiver overload"));
     }
     #[cfg(test)]
     fn negotiated_for_incarnation(incarnation: &str) -> NegotiatedSession {
