@@ -875,10 +875,11 @@ The service's own notices about the account name no computer and carry nothing
 sealed. They use
 `"data": {"v": "1", "server_notice": "<notice kind>", "id": "<notice ULID>"}` with
 `HIGH` and seven days. The kind is `device-approval-v1`, `device-removal-v1`,
-`device-merge-v1` or `account-deletion-v1`, the same for a pending notice and for a
-resolved one. For each of them, and for one it doesn't know, the app shows
-`A security action is waiting for review` and reads the signed notice from the
-service.
+`device-merge-v1` or `account-deletion-v1`. The service sends one only while the
+request waits for an answer. A decision sends no message: it reaches the app as a
+signed notice over its connection to the service. For each of these kinds, and for
+one it doesn't know, the app shows `A security action is waiting for review` and
+reads the signed notice from the service.
 
 **The app draws every alert itself.** `kind` and `id` stand outside the seal, so
 only what it can open may change a notification that is already there. It opens
