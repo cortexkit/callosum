@@ -1491,8 +1491,8 @@ still read it. This applies to these notices and to those of §5.8 only, because
 they decide nothing about access. Any other signed payload that can't be read ends
 the session.
 
-Devices built before 23 December 2026 end the session here, too, again on each new
-one. So a new member or state needs a new capability token (§5.2), and only devices
+Devices built before 23 December 2026 end the session here, too, or at the next
+frame, again on each new session. So a new member or state needs a new capability token (§5.2), and only devices
 that advertise it receive it.
 
 The `type` member is the literal in the first column. Angle-bracket view names
