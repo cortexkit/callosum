@@ -2160,7 +2160,7 @@
             "one session leaves one outcome-check line: {checking:?}"
         );
         assert!(
-            checking[0].message.ends_with(" count=1"),
+            checking[0].message.contains(" count=1 seqs="),
             "the line names the first query's effect count: {}",
             checking[0].message
         );
@@ -2236,8 +2236,10 @@
             "later queries add no second outcome-check line: {checking:?}"
         );
         assert!(
-            checking[0].message.ends_with(" count=2"),
-            "the line names the first list query's effect count: {}",
+            checking[0]
+                .message
+                .ends_with(&format!(" count=2 seqs=[{}, {}]", first.seq, second.seq)),
+            "the line names the first list query's effects: {}",
             checking[0].message
         );
         for effect in [&first, &second] {
