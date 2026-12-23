@@ -2297,6 +2297,7 @@ fn effects_v2_entries() -> Vec<(fed_core::frame::EffectStatusListItem, Vec<u8>)>
         },
         status,
         ledger_complete,
+        running: false,
         k,
         body_omitted: false,
         body_deferred: false,

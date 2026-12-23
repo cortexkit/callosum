@@ -1,0 +1,307 @@
+{
+  "cases": [
+    {
+      "header": {
+        "effect": {
+          "incarnation": "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
+          "seq": 7
+        },
+        "ledger_complete": false,
+        "ledger_epoch": "ep-1",
+        "running": true,
+        "status": "not_found",
+        "type": "effect_status_result"
+      },
+      "name": "it still runs",
+      "reads": {
+        "running": true
+      }
+    },
+    {
+      "header": {
+        "items": [
+          {
+            "body_len": 0,
+            "effect": {
+              "incarnation": "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
+              "seq": 7
+            },
+            "ledger_complete": false,
+            "running": true,
+            "status": "not_found"
+          }
+        ],
+        "ledger_epoch": "ep-1",
+        "query_id": 42,
+        "type": "effect_status_list_result"
+      },
+      "name": "it still runs, in a list",
+      "reads": {
+        "running": [
+          true
+        ]
+      }
+    },
+    {
+      "header": {
+        "effect": {
+          "incarnation": "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
+          "seq": 7
+        },
+        "ledger_complete": false,
+        "ledger_epoch": "ep-1",
+        "status": "not_found",
+        "type": "effect_status_result"
+      },
+      "name": "an older computer doesn't say",
+      "reads": {
+        "running": false
+      }
+    },
+    {
+      "header": {
+        "items": [
+          {
+            "body_len": 0,
+            "effect": {
+              "incarnation": "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
+              "seq": 7
+            },
+            "ledger_complete": false,
+            "status": "not_found"
+          }
+        ],
+        "ledger_epoch": "ep-1",
+        "query_id": 42,
+        "type": "effect_status_list_result"
+      },
+      "name": "an older computer doesn't say, in a list",
+      "reads": {
+        "running": [
+          false
+        ]
+      }
+    },
+    {
+      "header": {
+        "effect": {
+          "incarnation": "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
+          "seq": 7
+        },
+        "ledger_complete": false,
+        "ledger_epoch": "ep-1",
+        "running": false,
+        "status": "not_found",
+        "type": "effect_status_result"
+      },
+      "name": "false is the same as absent",
+      "reads": {
+        "running": false
+      }
+    },
+    {
+      "header": {
+        "items": [
+          {
+            "body_len": 0,
+            "effect": {
+              "incarnation": "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
+              "seq": 7
+            },
+            "ledger_complete": false,
+            "running": false,
+            "status": "not_found"
+          }
+        ],
+        "ledger_epoch": "ep-1",
+        "query_id": 42,
+        "type": "effect_status_list_result"
+      },
+      "name": "false is the same as absent, in a list",
+      "reads": {
+        "running": [
+          false
+        ]
+      }
+    },
+    {
+      "header": {
+        "effect": {
+          "incarnation": "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
+          "seq": 7
+        },
+        "ledger_complete": true,
+        "ledger_epoch": "ep-1",
+        "running": true,
+        "status": "not_found",
+        "type": "effect_status_result"
+      },
+      "name": "proof that it never ran",
+      "reads": {
+        "refused_field": "running"
+      }
+    },
+    {
+      "header": {
+        "items": [
+          {
+            "body_len": 0,
+            "effect": {
+              "incarnation": "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
+              "seq": 7
+            },
+            "ledger_complete": true,
+            "running": true,
+            "status": "not_found"
+          }
+        ],
+        "ledger_epoch": "ep-1",
+        "query_id": 42,
+        "type": "effect_status_list_result"
+      },
+      "name": "proof that it never ran, in a list",
+      "reads": {
+        "refused_field": "running"
+      }
+    },
+    {
+      "header": {
+        "effect": {
+          "incarnation": "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
+          "seq": 7
+        },
+        "k": "response",
+        "ledger_complete": true,
+        "ledger_epoch": "ep-1",
+        "running": true,
+        "status": "recorded",
+        "type": "effect_status_result"
+      },
+      "name": "a known outcome",
+      "reads": {
+        "refused_field": "running"
+      }
+    },
+    {
+      "header": {
+        "items": [
+          {
+            "body_len": 0,
+            "effect": {
+              "incarnation": "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
+              "seq": 7
+            },
+            "k": "response",
+            "ledger_complete": true,
+            "running": true,
+            "status": "recorded"
+          }
+        ],
+        "ledger_epoch": "ep-1",
+        "query_id": 42,
+        "type": "effect_status_list_result"
+      },
+      "name": "a known outcome, in a list",
+      "reads": {
+        "refused_field": "running"
+      }
+    },
+    {
+      "header": {
+        "effect": {
+          "incarnation": "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
+          "seq": 7
+        },
+        "ledger_complete": false,
+        "ledger_epoch": "ep-1",
+        "running": true,
+        "status": "expired",
+        "type": "effect_status_result"
+      },
+      "name": "no memory of it",
+      "reads": {
+        "refused_field": "running"
+      }
+    },
+    {
+      "header": {
+        "items": [
+          {
+            "body_len": 0,
+            "effect": {
+              "incarnation": "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
+              "seq": 7
+            },
+            "ledger_complete": false,
+            "running": true,
+            "status": "expired"
+          }
+        ],
+        "ledger_epoch": "ep-1",
+        "query_id": 42,
+        "type": "effect_status_list_result"
+      },
+      "name": "no memory of it, in a list",
+      "reads": {
+        "refused_field": "running"
+      }
+    },
+    {
+      "header": {
+        "effect": {
+          "incarnation": "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
+          "seq": 7
+        },
+        "ledger_complete": false,
+        "ledger_epoch": "ep-1",
+        "running": "yes",
+        "status": "not_found",
+        "type": "effect_status_result"
+      },
+      "name": "not a boolean",
+      "reads": {
+        "refused_field": "running"
+      }
+    },
+    {
+      "header": {
+        "items": [
+          {
+            "body_len": 0,
+            "effect": {
+              "incarnation": "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
+              "seq": 7
+            },
+            "ledger_complete": false,
+            "running": "yes",
+            "status": "not_found"
+          }
+        ],
+        "ledger_epoch": "ep-1",
+        "query_id": 42,
+        "type": "effect_status_list_result"
+      },
+      "name": "not a boolean, in a list",
+      "reads": {
+        "refused_field": "running"
+      }
+    },
+    {
+      "header": {
+        "effect": {
+          "incarnation": "1c56cf6c-6d3d-4a9e-9d3a-2f6e9a1d4b42",
+          "seq": 7
+        },
+        "ledger_complete": true,
+        "ledger_epoch": "ep-1",
+        "running": true,
+        "status": "busy",
+        "type": "effect_status_result"
+      },
+      "name": "no answer now",
+      "reads": {
+        "refused_field": "running"
+      }
+    }
+  ]
+}

@@ -3721,7 +3721,46 @@ pub fn effect_status_result_header(
         matches!(status, EffectStatusKind::Recorded) || !body_omitted,
         "body_omitted only applies to recorded statuses"
     );
+    let object = effect_status_result_object(
+        incarnation,
+        seq,
+        ledger_epoch,
+        status,
+        k,
+        body_omitted,
+        ledger_complete,
+    );
+    serde_json::to_vec(&serde_json::Value::Object(object))
+        .expect("effect_status_result header serialization cannot fail")
+}
 
+/// Build the `effect_status_result` header for a change that still runs: no
+/// outcome is known yet, and a later question can bring it.
+pub fn effect_status_running_header(incarnation: &str, seq: u64, ledger_epoch: &str) -> Vec<u8> {
+    assert!(!ledger_epoch.is_empty(), "ledger_epoch must not be empty");
+    let mut object = effect_status_result_object(
+        incarnation,
+        seq,
+        ledger_epoch,
+        EffectStatusKind::NotFound,
+        None,
+        false,
+        false,
+    );
+    object.insert("running".into(), serde_json::Value::Bool(true));
+    serde_json::to_vec(&serde_json::Value::Object(object))
+        .expect("effect_status_result header serialization cannot fail")
+}
+
+fn effect_status_result_object(
+    incarnation: &str,
+    seq: u64,
+    ledger_epoch: &str,
+    status: EffectStatusKind,
+    k: Option<CallFrameKind>,
+    body_omitted: bool,
+    ledger_complete: bool,
+) -> serde_json::Map<String, serde_json::Value> {
     let mut obj = serde_json::Map::new();
     obj.insert(
         "type".into(),
@@ -3749,8 +3788,7 @@ pub fn effect_status_result_header(
         "ledger_epoch".into(),
         serde_json::Value::String(ledger_epoch.to_string()),
     );
-    serde_json::to_vec(&serde_json::Value::Object(obj))
-        .expect("effect_status_result header serialization cannot fail")
+    obj
 }
 
 /// Build one list result, or a whole-reply busy result if any body exceeds the
@@ -3775,6 +3813,9 @@ pub fn effect_status_list_result_frame(
                     || !item.body_omitted && !item.body_deferred
             );
             assert!(item.status != EffectStatusKind::Confirmed || item.ledger_complete);
+            assert!(
+                !item.running || item.status == EffectStatusKind::NotFound && !item.ledger_complete
+            );
             assert!(item.status == EffectStatusKind::Recorded || bytes.is_empty());
             assert!(!(item.body_omitted || item.body_deferred) || bytes.is_empty());
             let mut item = item.clone();
@@ -3789,6 +3830,9 @@ pub fn effect_status_list_result_frame(
             if let Some(k) = item.k {
                 assert!(k.is_terminal());
                 obj.insert("k".into(), serde_json::json!(k.as_str()));
+            }
+            if item.running {
+                obj.insert("running".into(), serde_json::json!(true));
             }
             if item.body_omitted {
                 obj.insert("body_omitted".into(), serde_json::json!(true));

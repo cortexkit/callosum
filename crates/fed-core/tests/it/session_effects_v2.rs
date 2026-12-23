@@ -19,6 +19,7 @@ fn item(seq: u64, status: EffectStatusKind, complete: bool) -> EffectStatusListI
         },
         status,
         ledger_complete: complete,
+        running: false,
         k: (status == EffectStatusKind::Recorded).then_some(CallFrameKind::Response),
         body_omitted: false,
         body_deferred: false,

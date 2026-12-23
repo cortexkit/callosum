@@ -41,12 +41,19 @@ fn header(frame: &fed_core::session::OutboundFrame) -> Value {
 fn greedy_packing_reuses_remaining_body_space() {
     let bodies = [vec![1; 80], vec![2; 80], vec![3; 10]];
     let mut caps = Vec::new();
-    let frame =
-        pack_effect_status_list(7, "epoch", &effects(3), 100, "test-peer", |effect, cap| {
+    let frame = pack_effect_status_list(
+        7,
+        "epoch",
+        &effects(3),
+        100,
+        "test-peer",
+        |_| false,
+        |effect, cap| {
             caps.push(cap);
             Ok(recorded(bodies[effect.seq as usize - 1].clone(), cap))
-        })
-        .unwrap();
+        },
+    )
+    .unwrap();
     assert_eq!(caps, [100, 20, 20]);
     assert_eq!(frame.body, [vec![1; 80], vec![3; 10]].concat());
     let json = header(&frame);
@@ -74,6 +81,7 @@ fn legal_cap_materialises_only_first_of_thirty_two_large_bodies() {
         &effects(32),
         4096,
         "test-peer",
+        |_| false,
         |effect, cap| {
             caps.push(cap);
             let answer = recorded(vec![effect.seq as u8; 4000], cap);
@@ -110,11 +118,16 @@ fn legal_cap_materialises_only_first_of_thirty_two_large_bodies() {
 #[test]
 fn deferred_reask_fits_singly_but_over_cap_is_omitted_both_ways() {
     let bodies = [vec![1; 3500], vec![2; 3500], vec![3; 4097]];
-    let frame =
-        pack_effect_status_list(0, "epoch", &effects(3), 4096, "test-peer", |effect, cap| {
-            Ok(recorded(bodies[effect.seq as usize - 1].clone(), cap))
-        })
-        .unwrap();
+    let frame = pack_effect_status_list(
+        0,
+        "epoch",
+        &effects(3),
+        4096,
+        "test-peer",
+        |_| false,
+        |effect, cap| Ok(recorded(bodies[effect.seq as usize - 1].clone(), cap)),
+    )
+    .unwrap();
     let json = header(&frame);
     let items = json["items"].as_array().unwrap();
     assert_eq!(frame.body, vec![1; 3500]);
@@ -178,9 +191,15 @@ fn absent_expired_confirmed_and_orphan_items_have_no_body_or_kind() {
         CappedLedgerAnswer::Expired,
         CappedLedgerAnswer::Confirmed,
     ];
-    let frame = pack_effect_status_list(1, "epoch", &effects(4), 4096, "test-peer", |effect, _| {
-        Ok(answers[effect.seq as usize - 1].clone())
-    })
+    let frame = pack_effect_status_list(
+        1,
+        "epoch",
+        &effects(4),
+        4096,
+        "test-peer",
+        |_| false,
+        |effect, _| Ok(answers[effect.seq as usize - 1].clone()),
+    )
     .unwrap();
     assert!(frame.body.is_empty());
     let json = header(&frame);
@@ -204,8 +223,14 @@ fn absent_expired_confirmed_and_orphan_items_have_no_body_or_kind() {
 #[test]
 fn lookup_failure_or_invalid_kind_never_produces_partial_reply() {
     for invalid_kind in [false, true] {
-        let result =
-            pack_effect_status_list(2, "epoch", &effects(2), 4096, "test-peer", |effect, cap| {
+        let result = pack_effect_status_list(
+            2,
+            "epoch",
+            &effects(2),
+            4096,
+            "test-peer",
+            |_| false,
+            |effect, cap| {
                 if effect.seq == 1 {
                     return Ok(recorded(vec![1; 200], cap));
                 }
@@ -217,7 +242,8 @@ fn lookup_failure_or_invalid_kind_never_produces_partial_reply() {
                 } else {
                     Err(StoreError::Backend("lookup failed".into()))
                 }
-            });
+            },
+        );
         assert!(result.is_err());
     }
 }

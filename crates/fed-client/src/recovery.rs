@@ -82,6 +82,7 @@ pub async fn route_status_reply(
             k,
             body_omitted,
             ledger_complete,
+            running: _,
             ledger_epoch,
         } => {
             if let Some(answer) = StatusQueryAnswer::from_wire(

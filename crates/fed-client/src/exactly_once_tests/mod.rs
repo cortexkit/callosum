@@ -539,6 +539,7 @@ impl Wire {
                                 k,
                                 body_omitted,
                                 ledger_complete,
+                                running: _,
                                 ledger_epoch,
                             },
                         body,
