@@ -101,6 +101,13 @@ async fn bad_lines_get_an_error_and_the_app_goes_on() {
             "unknown_member",
         ),
         (
+            json!({"id": 8, "op": "call", "module": "example", "method": "read", "params": {},
+                "order": {"now": false}})
+            .to_string(),
+            json!(8),
+            "bad_request",
+        ),
+        (
             json!({"id": 7, "op": "pair", "code": secret}).to_string(),
             json!(7),
             "not_joined",

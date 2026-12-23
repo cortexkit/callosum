@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use cortexkit_fed_client::ChangeOrder;
 use fed_core::profile::{MAX_DEADLINE_MS, MIN_DEADLINE_MS};
 use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
@@ -28,6 +29,9 @@ pub(crate) enum Op {
     Catalog,
     Call {
         target: Target,
+        /// The order that the request names. Without one, a change goes after
+        /// the earlier ones to the same module.
+        order: Option<ChangeOrder>,
         timeout: Duration,
     },
     Watch(Target),
@@ -214,6 +218,7 @@ fn op(mut members: Map<String, Value>) -> Result<Op, Fault> {
         "catalog" => Op::Catalog,
         "call" => Op::Call {
             target: members.target()?,
+            order: members.order()?,
             timeout: members.timeout()?,
         },
         "watch" => Op::Watch(members.target()?),
@@ -265,6 +270,15 @@ impl Members {
                 _ => return Err(bad_request("`params` must be an object")),
             },
         })
+    }
+
+    fn order(&mut self) -> Result<Option<ChangeOrder>, Fault> {
+        match self.take("order") {
+            None => Ok(None),
+            Some(Value::String(name)) => Ok(Some(ChangeOrder::InTurn(name))),
+            Some(order) if order == json!({"now": true}) => Ok(Some(ChangeOrder::Now)),
+            Some(_) => Err(bad_request("`order` must be a string or {\"now\": true}")),
+        }
     }
 
     fn addresses(&mut self) -> Result<Vec<String>, Fault> {

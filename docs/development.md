@@ -57,7 +57,7 @@ come in another order.
 | `pair` | `code`, the text of the QR code (`ckpair:1/…`), optional `addresses` (a list of `host:port`), extra addresses to try | `{"words":["…","…","…","…"]}` to type on the computer, then `{"granted":true}` once the computer granted | `{"computer":"<fingerprint>"}` |
 | `pair_confirm` | `pair` (the `id` of the pair request), `accepted` (true or false) | none | `{}` |
 | `catalog` | none | none | `{"modules":[…]}`: what the computer offers this device. Each module has `module`, `operations` and `tools`. Each of those has a `name` and a `kind`, `read` or `change`. An operation also has `watch`, true if it's for `watch` and not for `call`. |
-| `call` | `module`, `method`, `params`, optional `timeout_ms` (default 30000) | none | `{"reply": …}`, the module's reply as JSON |
+| `call` | `module`, `method`, `params`, optional `timeout_ms` (default 30000), optional `order` (see below) | none | `{"reply": …}`, the module's reply as JSON |
 | `watch` | `module`, `method`, `params` | `{"notice": …}` for each notice | `{"ended":"<reason>"}` |
 | `unwatch` | `watch`, the `id` of the watch | none | `{}` |
 
@@ -103,6 +103,13 @@ show a new one.
   always an object.
 - A change is sent once and never repeated. Its error also has `ran`: `yes`, `no`
   or `unknown`. An error from before the catalog arrived has `"ran":"no"` as well.
+- `order` says which earlier changes of this program a change waits for: those with
+  the same `order`, a string. Without `order` it is the module's name, so changes to
+  one module go out one after the other, and those to different modules don't wait
+  for each other. `"order":{"now":true}` waits for none, not even if slow changes
+  have taken all places they may take. At most 4 changes are out at once, fewer if
+  the computer allows fewer. The wait counts against `timeout_ms`. `order` changes
+  nothing for a read.
 - A module's own error keeps its `code`, `message` and `detail`.
 - `call` waits for the connection and the first catalog inside its time limit.
   `catalog` and `watch` wait up to 30 seconds.

@@ -71,7 +71,7 @@ async fn start_change(
             body: br#"{"method":"put","params":{}}"#.to_vec(),
         };
         client
-            .call_mutating_with_verdict(&session, "remote", request, ORIGIN_DEADLINE_MS)
+            .call_mutating_with_verdict(&session, "remote", request, in_turn(), ORIGIN_DEADLINE_MS)
             .await
     });
     let header = peer.next_frame().await.header;

@@ -5,7 +5,7 @@ use std::{
     error::Error,
     fmt,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, Weak,
     },
     time::Duration,
@@ -25,7 +25,7 @@ use fed_core::{
 use fed_core::{frame::ConfirmedRange, session::OutboundFrame};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{watch, Mutex as AsyncMutex, OwnedMutexGuard},
+    sync::{watch, Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore},
     task::{JoinError, JoinHandle},
     time::timeout,
 };
@@ -35,10 +35,10 @@ use crate::{
     ledgered_terminal_disposition,
     link_check::Liveness,
     nonsettling_terminal,
-    origin::{OriginWire, RecoveryReplies, SessionWaiters},
+    origin::{ChangeOrder, OriginWire, RecoveryReplies, SessionWaiters},
     recovery::{
-        reconcile_peer, PendingStatusQueries, ReconcileResult, RecoveryContext, RecoveryPermit,
-        RecoverySettlement,
+        reconcile_peer, settle_live_effect, EffectStatusQueryPacer, LiveReconcile,
+        PendingStatusQueries, ReconcileResult, RecoveryContext, RecoveryPermit, RecoverySettlement,
     },
     work::Work,
     ClientStore, LedgeredTerminalDisposition, MutationVerdict, PeerEpoch, SettlementTransition,
@@ -270,14 +270,151 @@ pub struct ClientCoordinator<S> {
     pub(crate) proof: Option<Arc<dyn crate::proof::AppProof>>,
 }
 
-#[derive(Default)]
+/// How many changes to one computer may be out at once, if it allows that many.
+const MAX_CHANGES: u32 = 4;
+/// The permits of [`PeerLane::places`] and of [`PeerLane::ordinary`]. Each
+/// change takes an equal share of them, and an installation takes all. The
+/// number divides by every count up to [`MAX_CHANGES`], so that the shares of a
+/// computer that allows fewer changes come out even.
+const ALL_PERMITS: u32 = 12;
+
+/// How many permits one of `count` changes takes.
+fn share(count: u32) -> u32 {
+    ALL_PERMITS / count.max(1)
+}
+
+/// What orders the changes of this device to one computer.
+///
+/// A change takes its turn, then its share of `ordinary`, then its place, then
+/// `send`. Whoever has a place never asks for another one. Everything that
+/// holds a part of the lane also holds the `Arc` of the lane, because
+/// [`ClientCoordinator::peer_lane`] removes a lane that nobody holds.
 struct PeerLane {
-    mutex: Arc<AsyncMutex<()>>,
+    /// Each change holds a place from before its number is taken until its row
+    /// is settled, or its session is over. An installation takes all places at
+    /// once. The semaphore is fair, so a waiting installation keeps new changes
+    /// out.
+    places: Arc<Semaphore>,
+    /// Bounds the changes that are out in turn, so that they leave one place
+    /// to [`ChangeOrder::Now`].
+    ordinary: Arc<Semaphore>,
+    /// One lock for each name of [`ChangeOrder::InTurn`] that is in use.
+    turns: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+    /// Held by one change from the wait for room in the send queue until its
+    /// frame is queued. The computer refuses a number below one that it has
+    /// seen, so the frames have to go out in the order of their numbers.
+    send: Arc<AsyncMutex<()>>,
+    /// A change let go of its place without a settled row. Only recovery can
+    /// tell what became of it, so no change goes out before the next finished
+    /// installation.
+    needs_recovery: AtomicBool,
     generation: AtomicU64,
+    /// The newest session. It isn't kept alive from here.
+    newest: Mutex<Weak<OriginWire>>,
     replies: Arc<RecoveryReplies>,
     /// The clock of the newest session that asks for the outcomes of earlier
     /// changes. A change that waits for its outcome follows it.
     receiving: watch::Sender<Option<ReceiveClock>>,
+    /// The questions about all changes share the computer's one allowance.
+    pacer: Arc<EffectStatusQueryPacer>,
+}
+
+impl Default for PeerLane {
+    fn default() -> Self {
+        let permits = || Arc::new(Semaphore::new(ALL_PERMITS as usize));
+        Self {
+            places: permits(),
+            ordinary: permits(),
+            turns: Mutex::default(),
+            send: Arc::default(),
+            needs_recovery: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            newest: Mutex::default(),
+            replies: Arc::default(),
+            receiving: watch::Sender::default(),
+            pacer: Arc::default(),
+        }
+    }
+}
+
+impl PeerLane {
+    fn turn(&self, name: String) -> Result<Arc<AsyncMutex<()>>, CoordinatorError> {
+        let mut turns = self
+            .turns
+            .lock()
+            .map_err(|_| CoordinatorError::LaneUnavailable)?;
+        turns.retain(|_, turn| turn.strong_count() > 0);
+        if let Some(turn) = turns.get(&name).and_then(Weak::upgrade) {
+            return Ok(turn);
+        }
+        let turn = Arc::default();
+        turns.insert(name, Arc::downgrade(&turn));
+        Ok(turn)
+    }
+
+    async fn take(
+        permits: &Arc<Semaphore>,
+        count: u32,
+    ) -> Result<OwnedSemaphorePermit, CoordinatorError> {
+        Arc::clone(permits)
+            .acquire_many_owned(count)
+            .await
+            .map_err(|_| CoordinatorError::LaneUnavailable)
+    }
+}
+
+/// All places of a lane, held by an installation and by its store work.
+struct Installation {
+    _places: OwnedSemaphorePermit,
+    _lane: Arc<PeerLane>,
+}
+
+/// A change's place in its peer's lane, with everything the change waited for
+/// except the lock on sending. The task that follows the change holds it, and
+/// so does each store job, because both can outlive the caller.
+struct ChangePlace {
+    session: OriginSession,
+    /// The store may have a row of this change that isn't settled.
+    unsettled: AtomicBool,
+    _turn: Option<OwnedMutexGuard<()>>,
+    _ordinary: Option<OwnedSemaphorePermit>,
+    _place: OwnedSemaphorePermit,
+}
+
+impl ChangePlace {
+    fn settled(&self) {
+        self.unsettled.store(false, Ordering::Release);
+    }
+}
+
+/// A change that goes without a settled row leaves it to recovery. This is
+/// decided here and not where a change ends, so that it also holds for a panic
+/// and for a store that saved the row and still reported an error.
+impl Drop for ChangePlace {
+    fn drop(&mut self) {
+        if !*self.unsettled.get_mut() {
+            return;
+        }
+        // The place itself is freed after this, so the next change sees it.
+        self.session
+            .lane
+            .needs_recovery
+            .store(true, Ordering::Release);
+        // During shutdown the driver still has to write its goodbye. A session
+        // that rotates takes no new change any more, and other calls still wait
+        // for their answers on it. Its successor takes all places and stops the
+        // writer of this session before it asks about the row.
+        if !self.session.work.is_stopped() && !self.session.is_rotating() {
+            self.session.handle.fence();
+        }
+    }
+}
+
+/// The right to send the next change of a peer.
+#[derive(Clone)]
+pub(crate) struct MutationSlot {
+    place: Arc<ChangePlace>,
+    _send: Arc<OwnedMutexGuard<()>>,
 }
 
 /// An authenticated origin session that completed its installation barrier.
@@ -289,6 +426,8 @@ pub struct OriginSession {
     peer: PeerEpoch,
     effects: bool,
     generation: u64,
+    /// How many changes this session's computer lets us have out.
+    max_changes: u32,
     lane: Arc<PeerLane>,
     work: Arc<Work>,
     pub(crate) origin: Arc<OriginWire>,
@@ -316,6 +455,25 @@ impl OriginSession {
     /// after each reconnect.
     pub(crate) fn recovery_clock(&self) -> watch::Receiver<Option<ReceiveClock>> {
         self.lane.receiving.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn a_change_is_sending(&self) -> bool {
+        self.lane.send.try_lock().is_err()
+    }
+
+    /// Check that a change may go out on this session now.
+    pub(crate) fn check_takes_changes(&self) -> Result<(), CoordinatorError> {
+        if self.generation != self.lane.generation.load(Ordering::Acquire) {
+            return Err(CoordinatorError::SessionReplaced);
+        }
+        if self.lane.needs_recovery.load(Ordering::Acquire) {
+            return Err(CoordinatorError::RecoveryRequired);
+        }
+        if !self.accepting_calls() {
+            return Err(CoordinatorError::Recovery(ReconcileResult::SessionClosed));
+        }
+        Ok(())
     }
 }
 
@@ -352,6 +510,11 @@ impl<S: ClientStore> ClientCoordinator<S> {
             .unwrap()
             .get(peer)
             .map_or(0, |peer| peer.by_id.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_lane(&self, peer: &str) -> bool {
+        self.lanes.lock().unwrap().contains_key(peer)
     }
 
     /// Read the machine name bound to the peer's pin at pairing. This does
@@ -419,8 +582,8 @@ impl<S: ClientStore> ClientCoordinator<S> {
     }
 
     /// Reconcile a newly negotiated session before publishing it for calls.
-    /// Its reader must route status results during recovery. Pure traffic on an
-    /// incumbent session does not acquire the peer's mutation lane.
+    /// Its reader must route status results during recovery. The previous
+    /// session ends when recovery begins, also if the installation fails later.
     pub(crate) async fn install_session(
         &self,
         peer: String,
@@ -459,7 +622,11 @@ impl<S: ClientStore> ClientCoordinator<S> {
             .catalog_history
             .lease(&peer, &negotiated.peer_incarnation)?;
         let lane = self.peer_lane(&peer)?;
-        let guard = self.peer_guard(&lane).await?;
+        let places = tokio::select! {
+            biased;
+            () = self.work.stopping() => return Err(CoordinatorError::Stopped),
+            places = PeerLane::take(&lane.places, ALL_PERMITS) => places?,
+        };
         lane.receiving
             .send_replace(Some(handle.receive_clock().clone()));
         let generation = lane
@@ -468,7 +635,14 @@ impl<S: ClientStore> ClientCoordinator<S> {
             .checked_add(1)
             .ok_or(CoordinatorError::LaneUnavailable)?;
         let supported = negotiated.peer_supports_effects();
-        let permit = RecoveryPermit::with_guard(guard, Arc::clone(&self.work));
+        let permit = RecoveryPermit::with_hold(
+            Arc::new(Installation {
+                _places: places,
+                _lane: Arc::clone(&lane),
+            }),
+            Arc::clone(&self.work),
+            Arc::clone(&lane.pacer),
+        );
         let stability =
             feature_stability(&self.work, Arc::clone(&self.store), peer.clone(), supported).await;
         if matches!(stability, Err(CoordinatorError::FeatureDowngrade)) {
@@ -486,6 +660,17 @@ impl<S: ClientStore> ClientCoordinator<S> {
             return Err(CoordinatorError::FeatureDowngrade);
         }
         stability?;
+        // The answers of the computer hold only if nothing of the previous
+        // session can reach it any more. No change is out now, so this comes
+        // before the first question.
+        let previous = lane
+            .newest
+            .lock()
+            .map_err(|_| CoordinatorError::LaneUnavailable)?
+            .upgrade();
+        if let Some(previous) = previous {
+            previous.fence();
+        }
         let peer = PeerEpoch {
             fingerprint: peer,
             incarnation: negotiated.peer_incarnation.clone(),
@@ -530,16 +715,22 @@ impl<S: ClientStore> ClientCoordinator<S> {
         if handle.is_closed() {
             return Err(CoordinatorError::Recovery(ReconcileResult::SessionClosed));
         }
-        let origin = OriginWire::new(
+        let origin = Arc::new(OriginWire::new(
             negotiated.clone(),
+            handle.clone(),
             catalog_lease,
             Arc::clone(&lane.replies),
             pending,
-        );
+        ));
         let watches = WatchSession::with_work(handle.clone(), negotiated, Arc::clone(&self.work));
-        // The recovery permit still holds the lane. A failed attempt must not
-        // publish a generation or fence the incumbent's mutation admission.
+        // The permit still holds all places, so no change sees only a part of
+        // this. A failed attempt must not get here.
+        *lane
+            .newest
+            .lock()
+            .map_err(|_| CoordinatorError::LaneUnavailable)? = Arc::downgrade(&origin);
         lane.generation.store(generation, Ordering::Release);
+        lane.needs_recovery.store(false, Ordering::Release);
         Ok(OriginSession {
             handle,
             leaf_peer: None,
@@ -547,16 +738,18 @@ impl<S: ClientStore> ClientCoordinator<S> {
             peer,
             effects: supported,
             generation,
+            max_changes: u32::try_from(negotiated.peer_max_in_flight)
+                .map_or(MAX_CHANGES, |allowed| allowed.min(MAX_CHANGES)),
             lane,
             work: Arc::clone(&self.work),
-            origin: Arc::new(origin),
+            origin,
             watches,
             terminal: Arc::default(),
         })
     }
 
-    /// Acquire the peer's mutation lane and record one intent before any write.
-    /// An unresolved older intent requires recovery, never replay.
+    /// Take a slot and record one intent before any write. The slot is free
+    /// for the next change when this returns.
     #[cfg(test)]
     pub(crate) async fn begin_mutation(
         &self,
@@ -564,31 +757,58 @@ impl<S: ClientStore> ClientCoordinator<S> {
         module: String,
         name: String,
     ) -> Result<OriginMutation<S>, CoordinatorError> {
-        let guard = self.mutation_slot(session).await?;
-        OriginMutation::record(&self.store, &self.work, session, guard, module, name).await
+        let order = ChangeOrder::InTurn(String::new());
+        let slot = self.mutation_slot(session, order).await?;
+        OriginMutation::record(&self.store, &self.work, session, &slot, module, name).await
     }
 
+    /// Wait until a change with this order may be sent on `session`.
     pub(crate) async fn mutation_slot(
         &self,
         session: &OriginSession,
-    ) -> Result<Arc<OwnedMutexGuard<()>>, CoordinatorError> {
+        order: ChangeOrder,
+    ) -> Result<MutationSlot, CoordinatorError> {
         if !session.effects {
             return Err(CoordinatorError::EffectsUnsupported);
         }
         self.check_session_owner(session)?;
-        let guard = Arc::new(self.peer_guard(&session.lane).await?);
-        if session.generation != session.lane.generation.load(Ordering::Acquire) {
-            return Err(CoordinatorError::SessionReplaced);
-        }
-        if session.handle.is_closed() {
-            return Err(CoordinatorError::Recovery(ReconcileResult::SessionClosed));
-        }
-        Ok(guard)
+        let lane = &session.lane;
+        let slot = async {
+            let (turn, ordinary) = match order {
+                ChangeOrder::InTurn(name) => {
+                    let turn = lane.turn(name)?.lock_owned().await;
+                    let count = share(session.max_changes.saturating_sub(1));
+                    (
+                        Some(turn),
+                        Some(PeerLane::take(&lane.ordinary, count).await?),
+                    )
+                }
+                ChangeOrder::Now => (None, None),
+            };
+            let place = PeerLane::take(&lane.places, share(session.max_changes)).await?;
+            let send = Arc::clone(&lane.send).lock_owned().await;
+            Ok::<_, CoordinatorError>(MutationSlot {
+                place: Arc::new(ChangePlace {
+                    session: session.clone(),
+                    unsettled: AtomicBool::new(false),
+                    _turn: turn,
+                    _ordinary: ordinary,
+                    _place: place,
+                }),
+                _send: Arc::new(send),
+            })
+        };
+        let slot = tokio::select! {
+            biased;
+            () = self.work.stopping() => return Err(CoordinatorError::Stopped),
+            slot = slot => slot?,
+        };
+        session.check_takes_changes()?;
+        Ok(slot)
     }
 
     /// Queue an origin frame that carries no mutation, independently of the
-    /// mutation lane. An incumbent can carry pure calls while its successor is
-    /// asking about old writes, until the incumbent's transport is closed.
+    /// mutation lane.
     #[cfg(test)]
     pub(crate) async fn send_pure(
         &self,
@@ -650,25 +870,15 @@ impl<S: ClientStore> ClientCoordinator<S> {
             if let Some(lane) = lanes.get(peer) {
                 Arc::clone(lane)
             } else {
-                // Detached store work can still own the mutex after its session
-                // future drops, so keep that lane until both references are idle.
-                lanes.retain(|_, lane| {
-                    Arc::strong_count(lane) > 1 || Arc::strong_count(&lane.mutex) > 1
-                });
+                // Store work can outlive its session. It holds the lane, too, so
+                // a peer never has two of them.
+                lanes.retain(|_, lane| Arc::strong_count(lane) > 1);
                 let lane = Arc::new(PeerLane::default());
                 lanes.insert(peer.to_owned(), Arc::clone(&lane));
                 lane
             }
         };
         Ok(lane)
-    }
-
-    async fn peer_guard(&self, lane: &PeerLane) -> Result<OwnedMutexGuard<()>, CoordinatorError> {
-        tokio::select! {
-            biased;
-            () = self.work.stopping() => Err(CoordinatorError::Stopped),
-            guard = Arc::clone(&lane.mutex).lock_owned() => Ok(guard),
-        }
     }
 }
 
@@ -688,13 +898,13 @@ enum MutationPhase {
     Queued,
 }
 
-/// One durably logged mutation and its exclusive slot in the peer's lane.
-/// Dropping an unsettled mutation leaves the row for recovery; a new mutation
-/// cannot overtake it even on a different session.
+/// One durably logged mutation and its place in the peer's lane. Dropping an
+/// unsettled mutation leaves the row for recovery, which every later mutation
+/// then waits for.
 pub(crate) struct OriginMutation<S> {
     store: Arc<S>,
     work: Arc<Work>,
-    guard: Arc<OwnedMutexGuard<()>>,
+    place: Arc<ChangePlace>,
     effect: EffectRef,
     peer: PeerEpoch,
     handle: SessionHandle,
@@ -706,32 +916,32 @@ impl<S: ClientStore> OriginMutation<S> {
         store: &Arc<S>,
         work: &Arc<Work>,
         session: &OriginSession,
-        guard: Arc<OwnedMutexGuard<()>>,
+        slot: &MutationSlot,
         module: String,
         name: String,
     ) -> Result<Self, CoordinatorError> {
         let peer = session.peer.clone();
-        let held = Arc::clone(&guard);
+        let held = slot.clone();
         let intent_store = Arc::clone(store);
         let intent_peer = peer.clone();
         let effect = work
             .blocking(move || {
-                let _held = held;
-                if intent_store.has_unsettled(&intent_peer.fingerprint)? {
-                    return Err(CoordinatorError::RecoveryRequired);
-                }
+                // Keep the whole slot until the row is saved.
+                let held = held;
                 let effect = EffectRef {
                     incarnation: intent_store.local_identity()?.incarnation,
                     seq: intent_store.next_sequence()?,
                 };
+                // The store may report an error, or panic, after the commit.
+                held.place.unsettled.store(true, Ordering::Release);
                 intent_store.record_intent(&intent_peer, &effect, &module, &name)?;
-                Ok(effect)
+                Ok::<_, StoreError>(effect)
             })
             .await??;
         Ok(Self {
             store: Arc::clone(store),
             work: Arc::clone(work),
-            guard,
+            place: Arc::clone(&slot.place),
             effect,
             peer,
             handle: session.handle.clone(),
@@ -756,12 +966,12 @@ impl<S: ClientStore> OriginMutation<S> {
             return Err(CoordinatorError::InvalidMutationState);
         }
         self.phase = MutationPhase::MayHaveWritten;
-        let guard = Arc::clone(&self.guard);
+        let place = Arc::clone(&self.place);
         let handle = self.handle.clone();
         let write = self
             .work
             .run_origin_task(async move {
-                let _guard = guard;
+                let _place = place;
                 send(handle, frame).await
             })
             .await?;
@@ -835,11 +1045,10 @@ impl<S: ClientStore> OriginMutation<S> {
     /// Settle this mutation on its live session after a terminal that left the
     /// outcome uncertain (see [`crate::settles_on_live_session`]), with the
     /// `effect_status` request and settlement rules reconnect recovery uses
-    /// ([`crate::reconcile_live_effect`]). It runs under this
-    /// mutation's slot in the peer's lane, which is also the peer's recovery
-    /// lock, so no later mutation goes out before this one settles. The
-    /// mutation is handed back when the live session cannot settle it; the
-    /// caller then closes the session so reconnect recovery settles the row.
+    /// ([`settle_live_effect`]). This mutation keeps its place meanwhile, which
+    /// keeps the recovery of another session out. The mutation is handed back
+    /// when the live session cannot settle it; the caller then closes the
+    /// session so reconnect recovery settles the row.
     pub(crate) async fn reconcile_live(
         self,
         pending: &PendingStatusQueries,
@@ -847,12 +1056,15 @@ impl<S: ClientStore> OriginMutation<S> {
         if self.phase != MutationPhase::Queued {
             return Err(Box::new(self));
         }
-        let permit =
-            RecoveryPermit::with_shared_guard(Arc::clone(&self.guard), Arc::clone(&self.work));
-        match crate::recovery::reconcile_live_effect(
-            Arc::clone(&self.store),
-            self.peer.fingerprint.clone(),
-            self.peer.ledger_epoch.clone(),
+        let permit = RecoveryPermit::with_hold(
+            Arc::clone(&self.place) as _,
+            Arc::clone(&self.work),
+            Arc::clone(&self.place.session.lane.pacer),
+        );
+        match settle_live_effect(
+            &self.store,
+            &self.peer.fingerprint,
+            &self.peer.ledger_epoch,
             &self.handle,
             pending,
             Arc::new(()),
@@ -861,8 +1073,12 @@ impl<S: ClientStore> OriginMutation<S> {
         )
         .await
         {
-            crate::recovery::LiveReconcile::Settled(settlement) => Ok(settlement),
-            crate::recovery::LiveReconcile::Fallback(result) => {
+            LiveReconcile::Settled(settlement) => {
+                self.place.settled();
+                publish_watermark(self.store, &self.work, self.peer, self.handle);
+                Ok(settlement)
+            }
+            LiveReconcile::Fallback(result) => {
                 tracing::warn!(target: "fed_client", incarnation = %self.effect.incarnation,
                     seq = self.effect.seq, ?result,
                     "could not settle the mutation on the live session; closing it for reconnect recovery");
@@ -879,50 +1095,57 @@ impl<S: ClientStore> OriginMutation<S> {
         let Self {
             store,
             work,
-            guard,
+            place,
             effect,
             peer,
             handle,
             ..
         } = self;
-        let settlement_guard = Arc::clone(&guard);
-        let (transition, output, watermark) = work
+        let settling = Arc::clone(&store);
+        // The last holder of the place is this job or, if it never runs, this
+        // future. If the row isn't settled by then, the place ends the session.
+        let output = work
             .blocking(move || {
-                let _guard = settlement_guard;
-                let (transition, output) = settle(&store, &effect)?;
-                let watermark = if transition == SettlementTransition::Conflict {
-                    None
-                } else {
-                    crate::read_epoch_watermark(store.as_ref(), &peer.fingerprint, &peer.ledger_epoch)
-                        .inspect_err(|error| tracing::warn!(target: "fed_client", %error, "cannot read the settled watermark"))
-                        .ok()
-                        .flatten()
-                };
-                Ok::<_, StoreError>((transition, output, watermark))
-            })
-            .await
-            .and_then(|result| result.map_err(CoordinatorError::from))
-            .inspect_err(|_| {
-                if !work.is_stopped() {
-                    handle.fence();
+                let (transition, output) = settle(&settling, &effect)?;
+                if transition == SettlementTransition::Conflict {
+                    return Err(CoordinatorError::SettlementConflict);
                 }
-            })?;
-        if transition == SettlementTransition::Conflict {
-            if !work.is_stopped() {
-                handle.fence();
-            }
-            return Err(CoordinatorError::SettlementConflict);
-        }
-        if let Some(watermark) = watermark {
-            // Keep publication ordered with recovery and later settlements,
-            // without making the caller wait for the command queue.
-            let _ = work.spawn(async move {
-                let _guard = guard;
-                let _ = timeout(QUEUE_TIMEOUT, handle.set_watermark(watermark)).await;
-            });
-        }
+                place.settled();
+                Ok(output)
+            })
+            .await??;
+        publish_watermark(store, &work, peer, handle);
         Ok(output)
     }
+}
+
+/// Tell the computer how far this device's changes are settled, so that it can
+/// forget them. This holds no part of the lane and nobody waits for it. If two
+/// settlements overtake each other here, the driver keeps the higher prefix.
+fn publish_watermark<S: ClientStore>(
+    store: Arc<S>,
+    work: &Arc<Work>,
+    peer: PeerEpoch,
+    handle: SessionHandle,
+) {
+    let reading = Arc::clone(work);
+    let _ = work.spawn(async move {
+        let watermark = reading
+            .blocking(move || {
+                crate::read_epoch_watermark(store.as_ref(), &peer.fingerprint, &peer.ledger_epoch)
+            })
+            .await
+            .and_then(|read| read.map_err(CoordinatorError::from));
+        match watermark {
+            Ok(Some(watermark)) => {
+                let _ = timeout(QUEUE_TIMEOUT, handle.set_watermark(watermark)).await;
+            }
+            Ok(None) | Err(CoordinatorError::Stopped) => {}
+            Err(error) => {
+                tracing::warn!(target: "fed_client", %error, "cannot read the settled watermark");
+            }
+        }
+    });
 }
 
 #[cfg(test)]

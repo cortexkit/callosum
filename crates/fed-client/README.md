@@ -90,8 +90,17 @@ the change certainly didn't run and may be sent again, or whether nobody knows.
 
 A change that isn't answered by its deadline returns `OutcomeUnknown`. The
 connection stays, and reads and watches go on. The library asks the computer
-what became of the change and sends the next one only when it knows. If the
-computer doesn't answer that either, the library connects again and asks then.
+what became of the change. Changes that have to wait for this one are sent only
+when that is known. If the computer doesn't answer that either, the library
+connects again and asks then.
+
+## Several changes at once
+
+Up to 4 changes to one computer are out at the same time. Each call says with
+`ChangeOrder` which earlier changes it waits for: `InTurn(name)` waits for those
+with the same name, and `Now` for none. Use the module's name if your app needs
+no order across modules, and `Now` for "Stop" and the like. The same name for
+every change sends them one after the other.
 
 ## Testing your own store
 

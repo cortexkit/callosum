@@ -17,7 +17,7 @@ use fed_core::{
     frame::{CallFrameKind, CallSurface, EffectRef, FedFrame, FedHeader},
     session::{
         call_cancel_header, call_header, AnswerDeadline, NegotiatedSession, OutboundFrame,
-        SessionHandle, SessionSendError, FEATURE_PRESENCE_REVIEW_V1,
+        SessionHandle, SessionSendError, SessionSendPermit, FEATURE_PRESENCE_REVIEW_V1,
     },
     strict_json,
 };
@@ -154,6 +154,27 @@ pub enum OriginRequest {
         /// The raw payload, possibly empty.
         payload: Vec<u8>,
     },
+}
+
+/// When a change goes out, compared with the other changes of this device to
+/// the same computer.
+///
+/// Up to 4 changes to a computer are out at once, fewer if the computer allows
+/// fewer. A change is out until its outcome is known and saved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChangeOrder {
+    /// After the outcome of every earlier change with the same name is saved.
+    /// Changes with different names don't wait for each other.
+    ///
+    /// The name is this app's own and is never sent. The name of the module is
+    /// a good choice if the app needs no order across modules. With one name
+    /// for every change, for example `InTurn(String::new())`, they go out one at
+    /// a time.
+    InTurn(String),
+    /// In no order. The changes in turn leave one place free for these, if the
+    /// computer allows more than one change at once. Use it for "Stop" and the
+    /// like, which must not wait behind a slow change.
+    Now,
 }
 
 /// A local refusal or interruption, distinct from a terminal returned by the peer.
@@ -449,6 +470,7 @@ struct PublishedSnapshot {
 
 pub(crate) struct OriginWire {
     negotiated: NegotiatedSession,
+    handle: SessionHandle,
     state: Mutex<SessionState>,
     catalog_changed: Notify,
     live: Arc<ReplyMap<LiveReply>>,
@@ -460,19 +482,16 @@ pub(crate) struct OriginWire {
 }
 
 impl OriginWire {
-    #[cfg(test)]
-    pub(crate) fn has_recovery_waiter(&self) -> bool {
-        !self.recovered.lock().unwrap().is_empty()
-    }
-
     pub(crate) fn new(
         negotiated: NegotiatedSession,
+        handle: SessionHandle,
         catalog_lease: CatalogLease,
         recovered: Arc<RecoveryReplies>,
         pending: PendingStatusQueries,
     ) -> Self {
         Self {
             negotiated,
+            handle,
             state: Mutex::new(SessionState {
                 catalog_lease: Some(catalog_lease),
                 ..SessionState::default()
@@ -483,6 +502,11 @@ impl OriginWire {
             recovered,
             pending,
         }
+    }
+
+    /// End this session before it writes anything more.
+    pub(crate) fn fence(&self) {
+        self.handle.fence();
     }
 }
 
@@ -565,7 +589,7 @@ impl OriginSession {
                 .is_ok_and(|state| !state.closed && !state.rotating)
     }
 
-    fn is_rotating(&self) -> bool {
+    pub(crate) fn is_rotating(&self) -> bool {
         self.origin.state.lock().is_ok_and(|state| state.rotating)
     }
 
@@ -1080,10 +1104,15 @@ impl<S: ClientStore> ClientCoordinator<S> {
         .await
         .map_err(|_| OriginCallError::Deadline)??;
         let header = request.header(&session.origin, module, &effect, false, deadline_ms);
-        let (_registration, reply) = Self::enqueue_call(
-            &self.work, session, module, &effect, request, header, deadline, None,
-        )
-        .await?;
+        let (_registration, reply) = self
+            .work
+            .run_ordered(async {
+                let room = reserve_room(&self.work, &session.handle, deadline).await?;
+                Self::enqueue_call(
+                    &self.work, session, module, &effect, request, header, room, deadline, None,
+                )
+            })
+            .await??;
         let mut cancel = CancelPureOnDrop {
             runtime: Handle::current(),
             work: Arc::clone(&self.work),
@@ -1115,6 +1144,10 @@ impl<S: ClientStore> ClientCoordinator<S> {
     /// The terminal is returned only after its durable settlement.
     /// Use [`Self::call_mutating_with_verdict`] to also get the dispatch verdict.
     ///
+    /// `order` says which earlier changes this one waits for. The wait counts
+    /// against `deadline_ms`, and a change that runs out of time in it was never
+    /// sent.
+    ///
     /// `deadline_ms` is the time without an arriving answer, as in
     /// [`Self::call_unary`]; after a reconnect, the frames of the new session
     /// count.
@@ -1123,18 +1156,19 @@ impl<S: ClientStore> ClientCoordinator<S> {
     /// [`OriginCallError::OutcomeUnknown`]. The library then goes on by itself,
     /// also if you drop this future: it waits up to 2 more seconds for the
     /// computer's answer and then asks for the outcome. The session stays, with
-    /// its other calls and watches. The next change to this computer is sent
-    /// only when this one is settled, and its own deadline runs meanwhile. If
-    /// the computer doesn't answer the question either, the session closes, and
-    /// the next connection settles the change.
+    /// its other calls and watches. A change that has to wait for this one is
+    /// sent only when this one is settled, and its own deadline runs meanwhile.
+    /// If the computer doesn't answer the question either, the session closes,
+    /// and the next connection settles the change.
     pub async fn call_mutating(
         &self,
         session: &OriginSession,
         module: &str,
         input: OriginRequest,
+        order: ChangeOrder,
         deadline_ms: u64,
     ) -> Result<Terminal, OriginCallError> {
-        self.call_mutating_with_verdict(session, module, input, deadline_ms)
+        self.call_mutating_with_verdict(session, module, input, order, deadline_ms)
             .await
             .map(|(terminal, _)| terminal)
     }
@@ -1145,28 +1179,22 @@ impl<S: ClientStore> ClientCoordinator<S> {
     /// recovery returns [`OriginCallError::NotSent`] only if it proves the call
     /// did not run, and [`OriginCallError::OutcomeUnknown`] otherwise.
     /// [`MutationVerdict::DidNotRun`] permits retrying the same change;
-    /// [`MutationVerdict::Unknown`] never does. `deadline_ms` has the same
-    /// meaning as in [`Self::call_mutating`].
+    /// [`MutationVerdict::Unknown`] never does. `order` and `deadline_ms` have
+    /// the same meaning as in [`Self::call_mutating`].
     pub async fn call_mutating_with_verdict(
         &self,
         session: &OriginSession,
         module: &str,
         input: OriginRequest,
+        order: ChangeOrder,
         deadline_ms: u64,
     ) -> Result<(Terminal, MutationVerdict), OriginCallError> {
         let (request, deadline) = self.prepare_call(session, module, input, deadline_ms, true)?;
         let answer_by = AnswerDeadline::new(deadline, session.handle.receive_clock());
-        let guard = timeout_at(deadline, self.mutation_slot(session))
+        let slot = timeout_at(deadline, self.mutation_slot(session, order))
             .await
             .map_err(|_| OriginCallError::Deadline)?
-            .map_err(|error| match error {
-                CoordinatorError::Recovery(crate::ReconcileResult::SessionClosed) => {
-                    OriginCallError::SessionClosed
-                }
-                error => error.into(),
-            })?;
-        // The snapshot may have changed while another mutation held the lane.
-        self.validate_call(session, &request, module, true)?;
+            .map_err(refused_slot)?;
         let caller_cancelled = CancellationToken::new();
         let _notify_on_drop = caller_cancelled.clone().drop_guard();
         let (store, work) = (Arc::clone(&self.store), Arc::clone(&self.work));
@@ -1175,16 +1203,26 @@ impl<S: ClientStore> ClientCoordinator<S> {
         let handoff = Arc::new(Mutex::new(MutationHandoff::default()));
         let task_handoff = Arc::clone(&handoff);
         let (report, reported) = oneshot::channel();
-        // Recording can commit even after the caller drops its future. Keep
-        // the lane and settle locally if cancellation beats queue handoff.
+        // Recording can commit even after the caller drops its future. The task
+        // owns the slot, and it settles locally if the frame isn't queued.
         let task = self.work.spawn(async move {
             let session = installed;
             let queued = async {
+                // Room comes first, so that no number and no row are used up for
+                // a change that then can't be queued.
+                let room = tokio::select! {
+                    biased;
+                    () = caller_cancelled.cancelled() => return Err(OriginCallError::NotSent),
+                    room = reserve_room(&work, &session.handle, deadline) => room?,
+                };
+                // The session or its catalog may have changed during the waits.
+                session.check_takes_changes().map_err(refused_slot)?;
+                Self::validate_call(&session, &request, &module, true)?;
                 let mut mutation = OriginMutation::record(
                     &store,
                     &work,
                     &session,
-                    guard,
+                    &slot,
                     module.clone(),
                     request.name.clone().unwrap_or_default(),
                 )
@@ -1199,10 +1237,20 @@ impl<S: ClientStore> ClientCoordinator<S> {
                         }
                     };
                 let header = request.header(&session.origin, &module, &effect, true, deadline_ms);
-                let live = tokio::select! {
-                    biased;
-                    () = caller_cancelled.cancelled() => Err(OriginCallError::NotSent),
-                    result = Self::enqueue_call(&work, &session, &module, &effect, request, header, deadline, Some(&task_handoff)) => result,
+                let live = if caller_cancelled.is_cancelled() {
+                    Err(OriginCallError::NotSent)
+                } else {
+                    Self::enqueue_call(
+                        &work,
+                        &session,
+                        &module,
+                        &effect,
+                        request,
+                        header,
+                        room,
+                        deadline,
+                        Some(&task_handoff),
+                    )
                 };
                 let live = match live {
                     Ok(result) => result,
@@ -1224,6 +1272,8 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 })
             }
             .await;
+            // The frame is queued, or never will be: the next change may send.
+            drop(slot);
             match queued {
                 Err(error) => {
                     let _ = report.send(Err(error));
@@ -1323,12 +1373,11 @@ impl<S: ClientStore> ClientCoordinator<S> {
             }
         }
         let request = Request::prepare(input, wire.negotiated.peer_max_body_bytes)?;
-        self.validate_call(session, &request, module, mutating)?;
+        Self::validate_call(session, &request, module, mutating)?;
         Ok((request, deadline))
     }
 
     fn validate_call(
-        &self,
         session: &OriginSession,
         request: &Request,
         module: &str,
@@ -1346,69 +1395,85 @@ impl<S: ClientStore> ClientCoordinator<S> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn enqueue_call(
-        work: &Arc<Work>,
+    fn enqueue_call(
+        work: &Work,
         session: &OriginSession,
         module: &str,
         effect: &EffectRef,
         request: Request,
         header_json: Vec<u8>,
+        room: SessionSendPermit<'_>,
         deadline: Instant,
         handoff: Option<&Mutex<MutationHandoff>>,
     ) -> Result<RegisteredReply<LiveReply>, OriginCallError> {
-        work.run_ordered(async {
-            let queue_deadline = (Instant::now() + QUEUE_TIMEOUT).min(deadline);
-            let slot = tokio::select! {
-                biased;
-                () = work.stopping() => return Err(CoordinatorError::Stopped.into()),
-                reserved = timeout_at(queue_deadline, session.handle.reserve_send()) => {
-                    reserved.map_err(|_| if queue_deadline == deadline {
-                        OriginCallError::Deadline
-                    } else {
-                        CoordinatorError::WriteTimedOut.into()
-                    })?.map_err(|_| OriginCallError::SessionClosed)?
-                }
-            };
-            let wire = &session.origin;
-            // Publication and enqueue share the state lock so a request that
-            // waited for queue space is validated against the latest catalog.
-            let state = wire
-                .state
-                .lock()
-                .map_err(|_| OriginCallError::StateUnavailable)?;
-            if work.is_stopped() {
-                return Err(CoordinatorError::Stopped.into());
-            }
-            // Expiry and queue handoff share this short lock. The caller must
-            // never be told it expired unwritten while the worker queues bytes.
-            let mut handoff = handoff
-                .map(|state| state.lock().map_err(|_| OriginCallError::StateUnavailable))
-                .transpose()?;
-            if Instant::now() >= deadline
-                || matches!(handoff.as_deref(), Some(MutationHandoff::Expired))
-            {
-                return Err(OriginCallError::Deadline);
-            }
-            if state.rotating {
-                return Err(OriginCallError::SessionClosed);
-            }
-            request.validate(wire, &state, module, handoff.is_some())?;
-            let mut waiter = ReplyRegistration::register(&wire.live, effect)?;
-            waiter.0.changed = Some(Arc::clone(&wire.live_changed));
-            slot.send(OutboundFrame {
-                header_json,
-                body: request.body,
-            })
-            .map_err(|error| match error {
-                SessionSendError::Closed => OriginCallError::SessionClosed,
-                error => CoordinatorError::Send(error).into(),
-            })?;
-            if let Some(handoff) = handoff.as_deref_mut() {
-                *handoff = MutationHandoff::Queued(effect.clone());
-            }
-            Ok(waiter)
+        let wire = &session.origin;
+        // Publication and enqueue share the state lock so a request that
+        // waited for queue space is validated against the latest catalog.
+        let state = wire
+            .state
+            .lock()
+            .map_err(|_| OriginCallError::StateUnavailable)?;
+        if work.is_stopped() {
+            return Err(CoordinatorError::Stopped.into());
+        }
+        // Expiry and queue handoff share this short lock. The caller must
+        // never be told it expired unwritten while the worker queues bytes.
+        let mut handoff = handoff
+            .map(|state| state.lock().map_err(|_| OriginCallError::StateUnavailable))
+            .transpose()?;
+        if Instant::now() >= deadline
+            || matches!(handoff.as_deref(), Some(MutationHandoff::Expired))
+        {
+            return Err(OriginCallError::Deadline);
+        }
+        if state.rotating {
+            return Err(OriginCallError::SessionClosed);
+        }
+        request.validate(wire, &state, module, handoff.is_some())?;
+        let mut waiter = ReplyRegistration::register(&wire.live, effect)?;
+        waiter.0.changed = Some(Arc::clone(&wire.live_changed));
+        room.send(OutboundFrame {
+            header_json,
+            body: request.body,
         })
-        .await?
+        .map_err(|error| match error {
+            SessionSendError::Closed => OriginCallError::SessionClosed,
+            error => CoordinatorError::Send(error).into(),
+        })?;
+        if let Some(handoff) = handoff.as_deref_mut() {
+            *handoff = MutationHandoff::Queued(effect.clone());
+        }
+        Ok(waiter)
+    }
+}
+
+/// Wait for room in the session's send queue.
+async fn reserve_room<'a>(
+    work: &Work,
+    handle: &'a SessionHandle,
+    deadline: Instant,
+) -> Result<SessionSendPermit<'a>, OriginCallError> {
+    let queue_deadline = (Instant::now() + QUEUE_TIMEOUT).min(deadline);
+    tokio::select! {
+        biased;
+        () = work.stopping() => Err(CoordinatorError::Stopped.into()),
+        reserved = timeout_at(queue_deadline, handle.reserve_send()) => reserved
+            .map_err(|_| if queue_deadline == deadline {
+                OriginCallError::Deadline
+            } else {
+                CoordinatorError::WriteTimedOut.into()
+            })?
+            .map_err(|_| OriginCallError::SessionClosed),
+    }
+}
+
+/// The caller's error for a change that didn't get a slot and was never sent.
+fn refused_slot(error: CoordinatorError) -> OriginCallError {
+    match error {
+        CoordinatorError::Recovery(crate::ReconcileResult::SessionClosed) => {
+            OriginCallError::SessionClosed
+        }
+        error => error.into(),
     }
 }
 
@@ -1506,9 +1571,9 @@ impl Caller {
 }
 
 impl<S: ClientStore> QueuedMutation<S> {
-    /// Settle the change, and hold its slot in the peer's lane until then, so
-    /// that no later change is sent before. Only if this session can't settle
-    /// it, the session ends and the recovery of the next one does.
+    /// Settle the change, and hold its place in the peer's lane until then.
+    /// Only if this session can't settle it, the session ends and the recovery
+    /// of the next one does.
     async fn finish(self, report: oneshot::Sender<ChangeResult>) {
         let Self {
             session,
@@ -1614,12 +1679,12 @@ impl<S: ClientStore> QueuedMutation<S> {
         if work.is_stopped() {
             return caller.unknown(&CoordinatorError::Stopped);
         }
-        // Revoke this exact transport before releasing the lane. A session that
-        // rotates takes no more changes, and its successor settles the row.
+        // Revoke this exact transport before letting go of the place. A session
+        // that rotates takes no more changes, and its successor settles the row.
         if caller.waits() || !session.is_rotating() {
             session.close();
         }
-        // Recovery needs this same lane to read and settle the durable row.
+        // Recovery needs all places of the lane to settle the row.
         drop(mutation);
         if !caller.waits() {
             return;
