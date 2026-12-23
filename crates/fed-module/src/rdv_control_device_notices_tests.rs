@@ -292,7 +292,7 @@ async fn replay_after_record_before_ack_is_reacked_but_logged_once() {
         .filter(|line| line.contains("notice-reconnect"))
         .collect();
     assert_eq!(logs.len(), 1);
-    assert!(logs[0].contains("A new device is waiting for approval: notice-reconnect computer, code 8770-3785-4794. Review it with `ck callosum devices list`."));
+    assert_eq!(logs[0], "a new device is waiting for approval; review it with `ck callosum devices list` name=\"notice-reconnect computer\" detail=\"code 8770-3785-4794\"");
     assert!(!logs[0].contains('\n'));
     drop((runtime, shared));
     fs::remove_dir_all(root).unwrap();
@@ -329,7 +329,11 @@ async fn active_then_cancelled_logs_each_higher_version_and_acks_stale_state() {
     }
     let logs: Vec<_> = test_log_since(mark)
         .into_iter()
-        .filter(|line| line.contains("01ARZ3NDEKTSV4RRFFQ69G5FB1 resolved:"))
+        .filter(|line| {
+            line.starts_with(
+                "the approval of a device was resolved enrollment_id=01ARZ3NDEKTSV4RRFFQ69G5FB1 ",
+            )
+        })
         .collect();
     assert_eq!(logs.len(), 2);
     assert!(logs[0].contains("active"));
@@ -368,10 +372,9 @@ async fn removal_and_merge_logs_use_utc_times_without_implying_an_action() {
         .unwrap();
     }
     let logs = test_log_since(mark);
-    assert!(logs.iter().any(|line| line.contains("A device is scheduled for removal: notice-removalcomputer, code 8770-3785-4794, at 1970-01-03 00:00 UTC. Cancel it with `ck callosum devices removal-cancel` if you didn't ask for this.")));
-    assert!(logs.iter().any(|line| line.contains(
-        "An account merge is waiting: 01ARZ3NDEKTSV4RRFFQ69G5FB5, at 1970-01-03 00:00 UTC."
-    )));
+    assert!(logs.iter().any(|line| line == "a device is scheduled for removal; cancel it with `ck callosum devices removal-cancel` if you didn't ask for this name=notice-removalcomputer detail=\"code 8770-3785-4794\" time=\"1970-01-03 00:00 UTC\""));
+    assert!(logs.iter().any(|line| line
+        == "an account merge is waiting merge_id=01ARZ3NDEKTSV4RRFFQ69G5FB5 time=\"1970-01-03 00:00 UTC\""));
     drop((runtime, shared));
     fs::remove_dir_all(root).unwrap();
 }

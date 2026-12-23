@@ -47,25 +47,11 @@ impl<S: tracing::Subscriber> Layer<S> for CaptureLayer {
     }
 
     fn on_event(&self, event: &tracing::Event<'_>, _: layer::Context<'_, S>) {
-        let mut message = MessageVisitor(String::new());
-        event.record(&mut message);
         RECORDS.lock().unwrap().push(TestLog {
             level: *event.metadata().level(),
             target: event.metadata().target().to_owned(),
-            message: message.0,
+            message: fed_module::rdv_control::test_log::rendered_line(event),
         });
-    }
-}
-
-/// Collects the `message` field, which is where `tracing`'s macros put the
-/// formatted text.
-struct MessageVisitor(String);
-
-impl tracing::field::Visit for MessageVisitor {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "message" {
-            self.0 = format!("{value:?}");
-        }
     }
 }
 

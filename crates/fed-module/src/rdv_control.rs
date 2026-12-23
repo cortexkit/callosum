@@ -123,9 +123,11 @@ pub(crate) use test_log::{install_test_logger, test_records_since};
 /// the DEBUG lines under test are all emitted with explicit short targets.
 #[cfg(any(test, feature = "fault-hooks"))]
 pub mod test_log {
+    use std::fmt::Write;
     use std::sync::{Arc, LazyLock, Mutex};
 
-    /// One captured `tracing` event: its target, severity and rendered message.
+    /// One captured `tracing` event: its target, severity and line. The line is
+    /// written as in the log file, see [`rendered_line`].
     #[derive(Clone, Debug)]
     pub struct TestLogRecord {
         pub target: String,
@@ -161,25 +163,79 @@ pub mod test_log {
             event: &tracing::Event<'_>,
             _context: tracing_subscriber::layer::Context<'_, S>,
         ) {
-            let mut message = MessageVisitor(String::new());
-            event.record(&mut message);
+            let message = rendered_line(event);
             self.0.lock().unwrap().push(TestLogRecord {
                 target: event.metadata().target().to_owned(),
                 level: *event.metadata().level(),
-                message: message.0,
+                message,
             });
         }
     }
 
-    /// Collects the `message` field, which is where `tracing`'s macros put
-    /// the formatted text.
-    struct MessageVisitor(String);
+    /// An event as the log file shows it: the sentence, then each field as
+    /// ` name=value`, with quotes around a value that has a space or a quote.
+    ///
+    /// Panics on a value that a public problem report would drop because it is
+    /// not the single lowercase word that the field's name promises. Such a value
+    /// is free text, which belongs in `error` or `detail`.
+    pub fn rendered_line(event: &tracing::Event<'_>) -> String {
+        let mut line = LineVisitor::default();
+        event.record(&mut line);
+        // Lines of the client crate and of dependencies are not in the report.
+        let ours = event
+            .metadata()
+            .module_path()
+            .is_some_and(|path| path.starts_with("fed_") || path.starts_with("ck_callosum"));
+        if let Some(value) = line.free_text.filter(|_| ours) {
+            panic!(
+                "the log line \"{}\" has free text in a public field: {value}",
+                line.message
+            );
+        }
+        line.message + &line.fields
+    }
 
-    impl tracing::field::Visit for MessageVisitor {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            if field.name() == "message" {
-                self.0 = format!("{value:?}");
+    #[derive(Default)]
+    struct LineVisitor {
+        message: String,
+        fields: String,
+        free_text: Option<String>,
+    }
+
+    impl LineVisitor {
+        fn push(&mut self, name: &str, value: &str) {
+            if name == "message" {
+                self.message = value.to_owned();
+                return;
             }
+            if cortexkit_doctor::field_kind(name) == Some(cortexkit_doctor::EvidenceKind::Code)
+                && !is_code(value)
+            {
+                self.free_text = Some(format!("{name}={value:?}"));
+            }
+            if value.is_empty() || value.contains([' ', '"', '\n', '\r', ']']) {
+                write!(self.fields, " {name}={value:?}").unwrap();
+            } else {
+                write!(self.fields, " {name}={value}").unwrap();
+            }
+        }
+    }
+
+    /// The form a problem report requires of a one-word value.
+    fn is_code(value: &str) -> bool {
+        (1..=64).contains(&value.len())
+            && value
+                .bytes()
+                .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.' | b'-'))
+    }
+
+    impl tracing::field::Visit for LineVisitor {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.push(field.name(), value);
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.push(field.name(), &format!("{value:?}"));
         }
     }
 
@@ -203,17 +259,68 @@ pub mod test_log {
         TEST_LOG.lock().unwrap()[mark..].to_vec()
     }
 
+    /// A second subscriber, to keep alive while a test captures the log of its
+    /// own thread.
+    ///
+    /// While the process has only one subscriber, tracing asks just the thread
+    /// that reaches a log call first whether its line is wanted, and keeps that
+    /// answer for every thread. A test without a subscriber that reaches the call
+    /// first would switch the line off for the test that captures it. With a
+    /// second one alive, tracing asks all subscribers.
+    pub fn second_subscriber() -> tracing::Dispatch {
+        tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
+    }
+
+    /// The log lines of one test's own thread, up to a level. Lines of tasks that
+    /// run on other threads need [`install_test_logger`].
     #[cfg(test)]
-    pub(crate) fn scoped_test_logger() -> (
-        tracing::subscriber::DefaultGuard,
-        Arc<Mutex<Vec<TestLogRecord>>>,
-    ) {
-        use tracing_subscriber::layer::SubscriberExt;
-        let records = Arc::default();
-        let layer = TestLogLayer(Arc::clone(&records));
-        let guard =
-            tracing::subscriber::set_default(tracing_subscriber::Registry::default().with(layer));
-        (guard, records)
+    pub(crate) struct CapturedLog {
+        records: Arc<Mutex<Vec<TestLogRecord>>>,
+        dispatch: tracing::Dispatch,
+        _second: tracing::Dispatch,
+    }
+
+    #[cfg(test)]
+    impl CapturedLog {
+        pub(crate) fn up_to(level: tracing::Level) -> Self {
+            use tracing_subscriber::layer::SubscriberExt;
+            let records = Arc::default();
+            let subscriber = tracing_subscriber::Registry::default()
+                .with(TestLogLayer(Arc::clone(&records)))
+                .with(tracing_subscriber::filter::LevelFilter::from_level(level));
+            Self {
+                records,
+                dispatch: tracing::Dispatch::new(subscriber),
+                _second: second_subscriber(),
+            }
+        }
+
+        /// Captures what `work` logs.
+        pub(crate) fn during<T>(&self, work: impl FnOnce() -> T) -> T {
+            tracing::dispatcher::with_default(&self.dispatch, work)
+        }
+
+        /// Captures what this thread logs until the guard is dropped.
+        pub(crate) fn start(&self) -> tracing::subscriber::DefaultGuard {
+            tracing::dispatcher::set_default(&self.dispatch)
+        }
+
+        /// The subscriber for a future that is captured with `with_subscriber`.
+        pub(crate) fn dispatch(&self) -> tracing::Dispatch {
+            self.dispatch.clone()
+        }
+
+        pub(crate) fn records(&self) -> Vec<TestLogRecord> {
+            self.records.lock().unwrap().clone()
+        }
+
+        /// One `LEVEL target: sentence name=value` line per event.
+        pub(crate) fn text(&self) -> String {
+            self.records()
+                .iter()
+                .map(|record| format!("{} {}: {}\n", record.level, record.target, record.message))
+                .collect()
+        }
     }
 
     #[cfg(test)]
@@ -437,9 +544,18 @@ impl ControlHooks for CallosumControl<'_> {
                         })?
                         .map_err(|_| ControlError::RegistryDeltaNotDurable)?;
                 } else {
-                    self.runtime.apply_registry_row_bound(&row, server_seq, binding.map(str::to_owned), matches!(change, RegistryChange::Updated))
-                        .await.map_err(|error| {
-                            tracing::warn!(target: "rdv-control", "could not persist authoritative rendezvous delta for {}: {error}", row.x25519_pubkey_hex);
+                    self.runtime
+                        .apply_registry_row_bound(
+                            &row,
+                            server_seq,
+                            binding.map(str::to_owned),
+                            matches!(change, RegistryChange::Updated),
+                        )
+                        .await
+                        .map_err(|error| {
+                            tracing::warn!(target: "rdv-control", peer_id = %row_fingerprint(&row),
+                                %error,
+                                "could not save a change from the account's device list");
                             ControlError::RegistryDeltaNotDurable
                         })?;
                 }
@@ -650,6 +766,15 @@ async fn read_join_ack_outbox(shared: &Arc<Shared>) -> Result<Vec<String>, Contr
     Ok(rows.into_iter().map(|row| row.join_event_id).collect())
 }
 
+fn log_abandoned_capabilities_update() {
+    tracing::debug!(target: "rdv-control", "rendezvous capabilities update abandoned at shutdown");
+}
+
+fn row_fingerprint(row: &RegistryRow) -> String {
+    PublicKey::from_hex(&row.x25519_pubkey_hex)
+        .map_or_else(|_| "invalid key".to_owned(), |key| key.fingerprint())
+}
+
 async fn commit_reconnect_resync(
     runtime: &RendezvousRuntime,
     generation: u64,
@@ -658,7 +783,8 @@ async fn commit_reconnect_resync(
         .mark_org_resync_required(generation)
         .await
         .map_err(|error| {
-            tracing::error!(target: "rdv-control", "could not persist org roster resync mark: {error}");
+            tracing::error!(target: "rdv-control", %error,
+                "could not record that the rows of the organization must be read again");
             ControlError::RosterResyncNotDurable
         })
 }
@@ -720,7 +846,8 @@ async fn pairing_window_open(shared: &Shared, peer: PublicKey) -> bool {
     {
         Ok(Ok(open)) => open,
         error => {
-            tracing::warn!(target: "rdv-control", "pairing-window lookup failed for peer {}: {error:?}", peer.fingerprint());
+            tracing::warn!(target: "rdv-control", peer_id = %peer.fingerprint(), error = ?error,
+                "could not look up the pairing window of a device");
             false
         }
     }
@@ -777,7 +904,8 @@ fn announce_capabilities(
     let url = match device_update_url(control_url, "/v1/device/capabilities") {
         Ok(url) => url,
         Err(error) => {
-            tracing::warn!(target: "rdv-control", "could not build capabilities update URL: {error}");
+            tracing::warn!(target: "rdv-control", %error,
+                "could not build the address for the capabilities update to the rendezvous");
             return None;
         }
     };
@@ -793,7 +921,8 @@ fn announce_capabilities(
         let client = match device_update_client() {
             Ok(client) => client,
             Err(error) => {
-                tracing::warn!(target: "rdv-control", "could not build capabilities update client: {error}");
+                tracing::warn!(target: "rdv-control", %error,
+                    "could not build the client for the capabilities update to the rendezvous");
                 return;
             }
         };
@@ -804,7 +933,7 @@ fn announce_capabilities(
             .send();
         let response = tokio::select! {
             () = shutdown.cancelled() => {
-                tracing::debug!(target: "rdv-control", "rendezvous capabilities update abandoned at shutdown");
+                log_abandoned_capabilities_update();
                 return;
             }
             response = tokio::time::timeout(CAPABILITIES_UPDATE_TIMEOUT, request) => response,
@@ -812,7 +941,8 @@ fn announce_capabilities(
         let response = match response {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => {
-                tracing::warn!(target: "rdv-control", "rendezvous capabilities update failed: {error}");
+                tracing::warn!(target: "rdv-control", %error,
+                    "the capabilities update to the rendezvous failed");
                 return;
             }
             Err(_) => {
@@ -823,16 +953,13 @@ fn announce_capabilities(
         let status = response.status();
         if status == reqwest::StatusCode::NOT_FOUND {
             tracing::info!(target: "rdv-control",
-                "rendezvous does not support capability updates yet (404); will retry on the next control connection"
-            );
+                "the rendezvous does not support capability updates yet; will retry on the next control connection");
         } else if !status.is_success() {
-            tracing::warn!(target: "rdv-control",
-                "rendezvous refused capabilities update with HTTP {status}; will retry on the next control connection"
-            );
+            tracing::warn!(target: "rdv-control", status_code = status.as_u16(),
+                "the rendezvous refused the capabilities update; will retry on the next control connection");
         } else {
-            tracing::info!(target: "rdv-control",
-                "rendezvous accepted capabilities update: {capabilities:?}"
-            );
+            tracing::info!(target: "rdv-control", capabilities = ?capabilities,
+                "the rendezvous accepted the capabilities update");
         }
     }))
 }

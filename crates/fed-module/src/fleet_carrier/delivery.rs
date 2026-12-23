@@ -206,7 +206,7 @@ impl FleetCarrier {
                     _ = requested.changed() => continue,
                     _ = guards.changed() => continue,
                     () = lease.cancelled.cancelled() => continue,
-                    result = run => if let Err(error) = result { tracing::debug!(target: "runtime", %error, "fleet records watch lost its cut"); },
+                    result = run => if let Err(error) = result { log_records_watch_end(&error); },
                 }
             }
             tokio::select! { _ = requested.changed() => {}, _ = guards.changed() => {}, () = tokio::time::sleep(REOPEN) => {} }
@@ -244,7 +244,7 @@ impl FleetCarrier {
                     biased;
                     _ = requested.changed() => continue,
                     () = lease.cancelled.cancelled() => continue,
-                    result = run => if let Err(error) = result { tracing::debug!(target: "runtime", %error, "fleet results watch interrupted"); },
+                    result = run => if let Err(error) = result { log_results_watch_end(&error); },
                 }
             }
             tokio::select! { _ = requested.changed() => {}, () = tokio::time::sleep(REOPEN) => {} }
@@ -676,6 +676,14 @@ impl Drop for HubKeys<'_> {
             .unwrap_or_else(|p| p.into_inner())
             .take();
     }
+}
+
+fn log_records_watch_end(error: &str) {
+    tracing::debug!(target: "runtime", %error, "fleet records watch lost its cut");
+}
+
+fn log_results_watch_end(error: &str) {
+    tracing::debug!(target: "runtime", %error, "fleet results watch interrupted");
 }
 
 fn is_permission(key: &str) -> bool {

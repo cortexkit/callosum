@@ -187,7 +187,8 @@ fn a_refusal_ends_when_the_local_network_is_no_longer_in_use() {
 
 #[test]
 fn it_logs_one_info_line_when_it_starts_and_one_when_it_clears() {
-    let (_guard, records) = test_log::scoped_test_logger();
+    let log = test_log::CapturedLog::up_to(tracing::Level::DEBUG);
+    let _guard = log.start();
     let mut rig = Rig::new(Refused);
     for second in [0, 30, 60, 90, 120] {
         rig.at(second, Refused);
@@ -195,7 +196,7 @@ fn it_logs_one_info_line_when_it_starts_and_one_when_it_clears() {
     for second in [150, 180] {
         rig.at(second, Worked);
     }
-    let records = records.lock().unwrap();
+    let records = log.records();
     assert_eq!(records.len(), 2, "{records:?}");
     assert!(records
         .iter()
@@ -203,7 +204,7 @@ fn it_logs_one_info_line_when_it_starts_and_one_when_it_clears() {
     assert!(records[0]
         .message
         .starts_with("macOS refuses ck-callosum the local network"));
-    assert!(records[1].message.ends_with("a send worked"));
+    assert!(records[1].message.ends_with("detail=\"a send worked\""));
 }
 
 #[test]

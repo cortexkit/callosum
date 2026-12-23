@@ -5,7 +5,8 @@
 // to drop silently.
 
 use super::*;
-use std::sync::{atomic::Ordering, Mutex as StdMutex};
+use crate::rdv_control::test_log::CapturedLog;
+use std::sync::atomic::Ordering;
 
 /// Long enough that a settlement waiting for the write lock is plainly
 /// waiting, and far below the store's 5 s busy timeout, after which the
@@ -33,40 +34,6 @@ async fn wait_for_settle_unit(probe: &TestRecoveryProbe) {
     })
     .await
     .expect("recovery must start its settlement unit");
-}
-
-#[derive(Clone)]
-struct LogBuffer(Arc<StdMutex<Vec<u8>>>);
-
-impl std::io::Write for LogBuffer {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl LogBuffer {
-    fn new() -> Self {
-        Self(Arc::new(StdMutex::new(Vec::new())))
-    }
-
-    fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync {
-        let writer = self.clone();
-        tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::DEBUG)
-            .with_writer(move || writer.clone())
-            .finish()
-    }
-
-    fn text(&self) -> String {
-        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-    }
 }
 
 /// The harness runs on a current-thread runtime: one async worker carries
@@ -185,8 +152,8 @@ fn undeliverable_owned_row_is_logged_with_its_effect_and_reason() {
         incarnation: "origin-incarnation".to_string(),
         seq: 7,
     };
-    let logs = LogBuffer::new();
-    tracing::subscriber::with_default(logs.subscriber(), || {
+    let logs = CapturedLog::up_to(tracing::Level::DEBUG);
+    logs.during(|| {
         assert!(matches!(
             owned_row_action(&effect, Some(recorded_row(Some("unknown"), Some(b"x")))),
             OwnedRowAction::Stop
@@ -227,9 +194,9 @@ async fn unpublished_watermark_is_logged() {
     let _ = (&mut harness.driver_task).await;
     let permit = RecoveryPermit::acquire(Arc::clone(&harness.recovery_lock)).await;
 
-    let logs = LogBuffer::new();
+    let logs = CapturedLog::up_to(tracing::Level::DEBUG);
     {
-        let _default = tracing::subscriber::set_default(logs.subscriber());
+        let _default = logs.start();
         advance_watermark(
             &harness.store,
             &harness.peer_fp,

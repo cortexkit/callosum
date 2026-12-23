@@ -427,7 +427,7 @@ pub(super) fn result_state(state: FleetRecordState) -> Result<State, String> {
         other => {
             static REPORTED: std::sync::Once = std::sync::Once::new();
             REPORTED.call_once(|| {
-                tracing::warn!(target: "runtime", state = ?other,
+                tracing::warn!(target: "runtime", detail = ?other,
                     "daemon returned an unrecognized fleet settings result state");
             });
             Err("unrecognized fleet settings result state".into())

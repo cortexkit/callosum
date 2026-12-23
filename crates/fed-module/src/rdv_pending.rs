@@ -54,7 +54,10 @@ pub(crate) fn check_waiting(
             .unwrap_or_else(|p| p.into_inner())
             .insert(key)
         {
-            tracing::warn!(target: "rdv-enrollment", "ignoring pending enrollment {}: its X25519/Ed25519 keys do not match this computer (configured X25519 {})", pending.enrollment.enrollment_id, own_x25519.to_hex());
+            tracing::warn!(target: "rdv-enrollment",
+                enrollment_id = %pending.enrollment.enrollment_id,
+                device_id = %own_x25519.fingerprint(),
+                "ignoring a pending enrollment whose X25519/Ed25519 keys do not match this computer");
         }
     }
     Ok(matches_keys)

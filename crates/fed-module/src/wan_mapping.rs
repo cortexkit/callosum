@@ -435,7 +435,8 @@ where
             .map_err(|error| format!("rendezvous HTTP handshake failed: {error}"))?;
         tokio::spawn(async move {
             if let Err(error) = connection.await {
-                tracing::debug!(target: "wan-mapping", "rendezvous HTTP connection ended: {error}");
+                tracing::debug!(target: "wan-mapping", %error,
+                    "the HTTP connection to the rendezvous ended with an error");
             }
         });
 
@@ -929,9 +930,8 @@ async fn assigned_port<R: IgdRouterOps + ?Sized>(
     let entries = match router.list_tcp_entries().await {
         Ok(entries) => entries,
         Err(error) => {
-            tracing::debug!(target: "wan-mapping",
-                "could not list mappings to confirm port {requested_external_port}; keeping it: {error}"
-            );
+            tracing::debug!(target: "wan-mapping", address = requested_external_port, %error,
+                "could not list the router's mappings to confirm a port; keeping it");
             return Ok(requested_external_port);
         }
     };
@@ -1033,9 +1033,8 @@ async fn reclaim_own_entry<R: IgdRouterOps + ?Sized>(
         )
         .await;
     if let Err(error) = &added {
-        tracing::info!(target: "wan-mapping",
-            "the router refused a 24-hour lease for port {external_port} ({error}); asking for one hour"
-        );
+        tracing::info!(target: "wan-mapping", address = external_port, %error,
+            "the router refused a 24-hour lease for a port; asking for one hour");
         added = router
             .add_port(external_port, internal_addr, lease_seconds(lease))
             .await;
@@ -1096,9 +1095,8 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
             .add_port(requested_external_port, internal_addr, lease_seconds(lease))
             .await;
         if added.is_ok() {
-            tracing::info!(target: "wan-mapping",
-                "the router accepts only permanent mappings; mapped port {requested_external_port} without a lease"
-            );
+            tracing::info!(target: "wan-mapping", address = requested_external_port,
+                "the router accepts only permanent mappings; mapped a port without a lease");
         }
     }
     let refusal = match added {
@@ -1140,9 +1138,9 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
                     assigned,
                     long_lease,
                 } => {
-                    tracing::info!(target: "wan-mapping",
-                        "kept port {requested_external_port} after the router refused a same-port mapping ({refusal}); deleted and re-added our own entry"
-                    );
+                    tracing::info!(target: "wan-mapping", address = requested_external_port,
+                        error = %refusal,
+                        "kept the port after the router refused to map the same port again; deleted and re-added our own entry");
                     return Ok(MapOutcome::Mapped {
                         external_port: assigned?,
                         long_lease,
@@ -1169,9 +1167,8 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
         // Port 0 is not a mapping; a router that answers it has mapped nothing
         // usable, and publishing it would only fail the probe.
         Ok(0) => {
-            tracing::info!(target: "wan-mapping",
-                "lost the mapping: {not_kept}; router-assigned fallback returned port 0"
-            );
+            tracing::info!(target: "wan-mapping", error = %not_kept,
+                "lost the router mapping; asked for any port, and the router answered port 0");
             Err(format!(
                 "{not_kept}; router-assigned fallback returned port 0"
             ))
@@ -1180,13 +1177,13 @@ async fn map_tcp_keeping_port<R: IgdRouterOps + ?Sized>(
             // Confirm the router's answer against its own list, as for the
             // requested port, so a misreported port is never published.
             let verified = assigned_port(router, internal_addr, assigned, observed_entries).await?;
-            tracing::info!(target: "wan-mapping", "moved to port {verified}: {not_kept}");
+            tracing::info!(target: "wan-mapping", address = verified, error = %not_kept,
+                "moved the router mapping to another port");
             Ok(MapOutcome::mapped(verified))
         }
         Err(assigned_error) => {
-            tracing::info!(target: "wan-mapping",
-                "lost the mapping: {not_kept}; router-assigned fallback failed: {assigned_error}"
-            );
+            tracing::info!(target: "wan-mapping", error = %not_kept, detail = %assigned_error,
+                "lost the router mapping; the router also refused to assign any other port");
             Err(format!(
                 "{not_kept}; router-assigned fallback failed: {assigned_error}"
             ))
@@ -1211,9 +1208,8 @@ async fn release_own_entry<R: IgdRouterOps + ?Sized>(
         Ok(Some(entry)) => entry,
         Ok(None) => return true,
         Err(error) => {
-            tracing::debug!(target: "wan-mapping",
-                "could not read the entry at old port {old_external_port}: {error}"
-            );
+            tracing::debug!(target: "wan-mapping", address = old_external_port, %error,
+                "could not read the router's entry at the old port");
             return false;
         }
     };
@@ -1221,9 +1217,8 @@ async fn release_own_entry<R: IgdRouterOps + ?Sized>(
         return true;
     }
     if let Err(error) = router.remove_port(old_external_port).await {
-        tracing::debug!(target: "wan-mapping",
-            "could not delete our entry at old port {old_external_port}: {error}"
-        );
+        tracing::debug!(target: "wan-mapping", address = old_external_port, %error,
+            "could not delete our router entry at the old port");
         return false;
     }
     true
@@ -1245,7 +1240,8 @@ async fn remove_stale_own_entries<R: IgdRouterOps + ?Sized>(
         None => match router.list_tcp_entries().await {
             Ok(entries) => entries,
             Err(error) => {
-                tracing::debug!(target: "wan-mapping", "could not list mappings for cleanup: {error}");
+                tracing::debug!(target: "wan-mapping", %error,
+                    "could not list the router's mappings for the cleanup");
                 return;
             }
         },
@@ -1255,12 +1251,12 @@ async fn remove_stale_own_entries<R: IgdRouterOps + ?Sized>(
             continue;
         }
         match router.remove_port(entry.external_port).await {
-            Ok(()) => tracing::debug!(target: "wan-mapping",
-                "deleted our stale mapping at port {}", entry.external_port
-            ),
-            Err(error) => tracing::debug!(target: "wan-mapping",
-                "could not delete our stale mapping at port {}: {error}", entry.external_port
-            ),
+            Ok(()) => tracing::debug!(target: "wan-mapping", address = entry.external_port,
+                "deleted our stale router mapping"),
+            Err(error) => {
+                tracing::debug!(target: "wan-mapping", address = entry.external_port, %error,
+                "could not delete our stale router mapping")
+            }
         }
     }
 }
@@ -1588,11 +1584,9 @@ where
         // time since the last echo is at least the sleep.
         self.last_echo_at = None;
         if let Some(held) = self.held.as_mut() {
-            tracing::info!(target: "wan-mapping",
-                "the machine slept for about {} s; renewing the WAN mapping on port {} now",
-                gap.as_secs(),
-                held.external_port
-            );
+            tracing::info!(target: "wan-mapping", slept_ms = gap.as_millis(),
+                address = held.external_port,
+                "this computer slept; renewing the router mapping now");
             held.renew_at = now;
             held.verify_at = now;
             held.renew_by = held.renew_by.checked_sub(gap).unwrap_or(now);
@@ -1784,10 +1778,8 @@ where
             return;
         };
         held.waiting = true;
-        tracing::info!(target: "wan-mapping",
-            "renewing the router mapping on port {} would cut a device connected from outside; waiting until it disconnects, or until shortly before the lease ends",
-            held.external_port
-        );
+        tracing::info!(target: "wan-mapping", address = held.external_port,
+            "renewing the router mapping would cut a device connected from outside; waiting until it disconnects, or until shortly before the lease ends");
     }
 
     /// Whether the current gateway, on this interface and subnet, is the router
@@ -1868,7 +1860,8 @@ where
         match self.client.external_ip().await {
             Ok(ip) => Some(ip),
             Err(error) => {
-                tracing::debug!(target: "wan-mapping", "could not read IGD external address: {error}");
+                tracing::debug!(target: "wan-mapping", %error,
+                    "could not read the router's public address");
                 None
             }
         }
@@ -1909,7 +1902,8 @@ where
         match owns {
             Ok(_) => self.note_refusing_router_wan_ip(),
             Err(error) => {
-                tracing::debug!(target: "wan-mapping", "could not check IGD mapping: {error}")
+                tracing::debug!(target: "wan-mapping", %error,
+                    "could not check the router mapping")
             }
         }
         if held.gateway_wan_ip.is_some()
@@ -1938,11 +1932,11 @@ where
                 let delay = self.send_refused_retry_delay;
                 self.send_refused_retry_delay = (delay * 2).min(MAPPING_RETRY_AFTER);
                 if self.discovery_send_refused {
-                    tracing::debug!(target: "wan-mapping",
-                        "UPnP-IGD discovery: the OS still refused the multicast send ({error}); retrying in {} s", delay.as_secs());
+                    tracing::debug!(target: "wan-mapping", %error, retry_ms = delay.as_millis(),
+                        "the system still refused to send the search for a router; will retry");
                 } else {
-                    tracing::info!(target: "wan-mapping",
-                        "UPnP-IGD discovery: the OS refused the multicast send ({error}); on macOS, allow Local Network for ck-callosum in System Settings → Privacy & Security → Local Network. Retrying in {} s", delay.as_secs());
+                    tracing::info!(target: "wan-mapping", %error, retry_ms = delay.as_millis(),
+                        "the system refused to send the search for a router; will retry. On macOS, allow Local Network for ck-callosum in System Settings → Privacy & Security → Local Network");
                 }
                 self.discovery_send_refused = true;
                 delay
@@ -1954,13 +1948,12 @@ where
             // Networks without UPnP only log their first unanswered discovery.
             if matches!(error, DiscoveryError::Other(_)) {
                 if self.discovery_failing {
-                    tracing::debug!(target: "wan-mapping",
-                        "UPnP-IGD discovery still unavailable: {error}; retrying no sooner than 30 minutes"
-                    );
+                    tracing::debug!(target: "wan-mapping", %error,
+                        "the search for a router that can map ports still fails; retrying no sooner than 30 minutes");
                 } else {
-                    tracing::info!(target: "wan-mapping",
-                        "UPnP-IGD discovery unavailable after {IGD_DISCOVERY_ATTEMPTS} attempts: {error}; retrying no sooner than 30 minutes"
-                    );
+                    tracing::info!(target: "wan-mapping", attempt_count = IGD_DISCOVERY_ATTEMPTS,
+                        %error,
+                        "the search for a router that can map ports failed; retrying no sooner than 30 minutes");
                 }
             }
             self.discovery_failing = true;
@@ -2004,9 +1997,11 @@ where
             Ok(ip) => SocketAddr::new(ip, self.listen_port),
             Err(reason) => {
                 if self.gateway_route_failing {
-                    tracing::debug!(target: "wan-mapping", "refusing WAN mapping: {reason}");
+                    tracing::debug!(target: "wan-mapping", error = %reason,
+                        "refusing to map a port on the router");
                 } else {
-                    tracing::info!(target: "wan-mapping", "refusing WAN mapping: {reason}");
+                    tracing::info!(target: "wan-mapping", error = %reason,
+                        "refusing to map a port on the router");
                 }
                 self.gateway_route_failing = true;
                 self.retry_at = now + ECHO_MIN_INTERVAL;
@@ -2137,9 +2132,9 @@ where
                 Err(error) if attempt < IGD_DISCOVERY_ATTEMPTS => {
                     self.send_refused_retry_delay = SEND_REFUSED_RETRY_INITIAL;
                     self.discovery_send_refused = false;
-                    tracing::debug!(target: "wan-mapping",
-                        "UPnP-IGD discovery attempt {attempt} of {IGD_DISCOVERY_ATTEMPTS} failed: {error}"
-                    );
+                    tracing::debug!(target: "wan-mapping", attempt,
+                        attempt_count = IGD_DISCOVERY_ATTEMPTS, %error,
+                        "one attempt to find a router that can map ports failed");
                     attempt += 1;
                     tokio::time::sleep(IGD_DISCOVERY_RETRY_DELAY).await;
                 }
@@ -2176,7 +2171,8 @@ where
         match self.memory.verdict(fingerprint).await {
             Ok(row) => row,
             Err(error) => {
-                tracing::debug!(target: "wan-mapping", "WAN reachability verdict lookup failed; probing instead: {error}");
+                tracing::debug!(target: "wan-mapping", %error,
+                    "could not look up the stored reachability from outside; probing instead");
                 None
             }
         }
@@ -2270,14 +2266,15 @@ where
             .as_ref()
             .is_ok_and(ProbeDiagnostic::port_accepted);
         match diagnostic {
-            Ok(diagnostic) => tracing::debug!(target: "wan-mapping",
-                "WAN reachability worker diagnostic: connected={}, preface_written={:?}, reason={:?}",
-                diagnostic.connected,
-                diagnostic.preface_written,
-                diagnostic.reason
-            ),
+            Ok(diagnostic) => {
+                tracing::debug!(target: "wan-mapping", is_connected = diagnostic.connected,
+                is_preface_written = diagnostic.preface_written,
+                detail = diagnostic.reason.as_deref(),
+                "the rendezvous reported how its reachability probe went")
+            }
             Err(error) => {
-                tracing::debug!(target: "wan-mapping", "WAN reachability probe request failed: {error}")
+                tracing::debug!(target: "wan-mapping", %error,
+                    "could not request a reachability probe from outside")
             }
         }
         let knocked = matches!(knock, Ok(Ok(())));
@@ -2360,19 +2357,24 @@ where
         } else {
             WanReachabilityVerdict::UnreachableFromProbeVantage
         };
+        let reachability = if knocked {
+            "reachable"
+        } else {
+            "unreachable_from_probe_vantage"
+        };
         let next_reprobe_unix_ms = if knocked {
             unix_ms.saturating_add(MAPPING_RENEW_AFTER.as_millis() as u64)
         } else {
             expires_unix_ms
         };
         if previous_verdict != Some(verdict) {
-            tracing::info!(target: "wan-mapping", ?verdict, port = external_port,
-                next_reprobe_unix_ms,
-                "WAN reachability verdict changed to {verdict:?} on port {external_port}; next re-probe at {next_reprobe_unix_ms} Unix ms");
+            tracing::info!(target: "wan-mapping", state = reachability, address = external_port,
+                next_probe_at_ms = next_reprobe_unix_ms,
+                "the reachability of this computer from outside changed");
         } else {
-            tracing::debug!(target: "wan-mapping", ?verdict, port = external_port,
-                next_reprobe_unix_ms,
-                "WAN reachability verdict unchanged at {verdict:?} on port {external_port}; next re-probe at {next_reprobe_unix_ms} Unix ms");
+            tracing::debug!(target: "wan-mapping", state = reachability, address = external_port,
+                next_probe_at_ms = next_reprobe_unix_ms,
+                "the reachability of this computer from outside is unchanged");
         }
         self.last_verdict = Some(WanReachabilityReport {
             verdict,
@@ -2387,7 +2389,8 @@ where
             expires_unix_ms,
         };
         if let Err(error) = self.memory.record(&row).await {
-            tracing::debug!(target: "wan-mapping", "could not store WAN reachability verdict: {error}");
+            tracing::debug!(target: "wan-mapping", %error,
+                "could not store the reachability from outside");
         }
 
         if knocked {
@@ -4393,16 +4396,16 @@ mod tests {
                 .filter(|record| {
                     record.level == tracing::Level::INFO
                         && record.target == "wan-mapping"
-                        && record.message.contains("on port 49173;")
+                        && record.message.contains("address=49173 ")
                 })
                 .map(|record| record.message)
                 .collect::<Vec<_>>()
         };
         let lines = messages();
         assert_eq!(lines, vec![
-            "WAN reachability verdict changed to Reachable on port 49173; next re-probe at 1789001800000 Unix ms",
-            "WAN reachability verdict changed to UnreachableFromProbeVantage on port 49173; next re-probe at 1789004200000 Unix ms",
-            "WAN reachability verdict changed to Reachable on port 49173; next re-probe at 1789009600000 Unix ms",
+            "the reachability of this computer from outside changed state=reachable address=49173 next_probe_at_ms=1789001800000",
+            "the reachability of this computer from outside changed state=unreachable_from_probe_vantage address=49173 next_probe_at_ms=1789004200000",
+            "the reachability of this computer from outside changed state=reachable address=49173 next_probe_at_ms=1789009600000",
         ]);
         assert_eq!(
             messages(),

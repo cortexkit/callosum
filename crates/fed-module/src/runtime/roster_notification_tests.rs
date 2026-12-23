@@ -1,5 +1,5 @@
 use super::*;
-use std::io::Write;
+use crate::rdv_control::test_log::CapturedLog;
 
 #[tokio::test]
 async fn pairing_revision_waits_for_admission_publication() {
@@ -98,40 +98,19 @@ async fn security_downgrades_survive_a_full_control_queue() {
     }
 }
 
-#[derive(Clone)]
-struct LogBuffer(Arc<StdMutex<Vec<u8>>>);
-
-impl Write for LogBuffer {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[test]
 fn dropped_wakes_report_full_and_closed_queues() {
-    let output = LogBuffer(Arc::new(StdMutex::new(Vec::new())));
-    let writer = output.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::DEBUG)
-        .with_writer(move || writer.clone())
-        .finish();
-    tracing::subscriber::with_default(subscriber, || {
+    let output = CapturedLog::up_to(tracing::Level::DEBUG);
+    output.during(|| {
         let (tx, rx) = mpsc::channel(1);
         let control = PeerControlHandle { tx };
         control.try_send(PeerControl::CandidatesRefreshed);
-        assert!(output.0.lock().unwrap().is_empty());
+        assert!(output.records().is_empty());
         control.try_send(PeerControl::TombstoneCleared);
         drop(rx);
         control.try_send(PeerControl::TombstoneCleared);
     });
-    let logs = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+    let logs = output.text();
     assert_eq!(
         logs.matches("peer control wake not queued").count(),
         2,
