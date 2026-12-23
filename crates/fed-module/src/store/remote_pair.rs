@@ -43,7 +43,7 @@ pub(crate) struct FirstApps(std::sync::Mutex<HashMap<PublicKey, FirstApp>>);
 
 impl FirstApps {
     /// After a panic the entries may be out of date, and an entry gives access.
-    /// So they are dropped, and every app starts with the hold.
+    /// So they are dropped, and every app starts with the vault hold.
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<PublicKey, FirstApp>> {
         crate::lock_poison::lock_or_refuse(&self.0).unwrap_or_else(|poisoned| {
             let mut apps = poisoned.into_inner();

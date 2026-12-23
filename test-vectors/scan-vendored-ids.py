@@ -785,12 +785,12 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "crates/fed-module/src/hub_tests.rs:hub_conflict_vectors_production_matches_published_samples",
     },
     "test-vectors/hub-v1/README.md": {
-        "sha256": "5cfddf6888f6220aacc7b5c6b41c1140000b68009eba36002aa8309e079eb58a",
+        "sha256": "66748ab0128ca81805032c468c7d56180a0dbeabc5e2a3d49af9af250b6d2d92",
         "source_repo": "callosum (production-generated hub-v1 vectors)",
         "source_path": "test-vectors/hub-v1/README.md",
     },
     "test-vectors/hub-v1/SHA256SUMS": {
-        "sha256": "545233fc3c770f3893e4880f69cf42c65be6e7c7dc4af21d9fda616a87415322",
+        "sha256": "5036db49b54f422e1b451393556b78b81334075cdd99c7513ef1570bda5c965e",
         "source_repo": "callosum (production-generated hub-v1 vectors)",
         "source_path": "test-vectors/hub-v1/SHA256SUMS",
     },
