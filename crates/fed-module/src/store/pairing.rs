@@ -696,7 +696,7 @@ fn open_window_row(
             tx.commit()?;
             return Err(sql_error(QrPairingError::with_guidance(
                 "QR pairing needs the account's signed device list",
-                "enroll and let the daemon sync the device list",
+                "enroll and let Connected Devices read the device list",
             )));
         }
         let (class, group, target) = kind(&tx)?;

@@ -429,7 +429,7 @@ pub fn identity_cli_public_key(path: &Path) -> Result<PublicKey, StoreError> {
         )
         .map_err(|error| StoreError::Backend(format!("read public identity: {error}")))?;
     PublicKey::from_hex(public.as_deref().ok_or_else(|| {
-        StoreError::Backend("identity is not recorded; start the callosum daemon first".into())
+        StoreError::Backend("identity is not recorded; start Connected Devices first".into())
     })?)
     .map_err(|error| StoreError::Backend(format!("stored public identity: {error}")))
 }

@@ -133,7 +133,7 @@ fn request_management(method: &str, params: Value) -> Result<Value, subc_protoco
         .map_err(|error| {
             subc_protocol::ErrorBody::new(
                 "fed_target_unavailable",
-                format!("could not reach the subc daemon: {error}"),
+                format!("could not reach the CortexKit service: {error}"),
             )
         })?;
         computer_pair::DaemonOps {

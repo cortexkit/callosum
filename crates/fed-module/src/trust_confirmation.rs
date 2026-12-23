@@ -59,7 +59,7 @@ fn reason_and_sentence(refusal: &OperatorConfirmError) -> (&'static str, String)
         ),
         E::ConnectionLost => (
             "connection_lost",
-            "The CortexKit daemon on this computer didn't answer.",
+            "The CortexKit service on this computer didn't answer.",
         ),
         // Everything else, including variants the SDK adds later. Why the
         // question couldn't be asked isn't known, so nothing is guessed.
@@ -350,7 +350,7 @@ mod tests {
                 ),
                 E::ConnectionLost => (
                     "connection_lost",
-                    "The CortexKit daemon on this computer didn't answer.",
+                    "The CortexKit service on this computer didn't answer.",
                 ),
                 _ => ("unavailable", NOT_ASKED),
             };

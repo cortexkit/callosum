@@ -147,7 +147,7 @@ fn open_daemon_migrated_store_with(
 ) -> Result<rusqlite::Connection, StoreError> {
     let refusal = |reason: String| {
         StoreError::Backend(format!(
-            "{reason}, so the daemon has never created and migrated it; start the daemon once \
+            "{reason}, so Connected Devices has never created and migrated it; start Connected Devices once \
              so it creates and migrates the store, then re-run the command"
         ))
     };
@@ -197,7 +197,7 @@ pub(super) fn refuse_pre_ceremony_schema(conn: &rusqlite::Connection) -> Result<
     if !table_has_column(conn, "roster", "peer_machine_id")? {
         return Err(StoreError::Backend(
             "this store's roster has no peer_machine_id column, so it predates schema v33 and \
-             the pairing ceremony cannot record a peer's machine id; start the daemon once so \
+             the pairing ceremony cannot record a peer's machine id; start Connected Devices once so \
              it migrates the store, then re-run the pairing"
                 .into(),
         ));
@@ -206,7 +206,7 @@ pub(super) fn refuse_pre_ceremony_schema(conn: &rusqlite::Connection) -> Result<
         return Err(StoreError::Backend(
             "this store has no rdv_pairing_ceremonies table with an expected_machine_id column, \
              so it predates schema v34 and the pairing ceremony has nowhere to pin the code's \
-             coordinates; start the daemon once so it migrates the store, then re-run the \
+             coordinates; start Connected Devices once so it migrates the store, then re-run the \
              pairing"
                 .into(),
         ));
@@ -218,7 +218,7 @@ pub(super) fn refuse_pre_ceremony_schema(conn: &rusqlite::Connection) -> Result<
 fn refuse_pre_device_class_schema(conn: &rusqlite::Connection) -> Result<(), StoreError> {
     if !table_has_column(conn, "roster", "device_class")? {
         return Err(StoreError::Backend(
-            "this store's roster has no device_class column; start the daemon once so it migrates the store, then re-run the command".into(),
+            "this store's roster has no device_class column; start Connected Devices once so it migrates the store, then re-run the command".into(),
         ));
     }
     Ok(())

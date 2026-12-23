@@ -209,7 +209,7 @@ async fn refused_first_settings_delivery_keeps_startup_health_only() {
     handler.on_config_state(ConfigState::Active(view)).await;
     let report = checked_health(&handler).await;
     assert_eq!(report.status, HealthStatus::Failing);
-    assert_eq!(report.summary.as_deref(), Some("Connected Devices settings were refused by the daemon: value_invalid: schema number is not lossless"));
+    assert_eq!(report.summary.as_deref(), Some("Connected Devices settings were refused by the CortexKit service: value_invalid: schema number is not lossless"));
     let metrics = report.metrics.unwrap();
     assert_eq!(metrics["settings_first_delivery"], "failed");
     assert_eq!(metrics["settings_delivery"], "active");
@@ -300,8 +300,9 @@ async fn later_refusal_keeps_the_view_and_relays_oversized_import_details() {
     assert_eq!(report.status, HealthStatus::Degraded);
     let summary = report.summary.unwrap();
     assert!(
-        summary
-            .starts_with("Connected Devices settings were refused by the daemon: value_invalid:"),
+        summary.starts_with(
+            "Connected Devices settings were refused by the CortexKit service: value_invalid:"
+        ),
         "{summary}"
     );
     assert!(summary.contains("2 settings from the old configuration need setting; see Connected Devices health details"), "{summary}");

@@ -361,7 +361,7 @@ fn confirm_registry_target(
 ) -> Result<ConfirmedTarget, CliError> {
     let missing = || {
         cli_error(
-            "not in this computer's copy of the account's device list; let the daemon sync first",
+            "not in this computer's copy of the account's device list; let Connected Devices read the list first",
         )
     };
     let _ = credential;
@@ -588,7 +588,9 @@ pub(crate) fn validate_daemon_removal(
         tests::park_removal_store_lookup(&context.store_path);
         let binding = crate::store::enrollment_cli_account_binding(&context.store_path)
             .map_err(cli_error)?
-            .ok_or_else(|| cli_error("let the daemon sync the account device list first"))?;
+            .ok_or_else(|| {
+                cli_error("let Connected Devices read the account's device list first")
+            })?;
         crate::store::rdv_cli_registry_removal_card(&context.store_path, public, &binding)
             .map_err(cli_error)?
             .ok_or_else(|| cli_error("target is no longer in the account device list"))?

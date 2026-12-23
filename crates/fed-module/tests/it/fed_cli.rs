@@ -384,7 +384,7 @@ fn daemon_trust_commands_refuse_old_store_override() {
         let output = run(args);
         assert!(!output.status.success());
         assert!(String::from_utf8_lossy(&output.stderr)
-            .contains("omit it and run against the local daemon's store"));
+            .contains("omit it and run against this computer's store"));
     }
 }
 
@@ -470,7 +470,7 @@ fn remote_pair_cli_help_and_invalid_args_do_not_need_a_daemon() {
             "{args:?}: {stderr}"
         );
         assert!(
-            !stderr.contains("could not reach the subc daemon"),
+            !stderr.contains("could not reach the CortexKit service"),
             "{args:?}: {stderr}"
         );
     }

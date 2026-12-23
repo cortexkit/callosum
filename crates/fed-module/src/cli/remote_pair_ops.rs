@@ -255,7 +255,7 @@ fn run_command(
         .map_err(|error| {
             CliError::new(
                 EXIT_FAILURE,
-                format!("could not reach the subc daemon: {error}"),
+                format!("could not reach the CortexKit service: {error}"),
             )
         })?;
         let ops = DaemonOps {
@@ -296,7 +296,7 @@ fn output_error(error: io::Error) -> CliError {
 fn unreadable(field: &str) -> CliError {
     CliError::new(
         EXIT_FAILURE,
-        format!("the daemon returned no valid {field}"),
+        format!("Connected Devices returned no valid {field}"),
     )
 }
 
@@ -677,7 +677,7 @@ async fn request_batch_cancel(
     {
         writeln!(
             output,
-            "The daemon did not accept cancellation: {}",
+            "Connected Devices did not accept cancellation: {}",
             ops_error(body)
         )
         .map_err(output_error)?;
@@ -928,7 +928,10 @@ fn finish(
             "Start a new attempt to pair this device.",
         ),
         "cancelled" => ("Pairing cancelled", "The pairing was cancelled."),
-        "failed" => ("Pairing failed", "The daemon did not report a reason."),
+        "failed" => (
+            "Pairing failed",
+            "Connected Devices did not report a reason.",
+        ),
         _ => return Ok(None),
     };
     let message = match event["reason"].as_str() {
@@ -945,9 +948,9 @@ fn finish(
                 "fed_class_not_allowed" => {
                     "The account device did not match this class, or the target's permission group changed. Start a new attempt if the group changed."
                 }
-                "fed_pairing_failed" => "The daemon could not complete pairing.",
+                "fed_pairing_failed" => "Connected Devices could not complete pairing.",
                 "fed_operator_app_only" => "This computer's safety level allows this change only from the Alfonso app.",
-                _ if state == "failed" => "The daemon refused the pairing.",
+                _ if state == "failed" => "Connected Devices refused the pairing.",
                 _ => fallback,
             },
         ),
@@ -994,7 +997,7 @@ async fn follow(
                 if let Err(body) = ops.call_management(REMOTE_PAIRING_CONFIRM_OPERATION, json!({
                     "attempt_id": attempt_id, "decision": decision,
                 })).await {
-                    writeln!(output, "The daemon did not accept the answer: {}", ops_error(body)).map_err(output_error)?;
+                    writeln!(output, "Connected Devices did not accept the answer: {}", ops_error(body)).map_err(output_error)?;
                 }
                 continue;
             }
@@ -1003,7 +1006,7 @@ async fn follow(
             .ok_or_else(|| {
                 CliError::new(
                     EXIT_FAILURE,
-                    "The daemon stopped reporting this pairing before a final result.",
+                    "Connected Devices stopped reporting this pairing before a final result.",
                 )
             })?
             .map_err(ops_error)?;
@@ -1083,7 +1086,7 @@ async fn cancel_and_follow(
             result = &mut cancel, if !cancel_replied => {
                 cancel_replied = true;
                 if let Err(body) = result {
-                    writeln!(output, "The daemon did not accept cancellation: {}", ops_error(body)).map_err(output_error)?;
+                    writeln!(output, "Connected Devices did not accept cancellation: {}", ops_error(body)).map_err(output_error)?;
                 }
             }
             event = events.recv(), if watching && final_event.is_none() => {
@@ -1091,7 +1094,7 @@ async fn cancel_and_follow(
                     Some(Ok(event)) if matches!(state_for(&event, attempt_id), Some("granted" | "declined" | "expired" | "cancelled" | "failed" | "result_unknown")) => final_event = Some(event),
                     Some(Ok(_)) => {}
                     Some(Err(body)) => {
-                        writeln!(output, "The daemon stopped reporting this pairing: {}", ops_error(body)).map_err(output_error)?;
+                        writeln!(output, "Connected Devices stopped reporting this pairing: {}", ops_error(body)).map_err(output_error)?;
                         watching = false;
                     }
                     None => watching = false,

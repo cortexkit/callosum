@@ -228,7 +228,7 @@ pub(super) fn shared_lease_files(
                     .unwrap_or_else(|| path.as_os_str())
                     .to_string_lossy();
                 return Err(trust_error(format!(
-                    "lease '{name}' is held by a daemon; stop it before trust export/import"
+                    "lease '{name}' is held by a running Connected Devices; stop it before trust export/import"
                 )));
             }
             Err(std::fs::TryLockError::Error(error)) => {
@@ -1347,7 +1347,7 @@ pub(super) fn lock_roster_retirement_journal(store_dir: &Path) -> Result<File, S
     // A mistyped path must not create directories here.
     if !store_dir.is_dir() {
         return Err(trust_error(format!(
-            "the fed store directory {} does not exist; start the daemon once to create and migrate the store before pairing",
+            "the fed store directory {} does not exist; start Connected Devices once to create and migrate the store before pairing",
             store_dir.display()
         )));
     }
@@ -1687,7 +1687,7 @@ fn check_trust_document_machine(
         Some(local) if local == recorded => return Ok(()),
         Some(local) => format!("this machine's id is {local}"),
         None => {
-            "this machine has no machine id (the daemon's machine-id file is missing or malformed)"
+            "this machine has no machine id (the CortexKit service's machine-id file is missing or malformed)"
                 .to_string()
         }
     };
@@ -1873,7 +1873,7 @@ pub(super) fn import_trust_document_with_clock(
     let descriptor = trust_store_descriptor(&store_path);
     let store = FedStore::open(&descriptor).map_err(|error| match error {
         StoreError::Lease(_) => trust_error(format!(
-            "lease '{own_lease_filename}' is held by a daemon; stop it before trust import"
+            "lease '{own_lease_filename}' is held by a running Connected Devices; stop it before trust import"
         )),
         other => other,
     })?;

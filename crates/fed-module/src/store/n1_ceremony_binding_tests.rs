@@ -573,7 +573,7 @@ mod tests {
         ] {
             assert!(error.contains("has no peer_machine_id column"), "{error}");
             assert!(
-                error.contains("start the daemon once so it migrates the store"),
+                error.contains("start Connected Devices once so it migrates the store"),
                 "{error}"
             );
         }
@@ -581,7 +581,7 @@ mod tests {
     }
 
     const START_THE_DAEMON: &str =
-        "start the daemon once so it creates and migrates the store, then re-run the command";
+        "start Connected Devices once so it creates and migrates the store, then re-run the command";
 
     /// Every CLI entry point that writes the store, run against `store`, each
     /// returning its error text (or a note that it wrongly succeeded).

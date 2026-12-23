@@ -225,7 +225,7 @@ impl PairOps for LazyDaemonOps {
                 .map_err(|error| {
                     (
                         "fed_target_unavailable".into(),
-                        format!("could not reach the subc daemon: {error}"),
+                        format!("could not reach the CortexKit service: {error}"),
                     )
                 })?;
                 Ok::<_, (String, String)>(DaemonOps {
@@ -379,7 +379,9 @@ async fn removal(
             missing_argument("device name, fingerprint, public-key-hex, this-computer or --removal")
         })?;
         let store = daemon_store_path(store).ok_or_else(|| {
-            CliError::usage("set --store or FED_STORE_PATH and let the daemon sync first")
+            CliError::usage(
+                "set --store or FED_STORE_PATH and let Connected Devices read the list first",
+            )
         })?;
         let own = crate::store::identity_cli_public_key(&store)
             .map_err(|error| CliError::new(EXIT_FAILURE, error.to_string()))?;
@@ -404,7 +406,7 @@ async fn removal(
                 .ok_or_else(|| {
                     CliError::new(
                         EXIT_FAILURE,
-                        "let the daemon sync the account device list first",
+                        "let Connected Devices read the account's device list first",
                     )
                 })?;
             let card = crate::store::rdv_cli_registry_removal_card(&store, public, &binding)

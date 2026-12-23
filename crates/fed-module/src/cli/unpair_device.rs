@@ -94,7 +94,12 @@ async fn unpair_with_ops(
     let device = resolve_paired_device(&devices, wanted)?;
     let fingerprint = device["fingerprint"]
         .as_str()
-        .ok_or_else(|| CliError::new(EXIT_FAILURE, "the daemon returned no valid fingerprint"))?
+        .ok_or_else(|| {
+            CliError::new(
+                EXIT_FAILURE,
+                "Connected Devices returned no valid fingerprint",
+            )
+        })?
         .to_owned();
     let safe_name =
         fed_core::pairing::display_safe(device["name"].as_str().unwrap_or(&fingerprint));

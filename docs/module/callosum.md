@@ -3,8 +3,8 @@
 Connected Devices links your computers, your phones and the Alfonso app. It
 pairs each device with the others you own and connects them over end-to-end
 encrypted links. Your agents, approvals, Credential Vault and notifications then
-work across all of them. You run it on every computer under the CortexKit
-daemon, and you manage it with `ck callosum` commands (`callosum` is its module
+work across all of them. You run it on every computer with
+CortexKit, and you manage it with `ck callosum` commands (`callosum` is its module
 id), the desktop app and the phone app.
 
 ## What it does
@@ -52,8 +52,8 @@ These modules use Connected Devices:
 
 ## How to use it
 
-Most commands talk to the CortexKit daemon, which runs after `ck setup`.
-Commands that read the store need that daemon to have run at least once,
+Most commands talk to the CortexKit service, which runs after `ck setup`.
+Commands that read the store need Connected Devices to have run at least once,
 because only it creates the store.
 
 ### Doctor checks
@@ -244,7 +244,7 @@ To change a permission group, edit it with
 `ck callosum expose add|remove --profile <group> --module <module> --tool <tool>`
 (or `--operation <operation>`), and assign a group to a device with
 `ck callosum peer set-profile --peer <name> --profile <group>`.
-The daemon asks you before either command adds access for a paired device.
+The CortexKit service asks you before either command adds access for a paired device.
 Use `--share` with `ck callosum expose add|remove ... --operation <operation>` to
 edit the group's share-sheet list (`expose show` lists it by group); add the
 operation to regular exposure first.
@@ -385,14 +385,14 @@ Connected Devices runs on Windows, Linux and macOS. These parts differ:
   If binding or the reachability check fails, Connected Devices does not publish
   the mapped address. Your devices can still connect on the local network or
   through the relay.
-- **Verify it's you.** The CortexKit daemon shows this step. On macOS, it's
+- **Verify it's you.** The CortexKit service shows this step. On macOS, it's
   Touch ID or your account password. On Windows, it's Windows Hello, or your
   account credentials when Windows Hello isn't set up. On Linux, it's the
   system authentication prompt (polkit). Set it up once with
   `ck setup operator-prompt`. Then you can answer only at the computer's own
   screen and keyboard: over SSH the question never appears. On a Linux computer
   without a screen, this step isn't possible yet. Typing a confirmation in the
-  terminal counts only where the daemon says that the operating system has no
+  terminal counts only where the CortexKit service says that the operating system has no
   such question at all. That is not the case on Linux.
 - **Sign-in files.** On Linux and macOS, `enroll`, `login` and `devices remove`
   refuse a sign-in or token file that other users can read. Windows has no
@@ -460,7 +460,7 @@ approve any more. It can still read and write. To give it a new proof, run
   another one.
 - **The store** is a database at `cortexkit/callosum/store.db` in the CortexKit
   data directory. On Linux and macOS, that's `$XDG_DATA_HOME`, or
-  `~/.local/share` when it isn't set. On Windows, the daemon defaults to
+  `~/.local/share` when it isn't set. On Windows, the default is
   `%LOCALAPPDATA%\cortexkit\callosum\store.db`.
   It holds your paired devices and their types, pairing records, sharing
   switches, removal history, and a record of each device's calls. That record
@@ -549,7 +549,7 @@ module, phone, and result in the audit log, but not the prompt or signature.
 ## Settings
 
 Open the desktop **Settings** page and choose **Connected Devices** to change
-these settings. The daemon manages `<config home>/cortexkit/callosum.jsonc`.
+these settings. The CortexKit service manages `<config home>/cortexkit/callosum.jsonc`.
 On Windows, that defaults to `%APPDATA%\cortexkit\callosum.jsonc`.
 On an install where settings changes need your approval (`ck config status`
 shows it), a change waits for that approval.
@@ -717,7 +717,7 @@ You can also run each command as `ck-callosum <command>`, for example when
   you.
 - `ck callosum pair --qr --class <phone|sim|app> [--group <group>]`:
   pairs a phone, simulator or desktop app by scanning or pasting the QR text,
-  entering four words, and approving the pairing through the daemon.
+  entering four words, and approving the pairing on this computer.
 - `ck callosum pair --qr --attest <fingerprint>`: records that an already
   paired phone runs a verified release build, with your approval.
 - `ck callosum pair --computer <name or fingerprint>`: pairs two computers in
@@ -726,12 +726,12 @@ You can also run each command as `ck-callosum <command>`, for example when
   records an unverified device by public key. This does not grant trust or access.
 - `ck callosum peer set-profile --peer <name> --profile <group>`:
   assigns a permission group. If this adds access for a verified device, the
-  daemon asks for your approval.
+  CortexKit service asks for your approval.
 - `ck callosum expose show`: lists each device and the tools and
   operations it may call.
 - `ck callosum expose add|remove --profile <group> --module <module> (--tool <tool> | --operation <operation>)`:
   adds an entry to a permission group, or removes one. `add` creates a group
-  if it doesn't exist. The daemon asks before adding access for verified
+  if it doesn't exist. The CortexKit service asks before adding access for verified
   devices. Removing the last entry leaves the group empty.
 - `ck callosum remote-pair allow <computer> (--classes phone,app | --off)`:
   lets a paired computer add phones or desktop apps to this one, or stops it.
@@ -797,7 +797,7 @@ You can also run each command as `ck-callosum <command>`, for example when
 
 ### Health
 
-Connected Devices reports its health to the CortexKit daemon as `ok`,
+Connected Devices reports its health to the CortexKit service as `ok`,
 `degraded` or `failing`, with a one-line summary. It gives the most important
 reasons, separated by `;`. The reasons are:
 
@@ -849,7 +849,7 @@ reasons, separated by `;`. The reasons are:
   Devices is running with its built-in settings. Review and approve the
   settings in desktop Settings. If the upgrade lists settings from the
   previous configuration, enter those values there first.
-- **Connected Devices settings were refused by the daemon.** If the first
+- **Connected Devices settings were refused by the CortexKit service.** If the first
   settings delivery was refused, Connected Devices serves only health and
   doesn't import the old configuration or identity files. Check the reported
   error, then restart Connected Devices.

@@ -482,7 +482,7 @@ mod tests {
             ),
             (
                 OperatorConfirmError::ConnectionLost,
-                "The CortexKit daemon on this computer didn't answer.",
+                "The CortexKit service on this computer didn't answer.",
             ),
         ] {
             let (result, output, sent) = answer_with(vec![Err(refusal(error))]).await;

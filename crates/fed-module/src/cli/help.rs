@@ -42,7 +42,7 @@ impl Help {
         println!("\n  --help, -h              Show this help.");
         if self.supports_json() {
             if matches!(self.path, "hub set" | "hub clear" | "peer access") {
-                println!("  --json                  Print the daemon's reply as JSON.");
+                println!("  --json                  Print the reply as JSON.");
             } else if self.path == "devices list" {
                 println!("  --json                  Print JSON instead of the text listing.");
             } else if self.path == "unpair" {
@@ -112,7 +112,7 @@ Show this computer's public key fingerprint.
   --store <store-path>    Use this store instead of the default."),
         ("enroll", _) => ("enroll", " [--account-file <file>] [--resume] [options]
 
-Enroll this computer through the running daemon. Use --account-file to start a new enrollment.
+Enroll this computer. Connected Devices must be running. Use --account-file to start a new enrollment.
 
   --account-file <file>          Read the account token from an owner-only file.
   --resume                       Continue an enrollment that is already pending.
@@ -124,13 +124,13 @@ Enroll this computer through the running daemon. Use --account-file to start a n
   --fake-verifier                Use a test verifier for enrollment."),
         ("login", _) => ("login", " (--token <token> | --token-file <file>) --account-key-id <key-label> --account-key-pubkey <hex>
 
-Import or repair an existing device token through the running daemon.
+Import or repair an existing device token. Connected Devices must be running.
 
   --token <token>                  Supply the device token directly.
   --token-file <file>              Read the device token from an owner-only file.
   --account-key-id <key-label>     Use this label for the account signing key.
   --account-key-pubkey <hex>       Use this account signing public key in hexadecimal."),
-        ("withdraw", _) => ("withdraw", "\n\nWithdraw this computer's pending enrollment through the running daemon."),
+        ("withdraw", _) => ("withdraw", "\n\nWithdraw this computer's pending enrollment. Connected Devices must be running."),
         ("join", "material") => ("join material", "\n\nRead {\"machine_key_id\"} as JSON on standard input, then stage and print this computer's\npublic keys, platform, sealing key and capabilities for ck account, before it opens the\nsign-in page. Prints one JSON object."),
         ("join", "proofs") => ("join proofs", "\n\nRead a computer join challenge as JSON on standard input and print this computer's two\npossession proofs. Signs only over this computer's own keys and staged material, and only\nbeside the account machine key the material was staged for."),
         ("join", "adopt") => ("join adopt", "\n\nRead a registered computer join as JSON on standard input and save this computer's half\nas its pending enrollment. Accepts only a join its proofs were made for."),
@@ -155,7 +155,7 @@ Commands:
        ck callosum pair --qr --attest <fingerprint>
        ck callosum pair --computer <name-or-fingerprint>
 
-Approve QR pairing through the local daemon after entering the four words.
+Enter the four words that the phone shows, then approve the pairing on this computer.
 
   --qr                        Start a QR pairing or verification session.
   --class <phone|sim|app>      Choose a phone, simulator, or app.
@@ -182,7 +182,7 @@ verify it's you.
                           still asks for 'yes' unless --yes is also given."),
         ("peer", "set-profile") => ("peer set-profile", " --peer <name> --profile <name>
 
-Widening a paired device's access requires approval through the local daemon.
+Widening a paired device's access requires approval on this computer.
 
   --peer <name>           Choose the paired device.
   --profile <name>        Choose which tools and operations it can access."),
@@ -203,7 +203,7 @@ operations permission groups allow from the share sheet.
             if action == "add" { "expose add" } else { "expose remove" },
             " --profile <name> --module <module> (--tool <tool> | --operation <operation> [--share])
 
-Widening a paired device's access requires approval through the local daemon.
+Widening a paired device's access requires approval on this computer.
 
   --profile <name>           Choose the access profile to edit.
   --module <module>          Choose the module that provides the tool or operation.
@@ -245,7 +245,7 @@ configured is refused; run ck callosum unpair <device> for it instead.
   --store <store-path>    Use this store instead of the default."),
         ("roster", "set-class") => ("roster set-class", " <peer> <phone|sim|app|computer>
 
-Set a missing device class with approval through the local daemon.
+Set a missing device class with approval on this computer.
 Select the device by fingerprint or name."),
         ("roster", _) => ("roster", " <command>
 
@@ -257,13 +257,13 @@ Select the device by fingerprint or name."),
 Save trust settings from the store selected by FED_STORE_PATH to a JSON file."),
         ("trust", "import") => ("trust import", " <in.json> --into <store-dir>
 
-Restore trust as recorded in a trust export. Stop the daemon before importing.
+Restore trust as recorded in a trust export. Stop Connected Devices before importing.
 
   --into <store-dir>      Choose the directory for the restored store."),
         ("trust", _) => ("trust", " <command>
 
   export   Save trust settings to a JSON file.
-  import   Restore trust settings from an export with the daemon stopped."),
+  import   Restore trust settings from an export while Connected Devices is stopped."),
         ("vault-hold", "clear") => ("vault-hold clear", " <device>
 
 On the target computer, confirm vault access for a remotely paired phone or desktop app.
@@ -314,7 +314,7 @@ by two devices is refused with both fingerprints; pass a fingerprint instead.
 
 Cancel a pending removal using its reference from devices list.
 
-  --store <store-path>   Accepted for compatibility; pending removals use the local daemon."),
+  --store <store-path>   Accepted for compatibility; pending removals use this computer's store."),
         ("devices", _) => ("devices", " [--store <store-path>] | <command>
 
 With no command, show device join notices.

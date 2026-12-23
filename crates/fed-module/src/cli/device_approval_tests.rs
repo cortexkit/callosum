@@ -1792,7 +1792,9 @@ fn removal_without_account_file_or_synced_full_keys_refuses_before_network() {
         Err(e) => e,
         Ok(_) => panic!("legacy keyless mirror cannot supply a card"),
     };
-    assert!(error.to_string().contains("let the daemon sync first"));
+    assert!(error
+        .to_string()
+        .contains("let Connected Devices read the list first"));
     assert_eq!(server.finish(), 0);
 }
 

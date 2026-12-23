@@ -84,7 +84,7 @@ pub(super) fn compose(
 
 fn refusal_line(code: &str, message: &str) -> String {
     plain(&format!(
-        "Connected Devices settings were refused by the daemon: {code}: {message}"
+        "Connected Devices settings were refused by the CortexKit service: {code}: {message}"
     ))
 }
 

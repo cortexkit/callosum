@@ -452,7 +452,7 @@ async fn peer_set_profile_with_ops(
     ) else {
         return Err(CliError::new(
             EXIT_FAILURE,
-            "invalid device profile reply from the daemon",
+            "invalid device profile reply from Connected Devices",
         ));
     };
     let name = fed_core::pairing::display_safe(name);
@@ -539,19 +539,34 @@ pub(crate) fn resolve_peer_access_fingerprint(
     let devices = inventory["devices"]
         .as_array()
         .map(Vec::as_slice)
-        .ok_or_else(|| CliError::new(EXIT_FAILURE, "the daemon returned no valid device list"))?;
+        .ok_or_else(|| {
+            CliError::new(
+                EXIT_FAILURE,
+                "Connected Devices returned no valid device list",
+            )
+        })?;
     let device = computer_pair::resolve_device(devices, wanted, "paired device")?;
     device["fingerprint"]
         .as_str()
         .map(str::to_owned)
-        .ok_or_else(|| CliError::new(EXIT_FAILURE, "the daemon returned no valid fingerprint"))
+        .ok_or_else(|| {
+            CliError::new(
+                EXIT_FAILURE,
+                "Connected Devices returned no valid fingerprint",
+            )
+        })
 }
 
 /// Format a `callosum.device_access_read` reply as grouped text: one line per
 /// operation with its reported state and where its access comes from.
 pub(crate) fn render_peer_access(reply: &Value) -> Result<String, CliError> {
     use std::fmt::Write as _;
-    let invalid = || CliError::new(EXIT_FAILURE, "invalid device access reply from the daemon");
+    let invalid = || {
+        CliError::new(
+            EXIT_FAILURE,
+            "invalid device access reply from Connected Devices",
+        )
+    };
     let name = reply["name"].as_str().ok_or_else(invalid)?;
     let fingerprint = reply["fingerprint"].as_str().ok_or_else(invalid)?;
     let class = reply["class"].as_str().unwrap_or("unknown");
@@ -690,13 +705,15 @@ async fn peer_access_with_ops(
 
 fn require_device_store(explicit: Option<PathBuf>) -> Result<PathBuf, CliError> {
     daemon_store_path(explicit).ok_or_else(|| {
-        CliError::usage("could not resolve the daemon store; pass --store or set FED_STORE_PATH")
+        CliError::usage(
+            "could not find Connected Devices' store; pass --store or set FED_STORE_PATH",
+        )
     })
 }
 
 fn reject_edit_store(args: &[OsString]) -> Result<(), CliError> {
     if args.iter().any(|arg| arg == "--store") {
-        return Err(CliError::usage("--store is no longer accepted for this command; omit it and run against the local daemon's store"));
+        return Err(CliError::usage("--store is no longer accepted for this command; omit it and run against this computer's store"));
     }
     Ok(())
 }
@@ -1358,7 +1375,7 @@ fn cmd_roster_list(args: &[OsString]) -> Result<(), CliError> {
     let store_path = daemon_store_path(store_path).ok_or_else(|| {
         CliError::new(
             EXIT_FAILURE,
-            "could not resolve the daemon store; set --store or FED_STORE_PATH".to_string(),
+            "could not find Connected Devices' store; set --store or FED_STORE_PATH".to_string(),
         )
     })?;
     let configured_peers = crate::store::device_configuration_cli_read(&store_path)
@@ -1412,7 +1429,7 @@ fn cmd_roster_retire(args: &[OsString]) -> Result<(), CliError> {
     let store_path = daemon_store_path(store_path).ok_or_else(|| {
         CliError::new(
             EXIT_FAILURE,
-            "could not resolve the daemon store; set --store or FED_STORE_PATH".to_string(),
+            "could not find Connected Devices' store; set --store or FED_STORE_PATH".to_string(),
         )
     })?;
     crate::store::device_configuration_cli_read(&store_path).map_err(device_store_error)?;
@@ -1540,7 +1557,7 @@ fn peer_exposure_classes(
 }
 
 pub(crate) fn load_own_public_key(store: Option<PathBuf>) -> Result<PublicKey, CliError> {
-    let store = daemon_store_path(store).ok_or_else(|| CliError::new(EXIT_FAILURE, "could not resolve the daemon store; pass --store or set FED_STORE_PATH and start callosum once"))?;
+    let store = daemon_store_path(store).ok_or_else(|| CliError::new(EXIT_FAILURE, "could not find Connected Devices' store; pass --store or set FED_STORE_PATH and start callosum once"))?;
     crate::store::identity_cli_public_key(&store).map_err(|error| CliError::new(EXIT_FAILURE, format!("could not read this computer's public identity from '{}': {error}; start callosum once or select its store with --store/FED_STORE_PATH", store.display())))
 }
 
@@ -1999,7 +2016,7 @@ mod tests {
             &mut Vec::new(),
         )
         .unwrap_err();
-        assert!(error.to_string().contains("start the daemon once"));
+        assert!(error.to_string().contains("start Connected Devices once"));
         assert!(!missing_store.exists());
         fs::remove_dir_all(root).unwrap();
     }

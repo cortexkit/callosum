@@ -414,7 +414,7 @@ fn require_schema(conn: &rusqlite::Connection) -> Result<(), StoreError> {
     if current_schema_version(conn).map_err(|error| StoreError::Backend(error.to_string()))?
         < PAIRED_DEVICE_SCHEMA
     {
-        return Err(StoreError::Backend("this store predates stored paired devices; start the current daemon once to migrate it".into()));
+        return Err(StoreError::Backend("this store predates stored paired devices; start this version of Connected Devices once to migrate it".into()));
     }
     Ok(())
 }

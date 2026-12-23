@@ -97,7 +97,7 @@ pub(crate) async fn pair_computer(
         .map_err(ops_error)?;
     if candidates["registry"] == "waiting" {
         return Err(CliError::usage(
-            "waiting for your account's device list; enroll and let the daemon sync first",
+            "waiting for your account's device list; enroll and let Connected Devices read the list first",
         ));
     }
     let fingerprint = choose(&candidates, wanted)?;
@@ -121,7 +121,7 @@ pub(crate) async fn pair_computer(
         .map_err(ops_error)?;
     let window_id = opened["window_id"]
         .as_i64()
-        .ok_or_else(|| CliError::new(EXIT_FAILURE, "the daemon returned no window id"))?;
+        .ok_or_else(|| CliError::new(EXIT_FAILURE, "Connected Devices returned no window id"))?;
     let mut events = ops.watch(window_id).await.map_err(ops_error)?;
     let mut asked = false;
     let mut last = String::new();
@@ -163,7 +163,7 @@ pub(crate) async fn pair_computer(
             }
         };
         let Some(event) = event else {
-            writeln!(output, "The daemon stopped reporting this pairing.").map_err(io)?;
+            writeln!(output, "Connected Devices stopped reporting this pairing.").map_err(io)?;
             return Ok(false);
         };
         let state = event["state"].as_str().unwrap_or_default().to_string();
@@ -381,7 +381,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
         .map_err(|error| {
             CliError::new(
                 EXIT_FAILURE,
-                format!("could not reach the subc daemon: {error}"),
+                format!("could not reach the CortexKit service: {error}"),
             )
         })?;
         let ops = DaemonOps {
@@ -414,9 +414,12 @@ pub(crate) async fn set_share(
         .map_err(ops_error)?;
     let devices = inventory["devices"].as_array().cloned().unwrap_or_default();
     let device = resolve_paired_device(&devices, wanted)?;
-    let fingerprint = device["fingerprint"]
-        .as_str()
-        .ok_or_else(|| CliError::new(EXIT_FAILURE, "the daemon returned no valid fingerprint"))?;
+    let fingerprint = device["fingerprint"].as_str().ok_or_else(|| {
+        CliError::new(
+            EXIT_FAILURE,
+            "Connected Devices returned no valid fingerprint",
+        )
+    })?;
     let short = fingerprint.get(..8).unwrap_or(fingerprint);
     let name = fed_core::pairing::display_safe(device["name"].as_str().unwrap_or(fingerprint));
     let state = if enabled { "on" } else { "off" };
@@ -690,7 +693,7 @@ pub(super) fn run_hub(args: &[OsString], json: bool) -> Result<(), CliError> {
         .map_err(|error| {
             CliError::new(
                 EXIT_FAILURE,
-                format!("could not reach the subc daemon: {error}"),
+                format!("could not reach the CortexKit service: {error}"),
             )
         })?;
         run_hub_with_ops(
@@ -756,7 +759,7 @@ pub(super) fn run_share(args: &[OsString]) -> Result<(), CliError> {
         .map_err(|error| {
             CliError::new(
                 EXIT_FAILURE,
-                format!("could not reach the subc daemon: {error}"),
+                format!("could not reach the CortexKit service: {error}"),
             )
         })?;
         set_share(

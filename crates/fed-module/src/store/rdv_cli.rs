@@ -157,7 +157,7 @@ pub fn rdv_cli_registry_pairing_devices(
     let mut conn = open_daemon_migrated_store_read_only(path)?;
     if !table_has_column(&conn, "rdv_registry_platform", "registry_name")? {
         return Err(StoreError::Backend(
-            "registry names are unavailable; start the daemon once so it migrates and syncs the store, then re-run pairing".into(),
+            "registry names are unavailable; start Connected Devices once so it migrates and syncs the store, then re-run pairing".into(),
         ));
     }
     // One read transaction, so the listing and every device's tombstone
@@ -284,7 +284,7 @@ fn read_pairing_candidates(
     let mut conn = open_daemon_migrated_store_read_only(path)?;
     if !table_has_column(&conn, "rdv_registry_platform", "registry_name")? {
         return Err(StoreError::Backend(
-            "registry names are unavailable; start the daemon once so it migrates and syncs the store".into(),
+            "registry names are unavailable; start Connected Devices once so it migrates and syncs the store".into(),
         ));
     }
     let snapshot = conn

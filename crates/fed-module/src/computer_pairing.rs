@@ -362,7 +362,7 @@ pub async fn open(
         }
         Ok(Err(CpairOpenError::Refused(CpairOpenRefusal::NotEnrolled))) => error(
             "fed_bad_request",
-            "computer pairing needs the account's signed device list; enroll and let the daemon sync",
+            "computer pairing needs the account's signed device list; enroll and let Connected Devices read it",
         ),
         Ok(Err(CpairOpenError::Refused(CpairOpenRefusal::NotAvailable))) => not_available(),
         Ok(Err(CpairOpenError::NotReady)) => {
@@ -370,7 +370,7 @@ pub async fn open(
         }
         Ok(Err(CpairOpenError::NoMachineId)) => error(
             "fed_not_ready",
-            "this computer has no machine id yet; restart the daemon and try again",
+            "this computer has no machine id yet; restart CortexKit and try again",
         ),
         Ok(Err(CpairOpenError::Store(failure))) => {
             tracing::warn!(target: "callosum", error = %failure,

@@ -917,7 +917,7 @@ where
     let Some(context) = context else {
         return crate::sharing::error(
             "fed_not_ready",
-            "rendezvous is not configured or the daemon is still starting",
+            "rendezvous is not configured or Connected Devices is still starting",
         );
     };
     let params: AcceptParams =
