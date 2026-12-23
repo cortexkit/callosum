@@ -279,6 +279,13 @@ impl<S: ClientStore> ClientCoordinator<S> {
             early_catalog: None,
             installed: None,
         };
+        let peer_handle = handle.clone();
+        // A computer can announce its restart before this session is installed.
+        let note_restart = || {
+            if let Some(round) = round.filter(|_| peer_handle.peer_restarting()) {
+                round.restarting();
+            }
+        };
         self.start_driver(driver)?;
         timeout(
             QUEUE_TIMEOUT,
@@ -289,15 +296,11 @@ impl<S: ClientStore> ClientCoordinator<S> {
         )
         .await
         .map_err(|_| CoordinatorError::WriteTimedOut)?
-        .map_err(CoordinatorError::Send)?;
+        .map_err(|error| {
+            note_restart();
+            CoordinatorError::Send(error)
+        })?;
 
-        let peer_handle = handle.clone();
-        // A computer can announce its restart before this session is installed.
-        let note_restart = || {
-            if let Some(round) = round.filter(|_| peer_handle.peer_restarting()) {
-                round.restarting();
-            }
-        };
         let install = self.install_session(
             fingerprint.clone(),
             &negotiated,

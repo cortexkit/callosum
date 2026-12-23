@@ -124,16 +124,16 @@ async fn no_network_needs_a_missing_route_and_no_account_connection() {
         }
         // Without an account connection nobody takes the request.
         let service = tokio::spawn(async move {
-            while account_connected {
-                let request = requests.recv().await.unwrap();
+            if !account_connected {
+                std::future::pending::<()>().await;
+            }
+            while let Some(request) = requests.recv().await {
                 let _ = request.response.send(Err(RelayControlError::Refused {
                     code: "peer_offline".into(),
                     message: String::new(),
                     retry_after_ms: None,
                 }));
             }
-            std::future::pending::<()>().await;
-            drop(requests);
         });
         assert_eq!(first_reason(&rig).await, expected);
         service.abort();

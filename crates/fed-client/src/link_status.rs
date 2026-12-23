@@ -5,7 +5,7 @@ use std::{
     io,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, PoisonError,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -374,7 +374,9 @@ impl<'a> Round<'a> {
     }
 
     fn note(&self, finding: Finding, error: &LeafSessionError) {
-        let mut tries = self.tries.lock().unwrap_or_else(PoisonError::into_inner);
+        let Ok(mut tries) = self.tries.lock() else {
+            return;
+        };
         match finding {
             Finding::Because(reason) => {
                 let known = tries.worst.as_ref().map(|worst| weight(worst.reason));
@@ -393,12 +395,13 @@ impl<'a> Round<'a> {
     /// Why the whole round failed. `error` is what it ended with, and
     /// `account_connected` whether there is an account connection now.
     pub(crate) fn failure(self, error: &LeafSessionError, account_connected: bool) -> Failure {
-        let tries = self.tries.into_inner();
-        let tries = tries.unwrap_or_else(PoisonError::into_inner);
+        let because = |reason, detail| Failure { reason, detail };
+        let Ok(tries) = self.tries.into_inner() else {
+            return because(AwayReason::Failed, error.to_string());
+        };
         if let Some(worst) = tries.worst {
             return worst;
         }
-        let because = |reason, detail| Failure { reason, detail };
         match tries.no_route {
             // An account connection proves that there is a network.
             Some(detail) if !account_connected => because(AwayReason::NoNetwork, detail),

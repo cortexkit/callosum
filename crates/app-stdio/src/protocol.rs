@@ -66,7 +66,8 @@ pub(crate) struct Fault {
     message: String,
     /// Why there is no connection to the computer.
     reason: Option<&'static str>,
-    detail: Option<Value>,
+    /// Boxed to keep results with this error small.
+    detail: Option<Box<Value>>,
     ran: Option<Ran>,
 }
 
@@ -87,7 +88,7 @@ impl Fault {
     }
 
     pub(crate) fn with_detail(mut self, detail: Option<Value>) -> Self {
-        self.detail = detail;
+        self.detail = detail.map(Box::new);
         self
     }
 
@@ -102,7 +103,7 @@ impl Fault {
             error["reason"] = reason.into();
         }
         if let Some(detail) = self.detail {
-            error["detail"] = detail;
+            error["detail"] = *detail;
         }
         if let Some(ran) = self.ran {
             error["ran"] = match ran {
