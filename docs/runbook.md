@@ -136,11 +136,24 @@ owns the store you mean to edit. Where an edit needs approval, verify it's you
 when the daemon asks: Touch ID or password on macOS, Windows Hello on Windows,
 and polkit on Linux.
 
-On Linux, run `ck setup operator-prompt` once so that the daemon can ask. The
-rule it installs accepts an answer only at the computer's own screen and
-keyboard. **Over SSH the question never appears, even after that command**, so on
-a Linux computer without a screen an edit that needs approval isn't possible
-yet. The daemon accepts a typed confirmation only where it reports that the
+On Linux, run `ck setup operator-prompt` once so that the CortexKit service can
+ask. At the computer's own screen, the question opens in a window. Over SSH, and
+on a server without a screen, polkit asks for the account's password in the
+terminal of the `ck callosum` command that needs the approval. Nothing shows
+while you type it. The account needs a password for this, even if you sign in
+with an SSH key, and the command needs a terminal of its own: a script or a
+scheduled job can't be asked. If you ran the setup with an older version, run it
+again; its rule only allowed an answer at the computer's own screen.
+
+`pair --qr`, `pair --computer` and `remote-pair add` read
+`server.describe.operator_prompt` before they show a code. If the CortexKit
+service says that it can't ask, they print its message, which names what to do.
+They then end without opening a window: `pair --qr` with exit status 1, the
+other two with 2. They go on if a paired phone, or Alfonso on another computer,
+has an approval key and takes shared questions, because it can answer instead.
+They also go on if that can't be read, or if the service doesn't say.
+
+The CortexKit service accepts a typed `yes` only where it reports that the
 operating system has no prompt at all (`unsupported_platform`), which it doesn't
 on Linux. A refused edit names the reason in `detail.reason`
 (`docs/push-wire.md`, "Why a confirmation is missing").

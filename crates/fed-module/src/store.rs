@@ -79,8 +79,8 @@ mod hub;
 #[path = "store/consent_key.rs"]
 mod consent_key;
 pub(crate) use consent_key::{
-    pairing_id, ApprovalKeyFleet, ApprovalKeyIdentity, ConsentKeyRegistration, LocalApprovalKey,
-    PresenceCandidate, PresenceDevice,
+    pairing_id, presence_cli_device_can_approve, ApprovalKeyFleet, ApprovalKeyIdentity,
+    ConsentKeyRegistration, LocalApprovalKey, PresenceCandidate, PresenceDevice,
 };
 
 #[path = "store/android_proof.rs"]

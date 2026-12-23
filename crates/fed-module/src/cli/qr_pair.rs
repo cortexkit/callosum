@@ -1,6 +1,7 @@
 use super::*;
 use crate::trust_confirmation as confirmation;
 use std::io::{self, IsTerminal};
+use subc_control::operator_prompt::OperatorPrompt;
 
 const CONSUMED: &str = "A device used this code but wasn't added. If your phone couldn't connect, someone may have photographed the code.";
 
@@ -188,16 +189,14 @@ async fn run_daemon(purpose: Purpose) -> Result<(), CliError> {
             (serde_json::json!({"attest": fingerprint}), "Confirmed.")
         }
     };
-    let opened = ops
-        .call_management(crate::PAIRING_QR_OPEN_OPERATION, params)
-        .await
-        .map_err(|error| failure(error.message))?;
-    let opened: OpenedWindow = serde_json::from_value(opened).map_err(failure)?;
+    let opened = open_window(
+        verify_you::service_prompt(&ops),
+        verify_you::paired_device_can_approve,
+        || ops.call_management(crate::PAIRING_QR_OPEN_OPERATION, params),
+        &mut io::stdout(),
+    )
+    .await?;
     let id = opened.window_id;
-    let text = opened.qr_payload;
-    let qr = qrcode::QrCode::new(text.as_bytes()).map_err(failure)?;
-    let picture = render_qr(&qr);
-    println!("Scan on your phone, or paste the text below on that device. This code expires in five minutes.\n{picture}\n{text}");
     let mut watch = ops
         .subscribe_management(
             crate::PAIRING_QR_WATCH_OPERATION,
@@ -269,11 +268,14 @@ async fn run_daemon(purpose: Purpose) -> Result<(), CliError> {
             // until its deadline, so end the window on the daemon first. Ctrl-C
             // works at every step here, including while typing words or while a
             // confirmation prompt is open (cancel withdraws that prompt).
-            if cancel_window(id, |method, params| {
+            let cancelled = cancel_window(id, |method, params| {
                 ops.call_management(method, params)
             })
-            .await?
-            {
+            .await;
+            // The request that asked may still wait for its reply, and until
+            // then the question would stay on the terminal.
+            verify_you::finish();
+            if cancelled? {
                 println!("\nCancelled. No device was paired.");
             } else {
                 return Err(failure("window already ended"));
@@ -286,6 +288,30 @@ async fn run_daemon(purpose: Purpose) -> Result<(), CliError> {
         println!("{proof}");
     }
     Ok(())
+}
+
+/// Open the window and show its code, unless the confirmation at the end can't
+/// be asked of anyone. `prompt` and `another_device` are what
+/// [`verify_you::check`] needs to know.
+async fn open_window<O, OF>(
+    prompt: impl std::future::Future<Output = Option<OperatorPrompt>>,
+    another_device: impl FnOnce() -> Option<bool>,
+    open: O,
+    output: &mut impl Write,
+) -> Result<OpenedWindow, CliError>
+where
+    O: FnOnce() -> OF,
+    OF: std::future::Future<Output = Result<Value, subc_protocol::ErrorBody>>,
+{
+    verify_you::check(prompt, another_device, EXIT_FAILURE, output).await?;
+    let opened = open().await.map_err(|error| failure(error.message))?;
+    let opened: OpenedWindow = serde_json::from_value(opened).map_err(failure)?;
+    let text = &opened.qr_payload;
+    let qr = qrcode::QrCode::new(text.as_bytes()).map_err(failure)?;
+    let picture = render_qr(&qr);
+    writeln!(output, "Scan on your phone, or paste the text below on that device. This code expires in five minutes.\n{picture}\n{text}")
+        .map_err(failure)?;
+    Ok(opened)
 }
 
 /// Ask for the four words of the device that scanned the code, until the
@@ -419,6 +445,55 @@ mod tests {
         let mut body = subc_protocol::ErrorBody::new(code, message);
         body.detail = Some(detail);
         body
+    }
+
+    /// Starts `pair --qr` against a service that says `reply` about itself, on a
+    /// computer without another device that could approve. Returns the result,
+    /// the terminal's text and the number of windows opened.
+    async fn open_with(reply: &str) -> (Result<OpenedWindow, CliError>, String, usize) {
+        let reply: subc_control::operator_prompt::ServerDescribeReply =
+            serde_json::from_str(reply).unwrap();
+        let opened = std::cell::Cell::new(0);
+        let mut output = Vec::new();
+        let result = open_window(
+            std::future::ready(reply.operator_prompt),
+            || Some(false),
+            || {
+                opened.set(opened.get() + 1);
+                std::future::ready(Ok(serde_json::json!({
+                    "window_id": 7, "qr_payload": "the-code", "expires_at_ms": 1
+                })))
+            },
+            &mut output,
+        )
+        .await;
+        (result, String::from_utf8(output).unwrap(), opened.get())
+    }
+
+    #[tokio::test]
+    async fn no_window_opens_and_no_code_shows_if_nobody_can_confirm_it() {
+        let (result, output, opened) = open_with(include_str!(
+            "../../tests/fixtures/server-describe-operator-prompt-v1/setup-required.json"
+        ))
+        .await;
+        assert_eq!(result.err().unwrap().exit_code, EXIT_FAILURE);
+        assert_eq!(opened, 0);
+        assert_eq!(
+            output,
+            "CortexKit can't ask whether it's you yet. Set it up with `ck setup operator-prompt`. It needs your administrator password once.\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_service_that_does_not_say_whether_it_can_ask_gets_a_window() {
+        let (result, output, opened) = open_with(include_str!(
+            "../../tests/fixtures/server-describe-operator-prompt-v1/legacy.json"
+        ))
+        .await;
+        assert_eq!(result.unwrap().window_id, 7);
+        assert_eq!(opened, 1);
+        assert!(output.starts_with("Scan on your phone"), "{output}");
+        assert!(output.ends_with("the-code\n"), "{output}");
     }
 
     /// Runs the terminal's side of a claimed window against scripted replies.

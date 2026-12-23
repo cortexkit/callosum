@@ -726,6 +726,22 @@ fn presence_review_requires_canonical_bytes_and_matching_header() {
     assert!(!valid(upper));
 }
 
+/// A command reads this beside the running service, before it shows a code.
+#[tokio::test]
+async fn a_command_can_read_whether_a_paired_device_could_approve() {
+    let g = AnyFixture::new();
+    let path = g.f.root.join("store.db");
+    let can_approve = || crate::store::presence_cli_device_can_approve(&path).unwrap();
+    assert!(!can_approve(), "a key alone doesn't take shared questions");
+    drop(g.watch(g.f.phone, false).await);
+    assert!(!can_approve(), "this watch only takes the phone's own");
+    drop(g.watch(g.f.phone, true).await);
+    assert!(can_approve());
+    g.f.pair(g.f.phone);
+    assert!(!can_approve(), "a new pairing has to say so again");
+    assert!(crate::store::presence_cli_device_can_approve(&g.f.root.join("none.db")).is_err());
+}
+
 #[tokio::test]
 async fn presence_review_holds_on_remembered_cap_and_rechecks_live_cap() {
     let mut g = AnyFixture::new();

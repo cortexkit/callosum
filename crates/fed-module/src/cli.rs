@@ -35,6 +35,7 @@ use enrollment::{enrollment_key_path, enrollment_transition_path, push_seal_key_
 pub(crate) mod qr_pair;
 pub(crate) mod unpair;
 mod unpair_device;
+mod verify_you;
 
 #[cfg(test)]
 use crate::rdv_control::{write_credential, DeviceJoinedNotice, RendezvousCredential};
@@ -81,7 +82,9 @@ fn version_line() -> String {
 }
 
 fn run(args: Vec<OsString>) -> Result<(), CliError> {
-    run_with_dispatch(args, dispatch)
+    run_with_dispatch(args, |args, json| {
+        verify_you::with_terminal(args, || dispatch(args, json))
+    })
 }
 
 fn run_with_dispatch(
