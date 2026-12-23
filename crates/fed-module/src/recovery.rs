@@ -83,7 +83,7 @@ mod tests {
             harness
                 .send_status(&sentinel, EffectStatusKind::NotFound, None, true, vec![])
                 .await;
-            assert_eq!(recovery.await.unwrap(), ReconcileResult::Incomplete);
+            assert_eq!(recovery.await.unwrap(), ReconcileResult::CompletePoisoned);
             assert!(harness
                 .store
                 .is_peer_epoch_poisoned(&harness.peer_fp, "peer-ledger-epoch"));
@@ -110,8 +110,8 @@ mod tests {
                 .await;
             assert_eq!(
                 reconnect.await.unwrap(),
-                ReconcileResult::Incomplete,
-                "poison must keep transport admission closed"
+                ReconcileResult::CompletePoisoned,
+                "a settled log at a poisoned epoch is not an ordinary completion"
             );
             assert_eq!(
                 harness
@@ -1634,7 +1634,7 @@ mod tests {
             .send_status(&sentinel, EffectStatusKind::NotFound, None, true, vec![])
             .await;
 
-        assert_eq!(recovery.await.unwrap(), ReconcileResult::Incomplete);
+        assert_eq!(recovery.await.unwrap(), ReconcileResult::CompletePoisoned);
         // Only recorded rows are sentinel-eligible, and a complete miss poisons durably.
         assert!(harness
             .store

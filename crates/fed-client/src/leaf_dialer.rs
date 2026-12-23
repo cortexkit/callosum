@@ -84,6 +84,13 @@ impl LeafDialConfig {
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
         }
     }
+
+    /// The relay, if this device may open it: only the lower key does.
+    fn usable_relay(&self) -> Option<&(RelayControlHandle, Arc<dyn CloudSigner>)> {
+        self.relay
+            .as_ref()
+            .filter(|_| lower_pubkey_initiates(self.identity.public_key(), self.peer))
+    }
 }
 
 /// A reconnecting ordinary leaf link. Clones observe the same current session.
@@ -132,9 +139,7 @@ impl<S: ClientStore> ReconnectingSession<S> {
     pub fn applied_catalog(&self) -> Option<AppliedCatalog> {
         let session = match &self.current.borrow().phase {
             LinkPhase::Connected(session) => session.as_ref().clone(),
-            LinkPhase::Disconnected | LinkPhase::PoisonedEpoch(_) | LinkPhase::Terminal(_) => {
-                return None
-            }
+            LinkPhase::Disconnected | LinkPhase::Terminal(_) => return None,
         };
         if !session.accepting_calls() {
             return None;
@@ -146,13 +151,6 @@ impl<S: ClientStore> ReconnectingSession<S> {
     /// Work awaiting a session has not been sent or recorded. Once a session is
     /// returned, send on that session only: never retry a written mutation here.
     /// Catalog readiness is checked by the origin API on the selected session.
-    /// Returns [`CoordinatorError::PoisonedEpoch`] while activation is blocked:
-    /// recovery found the peer's change log contradicting this client's record
-    /// at the peer's current ledger epoch (the generation of that log), so no
-    /// session is installed at that epoch. The link checks for a new epoch at the
-    /// maximum backoff, or sooner when the host updates its direct candidates.
-    /// Until then every call returns this error at once, so wait with
-    /// [`Self::wait_for_status_change`] before you ask again.
     pub async fn session(&self) -> Result<OriginSession, CoordinatorError> {
         let mut current = self.current.clone();
         let session = tokio::select! {
@@ -160,13 +158,12 @@ impl<S: ClientStore> ReconnectingSession<S> {
             () = self.engine.work.stopping() => return Err(CoordinatorError::Stopped),
             session = current.wait_for(|state| match &state.phase {
                 LinkPhase::Connected(session) => session.accepting_calls(),
-                LinkPhase::PoisonedEpoch(_) | LinkPhase::Terminal(_) => true,
+                LinkPhase::Terminal(_) => true,
                 LinkPhase::Disconnected => false,
             }) => session.map_err(|_| CoordinatorError::Stopped)?,
         };
         match &session.phase {
             LinkPhase::Connected(session) => Ok(session.as_ref().clone()),
-            LinkPhase::PoisonedEpoch(_) => Err(CoordinatorError::PoisonedEpoch),
             LinkPhase::Terminal(reason) => Err(CoordinatorError::Terminal(reason.clone())),
             LinkPhase::Disconnected => Err(CoordinatorError::Stopped),
         }
@@ -269,7 +266,7 @@ impl<S: ClientStore> ReconnectingSession<S> {
         }
         let session = match &self.current.borrow().phase {
             LinkPhase::Connected(session) => Some(session.as_ref().clone()),
-            LinkPhase::Disconnected | LinkPhase::PoisonedEpoch(_) => None,
+            LinkPhase::Disconnected => None,
             LinkPhase::Terminal(_) => return LinkCheck::Ended,
         };
         let Some(session) = session else {
@@ -415,9 +412,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
             })
             .collect();
         let relay = config
-            .relay
-            .as_ref()
-            .filter(|_| lower_pubkey_initiates(config.identity.public_key(), config.peer))
+            .usable_relay()
             .map(|(control, signer)| -> Step<'_, LeafCarrier> {
                 Box::pin(async move {
                     let result = self.connect_relay(config, control, signer.as_ref()).await;
@@ -483,6 +478,10 @@ impl<S: ClientStore> ClientCoordinator<S> {
     /// down. A reconnect repeats admission and hello, and holds new change
     /// requests until earlier ones whose outcome is unknown have been
     /// reconciled with the peer.
+    ///
+    /// The wait between two attempts grows. It ends at once when the account
+    /// connection comes up, if the last attempt failed without it and this
+    /// device may use the relay.
     pub fn reconnect_leaf(
         self: &Arc<Self>,
         config: LeafDialConfig,
@@ -532,14 +531,13 @@ impl<S: ClientStore> ClientCoordinator<S> {
         loop {
             let direct = addresses.borrow_and_update().clone();
             let round = Round::new(report);
+            // The account connection to wait for, if the round failed without it.
+            let mut missing_account = None;
             let attempt = tokio::select! {
                 biased;
                 () = self.work.stopping() => return,
                 attempt = self.dial_leaf_attempt(&config, &direct, Some(&round)) => attempt,
             };
-            if round.found_new_epoch() {
-                backoff = DIAL_BACKOFF_INITIAL;
-            }
             match attempt {
                 Ok((session, routed)) => {
                     // This connection answers every request made before it.
@@ -573,6 +571,11 @@ impl<S: ClientStore> ClientCoordinator<S> {
                         .relay
                         .as_ref()
                         .is_some_and(|(control, _)| control.is_connected());
+                    // It can also have come up since the relay was tried.
+                    missing_account = config
+                        .usable_relay()
+                        .filter(|_| !account_connected || round.missed_account_connection())
+                        .map(|(control, _)| control);
                     let mut failure = round.failure(&error, account_connected);
                     if failure.reason == AwayReason::NotPaired {
                         failure = self.check_missing_pairing(config.peer, failure).await;
@@ -580,17 +583,22 @@ impl<S: ClientStore> ClientCoordinator<S> {
                     report.round_failed(failure);
                 }
             }
-            let wait = if report.is_poisoned() {
-                DIAL_BACKOFF_CAP
-            } else if report.is_restarting() {
+            let wait = if report.is_restarting() {
                 RESTART_DIAL_WAIT
             } else {
                 next_dial_delay(&mut backoff, DIAL_BACKOFF_CAP)
+            };
+            let account_connected = async {
+                match missing_account {
+                    Some(control) => control.connected().await,
+                    None => std::future::pending().await,
+                }
             };
             tokio::select! {
                 biased;
                 () = self.work.stopping() => return,
                 () = tokio::time::sleep(wait) => {},
+                () = account_connected => backoff = DIAL_BACKOFF_INITIAL,
                 update = addresses.changed() => {
                     if update.is_err() { return; }
                     backoff = DIAL_BACKOFF_INITIAL;

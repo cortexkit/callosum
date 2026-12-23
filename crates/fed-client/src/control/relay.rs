@@ -326,6 +326,11 @@ impl RelayControlHandle {
         self.check.is_connected()
     }
 
+    /// Wait until the account connection is up.
+    pub(crate) async fn connected(&self) {
+        self.check.wait_connected().await;
+    }
+
     async fn request(
         &self,
         peer: PublicKey,

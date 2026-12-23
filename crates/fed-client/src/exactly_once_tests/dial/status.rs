@@ -171,25 +171,6 @@ async fn a_missing_pairing_is_named_only_if_the_store_says_so() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_poisoned_epoch_is_a_record_mismatch() {
-    let mut rig = Rig::new(&[("home", Site::Computer)]);
-    rig.store
-        .poison_epoch(&rig.computer.public().fingerprint(), EPOCH, "test")
-        .unwrap();
-    let link = rig.client.reconnect_leaf(rig.config.clone()).unwrap();
-    let (mut stream, mut noise) = rig.authenticate().await;
-    exchange_hello(&mut stream, &mut noise, &modern_hello())
-        .await
-        .unwrap();
-    assert!(matches!(
-        link.session().await,
-        Err(CoordinatorError::PoisonedEpoch)
-    ));
-    // An app that gets this error finds the matching reason at once.
-    assert_eq!(link.status(), LinkStatus::Away(AwayReason::RecordMismatch));
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_session_that_ends_shows_connecting_until_a_round_fails() {
     let mut rig = Rig::new(&[("home", Site::Computer)]);
     let (link, peer) = connected(&mut rig).await;
@@ -291,32 +272,26 @@ async fn a_restart_shows_at_once_and_for_a_minute_at_most() {
     );
 }
 
-/// The minute ends although the link then waits for a minute itself and no
-/// round begins or fails.
+/// The minute ends on time, also while the link waits and no round begins or
+/// fails.
 #[tokio::test(start_paused = true)]
 async fn a_restart_ends_on_time_while_nothing_else_happens() {
-    let mut rig = Rig::new(&[("home", Site::Computer)]);
+    let mut rig = Rig::new(&[("home", Site::Computer), ("other", Site::Dead)]);
     let (link, peer) = connected(&mut rig).await;
-    rig.store
-        .poison_epoch(&rig.computer.public().fingerprint(), EPOCH, "test")
-        .unwrap();
+    // Every round now takes 2.25 seconds, so the minute ends within a wait.
+    rig.net.set("home", Site::Dead);
     let start = Instant::now();
     peer.handle.bye_restarting().await.unwrap();
     assert_eq!(next(&link, &LinkStatus::Connected).await, RESTARTING);
-    let (mut stream, mut noise) = rig.authenticate().await;
-    exchange_hello(&mut stream, &mut noise, &modern_hello())
-        .await
-        .unwrap();
+    tokio::time::sleep_until(start + Duration::from_millis(59_700)).await;
     let rounds = rig.net.opened.lock().unwrap().len();
-    assert_eq!(
-        next(&link, &RESTARTING).await,
-        LinkStatus::Away(AwayReason::RecordMismatch)
-    );
+    assert_eq!(next(&link, &RESTARTING).await, NOT_ANSWERING);
     let took = start.elapsed();
     assert!(
         (60_000..60_050).contains(&took.as_millis()),
         "shown for {took:?}"
     );
+    tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(rig.net.opened.lock().unwrap().len(), rounds);
 }
 

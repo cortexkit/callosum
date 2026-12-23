@@ -322,6 +322,70 @@ async fn startup_watermark_waits_for_recovery_and_never_confirms_poisoned_epoch(
     }
 }
 
+/// The other computer lost a change that it had confirmed. Everything is
+/// settled, but between computers the session stays closed.
+#[tokio::test]
+async fn a_contradiction_found_during_recovery_refuses_the_session() {
+    let (root, store, mut manager, prepared, mut wire, health) =
+        first_clean_activation_fixture().await;
+    let peer = manager.peer().public_key.fingerprint();
+    let epoch = prepared.negotiated.peer_ledger_epoch.clone();
+    let recorded = EffectRef {
+        incarnation: store.incarnation().to_owned(),
+        seq: 1,
+    };
+    store
+        .send_log_intent(&peer, INC_B, &epoch, &recorded, "remote", "mutate")
+        .unwrap();
+    store
+        .send_log_settle(&recorded, "response", b"recorded")
+        .unwrap();
+    let activation = tokio::spawn(async move {
+        let active = manager
+            .activate_prepared_with_recovery(
+                prepared,
+                ActivationRecovery::SynchronousReconnect,
+                None,
+            )
+            .await;
+        (manager, active)
+    });
+    let guard = Duration::from_secs(30);
+    let query = wire.next_effect_frame(guard).await;
+    assert!(matches!(query.header, FedHeader::EffectStatus { effect } if effect == recorded));
+    let header = fed_core::session::effect_status_result_header(
+        &recorded.incarnation,
+        recorded.seq,
+        &epoch,
+        EffectStatusKind::NotFound,
+        None,
+        false,
+        true,
+    );
+    let reply = fed_core::frame::encode_frame(&header, &[]).unwrap();
+    wire.noise
+        .send_chunk(&mut wire.stream, &reply)
+        .await
+        .unwrap();
+
+    let (manager, active) = timeout(guard, activation).await.unwrap().unwrap();
+    assert!(active.is_none(), "the session must stay closed");
+    assert!(store.is_peer_epoch_poisoned(&peer, &epoch));
+    let snapshot = health.snapshot();
+    let shown = &snapshot["peers"]["peer"];
+    assert_eq!(shown["gate_closed"], true, "{shown}");
+    // Recovery itself refused the session, not a later check.
+    assert_eq!(
+        shown["gate_closed_reason"], "session recovery incomplete",
+        "{shown}"
+    );
+    assert_eq!(shown["poisoned_ledger_epoch"], epoch.as_str(), "{shown}");
+    manager.runtime.shared.shutdown.cancel();
+    drop(manager);
+    drop(store);
+    std::fs::remove_dir_all(root).ok();
+}
+
 /// Activation answers a failed final scan with `fed_recovery_incomplete`
 /// alone, which names no cause. The store error must reach the log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
