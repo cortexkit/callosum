@@ -37,6 +37,12 @@ pub(super) enum Route {
     RemovalChallenge,
     AuthorizeRemoval,
     CancelRemoval,
+    /// All links that wait.
+    Links,
+    /// One link, whatever became of it.
+    LinkState,
+    LinkChallenge,
+    StopLink,
     OwnRemovalChallenge,
     OwnRemoval,
 }
@@ -76,6 +82,16 @@ const DEVICE_ANSWER: Codes = &[(409, "enrollment_conflict")];
 const APPROVE: Codes = &[(503, "activation_pending")];
 const REMOVAL: Codes = &[(404, "removal_not_found"), (409, "removal_already_decided")];
 const AUTHORIZE: Codes = &[(409, "removal_conflict")];
+const LINK: Codes = &[(404, "merge_not_found"), (409, "merge_already_committed")];
+/// Replaces `EVERY_ROUTE`: the service shows one link without checking who may answer it.
+const LINK_STATE: Codes = &[
+    (400, "invalid_request"),
+    (401, "auth_failed"),
+    (403, "account_not_active"),
+    (404, "merge_not_found"),
+    (429, "rate_limited"),
+    (503, "approval_unavailable"),
+];
 // These two replace `EVERY_ROUTE`: without a device token, the service can't refuse one.
 const OWN_REMOVAL_CHALLENGE: Codes = &[
     (400, "invalid_request"),
@@ -95,7 +111,7 @@ const OWN_REMOVAL: Codes = &[
 impl Route {
     fn refusals(self) -> &'static [Codes] {
         match self {
-            Self::Devices | Self::Removals => &[EVERY_ROUTE],
+            Self::Devices | Self::Removals | Self::Links => &[EVERY_ROUTE],
             Self::RegisterChallenge => &[EVERY_ROUTE, POST, CHALLENGE, REGISTER],
             Self::Register => &[EVERY_ROUTE, POST, SIGNED, REGISTER],
             Self::DeviceChallenge => &[EVERY_ROUTE, POST, CHALLENGE, CARD, DEVICE],
@@ -123,6 +139,9 @@ impl Route {
                 &[EVERY_ROUTE, POST, SIGNED, CARD, ANSWER, REMOVAL, AUTHORIZE]
             }
             Self::CancelRemoval => &[EVERY_ROUTE, POST, SIGNED, CARD, ANSWER, REMOVAL],
+            Self::LinkState => &[LINK_STATE],
+            Self::LinkChallenge => &[EVERY_ROUTE, POST, CHALLENGE, CARD, LINK],
+            Self::StopLink => &[EVERY_ROUTE, POST, SIGNED, CARD, ANSWER, LINK],
             Self::OwnRemovalChallenge => &[OWN_REMOVAL_CHALLENGE, POST],
             Self::OwnRemoval => &[OWN_REMOVAL, POST, SIGNED, CARD, ANSWER, AUTHORIZE],
         }
@@ -216,6 +235,7 @@ fn settles_the_first(route: Route, error: &ApprovalError) -> bool {
         | "enrollment_already_active"
         | "activation_pending"
         | "removal_already_decided"
+        | "merge_already_committed"
         | "phone_action_key_conflict" => true,
         _ => false,
     }

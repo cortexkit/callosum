@@ -293,6 +293,49 @@ impl MergeView {
         ))?;
         automatic_hold(self.automatic_hold.as_deref())
     }
+
+    /// Whether this account is one of the two. Either one may see the merge and stop it.
+    pub fn involves(&self, account: &str) -> bool {
+        self.lifecycle_generation_of(account).is_some()
+    }
+
+    fn lifecycle_generation_of(&self, account: &str) -> Option<&str> {
+        if account == self.primary_account {
+            Some(&self.primary_lifecycle_generation)
+        } else if account == self.secondary_account {
+            Some(&self.secondary_lifecycle_generation)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeResult {
+    pub merge: MergeView,
+}
+
+/// What the service asks a device to sign that wants to stop a merge. Stopping it is the only
+/// answer there is, so there is no `action` here as in the other challenges.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeChallenge {
+    pub challenge_id: String,
+    pub nonce: String,
+    pub expires_at_ms: String,
+    pub merge_id: String,
+    pub merge_version: String,
+    pub primary_account: String,
+    pub primary_lifecycle_generation: String,
+    pub secondary_account: String,
+    pub secondary_lifecycle_generation: String,
+    pub actor_account: String,
+    pub actor_roster: String,
+    pub actor_device_id: String,
+    pub actor_approval_generation: String,
+    pub actor_key_id: String,
+    pub transcript: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -906,6 +949,52 @@ impl RemovalChallenge {
             }
             .build(action)
             .map_err(|e| e.to_string())?,
+            &self.transcript,
+        )
+    }
+}
+
+impl MergeChallenge {
+    /// Checks every member against the merge that the person saw and the phone's registered
+    /// approval key, and builds the line to sign. The phone's account must be one of the two
+    /// that are merged, in the lifecycle in which its key was registered.
+    pub fn build_for_phone(
+        &self,
+        view: &MergeView,
+        phone: &PhoneRegistration,
+    ) -> Result<bytes::Transcript, String> {
+        phone.validate()?;
+        view.validate()?;
+        require(
+            self.merge_id == view.merge_id
+                && self.merge_version == view.state_version
+                && self.primary_account == view.primary_account
+                && self.primary_lifecycle_generation == view.primary_lifecycle_generation
+                && self.secondary_account == view.secondary_account
+                && self.secondary_lifecycle_generation == view.secondary_lifecycle_generation
+                && self.actor_account == phone.account
+                && view.lifecycle_generation_of(&phone.account)
+                    == Some(phone.lifecycle_generation.as_str())
+                && self.actor_roster == "rendezvous"
+                && self.actor_device_id == phone.device_id
+                && self.actor_approval_generation == phone.approval_generation
+                && self.actor_key_id == phone.phone_key_id,
+        )?;
+        checked_transcript(
+            bytes::MergeCancel {
+                merge_id: parse(&self.merge_id)?,
+                merge_version: parse(&self.merge_version)?,
+                primary_account: parse(&self.primary_account)?,
+                primary_lifecycle_generation: parse(&self.primary_lifecycle_generation)?,
+                secondary_account: parse(&self.secondary_account)?,
+                secondary_lifecycle_generation: parse(&self.secondary_lifecycle_generation)?,
+                actor_account: parse(&self.actor_account)?,
+                actor: parse(&self.actor_device_id)?,
+                actor_approval_generation: parse(&self.actor_approval_generation)?,
+                phone_key_id: parse(&self.actor_key_id)?,
+                challenge: challenge(&self.challenge_id, &self.nonce, &self.expires_at_ms)?,
+            }
+            .build(),
             &self.transcript,
         )
     }

@@ -1,5 +1,5 @@
-//! Answering new devices and removals from a phone, and a device's removal of itself
-//! (`docs/rdv-wire.md` §3.6).
+//! Answering new devices, removals and links of two accounts from a phone, and a device's
+//! removal of itself (`docs/rdv-wire.md` §3.6).
 //!
 //! A phone signs each answer with a P-256 key in its secure hardware, and the key store asks
 //! the person every time. So one card that the person looked at leads to one prompt and one
@@ -15,6 +15,10 @@
 //! The order is: [`ApprovalClient::register_key`] once for each enrollment of the phone, then
 //! [`ApprovalClient::list`], then [`ApprovalClient::decide`] with one of the listed cards.
 //! Cards can't be built or changed by the app, and no card is answered without one.
+//!
+//! A link is the exception among the cards: it has no code to compare and needs no approval. It
+//! happens by itself when its time comes, unless a device of either account stops it with
+//! [`Answer::Cancel`].
 //!
 //! [`ApprovalClient::remove_this_device`] takes the device itself off the account, for an app's
 //! "Sign out". It needs no card and no valid device token, and it also works for a device that
@@ -38,8 +42,8 @@ use fed_core::{
     rdv::{
         approval_key::P256Signature,
         approval_wire::{
-            ActionChallenge, EnrollmentResult, RegistrationChallenge, RemovalChallenge,
-            RemovalResult,
+            ActionChallenge, EnrollmentResult, MergeChallenge, MergeResult, RegistrationChallenge,
+            RemovalChallenge, RemovalResult,
         },
         device_approval::{Transcript, Ulid},
     },
@@ -51,7 +55,9 @@ use serde_json::Value;
 pub use error::{ApprovalError, Refusal, SignerError};
 pub use fed_core::rdv::{
     approval_key::P256PublicKey,
-    approval_wire::{EnrollmentView, PairMachine, PhoneRegistration, PredecessorView, RemovalView},
+    approval_wire::{
+        EnrollmentView, MergeView, PairMachine, PhoneRegistration, PredecessorView, RemovalView,
+    },
 };
 pub use own_removal::{ApprovalKey, OwnRemoval};
 
@@ -135,25 +141,54 @@ impl RemovalCard {
     }
 }
 
+/// Two accounts that will be linked unless a device of either one stops it. The service calls a
+/// link a merge, and so do the names that come from it, such as [`MergeView`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkCard {
+    view: MergeView,
+}
+
+impl LinkCard {
+    /// Everything to show. This account is the primary or the secondary one. The link happens
+    /// by itself, at the earliest at `execute_after_ms`.
+    pub fn view(&self) -> &MergeView {
+        &self.view
+    }
+}
+
 /// Something that waits for this person's answer. Only [`ApprovalClient`] makes cards.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Card {
     Device(DeviceCard),
     Removal(RemovalCard),
+    Link(LinkCard),
 }
 
 impl Card {
-    pub fn code(&self) -> &str {
+    /// The 12 digits of the device that the card is about. A link has none, because it's about
+    /// two accounts and not about a device's keys.
+    pub fn code(&self) -> Option<&str> {
         match self {
-            Self::Device(card) => &card.code,
-            Self::Removal(card) => &card.code,
+            Self::Device(card) => Some(&card.code),
+            Self::Removal(card) => Some(&card.code),
+            Self::Link(_) => None,
         }
     }
 
-    fn account(&self) -> &str {
+    /// Whether the card is this account's to answer. A link is for both of its accounts.
+    fn belongs_to(&self, account: &str) -> bool {
         match self {
-            Self::Device(card) => &card.view.account,
-            Self::Removal(card) => &card.view.account,
+            Self::Device(card) => card.view.account == account,
+            Self::Removal(card) => card.view.account == account,
+            Self::Link(card) => card.view.involves(account),
+        }
+    }
+
+    fn state(&self) -> &str {
+        match self {
+            Self::Device(card) => &card.view.state,
+            Self::Removal(card) => &card.view.state,
+            Self::Link(card) => &card.view.state,
         }
     }
 }
@@ -163,6 +198,7 @@ impl Card {
 pub enum CardKind {
     Device,
     Removal,
+    Link,
 }
 
 /// A listed card that failed its checks: its code doesn't follow from its keys, a key isn't a
@@ -170,7 +206,7 @@ pub enum CardKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnreadableCard {
     pub kind: CardKind,
-    /// The id of the enrollment or removal, if at least that was well-formed.
+    /// The id of the enrollment, removal or merge, if at least that was well-formed.
     pub id: Option<String>,
 }
 
@@ -184,9 +220,10 @@ pub struct PendingCards {
 /// The person's answer to one card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Answer {
-    /// Let the new device in, or let the removal happen.
+    /// Let the new device in, or let the removal happen. A link takes no approval: this answer
+    /// to one is [`ApprovalError::LinkCanOnlyBeStopped`].
     Approve,
-    /// Refuse the new device, or keep the device that was to be removed.
+    /// Refuse the new device, keep the device that was to be removed, or stop the link.
     Cancel,
 }
 
@@ -196,8 +233,9 @@ pub enum CardNow {
     /// It still waits. This card may differ from the one that was answered.
     Waiting(Box<Card>),
     /// It no longer waits, because someone answered it or its time came. The service names
-    /// the resulting state of a removal; an approved device and a refused one both just leave
-    /// the list.
+    /// the resulting state of a removal, and that of a link: `cancelled` if it was stopped,
+    /// `closing` or `merged` if it can't be stopped any more. An approved device and a refused
+    /// one both just leave the list.
     NotWaiting { state: Option<String> },
     /// The list couldn't be read, or this card in it couldn't.
     Unknown(ApprovalError),
@@ -211,6 +249,8 @@ pub enum Outcome {
     DeviceDecided(EnrollmentView),
     /// The service confirmed the removal's approval or refusal.
     RemovalDecided(RemovalView),
+    /// The service confirmed that the accounts won't be linked.
+    LinkStopped(MergeView),
     /// This answer changed nothing: the card has changed, or its challenge expired or was
     /// used. Show what is there now; answering it needs a new look and a new prompt.
     Changed { now: CardNow },
@@ -316,15 +356,16 @@ impl ApprovalClient {
             })
     }
 
-    /// Read what waits for an answer: new devices first, then removals.
+    /// Read what waits for an answer: new devices first, then removals, then links.
     pub async fn list(&self, device_token: &str) -> Result<PendingCards, ApprovalError> {
         let account = self.account(device_token)?;
-        let (devices, removals) = tokio::try_join!(
+        let (devices, removals, links) = tokio::try_join!(
             self.rows(device_token, &account, CardKind::Device),
             self.rows(device_token, &account, CardKind::Removal),
+            self.rows(device_token, &account, CardKind::Link),
         )?;
         let mut pending = PendingCards::default();
-        for row in devices.into_iter().chain(removals) {
+        for row in devices.into_iter().chain(removals).chain(links) {
             match row.read {
                 Read::Waiting(card) => pending.cards.push(*card),
                 Read::Settled { .. } => {}
@@ -350,20 +391,21 @@ impl ApprovalClient {
         answer: Answer,
         signer: &dyn ApprovalSigner,
     ) -> Result<Outcome, ApprovalError> {
+        let action = action(card, answer)?;
         let account = self.account(device_token)?;
         let public_key = key
             .validate()
             .map_err(|_| ApprovalError::InvalidRegistration)?;
         if key.account != account
             || key.device_id != self.device.to_hex()
-            || card.account() != account
+            || !card.belongs_to(&account)
         {
             return Err(ApprovalError::AccountMismatch);
         }
-        let challenge = match self.challenge(device_token, key, card, answer).await {
+        let challenge = match self.challenge(device_token, key, card, action).await {
             Ok(challenge) => challenge,
             Err(error) if is_about_the_card(&error) => {
-                return self.changed_or(device_token, card, error).await
+                return self.changed_or(device_token, &account, card, error).await
             }
             Err(error) => return Err(error),
         };
@@ -372,18 +414,21 @@ impl ApprovalClient {
             .ask(sign_with_approval_key(signer, &public_key, &challenge.line))
             .await;
         let Some(signature) = signed.transpose()? else {
-            let now = self.now(device_token, card).await;
+            let now = self.now(device_token, &account, card).await;
             return Ok(Outcome::Changed { now });
         };
         let proof = Proof {
             challenge_id: &challenge.id,
             signature,
         };
-        let error = match self.submit(device_token, card, answer, &proof).await {
+        let error = match self
+            .submit(device_token, card, answer, action, &proof)
+            .await
+        {
             Ok(outcome) => return Ok(outcome),
             Err(SignedFailure::MayHaveCounted(cause)) => {
                 return Ok(Outcome::Unconfirmed {
-                    now: self.now(device_token, card).await,
+                    now: self.now(device_token, &account, card).await,
                     cause,
                 })
             }
@@ -394,9 +439,11 @@ impl ApprovalClient {
                 code: "challenge_expired" | "challenge_spent",
                 ..
             }) => Ok(Outcome::Changed {
-                now: self.now(device_token, card).await,
+                now: self.now(device_token, &account, card).await,
             }),
-            error if is_about_the_card(&error) => self.changed_or(device_token, card, error).await,
+            error if is_about_the_card(&error) => {
+                self.changed_or(device_token, &account, card, error).await
+            }
             error => Err(error),
         }
     }
@@ -416,7 +463,7 @@ impl ApprovalClient {
         device_token: &str,
         key: &PhoneRegistration,
         card: &Card,
-        answer: Answer,
+        action: &'static str,
     ) -> Result<CheckedChallenge, ApprovalError> {
         #[derive(Serialize)]
         struct DeviceContext<'a> {
@@ -431,7 +478,10 @@ impl ApprovalClient {
             removal_version: &'a str,
             target_approval_fingerprint: &'a str,
         }
-        let action = action(card, answer);
+        #[derive(Serialize)]
+        struct LinkContext<'a> {
+            merge_version: &'a str,
+        }
         let (line, id, expires_at_ms, date_ms) = match card {
             Card::Device(DeviceCard { view, .. }) => {
                 let reply: Reply<ActionChallenge> = self
@@ -480,6 +530,27 @@ impl ApprovalClient {
                     reply.date_ms,
                 )
             }
+            Card::Link(LinkCard { view }) => {
+                let reply: Reply<MergeChallenge> = self
+                    .http
+                    .post(
+                        Route::LinkChallenge,
+                        device_token,
+                        &format!("/v1/device/merges/{}/challenge", view.merge_id),
+                        &LinkContext {
+                            merge_version: &view.state_version,
+                        },
+                    )
+                    .await?;
+                let line = reply.value.build_for_phone(view, key);
+                let challenge = reply.value;
+                (
+                    line,
+                    challenge.challenge_id,
+                    challenge.expires_at_ms,
+                    reply.date_ms,
+                )
+            }
         };
         Ok(CheckedChallenge {
             line: line.map_err(|_| ApprovalError::ChallengeMismatch)?,
@@ -493,9 +564,9 @@ impl ApprovalClient {
         device_token: &str,
         card: &Card,
         answer: Answer,
+        action: &'static str,
         proof: &Proof<'_>,
     ) -> Result<Outcome, SignedFailure> {
-        let action = action(card, answer);
         match card {
             Card::Device(DeviceCard { view, .. }) => {
                 let (route, state) = match answer {
@@ -531,6 +602,18 @@ impl ApprovalClient {
                     .post_signed(route, device_token, &path, proof, accept)
                     .await
             }
+            Card::Link(LinkCard { view }) => {
+                let path = format!("/v1/device/merges/{}/{action}", view.merge_id);
+                let accept = |MergeResult { merge }| {
+                    (merge.validate().is_ok()
+                        && same_link(&merge, view)
+                        && merge.state == "cancelled")
+                        .then_some(Outcome::LinkStopped(merge))
+                };
+                self.http
+                    .post_signed(Route::StopLink, device_token, &path, proof, accept)
+                    .await
+            }
         }
     }
 
@@ -539,32 +622,95 @@ impl ApprovalClient {
     async fn changed_or(
         &self,
         device_token: &str,
+        account: &str,
         card: &Card,
         error: ApprovalError,
     ) -> Result<Outcome, ApprovalError> {
-        match self.now(device_token, card).await {
+        match self.now(device_token, account, card).await {
             CardNow::Unknown(_) => Err(error),
             CardNow::Waiting(listed) if *listed == *card => Err(error),
             now => Ok(Outcome::Changed { now }),
         }
     }
 
-    async fn now(&self, device_token: &str, card: &Card) -> CardNow {
-        let (kind, id) = match card {
-            Card::Device(card) => (CardKind::Device, &card.view.enrollment_id),
-            Card::Removal(card) => (CardKind::Removal, &card.view.removal_id),
+    async fn now(&self, device_token: &str, account: &str, card: &Card) -> CardNow {
+        let listed = match card {
+            Card::Device(card) => {
+                self.listed(
+                    device_token,
+                    account,
+                    CardKind::Device,
+                    &card.view.enrollment_id,
+                )
+                .await
+            }
+            Card::Removal(card) => {
+                self.listed(
+                    device_token,
+                    account,
+                    CardKind::Removal,
+                    &card.view.removal_id,
+                )
+                .await
+            }
+            Card::Link(card) => {
+                self.link_now(device_token, account, &card.view.merge_id)
+                    .await
+            }
         };
-        let rows = match self.rows(device_token, card.account(), kind).await {
-            Ok(rows) => rows,
-            Err(error) => return CardNow::Unknown(error),
-        };
-        match rows.into_iter().find(|row| row.id.as_ref() == Some(id)) {
-            None => CardNow::NotWaiting { state: None },
-            Some(row) => match row.read {
+        match listed {
+            Err(error) => CardNow::Unknown(error),
+            Ok(None) => CardNow::NotWaiting { state: None },
+            Ok(Some(read)) => match read {
                 Read::Waiting(card) => CardNow::Waiting(card),
                 Read::Settled { state } => CardNow::NotWaiting { state: Some(state) },
                 Read::Unreadable => CardNow::Unknown(ApprovalError::InvalidReply),
             },
+        }
+    }
+
+    async fn listed(
+        &self,
+        device_token: &str,
+        account: &str,
+        kind: CardKind,
+        id: &str,
+    ) -> Result<Option<Read>, ApprovalError> {
+        let rows = self.rows(device_token, account, kind).await?;
+        Ok(rows
+            .into_iter()
+            .find(|row| row.id.as_deref() == Some(id))
+            .map(|row| row.read))
+    }
+
+    /// One link by its id. A link that was stopped or that happened leaves the list, so only
+    /// this tells which of the two it was.
+    async fn link_now(
+        &self,
+        device_token: &str,
+        account: &str,
+        id: &str,
+    ) -> Result<Option<Read>, ApprovalError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Found {
+            merge: Value,
+        }
+        let path = format!("/v1/device/merges/{id}");
+        let found: Result<Reply<Found>, _> = self
+            .http
+            .get(Route::LinkState, device_token, &path, None)
+            .await;
+        match found {
+            Ok(reply) => {
+                let row = Row::read(CardKind::Link, account, reply.value.merge);
+                if row.id.as_deref() != Some(id) {
+                    return Err(ApprovalError::InvalidReply);
+                }
+                Ok(Some(row.read))
+            }
+            Err(ApprovalError::Refused(refusal)) if refusal.code == "merge_not_found" => Ok(None),
+            Err(error) => Err(error),
         }
     }
 
@@ -578,6 +724,7 @@ impl ApprovalClient {
             let values = match kind {
                 CardKind::Device => self.device_rows(device_token).await?,
                 CardKind::Removal => self.removal_rows(device_token).await?,
+                CardKind::Link => self.link_rows(device_token).await?,
             };
             Ok(values
                 .into_iter()
@@ -607,6 +754,26 @@ impl ApprovalClient {
             return Err(ApprovalError::InvalidReply);
         }
         Ok(page.enrollments)
+    }
+
+    async fn link_rows(&self, device_token: &str) -> Result<Vec<Value>, ApprovalError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Page {
+            merges: Vec<Value>,
+            #[serde(deserialize_with = "required_nullable")]
+            cursor: Option<String>,
+        }
+        let page: Page = self
+            .http
+            .get(Route::Links, device_token, "/v1/device/merges", None)
+            .await?
+            .value;
+        // One page, as for new devices.
+        if page.cursor.is_some() {
+            return Err(ApprovalError::InvalidReply);
+        }
+        Ok(page.merges)
     }
 
     async fn removal_rows(&self, device_token: &str) -> Result<Vec<Value>, ApprovalError> {
@@ -676,45 +843,52 @@ impl Row {
         let id_member = match kind {
             CardKind::Device => "enrollment_id",
             CardKind::Removal => "removal_id",
+            CardKind::Link => "merge_id",
         };
         let id = value[id_member]
             .as_str()
             .filter(|id| id.parse::<Ulid>().is_ok())
             .map(str::to_owned);
-        let read = match kind {
+        let card = match kind {
             CardKind::Device => serde_json::from_value::<EnrollmentView>(value)
                 .ok()
                 .and_then(|view| {
                     let code = view.validate().ok()?;
-                    let state = view.state.clone();
-                    (view.account == account)
-                        .then_some((state, Card::Device(DeviceCard { view, code })))
+                    Some(Card::Device(DeviceCard { view, code }))
                 }),
             CardKind::Removal => {
                 serde_json::from_value::<RemovalView>(value)
                     .ok()
                     .and_then(|view| {
                         let code = view.validate().ok()?;
-                        let state = view.state.clone();
-                        (view.account == account)
-                            .then_some((state, Card::Removal(RemovalCard { view, code })))
+                        Some(Card::Removal(RemovalCard { view, code }))
                     })
             }
+            CardKind::Link => serde_json::from_value::<MergeView>(value)
+                .ok()
+                .and_then(|view| {
+                    view.validate().ok()?;
+                    Some(Card::Link(LinkCard { view }))
+                }),
         };
-        let read = match read {
-            Some((state, card)) if state == "pending" => Read::Waiting(Box::new(card)),
-            Some((state, _)) => Read::Settled { state },
+        let read = match card.filter(|card| card.belongs_to(account)) {
+            Some(card) if card.state() == "pending" => Read::Waiting(Box::new(card)),
+            Some(card) => Read::Settled {
+                state: card.state().to_owned(),
+            },
             None => Read::Unreadable,
         };
         Self { kind, id, read }
     }
 }
 
-fn action(card: &Card, answer: Answer) -> &'static str {
+/// The word for this answer in the service's addresses and challenges.
+fn action(card: &Card, answer: Answer) -> Result<&'static str, ApprovalError> {
     match (card, answer) {
-        (Card::Device(_), Answer::Approve) => "approve",
-        (Card::Removal(_), Answer::Approve) => "authorize",
-        (_, Answer::Cancel) => "cancel",
+        (Card::Device(_), Answer::Approve) => Ok("approve"),
+        (Card::Removal(_), Answer::Approve) => Ok("authorize"),
+        (Card::Link(_), Answer::Approve) => Err(ApprovalError::LinkCanOnlyBeStopped),
+        (_, Answer::Cancel) => Ok("cancel"),
     }
 }
 
@@ -747,7 +921,8 @@ async fn sign_with_approval_key(
 
 /// Failures that a card which has changed in the meantime explains. The service answers a
 /// question about an older version of a card with `invalid_request`, and a signed answer to a card
-/// that another device decided meanwhile with `enrollment_conflict`.
+/// that another device decided meanwhile with `enrollment_conflict`. `merge_already_committed` is
+/// also the answer for a link that was stopped, so only a new look tells what became of it.
 fn is_about_the_card(error: &ApprovalError) -> bool {
     match error {
         ApprovalError::ChallengeMismatch => true,
@@ -760,6 +935,8 @@ fn is_about_the_card(error: &ApprovalError) -> bool {
                 | "enrollment_already_active"
                 | "removal_not_found"
                 | "removal_already_decided"
+                | "merge_not_found"
+                | "merge_already_committed"
         ),
         _ => false,
     }
@@ -787,4 +964,12 @@ fn same_removal(decided: &RemovalView, card: &RemovalView) -> bool {
         && decided.target_approval_fingerprint == card.target_approval_fingerprint
         && decided.ed25519_pubkey_hex == card.ed25519_pubkey_hex
         && decided.x25519_pubkey_hex == card.x25519_pubkey_hex
+}
+
+fn same_link(stopped: &MergeView, card: &MergeView) -> bool {
+    stopped.merge_id == card.merge_id
+        && stopped.primary_account == card.primary_account
+        && stopped.primary_lifecycle_generation == card.primary_lifecycle_generation
+        && stopped.secondary_account == card.secondary_account
+        && stopped.secondary_lifecycle_generation == card.secondary_lifecycle_generation
 }

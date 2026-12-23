@@ -1,7 +1,7 @@
 //! Approvals against a fake account service, with the service's recorded phone set.
 //!
-//! The recorded set also covers joining two accounts and a new phone's own waiting (`collect`,
-//! `refresh`, `withdraw`), which this module doesn't do. The tests name those routes and fail if
+//! The recorded set also covers a new phone's own waiting (`collect`, `refresh`, `withdraw`),
+//! which this module doesn't do. The tests name those routes and fail if
 //! the set grows another one. A device's removal of itself has its own tests in `own_removal`.
 
 use std::{
@@ -45,6 +45,10 @@ const ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
 const PHONE: &str = "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f";
 const DEVICES: &str = "/v1/device/approvals";
 const REMOVALS: &str = "/v1/device/removals";
+const LINKS: &str = "/v1/device/merges";
+/// The other account of the recorded link, and its lifecycle generation there.
+const SECONDARY: (&str, &str) = ("01ARZ3NDEKTSV4RRFFQ69G5FAY", "9007199254740991");
+const THIRD: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAZ";
 const REGISTER_CHALLENGE: &str = "/v1/device-action-keys/challenge";
 const REGISTER: &str = "/v1/device-action-keys/register";
 const REVOKED: &str = r#"{"error":"revoked","message":"device token revoked"}"#;
@@ -188,6 +192,7 @@ impl Service {
         };
         service.set(DEVICES, [ok(r#"{"enrollments":[],"cursor":null}"#)]);
         service.set(REMOVALS, [ok(r#"{"removals":[],"cursor":null}"#)]);
+        service.set(LINKS, [ok(r#"{"merges":[],"cursor":null}"#)]);
         service
     }
 
@@ -198,10 +203,16 @@ impl Service {
             .insert(path.into(), replies.into_iter().collect());
     }
 
-    /// Put this view on the list it belongs to.
+    /// Put this view on the list it belongs to. A link can also be read by its id.
     fn waiting(&self, view: &Value) {
         if view.get("enrollment_id").is_some() {
             self.set(DEVICES, [ok(json!({"enrollments":[view],"cursor":null}))]);
+        } else if view.get("merge_id").is_some() {
+            self.set(LINKS, [ok(json!({"merges":[view],"cursor":null}))]);
+            self.set(
+                &format!("{LINKS}/{}", text(view, "merge_id")),
+                [ok(json!({ "merge": view }))],
+            );
         } else {
             self.set(REMOVALS, [ok(json!({"removals":[view],"cursor":null}))]);
         }
@@ -294,7 +305,11 @@ impl ApprovalSigner for Person {
 }
 
 fn token_for(device: &str) -> String {
-    let claims = json!({"account_id": ACCOUNT, "x25519_pubkey_hex": device,
+    token_in(ACCOUNT, device)
+}
+
+fn token_in(account: &str, device: &str) -> String {
+    let claims = json!({"account_id": account, "x25519_pubkey_hex": device,
         "token_id": ID, "token_version": "1", "expires_at_ms": "1"});
     format!("{}.seal", URL_SAFE_NO_PAD.encode(claims.to_string()))
 }
@@ -351,7 +366,7 @@ fn route(name: &str) -> Value {
 fn answer_of(route: &str) -> Answer {
     match route {
         "approve" | "removalAuthorize" => Answer::Approve,
-        "cancel" | "removalCancel" => Answer::Cancel,
+        "cancel" | "removalCancel" | "mergeCancel" => Answer::Cancel,
         _ => panic!("{route} answers no card"),
     }
 }
@@ -373,7 +388,23 @@ async fn ready(route: &Value) -> (Service, Card, Answer) {
     (service, card, answer_of(text(route, "route")))
 }
 
-const DECISIONS: [&str; 4] = ["approve", "cancel", "removalAuthorize", "removalCancel"];
+const DECISIONS: [&str; 5] = [
+    "approve",
+    "cancel",
+    "removalAuthorize",
+    "removalCancel",
+    "mergeCancel",
+];
+
+/// A confirmed answer, written as the service writes it.
+fn confirmed(outcome: Outcome) -> Value {
+    match outcome {
+        Outcome::DeviceDecided(view) => json!({ "enrollment": view }),
+        Outcome::RemovalDecided(view) => json!({ "removal": view }),
+        Outcome::LinkStopped(view) => json!({ "merge": view }),
+        other => panic!("not confirmed: {other:?}"),
+    }
+}
 
 #[tokio::test]
 async fn approvals_send_the_recorded_requests_for_every_decision() {
@@ -383,11 +414,7 @@ async fn approvals_send_the_recorded_requests_for_every_decision() {
         let person = Person::new();
         let outcome = decide(&service, &card, answer, &person).await.unwrap();
         let expected: Value = serde_json::from_str(text(&route, "success_body")).unwrap();
-        match outcome {
-            Outcome::DeviceDecided(view) => assert_eq!(json!({ "enrollment": view }), expected),
-            Outcome::RemovalDecided(view) => assert_eq!(json!({ "removal": view }), expected),
-            other => panic!("{name}: {other:?}"),
-        }
+        assert_eq!(confirmed(outcome), expected, "{name}");
         assert_eq!(person.asked(), 1);
         let request = |part: &str| {
             let request = &route[part];
@@ -409,14 +436,7 @@ async fn approvals_send_the_recorded_requests_for_every_decision() {
         .collect();
     assert_eq!(
         others,
-        [
-            "mergeCancel",
-            "register",
-            "selfRevoke",
-            "collect",
-            "refresh",
-            "withdraw"
-        ]
+        ["register", "selfRevoke", "collect", "refresh", "withdraw"]
     );
 }
 
@@ -470,6 +490,16 @@ async fn approvals_read_recorded_refusals_and_refuse_recorded_bad_answers() {
 
 /// The card that a recorded challenge asks about.
 fn view_of(challenge: &Value) -> Value {
+    if challenge.get("merge_id").is_some() {
+        let mut view = route("mergeCancel")["view"].clone();
+        for (member, value) in view.as_object_mut().unwrap() {
+            if let Some(asked) = challenge.get(member) {
+                *value = asked.clone();
+            }
+        }
+        view["state_version"] = challenge["merge_version"].clone();
+        return view;
+    }
     let device = challenge.get("enrollment_id").is_some();
     let mut view = json!({"account": challenge["account"], "device_name": "Example device",
         "platform": "linux", "signin_method": "email", "created_at_ms": "1", "state": "pending",
@@ -513,6 +543,10 @@ fn view_of(challenge: &Value) -> Value {
 }
 
 fn paths(challenge: &Value) -> (String, String) {
+    if challenge.get("merge_id").is_some() {
+        let base = format!("{LINKS}/{ID}");
+        return (format!("{base}/challenge"), format!("{base}/cancel"));
+    }
     let action = text(challenge, "action");
     if challenge.get("enrollment_id").is_some() {
         let base = format!("{DEVICES}/{ID}");
@@ -524,7 +558,8 @@ fn paths(challenge: &Value) -> (String, String) {
 }
 
 fn choice_of(challenge: &Value) -> Answer {
-    if challenge["action"] == "cancel" {
+    // A link has only one answer, so its challenge names no action.
+    if challenge["action"] == "cancel" || challenge.get("merge_id").is_some() {
         Answer::Cancel
     } else {
         Answer::Approve
@@ -539,7 +574,7 @@ async fn approvals_refuse_every_recorded_bad_challenge_before_the_key_is_asked()
         .iter()
         .map(|row| &row["challenge"])
         .collect();
-    let mut merges = 0;
+    let mut links = 0;
     let mut cases = 0;
     let named = |row: &Value| row.get("name").map_or(String::new(), Value::to_string);
     for (row, bad) in rows(&set, "challenge_rejections")
@@ -553,7 +588,6 @@ async fn approvals_refuse_every_recorded_bad_challenge_before_the_key_is_asked()
         )
     {
         match text(row, "family") {
-            "M" => merges += 1,
             // Fingerprints and a new phone's own possession lines: fed-core's tests.
             "F" | "P" => {}
             "R" => {
@@ -571,9 +605,15 @@ async fn approvals_refuse_every_recorded_bad_challenge_before_the_key_is_asked()
                 let card = good
                     .iter()
                     .find(|good| {
-                        ["action", "target_roster", "kind", "enrollment_id"]
-                            .iter()
-                            .all(|name| good.get(*name) == bad.get(*name))
+                        [
+                            "action",
+                            "target_roster",
+                            "kind",
+                            "enrollment_id",
+                            "merge_id",
+                        ]
+                        .iter()
+                        .all(|name| good.get(*name) == bad.get(*name))
                             && good.get("predecessor").is_some_and(Value::is_null)
                                 == bad.get("predecessor").is_some_and(Value::is_null)
                     })
@@ -597,24 +637,31 @@ async fn approvals_refuse_every_recorded_bad_challenge_before_the_key_is_asked()
                 assert_eq!(person.asked(), 0, "{}", named(row));
                 assert_eq!(service.posts(), [paths(bad).0]);
                 cases += 1;
+                links += usize::from(text(row, "family") == "M");
             }
         }
     }
-    assert_eq!((merges, cases), (10, 175));
+    assert_eq!((links, cases), (10, 185));
 }
 
 /// One changed member at a time, and each with the line the service would build from it, so
 /// that comparing the line alone wouldn't notice.
 #[tokio::test]
 async fn approvals_refuse_a_challenge_with_any_other_member() {
-    const LINE: [&str; 2] = [
+    const LINE: [&str; 3] = [
         "account lifecycle_generation target_roster enrollment_id enrollment_version target_device_id target_approval_fingerprint - - - approver_roster approver_device_id approver_generation actor_key_id challenge_id nonce expires_at_ms",
         "account lifecycle_generation removal_id removal_version kind target_roster target_device_id target_approval_generation target_approval_fingerprint actor_roster actor_device_id actor_approval_generation actor_key_id challenge_id nonce expires_at_ms",
+        "merge_id merge_version primary_account primary_lifecycle_generation secondary_account secondary_lifecycle_generation actor_account actor_roster actor_device_id actor_approval_generation actor_key_id challenge_id nonce expires_at_ms",
     ];
     // New with every challenge, so there is nothing to compare them with but the line.
     const FRESH: [&str; 3] = ["challenge_id", "nonce", "expires_at_ms"];
     let other_ed = "8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c";
-    for (name, order) in [("cancel", LINE[0]), ("removalAuthorize", LINE[1])] {
+    let other_device = route("removalAuthorize")["view"]["target_device_id"].clone();
+    for (name, order, members) in [
+        ("cancel", LINE[0], 19),
+        ("removalAuthorize", LINE[1], 20),
+        ("mergeCancel", LINE[2], 15),
+    ] {
         let route = route(name);
         let challenge: Value = serde_json::from_str(text(&route, "challenge_body")).unwrap();
         let tag = text(&challenge, "transcript").split('|').next().unwrap();
@@ -636,10 +683,8 @@ async fn approvals_refuse_a_challenge_with_any_other_member() {
                 "target_roster" | "approver_roster" | "actor_roster" => json!("machine"),
                 "target_approval_fingerprint" => json!("ab".repeat(32)),
                 "target_device_id" | "x25519_pubkey_hex" => json!(PHONE),
-                "approver_device_id" | "actor_device_id" => {
-                    json!(challenge["target_device_id"])
-                }
-                _ if value.as_str().unwrap().len() == 26 => json!("01ARZ3NDEKTSV4RRFFQ69G5FAZ"),
+                "approver_device_id" | "actor_device_id" => other_device.clone(),
+                _ if value.as_str().unwrap().len() == 26 => json!(THIRD),
                 _ => json!("9"),
             };
             assert_ne!(bad[member], *value, "{member}");
@@ -669,7 +714,7 @@ async fn approvals_refuse_a_challenge_with_any_other_member() {
             }
             changed += 1;
         }
-        assert_eq!(changed, 20 - usize::from(name == "cancel"), "{name}");
+        assert_eq!(changed, members, "{name}");
     }
 }
 
@@ -691,6 +736,14 @@ async fn approvals_lists_recorded_pages_and_refuses_bad_ones() {
     let page: Value = serde_json::from_str(text(&removals, "success_body")).unwrap();
     service.set(REMOVALS, [ok(&page)]);
     service.set(next, [ok(json!({"removals": [], "cursor": null}))]);
+    let link = route("mergeCancel")["view"].clone();
+    // It still is on the service's list, but nobody can stop it any more.
+    let mut closing = link.clone();
+    closing["state"] = json!("closing");
+    service.set(
+        LINKS,
+        [ok(json!({"merges": [closing, link], "cursor": null}))],
+    );
     let pending = list(&service).await.unwrap();
     let mut paths: Vec<_> = service
         .take_requests()
@@ -698,20 +751,32 @@ async fn approvals_lists_recorded_pages_and_refuses_bad_ones() {
         .map(|(p, _)| p)
         .collect();
     paths.sort();
-    assert_eq!(paths, [DEVICES, REMOVALS, next]);
+    assert_eq!(paths, [DEVICES, LINKS, REMOVALS, next]);
     assert!(pending.unreadable.is_empty());
     let recorded_views = json!([
         serde_json::from_str::<Value>(text(&devices, "success_body")).unwrap()["enrollments"],
         page["removals"]
     ]);
-    let (mut new, mut leaving) = (Vec::new(), Vec::new());
+    let (mut new, mut leaving, mut linking) = (Vec::new(), Vec::new(), Vec::new());
     for card in &pending.cards {
-        match card {
-            Card::Device(card) => new.push(json!(card.view())),
-            Card::Removal(card) => leaving.push(json!(card.view())),
-        }
-        assert_eq!(card.code().len(), 14);
+        let (code_length, earlier) = match card {
+            Card::Device(card) => {
+                new.push(json!(card.view()));
+                (Some(14), leaving.len() + linking.len())
+            }
+            Card::Removal(card) => {
+                leaving.push(json!(card.view()));
+                (Some(14), linking.len())
+            }
+            Card::Link(card) => {
+                linking.push(json!(card.view()));
+                (None, 0)
+            }
+        };
+        assert_eq!(card.code().map(str::len), code_length);
+        assert_eq!(earlier, 0, "the order is devices, removals, links");
     }
+    assert_eq!(linking, [link]);
     let pending_only = |views: &Value| -> Vec<Value> {
         views
             .as_array()
@@ -740,7 +805,7 @@ async fn approvals_lists_recorded_pages_and_refuses_bad_ones() {
             }
         }
     }
-    // A cursor that never ends, and one on the list that has a single page.
+    // A cursor that never ends, and one on the lists that have a single page.
     let service = Service::new().await;
     service.set(REMOVALS, [ok(json!({"removals": [], "cursor": "again"}))]);
     service.set(
@@ -750,6 +815,9 @@ async fn approvals_lists_recorded_pages_and_refuses_bad_ones() {
     assert_eq!(list(&service).await, Err(ApprovalError::InvalidReply));
     let service = Service::new().await;
     service.set(DEVICES, [ok(json!({"enrollments": [], "cursor": "more"}))]);
+    assert_eq!(list(&service).await, Err(ApprovalError::InvalidReply));
+    let service = Service::new().await;
+    service.set(LINKS, [ok(json!({"merges": [], "cursor": "more"}))]);
     assert_eq!(list(&service).await, Err(ApprovalError::InvalidReply));
 }
 
@@ -819,6 +887,7 @@ async fn approvals_show_a_name_without_hidden_characters() {
         let (shown, kept) = match only_card(&service).await {
             Card::Device(card) => (card.display_name(), card.view().device_name.clone()),
             Card::Removal(card) => (card.display_name(), card.view().device_name.clone()),
+            Card::Link(_) => panic!("a link has no device name"),
         };
         assert_eq!(
             (shown.as_str(), kept.as_str()),
@@ -880,7 +949,7 @@ async fn approvals_read_the_list_again_when_a_reply_is_lost() {
     let state = Some("retiring".to_owned());
     assert_eq!(now, CardNow::NotWaiting { state });
 
-    for path in [DEVICES, REMOVALS] {
+    for path in [DEVICES, REMOVALS, LINKS] {
         let service = Service::new().await;
         service.set(path, [Reply::Lost]);
         assert_eq!(list(&service).await, Err(ApprovalError::Transport));
@@ -1435,11 +1504,7 @@ async fn approvals_the_repeat_after_a_lost_answer_gets_the_stored_one() {
         let person = Person::new();
         let outcome = decide(&service, &card, choice, &person).await.unwrap();
         let expected: Value = serde_json::from_str(text(&route, "success_body")).unwrap();
-        match outcome {
-            Outcome::DeviceDecided(view) => assert_eq!(json!({ "enrollment": view }), expected),
-            Outcome::RemovalDecided(view) => assert_eq!(json!({ "removal": view }), expected),
-            other => panic!("{name} {first:?}: {other:?}"),
-        }
+        assert_eq!(confirmed(outcome), expected, "{name} {first:?}");
         assert_eq!(person.asked(), 1);
         service.assert_signed_requests(2, name);
     }))
@@ -1527,7 +1592,7 @@ async fn approvals_only_a_refusal_after_the_look_at_the_stored_answer_settles_a_
 
 #[tokio::test]
 async fn approvals_a_revoked_token_asks_for_a_new_one_on_every_route() {
-    for path in [DEVICES, REMOVALS] {
+    for path in [DEVICES, REMOVALS, LINKS] {
         let service = Service::new().await;
         service.set(path, [answer(401, REVOKED)]);
         assert_eq!(list(&service).await, Err(ApprovalError::RenewToken));
@@ -1597,4 +1662,265 @@ async fn approvals_repeat_when_the_first_request_gets_no_answer_at_all() {
     assert!(matches!(outcome, Outcome::DeviceDecided(_)), "{outcome:?}");
     assert_eq!(person.asked(), 1);
     service.assert_signed_requests(2, "silence");
+}
+
+#[tokio::test]
+async fn approvals_a_link_can_only_be_stopped() {
+    let route = route("mergeCancel");
+    let (service, card, _) = ready(&route).await;
+    let person = Person::new();
+    let error = decide(&service, &card, Answer::Approve, &person)
+        .await
+        .unwrap_err();
+    assert_eq!(error, ApprovalError::LinkCanOnlyBeStopped);
+    assert!(error.to_string().contains("only be stopped"), "{error}");
+    assert_eq!(person.asked(), 0);
+    assert!(service.take_requests().is_empty());
+}
+
+#[tokio::test]
+async fn approvals_either_account_of_a_link_can_stop_it_and_no_third_one() {
+    let route = route("mergeCancel");
+    let (service, card, answer) = ready(&route).await;
+    let client = service.client();
+
+    // The recorded phone, but in the other account. Only what names the actor's account changes.
+    let (account, lifecycle_generation) = SECONDARY;
+    let mut challenge: Value = serde_json::from_str(text(&route, "challenge_body")).unwrap();
+    let mut fields: Vec<_> = text(&challenge, "transcript").split('|').collect();
+    assert_eq!(fields[8], ACCOUNT);
+    fields[8] = account;
+    let line = fields.join("|");
+    challenge["actor_account"] = json!(account);
+    challenge["transcript"] = json!(line);
+    service.set(text(&route["challenge_request"], "path"), [ok(&challenge)]);
+    let token = token_in(account, PHONE);
+    let key = PhoneRegistration {
+        account: account.into(),
+        lifecycle_generation: lifecycle_generation.into(),
+        ..registration()
+    };
+    let listed = guarded(client.list(&token)).await.unwrap();
+    assert_eq!(listed.cards, [card]);
+    service.take_requests();
+    let person = Person::new();
+    let outcome = guarded(client.decide(&token, &key, &listed.cards[0], answer, &person))
+        .await
+        .unwrap();
+    let expected: Value = serde_json::from_str(text(&route, "success_body")).unwrap();
+    assert_eq!(confirmed(outcome), expected);
+    assert_eq!(person.asked(), 1);
+    let sent: Value = serde_json::from_str(&service.take_requests()[1].1).unwrap();
+    let signature: Signature = person.key.sign(line.as_bytes());
+    let signature = signature.normalize_s().unwrap_or(signature);
+    assert_eq!(
+        text(&sent, "signature"),
+        hex::encode(signature.to_bytes()),
+        "the line that names the secondary account"
+    );
+
+    // A third account can neither read this link as its own nor answer it.
+    let token = token_in(THIRD, PHONE);
+    let key = PhoneRegistration {
+        account: THIRD.into(),
+        ..registration()
+    };
+    let strange = guarded(client.list(&token)).await.unwrap();
+    assert!(strange.cards.is_empty(), "{strange:?}");
+    assert_eq!(strange.unreadable.len(), 1);
+    assert_eq!(strange.unreadable[0].kind, CardKind::Link);
+    assert_eq!(strange.unreadable[0].id.as_deref(), Some(ID));
+    service.take_requests();
+    let person = Person::new();
+    let result = guarded(client.decide(&token, &key, &listed.cards[0], answer, &person)).await;
+    assert_eq!(result, Err(ApprovalError::AccountMismatch));
+    assert_eq!(person.asked(), 0);
+    assert!(service.take_requests().is_empty());
+}
+
+/// The service gives the same refusal whether the link was stopped or has happened, and its list
+/// has neither. Only the link itself tells.
+#[tokio::test]
+async fn approvals_a_link_that_ended_meanwhile_comes_back_with_its_state() {
+    let refusal = || answer(409, json!({"error": "merge_already_committed"}));
+    let route = route("mergeCancel");
+    for state in ["cancelled", "closing", "merged"] {
+        for (part, replies, asked, posts) in [
+            ("challenge_request", vec![refusal()], 0, 1),
+            ("decision_request", vec![refusal()], 1, 2),
+            // The first answer was lost. The repeat tells that the first request didn't count.
+            ("decision_request", vec![Reply::Lost, refusal()], 1, 3),
+        ] {
+            let (service, card, choice) = ready(&route).await;
+            service.set(text(&route[part], "path"), replies);
+            let mut ended = route["view"].clone();
+            ended["state"] = json!(state);
+            ended["state_version"] = json!("2");
+            service.waiting(&ended);
+            service.set(LINKS, [ok(json!({"merges": [], "cursor": null}))]);
+            let person = Person::new();
+            let result = decide(&service, &card, choice, &person).await.unwrap();
+            let now = CardNow::NotWaiting {
+                state: Some(state.into()),
+            };
+            assert_eq!(result, Outcome::Changed { now }, "{part}");
+            assert_eq!((person.asked(), service.posts().len()), (asked, posts));
+        }
+    }
+}
+
+/// Every recorded answer to the question what became of one link.
+#[tokio::test]
+async fn approvals_read_one_link_as_recorded() {
+    let reads = recorded("reads");
+    let read = rows(&reads, "routes")
+        .iter()
+        .find(|route| route["route"] == "mergeStatus")
+        .unwrap();
+    let route = route("mergeCancel");
+    let path = text(&read["request"], "path");
+    let look = |reply: Reply| {
+        let route = &route;
+        async move {
+            let (service, card, choice) = ready(route).await;
+            // After this refusal the client always looks at the card again.
+            let expired = answer(409, json!({"error": "challenge_expired"}));
+            service.set(text(&route["decision_request"], "path"), [expired]);
+            service.set(path, [reply]);
+            let outcome = decide(&service, &card, choice, &Person::new()).await;
+            let Ok(Outcome::Changed { now }) = outcome else {
+                panic!("{outcome:?}");
+            };
+            let last = service.take_requests().pop().unwrap();
+            assert_eq!(last, (path.to_owned(), String::new()));
+            (now, card)
+        }
+    };
+    let (now, card) = look(ok(text(read, "success_body"))).await;
+    assert_eq!(now, CardNow::Waiting(Box::new(card)));
+    for case in rows(read, "refusals") {
+        let status = u16::try_from(case["status_code"].as_u64().unwrap()).unwrap();
+        let body: Value = serde_json::from_str(text(case, "body")).unwrap();
+        let (now, _) = look(answer(status, &body)).await;
+        if body["error"] == "merge_not_found" {
+            assert_eq!(now, CardNow::NotWaiting { state: None });
+            continue;
+        }
+        let CardNow::Unknown(ApprovalError::Refused(refusal)) = now else {
+            panic!("{case}: {now:?}");
+        };
+        assert_eq!(
+            (refusal.status, json!(refusal.code)),
+            (status, body["error"].clone())
+        );
+    }
+    let mut bad: Vec<_> = rows(read, "reply_rejections")
+        .iter()
+        .map(|case| answer(200, text(case, "body")))
+        .collect();
+    assert_eq!(bad.len(), 1);
+    // Another link than the one that was asked for, a link of two other accounts, and a refusal
+    // that belongs to the routes where a device answers.
+    for (member, value) in [("merge_id", THIRD), ("primary_account", THIRD)] {
+        let mut view = route["view"].clone();
+        view[member] = json!(value);
+        bad.push(ok(json!({ "merge": view })));
+    }
+    bad.push(answer(401, json!({"error": "approver_removed"})));
+    for reply in bad {
+        let (now, _) = look(reply.clone()).await;
+        assert_eq!(
+            now,
+            CardNow::Unknown(ApprovalError::InvalidReply),
+            "{reply:?}"
+        );
+    }
+}
+
+/// The refusals that `docs/rdv-wire.md` lists for the two requests that stop a link, while the
+/// link still waits. One from another route's list is an unreadable answer.
+#[tokio::test]
+async fn approvals_know_the_refusals_of_the_link_routes() {
+    let route = &route("mergeCancel");
+    const BOTH: [(u16, &str); 5] = [
+        (401, "approver_removed"),
+        (403, "device_approval_required"),
+        (404, "merge_not_found"),
+        (409, "approver_changed"),
+        (409, "merge_already_committed"),
+    ];
+    let challenge = [
+        (429, "challenge_limit", true),
+        (409, "challenge_expired", false),
+        (409, "sequence_exhausted", false),
+        (404, "removal_not_found", false),
+    ];
+    let decision = [
+        (401, "signature_invalid", true),
+        (409, "sequence_exhausted", true),
+        (429, "challenge_limit", false),
+        (409, "removal_already_decided", false),
+        (409, "enrollment_conflict", false),
+    ];
+    for (part, cases) in [
+        ("challenge_request", &challenge[..]),
+        ("decision_request", &decision[..]),
+    ] {
+        let both = BOTH.iter().map(|(status, code)| (*status, *code, true));
+        join_all(
+            both.chain(cases.iter().copied())
+                .map(|(status, code, known)| async move {
+                    let (service, card, choice) = ready(route).await;
+                    let mut body = json!({ "error": code });
+                    if status == 429 {
+                        body["retry_after_s"] = json!(60);
+                    }
+                    service.set(text(&route[part], "path"), [answer(status, body)]);
+                    let result = decide(&service, &card, choice, &Person::new()).await;
+                    let found = match result {
+                        Err(ApprovalError::Refused(refusal)) => {
+                            assert_eq!((refusal.status, refusal.code), (status, code));
+                            true
+                        }
+                        Err(ApprovalError::InvalidReply) => false,
+                        Ok(Outcome::Unconfirmed { cause, .. }) => {
+                            assert_eq!(cause, ApprovalError::InvalidReply);
+                            false
+                        }
+                        other => panic!("{part} {code}: {other:?}"),
+                    };
+                    assert_eq!(found, known, "{part} {code}");
+                }),
+        )
+        .await;
+    }
+}
+
+/// A view that doesn't say that exactly this link was stopped confirms nothing.
+#[tokio::test]
+async fn approvals_a_link_is_stopped_only_if_the_service_says_so() {
+    let route = &route("mergeCancel");
+    let cases = [
+        ("state", "merged"),
+        ("state", "pending"),
+        ("merge_id", THIRD),
+        ("primary_account", THIRD),
+        ("secondary_account", THIRD),
+        ("primary_lifecycle_generation", "1"),
+        ("secondary_lifecycle_generation", "1"),
+    ];
+    join_all(cases.map(|(member, value)| async move {
+        let (service, card, choice) = ready(route).await;
+        let mut done: Value = serde_json::from_str(text(route, "success_body")).unwrap();
+        done["merge"][member] = json!(value);
+        service.set(text(&route["decision_request"], "path"), [ok(done)]);
+        let result = decide(&service, &card, choice, &Person::new()).await;
+        let expected = Outcome::Unconfirmed {
+            now: CardNow::Waiting(Box::new(card)),
+            cause: ApprovalError::InvalidReply,
+        };
+        assert_eq!(result, Ok(expected), "{member} {value}");
+        service.assert_signed_requests(2, member);
+    }))
+    .await;
 }
