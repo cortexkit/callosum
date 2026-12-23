@@ -256,8 +256,8 @@ token. The service selects the account's storage from that token's account
 before looking up the device public key in the path, so the lookup cannot reveal
 whether a device exists in another account. No new authorization argument is
 involved: a current device may already submit a push to any device in its
-account, and this read only supplies the addressing material needed to compose
-that permitted submission.
+account, and this read only supplies what that permitted submission needs: the
+sealing key and which platforms have a route.
 
 The response is a discriminated union, not a shape with nullable fields:
 
@@ -269,6 +269,13 @@ The response is a discriminated union, not a shape with nullable fields:
 | `{ state: "no_route" }` | The target has a sealing key but no deliverable route. Launch it and register a route. |
 | `{ state: "no_route", reason: "delivery_fenced" }` | The target has routes, but every one is latched disabled (`delivery_disabled != 0`). A latched route survives a matching fingerprint refresh, so re-registering does not clear it; re-enroll the device instead. |
 | `{ state: "ready", push_seal_pubkey, routes }` | The key and every deliverable `{ environment, platform_token }` route are present. |
+
+`platform_token` in this answer is **not the phone's address**. It's a name for the
+route that changes whenever the address does: `SHA-256("ck-push-route-v1" || 0x00 ||
+environment || 0x00 || address)` as 64 lowercase hex digits. A sender uses it to tell
+a new route from one that the service has reported as gone. With the address itself, a
+device that is later removed from the account could go on alerting the phone from
+another account.
 
 `environment` names the platform that issued the token (§3.1). A reader accepts
 any well-formed name (1–32 of `a-z 0-9 _ -`), so that a new platform's routes
@@ -833,10 +840,11 @@ mutable-content, `apns-push-type: background`, and priority 5 as APNs requires.
 Both classes carry the collapse header. The service measures the exact
 serialized JSON against APNs's 4096-byte cap before sending it.
 
-Alert budgets are `push-src:<sender>` and `push-dst:<target>`, each 120 per
-hour. Silent budgets are the separate `push-src-silent:<sender>` and
-`push-dst-silent:<target>` buckets, each 120 per hour, so neither class can
-starve the other. For the selected alert or silent class, its source and
+Alert budgets are `push-src:<sender>`, 120 per hour, and `push-dst:<target>`, 480
+per hour. Silent budgets are the separate `push-src-silent:<sender>` and
+`push-dst-silent:<target>` buckets with the same limits, so neither class can
+starve the other. The target's budget is larger, so that one computer that sends too
+much can't keep the others' messages from a phone. For the selected alert or silent class, its source and
 destination buckets are debited together or not at all. Typed refusals use the
 HTTP 200 `{ok:false,error,retryable,...}` envelope; success is `{ok:true}`, and
 APNs 410 remains `no_route`.
@@ -4507,3 +4515,4 @@ the test-vector set that publishes them.
 | Full account | Named what `cloud_code` `activation_pending` means when a join is approved. No message changes. |
 | `computer-pairing-ops-v10` | Added the optional `app` of `callosum.pairing_computer_confirm`, and the optional `window_id` of `callosum.remote_pairing_batch_open` and `callosum.approval_key_confirm`, so that Alfonso needs one question instead of three for a new computer. Without these members nothing changes. |
 | `pairing-qr-watch-v2` | A QR pairing can come over the account's relay: `source_addr` in `callosum.pairing_qr_watch` is then the word `relay`, and `callosum.pairing_qr_open` shows a code without an address if this computer is connected to the account service. |
+| Route names, budgets | `platform_token` in the answers of `GET /v1/push/device/{target}`, `callosum.push_device_read` and `callosum.push_targets_read` is a name for the route now, no longer the phone's address (§3.1b). A phone takes up to 480 alerts and 480 silent messages per hour from all senders together (§4.3a). No message changes its shape. |
