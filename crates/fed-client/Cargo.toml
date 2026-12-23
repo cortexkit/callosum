@@ -38,5 +38,8 @@ tokio = { workspace = true, features = ["test-util"] }
 # Trusted host only. Exposes raw relay setup and registry writes that skip the
 # leaf client's checks on which peers are paired, revoked or allowed to relay.
 daemon-host = []
+# The tests that an app's own store must pass (module `store_rules`). For the
+# app's test builds only, so it must never become a default feature.
+store-tests = []
 # Lets the SQLite-backed integration tests observe recovery's pacing without changing it.
 test-probes = []

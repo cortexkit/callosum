@@ -101,8 +101,9 @@ pub trait RegistryStore: ClientStore {
         update: RegistryUpdate,
     ) -> Result<(), StoreError>;
 
-    /// Read the current durable row for a peer. Refuse if its authority cannot
-    /// be established, including on a tombstone lookup error.
+    /// Read the current durable row for a peer under this account binding,
+    /// never the row of another account. Refuse if its authority cannot be
+    /// established, including on a tombstone lookup error.
     fn registry_row(
         &self,
         account_binding: &str,

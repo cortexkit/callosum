@@ -4,6 +4,9 @@
 //! `daemon-host` is for trusted hosts only; it exposes raw relay setup and
 //! registry transactions that skip the leaf client's checks on which peers are
 //! paired, revoked or allowed to open a relay.
+//!
+//! `store-tests` is for an app's own tests only; it adds `store_rules`, the
+//! tests that the app's store must pass.
 
 #![forbid(unsafe_code)]
 
@@ -27,6 +30,8 @@ mod relay_pipe;
 pub mod remote_pairing;
 pub mod renewal;
 mod store;
+#[cfg(any(test, feature = "store-tests"))]
+pub mod store_rules;
 mod terminal;
 mod watch;
 mod work;

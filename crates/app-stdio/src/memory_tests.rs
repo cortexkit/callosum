@@ -1,5 +1,30 @@
+use std::sync::Arc;
+
 use super::*;
 use crate::test_rows::{delta, key, row, snapshot, tombstone, ACCOUNT};
+use cortexkit_fed_client::{store_rules::StoreFiles, store_tests};
+
+/// This store lives only as long as its process and saves nothing. So a reopen
+/// gives the same store back, and these tests show every rule except that
+/// something is saved.
+struct OneProcess(Arc<MemoryStore>);
+
+impl StoreFiles for OneProcess {
+    type Store = MemoryStore;
+
+    fn open(&self) -> Arc<MemoryStore> {
+        Arc::clone(&self.0)
+    }
+}
+
+fn new_store() -> OneProcess {
+    OneProcess(Arc::new(MemoryStore::new()))
+}
+
+store_tests!(ClientStore, new_store());
+store_tests!(RegistryStore, new_store());
+store_tests!(RemotePairingStore, new_store());
+store_tests!(CredentialStore, new_store());
 
 fn address(store: &MemoryStore, peer: PublicKey) -> Option<String> {
     store

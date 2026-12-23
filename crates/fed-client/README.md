@@ -39,6 +39,44 @@ challenge and builds the frames; the app makes the key and signs. Read the
 trait's documentation for the hash that each platform needs. The hook replaces
 `PairingHooks::attest` and `BatchHooks::attest`.
 
+## The address of the account service
+
+`fed_core::profile::RendezvousConfig::for_service` makes the whole configuration
+of the account connection and its relay from the service's `https` address, which
+is all that a person or a settings file has to give your app.
+
+## Did the change run?
+
+`ClientCoordinator::call_mutating_with_verdict` returns a verdict with each
+answer. If it returns an error instead, `OriginCallError::verdict` says whether
+the change certainly didn't run and may be sent again, or whether nobody knows.
+
+## Testing your own store
+
+A change runs exactly once only if your app's store keeps the rules in the
+documentation of `ClientStore`, `RegistryStore`, `RemotePairingStore` and
+`CredentialStore`. The feature `store-tests` adds the module `store_rules`, with
+one test for each rule that can be checked from outside. Turn it on in
+`[dev-dependencies]` only, tell it how your store is opened, and name the traits
+to test:
+
+```rust,ignore
+cortexkit_fed_client::store_tests!(ClientStore, MyStoreFiles::new());
+cortexkit_fed_client::store_tests!(RegistryStore, MyStoreFiles::new());
+```
+
+The module's documentation has a full example, and lists the rules that these
+tests can't check.
+
+## When a computer is removed from the account
+
+A removal that arrives in `RegistryStore::apply_registry` ends the pairing for
+good: the store deletes the computer's key, its machine name and an unfinished
+pairing, and keeps the record of changes. If the computer joins the account
+again, the person pairs again. If your own device was removed
+(`TerminalReason::DeviceRemoved`), your app forgets all its saved computers
+before the device joins again.
+
 ## Remote pairing in 0.7.0
 
 Single-computer pairing still uses `RemotePairing::start` and `PairingHooks`.

@@ -52,6 +52,8 @@ mod remote_pairing_device;
 mod scripted_cloud;
 #[path = "session_proof.rs"]
 mod session_proof;
+#[path = "store_rules/mod.rs"]
+mod store_rules;
 #[path = "verdicts.rs"]
 mod verdicts;
 

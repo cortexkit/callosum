@@ -150,6 +150,7 @@ pub enum OriginRequest {
 }
 
 /// A local refusal or interruption, distinct from a terminal returned by the peer.
+/// [`Self::verdict`] says whether a change may have run.
 #[derive(Debug)]
 pub enum OriginCallError {
     /// There is no applied catalog on this session yet.
