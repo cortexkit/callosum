@@ -7333,33 +7333,296 @@ fn fake_interface_table(default_interface: &str, entries: &[(&str, &[&str])]) ->
     }
 }
 
-fn private_test_interface() -> default_net::Interface {
-    default_net::Interface {
-        index: 4,
-        name: "lan0".into(),
-        friendly_name: None,
-        description: None,
-        if_type: default_net::interface::InterfaceType::Ethernet,
-        mac_addr: None,
-        ipv4: vec![default_net::ip::Ipv4Net::new(
-            "192.168.1.44".parse().unwrap(),
-            24,
-        )],
-        ipv6: Vec::new(),
-        flags: 0,
-        transmit_speed: None,
-        receive_speed: None,
-        gateway: None,
+fn listed_v4(interface: &str, index: u32, address: &str, prefix_len: u8) -> ListedAddress {
+    ListedAddress {
+        interface: interface.into(),
+        index,
+        network: ListedNetwork::V4(Ipv4Subnet {
+            address: address.parse().unwrap(),
+            netmask: ipv4_netmask(prefix_len),
+        }),
+    }
+}
+
+fn listed_v6(interface: &str, index: u32, address: &str, prefix_len: u8) -> ListedAddress {
+    ListedAddress {
+        interface: interface.into(),
+        index,
+        network: ListedNetwork::V6(Ipv6Network {
+            address: address.parse().unwrap(),
+            prefix_len: Some(prefix_len),
+        }),
     }
 }
 
 #[test]
-fn no_default_route_still_publishes_private_interfaces() {
-    let table = interface_table_with_optional_default(
-        vec![private_test_interface()],
-        Err("no route to 1.1.1.1".into()),
+fn listed_addresses_are_grouped_by_interface() {
+    let interfaces = group_by_interface([
+        listed_v6("wifi", 24, "fd12:3456:789a::44", 64),
+        listed_v4("vpn", 0, "10.7.0.2", 32),
+        listed_v4("wifi", 4, "192.168.1.44", 24),
+        listed_v6("vpn", 9, "fd00::2", 128),
+        listed_v6("wifi", 24, "fe80::44", 64),
+        listed_v4("wifi", 4, "192.168.2.44", 25),
+    ]);
+    let v4 = |address: &str, netmask: &str| Ipv4Subnet {
+        address: address.parse().unwrap(),
+        netmask: netmask.parse().unwrap(),
+    };
+    let v6 = |address: &str, prefix_len| Ipv6Network {
+        address: address.parse().unwrap(),
+        prefix_len: Some(prefix_len),
+    };
+    assert_eq!(
+        interfaces,
+        [
+            NetworkInterface {
+                name: "wifi".into(),
+                index: 4,
+                ipv4: vec![
+                    v4("192.168.1.44", "255.255.255.0"),
+                    v4("192.168.2.44", "255.255.255.128"),
+                ],
+                ipv6: vec![v6("fd12:3456:789a::44", 64), v6("fe80::44", 64)],
+            },
+            NetworkInterface {
+                name: "vpn".into(),
+                index: 9,
+                ipv4: vec![v4("10.7.0.2", "255.255.255.255")],
+                ipv6: vec![v6("fd00::2", 128)],
+            },
+        ],
+        "the first address decides the order, and the IPv4 index wins"
+    );
+}
+
+#[test]
+fn alias_labels_belong_to_their_device() {
+    let row = |name| listed_v4(without_alias_label(name), 2, "192.168.1.44", 24);
+    let interfaces = group_by_interface([
+        row("eth0"),
+        row("eth0:1"),
+        row("eth0.7:web"),
+        listed_v6("eth0", 2, "2606:4700::591", 64),
+    ]);
+    let names: Vec<_> = interfaces.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, ["eth0", "eth0.7"]);
+    assert_eq!(interfaces[0].ipv4.len(), 2);
+
+    // The system reports IPv6 flags for the device, never for a label.
+    let stable: IpAddr = "2606:4700::591".parse().unwrap();
+    let flags = Ipv6AddressFlagsByInterface {
+        observed: Some(HashMap::from([("eth0".into(), HashSet::from([stable]))])),
+        ..Default::default()
+    };
+    let set = set_for_table(interface_table(
+        interface_records(interfaces, Ok(flags)),
+        None,
+    ));
+    assert_eq!(
+        public_addresses(&set.public_candidates),
+        ["[2606:4700::591]:7841"]
+    );
+}
+
+#[test]
+fn prefix_lengths_and_masks_match_what_the_system_means() {
+    for (prefix_len, netmask) in [
+        (0, "0.0.0.0"),
+        (10, "255.192.0.0"),
+        (32, "255.255.255.255"),
+        (255, "0.0.0.0"),
+    ] {
+        assert_eq!(ipv4_netmask(prefix_len).to_string(), netmask);
+    }
+    for (netmask, prefix_len) in [
+        ("::", 0),
+        ("ffff:ffff:ffff:ffff::", 64),
+        ("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", 128),
+        ("ffff::ffff", 0),
+    ] {
+        assert_eq!(ipv6_prefix_len(netmask.parse().unwrap()), prefix_len);
+    }
+}
+
+/// Nothing about the adapter except its addresses reaches the candidate rules,
+/// so an adapter of a type nobody has heard of is published like any other.
+#[test]
+fn a_tailscale_adapter_is_published_whatever_its_type() {
+    let interfaces = group_by_interface([
+        listed_v4("lan0", 4, "192.168.1.44", 24),
+        listed_v4("tailscale", 53, "100.101.102.103", 32),
+        listed_v6("tailscale", 53, "fd7a:115c:a1e0::1234", 128),
+    ]);
+    let table = interface_table(
+        interface_records(interfaces, Ok(Ipv6AddressFlagsByInterface::default())),
+        Some("192.168.1.44".parse().unwrap()),
+    );
+    let own_address = PrivateSubnet::new("fd7a:115c:a1e0::1234".parse().unwrap(), 128).unwrap();
+    assert!(
+        private_subnets_from_interface_table(&table).contains(&own_address),
+        "having this address is what lets the dialer try other tailnet addresses"
+    );
+    let set = set_for_table(table);
+    assert_eq!(
+        lan_addresses(&set.lan_candidates),
+        [
+            "192.168.1.44:7841",
+            "100.101.102.103:7841",
+            "[fd7a:115c:a1e0::1234]:7841",
+        ]
+    );
+    assert!(set.public_candidates.is_empty());
+}
+
+#[test]
+fn the_default_interface_is_the_one_with_the_internet_source_address() {
+    let records = fake_interface_table(
+        "",
+        &[
+            ("wifi", &["192.168.1.44"]),
+            ("vpn", &["10.7.0.2", "fd00::2"]),
+        ],
     )
-    .expect("LAN enumeration must not require an external route");
+    .interfaces;
+    for (source, name) in [
+        (Some("10.7.0.2"), "vpn"),
+        (Some("192.168.1.44"), "wifi"),
+        (Some("172.30.0.1"), ""),
+        (None, ""),
+    ] {
+        let source = source.map(|source| source.parse().unwrap());
+        assert_eq!(
+            interface_table(records.clone(), source).default_interface,
+            name
+        );
+    }
+}
+
+/// Loopback is the one interface that every computer has with the same
+/// addresses, so it shows that names, indexes and subnets are read correctly.
+#[test]
+fn the_real_listing_has_loopback_as_one_interface() {
+    let interfaces = network_interfaces().expect("list this computer's interfaces");
+    let loopback = interfaces
+        .iter()
+        .find(|interface| {
+            interface.ipv4.contains(&Ipv4Subnet {
+                address: Ipv4Addr::LOCALHOST,
+                netmask: Ipv4Addr::new(255, 0, 0, 0),
+            })
+        })
+        .unwrap_or_else(|| panic!("no interface has 127.0.0.1/8: {interfaces:?}"));
+    assert!(
+        loopback.ipv6.contains(&Ipv6Network {
+            address: Ipv6Addr::LOCALHOST,
+            prefix_len: Some(128),
+        }),
+        "::1/128 belongs to the same interface: {loopback:?}"
+    );
+    assert_ne!(loopback.index, 0);
+    #[cfg(target_os = "macos")]
+    assert_eq!(loopback.name, "lo0");
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(loopback.name, "lo");
+        let index = fs::read_to_string("/sys/class/net/lo/ifindex").unwrap();
+        assert_eq!(index.trim(), loopback.index.to_string());
+    }
+    #[cfg(windows)]
+    {
+        uuid::Uuid::try_parse(&loopback.name).expect("Windows names an adapter by its GUID");
+        winnet::interface_luid(loopback.index).expect("the index names an adapter");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_lists_deprecated_ipv6_addresses_on_their_adapter() {
+    use winnet::{DadState, Ipv6Address, Ipv6Snapshot, SuffixOrigin};
+
+    let row = |address: &str, interface_luid, dad_state| Ipv6Address {
+        address: address.parse().unwrap(),
+        interface_luid,
+        dad_state,
+        suffix_origin: SuffixOrigin::LinkLayerAddress,
+        preferred_lifetime: 0,
+    };
+    let mut interfaces = group_by_interface([
+        listed_v6("lan0", 4, "fd12:3456:789a::44", 64),
+        listed_v6("vpn", 9, "fd00::2", 128),
+    ]);
+    let snapshot = Ipv6Snapshot {
+        addresses: vec![
+            row("fd12:3456:789a::44", 40, DadState::Deprecated),
+            row("fd12:3456:789b::44", 40, DadState::Deprecated),
+            row("fd12:3456:789c::44", 40, DadState::Tentative),
+            row("fd12:3456:789d::44", 70, DadState::Deprecated),
+        ],
+        interface_luids: HashMap::from([(4, 40), (9, 90)]),
+    };
+    add_deprecated_ipv6(&mut interfaces, &snapshot);
+    assert_eq!(
+        interfaces[0].ipv6[1..],
+        [Ipv6Network {
+            address: "fd12:3456:789b::44".parse().unwrap(),
+            prefix_len: None,
+        }]
+    );
+    assert_eq!(interfaces[1].ipv6.len(), 1);
+    let records = interface_records(interfaces, Ok(Ipv6AddressFlagsByInterface::default()));
+    assert_eq!(records[0].addresses.len(), 2);
+    assert_eq!(
+        records[0].ipv6_subnets.len(),
+        1,
+        "an address without a prefix length adds no subnet"
+    );
+}
+
+#[test]
+fn a_failed_interface_listing_keeps_the_published_candidates() {
+    let keypair = DeviceKeypair::generate().unwrap();
+    let published = set_for_table(fake_interface_table("en0", &[("en0", &["192.168.1.44"])]));
+    let mut state = CandidatePublicationState {
+        last_published: Some(published.clone()),
+        ..Default::default()
+    };
+    let mut cache = InterfaceCache::default();
+    for _ in 0..3 {
+        let result = publish_changed_local_candidates(
+            &mut state,
+            CandidatePublicationMode::Settle,
+            false,
+            keypair.public(),
+            &mut RecordingMdnsPublisher::default(),
+            || {
+                local_candidate_advertisement(
+                    Some("0.0.0.0:7841"),
+                    ListenerFamilies {
+                        ipv4: true,
+                        ipv6: false,
+                    },
+                    Err(CandidateEnumerationError::Other("no buffer".into())),
+                    &mut cache,
+                )
+                .map(|(candidates, _)| candidates)
+            },
+        );
+        assert!(result.is_err());
+    }
+    assert_eq!(state.last_published, Some(published));
+    assert!(state.pending.is_none(), "a failure withdraws nothing later");
+}
+
+#[test]
+fn no_default_route_still_publishes_private_interfaces() {
+    let table = interface_table(
+        interface_records(
+            group_by_interface([listed_v4("lan0", 4, "192.168.1.44", 24)]),
+            Ok(Ipv6AddressFlagsByInterface::default()),
+        ),
+        None,
+    );
     assert!(table.default_interface.is_empty());
     assert_eq!(
         table.interfaces[0].ipv4_subnets[0].network(),
@@ -7420,7 +7683,7 @@ fn linux_ipv6_netlink_attributes_prefer_the_local_address() {
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_native_ipv6_flag_dump_is_complete() {
-    let interfaces = default_net::get_interfaces();
+    let interfaces = network_interfaces().unwrap();
     let flags =
         ipv6_address_flags_by_interface(&interfaces).expect("native rtnetlink dump succeeds");
     let observed = flags
@@ -7436,7 +7699,7 @@ fn linux_native_ipv6_flag_dump_is_complete() {
 #[cfg(windows)]
 #[test]
 fn windows_candidate_native_flags_can_read_windows_address_table() {
-    let interfaces = default_net::get_interfaces();
+    let interfaces = network_interfaces().unwrap();
     assert!(ipv6_address_flags_by_interface(&interfaces)
         .unwrap()
         .observed
@@ -7680,29 +7943,25 @@ fn lan_addresses(candidates: &[LanCandidate]) -> Vec<&str> {
 
 #[test]
 fn observed_private_subnets_publish_all_interfaces_and_ula_prefixes() {
-    let make_interface = |index, name: &str, ipv4: &str, ipv6: &str| default_net::Interface {
-        index,
-        name: name.into(),
-        friendly_name: None,
-        description: None,
-        if_type: default_net::interface::InterfaceType::Ethernet,
-        mac_addr: None,
-        ipv4: vec![default_net::ip::Ipv4Net::new(ipv4.parse().unwrap(), 24)],
-        ipv6: vec![default_net::ip::Ipv6Net::new(ipv6.parse().unwrap(), 64)],
-        flags: 0,
-        transmit_speed: None,
-        receive_speed: None,
-        gateway: None,
+    let make_interface = |index, name: &str, ipv4: &str, ipv6: &str| {
+        [
+            listed_v4(name, index, ipv4, 24),
+            listed_v6(name, index, ipv6, 64),
+        ]
     };
     let table = InterfaceTable {
         default_interface: "en0".into(),
         interfaces: interface_records(
-            vec![
-                make_interface(1, "en0", "192.168.1.44", "fd12:3456:789a::44"),
-                make_interface(2, "bridge0", "10.20.3.8", "fd12:3456:789b::8"),
-                make_interface(3, "en1", "8.8.8.8", "2606:4700::8"),
-                make_interface(4, "en2", "127.0.0.1", "fe80::8"),
-            ],
+            group_by_interface(
+                [
+                    make_interface(1, "en0", "192.168.1.44", "fd12:3456:789a::44"),
+                    make_interface(2, "bridge0", "10.20.3.8", "fd12:3456:789b::8"),
+                    make_interface(3, "en1", "8.8.8.8", "2606:4700::8"),
+                    make_interface(4, "en2", "127.0.0.1", "fe80::8"),
+                ]
+                .into_iter()
+                .flatten(),
+            ),
             Ok(Ipv6AddressFlagsByInterface::default()),
         ),
     };
@@ -7904,23 +8163,7 @@ fn ipv4_network_and_broadcast_addresses_are_not_lan_candidates() {
         ("192.168.255.255", 16, false),
     ] {
         let interfaces = interface_records(
-            vec![default_net::Interface {
-                index: 103,
-                name: "bridge103".to_string(),
-                friendly_name: None,
-                description: None,
-                if_type: default_net::interface::InterfaceType::Ethernet,
-                mac_addr: None,
-                ipv4: vec![default_net::ip::Ipv4Net::new(
-                    address.parse().unwrap(),
-                    prefix,
-                )],
-                ipv6: Vec::new(),
-                flags: 0,
-                transmit_speed: None,
-                receive_speed: None,
-                gateway: None,
-            }],
+            group_by_interface([listed_v4("bridge103", 103, address, prefix)]),
             Ok(Ipv6AddressFlagsByInterface::default()),
         );
         assert_eq!(interfaces[0].addresses.len(), 1);
@@ -8174,28 +8417,15 @@ fn set_for_table(table: InterfaceTable) -> CandidateSet {
 /// withheld everything or nothing cannot pass.
 #[test]
 fn unreadable_ipv6_flags_withhold_every_ipv6_address_but_keep_ipv4() {
-    let interface = || default_net::Interface {
-        index: 4,
-        name: "en0".to_string(),
-        friendly_name: None,
-        description: None,
-        if_type: default_net::interface::InterfaceType::Ethernet,
-        mac_addr: None,
-        ipv4: vec![default_net::ip::Ipv4Net::new(
-            "192.168.1.44".parse().unwrap(),
-            24,
-        )],
-        ipv6: vec![
-            default_net::ip::Ipv6Net::new("2606:4700::591".parse().unwrap(), 64),
-            default_net::ip::Ipv6Net::new("2606:4700::140c".parse().unwrap(), 64),
-        ],
-        flags: 0,
-        transmit_speed: None,
-        receive_speed: None,
-        gateway: None,
+    let interfaces = || {
+        group_by_interface([
+            listed_v4("en0", 4, "192.168.1.44", 24),
+            listed_v6("en0", 4, "2606:4700::591", 64),
+            listed_v6("en0", 4, "2606:4700::140c", 64),
+        ])
     };
 
-    let failed = interface_records(vec![interface()], Err("ifconfig exited 1".to_string()));
+    let failed = interface_records(interfaces(), Err("ifconfig exited 1".to_string()));
     let withheld = &failed[0].temporary_addresses;
     assert_eq!(
         withheld.len(),
@@ -8229,17 +8459,14 @@ fn unreadable_ipv6_flags_withhold_every_ipv6_address_but_keep_ipv4() {
         "concrete IPv6 also requires readable flags"
     );
 
-    let succeeded = interface_records(
-        vec![interface()],
-        Ok(Ipv6AddressFlagsByInterface::default()),
-    );
+    let succeeded = interface_records(interfaces(), Ok(Ipv6AddressFlagsByInterface::default()));
     assert!(
         succeeded[0].temporary_addresses.is_empty(),
         "a successful read reporting no flags withholds nothing"
     );
     let stable: IpAddr = "2606:4700::591".parse().unwrap();
     let raced = interface_records(
-        vec![interface()],
+        interfaces(),
         Ok(Ipv6AddressFlagsByInterface {
             observed: Some(HashMap::from([("en0".into(), HashSet::from([stable]))])),
             ..Default::default()

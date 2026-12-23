@@ -147,8 +147,8 @@ fn windows_interface_name(
     interface_luid: impl Fn(u32) -> Option<u64>,
 ) -> Option<String> {
     interfaces.iter().find_map(|interface| {
-        // The adapter list supplies the IPv4 index and the adapter GUID.
-        // An IPv6-only adapter may have no IPv4 index for `interface_luid` to convert.
+        // The adapter list supplies an index and the adapter GUID. An adapter
+        // without an index has nothing for `interface_luid` to convert.
         let same_guid = route.adapter_guid.is_some_and(|guid| {
             uuid::Uuid::try_parse(&interface.name).is_ok_and(|id| id.as_u128() == guid)
         });
@@ -203,7 +203,7 @@ mod tests {
             )
             .as_deref(),
             Some(name),
-            "the adapter with no IPv4 index still has a stable GUID"
+            "the adapter with no index still has a stable GUID"
         );
         assert_eq!(
             windows_interface_name(

@@ -865,7 +865,8 @@ reasons, separated by `;`. The reasons are:
   two computers' records of earlier calls don't match, or when this computer
   couldn't find out from it whether earlier changes ran.
 - **Could not find network addresses to share with paired devices.** The
-  computer couldn't list its network interfaces. Check its network connection.
+  computer couldn't list its network interfaces. It keeps sharing the last
+  addresses it found, if any. Check its network connection.
 - **The network route for incoming device connections was lost.** The router
   port mapping was lost. Devices still connect on the local network or through
   the relay. Check your router's UPnP setting, or turn off

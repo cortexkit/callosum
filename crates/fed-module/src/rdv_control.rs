@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -351,6 +351,8 @@ pub use local_network::{bind_startup_listener, DirectListener, LocalNetwork, Sta
 
 use candidates::{CandidatePublicationState, InterfaceCache, InterfaceRecord};
 
+#[cfg(all(test, windows))]
+use candidates::add_deprecated_ipv6;
 #[cfg(all(test, any(target_os = "linux", windows)))]
 use candidates::ipv6_address_flags_by_interface;
 #[cfg(all(test, target_os = "linux"))]
@@ -361,14 +363,16 @@ use candidates::INTERFACE_ENUMERATION_FORBIDDEN;
 use candidates::{
     advertiser_refresh, cache_inventory_lan_addrs, candidate_advertisement_from_listen_addr,
     candidates_from_interface_table, classify_linux_ipv6_flags, enumerate_interface_table,
-    enumerate_local_candidates_with, interface_records, interface_table_with_optional_default,
-    is_carrier_grade_nat, is_lan_advertisable, local_candidate_advertisement_from_table,
+    enumerate_local_candidates_with, group_by_interface, interface_records, interface_table,
+    ipv4_netmask, ipv6_prefix_len, is_carrier_grade_nat, is_lan_advertisable,
+    local_candidate_advertisement, local_candidate_advertisement_from_table, network_interfaces,
     parse_ipv6_address_flags_by_interface, prioritize_mapped_public_candidate,
-    publish_candidates_around_mapping_refresh, publish_changed_local_candidates,
-    publish_private_subnets, refresh_local_candidates_with, retain_listener_families,
-    run_local_candidate_advertiser, CandidateEnumerationError, CandidatePublicationMode,
-    Ipv4Subnet, Ipv6AddressFlagsByInterface, LocalMdnsPublisher, MdnsAdvertisement,
-    MdnsPublicationOutcome, MdnsPublisher, CANDIDATE_ENUMERATION_FAILURE_BOUND,
+    private_subnets_from_interface_table, publish_candidates_around_mapping_refresh,
+    publish_changed_local_candidates, publish_private_subnets, refresh_local_candidates_with,
+    retain_listener_families, run_local_candidate_advertiser, without_alias_label,
+    CandidateEnumerationError, CandidatePublicationMode, Ipv4Subnet, Ipv6AddressFlagsByInterface,
+    Ipv6Network, ListedAddress, ListedNetwork, LocalMdnsPublisher, MdnsAdvertisement,
+    MdnsPublicationOutcome, MdnsPublisher, NetworkInterface, CANDIDATE_ENUMERATION_FAILURE_BOUND,
 };
 #[cfg(test)]
 use local_network::{
