@@ -592,9 +592,9 @@ async fn route_open_abandon_records_non_dispatch_and_fences_both_call_classes() 
 }
 
 /// Two calls that need the same route share one opening. If the call that sent it
-/// is given up, the other one opens the route itself and doesn't fail with it.
+/// is given up, the opening goes on for the other one.
 #[tokio::test]
-async fn a_call_opens_the_route_itself_if_the_call_that_was_opening_it_is_given_up() {
+async fn a_call_gets_its_route_if_the_call_that_was_opening_it_is_given_up() {
     let (consumer, mut daemon) =
         scripted_daemon::start_with_manual_route_opens("opening-guard-drop").await;
     let dispatch = crate::subc::PeerDispatch::new(
@@ -614,7 +614,7 @@ async fn a_call_opens_the_route_itself_if_the_call_that_was_opening_it_is_given_
     assert!(futures_util::poll!(&mut leader).is_pending());
     // Keep driving the opener through the SDK's server.describe round trip
     // until route.open is on the wire, then leave that open unanswered.
-    let _unanswered = tokio::select! {
+    let open = tokio::select! {
         outcome = &mut leader => panic!("the unanswered route.open completed: {outcome:?}"),
         open = next_route_open(&mut daemon) => open,
     };
@@ -624,14 +624,12 @@ async fn a_call_opens_the_route_itself_if_the_call_that_was_opening_it_is_given_
     // opening before the first one is given up.
     assert!(futures_util::poll!(&mut waiter).is_pending());
     drop(leader);
-    tokio::time::timeout(TERMINAL_HANG_GUARD, async {
-        tokio::select! {
-            outcome = &mut waiter => panic!("the call ended with the other one: {outcome:?}"),
-            _open = next_route_open(&mut daemon) => {}
-        }
-    })
-    .await
-    .expect("the waiting call sent no route.open of its own");
+    accept_route(&daemon, &open, 7, 1);
+    let sent = tokio::select! {
+        outcome = &mut waiter => panic!("the call ended with the other one: {outcome:?}"),
+        sent = daemon.next_of(FrameType::Request) => sent,
+    };
+    assert_eq!(sent.header.channel, 7, "the call itself, on the opened route");
 }
 
 async fn data_plane_proof(
