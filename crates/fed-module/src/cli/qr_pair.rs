@@ -252,14 +252,24 @@ async fn run_daemon(purpose: Purpose) -> Result<(), CliError> {
     });
     tokio::pin!(watch_until_end);
     let proof = tokio::select! {
-        result = &mut watch_until_end => result.map_err(|_| failure("window expired"))??,
+        result = &mut watch_until_end => {
+            match result.unwrap_or_else(|_| Err(failure("window expired"))) {
+                Ok(proof) => proof,
+                Err(error) => {
+                    // A window that has ended refuses this. One that is still
+                    // pending would keep the phone waiting for nothing.
+                    let _ = cancel_window(id, |method, params| ops.call_management(method, params)).await;
+                    return Err(error);
+                }
+            }
+        }
         signal = tokio::signal::ctrl_c() => {
             signal.map_err(|error| failure(format!("could not listen for Ctrl-C: {error}")))?;
             // Leaving the process without cancelling would leave the code valid
             // until its deadline, so end the window on the daemon first. Ctrl-C
             // works at every step here, including while typing words or while a
             // confirmation prompt is open (cancel withdraws that prompt).
-            if cancel_window_for_interrupt(id, |method, params| {
+            if cancel_window(id, |method, params| {
                 ops.call_management(method, params)
             })
             .await?
@@ -280,7 +290,8 @@ async fn run_daemon(purpose: Purpose) -> Result<(), CliError> {
 
 /// Ask for the four words of the device that scanned the code, until the
 /// window is settled. A confirmation that failed on this computer leaves the
-/// window pending, so the person can answer again without a second scan.
+/// window pending, so the person can answer again without a second scan, unless
+/// nobody answered the question on this computer.
 /// Returns what to say about an Android phone's proof, if there is any.
 async fn answer_claim<R, RF, C, CF>(
     events: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
@@ -330,6 +341,21 @@ where
             }
             Err(refusal) => refusal,
         };
+        // An unanswered question can still be on the terminal, and it would take
+        // the words that the person types next. It goes away when we end.
+        let reason = refusal
+            .detail
+            .as_ref()
+            .and_then(|detail| detail["reason"].as_str());
+        if matches!(reason, Some("timed_out" | "connection_lost")) {
+            return Err(CliError::new(
+                EXIT_FAILURE,
+                refusal.message.replace(
+                    crate::pairing_qr::SCAN_STAYS_VALID,
+                    "This pairing has ended; run the command again for a new code.",
+                ),
+            ));
+        }
         if !matches!(
             refusal.code.as_str(),
             confirmation::REFUSED | confirmation::BACKOFF
@@ -344,10 +370,10 @@ where
     }
 }
 
-/// Call `callosum.pairing_qr_cancel` for window `id` on Ctrl-C. Returns `true`
+/// Call `callosum.pairing_qr_cancel` for window `id`. Returns `true`
 /// when this call cancelled the window and `false` when it had already ended
 /// (`fed_pairing_not_pending`). Bounded so Ctrl-C cannot hang on a stuck daemon.
-async fn cancel_window_for_interrupt<F, Fut>(id: i64, call: F) -> Result<bool, CliError>
+async fn cancel_window<F, Fut>(id: i64, call: F) -> Result<bool, CliError>
 where
     F: FnOnce(&'static str, Value) -> Fut,
     Fut: std::future::Future<Output = Result<Value, subc_protocol::ErrorBody>>,
@@ -381,15 +407,12 @@ mod tests {
     use super::*;
     use subc_client_rs::{HandlerOutcome, OperatorConfirmError};
 
-    const SCAN: &str =
-        "The code stays valid for two minutes after the scan, so you don't have to scan it again.";
-
     fn refusal(error: OperatorConfirmError) -> subc_protocol::ErrorBody {
         let HandlerOutcome::ErrorWithDetail {
             code,
             message,
             detail,
-        } = confirmation::refused(&error, SCAN)
+        } = confirmation::refused(&error, crate::pairing_qr::SCAN_STAYS_VALID)
         else {
             panic!("a refusal without a reason")
         };
@@ -446,6 +469,33 @@ mod tests {
              The code stays valid for two minutes after the scan, so you don't have to scan it again.\n\
              To try again, type the four words again (blank to decline): "
         );
+    }
+
+    /// The words typed next would go into a question that is still on the
+    /// terminal, so the command ends there.
+    #[tokio::test]
+    async fn an_unanswered_question_ends_the_command() {
+        for (error, sentence) in [
+            (
+                OperatorConfirmError::PresenceTimedOut,
+                "Nobody answered the question on this computer in time.",
+            ),
+            (
+                OperatorConfirmError::ConnectionLost,
+                "The CortexKit daemon on this computer didn't answer.",
+            ),
+        ] {
+            let (result, output, sent) = answer_with(vec![Err(refusal(error))]).await;
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                format!("{sentence} This pairing has ended; run the command again for a new code.")
+            );
+            assert_eq!(sent, 1);
+            assert_eq!(
+                output,
+                "Type the four words shown on the device (blank to decline): "
+            );
+        }
     }
 
     /// The words were right in both cases. A phone whose proof was refused is
@@ -524,7 +574,7 @@ mod tests {
 
     #[tokio::test]
     async fn ctrl_c_cancel_calls_pairing_qr_cancel_and_maps_outcomes() {
-        let cancelled = cancel_window_for_interrupt(42, |method, params| async move {
+        let cancelled = cancel_window(42, |method, params| async move {
             assert_eq!(method, "callosum.pairing_qr_cancel");
             assert_eq!(params, serde_json::json!({"window_id": 42}));
             Ok(serde_json::json!({"result": "cancelled"}))
@@ -533,7 +583,7 @@ mod tests {
         .unwrap();
         assert!(cancelled);
 
-        let already_ended = cancel_window_for_interrupt(42, |method, params| async move {
+        let already_ended = cancel_window(42, |method, params| async move {
             assert_eq!(method, crate::PAIRING_QR_CANCEL_OPERATION);
             assert_eq!(params, serde_json::json!({"window_id": 42}));
             Err(subc_protocol::ErrorBody::new(
@@ -545,7 +595,7 @@ mod tests {
         .unwrap();
         assert!(!already_ended);
 
-        let failed = cancel_window_for_interrupt(42, |_, _| async {
+        let failed = cancel_window(42, |_, _| async {
             Err(subc_protocol::ErrorBody::new(
                 "fed_target_unavailable",
                 "could not cancel QR window",
@@ -558,7 +608,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn ctrl_c_cancel_times_out_on_a_hung_daemon() {
-        let error = cancel_window_for_interrupt(42, |_, _| {
+        let error = cancel_window(42, |_, _| {
             std::future::pending::<Result<Value, subc_protocol::ErrorBody>>()
         })
         .await

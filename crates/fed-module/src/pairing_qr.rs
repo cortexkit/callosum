@@ -112,12 +112,13 @@ fn response(value: Value) -> HandlerOutcome {
     HandlerOutcome::Response(serde_json::to_vec(&value).expect("JSON response"))
 }
 
+/// What stays true after a refusal that left the window pending.
+pub(crate) const SCAN_STAYS_VALID: &str =
+    "The code stays valid for two minutes after the scan, so you don't have to scan it again.";
+
 /// The window stays pending until its own deadline whatever the prompt said.
 fn operator_refusal(refusal: OperatorConfirmError) -> HandlerOutcome {
-    confirmation::refused(
-        &refusal,
-        "The code stays valid for two minutes after the scan, so you don't have to scan it again.",
-    )
+    confirmation::refused(&refusal, SCAN_STAYS_VALID)
 }
 
 pub fn authorize(caller: Option<&Principal>) -> Result<(), HandlerOutcome> {
