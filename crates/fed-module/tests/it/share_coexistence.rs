@@ -167,10 +167,10 @@ async fn a_proven_phone_without_an_access_list_uses_the_share_sheet() {
         let body: serde_json::Value = serde_json::from_slice(&result.body).unwrap();
         (kind, never_ran, body)
     };
-    let store = rig.store_path();
-    let scope = crate::federated_scopes::scope_ref_for(key, &store);
     let (handle, observer) = crate::federated_scopes::observer_at(&connection).await;
     change_roster("device_class = 'phone', ceremony_counter = 1");
+    // The scope's name contains the pairing's number, so read it after the change.
+    let scope = crate::federated_scopes::scope_ref_for(key, &rig.store_path());
     crate::federated_scopes::wait_scope(&handle, &scope, |scope| {
         scope.attributes.federated.as_ref().unwrap().peer_class
             == subc_protocol::scope::FederatedPeerClass::Phone
