@@ -71,7 +71,9 @@ jobs:
             echo "::error::$REVISION has not landed on origin/master"
             exit 1
           fi
-          runs=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$REVISION" --branch master \
+          # A run on a train/** branch counts, too. Each change is tested there before
+          # master moves to the same commit, so the release needn't wait for a second run.
+          runs=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$REVISION" \
             --event push --status success --limit 100 --json databaseId --jq '.[].databaseId')
           for run in $runs; do
             jobs=$(gh run view "$run" --repo "$GITHUB_REPOSITORY" --json jobs)
@@ -80,7 +82,7 @@ jobs:
               exit 0
             fi
           done
-          echo "::error::no successful ci.yml push run on master for $REVISION passed all five native suites"
+          echo "::error::no successful ci.yml push run for $REVISION passed all five native suites"
           exit 1
 
   build:
