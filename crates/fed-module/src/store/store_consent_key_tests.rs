@@ -974,10 +974,10 @@ fn device_access_replays_expire_and_keep_only_the_last_64() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A phone registers its approval key again after the computer's clock
-/// was set back. The fleet record check refuses every record of a key whose
-/// last removal isn't before its registration, so the registration must start
-/// after that removal, as it does when a voucher's permission comes back.
+/// A phone registers its approval key again after the computer's clock was set
+/// back. The fleet record check refuses every record of a key whose last removal
+/// isn't before its registration, so the registration must start after that
+/// removal.
 #[test]
 fn audit_a_key_registered_again_after_the_clock_went_back_still_counts() {
     let dir = temp_dir("audit-consent-key-clock-back");
