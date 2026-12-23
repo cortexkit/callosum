@@ -270,7 +270,8 @@ pub enum EnrollmentError {
     Store(StoreError),
     /// The blocking job did not run or did not complete successfully.
     Task(CoordinatorError),
-    /// The request or response could not be transported.
+    /// The account service couldn't be reached, or the connection broke off
+    /// before its answer was complete. Trying again helps.
     Transport,
     /// A pending-enrollment request was refused by the service.
     Refusal {
@@ -319,7 +320,7 @@ impl std::fmt::Display for EnrollmentError {
             Self::Provider(error) => error.fmt(f),
             Self::Store(error) => error.fmt(f),
             Self::Task(error) => error.fmt(f),
-            Self::Transport => f.write_str("device approval transport failed"),
+            Self::Transport => f.write_str("the account service couldn't be reached"),
             Self::Refusal { code, status, .. } => {
                 write!(f, "device approval refused: {code} (HTTP {status})")
             }
@@ -427,7 +428,7 @@ impl EnrollmentClient {
             .public_key()
             .map(hex::encode)
             .map_err(EnrollmentError::Provider)?;
-        let push_key = match self.push.clone() {
+        let staged = match self.push.clone() {
             Some(push) => Some(
                 self.storage({
                     let store = self.store.clone();
@@ -439,14 +440,29 @@ impl EnrollmentClient {
                             .map_err(EnrollmentError::Store)?;
                         push.prune_abandoned(&uncertain)
                             .map_err(EnrollmentError::Store)?;
-                        push.stage().map_err(EnrollmentError::Store)
+                        // If the answer to an earlier attempt was lost, the
+                        // service may have saved that enrollment. It gives it
+                        // to a request that says the same, so the key must be
+                        // the same, too.
+                        for earlier in &uncertain {
+                            let found =
+                                push.find_staged(earlier).map_err(EnrollmentError::Store)?;
+                            if let Some(key) = found {
+                                return Ok((key.to_hex(), true));
+                            }
+                        }
+                        let key = push.stage().map_err(EnrollmentError::Store)?;
+                        Ok((key.to_hex(), false))
                     }
                 })
-                .await?
-                .to_hex(),
+                .await?,
             ),
             None => None,
         };
+        // An earlier attempt with this key may still count, so no failure of
+        // this one proves that nobody needs the key.
+        let used_before = staged.as_ref().is_some_and(|(_, used)| *used);
+        let push_key = staged.map(|(key, _)| key);
         let request = EnrollChallengeRequest {
             x25519_pubkey_hex: self.identity.public_key().to_hex(),
             ed25519_pubkey_hex: ed25519.clone(),
@@ -498,7 +514,9 @@ impl EnrollmentClient {
         let submit = match prepared {
             Ok(submit) => submit,
             Err(error) => {
-                if let (Some(push), Some(public)) = (self.push.clone(), push_key.clone()) {
+                if let (false, Some(push), Some(public)) =
+                    (used_before, self.push.clone(), push_key.clone())
+                {
                     let writer = Arc::clone(&writer);
                     if self
                         .storage(move || {
@@ -541,7 +559,7 @@ impl EnrollmentClient {
             Ok(response) => response,
             Err(failure) => {
                 if let (true, Some(push), Some(public)) = (
-                    failure.can_discard_key(earlier_submission),
+                    !used_before && failure.can_discard_key(earlier_submission),
                     self.push.clone(),
                     push_key.clone(),
                 ) {

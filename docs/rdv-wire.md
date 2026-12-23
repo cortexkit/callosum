@@ -261,6 +261,12 @@ Challenges are rows keyed `(purpose, account_id, challenge_id)` with
 - **A challenge is consumed atomically on the first proof attempt, whether it
   succeeds or fails.** A second attempt against the same challenge is
   rejected.
+- **One exception, `enroll`:** once both proofs were accepted, the server keeps
+  the request. Exactly the same `enroll` request (same `challenge_id` and
+  proofs) returns the enrollment's current reply, also after the challenge has
+  expired, as long as the account JWT is valid. Any other request against that
+  challenge is refused `auth_failed`. A client repeats a request whose reply
+  was lost, or that got a 503 with a wait.
 - Challenge rows live in DO storage. A row missing after a DO restart or
   hibernation fails closed, and the device requests a new challenge.
   `server_eph_priv` is deleted with the row.
@@ -320,6 +326,24 @@ POST /v1/device/enroll             (JWT + proofs)   → device record + token
 - Re-enrolling a live pubkey requires a **rotation proof**: the old Ed25519
   key signs the new enrollment's `context_hash` (field `rotation_sig_hex`). An
   absent or invalid proof gives `enroll_conflict`.
+- **Starting over after a lost reply.** A new challenge and valid proofs for the
+  same two keys and the same `platform` return the device's latest enrollment
+  instead of making another one:
+  - *Not installed yet:* the pending reply with the same `enrollment_id`, code
+    and times and a new `enrollment_token`; if it was approved in the meantime,
+    the active reply. `device_name`, `capabilities` and `push_seal_pubkey_hex`
+    may differ; the newest ones are installed, while the card keeps the name it
+    was shown with. If the enrollment replaces a live device,
+    `rotation_sig_hex` is required again.
+  - *Installed less than 24 hours ago:* the stored active reply, only if
+    `push_seal_pubkey_hex` is the same, or, if the request has none,
+    `device_name`, `platform` and `capabilities` are all the same; and only if
+    the request has no `rotation_sig_hex` and the token in the reply is still
+    the device's own. A client that lost a reply therefore uses the sealing key
+    of that attempt again.
+  - *Otherwise* the rules above apply: a live pubkey answers `enroll_conflict`,
+    and only a rotation proof helps; after a cancellation or a removal, the
+    request makes a new enrollment.
 - Re-enrolling a **tombstoned** pubkey is allowed and lands as first contact.
   Tombstone history is retained, and the new record carries
   `"reenrolled_after_tombstone": true`. Clients MUST surface this in the

@@ -7,10 +7,13 @@ use reqwest::{Client, Response, Url};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
+use tokio::time::{sleep, Instant};
 
 use super::{invalid, EnrollmentError, TerminalReason};
 
 const MAX_REPLY_BODY: usize = 64 * 1024;
+/// How long to repeat an enrollment whose answer was lost.
+const LOST_ANSWER_LIMIT: Duration = Duration::from_secs(45);
 // Allow for addresses, decimal timestamps and JSON keys on every candidate,
 // plus device metadata per row and the signed envelope and credential once.
 const CANDIDATE_REPLY_BYTES: usize = 256;
@@ -42,6 +45,9 @@ pub(super) struct Http {
 pub(super) struct StartFailure {
     pub(super) error: EnrollmentError,
     cleanup: RefusedKeyCleanup,
+    /// Set if the service hasn't answered the request itself: the shortest wait
+    /// before it can be sent again.
+    ask_again_after: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -64,6 +70,7 @@ impl StartFailure {
 impl From<EnrollmentError> for StartFailure {
     fn from(error: EnrollmentError) -> Self {
         Self {
+            ask_again_after: matches!(error, EnrollmentError::Transport).then_some(Duration::ZERO),
             error,
             cleanup: RefusedKeyCleanup::Never,
         }
@@ -91,21 +98,38 @@ impl Http {
         })
     }
 
+    /// Submit the proofs. The service answers the same request in the same way,
+    /// so it's sent again if the answer was lost or the service was busy.
     pub(super) async fn enroll(
         &self,
         bearer: &str,
         dev_secret: Option<&str>,
         request: &EnrollRequest,
     ) -> Result<(EnrollmentSuccess, u64), StartFailure> {
-        self.start_request(
-            "v1/device/enroll",
-            bearer,
-            dev_secret,
-            request,
-            parse_enrollment_success,
-            "enrollment",
-        )
-        .await
+        let give_up = Instant::now() + LOST_ANSWER_LIMIT;
+        let mut pause = Duration::from_secs(1);
+        loop {
+            let result = self
+                .start_request(
+                    "v1/device/enroll",
+                    bearer,
+                    dev_secret,
+                    request,
+                    parse_enrollment_success,
+                    "enrollment",
+                )
+                .await;
+            let wait = result.as_ref().err().and_then(|it| it.ask_again_after);
+            let Some(wait) = wait else {
+                return result;
+            };
+            pause = pause.max(wait);
+            if Instant::now() + pause > give_up {
+                return result;
+            }
+            sleep(pause).await;
+            pause *= 2;
+        }
     }
 
     pub(super) async fn start_request<T: Serialize, R>(
@@ -122,13 +146,10 @@ impl Http {
         if let Some(secret) = dev_secret {
             request = request.header("x-dev-enroll-secret", secret);
         }
-        let response = request.send().await.map_err(|_| {
-            if stage == "enrollment" {
-                invalid("enrollment transport failed; no device credential was written")
-            } else {
-                invalid("enroll challenge request failed")
-            }
-        })?;
+        let response = request
+            .send()
+            .await
+            .map_err(|_| EnrollmentError::Transport)?;
         let status = response.status();
         let retry = retry_after(&response);
         let limit = if status.is_success() && stage == "enrollment" {
@@ -147,14 +168,12 @@ impl Http {
         } else {
             RefusedKeyCleanup::Never
         };
-        let bytes = read_body(response, limit, || {
-            invalid(format!("could not read enroll {stage} response"))
-        })
-        .await
-        .map_err(|error| StartFailure {
-            error,
-            cleanup: early_cleanup,
-        })?;
+        let bytes = read_body(response, limit)
+            .await
+            .map_err(|error| StartFailure {
+                cleanup: early_cleanup,
+                ..error.into()
+            })?;
         if !status.is_success() {
             let body = fed_core::strict_json::parse(&bytes).ok();
             let fields = body.as_ref().and_then(Value::as_object);
@@ -176,7 +195,10 @@ impl Http {
             } else {
                 early_cleanup
             };
+            // Only a 503 that names a wait means "not now".
+            let wait = (retry > 0 && status == 503).then(|| Duration::from_secs(retry));
             return Err(StartFailure {
+                ask_again_after: wait,
                 error: EnrollmentError::StartRefusal {
                     stage,
                     status,
@@ -217,7 +239,7 @@ impl Http {
         } else {
             MAX_REPLY_BODY
         };
-        let raw = read_body(response, limit, || EnrollmentError::Transport).await?;
+        let raw = read_body(response, limit).await?;
         let value =
             fed_core::strict_json::parse(&raw).map_err(|error| invalid(unreadable(error)))?;
         if !status.is_success() {
@@ -270,11 +292,7 @@ pub(crate) fn classify_deletion_refusal(
     })
 }
 
-async fn read_body(
-    mut response: Response,
-    limit: usize,
-    read_error: impl Fn() -> EnrollmentError,
-) -> Result<Vec<u8>, EnrollmentError> {
+async fn read_body(mut response: Response, limit: usize) -> Result<Vec<u8>, EnrollmentError> {
     let too_large = || invalid(format!("enrollment response exceeds {limit} bytes"));
     if response
         .content_length()
@@ -283,7 +301,11 @@ async fn read_body(
         return Err(too_large());
     }
     let mut raw = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| read_error())? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| EnrollmentError::Transport)?
+    {
         if chunk.len() > limit - raw.len() {
             return Err(too_large());
         }

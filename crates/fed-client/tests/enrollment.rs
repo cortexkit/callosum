@@ -32,7 +32,7 @@ use fed_core::{
 use serde_json::{json, Value};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::oneshot,
     time::timeout,
 };
@@ -289,6 +289,18 @@ async fn exchange_bytes(
     status: &str,
     reply: &[u8],
 ) -> (String, Vec<u8>) {
+    let (mut socket, headers, body) = read_request(listener, line, bearer).await;
+    socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", reply.len()).as_bytes()).await.unwrap();
+    socket.write_all(reply).await.unwrap();
+    (headers, body)
+}
+
+/// Take a request. Dropping the socket without an answer loses the answer.
+async fn read_request(
+    listener: &TcpListener,
+    line: &str,
+    bearer: &str,
+) -> (BufReader<TcpStream>, String, Vec<u8>) {
     let (socket, _) = listener.accept().await.unwrap();
     let mut socket = BufReader::new(socket);
     let mut request = String::new();
@@ -313,9 +325,7 @@ async fn exchange_bytes(
     );
     let mut body = vec![0; length];
     socket.read_exact(&mut body).await.unwrap();
-    socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", reply.len()).as_bytes()).await.unwrap();
-    socket.write_all(reply).await.unwrap();
-    (headers, body)
+    (socket, headers, body)
 }
 
 fn view(device: &DeviceKeypair, active: bool) -> EnrollmentView {
@@ -783,13 +793,13 @@ async fn enroll_post_refusals_release_staged_key_and_intent() {
 }
 
 #[tokio::test]
-async fn enroll_post_unproven_refusals_keep_staged_keys() {
+async fn an_enroll_post_that_may_count_keeps_its_key_for_the_next_attempt() {
     timeout(Duration::from_secs(30), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let device = Arc::new(DeviceKeypair::generate().unwrap());
         let store = Arc::new(Memory::default());
-        let push = Arc::new(LimitedPush::new(6));
+        let push = Arc::new(LimitedPush::new(1));
         let client = staged_enrollment_client(store.clone(), device, push.clone());
         let replies = [
             ("429 Too Many Requests", json!({"error":"backlog_capacity"})),
@@ -817,19 +827,109 @@ async fn enroll_post_unproven_refusals_keep_staged_keys() {
             ));
         }
         let keys = peer.await.unwrap();
-        assert_eq!(*push.keys.lock().unwrap(), keys);
-        let mut recorded = store.uncertain_enrollment_keys().unwrap();
-        recorded.sort_unstable();
-        let mut expected = keys.iter().map(|key| key.to_hex()).collect::<Vec<_>>();
-        expected.sort_unstable();
-        assert_eq!(recorded, expected);
+        assert!(keys.iter().all(|key| key == &keys[0]), "{keys:?}");
+        assert_eq!(*push.keys.lock().unwrap(), keys[..1]);
+        assert_eq!(
+            store.uncertain_enrollment_keys().unwrap(),
+            [keys[0].to_hex()]
+        );
+    })
+    .await
+    .unwrap();
+}
+
+/// The service may have saved the enrollment, and it gives the same answer to
+/// the same request.
+#[tokio::test]
+async fn an_enrollment_whose_answer_was_lost_is_sent_again_unchanged() {
+    timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let enrollment = view(&device, false);
+        let push = Arc::new(LimitedPush::new(1));
+        let client = staged_enrollment_client(Arc::new(Memory::default()), device, push);
+        let peer = tokio::spawn(async move {
+            reply_to_start_challenge(&listener).await;
+            let line = "POST /v1/device/enroll HTTP/1.1";
+            let (mut socket, _, lost) = read_request(&listener, line, "human").await;
+            // First the connection breaks off in the middle of the answer, then
+            // the service is busy.
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{").await.unwrap();
+            drop(socket);
+            let (mut socket, ..) = read_request(&listener, line, "human").await;
+            socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
+            drop(socket);
+            let reply = EnrollmentSuccess::Pending {
+                enrollment: Box::new(enrollment),
+                enrollment_token: "pending".into(),
+                retry_after_s: 60,
+            };
+            let (_, again) = exchange(&listener, line, "human", reply).await;
+            assert_eq!(serde_json::from_slice::<Value>(&lost).unwrap(), again);
+        });
+        assert!(matches!(
+            client.start(start_params(base, ACCOUNT)).await,
+            Ok(EnrollmentOutcome::Pending { .. })
+        ));
+        peer.await.unwrap();
     })
     .await
     .unwrap();
 }
 
 #[tokio::test]
-async fn new_start_prunes_orphans_but_keeps_uncertain_and_pending_keys() {
+async fn a_start_without_a_connection_says_so() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let device = Arc::new(DeviceKeypair::generate().unwrap());
+    let push = Arc::new(LimitedPush::new(1));
+    let client = staged_enrollment_client(Arc::new(Memory::default()), device, push);
+    assert!(matches!(
+        client.start(start_params(base, ACCOUNT)).await,
+        Err(EnrollmentError::Transport)
+    ));
+}
+
+/// A refused challenge says nothing about the attempt before it.
+#[tokio::test]
+async fn a_refused_challenge_keeps_the_key_of_an_uncertain_attempt() {
+    timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let store = Arc::new(Memory::default());
+        let push = Arc::new(LimitedPush::new(1));
+        let client = staged_enrollment_client(store.clone(), device, push.clone());
+        let peer = tokio::spawn(async move {
+            let key = reply_to_start(&listener, json!({"unreadable":"successful response"})).await;
+            exchange_status(
+                &listener,
+                "POST /v1/device/enroll/challenge HTTP/1.1",
+                "human",
+                "401 Unauthorized",
+                json!({"error":"auth_failed"}),
+            )
+            .await;
+            key
+        });
+        for _ in 0..2 {
+            assert!(client
+                .start(start_params(base.clone(), ACCOUNT))
+                .await
+                .is_err());
+        }
+        let key = peer.await.unwrap();
+        assert_eq!(*push.keys.lock().unwrap(), [key]);
+        assert_eq!(store.uncertain_enrollment_keys().unwrap(), [key.to_hex()]);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn new_start_prunes_orphans_and_uses_an_uncertain_key_again() {
     timeout(Duration::from_secs(30), async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -866,11 +966,9 @@ async fn new_start_prunes_orphans_but_keeps_uncertain_and_pending_keys() {
         ));
         assert!(reopened.start(start_params(base, ACCOUNT)).await.is_err());
         let (uncertain, pending) = peer.await.unwrap();
-        assert_eq!(*push.keys.lock().unwrap(), vec![uncertain, pending]);
-        assert_eq!(
-            store.uncertain_enrollment_keys().unwrap(),
-            vec![uncertain.to_hex()]
-        );
+        assert_eq!(uncertain, pending);
+        assert_eq!(*push.keys.lock().unwrap(), vec![pending]);
+        assert!(store.uncertain_enrollment_keys().unwrap().is_empty());
     })
     .await
     .unwrap();

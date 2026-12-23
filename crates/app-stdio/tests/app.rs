@@ -376,7 +376,7 @@ async fn a_failed_join_repeats_no_secret_in_any_output() {
         (2, control_url.as_str(), "join_refused"),
         (3, control_url.as_str(), "join_failed"),
         (4, "ftp://service.example", "bad_request"),
-        (5, "http://127.0.0.1:1", "join_failed"),
+        (5, "http://127.0.0.1:1", "account_service_unreachable"),
     ] {
         input.write_all(join(id, url).as_bytes()).await.unwrap();
         let line = timeout(WAIT, output.next_line())
