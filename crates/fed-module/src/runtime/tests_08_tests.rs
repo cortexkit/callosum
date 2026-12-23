@@ -2240,7 +2240,7 @@
         assert!(
             checking[0]
                 .message
-                .ends_with(&format!(" count=2 seqs=[{}, {}]", first.seq, second.seq)),
+                .ends_with(&format!(" count=2 seqs=\"[{}, {}]\"", first.seq, second.seq)),
             "the line names the first list query's effects: {}",
             checking[0].message
         );
