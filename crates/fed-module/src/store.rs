@@ -83,6 +83,10 @@ pub(crate) use consent_key::{
     PresenceCandidate, PresenceDevice,
 };
 
+#[path = "store/android_proof.rs"]
+mod android_proof;
+pub(crate) use android_proof::ProofChange;
+
 #[path = "store/enrollment.rs"]
 mod enrollment;
 pub use enrollment::{
@@ -119,6 +123,7 @@ const PAIRED_DEVICE_SCHEMA: u32 = 82;
 const APPROVAL_KEY_REMOVALS_SCHEMA: u32 = 96;
 const FLEET_CARRIER_SCHEMA: u32 = 97;
 const FLEET_RECORD_KEYS_SEEN_SCHEMA: u32 = 102;
+const ANDROID_PROOF_SCHEMA: u32 = 103;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 
 const RDV_TOMBSTONE_SUMMARY_BACKFILL_MARKER: &str = "rdv_tombstone_summary_v21";
@@ -504,6 +509,10 @@ const EPHEMERAL_TABLES: &[&str] = &[
     // An import replaces the pairings, so phones register their keys again.
     "consent_keys",
     "presence_opt_ins",
+    // Phones with an Android proof prove themselves again after an import, and
+    // Google's list is fetched again.
+    "android_proofs",
+    "android_key_list",
     "fleet_containers_seen",
     "fleet_answers",
     "fleet_outbox",
@@ -2326,6 +2335,7 @@ mod rendezvous;
 use rendezvous::*;
 
 mod roster;
+pub(crate) use roster::SessionProofRow;
 use roster::*;
 pub use roster::{roster_cli_effective_verified, BuildClass, RosterAttestation};
 
@@ -2371,6 +2381,7 @@ macro_rules! source_files {
 #[cfg(test)]
 source_files!(
     production: [
+        "store/android_proof.rs",
         "store/audit.rs",
         "store/authority.rs",
         "store/consent_key.rs",
@@ -2402,6 +2413,7 @@ source_files!(
         "store/store_cli_tests.rs",
         "store/store_device_class_tests.rs",
         "store/store_app_attest_tests.rs",
+        "store/store_android_proof_tests.rs",
         "store/store_consent_key_tests.rs",
         "store/device_access.rs",
         "store/store_import_gate_tests.rs",

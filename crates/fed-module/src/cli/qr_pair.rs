@@ -238,7 +238,7 @@ async fn run_daemon(purpose: Purpose) -> Result<(), CliError> {
                                 let notice: Value = serde_json::from_slice(&event).map_err(failure)?;
                                 match notice["state"].as_str() {
                                     Some("foreign_attempt") => eprintln!("{CONSUMED}"),
-                                    Some("granted") => return Ok(()),
+                                    Some("granted") => return Ok(None),
                                     Some("expired" | "declined") => return Err(failure("window ended; no change made")),
                                     _ => return Err(failure("unexpected watch response")),
                                 }
@@ -251,15 +251,20 @@ async fn run_daemon(purpose: Purpose) -> Result<(), CliError> {
                         serde_json::json!({"window_id": id, "words": words.trim()}),
                     )
                     .await?;
+                    let proof = crate::android_proof::wording::sentence(&reply["proof"]);
                     return match reply["result"].as_str() {
-                        Some("granted") => Ok(()),
+                        Some("granted") => Ok(proof),
+                        // The words were right: the phone's proof was refused.
+                        Some("mismatch") if proof.is_some() => {
+                            Err(failure(proof.unwrap_or_default()))
+                        }
                         Some("mismatch") => Err(failure(
                             "words did not match or pairing was declined; no change made",
                         )),
                         _ => Err(failure("unexpected confirmation response")),
                     };
                 }
-                Some("granted") => return Ok(()),
+                Some("granted") => return Ok(None),
                 Some("expired" | "declined") => {
                     return Err(failure("window ended; no change made"))
                 }
@@ -269,10 +274,8 @@ async fn run_daemon(purpose: Purpose) -> Result<(), CliError> {
         Err(failure("pairing watch ended"))
     });
     tokio::pin!(watch_until_end);
-    tokio::select! {
-        result = &mut watch_until_end => {
-            result.map_err(|_| failure("window expired"))??;
-        }
+    let proof = tokio::select! {
+        result = &mut watch_until_end => result.map_err(|_| failure("window expired"))??,
         signal = tokio::signal::ctrl_c() => {
             signal.map_err(|error| failure(format!("could not listen for Ctrl-C: {error}")))?;
             // Leaving the process without cancelling would leave the code valid
@@ -290,8 +293,11 @@ async fn run_daemon(purpose: Purpose) -> Result<(), CliError> {
             }
             return Ok(());
         }
-    }
+    };
     println!("{success}");
+    if let Some(proof) = proof {
+        println!("{proof}");
+    }
     Ok(())
 }
 

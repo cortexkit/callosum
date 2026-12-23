@@ -552,6 +552,9 @@ pub enum SessionEvent {
     /// decoded bytes. At most one per session. Any other assertion is dropped
     /// by the driver and never surfaces.
     SessionAssertion { assertion: Vec<u8> },
+    /// The same first frame in its Android form, with the decoded DER
+    /// signature. At most one of the two kinds surfaces per session.
+    AndroidSessionSignature { signature: Vec<u8> },
     /// The session closed. Terminal: no further events follow.
     Closed(CloseReason),
 }
@@ -2825,7 +2828,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 FedHeader::Keepalive { .. } => Dispatch::Continue,
                 // fed-wire §3.6.1: a share session never carries a build proof,
                 // and an assertion on one is ignored rather than a violation.
-                FedHeader::SessionAssertion { .. } => Dispatch::Continue,
+                FedHeader::SessionAssertion { .. } | FedHeader::AndroidSessionSignature { .. } => {
+                    Dispatch::Continue
+                }
                 FedHeader::Bye { code, .. } => {
                     Dispatch::Close(CloseReason::PeerBye { code: code.clone() })
                 }
@@ -2951,6 +2956,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 }
                 _ => Dispatch::Continue,
             },
+            FedHeader::AndroidSessionSignature { signature } => {
+                // The same rule as for the App Attest form.
+                if first_frame && frame.body.is_empty() {
+                    Dispatch::Event(Box::new(SessionEvent::AndroidSessionSignature {
+                        signature: signature.clone(),
+                    }))
+                } else {
+                    Dispatch::Continue
+                }
+            }
             FedHeader::Unknown { .. } => {
                 // Unknown types are ignored entirely (§5) — capability gating
                 // means we never receive one that needed an answer.

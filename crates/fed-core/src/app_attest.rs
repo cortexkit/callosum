@@ -1,6 +1,7 @@
 //! Offline Apple App Attest verification. Receipts and local-clock expiry checks
 //! are deliberately outside this verifier; callers decide how to use the proof.
-//! This is the iOS release-build proof verifier; there is no Android path yet.
+//! This checks the proof of an iPhone. The computer checks an Android phone's
+//! proof itself, in `android_attest` of `fed-module`.
 
 use ciborium::value::Value;
 use der::{

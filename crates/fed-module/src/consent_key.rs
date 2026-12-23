@@ -17,7 +17,7 @@ use crate::config_consent::ModuleService;
 use crate::consent_statement::{key_fingerprint, uncompressed_p256_key};
 use crate::forwarder::{CallSurfaceKind, DispatchOutcome};
 use crate::presence::PresenceRegistry;
-use crate::store::{ConsentKeyRegistration, FedStore};
+use crate::store::{ConsentKeyRegistration, FedStore, SessionProofRow};
 
 /// The module these operations are addressed to.
 pub const MODULE: &str = "callosum";
@@ -209,6 +209,22 @@ impl ConsentKeys {
                 "public_key must be an uncompressed SEC1 P-256 public key, unpadded base64url",
             );
         };
+        let kind = Arc::clone(&self.store);
+        match crate::blocking::run_blocking("proof kind read", move || kind.session_proof_row(peer))
+            .await
+        {
+            // An Android approval key carries its own certificate chain, which
+            // Callosum can't check yet. Without that check nothing says that
+            // the key asks for the person.
+            Ok(Ok(SessionProofRow::Android(..))) => {
+                return module_error(
+                    "attestation_required",
+                    "an Android approval key must prove that it asks for the person",
+                )
+            }
+            Ok(Ok(SessionProofRow::AppAttest(..) | SessionProofRow::Absent)) => {}
+            Ok(Err(_)) | Err(_) => return unavailable("the approval key could not be stored"),
+        }
         let register = move |store: &FedStore| {
             store.consent_key_register(peer, pairing_counter, &key, fed_core::time::now_ms)
         };

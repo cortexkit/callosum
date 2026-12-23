@@ -983,6 +983,17 @@ pub(super) fn roster_cli_compare_and_grant_tx(
                 [peer_pubkey_hex],
             ).map_err(|error| StoreError::Backend(format!("clear re-paired build proof: {error}")))?;
         }
+        // The Android proof's own row went with the changed ceremony counter.
+        if table_has_column(transaction, "roster", "attest_format")? {
+            transaction
+                .execute(
+                    "UPDATE roster SET attest_format = NULL WHERE peer_pubkey_hex = ?1",
+                    [peer_pubkey_hex],
+                )
+                .map_err(|error| {
+                    StoreError::Backend(format!("clear re-paired proof format: {error}"))
+                })?;
+        }
         // A re-pair starts from a clean slate: facts learned from earlier
         // sessions (a key record, a withheld name) are not carried into the
         // new trust. The row is updated, not deleted, so no cascade applies;

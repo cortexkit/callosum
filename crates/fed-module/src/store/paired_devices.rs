@@ -7,7 +7,15 @@ pub(in crate::store) fn undo_paired_device_schema_fixture(
     // Both legacy fixtures begin with the current schema, then rewind the
     // migration log. Undo the schema changes their replay will reapply.
     conn.execute_batch(
-        "DROP TRIGGER presence_opt_in_roster_delete;
+        "DROP TRIGGER android_proof_roster_delete;
+        DROP TRIGGER android_proof_repair;
+        DROP TRIGGER android_proof_tombstone;
+        DROP TRIGGER android_proof_window_end;
+        DROP TABLE android_proofs;
+        DROP TABLE android_key_list;
+        ALTER TABLE roster DROP COLUMN attest_format;
+        ALTER TABLE qr_pairing_windows DROP COLUMN android_proof;
+        DROP TRIGGER presence_opt_in_roster_delete;
         DROP TRIGGER presence_opt_in_roster_change;
         DROP TRIGGER presence_opt_in_tombstone_insert;
         DROP TRIGGER presence_opt_in_tombstone_update;

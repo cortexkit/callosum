@@ -1,6 +1,7 @@
 //! QR pairing for direct callers of the local daemon.
 
 use crate::{
+    android_proof::ProofState,
     cli::{
         load_own_public_key, qr_pair::OpenedWindow, read_device_policy, validate_declared_exposure,
         CliError,
@@ -252,11 +253,25 @@ pub(crate) fn attest_prompt(row: &QrWindow, key: PublicKey) -> String {
             row.name.as_deref().unwrap_or("(no name from the registry)"),
         )],
         |names| {
+            let waiting = row
+                .android_proof
+                .as_ref()
+                .is_some_and(|proof| proof.state == ProofState::Waiting);
             format!(
-                "Record a verified release build for \"{}\" (key {} {})?",
+                "Record {} for \"{}\" (key {} {})?{}",
+                if waiting {
+                    "a release build"
+                } else {
+                    "a verified release build"
+                },
                 names[0],
                 &fingerprint[..4],
-                &fingerprint[4..8]
+                &fingerprint[4..8],
+                if waiting {
+                    " It can approve once Google's list of withdrawn keys is loaded."
+                } else {
+                    ""
+                }
             )
         },
     )
@@ -655,6 +670,19 @@ impl PairingQr {
                 _ => return error("fed_target_unavailable", "could not read QR window"),
             }
         }
+        if row.attest_target.is_some()
+            && row.android_proof.as_ref().is_some_and(|proof| {
+                matches!(
+                    proof.state,
+                    ProofState::Refused(_) | ProofState::WaitedTooLong
+                )
+            })
+        {
+            // Nothing is granted, so there is nothing to ask the person: the
+            // window ends, and the phone can read the reason.
+            let guard = self.confirms.clone().lock_owned().await;
+            return self.commit(guard, confirming, row, p.words, approved).await;
+        }
         let summary = if row.attest_target.is_some() {
             attest_prompt(&row, key)
         } else {
@@ -716,32 +744,71 @@ impl PairingQr {
         if current != approved {
             return confirmation::stale();
         }
+        self.commit(guard, confirming, row, p.words, approved).await
+    }
+
+    /// Commit a confirmation. A blocking commit survives a dropped request
+    /// future. Keep its lock until the work really ends; its own closure wakes
+    /// the window's readers, so a dropped request still does.
+    async fn commit(
+        self: &Arc<Self>,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+        confirming: ConfirmingWindow,
+        row: QrWindow,
+        words: String,
+        approved: QrApproval,
+    ) -> HandlerOutcome {
         let this = self.clone();
-        // A blocking commit survives a dropped request future. Keep its lock
-        // until the work really ends; its own closure wakes the window's
-        // readers, so a dropped request still does.
+        let refused = row
+            .android_proof
+            .as_ref()
+            .map(|proof| proof.state)
+            .filter(|_| row.attest_target.is_some());
         match commit_confirmation(guard, move || {
             let _confirming = confirming;
-            let granted = confirm_managed(&this.store, &row, &p.words, &approved);
+            let store = &this.managed_store;
+            let confirm = || confirm_managed(&this.store, &row, &words, &approved);
+            let granted = match row.peer {
+                Some(peer) => store
+                    .management_signals
+                    .android_proofs()
+                    .closing_sessions(store, peer, confirm),
+                None => confirm(),
+            };
             if !matches!(granted, Ok(None)) {
-                this.managed_store.management_signals.qr_changed();
+                store.management_signals.qr_changed();
             }
             let granted = granted?;
             if granted == Some(true) {
-                this.managed_store
-                    .management_signals
-                    .notify_device_configuration();
+                store.management_signals.notify_device_configuration();
             }
-            Ok::<_, crate::cli::CliError>(granted)
+            // Only for the words that the person reads next, so a failed read
+            // costs no more than those.
+            let proof = row
+                .peer
+                .filter(|_| granted == Some(true))
+                .and_then(|peer| store.android_proof(peer).ok().flatten())
+                .map(|proof| proof.state);
+            Ok::<_, crate::cli::CliError>((granted, proof))
         })
         .await
         {
-            Ok(Ok(Some(true))) => response(json!({"result":"granted"})),
-            Ok(Ok(Some(false))) => response(json!({"result":"mismatch"})),
-            Ok(Ok(None)) => confirmation::stale(),
+            Ok(Ok((Some(true), proof))) => result_response("granted", proof),
+            Ok(Ok((Some(false), _))) => result_response("mismatch", refused),
+            Ok(Ok((None, _))) => confirmation::stale(),
             _ => error("fed_target_unavailable", "could not commit QR confirmation"),
         }
     }
+}
+
+/// The reply of a confirmation. Only a phone with an Android proof adds the
+/// member `proof`.
+fn result_response(result: &str, proof: Option<ProofState>) -> HandlerOutcome {
+    let mut reply = json!({ "result": result });
+    if let Some(proof) = proof {
+        reply["proof"] = proof.to_json();
+    }
+    response(reply)
 }
 
 async fn commit_confirmation<T: Send + 'static>(
@@ -858,6 +925,7 @@ impl Notices {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::android_attest::Refusal;
     mod integrity {
         include!("pairing_qr_integrity_tests.rs");
     }
@@ -1331,6 +1399,110 @@ mod tests {
             started.elapsed()
         );
         assert!(matches!(task.await.unwrap(), HandlerOutcome::Streamed));
+    }
+
+    /// The person hears why a phone can't approve, in the question and with the
+    /// reply. A phone without an Android proof changes neither.
+    #[tokio::test]
+    async fn qr_prompt_and_reply_name_an_android_proofs_state() {
+        use crate::android_proof::{
+            tests::{passed, refused, OTHER_SERIAL},
+            CheckedProof,
+        };
+        for (proof, prompt, reply_proof) in [
+            (
+                CheckedProof {
+                    state: ProofState::Accepted,
+                    ..passed(now_ms())
+                },
+                " (release build verified)?",
+                json!({"state": "accepted"}),
+            ),
+            (
+                refused(Refusal::Unlocked, now_ms()),
+                " (bootloader unlocked, so it can't approve)?",
+                json!({"state": "refused", "reason": "unlocked"}),
+            ),
+        ] {
+            let f = Fixture::new();
+            let service = setup(&f);
+            f.store.android_put_list_for_test(now_ms(), &[OTHER_SERIAL]);
+            let id = pending(&f);
+            assert!(f
+                .store
+                .qr_record_android_proof(id, &proof, now_ms())
+                .unwrap());
+            let granted = service
+                .confirm_with(
+                    Some(&Principal::Direct),
+                    &json!({"params":{"window_id":id,"words":WORDS}}),
+                    |summary| async move {
+                        assert!(summary.ends_with(prompt), "{summary}");
+                        assert!(summary.chars().count() <= 200, "{summary}");
+                        Ok(())
+                    },
+                )
+                .await;
+            assert_eq!(
+                reply(granted),
+                json!({"result": "granted", "proof": reply_proof})
+            );
+        }
+    }
+
+    /// A refused proof in an attest-only window grants nothing, so the person
+    /// isn't asked. The reply gives the reason, and so does the phone's row.
+    #[tokio::test]
+    async fn qr_attest_only_ends_with_the_reason_of_a_refused_android_proof() {
+        use crate::{
+            android_proof::tests::refused,
+            store::{
+                qr_cli_open_attest, rdv_cli_begin_pairing_ceremony_for_machine,
+                rdv_cli_confirm_pairing_ceremony_for_device,
+            },
+        };
+        let f = Fixture::new();
+        let service = setup(&f);
+        rdv_cli_begin_pairing_ceremony_for_machine(&f.path, f.phone, now_ms() + 60_000, None)
+            .unwrap();
+        rdv_cli_confirm_pairing_ceremony_for_device(&f.path, f.phone, None, "phone").unwrap();
+        let id = qr_cli_open_attest(
+            &f.path,
+            &derive_psk(f.local.public(), &f.secret),
+            &f.phone.fingerprint(),
+            &[],
+            &f.credential,
+            now_ms(),
+        )
+        .unwrap();
+        assert!(f
+            .store
+            .qr_claim(id, f.phone, "192.0.2.1:80", now_ms())
+            .unwrap());
+        f.store
+            .qr_pending(id, &typed_words_audit_hash(WORDS))
+            .unwrap();
+        let proof = refused(Refusal::NotHardware, now_ms());
+        assert!(f
+            .store
+            .qr_record_android_proof(id, &proof, now_ms())
+            .unwrap());
+        let ended = service
+            .confirm_with(
+                Some(&Principal::Direct),
+                &json!({"params":{"window_id":id,"words":WORDS}}),
+                |_| async { panic!("nothing to ask") },
+            )
+            .await;
+        assert_eq!(
+            reply(ended),
+            json!({"result": "mismatch", "proof": {"state": "refused", "reason": "not_hardware"}})
+        );
+        assert_eq!(f.row(id).state, "declined");
+        assert_eq!(
+            f.store.android_proof(f.phone).unwrap().unwrap().state,
+            proof.state
+        );
     }
 
     /// A write from another process sends no signal here; the backstop still

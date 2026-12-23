@@ -1,6 +1,8 @@
 //! Durable single-use QR ceremonies. Account membership filters a candidate;
 //! only a local words comparison can grant trust.
+use super::android_proof::{record_proof_conn, PhoneProof};
 use super::*;
+use crate::android_proof::{CheckedProof, ProofState};
 use fed_core::pairing::typed_words_audit_hash;
 
 pub const QR_WINDOW_MS: u64 = 300_000;
@@ -162,6 +164,9 @@ pub struct QrWindow {
     /// Set on an attest-only window: the already-paired phone that alone may
     /// claim it, and whose roster row a confirmation may add a proof to.
     pub attest_target: Option<PublicKey>,
+    /// A phone's checked Android proof, staged like the App Attest key. It is
+    /// here only while the window is claimed or pending.
+    pub(crate) android_proof: Option<CheckedProof>,
 }
 
 impl QrWindow {
@@ -178,7 +183,13 @@ impl QrWindow {
     }
 
     pub(crate) fn release_build_suffix(&self) -> &'static str {
-        if self.class == "phone" && self.attest_public_key.is_some() {
+        if let Some(proof) = self
+            .android_proof
+            .as_ref()
+            .filter(|_| self.class == "phone")
+        {
+            crate::android_proof::wording::prompt_suffix(proof.state)
+        } else if self.class == "phone" && self.attest_public_key.is_some() {
             " (release build verified)"
         } else {
             ""
@@ -196,6 +207,7 @@ pub(crate) struct QrApproval {
     class: String,
     group: Option<String>,
     proof: Option<[u8; 65]>,
+    android_proof: Option<CheckedProof>,
     attest_target: Option<String>,
 }
 
@@ -221,6 +233,7 @@ impl QrApproval {
             class: row.class.clone(),
             group: row.group.clone(),
             proof: row.attest_public_key,
+            android_proof: row.android_proof.clone(),
             attest_target: row.attest_target.map(|key| key.to_hex()),
         })
     }
@@ -305,7 +318,7 @@ macro_rules! window_columns {
     () => {
         "id, psk, device_class, NULLIF(expose_group, ''), expires_at_ms, state,
          peer_pubkey_hex, source, device_name, claimed_at_ms, words_hash, failed_trials, attest_public_key,
-         attest_target_pubkey"
+         attest_target_pubkey, android_proof"
     };
 }
 
@@ -335,6 +348,10 @@ fn window_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QrWindow> {
         attest_target: row
             .get::<_, Option<String>>(13)?
             .map(|hex| PublicKey::from_hex(&hex).map_err(|_| rusqlite::Error::InvalidQuery))
+            .transpose()?,
+        android_proof: row
+            .get::<_, Option<String>>(14)?
+            .map(|staged| serde_json::from_str(&staged).map_err(|_| rusqlite::Error::InvalidQuery))
             .transpose()?,
     })
 }
@@ -876,7 +893,13 @@ pub(crate) fn qr_cli_confirm_managed(
                     counter: 0,
                     environment: fed_core::app_attest::Environment::Production,
                 });
-            super::roster::roster_set_attestation_conn(&tx, peer, key.as_ref())?;
+            let android = row.android_proof.as_ref().filter(|_| row.class == "phone");
+            record_proof_conn(
+                &tx,
+                peer,
+                PhoneProof::from_kinds(key.as_ref(), android),
+                now,
+            )?;
             if let Some(own) = own {
                 super::paired_devices::record_paired_device(
                     &tx,
@@ -1037,6 +1060,12 @@ fn qr_confirm_attest(
         let outcome = if row.peer != Some(target) {
             // The claim admits only the target; this is a guard, not a path.
             QrAttestOutcome::Ineligible
+        } else if let ("phone", Some(proof)) = (row.class.as_str(), &row.android_proof) {
+            if attest_target_refusal(&tx, target)?.is_some() {
+                QrAttestOutcome::Ineligible
+            } else {
+                record_android_reproof(&tx, target, proof, now)?
+            }
         } else if let ("phone", Some(public_key)) = (row.class.as_str(), row.attest_public_key) {
             let key = fed_core::app_attest::AttestedKey {
                 public_key,
@@ -1044,26 +1073,56 @@ fn qr_confirm_attest(
                 environment: fed_core::app_attest::Environment::Production,
             };
             if attest_target_refusal(&tx, target)?.is_some()
-                || !super::roster::roster_set_attestation_conn(&tx, target, Some(&key))?
+                || record_proof_conn(&tx, target, PhoneProof::AppAttest(&key), now)?.is_none()
             {
                 QrAttestOutcome::Ineligible
             } else {
-                tx.execute(
-                    "UPDATE qr_pairing_windows SET state = 'granted' WHERE id = ?1",
-                    [id],
-                )?;
-                audit(&tx, &row, "attested", &digest, now)?;
                 QrAttestOutcome::Recorded
             }
         } else {
             QrAttestOutcome::NoProof
         };
-        if outcome != QrAttestOutcome::Recorded {
+        if outcome == QrAttestOutcome::Recorded {
+            tx.execute(
+                "UPDATE qr_pairing_windows SET state = 'granted' WHERE id = ?1",
+                [id],
+            )?;
+            audit(&tx, &row, "attested", &digest, now)?;
+        } else {
             decline(&tx, &row, "declined", &digest, now)?;
         }
         tx.commit()?;
         Ok(outcome)
     })())
+}
+
+/// Record a paired phone's new Android proof. A refused one ends the window
+/// without a grant and never costs the phone a proof that it has: its old key
+/// still works then. If the phone has none, the reason is kept for it to read.
+fn record_android_reproof(
+    tx: &rusqlite::Transaction<'_>,
+    target: PublicKey,
+    proof: &CheckedProof,
+    now: u64,
+) -> rusqlite::Result<QrAttestOutcome> {
+    let new = proof.judge(super::android_proof::key_list_conn(tx)?.as_ref(), now);
+    let refused = matches!(new, ProofState::Refused(_) | ProofState::WaitedTooLong);
+    let has_key: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM roster
+         WHERE peer_pubkey_hex = ?1 AND attest_public_key IS NOT NULL)",
+        [target.to_hex()],
+        |row| row.get(0),
+    )?;
+    if !(refused && has_key)
+        && record_proof_conn(tx, target, PhoneProof::Android(proof), now)?.is_none()
+    {
+        return Ok(QrAttestOutcome::Ineligible);
+    }
+    Ok(if refused {
+        QrAttestOutcome::NoProof
+    } else {
+        QrAttestOutcome::Recorded
+    })
 }
 
 impl FedStore {
@@ -1129,7 +1188,8 @@ impl FedStore {
             conn.execute(
                 "UPDATE qr_pairing_windows SET attest_public_key = ?2
                  WHERE id = ?1 AND state = 'pending' AND device_class = 'phone'
-                 AND claimed_at_ms + ?3 > ?4 AND attest_public_key IS NULL",
+                 AND claimed_at_ms + ?3 > ?4
+                 AND attest_public_key IS NULL AND android_proof IS NULL",
                 rusqlite::params![
                     id,
                     key.map(|key| key.public_key.as_slice()),

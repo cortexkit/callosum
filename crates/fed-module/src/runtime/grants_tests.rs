@@ -727,7 +727,7 @@ async fn a_change_of_any_input_of_a_grant_stops_a_waiting_call() {
             let mut device = Device::with(source, input == Input::RequiredOperation).await;
             {
                 let mut state = device.harness.admission.lock_state();
-                let projection = GrantProjection::current(&mut state, false).unwrap();
+                let projection = GrantProjection::current(&mut state, ProofLevel::None).unwrap();
                 for grant in projection.grants().values() {
                     assert_inputs_are_listed(&projection, grant);
                 }

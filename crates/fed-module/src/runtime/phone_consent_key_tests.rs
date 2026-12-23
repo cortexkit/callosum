@@ -1553,6 +1553,7 @@ async fn consent_key_catalog_keeps_phone_proof_and_omits_registration_for_apps()
             {"name": presence::ANSWER, "kind": "query"},
             {"name": "callosum.presence_request_status", "kind": "query"},
             {"name": "callosum.own_declared_operations_read", "kind": "query"},
+            {"name": "callosum.own_proof_read", "kind": "query"},
         ]))
     );
     let app = snapshot_for(Some(DeviceClass::App), false, true).await;
@@ -1574,10 +1575,16 @@ async fn consent_key_catalog_keeps_phone_proof_and_omits_registration_for_apps()
     ] {
         let own_declared = matches!(class, Some(DeviceClass::Phone | DeviceClass::Sim));
         let frame = snapshot_for(class, release_build, own_declared).await;
-        let expected = own_declared.then(|| serde_json::json!([
-            {"name": "callosum.own_declared_operations_read", "kind": "query"},
-            {"name": "callosum.own_declared_operations_watch", "kind": "query", "delivery": "watch"},
-        ]));
+        let expected = own_declared.then(|| {
+            let mut operations = vec![
+                serde_json::json!({"name": "callosum.own_declared_operations_read", "kind": "query"}),
+                serde_json::json!({"name": "callosum.own_declared_operations_watch", "kind": "query", "delivery": "watch"}),
+            ];
+            if class == Some(DeviceClass::Phone) {
+                operations.push(serde_json::json!({"name": "callosum.own_proof_read", "kind": "query"}));
+            }
+            serde_json::Value::Array(operations)
+        });
         assert_eq!(
             callosum_operations(&frame),
             expected,

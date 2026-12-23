@@ -308,6 +308,10 @@ fn export_table_rows(
             }
         }
     }
+    // An Android proof stays behind, because the export has no place for its
+    // serial numbers and a restored phone proves itself again. A document's
+    // key is always App Attest.
+    let names_format = spec.name == "roster" && table_has_column(conn, "roster", "attest_format")?;
     let selected = spec
         .columns
         .iter()
@@ -319,6 +323,15 @@ fn export_table_rows(
                 || attest_missing.contains(column)
             {
                 "NULL"
+            } else if names_format {
+                match *column {
+                    "attest_public_key" => {
+                        "CASE WHEN attest_format IS NULL THEN attest_public_key END"
+                    }
+                    "attest_counter" => "CASE WHEN attest_format IS NULL THEN attest_counter END",
+                    "build_class" => "CASE WHEN attest_format IS NULL THEN build_class END",
+                    column => column,
+                }
             } else {
                 column
             }

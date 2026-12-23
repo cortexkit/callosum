@@ -813,13 +813,17 @@ async fn assert_unproven_catalog_offers_own_declared_operations(class: DeviceCla
         .iter()
         .find(|module| module["module_id"] == "callosum")
         .map(|module| &module["management"]["operations"]);
+    let mut expected = vec![
+        json!({"name": READ, "kind": "query"}),
+        json!({"name": WATCH, "kind": "query", "delivery": "watch"}),
+    ];
+    if class == DeviceClass::Phone {
+        expected.push(json!({"name": "callosum.own_proof_read", "kind": "query"}));
+    }
     assert_eq!(
         offered,
-        Some(&json!([
-            {"name": READ, "kind": "query"},
-            {"name": WATCH, "kind": "query", "delivery": "watch"},
-        ])),
-        "{class:?} should discover only the two own-declared operations on callosum"
+        Some(&Value::Array(expected)),
+        "{class:?} should discover only what it may read about itself on callosum"
     );
     peer.close().await;
 }

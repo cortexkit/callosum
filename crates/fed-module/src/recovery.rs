@@ -715,7 +715,8 @@ mod tests {
                     | SessionEvent::ShareFrame { .. }
                     | SessionEvent::Keepalive { .. }
                     | SessionEvent::RekeyDue { .. }
-                    | SessionEvent::SessionAssertion { .. } => {}
+                    | SessionEvent::SessionAssertion { .. }
+                    | SessionEvent::AndroidSessionSignature { .. } => {}
                     SessionEvent::Closed(_) => {
                         pending.lock().await.clear();
                         break;

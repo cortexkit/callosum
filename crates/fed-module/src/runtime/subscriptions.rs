@@ -22,7 +22,7 @@ impl RendezvousRuntime {
                 admission.is_some_and(|admission| {
                     let state = admission.lock_state();
                     PeerAdmission::effective_verified_locked(&state)
-                        && PeerAdmission::release_phone_locked(&state)
+                        && PeerAdmission::proof_level_locked(&state).carries_mark()
                 })
             },
         );
@@ -118,7 +118,7 @@ pub(super) fn session_subscription_relay(
     handle: &SessionHandle,
     admission: &Arc<PeerAdmission>,
     session_generation: u64,
-    release_build: &Arc<AtomicBool>,
+    release_build: &Arc<ReleaseProof>,
     pairing_counter: Option<u64>,
 ) -> Arc<crate::subscription::SubscriptionRelay> {
     let routes = Arc::new(
@@ -127,6 +127,7 @@ pub(super) fn session_subscription_relay(
             watch_bind_identity(peer, Arc::clone(admission), Arc::clone(release_build)),
         )
         .with_federated_peer(peer.public_key)
+        .with_release_proof(release_build)
         .with_pairing_counter(pairing_counter)
         .with_peer_max_body_bytes(negotiated.peer_max_body_bytes)
         .with_shared_memo(shared.health.serving_subscriptions()),

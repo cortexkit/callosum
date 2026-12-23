@@ -180,7 +180,7 @@ jobs:
         run: python scripts/check-windows-imports.py target/release/ck-callosum.exe
 
       - name: Generate third-party notices
-        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
         with:
           manifest-paths: crates/fed-module/Cargo.toml
           target: ${{ matrix.rust_target }}${{ runner.os == 'Linux' && '.2.28' || '' }}
@@ -243,7 +243,7 @@ jobs:
           python scripts/release/assets.py pack "$release_dir" target/release-assets "$RELEASE_TARGET"
 
       - name: Check third-party notices in the release ZIP
-        uses: cortexkit/commons/.github/actions/third-party-notices@b8c9cef42b81dba891102af55617177ae4618d07
+        uses: cortexkit/commons/.github/actions/third-party-notices@eab5798f49b5b69b9a16d1ea7dd845980ca7ccf0
         with:
           mode: check
           manifest-paths: crates/fed-module/Cargo.toml

@@ -231,7 +231,7 @@ impl PeerAdmission {
                 offered_named_shares: Vec::new(),
                 draining_offer_modules: Arc::default(),
                 device_access: None,
-                access_projections: [None, None],
+                access_projections: Default::default(),
                 unavailable_modules: Arc::default(),
                 share_operations: Arc::from([]),
                 share_generation: 0,
@@ -587,13 +587,13 @@ impl PeerAdmission {
             .roster_entry
             .as_ref()
             .and_then(|entry| entry.device_class);
-        let release_phone = Self::release_phone_locked(&state);
+        let level = Self::proof_level_locked(&state);
         let offer_projection = offers
-            .then(|| Self::draining_access_projection(&state, release_phone))
+            .then(|| Self::draining_access_projection(&state, level))
             .flatten();
         let (device_enabled, declared_grants) = offer_projection
             .as_ref()
-            .or_else(|| Self::access_projection_locked(&mut state, release_phone))
+            .or_else(|| Self::access_projection_locked(&mut state, level))
             .map_or_else(
                 || {
                     (
@@ -609,14 +609,14 @@ impl PeerAdmission {
                 },
             );
         if include_builtin
-            && (release_phone || device_class == Some(DeviceClass::App))
+            && (level.carries_mark() || device_class == Some(DeviceClass::App))
             && org_grant_exposure.is_none()
         {
             Self::add_builtin_vault(&mut static_expose, device_enabled.as_deref());
         }
         let generation = state.capability_generation;
-        let grant_lease = (include_builtin && !offers)
-            .then(|| state.grant_history.lease(generation, release_phone));
+        let grant_lease =
+            (include_builtin && !offers).then(|| state.grant_history.lease(generation, level));
         DispatchAuthoritySnapshot {
             effective_verified: Self::effective_verified_locked(&state),
             device_class,
@@ -665,7 +665,7 @@ impl PeerAdmission {
                     input.offered(),
                     &input.choices,
                     class,
-                    Self::release_phone_locked(state),
+                    Self::proof_level_locked(state),
                     state
                         .org_grant_exposure
                         .as_ref()
@@ -719,7 +719,7 @@ impl PeerAdmission {
 
     pub(super) fn device_enabled_locked(
         state: &mut PeerAdmissionState,
-        release_phone: bool,
+        level: ProofLevel,
     ) -> Option<Arc<BTreeSet<crate::device_access::Operation>>> {
         let layered = device_access::layered(
             state
@@ -727,14 +727,14 @@ impl PeerAdmission {
                 .as_ref()
                 .and_then(|entry| entry.device_class),
         );
-        Self::access_projection_locked(state, release_phone)
+        Self::access_projection_locked(state, level)
             .map(|projection| Arc::clone(&projection.enabled))
             .or_else(|| layered.then(Arc::default))
     }
 
     pub(super) fn access_projection_locked(
         state: &mut PeerAdmissionState,
-        release_phone: bool,
+        level: ProofLevel,
     ) -> Option<&AccessProjection> {
         let class = state
             .roster_entry
@@ -749,9 +749,9 @@ impl PeerAdmission {
             .org_grant_exposure
             .as_ref()
             .unwrap_or(&state.static_expose);
-        // Share connections and unproven phone sessions use a different
-        // projection from a verified phone, even when both are active.
-        let cached = &mut state.access_projections[usize::from(release_phone)];
+        // Each proof level has its own projection: a share connection beside a
+        // proven phone session has none.
+        let cached = &mut state.access_projections[level.index()];
         if !cached
             .as_ref()
             .is_some_and(|projection| projection.matches_context(Some(class), exposure))
@@ -760,7 +760,7 @@ impl PeerAdmission {
                 &input.catalog,
                 &input.choices,
                 class,
-                release_phone,
+                level,
                 exposure,
             ));
         }
@@ -769,7 +769,7 @@ impl PeerAdmission {
 
     fn draining_access_projection(
         state: &PeerAdmissionState,
-        release_phone: bool,
+        level: ProofLevel,
     ) -> Option<AccessProjection> {
         let class = state.roster_entry.as_ref()?.device_class?;
         let input = state.device_access.as_ref()?;
@@ -785,7 +785,7 @@ impl PeerAdmission {
             offered,
             &input.choices,
             class,
-            release_phone,
+            level,
             exposure,
         ))
     }
@@ -794,13 +794,13 @@ impl PeerAdmission {
         catalog: &device_access::AccessCatalog,
         choices: &[crate::device_access::Choice],
         class: DeviceClass,
-        release_phone: bool,
+        level: ProofLevel,
         exposure: &Arc<[ExposeEntry]>,
     ) -> AccessProjection {
-        let universe = catalog.universe(class, release_phone, exposure);
+        let universe = catalog.universe(class, level, exposure);
         let enabled = Arc::new(crate::device_access::evaluate(&universe, choices).enabled);
-        let declared_grants = declared_operations::eligible_audience(Some(class), release_phone)
-            .map(|audience| {
+        let declared_grants =
+            declared_operations::eligible_audience(Some(class), level).map(|audience| {
                 Arc::new(declared_operations::project_grants(
                     &catalog.declarations,
                     audience,
@@ -824,7 +824,7 @@ impl PeerAdmission {
         }
         let (changed, discard) = match (&state.device_access, &input) {
             (Some(old), Some(next)) if old.choices == next.choices => {
-                let release = Self::release_phone_locked(state);
+                let release = Self::proof_level_locked(state);
                 let changed = Self::access_catalog_changed_locked(
                     state,
                     &old.catalog,
@@ -844,7 +844,8 @@ impl PeerAdmission {
                         .iter()
                         .filter(|(_, declaration)| declaration.unread)
                         .map(|(module, _)| module));
-                let mut discard = [unread_changed || state.exposure_indeterminate; 2];
+                let mut discard =
+                    [unread_changed || state.exposure_indeterminate; ProofLevel::COUNT];
                 let class = state
                     .roster_entry
                     .as_ref()
@@ -858,20 +859,25 @@ impl PeerAdmission {
                         .as_ref()
                         .is_some_and(|projection| !projection.matches_context(class, exposure));
                 }
-                discard[usize::from(release)] |= changed;
-                let other = usize::from(!release);
-                if state.access_projections[other].is_some() && !discard[other] {
-                    discard[other] = Self::access_catalog_changed_locked(
-                        state,
-                        &old.catalog,
-                        &next.catalog,
-                        &next.choices,
-                        !release,
-                    );
+                discard[release.index()] |= changed;
+                for other in ProofLevel::ALL {
+                    let index = other.index();
+                    if other != release
+                        && state.access_projections[index].is_some()
+                        && !discard[index]
+                    {
+                        discard[index] = Self::access_catalog_changed_locked(
+                            state,
+                            &old.catalog,
+                            &next.catalog,
+                            &next.choices,
+                            other,
+                        );
+                    }
                 }
                 (changed, discard)
             }
-            _ => (true, [true; 2]),
+            _ => (true, [true; ProofLevel::COUNT]),
         };
         for (projection, discard) in state.access_projections.iter_mut().zip(discard) {
             if discard {
@@ -889,7 +895,7 @@ impl PeerAdmission {
         old: &device_access::AccessCatalog,
         next: &device_access::AccessCatalog,
         choices: &[crate::device_access::Choice],
-        release_phone: bool,
+        level: ProofLevel,
     ) -> bool {
         let Some(class) = state
             .roster_entry
@@ -903,12 +909,12 @@ impl PeerAdmission {
             state.org_grant_exposure.as_deref(),
             &state.static_expose,
         );
-        let universe = old.universe(class, release_phone, profile);
-        if !universe.same_facts(&next.universe(class, release_phone, profile)) {
+        let universe = old.universe(class, level, profile);
+        if !universe.same_facts(&next.universe(class, level, profile)) {
             return true;
         }
         if state.exposure_indeterminate
-            || declared_operations::eligible_audience(Some(class), release_phone).is_none()
+            || declared_operations::eligible_audience(Some(class), level).is_none()
         {
             return false;
         }
@@ -933,32 +939,32 @@ impl PeerAdmission {
                 .any(target_changed)
     }
 
-    pub(super) fn release_phone_locked(state: &PeerAdmissionState) -> bool {
-        state
+    /// What the current session's proof gives it. Only a phone can have any.
+    pub(super) fn proof_level_locked(state: &PeerAdmissionState) -> ProofLevel {
+        let phone = state
             .roster_entry
             .as_ref()
             .and_then(|entry| entry.device_class)
-            == Some(DeviceClass::Phone)
-            && state.session.as_ref().is_some_and(|session| {
-                !session.fence.is_cancelled()
-                    && session
-                        .release_build
-                        .upgrade()
-                        .is_some_and(|release| release.load(Ordering::Acquire))
-            })
+            == Some(DeviceClass::Phone);
+        state
+            .session
+            .as_ref()
+            .filter(|session| phone && !session.fence.is_cancelled())
+            .and_then(|session| session.release_build.upgrade())
+            .map_or(ProofLevel::None, |proof| proof.level())
     }
 
-    pub(super) fn session_release_build(&self, generation: u64) -> Arc<AtomicBool> {
+    pub(super) fn session_release_build(&self, generation: u64) -> Arc<ReleaseProof> {
         let mut state = self.lock_state();
         let Some(session) = state
             .session
             .as_mut()
             .filter(|session| session.generation == generation)
         else {
-            return Arc::new(AtomicBool::new(false));
+            return Arc::default();
         };
         session.release_build.upgrade().unwrap_or_else(|| {
-            let release = Arc::new(AtomicBool::new(false));
+            let release = Arc::default();
             session.release_build = Arc::downgrade(&release);
             release
         })
@@ -2219,11 +2225,11 @@ impl PeerAdmission {
             .roster_entry
             .as_ref()
             .and_then(|entry| entry.device_class);
-        let release_phone = Self::release_phone_locked(&state);
+        let level = Self::proof_level_locked(&state);
         let declaration = (!batch_offer)
             .then(|| snapshot.declaration_only_fence(peer, module, surface, name))
             .flatten()
-            .filter(|fence| fence.permits_peer(class, release_phone));
+            .filter(|fence| fence.permits_peer(class, level));
         if declaration.is_some()
             && state.device_access.as_ref().is_some_and(|input| {
                 input
@@ -2245,10 +2251,10 @@ impl PeerAdmission {
                 crate::consent_key::approval_class_admits(class, name)
                     && (name != crate::presence::WATCH
                         || class == Some(DeviceClass::App)
-                        || release_phone),
+                        || level.carries_mark()),
             )
         } else if declared_operations::is_own_declared_operation_call(module, surface, name) {
-            Some(declared_operations::class_admits_read(class))
+            Some(declared_operations::class_admits_own_call(class, name))
         } else {
             None
         };
@@ -2258,7 +2264,7 @@ impl PeerAdmission {
         let (allowed_now, allowed) = match builtin {
             Some(admitted) => (admitted, admitted),
             None => {
-                let current = grants::GrantProjection::current(&mut state, release_phone);
+                let current = grants::GrantProjection::current(&mut state, level);
                 let listed = current
                     .as_ref()
                     .is_some_and(|grants| grants.lists(peer, surface, module, name));

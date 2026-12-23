@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     frame::{parse_header, FedHeader},
-    pairing::PendingFrames,
+    pairing::{PendingFrames, ReceivedProof},
     remote_pair::{Class, Decoder, Frame, ReceivedFrame},
 };
 use serde_json::Value;
@@ -94,12 +94,11 @@ fn app_attest_pairing_frame_equals_the_recorded_bytes() {
     assert_eq!(hex::encode(frame), recorded["frame_hex"].as_str().unwrap());
 }
 
-/// Computers can't check the Android form yet. Each reader must take it for a
-/// proof that earns nothing, and none may treat it as a violation.
 #[test]
-fn android_frames_earn_nothing_from_todays_readers() {
+fn android_frames_are_what_the_readers_accept() {
+    let chain = vec![vec![0xfb; 900], vec![0xff; 700]];
     let frame = PairingProof::AndroidKey {
-        chain: vec![vec![0xfb; 900], vec![0xff; 700]],
+        chain: chain.clone(),
     }
     .frame()
     .unwrap();
@@ -115,12 +114,15 @@ fn android_frames_earn_nothing_from_todays_readers() {
             ],
         })
     );
-    assert!(PendingFrames::default().feed(&frame).is_none());
+    assert!(matches!(
+        PendingFrames::default().feed_proof(&frame),
+        Some(ReceivedProof::AndroidKey { chain: read }) if read == chain
+    ));
     let mut decoder = Decoder::new();
     decoder.open_attestation_slot(Class::Phone).unwrap();
     assert_eq!(
         decoder.feed(&frame),
-        Ok((frame.len(), Some(ReceivedFrame::InvalidAttestation)))
+        Ok((frame.len(), Some(ReceivedFrame::AndroidProof { chain })))
     );
 
     let frame = SessionProof::AndroidKey {
@@ -134,7 +136,9 @@ fn android_frames_earn_nothing_from_todays_readers() {
     );
     assert_eq!(
         parse_header(header(&frame)).unwrap(),
-        FedHeader::SessionAssertion { assertion: None }
+        FedHeader::AndroidSessionSignature {
+            signature: vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01]
+        }
     );
 }
 
@@ -156,6 +160,15 @@ fn a_frame_may_fill_the_header_limit_but_not_exceed_it() {
             assertion: vec![7; MAX_PROOF_HEADER]
         }
         .frame(),
+        Err(ProofFrameError::TooLong)
+    );
+
+    let certificates = |count| PairingProof::AndroidKey {
+        chain: vec![vec![7; 10]; count],
+    };
+    assert!(certificates(MAX_ANDROID_CHAIN).frame().is_ok());
+    assert_eq!(
+        certificates(MAX_ANDROID_CHAIN + 1).frame(),
         Err(ProofFrameError::TooLong)
     );
 

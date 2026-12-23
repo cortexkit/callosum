@@ -609,6 +609,7 @@ mod ops_vectors {
                 authenticated_key: phone,
                 profile: row.profile.as_ref(),
                 transcript: &attempt.transcript_hash,
+                android_proof: None,
                 attestation: Some(&AttestedKey {
                     public_key: [4; 65],
                     counter: 0,
@@ -1891,40 +1892,104 @@ async fn remote_pair_live_and_status_grants_include_stored_machine_id() {
     }
 }
 
+/// From the phone's frame to its roster row. A phone is paired whatever its
+/// proof is worth; only a genuine chain earns the mark.
 #[tokio::test]
-async fn remote_pair_android_proof_is_granted_without_the_release_build_mark() {
-    let rig = Rig::new();
-    timeout(WAIT, async {
-        let mut link = rig.control().await;
-        let mut device = rig.opened(&mut link).await;
-        rig.confirm(&mut link, &mut device).await;
-        let proof = fed_core::frame::encode_frame(
-            br#"{"type":"pairing_attestation","format":"android-key-attestation","chain":["MIIB","MIIC"]}"#,
-            &[],
-        )
+async fn remote_pair_android_proof_reaches_the_roster_and_only_a_genuine_one_earns_the_mark() {
+    use crate::{
+        android_attest::Refusal,
+        android_proof::{
+            tests::{chain, chain_with, trust_test_chains, unlocked, OTHER_SERIAL},
+            ProofState,
+        },
+    };
+    use fed_core::pairing::{PairingProof, ProofChallenge};
+    type MakeFrame = fn(ProofChallenge) -> Vec<u8>;
+    let cases: [(MakeFrame, Option<ProofState>); 4] = [
+        (
+            |challenge| {
+                PairingProof::AndroidKey {
+                    chain: chain(challenge),
+                }
+                .frame()
+                .unwrap()
+            },
+            Some(ProofState::Accepted),
+        ),
+        (
+            |challenge| {
+                PairingProof::AndroidKey {
+                    chain: chain_with(challenge, unlocked),
+                }
+                .frame()
+                .unwrap()
+            },
+            Some(ProofState::Refused(Refusal::Unlocked)),
+        ),
+        (
+            |_| {
+                PairingProof::AndroidKey {
+                    chain: vec![vec![0x30, 0x82], vec![0x30]],
+                }
+                .frame()
+                .unwrap()
+            },
+            Some(ProofState::Refused(Refusal::Invalid)),
+        ),
+        // Not even certificates: the slot is spent, and nothing is recorded.
+        (
+            |_| {
+                fed_core::frame::encode_frame(
+                    br#"{"type":"pairing_attestation","format":"android-key-attestation","chain":["not base64!"]}"#,
+                    &[],
+                )
+                .unwrap()
+            },
+            None,
+        ),
+    ];
+    for (frame, state) in cases {
+        let rig = Rig::new();
+        trust_test_chains(&rig.fixture.store);
+        rig.fixture
+            .store
+            .android_put_list_for_test(fed_core::time::now_ms(), &[OTHER_SERIAL]);
+        timeout(WAIT, async {
+            let mut link = rig.control().await;
+            let mut device = rig.opened(&mut link).await;
+            rig.confirm(&mut link, &mut device).await;
+            let challenge = ProofChallenge::remote_pairing(&device.noise.handshake_hash());
+            device
+                .noise
+                .send_all(&mut device.client, &frame(challenge))
+                .await
+                .unwrap();
+            device.send(Frame::Match(true)).await;
+            assert!(matches!(
+                device.next().await,
+                Frame::Result(wire::Outcome::Granted { .. })
+            ));
+        })
+        .await
         .unwrap();
-        device
-            .noise
-            .send_all(&mut device.client, &proof)
-            .await
+        let stored = rig
+            .fixture
+            .store
+            .android_proof(rig.device.public())
             .unwrap();
-        device.send(Frame::Match(true)).await;
-        assert!(matches!(
-            device.next().await,
-            Frame::Result(wire::Outcome::Granted { .. })
-        ));
-    })
-    .await
-    .unwrap();
-    let marks: (Option<Vec<u8>>, Option<String>) = rig
-        .db()
-        .query_row(
-            "SELECT attest_public_key, build_class FROM roster WHERE peer_pubkey_hex = ?1",
-            [rig.device.public().to_hex()],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .unwrap();
-    assert_eq!(marks, (None, None));
+        assert_eq!(stored.map(|proof| proof.state), state);
+        let accepted = state == Some(ProofState::Accepted);
+        let marks: (bool, bool) = rig
+            .db()
+            .query_row(
+                "SELECT attest_public_key IS NOT NULL, build_class IS NOT NULL
+                 FROM roster WHERE peer_pubkey_hex = ?1",
+                [rig.device.public().to_hex()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(marks, (accepted, accepted), "{state:?}");
+    }
 }
 
 async fn ordinary_dial_after_app_grant(recover_status: bool) {

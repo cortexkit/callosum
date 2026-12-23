@@ -1,6 +1,6 @@
 use super::*;
 
-/// Only a production release-build proof (App Attest on iOS) can earn a build class.
+/// Only an accepted release-build proof can earn a build class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuildClass {
     Production,
@@ -12,6 +12,15 @@ pub struct RosterAttestation {
     pub public_key: Option<[u8; 65]>,
     pub counter: Option<u32>,
     pub build_class: Option<BuildClass>,
+}
+
+/// The roster's proof for a check of a session: the kind that the row names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SessionProofRow {
+    Absent,
+    /// The key with its counter, which a damaged row may lack.
+    AppAttest([u8; 65], Option<u32>),
+    Android([u8; 65], crate::android_proof::ProofState),
 }
 
 fn pairing_roster_identity(
@@ -229,6 +238,43 @@ impl FedStore {
                     Ok(RosterAttestation { public_key, counter: row.get(1)?, build_class })
                 },
             ).optional()
+        })
+    }
+
+    /// What a session of this phone has to be checked against. The row's own
+    /// format decides, so a frame can't choose the kind of its check.
+    pub(crate) fn session_proof_row(&self, peer: PublicKey) -> Result<SessionProofRow, StoreError> {
+        self.store.with_conn(|conn| {
+            let peer_hex = peer.to_hex();
+            let row = conn
+                .query_row(
+                    "SELECT attest_format IS NULL, attest_public_key, attest_counter
+                     FROM roster WHERE peer_pubkey_hex = ?1",
+                    [&peer_hex],
+                    |row| {
+                        Ok((
+                            row.get::<_, bool>(0)?,
+                            row.get::<_, Option<Vec<u8>>>(1)?,
+                            row.get::<_, Option<u32>>(2)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((app_attest, Some(key), counter)) = row else {
+                return Ok(SessionProofRow::Absent);
+            };
+            let key = key.try_into().map_err(|_| rusqlite::Error::InvalidQuery)?;
+            if app_attest {
+                return Ok(SessionProofRow::AppAttest(key, counter));
+            }
+            Ok(
+                match super::android_proof::stored_proof_conn(conn, &peer_hex)? {
+                    Some(proof) if proof.public_key == Some(key) => {
+                        SessionProofRow::Android(key, proof.state)
+                    }
+                    _ => SessionProofRow::Absent,
+                },
+            )
         })
     }
 
@@ -1488,6 +1534,8 @@ pub(super) fn migrate_profile_verified_conn(
     Ok(true)
 }
 
+/// Record an App Attest key, or no proof. Either way an Android proof that the
+/// phone had is gone.
 pub(super) fn roster_set_attestation_conn(
     conn: &rusqlite::Connection,
     peer: PublicKey,
@@ -1498,10 +1546,13 @@ pub(super) fn roster_set_attestation_conn(
     let build_class = key
         .filter(|key| key.environment == fed_core::app_attest::Environment::Production)
         .map(|_| "production");
+    super::android_proof::delete_proof_conn(conn, &peer.to_hex())?;
     conn.execute(
-        "UPDATE roster SET attest_public_key = ?2, attest_counter = ?3, build_class = ?4 WHERE peer_pubkey_hex = ?1",
+        "UPDATE roster SET attest_public_key = ?2, attest_counter = ?3, build_class = ?4,
+             attest_format = NULL WHERE peer_pubkey_hex = ?1",
         rusqlite::params![peer.to_hex(), public_key, counter, build_class],
-    ).map(|changed| changed == 1)
+    )
+    .map(|changed| changed == 1)
 }
 
 pub(super) fn roster_entries_conn(

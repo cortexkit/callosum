@@ -434,7 +434,7 @@ impl RemotePairHub {
             () = tokio::time::sleep_until(window.deadline) => Some(Err(RefusalCode::Expired.into())),
             result = session.exchange(config.keypair.public()) => result,
         };
-        let Some(Ok((attempt, attested))) = result else {
+        let Some(Ok((attempt, proof))) = result else {
             if session.claimed || matches!(result, Some(Err(_))) {
                 let failure = match result {
                     Some(Err(failure)) => failure,
@@ -447,7 +447,7 @@ impl RemotePairHub {
             }
             return;
         };
-        match session.grant(config, attempt, attested).await {
+        match session.grant(config, attempt, proof).await {
             Ok(()) => {
                 window.cancel.cancel();
                 self.remove_target(&window);
@@ -597,7 +597,14 @@ struct Ceremony<'a, S> {
     binding_sent: bool,
 }
 
-type ExchangeResult = Result<(wire::Attempt, Option<AttestedKey>), EndFailure>;
+/// The proof that a phone sent, if any. The slot takes one of either kind.
+#[derive(Default)]
+struct SlotProof {
+    app_attest: Option<AttestedKey>,
+    android: Option<crate::android_proof::CheckedProof>,
+}
+
+type ExchangeResult = Result<(wire::Attempt, SlotProof), EndFailure>;
 
 fn typed_refusal(frame: &wire::ReceivedFrame) -> Option<EndFailure> {
     match frame {
@@ -774,12 +781,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
                 .ok()?;
         }
         let mut matched = false;
-        let mut attestation = None;
+        let mut proof = SlotProof::default();
         loop {
             let decision = window.state.lock().ok()?.decision;
             match decision {
                 Some(Decision::Decline) => return Some(Err(RefusalCode::Declined.into())),
-                Some(Decision::Confirm) if matched => return Some(Ok((attempt, attestation))),
+                Some(Decision::Confirm) if matched => return Some(Ok((attempt, proof))),
                 _ => {}
             }
             tokio::select! {
@@ -792,13 +799,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
                         if !answer { return Some(Err(RefusalCode::Declined.into())); }
                         matched = true;
                     }
-                    wire::ReceivedFrame::Frame(Frame::Attestation(proof)) if !matched => {
+                    wire::ReceivedFrame::Frame(Frame::Attestation(frame)) if !matched => {
                         let hash = wire::attestation_client_data_hash(&handshake_hash);
-                        attestation = run_blocking("remote pairing App Attest", move || {
+                        proof.app_attest = run_blocking("remote pairing App Attest", move || {
                             let root = RootCa::apple().ok()?;
-                            let key = verify_attestation(proof.proof(), proof.key_id(), &hash, crate::qr_pairing::ALFONSO_APP_ID, &root).ok()?;
+                            let key = verify_attestation(frame.proof(), frame.key_id(), &hash, crate::qr_pairing::ALFONSO_APP_ID, &root).ok()?;
                             (key.environment == Environment::Production).then_some(key)
                         }).await.ok().flatten();
+                    }
+                    wire::ReceivedFrame::AndroidProof { chain } if !matched => {
+                        // Like the App Attest check, this holds back the frames
+                        // that follow, here for the few seconds at most that it
+                        // waits for Google's list.
+                        proof.android = Some(crate::android_proof::check(
+                            &self.hub.store,
+                            fed_core::pairing::ProofChallenge::remote_pairing(&handshake_hash),
+                            chain,
+                            "remote pairing",
+                        ).await);
                     }
                     wire::ReceivedFrame::InvalidAttestation if !matched => {}
                     _ => return None,
@@ -832,7 +850,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
         &mut self,
         config: &CpairConfig,
         attempt: wire::Attempt,
-        attestation: Option<AttestedKey>,
+        proof: SlotProof,
     ) -> Result<(), GrantFailure> {
         let window = Arc::clone(&self.leg.window);
         let store = Arc::clone(&self.hub.store);
@@ -844,13 +862,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
         run_blocking("commit remote pairing", move || {
             let row = &window.row;
             let name = safe_name(row.device.name.as_deref().unwrap_or_default(), key);
-            let result = store.remote_pair_grant(crate::store::RemotePairGrant {
+            let grant = || store.remote_pair_grant(crate::store::RemotePairGrant {
                 window: row, owner: &owner, authenticated_key: key,
-                profile: None, transcript: &attempt.transcript_hash, attestation: attestation.as_ref(),
+                profile: None, transcript: &attempt.transcript_hash,
+                attestation: proof.app_attest.as_ref(), android_proof: proof.android.as_ref(),
                 cancelled: &window.cancel, control_ended: &window.control.ended,
                 session_id: &hex::encode(window.control.session),
                 stored_device: Some((own, &name)),
             });
+            let result = store
+                .management_signals
+                .android_proofs()
+                .closing_sessions(&store, key, grant);
             #[cfg(test)]
             if let Some((entered, release)) = before_grant_result {
                 let _ = entered.send(());

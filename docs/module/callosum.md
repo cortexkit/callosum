@@ -105,6 +105,11 @@ ck callosum pair --qr --class phone
    pairing when your computer asks you to confirm. A blank answer declines.
 4. On the phone, answer **Yes, it accepted them**.
 
+If an Android phone can't prove that it runs the genuine app on an intact system,
+the command says why, for example that its bootloader is unlocked. Such a phone
+is paired all the same, but can't approve anything. `ck callosum peer access
+<phone>` shows the reason again.
+
 The phone can then use the actions that modules offer to phones. To allow more,
 add `--group <group>` with the name of a permission group. Use `--class app` for
 the desktop app, or `--class sim` for a simulator, which gets only what its group
@@ -401,7 +406,9 @@ Connected Devices runs on Windows, Linux and macOS. These parts differ:
   network on this computer, on port 7841, unless you set another address or
   leave it empty. Before that it only reserves the port, and connections to
   it are refused. It connects to the CortexKit cloud for your device list,
-  addresses, relayed links and push notifications. While a device is paired,
+  addresses, relayed links and push notifications. For Android phones it also
+  loads a public list from Google (see
+  [What it asks Google](#what-it-asks-google)). While a device is paired,
   it talks to your router for port mapping, and it announces itself on the
   local network with mDNS. When it can't open its listen address, it does
   neither and announces no address for it.
@@ -414,6 +421,28 @@ Connected Devices runs on Windows, Linux and macOS. These parts differ:
 - **Its own local operations.** Most of its local operations accept only you,
   through the `ck` command or the desktop app. A few accept only one specific
   module, such as Message Bus or Agent Coordination.
+
+### What it asks Google
+
+An Android phone proves with certificates from Google that it runs the genuine
+app on an intact system. Google publishes a list of certificates that no longer
+count. Connected Devices loads that list from
+`https://android.googleapis.com/attestation/status`:
+
+- when an Android phone sends such a proof while it is paired, and the last copy
+  is older than a day;
+- once a day while a paired Android phone has an accepted proof, or one that
+  waits for the list. If that fails, it tries again after a minute, then less and
+  less often, at least once an hour.
+
+A computer without such a phone never contacts Google. The request is the same
+for everyone: it says nothing about you, your phone or this computer beyond what
+any connection shows, such as your network address. If the list can't be loaded, the
+phone is paired all the same and can approve as soon as the list is there.
+
+If one of the phone's certificates is put on the list later, the phone can't
+approve any more. It can still read and write. To give it a new proof, run
+`ck callosum pair --qr --attest <fingerprint>` and scan the code with the phone.
 
 ### What it stores and where
 
@@ -429,7 +458,8 @@ Connected Devices runs on Windows, Linux and macOS. These parts differ:
   It holds your paired devices and their types, pairing records, sharing
   switches, removal history, and a record of each device's calls. That record
   never includes call contents. Successful reads are counted per minute rather
-  than recorded one by one.
+  than recorded one by one. For an Android phone the store also holds the key
+  and the certificate numbers of its proof, and the last copy of Google's list.
 - **Device settings** are changed in desktop Settings (see "Settings").
 
 ### What it asks your approval for

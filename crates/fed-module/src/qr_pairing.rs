@@ -14,7 +14,7 @@ use fed_core::{
     identity::{DeviceKeypair, PublicKey},
     pairing::{
         confirmation_words, pairing_trial, plain_ik_trial, typed_words_audit_hash,
-        PairingAttestation, PendingFrames, PlainIkTrial,
+        PairingAttestation, PendingFrames, PlainIkTrial, ProofChallenge, ReceivedProof,
     },
     transport::{read_handshake_record, NoiseSession, RecordReader},
 };
@@ -671,6 +671,37 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
 /// inside the phone's wait with time to spare.
 const RESULT_SETTLE: Duration = Duration::from_secs(5);
 
+/// Check the Android proof of a window's session and stage it for the grant.
+/// `check` holds the confirmation back until the result is stored. Only a
+/// phone's proof counts.
+async fn stage_android_proof(
+    store: Arc<FedStore>,
+    id: i64,
+    handshake_hash: [u8; 32],
+    chain: Vec<Vec<u8>>,
+    check: ProofCheck,
+) -> Option<crate::android_proof::ProofState> {
+    let _check = check;
+    let lookup = store.clone();
+    let row = blocking(move || lookup.qr_session_window(id, now_ms())).await;
+    if !matches!(row, Ok(Some(row)) if row.class == "phone") {
+        return None;
+    }
+    let proof = crate::android_proof::check(
+        &store,
+        ProofChallenge::qr_pairing(&handshake_hash),
+        chain,
+        &format!("QR pairing window {id}"),
+    )
+    .await;
+    let state = proof.state;
+    let staged = blocking(move || store.qr_record_android_proof(id, &proof, now_ms())).await;
+    if let Err(error) = &staged {
+        tracing::warn!(target: "runtime", "QR pairing window {id}: could not keep the Android proof: {error}");
+    }
+    Some(state)
+}
+
 pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     mut noise: NoiseSession,
@@ -688,6 +719,9 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
     let mut plaintext = Vec::new();
     let mut verification: Option<crate::blocking::BlockingTask<Result<bool, AttestError>>> = None;
     let mut verification_error = None;
+    let mut android: Option<tokio::task::JoinHandle<Option<crate::android_proof::ProofState>>> =
+        None;
+    let mut android_checked = false;
     let mut verified = false;
     let (mut result, attest_only) = loop {
         tokio::select! {
@@ -741,6 +775,10 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 verification = None;
             }
+            checked = async { android.as_mut().unwrap().await }, if android.is_some() => {
+                android_checked = matches!(checked, Ok(Some(_)));
+                android = None;
+            }
             read = reader.recv_chunk(&mut noise, &mut stream, &mut plaintext) => {
                 match read {
                     Err(_) => {
@@ -756,7 +794,22 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
                         }
                     }
                     Ok(_) => {
-                        if let Some(frame) = frames.feed(&plaintext) {
+                        let (android_chain, app_attest) = match frames.feed_proof(&plaintext) {
+                            Some(ReceivedProof::AppAttest(frame)) => (None, Some(frame)),
+                            Some(ReceivedProof::AndroidKey { chain }) => (Some(chain), None),
+                            None => (None, None),
+                        };
+                        if let Some(chain) = android_chain {
+                            let check = ProofChecks::begin(&store, pending.id, pending.deadline);
+                            android = Some(tokio::spawn(stage_android_proof(
+                                store.clone(),
+                                pending.id,
+                                pending.handshake_hash,
+                                chain,
+                                check,
+                            )));
+                        }
+                        if let Some(frame) = app_attest {
                             let lookup = store.clone();
                             // A confirmation waits for this check until the
                             // verification below has recorded its result.
@@ -804,7 +857,8 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
     }
     if verified {
         tracing::info!(target: "runtime", "QR pairing window {}: release build verified", pending.id);
-    } else {
+    } else if !android_checked {
+        // The check of an Android proof has logged its own result.
         let reason = verification_error
             .map(|error| error.to_string())
             .unwrap_or_else(|| "absent".into());

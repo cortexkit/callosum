@@ -1799,6 +1799,7 @@ pub struct PeerDispatch {
     /// posts.
     peer_name: String,
     own_declared_operations: Option<crate::runtime::declared_operations::OwnDeclaredOperations>,
+    release_proof: Option<Arc<crate::runtime::ReleaseProof>>,
     batch_offers: Option<crate::remote_pairing_batch::PeerOffers>,
 }
 
@@ -2960,6 +2961,7 @@ impl PeerDispatch {
             pairing_counter: None,
             peer_name: String::new(),
             own_declared_operations: None,
+            release_proof: None,
             batch_offers: None,
         }
     }
@@ -2985,6 +2987,17 @@ impl PeerDispatch {
     ) -> Self {
         self.own_declared_operations = Some(operations);
         self
+    }
+
+    pub(crate) fn with_release_proof(mut self, proof: &Arc<crate::runtime::ReleaseProof>) -> Self {
+        self.release_proof = Some(Arc::clone(proof));
+        self
+    }
+
+    fn proof_level(&self) -> crate::runtime::ProofLevel {
+        self.release_proof
+            .as_ref()
+            .map_or_else(Default::default, |proof| proof.level())
     }
 
     pub(crate) fn with_batch_offers(
@@ -3247,9 +3260,9 @@ impl ConsumerDispatchShared {
         identity: BindIdentity,
         opts: CallOptions,
         target_pin: Option<RouteTargetPin>,
-        fence: Option<&crate::runtime::DeclarationFence>,
+        fence: Option<crate::runtime::SessionFence<'_>>,
     ) -> Result<RouteHandle, (String, Option<HostRefusalHint>)> {
-        if fence.is_some_and(|fence| !fence.permits_identity(&identity)) {
+        if fence.is_some_and(|fence| !fence.permits(&identity)) {
             return Err((
                 "the current peer identity does not match the declaration grant".into(),
                 None,
@@ -3306,7 +3319,7 @@ impl ConsumerDispatchShared {
         request: Vec<u8>,
         scope: Option<subc_protocol::scope::ScopeSelector>,
         target_pin: Option<RouteTargetPin>,
-        fence: Option<&crate::runtime::DeclarationFence>,
+        fence: Option<crate::runtime::SessionFence<'_>>,
         cancelled: &tokio_util::sync::CancellationToken,
         timings: &mut PeerDispatchTimings,
     ) -> Result<Box<dyn crate::subscription::ModuleWatch>, String> {
@@ -4310,7 +4323,9 @@ impl LocalDispatch for PeerDispatch {
                             identity,
                             opts,
                             target_pin.cloned(),
-                            declaration_fence.as_ref(),
+                            declaration_fence
+                                .as_ref()
+                                .map(|fence| fence.for_session(self.proof_level())),
                         )
                         .await
                     {
@@ -4714,7 +4729,10 @@ mod consumed_route_tests {
                     b"{}".to_vec(),
                     None,
                     None,
-                    Some(&crate::runtime::DeclarationFence::scripted(audience)),
+                    Some(
+                        crate::runtime::DeclarationFence::scripted(audience)
+                            .for_session(crate::runtime::ProofLevel::None),
+                    ),
                     &tokio_util::sync::CancellationToken::new(),
                     &mut PeerDispatchTimings::new(),
                 )

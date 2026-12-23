@@ -1,0 +1,122 @@
+{
+  "cases": [
+    {
+      "id": "no_proof",
+      "reply": {
+        "state": "none"
+      },
+      "request": {
+        "method": "callosum.own_proof_read",
+        "params": {}
+      }
+    },
+    {
+      "id": "waiting",
+      "reply": {
+        "reason": "list_too_old",
+        "state": "waiting"
+      },
+      "request": {
+        "method": "callosum.own_proof_read",
+        "params": {}
+      }
+    },
+    {
+      "id": "accepted",
+      "reply": {
+        "state": "accepted"
+      },
+      "request": {
+        "method": "callosum.own_proof_read",
+        "params": {}
+      }
+    },
+    {
+      "id": "withdrawn",
+      "reply": {
+        "reason": "revoked",
+        "state": "withdrawn"
+      },
+      "request": {
+        "method": "callosum.own_proof_read",
+        "params": {}
+      }
+    },
+    {
+      "id": "refused_unlocked",
+      "reply": {
+        "reason": "unlocked",
+        "state": "refused"
+      },
+      "request": {
+        "method": "callosum.own_proof_read",
+        "params": {}
+      }
+    },
+    {
+      "id": "refused_not_hardware",
+      "reply": {
+        "reason": "not_hardware",
+        "state": "refused"
+      },
+      "request": {
+        "method": "callosum.own_proof_read",
+        "params": {}
+      }
+    },
+    {
+      "id": "refused_revoked",
+      "reply": {
+        "reason": "revoked",
+        "state": "refused"
+      },
+      "request": {
+        "method": "callosum.own_proof_read",
+        "params": {}
+      }
+    },
+    {
+      "id": "refused_other_app",
+      "reply": {
+        "reason": "other_app",
+        "state": "refused"
+      },
+      "request": {
+        "method": "callosum.own_proof_read",
+        "params": {}
+      }
+    },
+    {
+      "id": "refused_invalid",
+      "reply": {
+        "reason": "invalid",
+        "state": "refused"
+      },
+      "request": {
+        "method": "callosum.own_proof_read",
+        "params": {}
+      }
+    },
+    {
+      "id": "refused_list_too_old",
+      "reply": {
+        "reason": "list_too_old",
+        "state": "refused"
+      },
+      "request": {
+        "method": "callosum.own_proof_read",
+        "params": {}
+      }
+    },
+    {
+      "id": "iphone",
+      "reply": {
+        "state": "accepted"
+      },
+      "request": {
+        "method": "callosum.own_proof_read",
+        "params": {}
+      }
+    }
+  ]
+}

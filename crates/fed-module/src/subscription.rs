@@ -637,6 +637,7 @@ pub(crate) struct PeerWatchRoutes {
     pairing_counter: Option<u64>,
     dispatch: Arc<ConsumerDispatchShared>,
     identity: Arc<dyn Fn() -> BindIdentity + Send + Sync>,
+    release_proof: Option<Arc<crate::runtime::ReleaseProof>>,
     opened: Arc<OpenedWatchRoutes>,
 }
 
@@ -682,12 +683,18 @@ impl PeerWatchRoutes {
             peer_max_body_bytes: fed_core::profile::DEFAULT_MAX_BODY_BYTES,
             dispatch,
             identity,
+            release_proof: None,
             opened: Arc::default(),
         }
     }
 
     pub(crate) fn with_federated_peer(mut self, peer: fed_core::identity::PublicKey) -> Self {
         self.federated_peer = Some(peer);
+        self
+    }
+
+    pub(crate) fn with_release_proof(mut self, proof: &Arc<crate::runtime::ReleaseProof>) -> Self {
+        self.release_proof = Some(Arc::clone(proof));
         self
     }
 
@@ -861,7 +868,20 @@ impl WatchRoutes for PeerWatchRoutes {
         let watch = self
             .dispatch
             .subscribe_management(
-                module, identity, request, scope, target_pin, fence, cancelled, timings,
+                module,
+                identity,
+                request,
+                scope,
+                target_pin,
+                fence.map(|fence| {
+                    fence.for_session(
+                        self.release_proof
+                            .as_ref()
+                            .map_or_else(Default::default, |proof| proof.level()),
+                    )
+                }),
+                cancelled,
+                timings,
             )
             .await?;
         Ok((
@@ -1643,7 +1663,8 @@ impl SubscriptionRelay {
             module,
             CallSurfaceKind::Management,
             op,
-        ) && (!own_watch || !declared_operations::class_admits_read(snapshot.device_class))
+        ) && (!own_watch
+            || !declared_operations::class_admits_own_call(snapshot.device_class, op))
         {
             return Err(FED_NOT_EXPOSED);
         }
@@ -2458,7 +2479,10 @@ impl SubscriptionRelay {
                         .own_declared_watch(&served.module, &served.op)
                         .is_some()
                     {
-                        if !declared_operations::class_admits_read(snapshot.device_class) {
+                        if !declared_operations::class_admits_own_call(
+                            snapshot.device_class,
+                            &served.op,
+                        ) {
                             return Some((id, END_REVOKED));
                         }
                         if snapshot.module_unavailable(&served.module) {

@@ -441,9 +441,9 @@ pub struct HealthState {
     /// the drain state: every peer runtime already shares this value, and the
     /// limits must outlast each session so a reconnect does not reset them.
     serving_subscriptions: Arc<crate::subscription::SubscriptionLimits>,
-    /// Per peer, the release-build mark of its current session (fed-wire
-    /// §3.6.1). Weak, so a dropped session reads as not verified.
-    release_builds: std::sync::Mutex<HashMap<PublicKey, std::sync::Weak<AtomicBool>>>,
+    /// Per peer, the proof of its current session (fed-wire §3.6.1). Weak, so
+    /// a dropped session reads as not verified.
+    release_builds: std::sync::Mutex<HashMap<PublicKey, std::sync::Weak<ReleaseProof>>>,
     /// The sessions to rotate when this machine's own key record changes.
     /// It lives here for the same reason as `own_key_record`.
     own_record_sessions: Arc<OwnRecordSessions>,
@@ -1358,7 +1358,7 @@ struct RestartedReservations {
 
 struct AdmissionSession {
     /// Admission observes the proof; only the transport session owns it.
-    release_build: Weak<AtomicBool>,
+    release_build: Weak<ReleaseProof>,
     remote_pairing_ended: Option<CancellationToken>,
     handle: SessionHandle,
     generation: u64,
@@ -1483,7 +1483,7 @@ struct PeerAdmissionState {
     offered_named_shares: Vec<crate::sharing::Grant>,
     draining_offer_modules: Arc<BTreeSet<String>>,
     device_access: Option<device_access::AccessInput>,
-    access_projections: [Option<AccessProjection>; 2],
+    access_projections: [Option<AccessProjection>; ProofLevel::COUNT],
     /// Published with `named_shares`; see
     /// [`DispatchAuthoritySnapshot::unavailable_modules`].
     unavailable_modules: Arc<BTreeSet<String>>,
@@ -2015,12 +2015,11 @@ struct PeerSession {
     /// This session's final Noise handshake hash `h`, which the phone's
     /// session assertion is bound to (fed-wire §3.6.1).
     handshake_hash: [u8; 32],
-    /// Set only after this session's release-build proof (App Attest on iOS)
-    /// verified and its
-    /// counter was durably advanced. It belongs to this session alone: a new
-    /// session starts with a fresh `false`, and health holds only a weak
-    /// reference, so the mark ends when the session is dropped.
-    release_build: Arc<AtomicBool>,
+    /// Raised only after this session's own signature verified and, for App
+    /// Attest, its counter was durably advanced. It belongs to this session
+    /// alone: a new session starts without a proof, and health holds only a
+    /// weak reference, so it ends when the session is dropped.
+    release_build: Arc<ReleaseProof>,
     /// Whether this session already handled (and logged) an assertion, so
     /// the close-time "not verified" line is not logged a second time.
     session_assertion_handled: AtomicBool,
@@ -2494,6 +2493,10 @@ pub(crate) mod tests {
     mod session_assertion_tests {
         include!("runtime/session_assertion_tests.rs");
     }
+
+    mod android_proof_tests {
+        include!("runtime/android_proof_tests.rs");
+    }
 }
 
 /// The session half of peer identity (N1 design §2.3, §3.3, §4.2): what the
@@ -2602,7 +2605,7 @@ pub use share_serving::spawn_share_maintenance;
 #[path = "runtime/device_access.rs"]
 pub mod device_access;
 mod device_configuration;
-pub(crate) use declared_operations::{DeclarationFence, DeclarationGrants};
+pub(crate) use declared_operations::{DeclarationFence, DeclarationGrants, SessionFence};
 pub use sharing::SharingRegistry;
 
 mod compaction;
@@ -2633,6 +2636,7 @@ use listener::*;
 
 mod own_computer;
 mod own_key;
+pub(crate) mod own_proof;
 pub use own_key::spawn_own_key_record_refresh;
 #[cfg(test)]
 use own_key::*;
@@ -2652,6 +2656,8 @@ mod providers;
 use providers::*;
 
 mod reexport;
+mod release_proof;
+pub(crate) use release_proof::{ProofLevel, ReleaseProof};
 pub(crate) mod remote_providers;
 #[cfg(test)]
 use reexport::*;
@@ -2733,10 +2739,12 @@ source_files!(
         "runtime/listener.rs",
         "runtime/own_computer.rs",
         "runtime/own_key.rs",
+        "runtime/own_proof.rs",
         "runtime/peer_link.rs",
         "runtime/peer_session.rs",
         "runtime/providers.rs",
         "runtime/reexport.rs",
+        "runtime/release_proof.rs",
         "runtime/remote_providers.rs",
         "runtime/remote_pair.rs",
         "runtime/remote_pair/approval_key.rs",
@@ -2821,6 +2829,7 @@ source_files!(
         "runtime/serving_session_close_tests.rs",
         "runtime/effect_status_hold_tests.rs",
         "runtime/session_assertion_tests.rs",
+        "runtime/android_proof_tests.rs",
         "runtime/share_serving_tests.rs",
         "runtime/subscription_session_replay_tests.rs",
         "runtime/tests_01_tests.rs",

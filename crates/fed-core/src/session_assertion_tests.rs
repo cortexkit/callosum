@@ -115,17 +115,83 @@ mod session_assertion {
         }
     }
 
-    /// This side can't check the Android form yet. It takes the place of the
-    /// first frame like any bad proof, and the session goes on without a mark.
+    const SIGNATURE: &[u8] = &[0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01];
+
+    fn android_header() -> serde_json::Value {
+        json!({
+            "type": "session_assertion",
+            "format": "android-key-attestation",
+            "signature": URL_SAFE_NO_PAD.encode(SIGNATURE),
+        })
+    }
+
+    fn android_frame() -> Vec<u8> {
+        crate::pairing::SessionProof::AndroidKey { signature: SIGNATURE.to_vec() }
+            .frame()
+            .unwrap()
+    }
+
+    fn signatures(events: &[SessionEvent]) -> Vec<Vec<u8>> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                SessionEvent::AndroidSessionSignature { signature } => Some(signature.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Only the first frame counts, whichever kind it is.
     #[tokio::test]
-    async fn android_form_marks_nothing_and_the_session_continues() {
-        let android = crate::pairing::SessionProof::AndroidKey {
-            signature: vec![0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01],
-        }
-        .frame()
-        .unwrap();
-        let events = events_before_call(&[android, assertion_frame(ASSERTION)]).await;
+    async fn one_proof_of_either_kind_is_surfaced_per_session() {
+        let events = events_before_call(&[
+            android_frame(),
+            assertion_frame(ASSERTION),
+            android_frame(),
+        ])
+        .await;
+        assert_eq!(signatures(&events), [SIGNATURE]);
         assert!(assertions(&events).is_empty(), "{events:?}");
+
+        let events = events_before_call(&[assertion_frame(ASSERTION), android_frame()]).await;
+        assert_eq!(assertions(&events), [ASSERTION]);
+        assert!(signatures(&events).is_empty(), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn malformed_android_form_is_ignored_and_the_session_continues() {
+        let encoded = URL_SAFE_NO_PAD.encode(SIGNATURE);
+        let with = |field: &str, value: serde_json::Value| {
+            let mut header = android_header();
+            header[field] = value;
+            header
+        };
+        let headers = [
+            with("format", json!("other")),
+            with("format", json!(null)),
+            with("signature", json!("")),
+            with("signature", json!(5)),
+            with("signature", json!(format!("{encoded}="))),
+            with(
+                "signature",
+                json!("A".repeat(crate::frame::MAX_SESSION_ASSERTION_HEADER)),
+            ),
+            with("extra", json!(true)),
+            with("assertion", json!(URL_SAFE_NO_PAD.encode(ASSERTION))),
+            json!({"type": "session_assertion", "signature": encoded}),
+            json!({"type": "session_assertion", "format": "android-key-attestation",
+                "assertion": URL_SAFE_NO_PAD.encode(ASSERTION)}),
+        ];
+        let mut bad: Vec<_> = headers
+            .iter()
+            .map(|header| encode_frame(&serde_json::to_vec(header).unwrap(), &[]).unwrap())
+            .collect();
+        bad.push(encode_frame(&serde_json::to_vec(&android_header()).unwrap(), b"body").unwrap());
+        for bad in bad {
+            let events = events_before_call(&[bad, android_frame()]).await;
+            assert!(signatures(&events).is_empty(), "{events:?}");
+            assert!(assertions(&events).is_empty(), "{events:?}");
+        }
     }
 
     #[tokio::test]
@@ -158,6 +224,12 @@ mod session_assertion {
             body: Vec::new(),
         };
         // Before share_ready, and again after it, as the first and a later frame.
+        let android = FedFrame {
+            header: crate::frame::parse_header(&serde_json::to_vec(&android_header()).unwrap())
+                .unwrap(),
+            body: Vec::new(),
+        };
+        assert!(matches!(driver.dispatch(android, None), Dispatch::Continue));
         assert!(matches!(driver.dispatch(frame(), None), Dispatch::Continue));
         driver.note_share_frame_written(&crate::share::share_ready_header(), false);
         assert!(matches!(driver.dispatch(frame(), None), Dispatch::Continue));

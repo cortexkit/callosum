@@ -289,8 +289,8 @@
         (generation, body)
     }
     /// A catalog body's modules without callosum's entry when that entry holds
-    /// only the own-declared read and watch. Every verified phone- or
-    /// simulator-class session is offered those two, whatever else it may use.
+    /// only what a device may read about itself: its declared operations and,
+    /// on a phone, its proof. That is offered whatever else it may use.
     #[cfg(test)]
     fn modules_without_own_declared(body: &serde_json::Value) -> serde_json::Value {
         let only_own_declared = |module: &serde_json::Value| {
@@ -301,7 +301,7 @@
                         operations.iter().all(|operation| {
                             operation["name"]
                                 .as_str()
-                                .is_some_and(|name| name.starts_with("callosum.own_declared_operations_"))
+                                .is_some_and(|name| name.starts_with("callosum.own_"))
                         })
                     })
         };

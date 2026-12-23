@@ -266,11 +266,11 @@ async fn devices_read_shows_release_build_only_for_the_verified_current_session(
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// This computer can't check an Android phone's proof yet. The frame leaves the
-/// session running without the mark, and it was the session's only chance: a
-/// valid App Attest proof after it isn't the first frame any more.
+/// The phone's recorded key is an App Attest key, so an Android signature earns
+/// nothing. The session goes on without the mark, and that was its only chance:
+/// a valid App Attest proof after it isn't the first frame any more.
 #[tokio::test]
-async fn an_android_session_proof_leaves_the_session_running_without_the_mark() {
+async fn an_android_session_proof_earns_nothing_for_an_app_attest_key() {
     let sample = sample();
     let (root, store, mut manager, prepared, mut wire, _health) =
         first_clean_activation_fixture().await;
@@ -342,6 +342,7 @@ async fn a_late_verified_assertion_resends_the_catalog_with_consent_key_and_swit
         Some(serde_json::json!([
             {"name": "callosum.own_declared_operations_read", "kind": "query"},
             {"name": "callosum.own_declared_operations_watch", "kind": "query", "delivery": "watch"},
+            {"name": "callosum.own_proof_read", "kind": "query"},
         ]))
     );
 
@@ -365,6 +366,7 @@ async fn a_late_verified_assertion_resends_the_catalog_with_consent_key_and_swit
             {"name": REMOVE_OPERATION, "kind": "mutate"},
             {"name": "callosum.own_declared_operations_read", "kind": "query"},
             {"name": "callosum.own_declared_operations_watch", "kind": "query", "delivery": "watch"},
+            {"name": "callosum.own_proof_read", "kind": "query"},
         ]))
     );
     forwarder.shutdown();

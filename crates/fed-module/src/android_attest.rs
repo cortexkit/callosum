@@ -17,11 +17,11 @@ mod reader;
 mod status_list;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub(crate) use chain::{Provisioning, TrustedRoot};
 pub(crate) use extension::SecurityLevel;
-pub(crate) use status_list::{StatusList, StatusListError};
+pub(crate) use status_list::{StatusList, StatusListError, MAX_STATUS_LIST_BYTES};
 
 use crate::approval_public_key::{p256_signature_verifies, uncompressed_p256_key};
 use chain::Chain;

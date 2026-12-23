@@ -45,16 +45,16 @@ pub(super) struct Grant {
 
 impl GrantProjection {
     /// The current grants, or `None` while they cannot be judged.
-    pub(super) fn current(state: &mut PeerAdmissionState, release_phone: bool) -> Option<Self> {
+    pub(super) fn current(state: &mut PeerAdmissionState, level: ProofLevel) -> Option<Self> {
         if Self::has_choices(state) {
-            PeerAdmission::access_projection_locked(state, release_phone)?;
+            PeerAdmission::access_projection_locked(state, level)?;
         }
-        Self::held(state, release_phone)
+        Self::held(state, level)
     }
 
-    /// The grants of the last projection made for `release_phone`, without
+    /// The grants of the last projection made for `level`, without
     /// making a new one. `None` if there is none for the current inputs.
-    fn held(state: &PeerAdmissionState, release_phone: bool) -> Option<Self> {
+    fn held(state: &PeerAdmissionState, level: ProofLevel) -> Option<Self> {
         if state.exposure_indeterminate {
             return None;
         }
@@ -64,7 +64,7 @@ impl GrantProjection {
                 .org_grant_exposure
                 .as_ref()
                 .unwrap_or(&state.static_expose);
-            let projection = state.access_projections[usize::from(release_phone)]
+            let projection = state.access_projections[level.index()]
                 .as_ref()
                 .filter(|projection| projection.matches_context(class, exposure))?;
             Some(ProjectedAccess {
@@ -78,7 +78,7 @@ impl GrantProjection {
         let (static_expose, org_exposure) = PeerAdmission::sharing_exposure_locked(state);
         Some(Self {
             builtin_vault: org_exposure.is_none()
-                && (release_phone || class == Some(DeviceClass::App)),
+                && (level.carries_mark() || class == Some(DeviceClass::App)),
             static_expose,
             org_exposure,
             unavailable_modules: Arc::clone(&state.unavailable_modules),
@@ -233,14 +233,14 @@ pub(super) struct GrantHistory {
     /// The last generation the record covers. A raise that skipped the record
     /// leaves this behind, and then no older call passes.
     recorded_to: u64,
-    /// The snapshots still held, by whether they were taken for a phone with
-    /// a proven release build, then by generation.
-    leases: [BTreeMap<u64, Weak<u64>>; 2],
+    /// The snapshots still held, by the proof level of the session they were
+    /// taken for, then by generation.
+    leases: [BTreeMap<u64, Weak<u64>>; ProofLevel::COUNT],
 }
 
 impl GrantHistory {
-    pub(super) fn lease(&mut self, generation: u64, release_phone: bool) -> GrantLease {
-        let slot = usize::from(release_phone);
+    pub(super) fn lease(&mut self, generation: u64, level: ProofLevel) -> GrantLease {
+        let slot = level.index();
         if let Some(generation) = self.leases[slot].get(&generation).and_then(Weak::upgrade) {
             return GrantLease { generation };
         }
@@ -306,7 +306,7 @@ impl GrantHistory {
 /// The grants before a change, for each kind of session that has a call
 /// waiting. The inner `None` means they were not known.
 #[derive(Default)]
-pub(super) struct GrantsBefore([Option<Option<GrantProjection>>; 2]);
+pub(super) struct GrantsBefore([Option<Option<GrantProjection>>; ProofLevel::COUNT]);
 
 impl PeerAdmission {
     /// Call before changing anything the grants are made from, and pass the
@@ -314,19 +314,19 @@ impl PeerAdmission {
     /// `capability_generation`.
     pub(super) fn grants_before_change_locked(state: &mut PeerAdmissionState) -> GrantsBefore {
         state.grant_history.forget_unneeded();
-        GrantsBefore([false, true].map(|release_phone| {
-            (!state.grant_history.leases[usize::from(release_phone)].is_empty())
-                .then(|| GrantProjection::held(state, release_phone))
+        GrantsBefore(ProofLevel::ALL.map(|level| {
+            (!state.grant_history.leases[level.index()].is_empty())
+                .then(|| GrantProjection::held(state, level))
         }))
     }
 
     pub(super) fn record_grant_change_locked(state: &mut PeerAdmissionState, before: GrantsBefore) {
         let mut changes = Some(BTreeSet::new());
-        for (release_phone, before) in [false, true].into_iter().zip(before.0) {
+        for (level, before) in ProofLevel::ALL.into_iter().zip(before.0) {
             let Some(before) = before else {
                 continue;
             };
-            let after = GrantProjection::current(state, release_phone);
+            let after = GrantProjection::current(state, level);
             changes = match (changes, before, after) {
                 (Some(mut changes), Some(before), Some(after)) => {
                     changes.extend(before.changes(&after));

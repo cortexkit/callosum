@@ -1814,9 +1814,9 @@ impl RendezvousRuntime {
                 "away_since_ms": live["away_since_ms"],
                 "subscriptions_live": live["subscriptions_live"].as_u64().unwrap_or(0),
                 // True only while this device's current session proved a
-                // release build with a release-build proof (App Attest on iOS; fed-wire §3.6.1).
+                // release build (fed-wire §3.6.1), and that proof still allows approvals.
                 "release_build": entry.device_class == Some(DeviceClass::Phone)
-                    && self.shared.health.release_build_verified(key),
+                    && self.shared.health.proof_level(key).carries_mark(),
                 "shares": shares.remove(&key).unwrap_or_default(),
             });
             if let Some(carrier) = live["carrier"].as_str() {
@@ -1851,6 +1851,9 @@ impl RendezvousRuntime {
                 }
                 if !tombstoned && metadata.pairing_release_build {
                     device["pairing_release_build"] = serde_json::json!(true);
+                }
+                if let Some(proof) = metadata.android_proof.filter(|_| !tombstoned) {
+                    device["proof"] = proof.to_json();
                 }
             }
             devices.push(device);

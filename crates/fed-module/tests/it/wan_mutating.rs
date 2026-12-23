@@ -296,7 +296,8 @@ async fn wait_for_response(
             SessionEvent::CatalogFrame { .. }
             | SessionEvent::Keepalive { .. }
             | SessionEvent::RekeyDue { .. }
-            | SessionEvent::SessionAssertion { .. } => {}
+            | SessionEvent::SessionAssertion { .. }
+            | SessionEvent::AndroidSessionSignature { .. } => {}
             SessionEvent::Closed(reason) => {
                 panic!("session closed before recorded replay: {reason:?}")
             }
@@ -317,7 +318,8 @@ async fn wait_for_close(events: &mut mpsc::Receiver<SessionEvent>) -> CloseReaso
             | SessionEvent::CatalogFrame { .. }
             | SessionEvent::Keepalive { .. }
             | SessionEvent::RekeyDue { .. }
-            | SessionEvent::SessionAssertion { .. } => {}
+            | SessionEvent::SessionAssertion { .. }
+            | SessionEvent::AndroidSessionSignature { .. } => {}
         }
     }
 }

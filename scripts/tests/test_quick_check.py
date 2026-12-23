@@ -240,21 +240,20 @@ if name == "cargo" and "--ignored" in args:
         result = self.run_gate("e2e-gates.sh", fail="--ignored two_daemon_e2e::")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         calls = [call for call in self.calls() if call[0] == "cargo" and "--ignored" in call]
-        self.assertEqual(len(calls), 23)
-        self.assertIn("reference_leaf::", [call[-1] for call in calls])
-        self.assertIn("fleet_share_relay::", [call[-1] for call in calls])
-        self.assertIn("provider_route_binds::", [call[-1] for call in calls])
-        self.assertNotIn("tool_provider_conformance::", [call[-1] for call in calls])
-        self.assertNotIn("deferred::", [call[-1] for call in calls])
-        self.assertIn("federated_scopes::", [call[-1] for call in calls])
-        self.assertIn("share_coexistence::", [call[-1] for call in calls])
-        self.assertIn("qr_pairing::", [call[-1] for call in calls])
-        self.assertIn("remote_pairing::", [call[-1] for call in calls])
-        self.assertIn("desktop_approval::", [call[-1] for call in calls])
-        # The suites run concurrently, so their start order is not fixed.
-        self.assertTrue({"fed_wire_conformance_origin_" + suffix + "::"
-                         for suffix in ("smoke", "14", "14b", "14c")}
-                        <= {call[-1] for call in calls})
+        suites = [call[-1].removesuffix("::") for call in calls if "it" in call]
+        self.assertEqual(sorted(suites), sorted(self.daemon_suites()))
+        self.assertEqual(len(calls), len(suites) + 1, "the other one is identity_read_e2e")
+
+    def daemon_suites(self):
+        """Every integration module with an ignored test, so that a new one
+        can't be left out of the gate."""
+        # These need another project's checkout, or real computers on a network.
+        elsewhere = {"aft_federation_e2e", "quota_federation_e2e", "wan_acceptance", "wan_mutating"}
+        root = ROOT / "crates/fed-module/tests/it"
+        found = {path.relative_to(root).parts[0].removesuffix(".rs")
+                 for path in root.rglob("*.rs") if "#[ignore" in path.read_text(encoding="utf-8")}
+        self.assertLessEqual(elsewhere, found, "an exception that no longer exists")
+        return found - elsewhere
 
     def test_e2e_empty_suite_fails_and_names_suite(self):
         self.env["CALLOSUM_IN_JOB"] = "1"

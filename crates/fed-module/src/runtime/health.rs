@@ -340,9 +340,9 @@ impl HealthState {
         self.remote_providers.subscribe()
     }
 
-    /// Make `flag` the peer's current session's release-build mark, replacing
-    /// any earlier session's. Only a weak reference is kept.
-    pub(super) fn track_release_build(&self, peer_key: PublicKey, flag: &Arc<AtomicBool>) {
+    /// Make `proof` the one of the peer's current session, replacing any
+    /// earlier session's. Only a weak reference is kept.
+    pub(super) fn track_release_build(&self, peer_key: PublicKey, proof: &Arc<ReleaseProof>) {
         let mut flags = self
             .release_builds
             .lock()
@@ -350,18 +350,18 @@ impl HealthState {
         // Drop entries whose sessions are gone, so peers that come and go do
         // not grow the map.
         flags.retain(|_, weak| weak.strong_count() > 0);
-        flags.insert(peer_key, Arc::downgrade(flag));
+        flags.insert(peer_key, Arc::downgrade(proof));
     }
 
-    /// Whether the peer's current session proved a release build (fed-wire
-    /// §3.6.1). False once that session is dropped or replaced.
-    pub(super) fn release_build_verified(&self, peer_key: PublicKey) -> bool {
+    /// What the proof of the peer's current session gives it (fed-wire
+    /// §3.6.1). Nothing once that session is dropped or replaced.
+    pub(super) fn proof_level(&self, peer_key: PublicKey) -> ProofLevel {
         self.release_builds
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(&peer_key)
             .and_then(std::sync::Weak::upgrade)
-            .is_some_and(|flag| flag.load(Ordering::Acquire))
+            .map_or(ProofLevel::None, |proof| proof.level())
     }
 
     pub fn set_for_peer(&self, peer_key: PublicKey, peer_name: &str, tunnel: impl Into<String>) {

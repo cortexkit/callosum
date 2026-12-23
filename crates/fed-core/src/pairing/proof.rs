@@ -13,6 +13,9 @@ pub const MAX_PROOF_HEADER: usize = 16 * 1024;
 /// session. A proof without that member is App Attest.
 pub const ANDROID_PROOF_FORMAT: &str = "android-key-attestation";
 
+/// Most certificates in the chain of an Android proof. Real chains have 3 to 5.
+pub const MAX_ANDROID_CHAIN: usize = 10;
+
 /// The 32 bytes that a proof must cover: `SHA-256(label || h)`, where `h` is
 /// the handshake hash of the connection. Each use has its own label, so a proof
 /// made for one can't serve for another.
@@ -100,7 +103,8 @@ pub enum SessionProof {
 pub enum ProofFrameError {
     /// A proof without contents.
     Empty,
-    /// The frame's header would exceed [`MAX_PROOF_HEADER`].
+    /// The frame's header would exceed [`MAX_PROOF_HEADER`], or an Android
+    /// chain [`MAX_ANDROID_CHAIN`].
     TooLong,
 }
 
@@ -130,6 +134,9 @@ impl PairingProof {
             Self::AndroidKey { chain } => {
                 if chain.is_empty() {
                     return Err(ProofFrameError::Empty);
+                }
+                if chain.len() > MAX_ANDROID_CHAIN {
+                    return Err(ProofFrameError::TooLong);
                 }
                 let mut certificates = Vec::with_capacity(chain.len());
                 for certificate in chain {
@@ -173,6 +180,24 @@ pub(crate) fn app_attest_pairing_header(key_id: &[u8; 32], attestation: &[u8]) -
         URL_SAFE_NO_PAD.encode(key_id),
         URL_SAFE_NO_PAD.encode(attestation),
     )
+}
+
+/// The certificates of an Android proof, or `None` if there are none or too
+/// many, or if one isn't non-empty unpadded base64url.
+pub(crate) fn decode_android_chain<'a>(
+    encoded: impl ExactSizeIterator<Item = &'a str>,
+) -> Option<Vec<Vec<u8>>> {
+    if !(1..=MAX_ANDROID_CHAIN).contains(&encoded.len()) {
+        return None;
+    }
+    encoded.map(decode_nonempty).collect()
+}
+
+pub(crate) fn decode_nonempty(encoded: &str) -> Option<Vec<u8>> {
+    URL_SAFE_NO_PAD
+        .decode(encoded)
+        .ok()
+        .filter(|bytes| !bytes.is_empty())
 }
 
 fn refuse_empty(bytes: &[u8]) -> Result<(), ProofFrameError> {

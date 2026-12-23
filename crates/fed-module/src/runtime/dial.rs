@@ -2554,6 +2554,12 @@ impl ConnectionManager {
             .shared
             .health
             .track_release_build(peer.public_key, &release_build);
+        self.runtime
+            .shared
+            .store
+            .management_signals
+            .android_proofs()
+            .track_session(peer.public_key, &release_build, rotate.clone());
         // This session's hello carried our own key record; a later change to
         // that record rotates it so the peer hears the new one.
         self.runtime.shared.health.own_record_sessions().track(

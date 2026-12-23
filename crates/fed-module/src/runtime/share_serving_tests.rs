@@ -284,7 +284,7 @@ async fn peer_harness_uses_authenticated_key_and_roster_not_hello_claims() {
             format!("{}{}", session.peer.bind_identity.session, crate::subscription::SHARE_ROUTE_SESSION_SUFFIX),
             "a share call runs on its own route, apart from the app session's"
         );
-        assert_eq!(watch_bind_identity(&session.peer, Arc::clone(&harness.admission), Arc::new(AtomicBool::new(false)))().harness, expected);
+        assert_eq!(watch_bind_identity(&session.peer, Arc::clone(&harness.admission), Arc::new(ReleaseProof::new(false)))().harness, expected);
         let mut phone = Phone::open_with_claims(&context, &harness.phone_keypair, false, Some("share"), &claims).await;
         phone.ready().await;
         let frame = phone.call(&share_id(dispatch.dispatched_calls() as u64 + 1), "messages.send").await;
