@@ -1416,6 +1416,43 @@ impl Computer {
     }
 }
 
+impl Computer {
+    /// A signed snapshot that lists this computer and `devices`, none of which
+    /// was ever removed.
+    async fn observe_account(&self, devices: &[(PublicKey, &str, &str)]) {
+        use fed_core::rdv::{DecimalString, RegistryRow};
+        let row = |key: PublicKey, name: &str, platform: &str| RegistryRow {
+            x25519_pubkey_hex: key.to_hex(),
+            ed25519_pubkey_hex: "22".repeat(32),
+            name: name.into(),
+            platform: platform.into(),
+            capabilities: if platform == "linux" {
+                vec![fed_core::rdv::FED_SERVE_CAPABILITY.into()]
+            } else {
+                Vec::new()
+            },
+            candidates: Vec::new(),
+            last_seen_ms: DecimalString::from(4_102_444_700_000),
+            online: true,
+            reenrolled_after_tombstone: false,
+            enrollment_id: format!("enrollment-{}", &key.to_hex()[..8]),
+            supersession_generation: Some(DecimalString::from(1)),
+        };
+        let mut rows = vec![row(self.key(), "This computer", "linux")];
+        rows.extend(
+            devices
+                .iter()
+                .map(|(key, name, platform)| row(*key, name, platform)),
+        );
+        let binding = self.store.qr_account_binding().unwrap();
+        assert!(
+            self.runtime
+                .apply_registry_snapshot_retaining(&rows, 2, binding, &Default::default())
+                .await
+        );
+    }
+}
+
 /// Both operators confirm; returns once both computers report the pairing.
 async fn pair_computers(a: &Computer, b: &Computer) {
     *a.hub.test_hooks.direct_candidates.lock().unwrap() = Some(vec![b.addr.to_string()]);
@@ -2495,4 +2532,117 @@ async fn an_early_account_computer_is_not_a_failed_trial() {
         ));
     }
     assert!(!limits.allowed_for_test(source, false));
+}
+
+/// Audit: a device that was removed and joined the account again, was paired
+/// again and is then unpaired, must be offered for pairing like any other
+/// device of the account.
+#[tokio::test]
+async fn audit_a_rejoined_computer_can_be_paired_again_after_an_unpair() {
+    let (a, b) = pair().await;
+    pair_computers(&a, &b).await;
+    b.rejoin_after_removal();
+    a.observe_rejoin_of(b.key(), "Rejoined computer", "linux")
+        .await;
+    pair_computers(&a, &b).await;
+    assert!(!a.store.rdv_is_tombstoned(b.key()).unwrap());
+    crate::cli::unpair::unpair(&a.store_path, &b.key().fingerprint()).unwrap();
+    assert_eq!(
+        (
+            a.offered(b.key()),
+            a.store.rdv_is_tombstoned(b.key()).unwrap()
+        ),
+        ("available".into(), false)
+    );
+}
+
+/// Audit: the same for a phone, through the QR ceremony's own account check.
+#[tokio::test]
+async fn audit_a_rejoined_phone_is_an_account_device_after_an_unpair() {
+    let (computer, phone) = computer_with_phone().await;
+    assert!(pair_by_qr(&computer, "phone").await);
+    computer
+        .observe_rejoin_of(phone, "Rejoined phone", "ios")
+        .await;
+    assert!(pair_by_qr(&computer, "phone").await);
+    crate::cli::unpair::unpair(&computer.store_path, &phone.fingerprint()).unwrap();
+    assert!(!computer.store.rdv_is_tombstoned(phone).unwrap());
+}
+
+/// Audit: a computer whose device key is new but whose machine id is the same
+/// (its old row is still here) pairs, or the person is told what to do.
+#[tokio::test]
+async fn audit_a_computer_with_a_new_key_and_its_old_machine_id_pairs() {
+    let (a, b) = pair().await;
+    pair_computers(&a, &b).await;
+    // `a` reinstalled: another key, the same machine id, listed by the account.
+    let again = loop {
+        let key = DeviceKeypair::generate().unwrap();
+        if key.public().as_bytes() < b.key().as_bytes() {
+            break key;
+        }
+    };
+    let new_key = again.public();
+    let a2 = Computer::new(again, &[(b.key(), "Computer B")], 0xaa).await;
+    let binding = b.store.qr_account_binding().unwrap().unwrap();
+    let devices = [(b.key(), "This computer"), (new_key, "Computer A again")];
+    b.store
+        .rdv_apply_authoritative_registry_snapshot_bound(
+            &devices.map(|(key, _)| (key, &[][..], None, None, false)),
+            3,
+            &devices.map(|(key, _)| (key, "linux")),
+            &devices,
+            Some(&binding),
+            &[],
+        )
+        .unwrap();
+    pair_computers(&a2, &b).await;
+}
+
+/// Audit: unpairing a computer and pairing it again, with nothing else in
+/// between, as the texts of `ck callosum pair --computer` tell a person to do.
+#[tokio::test]
+async fn audit_an_unpaired_computer_is_offered_again_at_once() {
+    let (a, b) = pair().await;
+    pair_computers(&a, &b).await;
+    let open = serde_json::json!({"method": crate::UNPAIR_OPERATION, "params": {"fingerprint": b.key().fingerprint()}});
+    let reply = crate::computer_pairing::handle_value(
+        Some(&a.pairing()),
+        Some(&subc_protocol::Principal::Direct),
+        &open,
+    )
+    .await;
+    assert!(matches!(reply, subc_client_rs::HandlerOutcome::Response(_)));
+    let listed = crate::store::rdv_cli_pairing_candidates(&a.store_path, a.key())
+        .unwrap()
+        .devices
+        .into_iter()
+        .find(|device| device.public_key == b.key())
+        .map(|device| device.state.as_str().to_owned());
+    assert_eq!(
+        (listed.as_deref(), a.hub.open(b.key()).is_ok()),
+        (Some("available"), true)
+    );
+}
+
+/// Audit: a phone that is unpaired here can be added again through another
+/// computer without waiting for the next connection to the account service.
+#[tokio::test]
+async fn audit_an_unpaired_phone_can_be_added_again_through_another_computer() {
+    let (computer, phone) = computer_with_phone().await;
+    computer
+        .observe_account(&[(phone, "Test phone", "ios")])
+        .await;
+    let known = |computer: &Computer| {
+        computer
+            .store
+            .remote_pair_devices(computer.key())
+            .unwrap()
+            .into_iter()
+            .any(|device| device.key == phone)
+    };
+    assert!(known(&computer));
+    assert!(pair_by_qr(&computer, "phone").await);
+    crate::cli::unpair::unpair(&computer.store_path, &phone.fingerprint()).unwrap();
+    assert!(known(&computer), "the account still lists the phone");
 }
