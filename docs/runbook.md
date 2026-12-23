@@ -56,9 +56,11 @@ There is no command that generates or upgrades a key.
    7841, by default. To use another address, set the listen address in desktop
    Settings (`/network/listen_address`). Set it empty to dial out only. The
    port is reserved at startup, but connections are accepted only once a device
-   is paired or a QR pairing code is open. If the
-   port is busy or can't be opened, callosum still starts, uses the relay only,
-   and its health names the address.
+   is paired or a QR pairing code is open. If port 7841 is taken, for example by
+   the callosum of another account on the same computer, it takes the next free
+   one up to 7850. It has no such alternatives for another port that you set. If
+   it can't open a port, callosum still starts, uses the relay only, and its
+   health names the address.
 3. Start callosum under the subc daemon. After registration, callosum connects
    to the vault through its own daemon connection, so the vault knows the
    caller is callosum. A connection that cannot prove this sees no module
@@ -650,9 +652,10 @@ the `fed:` prefix reservation. `ck setup` writes this entry. In `subc.jsonc`:
 }
 ```
 
-On the serving side, allow inbound TCP on the fed port in the host firewall
-(for example `ufw allow 7841/tcp`). The fed listener is the only inbound port
-callosum needs. The dialing side needs no inbound rule.
+On the serving side, allow inbound TCP on callosum's port in the host firewall
+(for example `ufw allow 7841/tcp`; if several accounts on the computer use
+CortexKit, `ufw allow 7841:7850/tcp`). Callosum needs no other inbound port. The
+dialing side needs no inbound rule.
 
 ### Start an isolated test daemon
 

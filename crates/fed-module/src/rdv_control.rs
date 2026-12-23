@@ -371,7 +371,9 @@ use candidates::{
     MdnsPublicationOutcome, MdnsPublisher, CANDIDATE_ENUMERATION_FAILURE_BOUND,
 };
 #[cfg(test)]
-use local_network::{bind_candidate_socket, listen_on_socket};
+use local_network::{
+    bind_candidate_socket, hold_first_free, listen_addresses, listen_on_socket, ListenStage,
+};
 
 pub fn spawn_control_client(
     shared: Arc<Shared>,

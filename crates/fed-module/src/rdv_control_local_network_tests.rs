@@ -1,6 +1,7 @@
 use super::local_network_refusal::LocalSend;
 use super::*;
 use crate::roster::{LocalTrust, OrgMembership, Provenance, RosterEntry};
+use tokio::io::AsyncReadExt as _;
 
 /// Everything the advertiser under test asked of the network.
 type Events = Arc<std::sync::Mutex<Vec<String>>>;
@@ -428,6 +429,85 @@ async fn a_qr_window_opens_the_listener_but_announces_nothing() {
     rig.expect(&["announce 7841", "discover router", "map 7841"])
         .await;
     rig.stop().await;
+}
+
+/// Two people with their own accounts on one computer: the second one gets the
+/// next port and announces that one.
+#[tokio::test]
+async fn a_taken_port_moves_to_the_next_free_one() {
+    let health = Arc::new(crate::runtime::HealthState::default());
+    let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let held = DirectListener::for_test(Arc::clone(&health));
+    let free = {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        socket.local_addr().unwrap()
+    };
+    let addresses =
+        [first.local_addr().unwrap(), held.local_addr(), free].map(|address| address.to_string());
+    let startup = hold_first_free(&addresses[0], &addresses, &health).unwrap();
+    let listener = startup.listener.unwrap();
+    assert_eq!(listener.local_addr(), free);
+    assert_eq!(startup.bound.borrow().address(), Some(&*addresses[2]));
+    assert!(!health.listen_failed(), "a spare port is no fault");
+    assert!(listener.listen());
+    assert_eq!(startup.bound.borrow().port_to_map(), Some(free.port()));
+
+    // With every port taken, health names the configured address.
+    let startup = hold_first_free(&addresses[0], &addresses, &health).unwrap();
+    assert!(startup.listener.is_none() && health.listen_failed());
+    let (_, summary, _) = health.report_async().await;
+    assert!(summary.unwrap().contains(&addresses[0]));
+}
+
+/// The first one hasn't paired a device yet, so its port is held but refuses
+/// connections.
+#[test]
+fn a_held_port_that_does_not_listen_yet_is_taken() {
+    let first = DirectListener::for_test(Default::default());
+    let address = first.local_addr().to_string();
+    for _ in 0..2 {
+        let error = bind_candidate_socket(&address).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+    }
+    drop(first);
+    bind_candidate_socket(&address).unwrap();
+}
+
+/// A restart gets its port back while closed connections of the last process
+/// still wait on it, and holds it alone again.
+#[tokio::test]
+async fn a_restart_keeps_the_port_despite_closed_connections() {
+    let first = DirectListener::for_test(Default::default());
+    let address = first.local_addr();
+    assert!(first.listen());
+    let ListenStage::Listening(listener) = &mut *crate::lock_poison::lock(&first.stage) else {
+        panic!("the listener is open");
+    };
+    let listener = listener.take().unwrap();
+    let (client, accepted) = tokio::join!(tokio::net::TcpStream::connect(address), listener.accept());
+    // The side that closes first keeps the closed connection.
+    drop(accepted.unwrap());
+    let mut client = client.unwrap();
+    assert_eq!(client.read(&mut [0; 1]).await.unwrap(), 0);
+    drop((client, listener));
+
+    let next = bind_candidate_socket(&address.to_string()).unwrap();
+    let error = bind_candidate_socket(&address.to_string()).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+    listen_on_socket(next).unwrap();
+}
+
+#[test]
+fn only_the_default_port_has_spare_ones() {
+    let default = listen_addresses(crate::settings::DEFAULT_LISTEN_ADDRESS);
+    assert_eq!(default.len(), 10);
+    assert_eq!(default[0], "0.0.0.0:7841");
+    assert_eq!(default[1], "0.0.0.0:7842");
+    assert_eq!(default[9], "0.0.0.0:7850");
+    assert_eq!(listen_addresses("[::]:7841")[1], "[::]:7842");
+    for chosen in ["0.0.0.0:7842", "192.168.1.20:9000", "127.0.0.1:0"] {
+        assert_eq!(listen_addresses(chosen), [chosen]);
+    }
 }
 
 /// Another program listens on the port by the time a device is paired.

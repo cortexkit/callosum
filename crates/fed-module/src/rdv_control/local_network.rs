@@ -144,8 +144,8 @@ impl LocalNetwork {
     }
 }
 
-/// How far the configured listen address has got.
-enum ListenStage {
+/// How far the held listen address has got.
+pub(super) enum ListenStage {
     /// The port is held, and connections to it are refused.
     Bound(socket2::Socket),
     /// Connections are accepted. The listener waits here until the accept
@@ -154,20 +154,20 @@ enum ListenStage {
     Failed,
 }
 
-/// The configured listen address, held from startup and opened for
-/// connections once somebody needs them. Holding the port from the start
+/// The listen address, held from startup and opened for connections once
+/// somebody needs them. Holding the port from the start
 /// shows a port that another program uses at once, and the operating system
 /// asks nobody about it. Once open it stays open until the process ends.
 pub struct DirectListener {
     address: String,
     local_addr: SocketAddr,
-    stage: std::sync::Mutex<ListenStage>,
+    pub(super) stage: std::sync::Mutex<ListenStage>,
     pub(super) bound: watch::Sender<BoundListener>,
     health: Arc<crate::runtime::HealthState>,
 }
 
 impl DirectListener {
-    /// `address` is the configured text, which announcements use.
+    /// `address` is the text it was bound with, which announcements use.
     pub(super) fn new(
         address: &str,
         socket: socket2::Socket,
@@ -284,12 +284,38 @@ impl StartupListener {
     }
 }
 
+/// How many ports after the default one are tried when it is taken.
+const SPARE_LISTEN_PORTS: u16 = 9;
+
+/// The addresses to try for the configured one, in this order.
+///
+/// Only the default port has spare ones after it. Two people with their own
+/// accounts on one computer both start with the default, and only one of them
+/// can have it. Any other port was chosen by a person, who may have opened
+/// exactly that one in a firewall or router. The spare ports are fixed so that
+/// a computer usually keeps its port over a restart and a firewall rule can
+/// name them.
+pub(super) fn listen_addresses(configured: &str) -> Vec<String> {
+    let port = |address: &str| Some(address.parse::<SocketAddr>().ok()?.port());
+    let mut addresses = vec![configured.to_owned()];
+    if port(configured) == port(crate::settings::DEFAULT_LISTEN_ADDRESS) {
+        if let Ok(mut spare) = configured.parse::<SocketAddr>() {
+            for _ in 0..SPARE_LISTEN_PORTS {
+                spare.set_port(spare.port() + 1);
+                addresses.push(spare.to_string());
+            }
+        }
+    }
+    addresses
+}
+
 /// Holds the configured listen address at startup, without accepting
-/// connections yet. A bind that fails (the port is taken, not allowed, or the
-/// address isn't on this computer) does not stop Connected Devices: it logs
-/// one warning, degrades health with a line naming the address, and continues
-/// with no listener, so devices reach this computer through the relay. Nothing
-/// retries: the address changes only on a restart.
+/// connections yet, or a spare one if the default port is taken (see
+/// [`listen_addresses`]). If none can be held (the port is taken, not allowed,
+/// or the address isn't on this computer), Connected Devices still starts: it
+/// logs one warning, degrades health with a line naming the configured
+/// address, and continues with no listener, so devices reach this computer
+/// through the relay. Nothing retries: the address changes only on a restart.
 pub async fn bind_startup_listener(
     address: Option<&str>,
     health: &Arc<crate::runtime::HealthState>,
@@ -297,20 +323,51 @@ pub async fn bind_startup_listener(
     let Some(address) = address else {
         return Ok(StartupListener::none());
     };
-    match bind_candidate_socket(address) {
-        Ok(socket) => {
-            let listener = DirectListener::new(address, socket, Arc::clone(health))
-                .map_err(|error| format!("could not read listener address families: {error}"))?;
-            Ok(StartupListener {
-                bound: listener.bound.subscribe(),
-                listener: Some(listener),
-            })
-        }
-        Err(error) => {
-            report_listen_failure(address, &error, health);
-            Ok(StartupListener::none())
+    hold_first_free(address, &listen_addresses(address), health)
+}
+
+/// Holds the first of `addresses` that is free. `configured` is what a failure
+/// names.
+pub(super) fn hold_first_free(
+    configured: &str,
+    addresses: &[String],
+    health: &Arc<crate::runtime::HealthState>,
+) -> Result<StartupListener, String> {
+    let mut first_error = None;
+    for address in addresses {
+        match bind_candidate_socket(address) {
+            Ok(socket) => {
+                if address != configured {
+                    tracing::info!(target: "rdv-control", %address,
+                        "the default port is taken on this computer; using a spare one");
+                }
+                let listener =
+                    DirectListener::new(address, socket, Arc::clone(health)).map_err(|error| {
+                        format!("could not read listener address families: {error}")
+                    })?;
+                return Ok(StartupListener {
+                    bound: listener.bound.subscribe(),
+                    listener: Some(listener),
+                });
+            }
+            Err(error) => {
+                // Windows also answers "not allowed" for a port that another
+                // person's program holds or that the system has reserved.
+                let try_next = matches!(
+                    error.kind(),
+                    std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                );
+                first_error.get_or_insert(error);
+                if !try_next {
+                    break;
+                }
+            }
         }
     }
+    if let Some(error) = first_error {
+        report_listen_failure(configured, &error, health);
+    }
+    Ok(StartupListener::none())
 }
 
 fn report_listen_failure(
@@ -334,8 +391,6 @@ pub(super) fn bind_candidate_socket(address: &str) -> std::io::Result<socket2::S
         socket2::Type::STREAM,
         Some(socket2::Protocol::TCP),
     )?;
-    #[cfg(unix)]
-    socket.set_reuse_address(true)?;
     if address.is_ipv6() {
         if let Err(error) = socket.set_only_v6(!address.ip().is_unspecified()) {
             tracing::warn!(target: "rdv-control", %error,
@@ -343,22 +398,62 @@ pub(super) fn bind_candidate_socket(address: &str) -> std::io::Result<socket2::S
         }
     }
     socket.set_nonblocking(true)?;
-    socket.bind(&address.into())?;
+    bind_alone(&socket, address)?;
     Ok(socket)
+}
+
+/// Binds `address` so that no other socket can hold it too, before anything
+/// listens on it. Closed connections of an earlier process don't count.
+#[cfg(not(target_os = "linux"))]
+fn bind_alone(socket: &socket2::Socket, address: SocketAddr) -> std::io::Result<()> {
+    // Lets the bind pass closed connections. macOS still refuses an address
+    // that another socket holds. Windows needs no option for either.
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
+    socket.bind(&address.into())
+}
+
+/// Linux lets two sockets hold one address if both have `SO_REUSEADDR` and
+/// neither listens yet. So the option is off while the address is held. The bind
+/// uses it only if it fails without, because closed connections may be in the
+/// way. [`listen_on_socket`] sets it again.
+#[cfg(target_os = "linux")]
+fn bind_alone(socket: &socket2::Socket, address: SocketAddr) -> std::io::Result<()> {
+    socket.set_reuse_address(false)?;
+    if socket.bind(&address.into()).is_ok() {
+        return Ok(());
+    }
+    socket.set_reuse_address(true)?;
+    socket.bind(&address.into())?;
+    socket.set_reuse_address(false)
 }
 
 pub(super) fn listen_on_socket(
     socket: socket2::Socket,
 ) -> std::io::Result<tokio::net::TcpListener> {
+    // Connections inherit this option, and without it a closed one would keep
+    // the port from the next start for a minute.
+    #[cfg(unix)]
+    socket.set_reuse_address(true)?;
     socket.listen(1024)?;
     tokio::net::TcpListener::from_std(socket.into())
 }
 
 /// Makes a later `listen` on `listener` fail: a second socket listens on the
-/// port it holds, which Linux allows until one of them listens.
+/// port it holds. Linux allows that if both have `SO_REUSEADDR` and `listener`
+/// doesn't listen yet.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn take_held_port(listener: &DirectListener) -> std::net::TcpListener {
-    let other = bind_candidate_socket(&listener.local_addr.to_string()).unwrap();
+    let stage = crate::lock_poison::lock(&listener.stage);
+    let ListenStage::Bound(held) = &*stage else {
+        panic!("the port must be held and not listen");
+    };
+    held.set_reuse_address(true).unwrap();
+    let address = listener.local_addr;
+    let domain = socket2::Domain::for_address(address);
+    let other = socket2::Socket::new(domain, socket2::Type::STREAM, None).unwrap();
+    other.set_reuse_address(true).unwrap();
+    other.bind(&address.into()).unwrap();
     other.listen(1).unwrap();
     other.into()
 }

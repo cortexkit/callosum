@@ -410,7 +410,8 @@ Connected Devices runs on Windows, Linux and macOS. These parts differ:
 
 - **The network.** Once a device is paired or a QR code is open, it listens
   for device connections on the address in `/network/listen_address`: every
-  network on this computer, on port 7841, unless you set another address or
+  network on this computer, on port 7841 (or the next free one up to 7850,
+  if somebody else on this computer uses it), unless you set another address or
   leave it empty. Before that it only reserves the port, and connections to
   it are refused. It connects to the CortexKit cloud for your device list,
   addresses, relayed links and push notifications. For Android phones it also
@@ -564,15 +565,18 @@ with the rest of the pairing records.
 
 ### `/network/listen_address`
 
-Default: `0.0.0.0:7841`, every network on this computer on port 7841. To use
-another address, enter a numeric IP address and port, for example
-`192.168.1.20:7841` or `[::]:7841`. Leave it empty to dial out only: devices
-then reach this computer only through the relay. Connected Devices reserves
-the port when it starts, but accepts connections only once a device is paired
-or a QR code is open for pairing. Allow inbound TCP on the port
-if a firewall blocks it. If the port is busy or can't be opened, Connected
-Devices still starts and uses the relay only, and its health names the
-address. Applies after Connected Devices restarts.
+Default: `0.0.0.0:7841`, every network on this computer on port 7841. If that
+port is taken, for example because another person uses CortexKit with their own
+account on this computer, Connected Devices takes the next free one up to 7850.
+Your devices learn the port by themselves. To use another address, enter a
+numeric IP address and port, for example `192.168.1.20:7841` or `[::]:7841`.
+Leave it empty to dial out only: devices then reach this computer only through
+the relay. Connected Devices reserves the port when it starts, but accepts
+connections only once a device is paired or a QR code is open for pairing.
+Allow inbound TCP on the port if a firewall blocks it. If no port is free, or a
+port that you chose is busy or can't be opened, Connected Devices still starts
+and uses the relay only, and its health names the address. Applies after
+Connected Devices restarts.
 
 ### `/network/announce_on_local_network`
 
