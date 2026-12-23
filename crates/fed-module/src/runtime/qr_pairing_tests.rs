@@ -6,7 +6,7 @@ mod polling {
 mod integrity {
     include!("qr_pairing_integrity_tests.rs");
 }
-mod client {
+pub(crate) mod client {
     include!("qr_client_pairing_tests.rs");
 }
 use crate::{
