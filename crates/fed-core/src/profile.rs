@@ -111,6 +111,26 @@ pub const PHONE_ONLY_VAULT_OPERATIONS: &[&str] = &[
     "manage.sync_resolve",
 ];
 
+/// The operations that a phone's share sheet may call without an access list:
+/// send a photo or a link into a chat. The rule has three more parts: the
+/// running module declares the operation for phones, the phone's pairing proved
+/// the genuine app, and the person hasn't turned the operation off.
+///
+/// The list is fixed because a share connection proves less than the app does.
+/// The app proves itself on every connection. An iOS share extension can't,
+/// and shows only that it holds the key of the pairing, which another build of
+/// the app on the same phone could hold too. So whatever else a module
+/// declares for phones stays with the app.
+pub const PHONE_SHARE_OPERATIONS: &[(&str, &str)] = &[
+    ("occipital", "upload.begin"),
+    ("occipital", "upload.chunk"),
+    ("occipital", "upload.finish"),
+    ("occipital", "upload.abort"),
+    ("occipital", "upload.place"),
+    ("occipital", "session.enqueue_user_message"),
+    ("prefrontal", "rooms.post"),
+];
+
 fn exposable_module(module: &str) -> bool {
     !CONSUMED_SERVICES.contains(&module)
 }

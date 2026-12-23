@@ -10,7 +10,8 @@ pub(crate) enum ProofLevel {
     #[default]
     None,
     /// The phone holds the key of a proof that was accepted once and withdrawn
-    /// later.
+    /// later. A share connection has this level at most: there the pairing
+    /// proved the genuine app, but the connection itself did not.
     OffersOnly,
     Full,
 }

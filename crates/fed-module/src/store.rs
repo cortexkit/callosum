@@ -2348,7 +2348,7 @@ mod rendezvous;
 use rendezvous::*;
 
 mod roster;
-pub(crate) use roster::SessionProofRow;
+pub(crate) use roster::{PairingProof, SessionProofRow};
 use roster::*;
 pub use roster::{roster_cli_effective_verified, BuildClass, RosterAttestation};
 

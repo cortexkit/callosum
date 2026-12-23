@@ -103,6 +103,15 @@ pub(crate) struct RestartOffers {
 }
 
 impl RestartOffers {
+    /// Whether the module declared the operation before it began to restart.
+    pub(super) fn declares(&self, surface: CallSurfaceKind, module: &str, name: &str) -> bool {
+        self.draining_modules.contains(module)
+            && self
+                .declarations
+                .as_ref()
+                .is_some_and(|grants| grants.fence_for(surface, module, name).is_some())
+    }
+
     pub(super) fn contains(
         &self,
         peer: &Peer,
@@ -119,12 +128,7 @@ impl RestartOffers {
         {
             return false;
         }
-        if self
-            .declarations
-            .as_ref()
-            .and_then(|grants| grants.modules.get(module))
-            .is_some_and(|grant| grant.permits(surface, name))
-        {
+        if self.declares(surface, module, name) {
             return true;
         }
         match surface {
