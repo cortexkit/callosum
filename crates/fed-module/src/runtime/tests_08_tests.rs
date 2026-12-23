@@ -2040,7 +2040,7 @@
         std::fs::remove_dir_all(root).ok();
     }
 
-    /// Every status answer the serving side sends leaves one DEBUG line with
+    /// Every status answer the serving side sends leaves one line with
     /// the peer's short fingerprint, the effect id and the answer word, and
     /// the first status query on a session leaves exactly one INFO line
     /// saying the peer is checking call outcomes. The recorded body travels
@@ -2122,15 +2122,17 @@
         harness.cleanup();
 
         let records = crate::rdv_control::test_records_since(mark);
-        // One DEBUG line per answered effect: the two singles plus the two
-        // list items.
-        for (effect, answer) in [(&recorded, "recorded"), (&missing, "not_found")] {
+        // One line per answered effect: the two singles plus the two list items.
+        for (effect, answer, level) in [
+            (&recorded, "recorded", tracing::Level::DEBUG),
+            (&missing, "not_found", tracing::Level::INFO),
+        ] {
             let id = effect.to_string();
             let lines: Vec<_> = records
                 .iter()
                 .filter(|record| {
                     record.target == "runtime"
-                        && record.level == tracing::Level::DEBUG
+                        && record.level == level
                         && record.message.contains(&fp8)
                         && record.message.contains(&id)
                         && record.message.contains(answer)
@@ -2247,7 +2249,7 @@
             assert!(
                 records.iter().any(|record| {
                     record.target == "runtime"
-                        && record.level == tracing::Level::DEBUG
+                        && record.level == tracing::Level::INFO
                         && record.message.contains(&fp8)
                         && record.message.contains(&id)
                         && record.message.contains("not_found")

@@ -3071,7 +3071,7 @@ pub(super) fn effect_status_answer_for_session(
     peer_max_body: u64,
     v2: bool,
 ) -> (Vec<u8>, Vec<u8>) {
-    // The answer word is computed with the frame so the DEBUG line below can
+    // The answer word is computed with the frame so the log line below can
     // never name a different answer than the one sent.
     let (header, body, status) = match store.ledger_lookup_capped(peer_fp, effect, peer_max_body) {
         Ok(CappedLedgerAnswer::Recorded { kind, body }) => match terminal_kind_from_store(&kind) {
@@ -3305,7 +3305,7 @@ impl PeerSession {
     /// call, which confirms this side's ledger still holds it, not a call left
     /// unsettled. The count and the call numbers (the first
     /// [`LOGGED_NUMBERS`](Self::LOGGED_NUMBERS)) are the first query's alone.
-    /// Later queries on the same session leave only the per-effect DEBUG lines.
+    /// Later queries on the same session leave only the line of each answer.
     fn log_status_reconcile_once(&self, effects: &[EffectRef]) {
         if self
             .status_reconcile_logged
