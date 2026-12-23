@@ -1418,6 +1418,7 @@
             metadata_parse_count: AtomicU64::new(0),
         });
 
+        let mut call = None;
         let answers = async {
             for effect in &effects {
                 let frame = peer_wire.next_effect_frame(Duration::from_secs(30)).await;
@@ -1427,11 +1428,11 @@
                     frame.header
                 );
             }
-            let call = tokio::spawn(async move {
+            let waiting = call.insert(tokio::spawn(async move {
                 handler
                     .handle_request(CancellationToken::new(), call_body("mutate"))
                     .await
-            });
+            }));
             for (index, effect) in effects.iter().enumerate().rev() {
                 assert!(
                     peer_wire
@@ -1440,7 +1441,7 @@
                     "a change went out while {} rows were open",
                     index + 1
                 );
-                assert!(!call.is_finished(), "the change waits");
+                assert!(!waiting.is_finished(), "the change waits");
                 let header = effect_status_result_header(
                     &effect.incarnation,
                     effect.seq,
@@ -1463,9 +1464,8 @@
                 .await
                 .expect("each row settles with its own answer");
             }
-            call
         };
-        let (active, call) = tokio::join!(
+        let (active, ()) = tokio::join!(
             manager.activate_prepared_with_recovery(
                 prepared,
                 ActivationRecovery::SynchronousReconnect,
@@ -1481,7 +1481,7 @@
         assert!(effect.seq > effects[2].seq);
         peer_wire.send_terminal(&effect, b"recorded").await;
         assert_eq!(
-            call.await.unwrap(),
+            call.unwrap().await.unwrap(),
             subc_client_rs::HandlerOutcome::Response(b"recorded".to_vec())
         );
 
