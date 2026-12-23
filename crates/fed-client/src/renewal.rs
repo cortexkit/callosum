@@ -531,6 +531,11 @@ struct State {
 }
 
 /// A final reason a cloud credential or session can no longer be used.
+///
+/// None of them ends by itself. The library stops renewing until the store has
+/// another credential, or until the app starts again and asks once more. The
+/// control connection may still work until the present token expires, so tell
+/// the person only when it is down, too.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalReason {
@@ -544,13 +549,18 @@ pub enum TerminalReason {
     /// that is still open may have run. The library can't do this itself, since
     /// the store belongs to the app.
     DeviceRemoved,
-    /// The service reports that the bearer was revoked.
+    /// The service doesn't take this token any more, for example because it is an
+    /// old one from a backup. The person has to sign in again. It doesn't say that
+    /// the device was removed, so keep the saved computers.
     Revoked,
-    /// The service reports that the account is not active.
+    /// The account isn't active. Signing in again on this device doesn't help;
+    /// once the account is active, the next start of the app finds out.
     AccountNotActive,
     /// Erasure started. Sign out of this account without deleting local data.
     AccountDeleted,
-    /// The service refused the renewal proof's signature.
+    /// The service refused the renewal proof's signature, so this device doesn't
+    /// have the key that it joined the account with. The person has to sign in
+    /// again.
     SignatureInvalid,
     /// Another terminal service refusal, carrying its protocol code.
     OtherRefusal(String),

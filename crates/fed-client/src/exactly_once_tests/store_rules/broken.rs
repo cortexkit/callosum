@@ -31,6 +31,8 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Fault {
     IdentityChanges,
+    IdentityWithoutDashes,
+    EmptyLedgerEpoch,
     SequenceNotSaved,
     SequenceSharedByThreads,
     GenerationNotSaved,
@@ -273,7 +275,13 @@ impl BrokenStore {
 
 impl ClientStore for BrokenStore {
     fn local_identity(&self) -> Stored<StoreIdentity> {
-        self.inner.local_identity()
+        let mut identity = self.inner.local_identity()?;
+        match self.fault {
+            Fault::IdentityWithoutDashes => identity.incarnation.retain(|c| c != '-'),
+            Fault::EmptyLedgerEpoch => identity.ledger_epoch.clear(),
+            _ => {}
+        }
+        Ok(identity)
     }
 
     fn next_sequence(&self) -> Stored<u64> {

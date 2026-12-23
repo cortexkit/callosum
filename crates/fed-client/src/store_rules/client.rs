@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use fed_core::frame::{CallFrameKind, EffectRef};
+use fed_core::frame::{valid_uuid, CallFrameKind, EffectRef};
 
 use super::*;
 use crate::{SendLogRow, SendLogState, SettlementTransition, UnrecordedSettlement};
@@ -76,6 +76,21 @@ where
     rule.check(first == second, || {
         format!("it gave {first:?}, and after a reopen {second:?}.")
     });
+}
+
+/// [`ClientStore::local_identity`] has the form that every computer demands.
+pub fn the_identity_has_the_form_that_computers_accept<F>(files: &F)
+where
+    F: StoreFiles<Store: ClientStore>,
+{
+    let rule = Rule {
+        name: "the_identity_has_the_form_that_computers_accept",
+        text: "local_identity gives an incarnation that is a UUID in lowercase with its dashes, \
+               and a ledger epoch that isn't empty. A computer refuses the connection otherwise.",
+    };
+    let identity = rule.ok("local_identity", files.open().local_identity());
+    let accepted = valid_uuid(&identity.incarnation) && !identity.ledger_epoch.is_empty();
+    rule.check(accepted, || format!("it gave {identity:?}."));
 }
 
 /// [`ClientStore::next_sequence`] gives a higher number each time, also after a

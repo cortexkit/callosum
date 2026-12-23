@@ -92,6 +92,7 @@ pub fn credential_pin_digest(account: &str, pin: &AccountSigningKeyPin) -> Strin
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreIdentity {
     /// The origin incarnation in which this store allocates effect sequences.
+    /// A random UUID in lowercase with its dashes; computers refuse another form.
     pub incarnation: String,
     /// The local ledger epoch. This is never the destination's ledger epoch.
     pub ledger_epoch: String,

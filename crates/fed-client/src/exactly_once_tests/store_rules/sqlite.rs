@@ -125,7 +125,7 @@ impl SqliteStore {
             .execute(
                 "INSERT OR IGNORE INTO identity (only_row, incarnation, ledger_epoch)
                  VALUES (1, ?1, ?2)",
-                [random_id(), random_id()],
+                [random_uuid(), random_uuid()],
             )
             .map_err(failed)?;
         setup.commit().map_err(failed)?;
@@ -212,8 +212,14 @@ impl SqliteStore {
     }
 }
 
-fn random_id() -> String {
-    hex::encode(rand::random::<[u8; 16]>())
+fn random_uuid() -> String {
+    let mut bytes = rand::random::<[u8; 16]>();
+    // The bits that mark a random UUID (version 4) in the standard layout.
+    bytes[6] = bytes[6] & 0x0f | 0x40;
+    bytes[8] = bytes[8] & 0x3f | 0x80;
+    let hex = hex::encode(bytes);
+    let (head, groups) = (&hex[..8], [&hex[8..12], &hex[12..16], &hex[16..20]]);
+    format!("{head}-{}-{}", groups.join("-"), &hex[20..])
 }
 
 /// SQLite's integers are signed, so a number above `i64::MAX` is refused

@@ -152,6 +152,7 @@ macro_rules! store_tests {
     (ClientStore, $files:expr) => {
         $crate::store_tests! { @each $files;
             the_identity_stays_the_same_after_a_reopen,
+            the_identity_has_the_form_that_computers_accept,
             a_sequence_number_is_never_given_twice,
             threads_never_get_the_same_sequence_number,
             a_catalog_generation_is_never_given_twice,

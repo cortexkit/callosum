@@ -103,6 +103,7 @@ fn cases() -> Vec<Case> {
     }
     cases! {
         the_identity_stays_the_same_after_a_reopen: IdentityChanges;
+        the_identity_has_the_form_that_computers_accept: IdentityWithoutDashes, EmptyLedgerEpoch;
         a_sequence_number_is_never_given_twice: SequenceNotSaved;
         threads_never_get_the_same_sequence_number: SequenceSharedByThreads;
         a_catalog_generation_is_never_given_twice: GenerationNotSaved;

@@ -5,7 +5,10 @@ use std::{
     fmt,
     future::{poll_fn, Future},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     task::{Context, Poll},
 };
 
@@ -17,7 +20,7 @@ use fed_core::{
 use futures_util::Stream;
 use tokio::{
     runtime::Handle,
-    sync::{mpsc, Mutex as AsyncMutex},
+    sync::{mpsc, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore},
     task::JoinHandle,
     time::timeout,
 };
@@ -25,6 +28,15 @@ use tokio::{
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::{coordinator::QUEUE_TIMEOUT, work::Work};
+
+/// How many notices of one watch may wait for the app, and how many bytes the
+/// waiting notices of all watches of a session may have.
+///
+/// A phone gets everything at once that came in while its system had stopped the
+/// app, and the session's reader hands on many frames before the app's tasks get
+/// a turn. So there is room for much more than an app has open in normal use.
+const WAITING_NOTICES: usize = 1024;
+const WAITING_BYTES: usize = 8 * 1024 * 1024;
 
 /// A watch refusal, abnormal end, or local interruption.
 #[derive(Debug)]
@@ -50,9 +62,12 @@ pub enum WatchError {
         /// The peer's wire error code.
         code: String,
     },
-    /// The peer ended an open watch abnormally.
+    /// The peer ended an open watch abnormally, or this library did because the
+    /// app read too slowly.
     Ended {
         /// The peer's reason, including reasons not known to this client.
+        /// `lagged` means that notices are missing after the last one, on either
+        /// side: read the data once in full and open the watch again.
         reason: String,
         /// The terminal body, without interpretation.
         body: Vec<u8>,
@@ -94,6 +109,7 @@ pub struct WatchSession {
     cap: Option<u64>,
     negotiated: bool,
     state: Mutex<State>,
+    waiting_bytes: Arc<Semaphore>,
     closed: CancellationToken,
     retiring: CancellationToken,
     sending: AsyncMutex<()>,
@@ -108,8 +124,16 @@ struct State {
 
 struct Entry {
     opened: bool,
-    sender: mpsc::Sender<FedFrame>,
+    /// `None` after this side gave the watch up. The entry stays until the
+    /// peer's end, because the watch counts against the peer's limit that long.
+    sender: Option<mpsc::Sender<Waiting>>,
+    gave_up: Arc<AtomicBool>,
+    unsubscribed: bool,
+    runtime: Handle,
 }
+
+/// A frame that waits for the app. The permit holds its share of the bytes.
+type Waiting = (FedFrame, OwnedSemaphorePermit);
 
 impl WatchSession {
     /// Attach watch state to an existing transport, using its single writer.
@@ -127,6 +151,7 @@ impl WatchSession {
             cap: negotiated.peer_max_subscriptions.filter(|cap| *cap > 0),
             negotiated: negotiated.peer_supports_subscriptions(),
             state: Mutex::default(),
+            waiting_bytes: Arc::new(Semaphore::new(WAITING_BYTES)),
             closed: CancellationToken::new(),
             retiring: CancellationToken::new(),
             sending: AsyncMutex::default(),
@@ -178,7 +203,8 @@ impl WatchSession {
     ) -> Result<Watch, WatchError> {
         // Allocation and queue order must agree; the peer requires increasing IDs.
         let _sending = self.sending.lock().await;
-        let (sender, frames) = mpsc::channel(32);
+        let (sender, frames) = mpsc::channel(WAITING_NOTICES);
+        let gave_up = Arc::new(AtomicBool::new(false));
         let id = {
             let mut state = self
                 .state
@@ -205,19 +231,21 @@ impl WatchSession {
                 id,
                 Entry {
                     opened: false,
-                    sender,
+                    sender: Some(sender),
+                    gave_up: Arc::clone(&gave_up),
+                    unsubscribed: false,
+                    runtime: Handle::current(),
                 },
             );
             id
         };
         let mut watch = Watch {
             session: Arc::clone(self),
-            runtime: Handle::current(),
             id,
             frames,
+            gave_up,
             closed: Box::pin(self.closed.clone().cancelled_owned()),
             finished: false,
-            cancelled: false,
             sent: false,
             opening: Opening::Waiting,
             early: None,
@@ -243,8 +271,11 @@ impl WatchSession {
 
     /// Route `Open`, `SubscriptionRefused`, `Notice`, or `End` from this session.
     /// Returns `false` for a non-watch frame, unknown ID or invalid transition.
-    /// A lagging local consumer fences the transport instead of dropping notices.
-    pub fn deliver(&self, frame: FedFrame) -> bool {
+    ///
+    /// Never waits, because one slow watch must not hold up the session's other
+    /// frames. If the app leaves too much unread, only that watch ends, with
+    /// [`WatchError::Ended`] and the reason `lagged` after the notices that wait.
+    pub fn deliver(self: &Arc<Self>, frame: FedFrame) -> bool {
         let (id, terminal, opened) = match &frame.header {
             FedHeader::Open { id } => (*id, false, false),
             FedHeader::SubscriptionRefused { id, .. } => (*id, true, false),
@@ -265,17 +296,57 @@ impl WatchSession {
             return false;
         }
         entry.opened = true;
-        if matches!(
-            entry.sender.try_send(frame),
-            Err(mpsc::error::TrySendError::Full(_))
-        ) {
-            self.closed.cancel();
-            state.entries.clear();
-            self.handle.fence();
-        } else if terminal {
+        if let Some(sender) = &entry.sender {
+            if !self.queue(sender, frame) {
+                // The flag must be set before the queue closes, because the app
+                // looks at it when it finds the queue empty and closed.
+                entry.gave_up.store(true, Ordering::Release);
+                entry.sender = None;
+                if !terminal {
+                    self.send_unsubscribe(id, entry);
+                }
+            }
+        }
+        if terminal {
             state.entries.remove(&id);
         }
         true
+    }
+
+    /// Whether the frame found room. A watch that the app has dropped needs none.
+    fn queue(&self, sender: &mpsc::Sender<Waiting>, frame: FedFrame) -> bool {
+        let Some(room) = u32::try_from(frame.body.len()).ok().and_then(|bytes| {
+            Arc::clone(&self.waiting_bytes)
+                .try_acquire_many_owned(bytes)
+                .ok()
+        }) else {
+            return false;
+        };
+        !matches!(
+            sender.try_send((frame, room)),
+            Err(mpsc::error::TrySendError::Full(_))
+        )
+    }
+
+    /// Ask the peer once to end this watch, in the background.
+    fn send_unsubscribe(self: &Arc<Self>, id: u64, entry: &mut Entry) -> Option<JoinHandle<()>> {
+        if std::mem::replace(&mut entry.unsubscribed, true) {
+            return None;
+        }
+        let session = Arc::clone(self);
+        let _runtime = entry.runtime.enter();
+        self.work
+            .spawn(async move {
+                let frame = subscription_frame("unsubscribe", id, None, Vec::new());
+                if !matches!(
+                    timeout(QUEUE_TIMEOUT, session.handle.send(frame)).await,
+                    Ok(Ok(()))
+                ) {
+                    session.handle.fence();
+                    session.close();
+                }
+            })
+            .ok()
     }
 
     /// Report that no further frames can arrive on this transport. Streams
@@ -300,12 +371,11 @@ impl WatchSession {
 /// new one.
 pub struct Watch {
     session: Arc<WatchSession>,
-    runtime: Handle,
     id: u64,
-    frames: mpsc::Receiver<FedFrame>,
+    frames: mpsc::Receiver<Waiting>,
+    gave_up: Arc<AtomicBool>,
     closed: Pin<Box<WaitForCancellationFutureOwned>>,
     finished: bool,
-    cancelled: bool,
     sent: bool,
     opening: Opening,
     /// A notice that [`Watch::opened`] took from the queue, for the stream.
@@ -379,34 +449,12 @@ impl Watch {
     }
 
     fn request_unsubscribe(&mut self) -> Option<JoinHandle<()>> {
-        if !self.sent || self.finished || self.cancelled {
+        if !self.sent || self.finished {
             return None;
         }
-        self.cancelled = true;
-        let session = Arc::clone(&self.session);
-        let id = self.id;
-        let _runtime = self.runtime.enter();
-        session
-            .work
-            .clone()
-            .spawn(async move {
-                let active = session
-                    .state
-                    .lock()
-                    .is_ok_and(|state| state.entries.contains_key(&id));
-                if !active {
-                    return;
-                }
-                let frame = subscription_frame("unsubscribe", id, None, Vec::new());
-                if !matches!(
-                    timeout(QUEUE_TIMEOUT, session.handle.send(frame)).await,
-                    Ok(Ok(()))
-                ) {
-                    session.handle.fence();
-                    session.close();
-                }
-            })
-            .ok()
+        let mut state = self.session.state.lock().ok()?;
+        let entry = state.entries.get_mut(&self.id)?;
+        self.session.send_unsubscribe(self.id, entry)
     }
 }
 
@@ -418,7 +466,7 @@ impl Watch {
         // reporting transport loss. Only an empty, still-open queue needs
         // the independent wakeup.
         let frame = match self.frames.poll_recv(cx) {
-            Poll::Ready(frame) => frame,
+            Poll::Ready(waiting) => waiting.map(|(frame, _room)| frame),
             Poll::Pending => {
                 std::task::ready!(self.closed.as_mut().poll(cx));
                 None
@@ -452,6 +500,10 @@ impl Watch {
                 "unsubscribed" => Ok(WatchEnd::Unsubscribed),
                 _ => Err(WatchError::Ended { reason, body }),
             },
+            None if self.gave_up.load(Ordering::Acquire) => Err(WatchError::Ended {
+                reason: "lagged".into(),
+                body: Vec::new(),
+            }),
             None => {
                 if was_waiting {
                     self.opening = Opening::SessionClosed;
@@ -550,7 +602,7 @@ mod tests {
             features: [FEATURE_MGMT_V1, FEATURE_SUBSCRIBE_V1]
                 .map(str::to_owned)
                 .to_vec(),
-            max_subscriptions: 1,
+            max_subscriptions: 2,
             max_body_bytes: fed_core::profile::DEFAULT_MAX_BODY_BYTES,
             max_in_flight: fed_core::profile::DEFAULT_MAX_IN_FLIGHT,
             keepalive_interval_ms: fed_core::profile::DEFAULT_KEEPALIVE_MS,
@@ -616,7 +668,7 @@ mod tests {
         // `deliver` refuses this order, so the queue is filled directly.
         let sender = session.state.lock().unwrap().entries[&1].sender.clone();
         for header in [FedHeader::Notice { id: 1 }, FedHeader::Open { id: 1 }] {
-            sender.try_send(frame(header, b"early")).unwrap();
+            assert!(session.queue(sender.as_ref().unwrap(), frame(header, b"early")));
         }
         watch.opened().now_or_never().unwrap().unwrap();
         assert_eq!(
@@ -694,6 +746,68 @@ mod tests {
                 item => panic!("unexpected item {item:?}"),
             }
             assert_eq!(watch.end(), end);
+        }
+    }
+
+    #[tokio::test]
+    async fn many_notices_at_once_all_reach_the_app() {
+        let (session, _transport) = watch_session().await;
+        let mut watch = open_watch(&session).await;
+        let id = watch.id;
+        assert!(session.deliver(frame(FedHeader::Open { id }, b"")));
+        for n in 0..500_u32 {
+            assert!(session.deliver(frame(FedHeader::Notice { id }, &n.to_be_bytes())));
+        }
+        for n in 0..500_u32 {
+            let body = watch.next().await.unwrap().unwrap();
+            assert_eq!(body, n.to_be_bytes());
+        }
+        assert!(watch.next().now_or_never().is_none(), "the watch goes on");
+    }
+
+    /// The watch that nobody reads ends; the session and its other watches stay.
+    #[tokio::test]
+    async fn only_the_watch_that_is_not_read_ends() {
+        for (body, fit) in [
+            (Vec::new(), WAITING_NOTICES - 1),
+            (vec![0; 256 * 1024], WAITING_BYTES / (256 * 1024)),
+        ] {
+            let (session, _transport) = watch_session().await;
+            let mut unread = open_watch(&session).await;
+            let mut other = open_watch(&session).await;
+            for id in [unread.id, other.id] {
+                assert!(session.deliver(frame(FedHeader::Open { id }, b"")));
+            }
+            for _ in 0..=fit {
+                assert!(session.deliver(frame(FedHeader::Notice { id: unread.id }, &body)));
+            }
+            // One that was on its way is dropped and breaks nothing.
+            assert!(session.deliver(frame(FedHeader::Notice { id: unread.id }, b"late")));
+
+            for _ in 0..fit {
+                assert_eq!(unread.next().await.unwrap().unwrap(), body);
+            }
+            assert!(matches!(
+                unread.next().await,
+                Some(Err(WatchError::Ended { reason, .. })) if reason == "lagged"
+            ));
+            assert!(unread.next().await.is_none());
+
+            assert!(!session.handle.is_closed());
+            assert!(session.deliver(frame(FedHeader::Notice { id: other.id }, b"here")));
+            assert_eq!(other.next().await.unwrap().unwrap(), b"here");
+
+            // The watch counts until the peer has ended it, and it is asked to.
+            let entries = || session.state.lock().unwrap().entries.len();
+            assert!(session.state.lock().unwrap().entries[&unread.id].unsubscribed);
+            assert_eq!(entries(), 2);
+            let reason = "unsubscribed".into();
+            let end = FedHeader::End {
+                id: unread.id,
+                reason,
+            };
+            assert!(session.deliver(frame(end, b"")));
+            assert_eq!(entries(), 1);
         }
     }
 
