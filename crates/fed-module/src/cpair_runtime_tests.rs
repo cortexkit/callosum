@@ -2534,7 +2534,7 @@ async fn an_early_account_computer_is_not_a_failed_trial() {
     assert!(!limits.allowed_for_test(source, false));
 }
 
-/// Audit: a device that was removed and joined the account again, was paired
+/// A device that was removed and joined the account again, was paired
 /// again and is then unpaired, must be offered for pairing like any other
 /// device of the account.
 #[tokio::test]
@@ -2556,7 +2556,7 @@ async fn audit_a_rejoined_computer_can_be_paired_again_after_an_unpair() {
     );
 }
 
-/// Audit: the same for a phone, through the QR ceremony's own account check.
+/// The same for a phone, through the QR ceremony's own account check.
 #[tokio::test]
 async fn audit_a_rejoined_phone_is_an_account_device_after_an_unpair() {
     let (computer, phone) = computer_with_phone().await;
@@ -2569,7 +2569,7 @@ async fn audit_a_rejoined_phone_is_an_account_device_after_an_unpair() {
     assert!(!computer.store.rdv_is_tombstoned(phone).unwrap());
 }
 
-/// Audit: a computer whose device key is new but whose machine id is the same
+/// A computer whose device key is new but whose machine id is the same
 /// (its old row is still here) pairs, or the person is told what to do.
 #[tokio::test]
 async fn audit_a_computer_with_a_new_key_and_its_old_machine_id_pairs() {
@@ -2599,7 +2599,7 @@ async fn audit_a_computer_with_a_new_key_and_its_old_machine_id_pairs() {
     pair_computers(&a2, &b).await;
 }
 
-/// Audit: unpairing a computer and pairing it again, with nothing else in
+/// Unpairing a computer and pairing it again, with nothing else in
 /// between, as the texts of `ck callosum pair --computer` tell a person to do.
 #[tokio::test]
 async fn audit_an_unpaired_computer_is_offered_again_at_once() {
@@ -2625,7 +2625,7 @@ async fn audit_an_unpaired_computer_is_offered_again_at_once() {
     );
 }
 
-/// Audit: a phone that is unpaired here can be added again through another
+/// A phone that is unpaired here can be added again through another
 /// computer without waiting for the next connection to the account service.
 #[tokio::test]
 async fn audit_an_unpaired_phone_can_be_added_again_through_another_computer() {

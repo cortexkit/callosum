@@ -410,3 +410,22 @@ fn unpair_argument_parsing_accepts_yes_in_either_position_and_refuses_extras() {
         assert!(parse_args(&bad).is_err(), "{bad:?}");
     }
 }
+
+/// The devices that a computer added stay paired when it is unpaired.
+/// The question must say so, because the inventory that the command has already
+/// read lists them.
+#[tokio::test]
+async fn audit_unpairing_a_computer_names_the_devices_that_it_added() {
+    let ops = FakeOps::new(serde_json::json!([
+        {"fingerprint": MAC_FP, "name": "Lost laptop", "device_class": "computer", "trust": "verified",
+         "remote_pairing": {"confirm_classes": ["phone", "app"], "confirmed_devices": [APP_FP]}},
+        {"fingerprint": APP_FP, "name": "Alfonso on the lost laptop", "device_class": "app", "trust": "verified"},
+    ]));
+    let (result, output, notices) =
+        run_case(&ops, "Lost laptop", false, false, true, "yes\n").await;
+    result.unwrap();
+    assert!(
+        format!("{notices}{output}").contains("Alfonso on the lost laptop"),
+        "the person reads only: {notices}{output}"
+    );
+}

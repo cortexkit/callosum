@@ -1106,3 +1106,29 @@ fn after_a_restart_the_first_app_starts_with_the_vault_hold() {
     );
     assert!(rig.held_after_adding(rig.laptop, rig.apps[0]));
 }
+
+/// What the first app may do after the computer that added it, and on
+/// which it runs, was unpaired. This test shows the behavior; it passes.
+#[test]
+fn audit_shows_that_an_app_keeps_everything_when_its_computer_is_unpaired() {
+    let rig = FirstAppRig::new();
+    rig.pair(rig.laptop, "prompt", true);
+    assert!(!rig.held_after_adding(rig.laptop, rig.apps[0]));
+    rdv_cli_unpair_device(&rig.path, rig.laptop).unwrap();
+    assert!(rig.store.roster_entry(rig.laptop).unwrap().is_none());
+    let app = rig.store.roster_entry(rig.apps[0]).unwrap().unwrap();
+    assert!(app.effective_verified());
+    assert!(rig
+        .store
+        .remote_pair_vault_hold(rig.apps[0])
+        .unwrap()
+        .is_none());
+    // The list of devices that a computer added is shown only with that
+    // computer, so nothing leads from the unpaired laptop to its app any more.
+    assert!(rig
+        .store
+        .devices_metadata_many(&[rig.apps[0], rig.phone, rig.other])
+        .unwrap()
+        .iter()
+        .all(|device| device.confirmed_devices.is_empty()));
+}

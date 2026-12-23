@@ -1332,6 +1332,35 @@ mod tests {
         assert!(summary.starts_with("Pair \"nnnnnnnn"), "{summary}");
     }
 
+    /// A phone paired by QR code may use this computer's sign-ins and
+    /// keys and confirm things here, without any further question. The one
+    /// question must say so, like the question that pairs two computers.
+    #[tokio::test]
+    async fn audit_the_qr_question_names_sign_ins_and_confirming() {
+        let f = Fixture::new();
+        let service = setup(&f);
+        let id = pending(&f);
+        let shown = std::sync::Mutex::new(None);
+        let outcome = service
+            .confirm_with(
+                Some(&Principal::Direct),
+                &json!({"params":{"window_id":id,"words":WORDS}}),
+                |summary| {
+                    *shown.lock().unwrap() = Some(summary);
+                    std::future::ready(Ok(()))
+                },
+            )
+            .await;
+        assert_eq!(reply(outcome), json!({"result":"granted"}));
+        assert!(
+            f.store.remote_pair_vault_hold(f.phone).unwrap().is_none(),
+            "nothing holds the vault operations back"
+        );
+        let summary = shown.into_inner().unwrap().unwrap();
+        assert!(summary.contains("sign-ins and keys"), "{summary}");
+        assert!(summary.contains("confirm"), "{summary}");
+    }
+
     /// Start a watch on `id`; its notices arrive on the returned channel.
     fn start_watch(
         service: &Arc<PairingQr>,
