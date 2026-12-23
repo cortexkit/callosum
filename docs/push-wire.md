@@ -2341,7 +2341,7 @@ why. It is a closed list:
 | `detail.reason` | Meaning |
 |---|---|
 | `declined` | The person declined, now or (with the backoff code) a moment ago. |
-| `setup_required` | The daemon can't ask yet: `ck setup operator-prompt` hasn't been run for this user on Linux. Once it has, only a person at the computer's own screen can answer, never one over SSH. |
+| `setup_required` | The CortexKit service can't ask yet: on Linux, `ck setup operator-prompt` hasn't been run for this user, or only by an older version whose rule allows an answer only at the computer's own screen. After it, the question comes up in a window at that screen, and over SSH in the terminal of the command that caused it. |
 | `timed_out` | The question was shown, but nobody answered it in time. |
 | `busy` | Another question is open or waiting on this computer. |
 | `unavailable` | The question couldn't be asked. The cause isn't known, or it is none of the others. |

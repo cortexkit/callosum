@@ -537,7 +537,7 @@ mod tests {
         assert_eq!(
             output,
             "Type the four words shown on the device (blank to decline): \
-             This computer can't ask whether it's you. On a computer with a screen, run ck setup operator-prompt, then try again. \
+             This computer can't ask whether it's you yet. Run ck setup operator-prompt, then try again. \
              The code stays valid for two minutes after the scan, so you don't have to scan it again.\n\
              To try again, type the four words again (blank to decline): \
              You declined a moment ago, so this computer didn't ask again. Try again in 12 seconds. \

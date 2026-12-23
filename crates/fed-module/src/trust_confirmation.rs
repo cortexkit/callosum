@@ -43,11 +43,9 @@ fn reason_and_sentence(refusal: &OperatorConfirmError) -> (&'static str, String)
                 format!("You declined a moment ago, so this computer didn't ask again. Try again {wait}."),
             );
         }
-        // The setup only lets a person at the computer's own screen answer,
-        // so the sentence must not promise that it helps over SSH.
         E::PresenceSetupRequired => (
             "setup_required",
-            "This computer can't ask whether it's you. On a computer with a screen, run ck setup operator-prompt, then try again.",
+            "This computer can't ask whether it's you yet. Run ck setup operator-prompt, then try again.",
         ),
         E::PresenceTimedOut => (
             "timed_out",
@@ -269,7 +267,7 @@ pub(crate) mod test_support {
         assert_eq!(*detail, json!({"reason": "setup_required"}));
         assert_eq!(
             *message,
-            format!("This computer can't ask whether it's you. On a computer with a screen, run ck setup operator-prompt, then try again. {after}")
+            format!("This computer can't ask whether it's you yet. Run ck setup operator-prompt, then try again. {after}")
         );
     }
 }
@@ -338,7 +336,7 @@ mod tests {
                 ),
                 E::PresenceSetupRequired => (
                     "setup_required",
-                    "This computer can't ask whether it's you. On a computer with a screen, run ck setup operator-prompt, then try again.",
+                    "This computer can't ask whether it's you yet. Run ck setup operator-prompt, then try again.",
                 ),
                 E::PresenceTimedOut => (
                     "timed_out",
