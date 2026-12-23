@@ -196,30 +196,29 @@ where
         .collect::<Vec<_>>();
     if found_lan != lan_candidates.len() || found_public != public_candidates.len() {
         tracing::warn!(target: "rdv-control",
-            "truncated local candidate advertisement: found {found_lan} lan and {found_public} public candidates; sent {} lan and {} public",
-            lan_candidates.len(),
-            public_candidates.len()
+            found_lan_count = found_lan, found_public_count = found_public,
+            sent_lan_count = lan_candidates.len(), sent_public_count = public_candidates.len(),
+            "truncated local candidate advertisement to fit protocol limits"
         );
     }
     // Log what was sent separately from the signed registry echo. The service
     // may accept a different set, and this outgoing advertisement is not saved.
-    tracing::debug!(target: "rdv-control",
-        "publishing candidate advertisement: port {listen_port}, {} lan, {} public",
-        lan_candidates.len(),
-        public_candidates.len()
+    tracing::debug!(target: "rdv-control", listen_port,
+        lan_count = lan_candidates.len(), public_count = public_candidates.len(),
+        "publishing a candidate advertisement"
     );
     // Build address lists only when trace logging is enabled for this target.
     if tracing::enabled!(target: "rdv-control", tracing::Level::TRACE) {
-        tracing::trace!(target: "rdv-control",
-            "candidate advertisement addresses: lan {:?}, public {:?}",
-            lan_candidates
-                .iter()
-                .map(|candidate| candidate.addr.as_str())
-                .collect::<Vec<_>>(),
-            public_candidates
-                .iter()
-                .map(|candidate| candidate.addr.as_str())
-                .collect::<Vec<_>>()
+        let lan_addresses = lan_candidates
+            .iter()
+            .map(|candidate| candidate.addr.as_str())
+            .collect::<Vec<_>>();
+        let public_addresses = public_candidates
+            .iter()
+            .map(|candidate| candidate.addr.as_str())
+            .collect::<Vec<_>>();
+        tracing::trace!(target: "rdv-control", ?lan_addresses, ?public_addresses,
+            "candidate advertisement addresses"
         );
     }
     let update = ClientMessage::CandidateUpdate(CandidateUpdate {

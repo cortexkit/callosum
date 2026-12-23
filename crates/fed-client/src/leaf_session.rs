@@ -237,12 +237,10 @@ impl<S: ClientStore> ClientCoordinator<S> {
         if let Some(announced) = negotiated.peer_announcement.machine_id.as_deref() {
             match self.peer_machine_id(peer).await {
                 Ok(Some(bound)) if hex::encode(bound) != announced => {
-                    tracing::warn!(target: "fed_client", %fingerprint,
-                        "peer hello machine id differs from the pairing; keeping the bound id");
+                    tracing::warn!(target: "fed_client", peer_id = %fingerprint, "peer hello machine id differs from the pairing; keeping the bound id");
                 }
                 Err(error) => {
-                    tracing::warn!(target: "fed_client", %fingerprint, %error,
-                        "could not read the bound machine id to compare with the peer hello");
+                    tracing::warn!(target: "fed_client", peer_id = %fingerprint, %error, "could not read the bound machine id to compare with the peer hello");
                 }
                 Ok(_) => {}
             }
@@ -369,7 +367,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    tracing::error!(target: "fed_client", "leaf session watermark load failed: {error}")
+                    tracing::error!(target: "fed_client", %error, "leaf session watermark load failed")
                 }
             }
         }
@@ -385,6 +383,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         let routing = async move {
             let mut drain_deadline = None;
             loop {
+                let mut route_error = None;
                 tokio::select! {
                     biased;
                     () = work.stopping() => {
@@ -428,12 +427,15 @@ impl<S: ClientStore> ClientCoordinator<S> {
                                 }
                             event => {
                                 if let Err(error) = router.route(event, &mut events).await {
-                                    tracing::debug!(target: "fed_client", "leaf session retired: {error}");
-                                    return LeafExit::Closed;
+                                    route_error = Some(error);
                                 }
                             }
                         }
                     }
+                }
+                if let Some(error) = route_error {
+                    tracing::debug!(target: "fed_client", %error, "leaf session retired");
+                    return LeafExit::Closed;
                 }
             }
             let code = if initiator {
@@ -632,7 +634,7 @@ impl LeafRouter {
         what: String,
         events: &mut tokio::sync::mpsc::Receiver<SessionEvent>,
     ) {
-        tracing::warn!(target: "fed_client", %what, "leaf peer violated the session protocol");
+        tracing::warn!(target: "fed_client", detail = %what, "leaf peer violated the session protocol");
         let _ = timeout(QUEUE_TIMEOUT, async {
             if self.handle.protocol_violation(what).await.is_ok() {
                 while let Some(event) = events.recv().await {

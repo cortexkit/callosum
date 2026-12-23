@@ -276,10 +276,7 @@ impl SessionState {
             return;
         }
         if self.connect_retry_set.len() >= MAX_CONNECT_RETRY_PEERS {
-            tracing::warn!(target: "rdv-control",
-                "dropping connect_request retry for {} because the session queue reached its roster bound",
-                peer.fingerprint()
-            );
+            tracing::warn!(target: "rdv-control", peer_id = %peer.fingerprint(), "dropping a connect_request retry because the session queue reached its roster bound");
             return;
         }
         self.connect_retry_set.insert(peer);
@@ -345,10 +342,7 @@ impl SessionState {
             // state it depends on, so the session restarts for a fresh barrier
             // rather than acting on it.
             if !is_snapshot {
-                tracing::warn!(target: "rdv-control",
-                    "rendezvous server_seq {} arrived before the registry_snapshot barrier; closing control WS",
-                    server_seq
-                );
+                tracing::warn!(target: "rdv-control", server_seq = server_seq, "rendezvous server_seq arrived before the registry_snapshot barrier; closing the control connection");
                 return CursorAction::Close;
             }
             self.server_cursor.expected_next = Some(server_seq.saturating_add(1));
@@ -363,11 +357,7 @@ impl SessionState {
         {
             self.server_cursor.duplicate_count =
                 self.server_cursor.duplicate_count.saturating_add(1);
-            tracing::debug!(target: "rdv-control",
-                "dropping exact duplicate rendezvous server_seq {} (duplicate count {})",
-                server_seq,
-                self.server_cursor.duplicate_count
-            );
+            tracing::debug!(target: "rdv-control", server_seq = server_seq, duplicate_count = self.server_cursor.duplicate_count, "dropping an exact duplicate rendezvous server_seq");
             return CursorAction::Drop;
         }
 
@@ -390,27 +380,16 @@ impl SessionState {
             self.server_cursor.duplicate_count =
                 self.server_cursor.duplicate_count.saturating_add(1);
             if self.server_cursor.seen.contains_key(&server_seq) {
-                tracing::error!(target: "rdv-control",
-                    "rendezvous server_seq {} carried different bytes on a repeated frame; closing control WS",
-                    server_seq
-                );
+                tracing::error!(target: "rdv-control", server_seq = server_seq, "rendezvous server_seq carried different bytes on a repeated frame; closing the control connection");
                 return CursorAction::Close;
             }
-            tracing::debug!(target: "rdv-control",
-                "dropping regressed rendezvous server_seq {} (duplicate count {})",
-                server_seq,
-                self.server_cursor.duplicate_count
-            );
+            tracing::debug!(target: "rdv-control", server_seq = server_seq, duplicate_count = self.server_cursor.duplicate_count, "dropping a regressed rendezvous server_seq");
             return CursorAction::Drop;
         }
 
         // Closing ends the session, so no frame past the gap is ever acted on;
         // the reconnect's barrier snapshot is the recovery.
-        tracing::warn!(target: "rdv-control",
-            "rendezvous server_seq gap: expected {}, received {}; closing control WS",
-            expected,
-            server_seq
-        );
+        tracing::warn!(target: "rdv-control", expected = expected, server_seq = server_seq, "rendezvous server_seq gap; closing the control connection");
         CursorAction::Close
     }
 

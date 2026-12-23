@@ -1507,8 +1507,7 @@ fn recovered_outcome(
 }
 
 fn unknown_mutation(effect: EffectRef, reason: String) -> OriginCallError {
-    tracing::warn!(target: "fed_client", incarnation = %effect.incarnation, seq = effect.seq, %reason,
-        "mutation outcome unknown");
+    tracing::warn!(target: "fed_client", incarnation = %effect.incarnation, seq = effect.seq, detail = %reason, "mutation outcome unknown");
     OriginCallError::OutcomeUnknown { effect, reason }
 }
 

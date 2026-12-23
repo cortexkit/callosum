@@ -108,10 +108,7 @@ pub fn ledgered_terminal_disposition(
     let error = match serde_json::from_slice::<WireError>(body) {
         Ok(error) => error,
         Err(error) => {
-            tracing::warn!(target: "recovery",
-                "peer returned an undecodable error terminal for ledgered effect {}:{}; settling ambiguous: {error}",
-                effect.incarnation, effect.seq
-            );
+            tracing::warn!(target: "recovery", incarnation = %effect.incarnation, seq = effect.seq, %error, "peer returned an undecodable error terminal for a ledgered effect; settling ambiguous");
             return Ambiguous;
         }
     };
@@ -134,10 +131,7 @@ pub fn ledgered_terminal_disposition(
         | "fed_target_unavailable" => NotSent,
         code if !code.starts_with("fed_") => Recorded,
         code => {
-            tracing::warn!(target: "recovery",
-                "peer terminal {code} cannot prove the outcome of ledgered effect {}:{}; settling ambiguous",
-                effect.incarnation, effect.seq
-            );
+            tracing::warn!(target: "recovery", code = code, incarnation = %effect.incarnation, seq = effect.seq, "a peer terminal code cannot prove the outcome of a ledgered effect; settling ambiguous");
             Ambiguous
         }
     }

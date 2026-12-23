@@ -239,7 +239,7 @@ where
         Ok(negotiated) => negotiated,
         Err(error) => {
             if let Err(write_error) = send_hello_refusal_bye(stream, noise, &error).await {
-                tracing::debug!(target: "fed_client", "could not send hello refusal: {write_error}");
+                tracing::debug!(target: "fed_client", error = %write_error, "could not send hello refusal");
             }
             return Err(AdmittedHelloError::Hello(error));
         }

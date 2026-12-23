@@ -160,7 +160,7 @@ async fn assert_local_terminal(h: &Harness, mark: usize, reason: &str) {
     let errors: Vec<_> = logs
         .iter()
         .filter(|(level, line)| {
-            *level == tracing::Level::ERROR && line.contains(&format!("reason={reason};"))
+            *level == tracing::Level::ERROR && line.contains(&format!("reason={reason} "))
         })
         .collect();
     assert_eq!(

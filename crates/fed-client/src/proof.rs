@@ -133,8 +133,7 @@ impl ProofSettlement {
                 hook.pairing_proof_settled(computer, outcome).await;
             });
             if told.await.is_err() {
-                tracing::warn!(target: "fed_client", computer = %computer.fingerprint(),
-                    "the app failed while it handled the result of its proof");
+                tracing::warn!(target: "fed_client", peer_id = %computer.fingerprint(), "the app failed while it handled the result of its proof");
             }
         }
     }
@@ -173,8 +172,7 @@ pub(crate) async fn make_pairing_proof(
             Ok(Some(proof)) => proof,
             Ok(None) => return,
             Err(error) => {
-                tracing::warn!(target: "fed_client", computer = %fingerprint, %error,
-                    "the app couldn't make its pairing proof; pairing without it");
+                tracing::warn!(target: "fed_client", peer_id = %fingerprint, %error, "the app couldn't make its pairing proof; pairing without it");
                 return;
             }
         };
@@ -183,8 +181,7 @@ pub(crate) async fn make_pairing_proof(
             // If nobody waits any more, the returned settlement is dropped here.
             Ok(frame) => drop(answer.send((frame, settlement))),
             Err(error) => {
-                tracing::warn!(target: "fed_client", computer = %fingerprint, %error,
-                    "the app's pairing proof can't be sent; pairing without it");
+                tracing::warn!(target: "fed_client", peer_id = %fingerprint, %error, "the app's pairing proof can't be sent; pairing without it");
                 settlement.settle(PairingProofOutcome::NotUsed).await;
             }
         }
@@ -192,8 +189,7 @@ pub(crate) async fn make_pairing_proof(
     match timeout_at(limit, answered).await {
         Ok(proof) => proof.ok(),
         Err(_) => {
-            tracing::warn!(target: "fed_client", computer = %fingerprint,
-                "the app's pairing proof took too long; pairing without it");
+            tracing::warn!(target: "fed_client", peer_id = %fingerprint, "the app's pairing proof took too long; pairing without it");
             None
         }
     }
@@ -221,7 +217,6 @@ pub(crate) async fn make_session_proof(
         Ok(Err(_)) => "the app failed".to_owned(),
         Err(_) => "it took too long".to_owned(),
     };
-    tracing::warn!(target: "fed_client", computer = %computer.fingerprint(), %reason,
-        "no proof of the genuine app for this session");
+    tracing::warn!(target: "fed_client", peer_id = %computer.fingerprint(), detail = %reason, "no proof of the genuine app for this session");
     None
 }

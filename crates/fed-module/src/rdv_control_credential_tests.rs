@@ -637,7 +637,7 @@ async fn unenrolled_control_logs_once_at_info_and_renewal_stays_quiet() {
     assert_eq!(account_records[0].level, tracing::Level::INFO);
     assert!(account_records[0]
         .message
-        .contains("Not joined to a CortexKit account yet"));
+        .contains("not joined to an account yet"));
     let device = shared.keypair.public().fingerprint();
     assert!(!records
         .iter()

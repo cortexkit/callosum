@@ -169,11 +169,11 @@ fn undeliverable_owned_row_is_logged_with_its_effect_and_reason() {
     });
     let text = logs.text();
     assert_eq!(
-        text.matches("cannot deliver origin-incarnation:7").count(),
+        text.matches("incarnation=origin-incarnation seq=7").count(),
         2,
         "each undeliverable row must be logged once, by effect: {text}"
     );
-    assert!(text.contains("outcome kind Some(\"unknown\")"), "{text}");
+    assert!(text.contains("detail=unknown"), "{text}");
     assert!(text.contains("has no outcome body"), "{text}");
 }
 

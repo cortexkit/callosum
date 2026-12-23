@@ -9190,7 +9190,9 @@ async fn enumeration_over_the_cap_sends_only_imported_candidate_limits() {
     assert_eq!(update.lan_candidates.len(), MAX_LAN_CANDIDATES);
     assert!(update.public_candidates.len() <= MAX_PUBLIC_CANDIDATES);
     assert!(test_log_since(log_mark).iter().any(|line| {
-        line.contains("found 17 lan and 0 public candidates; sent 16 lan and 0 public")
+        line.contains(
+            "found_lan_count=17 found_public_count=0 sent_lan_count=16 sent_public_count=0",
+        )
     }));
 }
 
@@ -9269,7 +9271,7 @@ async fn truncation_prefers_non_deprecated_and_default_route_public_addresses() 
     assert!(
         logs.iter().any(|line| {
             line.contains(&format!(
-                "found 1 lan and 20 public candidates; sent 1 lan and {} public",
+                "found_lan_count=1 found_public_count=20 sent_lan_count=1 sent_public_count={}",
                 MAX_PUBLIC_CANDIDATES
             ))
         }),

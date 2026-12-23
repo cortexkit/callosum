@@ -882,7 +882,7 @@ impl<S: ClientStore> OriginMutation<S> {
                     None
                 } else {
                     crate::read_epoch_watermark(store.as_ref(), &peer.fingerprint, &peer.ledger_epoch)
-                        .inspect_err(|error| tracing::warn!(target: "fed_client", "cannot read settled watermark: {error}"))
+                        .inspect_err(|error| tracing::warn!(target: "fed_client", %error, "cannot read the settled watermark"))
                         .ok()
                         .flatten()
                 };

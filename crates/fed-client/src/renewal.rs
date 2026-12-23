@@ -1169,7 +1169,7 @@ impl Renewal {
                 } else {
                     "exchange.signing_provider"
                 };
-                tracing::error!(target: "rdv-renew", "rendezvous device credential renewal cannot run on this device: reason={site}; renewal stops until the credential changes; device={}", self.identity.public_key().fingerprint());
+                tracing::error!(target: "rdv-renew", reason = site, peer_id = %self.identity.public_key().fingerprint(), "rendezvous device credential renewal cannot run on this device; renewal stops until the credential changes");
                 CheckOutcome::Provider(error)
             }
             Err(Failure::Terminal(code)) => {
@@ -1183,7 +1183,7 @@ impl Renewal {
                     Some(&code),
                 ));
                 state.failed_attempts = state.failed_attempts.saturating_add(1);
-                tracing::error!(target: "rdv-renew", "rendezvous device credential renewal refused: {code}");
+                tracing::error!(target: "rdv-renew", code = code.as_str(), "rendezvous device credential renewal refused");
                 self.record_terminal(
                     TerminalReason::from_renewal_refusal(code),
                     CheckedCredential {
@@ -1196,7 +1196,7 @@ impl Renewal {
             Err(Failure::LocalTerminal(site)) => {
                 state.refusal = None;
                 state.failed_attempts = state.failed_attempts.saturating_add(1);
-                tracing::error!(target: "rdv-renew", "rendezvous device credential renewal cannot run on this device: reason={site}; renewal stops until the credential changes; device={}", self.identity.public_key().fingerprint());
+                tracing::error!(target: "rdv-renew", reason = site, peer_id = %self.identity.public_key().fingerprint(), "rendezvous device credential renewal cannot run on this device; renewal stops until the credential changes");
                 self.terminal
                     .send_replace(Some(TerminalReason::Local(site)));
                 CheckOutcome::Terminal
@@ -1224,9 +1224,9 @@ impl Renewal {
         self.warned.lock().unwrap().clear();
         let expiry = expiry.map(expiry_date).unwrap_or_default();
         if failed_attempts > 0 {
-            tracing::info!(target: "rdv-renew", "rendezvous device credential renewal recovered; failed_attempts={failed_attempts}; expiry {expiry}; device={}", self.identity.public_key().fingerprint());
+            tracing::info!(target: "rdv-renew", failure_count = failed_attempts, expiry = %expiry, peer_id = %self.identity.public_key().fingerprint(), "rendezvous device credential renewal recovered");
         } else {
-            tracing::info!(target: "rdv-renew", "rendezvous device credential renewed; expiry {expiry}");
+            tracing::info!(target: "rdv-renew", expiry = %expiry, "rendezvous device credential renewed");
         }
     }
 
@@ -1252,7 +1252,7 @@ impl Renewal {
         state.refusal = Some(reason);
         state.failed_attempts = state.failed_attempts.saturating_add(1);
         if self.warned.lock().unwrap().insert(reason) {
-            tracing::warn!(target: "rdv-renew", "rendezvous device credential renewal retry: reason={} http_status={:?} refusal_code={:?} transport={:?}; next attempt in {}s; device={}", reason.site, reason.http_status, reason.refusal_code, reason.transport, (deadline - now).as_secs(), self.identity.public_key().fingerprint());
+            tracing::warn!(target: "rdv-renew", reason = reason.site, http_status = ?reason.http_status, refusal_code = reason.refusal_code.unwrap_or("none"), transport = ?reason.transport, retry_after_ms = (deadline - now).as_millis(), peer_id = %self.identity.public_key().fingerprint(), "rendezvous device credential renewal will retry");
         }
         CheckOutcome::RetryAt(deadline)
     }

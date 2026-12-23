@@ -776,7 +776,7 @@ pub(crate) mod tests {
                 record.target == "rdv-renew"
                     && record
                         .message
-                        .contains(&format!("device={}", h.keypair.public().fingerprint()))
+                        .contains(&format!("peer_id={}", h.keypair.public().fingerprint()))
             })
             .map(|record| (record.level, record.message))
             .collect()
@@ -796,7 +796,7 @@ pub(crate) mod tests {
             });
         assert_eq!(record.0, tracing::Level::WARN);
         assert!(
-            record.1.contains("next attempt in "),
+            record.1.contains("retry_after_ms="),
             "retry diagnostic must name the delay"
         );
         assert!(
@@ -837,7 +837,7 @@ pub(crate) mod tests {
                 } else {
                     "challenge.transport"
                 },
-                "next attempt in 30s",
+                "retry_after_ms=30000",
             )
             .await;
         }
@@ -901,13 +901,13 @@ pub(crate) mod tests {
             )
             .await;
             let line = &retry_logs(&h, mark)[0].1;
-            assert!(line.contains(&format!("next attempt in {seconds}s")));
+            assert!(line.contains(&format!("retry_after_ms={}", seconds * 1000)));
             let safe_code = if code == "unknown_server_code" {
                 "unrecognized"
             } else {
                 code
             };
-            assert!(line.contains(&format!("refusal_code=Some(\"{safe_code}\")")));
+            assert!(line.contains(&format!("refusal_code={safe_code} ")));
         }
     }
 
@@ -1004,7 +1004,7 @@ pub(crate) mod tests {
         .await;
         assert!(retry_logs(&h, mark)[0]
             .1
-            .contains("refusal_code=Some(\"challenge_spent\")"));
+            .contains("refusal_code=challenge_spent "));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1099,7 +1099,7 @@ pub(crate) mod tests {
         let recovery = retry_logs(&h, mark)
             .into_iter()
             .filter(|(level, line)| {
-                *level == tracing::Level::INFO && line.contains("recovered; failed_attempts=3")
+                *level == tracing::Level::INFO && line.contains("recovered failure_count=3 ")
             })
             .collect::<Vec<_>>();
         assert_eq!(
@@ -1174,14 +1174,14 @@ pub(crate) mod tests {
         let h = Harness::new(-1);
         h.secrets
             .fail_read_for_test("unavailable credential source");
-        assert_retry_log(&h, mark, "credential.read", "next attempt in 30s").await;
+        assert_retry_log(&h, mark, "credential.read", "retry_after_ms=30000").await;
         h.secrets.replace_for_test(h.original.clone()).unwrap();
         h.success();
         assert_eq!(h.renewal.check(true).await, CheckOutcome::Usable);
         assert!(retry_logs(&h, mark)
             .iter()
             .any(|(level, line)| *level == tracing::Level::INFO
-                && line.contains("recovered; failed_attempts=1")));
+                && line.contains("recovered failure_count=1 ")));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1249,7 +1249,7 @@ pub(crate) mod tests {
                 );
             }
         }
-        assert!(logs[0].1.contains("refusal_code=Some(\"unrecognized\")"));
+        assert!(logs[0].1.contains("refusal_code=unrecognized "));
     }
 
     pub(crate) fn cloud_vectors() -> serde_json::Value {

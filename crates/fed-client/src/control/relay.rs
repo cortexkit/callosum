@@ -449,20 +449,14 @@ impl PendingRelayGrants {
             let grant_peer = PublicKey::from_hex(&ticket.grant.peer)
                 .map(|p| p.fingerprint())
                 .unwrap_or_else(|_| "<unparseable>".to_string());
-            tracing::info!(target: "rdv-control",
-                "relay_grant discarded as stale for peer {grant_peer} answering relay_open seq {of_seq}"
-            );
+            tracing::info!(target: "rdv-control", peer_id = %grant_peer, of_seq = %of_seq, "relay_grant discarded as stale");
             return GrantRoute::Discarded;
         };
         let Ok(grant_peer) = PublicKey::from_hex(&ticket.grant.peer) else {
             return GrantRoute::Discarded;
         };
         if grant_peer != *stored_peer {
-            tracing::info!(target: "rdv-control",
-                "relay_grant discarded for relay_open seq {of_seq}: grant peer {} does not match pending peer {}",
-                grant_peer.fingerprint(),
-                stored_peer.fingerprint()
-            );
+            tracing::info!(target: "rdv-control", peer_id = %grant_peer.fingerprint(), expected_peer = %stored_peer.fingerprint(), of_seq = %of_seq, "relay_grant discarded because its peer differs from the pending relay_open");
             return GrantRoute::Discarded;
         }
         let Some((peer, response, _)) = self.by_seq.remove(of_seq) else {
@@ -519,11 +513,7 @@ pub struct GrantWaiter {
 impl GrantWaiter {
     pub fn deliver(self) {
         let _ = self.response.send(Ok(self.ticket));
-        tracing::info!(target: "rdv-control",
-            "relay_grant routed to waiter for peer {} answering relay_open seq {}",
-            self.peer.fingerprint(),
-            self.seq
-        );
+        tracing::info!(target: "rdv-control", peer_id = %self.peer.fingerprint(), seq = %self.seq, "relay_grant routed to waiter");
     }
 }
 
