@@ -81,23 +81,21 @@ async fn run(
                 let Err(error) = store.append_audit_rows(&events) else {
                     return;
                 };
-                tracing::error!(target: "forwarder",
-                    "audit group append of {} rows failed, writing them one at a time: {error}",
-                    events.len()
-                );
+                tracing::error!(target: "forwarder", row_count = events.len(), %error,
+                    "could not write a group of audit rows; writing them one at a time");
                 for event in &events {
                     if let Err(error) = store.append_audit(event) {
                         tracing::error!(target: "forwarder",
-                            "audit append failed for {}:{}: {error}",
-                            event.incarnation,
-                            event.seq
-                        );
+                            effect_id = %format_args!("{}:{}", event.incarnation, event.seq),
+                            %error,
+                            "could not write an audit row");
                     }
                 }
             })
             .await;
             if let Err(error) = written {
-                tracing::error!(target: "forwarder", "audit append task failed: {error}");
+                tracing::error!(target: "forwarder", %error,
+                    "the task that writes audit rows failed");
             }
         }
         for frame in frames {

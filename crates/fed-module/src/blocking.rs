@@ -59,6 +59,19 @@ impl BlockingTaskFailed {
             }
         }
     }
+
+    fn log(&self) {
+        match &self.failure {
+            BlockingFailure::Panicked(message) => {
+                tracing::error!(target: "blocking", task = self.label, error = message,
+                    "a blocking task panicked");
+            }
+            BlockingFailure::Cancelled => {
+                tracing::error!(target: "blocking", task = self.label,
+                    "a blocking task was cancelled");
+            }
+        }
+    }
 }
 
 impl fmt::Display for BlockingTaskFailed {
@@ -135,7 +148,7 @@ where
             }))
             .map_err(|payload| {
                 let failed = BlockingTaskFailed::from_panic(label, payload);
-                tracing::error!(target: "blocking", "{failed}");
+                failed.log();
                 on_panic();
                 failed
             })
@@ -144,7 +157,7 @@ where
     Box::pin(async move {
         joined.await.map_err(|error| {
             let failed = BlockingTaskFailed::from_join(label, error);
-            tracing::error!(target: "blocking", "{failed}");
+            failed.log();
             failed
         })?
     })

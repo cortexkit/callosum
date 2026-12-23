@@ -2594,6 +2594,8 @@ mod catalog;
 pub(crate) mod declared_operations;
 pub(crate) mod federated;
 mod sharing;
+#[cfg(test)]
+pub(crate) use catalog::log_dropped_frames;
 pub use catalog::new_catalog_credit_pool;
 pub use catalog::new_catalog_parse_permits;
 pub use catalog::new_catalog_watch;

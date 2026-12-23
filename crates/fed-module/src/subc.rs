@@ -125,18 +125,19 @@ impl PeerDispatchTimings {
         // Production peer dispatchers have the key; disconnected test consumers
         // may not. Derive the fingerprint only when a slow operation is logged.
         let fingerprint = peer.map(|peer| peer.fingerprint());
-        let peer = fingerprint.as_deref().unwrap_or("unknown");
-        let peer = &peer[..peer.len().min(8)];
         let surface = match surface {
             CallSurfaceKind::Tool => "tool",
             CallSurfaceKind::Management => "management",
         };
-        let [scope, rebind, window, bind_route, rebind2, call, lookup, claim_placement, admission, permit, final_start, relay_route_lock, relay_audit, relay_reply, pre_forwarder, module_restart] =
+        let [scope_ms, rebind_ms, window_ms, bind_route_ms, rebind2_ms, call_ms, lookup_ms, claim_placement_ms, admission_ms, permit_ms, final_start_ms, relay_route_lock_ms, relay_audit_ms, relay_reply_ms, pre_forwarder_ms, module_restart_ms] =
             self.elapsed.map(|d| d.as_millis());
-        tracing::info!(target: "subc",
-            "slow peer {operation} module={module} op={op} surface={surface} peer={peer} total_ms={} pre_forwarder_ms={pre_forwarder} lookup_ms={lookup} claim_placement_ms={claim_placement} admission_ms={admission} permit_ms={permit} final_start_ms={final_start} module_restart_ms={module_restart} relay_route_lock_ms={relay_route_lock} relay_audit_ms={relay_audit} relay_reply_ms={relay_reply} scope_ms={scope} rebind_ms={rebind} window_ms={window} bind_route_ms={bind_route} rebind2_ms={rebind2} call_ms={call}",
-            total.as_millis()
-        );
+        tracing::info!(target: "subc", activity = operation, module_name = %module, operation = %op,
+            surface, peer_id = fingerprint.as_deref().unwrap_or("unknown"),
+            total_ms = total.as_millis(), pre_forwarder_ms, lookup_ms, claim_placement_ms,
+            admission_ms, permit_ms, final_start_ms, module_restart_ms, relay_route_lock_ms,
+            relay_audit_ms, relay_reply_ms, scope_ms, rebind_ms, window_ms, bind_route_ms,
+            rebind2_ms, call_ms,
+            "slow request from a peer");
     }
 }
 
@@ -595,7 +596,7 @@ fn parse_phone_operations(
                 Some("simulator") => Some(PhoneAudience::Simulator),
                 Some("app") => Some(PhoneAudience::App),
                 Some(audience) => {
-                    tracing::debug!(target: "subc", module = %entry.module_id, %audience,
+                    tracing::debug!(target: "subc", module_name = %entry.module_id, %audience,
                         "ignoring unknown phone operation audience");
                     None
                 }
@@ -863,7 +864,7 @@ impl CatalogClient {
                     .checked_duration_since(tokio::time::Instant::now())
                     .filter(|remaining| !remaining.is_zero())
                 else {
-                    tracing::debug!(target: "subc", module = %entry.module_id,
+                    tracing::debug!(target: "subc", module_name = %entry.module_id,
                         "declaration read budget exhausted; retrying next poll");
                     incomplete = true;
                     continue;
@@ -871,7 +872,7 @@ impl CatalogClient {
                 let filtered = match self.catalog_read(Some(&entry.module_id), remaining).await {
                     Ok((_, filtered, _)) => filtered,
                     Err(error) => {
-                        tracing::debug!(target: "subc", module = %entry.module_id, %error,
+                        tracing::debug!(target: "subc", module_name = %entry.module_id, %error,
                             "declaration read failed; retrying next poll");
                         incomplete = true;
                         continue;
@@ -885,7 +886,8 @@ impl CatalogClient {
                         && filtered.incarnation == entry.incarnation
                         && filtered.spawn == entry.spawn
                 }) else {
-                    tracing::debug!(target: "subc", module = %entry.module_id, "catalog changed during declaration read; retrying next poll");
+                    tracing::debug!(target: "subc", module_name = %entry.module_id,
+                        "catalog changed during declaration read; retrying next poll");
                     incomplete = true;
                     continue;
                 };
@@ -970,7 +972,8 @@ impl CatalogClient {
         self.phone_declarations_incomplete
             .store(incomplete, std::sync::atomic::Ordering::Release);
         for (module, warning) in warnings {
-            tracing::warn!(target: "subc", %module, "{warning}");
+            tracing::warn!(target: "subc", module_name = %module, detail = %warning,
+                "ignored part of a module's phone declaration");
         }
         let sharing = crate::sharing::Declarations::from_catalog(&modules);
         *self
@@ -1587,18 +1590,15 @@ fn merge_role_concurrency(
     } else {
         merged
     };
-    tracing::warn!(target: "subc",
-        "module {module_id} declares {surface} roles with different concurrency \
-         ({merged:?} and {role:?}); peers are shown the stricter {strictest:?}"
-    );
+    tracing::warn!(target: "subc", module_name = module_id, surface, declared = ?merged,
+        other = ?role, shown = ?strictest,
+        "a module declares roles of one surface with different concurrency; peers are shown the stricter one");
     strictest
 }
 
 fn warn_duplicate_role_entry(module_id: &str, kind: &str, name: &str) {
-    tracing::warn!(target: "subc",
-        "module {module_id} declares the {kind} {name} in more than one role; \
-         peers are shown the first declaration"
-    );
+    tracing::warn!(target: "subc", module_name = module_id, entry = kind, operation = name,
+        "a module declares a tool or operation in more than one role; peers are shown the first declaration");
 }
 
 fn map_execution_mode(m: ExecutionMode) -> WireExecutionMode {
@@ -1712,10 +1712,10 @@ fn local_module_from_catalog_entry(entry: CatalogEntry) -> Option<LocalModule> {
                 }
                 match &management_schema {
                     None => management_schema = Some(config_schema),
-                    Some(first) if *first != config_schema => tracing::warn!(target: "subc",
-                        "module {module_id} declares management roles with different config \
-                         schemas; peers are shown the first one"
-                    ),
+                    Some(first) if *first != config_schema => {
+                        tracing::warn!(target: "subc", module_name = %module_id,
+                        "a module declares management roles with different config schemas; peers are shown the first one")
+                    }
                     Some(_) => {}
                 }
                 for operation in role_operations {
@@ -2114,54 +2114,6 @@ impl DroppedFrameWatch {
             pushes_receiver_full: delta.pushes_receiver_full,
             control_pushes: delta.control_pushes,
         }
-    }
-}
-
-impl DroppedFrameReport {
-    /// The log lines for this report, each with its level. Frames a route
-    /// ending explains are routine and go to DEBUG; route frames nothing
-    /// explains, and any dropped push, are WARN.
-    pub fn log_lines(&self) -> Vec<(tracing::Level, String)> {
-        let mut lines = Vec::new();
-        if self.late_route_frames > 0 {
-            lines.push((
-                tracing::Level::DEBUG,
-                format!(
-                    "subc dropped {} frame(s) for routes it had already let go, while {} route \
-                     ending(s) by callosum or the daemon happened in this or the previous catalog \
-                     read period. Frames still in flight when a route closes, such as a module's \
-                     answer to the cancel of a subscription callosum ended, are dropped this way; \
-                     the calls and subscriptions on those routes had already ended.",
-                    self.late_route_frames, self.route_endings
-                ),
-            ));
-        }
-        if self.unexplained_route_frames > 0 {
-            lines.push((
-                tracing::Level::WARN,
-                format!(
-                    "subc dropped {} frame(s) for routes it no longer holds, and neither callosum \
-                     nor the daemon ended a route in this or the previous catalog read period, so \
-                     where they came from is not known. A request still waiting on such a route \
-                     ends with an error; no call returns a success with these frames missing.",
-                    self.unexplained_route_frames
-                ),
-            ));
-        }
-        if self.pushes_no_receiver > 0 || self.pushes_receiver_full > 0 || self.control_pushes > 0 {
-            lines.push((
-                tracing::Level::WARN,
-                format!(
-                    "subc dropped pushes since the last catalog read: {} module push(es) with \
-                     no receiver, {} module push(es) with a full receiver, {} daemon control \
-                     push(es) the control-push log did not take in time. Callosum relays no \
-                     module pushes, so a federated call whose module pushed returned without \
-                     those pushes.",
-                    self.pushes_no_receiver, self.pushes_receiver_full, self.control_pushes
-                ),
-            ));
-        }
-        lines
     }
 }
 
@@ -2646,7 +2598,8 @@ impl ConsumerDispatchShared {
                 // covers only unanswered route binds, so neither attributes a
                 // loss to callosum. A request cut on our route is reported at
                 // its call site; keep the daemon's full account here as context.
-                tracing::info!(target: "subc", "daemon control push: op={} body={}", push.op, push.body);
+                tracing::info!(target: "subc", operation = %push.op, detail = %push.body,
+                    "daemon control push");
             }
         });
     }
@@ -4452,16 +4405,10 @@ impl LocalDispatch for PeerDispatch {
             return;
         };
         match timeout(CANCEL_WRITE_WAIT, handle.cancel()).await {
-            Ok(outcome) => tracing::debug!(target: "subc",
-                "loopback CANCEL for {}:{}: {outcome:?}",
-                effect.incarnation,
-                effect.seq
-            ),
-            Err(_) => tracing::warn!(target: "subc",
-                "loopback CANCEL for {}:{} not sent: the consumer's writer stayed full",
-                effect.incarnation,
-                effect.seq
-            ),
+            Ok(outcome) => tracing::debug!(target: "subc", effect_id = %effect, detail = ?outcome,
+                "cancelled a call at its module"),
+            Err(_) => tracing::warn!(target: "subc", effect_id = %effect,
+                "could not cancel a call at its module: the consumer's writer stayed full"),
         }
     }
 }
@@ -5071,8 +5018,8 @@ mod consumed_route_tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].level, tracing::Level::INFO);
         assert!(lines[0].message.starts_with(&format!(
-            "slow peer watch open module={module} op=watch_op surface=management peer={} ",
-            &peer.fingerprint()[..8]
+            "slow request from a peer activity=\"watch open\" module_name={module} operation=watch_op surface=management peer_id={} ",
+            peer.fingerprint()
         )));
         let call_ms: u128 = lines[0]
             .message
@@ -6032,10 +5979,11 @@ pub(crate) mod tests {
     }
 
     fn levels(report: &DroppedFrameReport) -> Vec<tracing::Level> {
-        report
-            .log_lines()
+        let log = crate::rdv_control::test_log::CapturedLog::up_to(tracing::Level::DEBUG);
+        log.during(|| crate::runtime::log_dropped_frames(report));
+        log.records()
             .into_iter()
-            .map(|(level, _)| level)
+            .map(|record| record.level)
             .collect()
     }
 
@@ -6103,16 +6051,14 @@ pub(crate) mod tests {
         );
         assert_eq!(report.pushes_no_receiver, 1);
         assert_eq!(levels(&report), vec![tracing::Level::WARN]);
-        assert!(watch
-            .sample(
-                DroppedFrameCounts {
-                    pushes_no_receiver: 1,
-                    ..DroppedFrameCounts::default()
-                },
-                1
-            )
-            .log_lines()
-            .is_empty());
+        let quiet = watch.sample(
+            DroppedFrameCounts {
+                pushes_no_receiver: 1,
+                ..DroppedFrameCounts::default()
+            },
+            1,
+        );
+        assert!(levels(&quiet).is_empty());
     }
 
     /// Through the real SDK: a frame on a route channel the consumer never
@@ -6181,8 +6127,8 @@ pub(crate) mod tests {
         .await
         .expect("the route.closed notice is logged");
         assert_eq!(record.level, tracing::Level::INFO);
-        assert!(record.message.contains("\"drained\":false"));
-        assert!(record.message.contains("\"abandoned\":2"));
+        assert!(record.message.contains(r#"\"drained\":false"#));
+        assert!(record.message.contains(r#"\"abandoned\":2"#));
     }
 
     #[tokio::test]

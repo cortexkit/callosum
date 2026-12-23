@@ -10,21 +10,16 @@ use crate::store::{CappedLedgerAnswer, CappedLedgerBody};
 
 /// One DEBUG line per effect the serving side answers, so an unsettled call's
 /// reconciliation is visible without dumping the ledger. The line carries only
-/// the peer's short fingerprint, the effect id and the answer word: never the
+/// the peer's fingerprint, the effect id and the answer word: never the
 /// outcome body.
 pub(crate) fn log_effect_status_answer(
     peer_fp: &str,
     effect: &EffectRef,
     status: EffectStatusKind,
 ) {
-    // Fingerprints are 32 hex chars, but a short test fixture must not panic
-    // serving-side logging.
-    let fp8 = peer_fp.get(..8).unwrap_or(peer_fp);
-    tracing::debug!(target: "runtime",
-        "effect_status answer for {fp8} {}/{}: {}",
-        effect.incarnation,
-        effect.seq,
-        status.as_str());
+    tracing::debug!(target: "runtime", peer_id = peer_fp, effect_id = %effect,
+        state = status.as_str(),
+        "answered a peer's question about the outcome of a call");
 }
 
 /// Pack answers in request order without reading more than one frame's worth of

@@ -171,10 +171,9 @@ pub(crate) fn reexportable_for_peer(
 ) -> bool {
     let reexportable = reexportable(peer_verified, module);
     if peer_verified && !module.tools.is_empty() && module.concurrency.is_none() {
-        tracing::warn!(target: "reexport",
-            "skipping tool re-export for peer fingerprint {peer_fingerprint}, module {}: remote tool surface has no declared concurrency",
-            module.module_id
-        );
+        tracing::warn!(target: "reexport", peer_id = peer_fingerprint,
+            module_name = %module.module_id,
+            "not offering the tools of a peer's module because it declares no concurrency");
     }
     reexportable
 }
@@ -255,10 +254,8 @@ fn tool_provider_role(fp: &str, module: &RemoteModule) -> Option<ProviderRole> {
     // surface but no recognized concurrency. Keep the re-export closed if a
     // future parser relaxation admits one instead of inventing a contract.
     let Some(concurrency) = module.concurrency else {
-        tracing::warn!(target: "reexport",
-            "skipping tool re-export for peer fingerprint {fp}, module {}: remote tool surface has no declared concurrency",
-            module.module_id
-        );
+        tracing::warn!(target: "reexport", peer_id = fp, module_name = %module.module_id,
+            "not offering the tools of a peer's module because it declares no concurrency");
         return None;
     };
 

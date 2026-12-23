@@ -166,12 +166,27 @@ fn report_dropped_frames(shared: &Shared, watch: &mut crate::subc::DroppedFrameW
         shared.dispatch.dropped_frame_counts(),
         shared.dispatch.route_endings(),
     );
-    for (level, line) in report.log_lines() {
-        if level == tracing::Level::WARN {
-            tracing::warn!(target: "runtime", "{line}");
-        } else {
-            tracing::debug!(target: "runtime", "{line}");
-        }
+    log_dropped_frames(&report);
+}
+
+/// Frames a route ending explains are routine and go to DEBUG; route frames
+/// nothing explains, and any dropped push, are WARN.
+pub(crate) fn log_dropped_frames(report: &crate::subc::DroppedFrameReport) {
+    if report.late_route_frames > 0 {
+        tracing::debug!(target: "runtime", frame_count = report.late_route_frames,
+            route_ending_count = report.route_endings,
+            "subc dropped frames for routes it had already let go, while callosum or the daemon ended routes in this or the previous catalog read period. Frames still in flight when a route closes, such as a module's answer to the cancel of a subscription callosum ended, are dropped this way; the calls and subscriptions on those routes had already ended.");
+    }
+    if report.unexplained_route_frames > 0 {
+        tracing::warn!(target: "runtime", frame_count = report.unexplained_route_frames,
+            "subc dropped frames for routes it no longer holds, and neither callosum nor the daemon ended a route in this or the previous catalog read period, so where they came from is not known. A request still waiting on such a route ends with an error; no call returns a success with these frames missing.");
+    }
+    if report.pushes_no_receiver > 0 || report.pushes_receiver_full > 0 || report.control_pushes > 0
+    {
+        tracing::warn!(target: "runtime", no_receiver_count = report.pushes_no_receiver,
+            receiver_full_count = report.pushes_receiver_full,
+            control_push_count = report.control_pushes,
+            "subc dropped module pushes that had no receiver or a full one, or daemon control pushes that the control-push log did not take in time, since the last catalog read. Callosum relays no module pushes, so a federated call whose module pushed returned without those pushes.");
     }
 }
 
@@ -194,9 +209,9 @@ pub async fn seed_catalog_hub(shared: &Shared) -> Result<(), String> {
                 ));
             }
             Err(error) if attempt < CATALOG_SEED_ATTEMPTS => {
-                tracing::warn!(target: "runtime",
-                    "startup catalog.list attempt {attempt}/{CATALOG_SEED_ATTEMPTS} failed: {error}"
-                );
+                tracing::warn!(target: "runtime", attempt, attempt_count = CATALOG_SEED_ATTEMPTS,
+                    %error,
+                    "could not read the module catalog at startup; will retry");
                 sleep(CATALOG_SEED_RETRY_DELAY).await;
             }
             Err(error) => {
@@ -320,7 +335,7 @@ pub(super) async fn run_catalog_hub_loop(
                         // restart and every callosum shutdown, and polling
                         // covers the gap until it reopens.
                         if let Err(error) = ended {
-                            tracing::info!(target: "runtime", "catalog.watch ended; polling until recovery: {error}");
+                            log_watch_ended(&error);
                         }
                         subscription = None;
                         let was_live = watch_live;
@@ -344,7 +359,7 @@ pub(super) async fn run_catalog_hub_loop(
                 match result {
                     Ok(opened) => subscription = Some(opened),
                     Err(error) => {
-                        tracing::debug!(target: "runtime", "catalog.watch unavailable; polling until recovery: {error}");
+                        log_watch_unavailable(&error);
                         generation = None;
                         retry_at = tokio::time::Instant::now() + policy.delay(backoff);
                         backoff = (backoff * 2).min(policy.cap);
@@ -380,13 +395,13 @@ pub(super) async fn run_catalog_hub_loop(
                             list_backoff = policy.initial;
                         }
                         if let Err(error) = publication {
-                            tracing::error!(target: "runtime", "catalog publication task failed; stopping: {error}");
+                            log_publication_failed(&error);
                             shared.shutdown.cancel();
                             return;
                         }
                     }
                     Err(CatalogClientError::IncompatibleDaemon(message)) => {
-                        tracing::error!(target: "runtime", "catalog daemon wire-version incompatibility; refusing to retry: {message}");
+                        log_incompatible_daemon(&message);
                         shared.store.management_signals.set_automatic_shares(Vec::new());
                         shared.catalog_tx.send_replace(Some(Err(IncompatibleTerminal { message })));
                         if let Some(hook) = before_incompatible_cancel.take() {
@@ -397,7 +412,7 @@ pub(super) async fn run_catalog_hub_loop(
                         return;
                     }
                     Err(error) => {
-                        tracing::warn!(target: "runtime", "catalog.list failed: {error}");
+                        log_catalog_unread(&error);
                         // A live watch reports each generation once, so the
                         // change behind this read is not signalled again and the
                         // next scheduled read is the five-minute backstop. Retry
@@ -421,6 +436,29 @@ pub(super) async fn run_catalog_hub_loop(
     }
 }
 
+fn log_watch_ended(error: &impl std::fmt::Display) {
+    tracing::info!(target: "runtime", %error,
+        "the watch on the module catalog ended; polling until recovery");
+}
+
+fn log_watch_unavailable(error: &impl std::fmt::Display) {
+    tracing::debug!(target: "runtime", %error,
+        "the watch on the module catalog is unavailable; polling until recovery");
+}
+
+fn log_publication_failed(error: &impl std::fmt::Display) {
+    tracing::error!(target: "runtime", %error, "catalog publication task failed; stopping");
+}
+
+fn log_incompatible_daemon(message: &str) {
+    tracing::error!(target: "runtime", error = message,
+        "the daemon's catalog has an incompatible wire version; refusing to retry");
+}
+
+fn log_catalog_unread(error: &impl std::fmt::Display) {
+    tracing::warn!(target: "runtime", %error, "could not read the module catalog");
+}
+
 /// Spawn the single catalog poller and a supervisor that makes a poller panic
 /// process-fatal instead of silently freezing catalog updates for every peer.
 pub fn spawn_catalog_hub(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
@@ -429,14 +467,15 @@ pub fn spawn_catalog_hub(shared: Arc<Shared>) -> tokio::task::JoinHandle<()> {
         match hub.await {
             Ok(()) => {}
             Err(error) if error.is_panic() => {
-                tracing::error!(target: "runtime", "process-wide catalog hub panicked: {error}");
+                tracing::error!(target: "runtime", %error, "process-wide catalog hub panicked");
                 // Deployment is assumed to have an external daemon supervisor
                 // that restarts aborted modules; without one, a loud stop is still
                 // safer and more diagnosable than a silently frozen catalog.
                 std::process::abort();
             }
             Err(error) => {
-                tracing::error!(target: "runtime", "process-wide catalog hub stopped unexpectedly: {error}");
+                tracing::error!(target: "runtime", %error,
+                    "process-wide catalog hub stopped unexpectedly");
             }
         }
     })
