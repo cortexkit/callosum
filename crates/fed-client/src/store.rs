@@ -191,6 +191,12 @@ pub enum UnrecordedSettlement {
 ///   [`Self::settled_watermark`] needs. Epochs other than the newest can go
 ///   after 30 days.
 /// - Never an open change or a poisoned epoch.
+///
+/// A device's clock can jump, so measure the hour so that a jump can't shorten
+/// it. For example, keep everything settled since the store was opened until an
+/// hour has passed on [`std::time::Instant`]. A caller may still be waiting for
+/// that outcome. If the row is gone, the caller hears that the outcome is
+/// unknown, although the store knew it.
 pub trait ClientStore: Send + Sync + 'static {
     /// Read the persisted incarnation and local ledger epoch together. If the
     /// store is new, both values must be durable before they are returned.

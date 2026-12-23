@@ -1,7 +1,7 @@
 //! Fed-frame codec and binding header schemas (fed-wire §5, §6).
 //!
-//! Frames ride the decrypted logical byte stream one [`NoiseSession`]
-//! (crate::transport) produces per direction:
+//! Frames ride the decrypted logical byte stream that one
+//! [`NoiseSession`](crate::transport::NoiseSession) produces per direction:
 //!
 //! ```text
 //! u32 header_len (LE) || header JSON || u32 body_len (LE) || body bytes

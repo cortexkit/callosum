@@ -19,7 +19,9 @@ pub enum LinkCheck {
     /// There is no working connection. A new attempt has begun, or begins as
     /// soon as the one already under way fails.
     Dialing,
-    /// The link has ended for good and connects no more.
+    /// The link connects no more: it has ended for good, or your app closed it.
+    /// [`ReconnectingSession::status`](crate::ReconnectingSession::status) tells
+    /// which.
     Ended,
 }
 

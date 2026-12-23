@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::identity::PublicKey;
 
-use super::message::{Candidate, CandidateKind, CandidateProvenance, DecimalString, Tombstone};
+use super::message::{
+    Candidate, CandidateKind, CandidateProvenance, DecimalString, RegistryRow, Tombstone,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrivateSubnet {
@@ -84,76 +86,147 @@ pub fn classify_candidate(
     peer_verified: bool,
     own_private_subnets: &[PrivateSubnet],
 ) -> CandidateDisposition {
-    match candidate.kind {
-        CandidateKind::Relay => {
-            if candidate.addr.is_some() {
-                CandidateDisposition::Rejected(CandidateRejectReason::UnexpectedAddress)
-            } else {
-                CandidateDisposition::Accepted(AcceptedCandidate {
-                    kind: CandidateKind::Relay,
-                    provenance: candidate.provenance,
-                    addr: None,
-                })
-            }
+    match classify_address(
+        candidate.kind,
+        candidate.addr.as_deref(),
+        peer_verified,
+        own_private_subnets,
+    ) {
+        Ok(addr) => CandidateDisposition::Accepted(AcceptedCandidate {
+            kind: candidate.kind,
+            provenance: candidate.provenance,
+            addr,
+        }),
+        Err(reason) => CandidateDisposition::Rejected(reason),
+    }
+}
+
+/// The address to dial, or `None` for a relay, which has none.
+fn classify_address(
+    kind: CandidateKind,
+    addr: Option<&str>,
+    peer_verified: bool,
+    own_private_subnets: &[PrivateSubnet],
+) -> Result<Option<SocketAddr>, CandidateRejectReason> {
+    if kind == CandidateKind::Relay {
+        return match addr {
+            Some(_) => Err(CandidateRejectReason::UnexpectedAddress),
+            None => Ok(None),
+        };
+    }
+    if kind == CandidateKind::Lan && !peer_verified {
+        return Err(CandidateRejectReason::UnverifiedPeerLanBlocked);
+    }
+    let addr = addr.ok_or(CandidateRejectReason::MissingAddress)?;
+    let socket = SocketAddr::from_str(addr).map_err(|_| CandidateRejectReason::InvalidAddress)?;
+    if socket.port() == 0 {
+        return Err(CandidateRejectReason::InvalidAddress);
+    }
+    if kind == CandidateKind::Public {
+        if !is_global_unicast(socket.ip()) {
+            return Err(CandidateRejectReason::NotGlobalUnicast);
         }
-        CandidateKind::Lan => {
-            if !peer_verified {
-                return CandidateDisposition::Rejected(
-                    CandidateRejectReason::UnverifiedPeerLanBlocked,
-                );
-            }
-            let Some(addr) = candidate.addr.as_deref() else {
-                return CandidateDisposition::Rejected(CandidateRejectReason::MissingAddress);
-            };
-            let Ok(socket) = SocketAddr::from_str(addr) else {
-                return CandidateDisposition::Rejected(CandidateRejectReason::InvalidAddress);
-            };
-            if socket.port() == 0 {
-                return CandidateDisposition::Rejected(CandidateRejectReason::InvalidAddress);
-            }
-            if !is_private_lan_ip(socket.ip()) {
-                return CandidateDisposition::Rejected(CandidateRejectReason::NotPrivateLan);
-            }
-            let matching = own_private_subnets
-                .iter()
-                .filter(|subnet| subnet.contains(socket.ip()));
-            if matching.clone().next().is_none() {
-                return CandidateDisposition::Rejected(CandidateRejectReason::NotOwnPrivateSubnet);
-            }
-            // Reject endpoints reserved by any matching interface, so a wider
-            // overlapping prefix cannot make a network/broadcast address dialable.
-            if matching
-                .clone()
-                .any(|subnet| subnet.is_network_or_broadcast(socket.ip()))
-            {
-                return CandidateDisposition::Rejected(CandidateRejectReason::NetworkOrBroadcast);
-            }
-            CandidateDisposition::Accepted(AcceptedCandidate {
-                kind: CandidateKind::Lan,
-                provenance: candidate.provenance,
-                addr: Some(socket),
+        return Ok(Some(socket));
+    }
+    if !is_private_lan_ip(socket.ip()) {
+        return Err(CandidateRejectReason::NotPrivateLan);
+    }
+    let mut matching = own_private_subnets
+        .iter()
+        .filter(|subnet| subnet.contains(socket.ip()))
+        .peekable();
+    if matching.peek().is_none() {
+        return Err(CandidateRejectReason::NotOwnPrivateSubnet);
+    }
+    // Reject endpoints reserved by any matching interface, so a wider
+    // overlapping prefix cannot make a network/broadcast address dialable.
+    if matching.any(|subnet| subnet.is_network_or_broadcast(socket.ip())) {
+        return Err(CandidateRejectReason::NetworkOrBroadcast);
+    }
+    Ok(Some(socket))
+}
+
+/// The addresses at which a device may try a computer that it is paired with, in
+/// the order in which to try them, each once. For a device that only dials, such
+/// as a phone.
+///
+/// - `learned`: addresses that worked before, such as the one that answered when
+///   the two were paired. They come first.
+/// - `row`: the computer's row in the account's device list, if there is one yet.
+/// - `own_networks`: address and prefix of every network interface that this
+///   device has now, Tailscale included.
+///
+/// An address in a private network counts only if this device is in that network
+/// now, so a phone elsewhere doesn't try a stranger's computer. A Tailscale
+/// address counts only if this device has one, too. Relay candidates are left
+/// out, because a relay has no address.
+///
+/// Neither the age of a candidate nor the row's `online` matters. `online` speaks
+/// only of the computer's connection to the account service. And without internet
+/// an old address at home may be the only one that works, while a wrong one costs
+/// a moment, because the computer has to prove its key.
+pub fn direct_addresses(
+    learned: &[String],
+    row: Option<&RegistryRow>,
+    own_networks: &[PrivateSubnet],
+) -> Vec<String> {
+    let learned = learned.iter().filter_map(|address| {
+        let socket = SocketAddr::from_str(address).ok()?;
+        let kind = if is_global_unicast(socket.ip()) {
+            CandidateKind::Public
+        } else {
+            CandidateKind::Lan
+        };
+        dialable(kind, Some(address), own_networks)
+    });
+    let listed = |kind| {
+        row.into_iter()
+            .flat_map(|row| &row.candidates)
+            .filter(move |candidate| candidate.kind == kind)
+            .filter_map(|candidate| {
+                dialable(candidate.kind, candidate.addr.as_deref(), own_networks)
             })
-        }
-        CandidateKind::Public => {
-            let Some(addr) = candidate.addr.as_deref() else {
-                return CandidateDisposition::Rejected(CandidateRejectReason::MissingAddress);
-            };
-            let Ok(socket) = SocketAddr::from_str(addr) else {
-                return CandidateDisposition::Rejected(CandidateRejectReason::InvalidAddress);
-            };
-            if socket.port() == 0 {
-                return CandidateDisposition::Rejected(CandidateRejectReason::InvalidAddress);
-            }
-            if !is_global_unicast(socket.ip()) {
-                return CandidateDisposition::Rejected(CandidateRejectReason::NotGlobalUnicast);
-            }
-            CandidateDisposition::Accepted(AcceptedCandidate {
-                kind: CandidateKind::Public,
-                provenance: candidate.provenance,
-                addr: Some(socket),
-            })
+    };
+    let mut addresses = Vec::new();
+    for socket in learned
+        .chain(listed(CandidateKind::Lan))
+        .chain(listed(CandidateKind::Public))
+    {
+        let address = socket.to_string();
+        if !addresses.contains(&address) {
+            addresses.push(address);
         }
     }
+    addresses
+}
+
+fn dialable(
+    kind: CandidateKind,
+    address: Option<&str>,
+    own_networks: &[PrivateSubnet],
+) -> Option<SocketAddr> {
+    if kind == CandidateKind::Lan {
+        let socket = SocketAddr::from_str(address?).ok()?;
+        // A Tailscale interface has an address of its own but no network around
+        // it, so sharing a tailnet shows only in having such an address.
+        if is_tailnet_ip(socket.ip()) {
+            let in_tailnet = own_networks.iter().any(|own| is_tailnet_ula(own.network()));
+            return (in_tailnet && socket.port() != 0).then_some(socket);
+        }
+    }
+    classify_address(kind, address, true, own_networks).ok()?
+}
+
+/// An address that Tailscale gives to a device. Phone companies use the same
+/// IPv4 range behind their NAT, so an IPv4 address alone proves no tailnet.
+fn is_tailnet_ip(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(v4) if ipv4_in(v4, Ipv4Addr::new(100, 64, 0, 0), 10))
+        || is_tailnet_ula(ip)
+}
+
+fn is_tailnet_ula(ip: IpAddr) -> bool {
+    const TAILNET: Ipv6Addr = Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0);
+    matches!(ip, IpAddr::V6(v6) if ipv6_in(v6, TAILNET, 48))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -462,6 +535,88 @@ mod tests {
             observed_at_ms: DecimalString::from(1),
             expires_at_ms: DecimalString::from(2),
         }
+    }
+
+    fn computer(candidates: &[(CandidateKind, &str)]) -> RegistryRow {
+        RegistryRow {
+            x25519_pubkey_hex: "aa".repeat(32),
+            ed25519_pubkey_hex: "bb".repeat(32),
+            name: "Computer".into(),
+            platform: "linux".into(),
+            capabilities: Vec::new(),
+            candidates: candidates
+                .iter()
+                .map(|(kind, addr)| Candidate {
+                    kind: *kind,
+                    addr: (!addr.is_empty()).then(|| (*addr).to_owned()),
+                    ..public_candidate(String::new())
+                })
+                .collect(),
+            last_seen_ms: DecimalString::from(1),
+            online: false,
+            reenrolled_after_tombstone: false,
+            enrollment_id: String::new(),
+            supersession_generation: None,
+        }
+    }
+
+    fn networks(own: &[(&str, u8)]) -> Vec<PrivateSubnet> {
+        own.iter()
+            .map(|(address, prefix)| PrivateSubnet::new(address.parse().unwrap(), *prefix).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn a_phone_tries_only_addresses_that_can_reach_the_computer_from_here() {
+        use CandidateKind::{Lan, Public, Relay};
+        let row = computer(&[
+            (Public, "1.1.1.1:7841"),
+            (Lan, "192.168.1.20:7841"),
+            (Lan, "10.0.0.20:7841"),
+            (Lan, "100.101.102.103:7841"),
+            (Lan, "[fd7a:115c:a1e0::20]:7841"),
+            (Lan, "169.254.1.20:7841"),
+            (Relay, ""),
+        ]);
+        let learned = ["192.168.1.20:7841".to_owned(), "127.0.0.1:7841".into()];
+        let tried = |own: &[(&str, u8)]| direct_addresses(&learned, Some(&row), &networks(own));
+
+        // At home: the learned address first, and only once.
+        assert_eq!(
+            tried(&[("192.168.1.5", 24)]),
+            ["192.168.1.20:7841", "1.1.1.1:7841"]
+        );
+        // On mobile data. The phone company's own 100.64.0.0/10 is no tailnet.
+        assert_eq!(tried(&[("100.70.1.2", 10)]), ["1.1.1.1:7841"]);
+        assert_eq!(tried(&[]), ["1.1.1.1:7841"]);
+        // With Tailscale, which gives the interface single addresses.
+        assert_eq!(
+            tried(&[("100.70.1.2", 32), ("fd7a:115c:a1e0::5", 128)]),
+            [
+                "100.101.102.103:7841",
+                "[fd7a:115c:a1e0::20]:7841",
+                "1.1.1.1:7841"
+            ]
+        );
+    }
+
+    #[test]
+    fn learned_addresses_work_without_a_row_and_a_bad_one_is_left_out() {
+        let learned = [
+            "1.1.1.1:7841",
+            "no address",
+            "192.168.1.20:0",
+            "100.64.0.9:0",
+            "192.168.1.255:7841",
+            "192.168.1.20:7841",
+        ]
+        .map(str::to_owned);
+        let own = networks(&[("192.168.1.5", 24), ("fd7a:115c:a1e0::5", 128)]);
+        assert_eq!(
+            direct_addresses(&learned, None, &own),
+            ["1.1.1.1:7841", "192.168.1.20:7841"]
+        );
+        assert!(direct_addresses(&[], None, &own).is_empty());
     }
 
     fn assert_public_rejected(ip: IpAddr) {

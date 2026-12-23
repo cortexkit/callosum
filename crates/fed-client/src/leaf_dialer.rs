@@ -58,6 +58,8 @@ pub struct LeafDialConfig {
     /// The pinned public key expected in the Noise handshake.
     pub peer: PublicKey,
     /// Direct TCP addresses, in preference order, such as `192.0.2.1:9444`.
+    /// [`direct_addresses`](fed_core::rdv::direct_addresses) makes this list
+    /// from the account's device list and this device's own networks.
     pub direct: Vec<String>,
     /// Control handle and signer when the peer has a relay candidate. The leaf
     /// can use it only when its key sorts lower than the peer's.
@@ -149,6 +151,8 @@ impl<S: ClientStore> ReconnectingSession<S> {
     /// at the peer's current ledger epoch (the generation of that log), so no
     /// session is installed at that epoch. The link checks for a new epoch at the
     /// maximum backoff, or sooner when the host updates its direct candidates.
+    /// Until then every call returns this error at once, so wait with
+    /// [`Self::wait_for_status_change`] before you ask again.
     pub async fn session(&self) -> Result<OriginSession, CoordinatorError> {
         let mut current = self.current.clone();
         let session = tokio::select! {
@@ -226,6 +230,10 @@ impl<S: ClientStore> ReconnectingSession<S> {
 
     /// Replace direct addresses for subsequent attempts, waking a link in backoff.
     /// An installed session and an attempt already in progress are not interrupted.
+    ///
+    /// Each call starts the waiting times anew, also with the same addresses, so
+    /// call this only when they differ. To connect without a wait, use
+    /// [`Self::check_now`].
     pub fn update_direct_candidates(&self, candidates: Vec<String>) {
         self.link.direct.send_replace(candidates);
     }

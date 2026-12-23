@@ -374,8 +374,8 @@ impl<S: ClientStore> ClientCoordinator<S> {
 
     /// Start the single reader/writer for a client-owned transport. Shutdown
     /// ends the session with `fed_shutdown`, written after the frames already
-    /// queued on it, and waits for the driver to stop, for at most
-    /// [`QUEUE_TIMEOUT`]; past that the driver is dropped.
+    /// queued on it, and waits for the driver to stop, for at most 10 seconds;
+    /// past that the driver is dropped.
     /// Route its events from a separate task; never await store work on that reader.
     pub fn start_driver<T>(
         &self,

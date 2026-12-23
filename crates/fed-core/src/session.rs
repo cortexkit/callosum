@@ -137,7 +137,7 @@ pub const SENDER_MEMBERSHIP_FENCED_BYE: &str = "fed_local_membership_fenced";
 
 /// The least wall-clock time a fed-frame gets to finish assembling once its
 /// first bytes arrive (fed-wire §9). A large frame gets more; see
-/// [`assembly_budget`].
+/// `assembly_budget`.
 pub const ASSEMBLY_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The sustained rate, in bytes per second, a frame larger than the floor
@@ -3354,7 +3354,7 @@ async fn noise_recv<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 /// Build the header used by every production `bye` emission but one: a side
-/// that is restarting sends [`restarting_bye_header`].
+/// that is restarting sends `restarting_bye_header`.
 pub fn bye_header(code: &str, message: &str) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "type": "bye",

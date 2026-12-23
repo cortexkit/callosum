@@ -178,7 +178,7 @@ fn scan_exceeds_cap(mut chars: impl Iterator<Item = char>) -> bool {
 
 /// Strip characters that can disguise a device or computer name on screen.
 /// Without this, "iPhone" and "iPh\u{200B}one" would look identical in a
-/// pairing prompt. See [`hides_or_disguises_text`] for the exact set.
+/// pairing prompt. `hides_or_disguises_text` below has the exact set.
 pub fn display_safe(label: &str) -> String {
     label
         .chars()

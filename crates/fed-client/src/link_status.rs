@@ -73,7 +73,8 @@ pub enum AwayReason {
     /// computer isn't saved here, or the account removed it.
     NotPaired,
     /// The computer's record of changes contradicts this device's, as with
-    /// [`CoordinatorError::PoisonedEpoch`].
+    /// [`CoordinatorError::PoisonedEpoch`]. It lasts until the computer begins a
+    /// new record, which Callosum does each time it starts.
     RecordMismatch,
     /// The computer answered, but setting up the session failed, or this
     /// device couldn't use its own key. The log has the details.
