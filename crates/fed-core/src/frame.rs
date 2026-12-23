@@ -175,6 +175,8 @@ pub struct EffectStatusListItem {
     pub effect: EffectRef,
     pub status: EffectStatusKind,
     pub ledger_complete: bool,
+    /// As in [`FedHeader::EffectStatusResult`].
+    pub running: bool,
     pub k: Option<CallFrameKind>,
     pub body_omitted: bool,
     pub body_deferred: bool,
@@ -278,6 +280,11 @@ pub enum FedHeader {
         k: Option<CallFrameKind>,
         body_omitted: bool,
         ledger_complete: bool,
+        /// The change has no outcome yet because it still runs. Set only with
+        /// `not_found` and an incomplete ledger. Without it such an answer
+        /// says that nobody will learn the outcome from this computer, or that
+        /// the computer is too old to tell.
+        running: bool,
         ledger_epoch: String,
     },
     /// Share sessions (fed-wire §3.7): the serving side took the share slot,
@@ -1472,6 +1479,7 @@ pub fn parse_header_for_session(bytes: &[u8], share_v2: bool) -> Result<FedHeade
                 k,
                 body_omitted: optional_bool(obj, "body_omitted")?.unwrap_or(false),
                 ledger_complete,
+                running: optional_running(obj, status, ledger_complete)?,
                 ledger_epoch: require_nonempty_str(obj, "ledger_epoch")?.to_string(),
             }
         }
@@ -1734,6 +1742,20 @@ fn require_confirmed_complete(status: EffectStatusKind, complete: bool) -> Resul
     Ok(())
 }
 
+/// The `running` member of a status answer. An answer that knows how the
+/// change ended, or proves that it never ran, can't also say that it runs.
+fn optional_running(
+    obj: &Obj,
+    status: EffectStatusKind,
+    ledger_complete: bool,
+) -> Result<bool, HeaderError> {
+    let running = optional_bool(obj, "running")?.unwrap_or(false);
+    if running && (status != EffectStatusKind::NotFound || ledger_complete) {
+        return Err(HeaderError::FieldRange { field: "running" });
+    }
+    Ok(running)
+}
+
 fn parse_list_item(value: &Value) -> Result<EffectStatusListItem, HeaderError> {
     let obj = value
         .as_object()
@@ -1744,6 +1766,7 @@ fn parse_list_item(value: &Value) -> Result<EffectStatusListItem, HeaderError> {
         .ok_or(HeaderError::FieldRange { field: "status" })?;
     let ledger_complete = require_bool(obj, "ledger_complete")?;
     require_confirmed_complete(status, ledger_complete)?;
+    let running = optional_running(obj, status, ledger_complete)?;
     let k = optional_str(obj, "k")?
         .map(|raw| CallFrameKind::from_str(raw).ok_or(HeaderError::FieldRange { field: "k" }))
         .transpose()?;
@@ -1776,6 +1799,7 @@ fn parse_list_item(value: &Value) -> Result<EffectStatusListItem, HeaderError> {
         effect,
         status,
         ledger_complete,
+        running,
         k,
         body_omitted,
         body_deferred,
@@ -3843,6 +3867,7 @@ mod tests {
             },
             status: EffectStatusKind::Recorded,
             ledger_complete: true,
+            running: false,
             k: Some(CallFrameKind::Response),
             body_omitted: false,
             body_deferred: false,

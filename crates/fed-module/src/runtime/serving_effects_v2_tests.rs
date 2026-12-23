@@ -286,6 +286,7 @@ async fn unnegotiated_confirmed_result_and_list_result_close_before_pending_look
             k: None,
             body_omitted: false,
             ledger_complete: true,
+            running: false,
             ledger_epoch: "epoch".into(),
         },
         body: vec![],

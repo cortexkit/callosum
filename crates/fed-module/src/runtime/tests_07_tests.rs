@@ -2080,7 +2080,7 @@
             }
         ));
         let (v2_header, v2_body) =
-            effect_status_answer_for_session(&store, peer_fp, &effect, 4096, true);
+            effect_status_answer_for_session(&store, peer_fp, &effect, 4096, true, || false);
         assert!(v2_body.is_empty());
         assert!(matches!(
             parse_header(&v2_header).unwrap(),

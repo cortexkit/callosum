@@ -2280,7 +2280,8 @@
         drop(store);
         let store = FedStore::open(&descriptor(&dir)).unwrap();
         for v2 in [false, true] {
-            let (header, body) = effect_status_answer_for_session(&store, peer, &effect, 0, v2);
+            let (header, body) =
+                effect_status_answer_for_session(&store, peer, &effect, 0, v2, || false);
             let header: serde_json::Value = serde_json::from_slice(&header).unwrap();
             assert_eq!(header["status"], "not_found");
             assert_eq!(header["ledger_complete"], true);
@@ -2294,6 +2295,7 @@
                 std::slice::from_ref(&effect),
                 64,
                 peer,
+                |_| false,
                 |effect, cap| store.ledger_lookup_capped(peer, effect, cap),
             )
             .unwrap();
@@ -2315,7 +2317,8 @@
             .unwrap();
         list_status("confirmed");
         for (v2, expected) in [(false, "expired"), (true, "confirmed")] {
-            let (header, _) = effect_status_answer_for_session(&store, peer, &effect, 0, v2);
+            let (header, _) =
+                effect_status_answer_for_session(&store, peer, &effect, 0, v2, || false);
             let header: serde_json::Value = serde_json::from_slice(&header).unwrap();
             assert_eq!(header["status"], expected);
         }
@@ -2328,7 +2331,8 @@
             .ledger_meta_set(peer, &effect.incarnation, &meta)
             .unwrap();
         list_status("expired");
-        let (header, _) = effect_status_answer_for_session(&store, peer, &effect, 0, true);
+        let (header, _) =
+            effect_status_answer_for_session(&store, peer, &effect, 0, true, || false);
         let header: serde_json::Value = serde_json::from_slice(&header).unwrap();
         assert_eq!(header["status"], "expired");
         drop(store);
