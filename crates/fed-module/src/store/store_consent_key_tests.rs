@@ -899,6 +899,279 @@ fn consent_key_of_an_app_that_left_approves_no_shared_permission() {
     );
 }
 
+/// The rows of `approval_key_removals`: fingerprint, time, and whether the key
+/// itself is kept.
+fn removals(store: &FedStore) -> std::collections::BTreeMap<String, (i64, bool)> {
+    store
+        .store
+        .with_conn(|conn| {
+            conn.prepare(
+                "SELECT fingerprint, removed_ms, public_key IS NOT NULL FROM approval_key_removals",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?
+            .collect()
+        })
+        .unwrap()
+}
+
+/// Write a registration as it stands in the store, past every check.
+fn seed_key(
+    store: &FedStore,
+    (owner, pairing): (PublicKey, &str),
+    byte: u8,
+    voucher: Option<PublicKey>,
+) {
+    store
+        .store
+        .with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO consent_keys (peer_pubkey_hex, pairing_id, public_key,
+                     registered_ms, source, vouched_by, fleet_since_ms)
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5, 1)",
+                rusqlite::params![
+                    owner.to_hex(),
+                    pairing,
+                    key(byte).as_slice(),
+                    voucher.map_or("self", |_| "vouched"),
+                    voucher.map(|voucher| voucher.to_hex()),
+                ],
+            )
+        })
+        .unwrap();
+}
+
+fn pair_as(path: &Path, peer: PublicKey, class: &str) {
+    rdv_cli_begin_pairing_ceremony_for_machine(path, peer, now_unix_ms() + 30_000, None).unwrap();
+    assert_eq!(
+        rdv_cli_confirm_pairing_ceremony_for_device(path, peer, None, class).unwrap(),
+        RdvPairingConfirmationOutcome::Granted
+    );
+}
+
+fn allow_vouching(store: &FedStore, computer: PublicKey) {
+    let (generation, expected) = store.remote_pair_permission(computer).unwrap().unwrap();
+    let allowed = RemotePairPermission {
+        phone: false,
+        app: true,
+    };
+    assert!(store
+        .remote_pair_permission_set(computer, generation, expected, allowed)
+        .unwrap());
+}
+
+/// Removals can arrive late and in any order. One from before the device was
+/// enrolled and paired again says nothing about its new pairing.
+#[test]
+fn a_late_account_removal_leaves_the_key_of_a_device_paired_again() {
+    let dir = temp_dir("consent-key-late-removal");
+    drop(FedStore::open(&descriptor(&dir)).unwrap());
+    let path = dir.join("store.db");
+    let phone = DeviceKeypair::generate().unwrap().public();
+    pair_phone(&path, phone);
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    let register = |store: &FedStore| {
+        store
+            .consent_key_register(phone, current_counter(store, phone), &key(1), now_unix_ms)
+            .unwrap()
+            .unwrap()
+            .1
+    };
+    register(&store);
+    store
+        .rdv_append_tombstone(&supersession_tombstone(phone, 2, Some(3), "old"))
+        .unwrap();
+    assert!(store.consent_key_owners().unwrap().is_empty());
+    let first_removal = removals(&store);
+    assert!(first_removal[&key_fingerprint(1)].1);
+
+    let mut pending = store.roster_entry(phone).unwrap().unwrap();
+    pending.provenance = Provenance::Local(LocalTrust::Pending);
+    pending.reenrollment_enrollment_id = Some("new".into());
+    store.roster_commit(phone, pending).unwrap();
+    assert!(store.rdv_record_supersession(phone, 5, "new", 10).unwrap());
+    drop(store);
+    pair_phone(&path, phone);
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    let pairing = register(&store);
+
+    store
+        .rdv_append_tombstone(&supersession_tombstone(phone, 1, Some(4), "old"))
+        .unwrap();
+    assert!(!store.rdv_is_tombstoned(phone).unwrap());
+    assert!(store.consent_key(phone, &pairing).unwrap().is_some());
+    assert_eq!(removals(&store), first_removal);
+    let book = store.fleet_device_keys().unwrap();
+    assert!(
+        book[&key_fingerprint(1)].registered_at_ms > 0,
+        "still counts"
+    );
+
+    store
+        .rdv_append_tombstone(&supersession_tombstone(phone, 3, Some(6), "new"))
+        .unwrap();
+    assert!(store.consent_key(phone, &pairing).unwrap().is_none());
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A removed computer takes back what it vouched for. If a key belongs to that
+/// computer itself, both parts of the bookkeeping run in one transaction.
+#[test]
+fn removing_a_voucher_with_a_key_of_its_own_records_each_key_once() {
+    let dir = temp_dir("consent-key-voucher-owner");
+    drop(FedStore::open(&descriptor(&dir)).unwrap());
+    let path = dir.join("store.db");
+    let [app, removed, other] =
+        std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+    for (peer, class) in [(app, "app"), (removed, "computer"), (other, "computer")] {
+        pair_as(&path, peer, class);
+    }
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    allow_vouching(&store, removed);
+    allow_vouching(&store, other);
+    let app_pairing = current_pairing(&store, app);
+    seed_key(&store, (app, &app_pairing), 1, Some(removed));
+    // No pairing gives a computer a key, so the row is written directly.
+    let own_pairing = current_pairing(&store, removed);
+    seed_key(&store, (removed, &own_pairing), 2, Some(other));
+
+    store
+        .rdv_append_tombstone(&supersession_tombstone(removed, 1, None, "left"))
+        .unwrap();
+    let recorded = removals(&store);
+    assert_eq!(
+        recorded.keys().cloned().collect::<BTreeSet<_>>(),
+        BTreeSet::from([key_fingerprint(1), key_fingerprint(2)])
+    );
+    assert!(recorded.values().all(|(_, kept)| *kept), "{recorded:?}");
+    assert_eq!(registrations(&store, removed), vec![]);
+    assert!(
+        store.consent_key(app, &app_pairing).unwrap().is_some(),
+        "the app is still paired"
+    );
+    let book = store.fleet_device_keys().unwrap();
+    assert!(book.values().all(|key| key.registered_at_ms == 0));
+
+    // The app's key had stopped counting. Its bytes must survive the app's own
+    // removal, because what it signed before still has to verify.
+    store
+        .rdv_append_tombstone(&supersession_tombstone(app, 1, None, "left"))
+        .unwrap();
+    assert_eq!(registrations(&store, app), vec![]);
+    assert!(removals(&store)[&key_fingerprint(1)].1);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn opening_a_store_deletes_the_keys_of_devices_removed_from_the_account_earlier() {
+    let dir = temp_dir("consent-key-removed-earlier");
+    drop(FedStore::open(&descriptor(&dir)).unwrap());
+    let path = dir.join("store.db");
+    let [phone, app, voucher, kept, returned, damaged] =
+        std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+    for (peer, class) in [
+        (phone, "phone"),
+        (app, "app"),
+        (voucher, "computer"),
+        (kept, "phone"),
+        (returned, "phone"),
+        (damaged, "phone"),
+    ] {
+        pair_as(&path, peer, class);
+    }
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    allow_vouching(&store, voucher);
+    let owners = [
+        (phone, None),
+        (app, Some(voucher)),
+        (kept, None),
+        (returned, None),
+        (damaged, None),
+    ]
+    .map(|(peer, voucher)| (peer, current_pairing(&store, peer), voucher));
+    for (peer, supersession) in [(phone, None), (app, None), (returned, Some(3))] {
+        store
+            .rdv_append_tombstone(&supersession_tombstone(peer, 1, supersession, "left"))
+            .unwrap();
+    }
+    store
+        .rdv_record_supersession(returned, 5, "new", 10)
+        .unwrap();
+    store.corrupt_rdv_supersession_for_test(damaged);
+    // An earlier version left the keys where they were.
+    for (byte, (peer, pairing, voucher)) in (1..).zip(&owners) {
+        seed_key(&store, (*peer, pairing), byte, *voucher);
+    }
+    assert!(removals(&store).is_empty());
+    drop(store);
+
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    let repaired = removals(&store);
+    assert_eq!(
+        repaired.keys().cloned().collect::<BTreeSet<_>>(),
+        BTreeSet::from([key_fingerprint(1), key_fingerprint(2)])
+    );
+    assert!(repaired.values().all(|(_, kept)| *kept), "{repaired:?}");
+    let owners: BTreeSet<_> = store
+        .consent_key_owners()
+        .unwrap()
+        .into_iter()
+        .map(|(peer, _)| peer.to_hex())
+        .collect();
+    assert_eq!(
+        owners,
+        BTreeSet::from([kept, returned, damaged].map(|peer| peer.to_hex()))
+    );
+    drop(store);
+
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    assert_eq!(removals(&store), repaired, "a second start changes nothing");
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The watches of the paired devices, of the announced keys and of the fleet's
+/// key book read again on the pairing signal. Both ways to store a removal must
+/// raise it after the commit.
+#[test]
+fn an_account_removal_tells_the_watches_about_the_changed_key_book() {
+    let dir = temp_dir("consent-key-removal-signal");
+    drop(FedStore::open(&descriptor(&dir)).unwrap());
+    let path = dir.join("store.db");
+    let phones: [_; 2] = std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+    for phone in phones {
+        pair_phone(&path, phone);
+    }
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    let mut pairing = store.management_signals.subscribe_pairing();
+    for (index, phone) in phones.into_iter().enumerate() {
+        let byte = u8::try_from(index).unwrap() + 1;
+        store
+            .consent_key_register(
+                phone,
+                current_counter(&store, phone),
+                &key(byte),
+                now_unix_ms,
+            )
+            .unwrap()
+            .unwrap();
+        let counts = || store.fleet_device_keys().unwrap()[&key_fingerprint(byte)].registered_at_ms;
+        assert!(counts() > 0);
+        pairing.borrow_and_update();
+        let removal = supersession_tombstone(phone, 1, None, "left");
+        if index == 0 {
+            store.rdv_append_tombstone(&removal).unwrap();
+        } else {
+            store.import_legacy_credential(&[], &[removal]).unwrap();
+        }
+        assert!(pairing.has_changed().unwrap(), "removal {index}");
+        assert_eq!(counts(), 0, "removal {index}");
+    }
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn consent_key_fleet_book_does_not_retain_a_never_counted_vouch() {
     let dir = temp_dir("fleet-never-counted");

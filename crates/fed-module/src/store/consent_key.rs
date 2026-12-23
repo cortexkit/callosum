@@ -5,7 +5,8 @@
 //! belongs to one pairing of the phone: the row is keyed by the peer's static
 //! key and the pairing id (`<store incarnation>:<ceremony counter>`), and the
 //! unpair, re-pair and roster-retirement transactions delete it together with
-//! the pairing. The table is never part of a trust export, and a trust import
+//! the pairing. So does the transaction that stores the device's removal from
+//! the account. The table is never part of a trust export, and a trust import
 //! clears it, so a restored store starts with no keys. The local desktop's
 //! approval key lives here too, but is not associated with a pairing.
 //! Explicit removals survive a restore separately from the active keys.
@@ -118,13 +119,23 @@ fn eligible_pairing_counter(
     peer_hex: &str,
     admits: impl FnOnce(DeviceClass) -> bool,
 ) -> rusqlite::Result<Option<u64>> {
+    if super::rendezvous::rdv_is_tombstoned_conn(conn, peer_hex)? {
+        return Ok(None);
+    }
+    verified_pairing_counter(conn, peer_hex, admits)
+}
+
+/// The counter of a verified pairing, whether or not the account has removed
+/// the device since.
+fn verified_pairing_counter(
+    conn: &rusqlite::Connection,
+    peer_hex: &str,
+    admits: impl FnOnce(DeviceClass) -> bool,
+) -> rusqlite::Result<Option<u64>> {
     let Some(entry) = super::roster::roster_entry_conn(conn, peer_hex)? else {
         return Ok(None);
     };
-    if !entry.effective_verified()
-        || !entry.device_class.is_some_and(admits)
-        || super::rendezvous::rdv_is_tombstoned_conn(conn, peer_hex)?
-    {
+    if !entry.effective_verified() || !entry.device_class.is_some_and(admits) {
         return Ok(None);
     }
     conn.query_row(
@@ -509,6 +520,71 @@ pub(super) fn backfill_voucher_keys(store: &SqliteStore) -> Result<(), StoreErro
         }
         tx.commit()
     })
+}
+
+/// Delete the approval keys of devices that the account has removed.
+///
+/// Earlier versions stored the account's removal and left the device's key in
+/// place. Each start looks again, because an earlier version can also have run
+/// in between. A store without such a key is only read.
+///
+/// Where the device was unpaired after its removal from the account, an earlier
+/// version recorded the key's removal without the key. Only its fingerprint is
+/// left there, so what that key signed can't be verified any more.
+pub(super) fn delete_keys_of_removed_devices(store: &SqliteStore) -> Result<(), StoreError> {
+    fn removed_owners(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<String>> {
+        let owners = conn
+            .prepare(
+                "SELECT DISTINCT peer_pubkey_hex FROM consent_keys
+                 WHERE peer_pubkey_hex != ?1 ORDER BY peer_pubkey_hex",
+            )?
+            .query_map([LOCAL_DESKTOP_OWNER], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut removed = Vec::new();
+        for owner in owners {
+            match super::rendezvous::rdv_is_tombstoned_conn(conn, &owner) {
+                Ok(true) => removed.push(owner),
+                Ok(false) => {}
+                // One damaged row must not keep the store from opening.
+                Err(error) => tracing::warn!(target: "store",
+                    peer_id = %trust_row_fingerprint(&owner), %error,
+                    "could not tell whether the account removed a device; keeping its approval key"),
+            }
+        }
+        Ok(removed)
+    }
+    store.with_conn(|conn| {
+        if removed_owners(conn)?.is_empty() {
+            return Ok(());
+        }
+        let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let now_ms = sql_integer(now_unix_ms())?;
+        for owner in removed_owners(&tx)? {
+            let eligible = keys_counting_until_account_removal(&tx, &owner)?;
+            delete_peer_keys_with_eligibility(&tx, &owner, None, now_ms, &eligible)?;
+        }
+        tx.commit()
+    })
+}
+
+/// [`eligible_keys_before_removal`] for a device whose removal from the account
+/// is stored already. A phone's own key counted until then; a vouched key
+/// depends on the computer that vouched for it.
+fn keys_counting_until_account_removal(
+    conn: &rusqlite::Connection,
+    peer_hex: &str,
+) -> rusqlite::Result<std::collections::BTreeSet<Vec<u8>>> {
+    let mut keys = eligible_keys_before_removal(conn, peer_hex)?;
+    if verified_pairing_counter(conn, peer_hex, |class| class == DeviceClass::Phone)?.is_some() {
+        let mut own = conn.prepare(
+            "SELECT public_key FROM consent_keys
+             WHERE peer_pubkey_hex = ?1 AND source = ?2 AND vouched_by IS NULL",
+        )?;
+        for key in own.query_map([peer_hex, SELF_REGISTERED], |row| row.get(0))? {
+            keys.insert(key?);
+        }
+    }
+    Ok(keys)
 }
 
 /// Delete the pairing's key and record its removal in the same commit.

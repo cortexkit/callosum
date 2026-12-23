@@ -1544,6 +1544,10 @@ impl FedStore {
             return Ok(((outcome, false), false));
         }
         let before = super::consent_key::voucher_before(tx, &record.x25519_pubkey_hex)?;
+        // Read before the insert: afterwards no key of this device counts, and
+        // its removal would be recorded as that of a key that never did.
+        let eligible_keys =
+            super::consent_key::eligible_keys_before_removal(tx, &record.x25519_pubkey_hex)?;
         let known_computer: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM roster WHERE peer_pubkey_hex = ?1 AND device_class = 'computer')",
             [&record.x25519_pubkey_hex],
@@ -1577,12 +1581,19 @@ impl FedStore {
             .check(FaultPoint::AfterRdvTombstoneBeforeSummary);
         update_tombstone_summary_tx(tx, record, supersession_generation)?;
         super::consent_key::voucher_after(tx, &record.x25519_pubkey_hex, before)?;
-        // A durably tombstoned key's serving ledger goes in this same write;
-        // see `retire_serving_ledger_conn`. Only a tombstone that applies to
-        // the key's current enrollment retires it: superseded history (a late
-        // retry, an older generation arriving after the re-enrollment) must
-        // not wipe the ledger of a device that was paired again.
+        // A durably tombstoned key's approval key and serving ledger go in this
+        // same write; see `retire_serving_ledger_conn`. Only a tombstone that
+        // applies to the key's current enrollment retires them: superseded
+        // history (a late retry, an older generation arriving after the
+        // re-enrollment) must not touch a device that was paired again.
         if rdv_is_tombstoned_conn(tx, &record.x25519_pubkey_hex)? {
+            super::consent_key::delete_peer_keys_with_eligibility(
+                tx,
+                &record.x25519_pubkey_hex,
+                None,
+                sql_integer(now_unix_ms())?,
+                &eligible_keys,
+            )?;
             if let Ok(key) = PublicKey::from_hex(&record.x25519_pubkey_hex) {
                 super::ledger::retire_serving_ledger_conn(tx, &key.fingerprint())?;
             }

@@ -571,7 +571,7 @@ B may record either form only when A's current remote-pair allow state includes
 Successful outcomes are `registered`, `already_registered` (the same key) and
 `replaced`. The `request_id` matches the vouch on that session. B commits the
 key and its audit row together before replying. Re-pairing or unpairing D drops
-the key. A vouch does not attest D's later sessions or give them a `build_class`.
+the key, and so does D's removal from the account. A vouch does not attest D's later sessions or give them a `build_class`.
 B asks its operator nothing at that moment. The question with which A got the
 permission for apps already said that such an app can confirm things on B.
 
@@ -1295,8 +1295,8 @@ its hardware key store (the Secure Enclave on iOS, Android Keystore/StrongBox on
 Android) that needs a fresh biometric or device-passcode check for every
 signature. A paired Desktop uses the same key as for presence: a P-256 or
 RSA-2048 key confirmed for its app pairing. Callosum keeps one key per pairing;
-unpairing, re-pairing and roster retirement delete it, and it is never part of a
-trust export. Either device can sign the same settings-change statement
+unpairing, re-pairing, roster retirement and the device's removal from the
+account delete it, and it is never part of a trust export. Either device can sign the same settings-change statement
 (`ck-config-consent/v3`; see `test-vectors/config-consent-v3/` for phone
 samples and `test-vectors/config-consent-v7.0/` for paired Desktop samples).
 

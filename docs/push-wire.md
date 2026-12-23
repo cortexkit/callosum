@@ -4288,6 +4288,8 @@ wrapper.
   The device rows are `{fingerprint, public_key_b64url, registered_at_ms, removed_after?}`;
   the computer rows are `{box_id, public_keys_b64url: [...]}`. A retained removed device
   without an active registration has `registered_at_ms: 0` and `removed_after` set.
+  A key ends when it's removed or replaced, and when its device is unpaired, paired
+  again or removed from the account.
   Give both timestamps to the crate: removed device keys still verify revokes,
   but do not authorize new grants or settings. Computer keys are the paired
   computers' announced fleet-record keys and this computer's own vault-backed
