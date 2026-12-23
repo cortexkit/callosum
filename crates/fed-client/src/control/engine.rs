@@ -398,7 +398,7 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                     renewal_enabled.send_replace(false);
                     if !not_enrolled {
                         not_enrolled = true;
-                        tracing::info!(target: "rdv-control", "Not joined to a CortexKit account yet; cloud discovery and relay stay off until this computer joins one.");
+                        tracing::info!(target: "rdv-control", "not joined to an account yet; cloud discovery and relay stay off until this device joins one");
                         self.host.credential_error(false);
                         self.host.status(ControlStatus::NotEnrolled);
                     }
@@ -488,9 +488,9 @@ impl<'a, H: ControlHooks> ControlClient<'a, H> {
                         let refused = deterministic_refusal.observe(&error);
                         if let Some(repeated_failures) = reconnect_failures.failed(Instant::now()) {
                             if refused {
-                                tracing::error!(target: "rdv-control", repeated_failures, "rendezvous control websocket refused: {error}");
+                                tracing::error!(target: "rdv-control", repeated_failures, %error, "rendezvous control websocket refused");
                             } else {
-                                tracing::warn!(target: "rdv-control", repeated_failures, "rendezvous control websocket unavailable: {error}");
+                                tracing::warn!(target: "rdv-control", repeated_failures, %error, "rendezvous control websocket unavailable");
                             }
                         }
                         if refused {
@@ -1014,11 +1014,8 @@ where
         // later in the message loop. Reading it here printed 0 unconditionally on
         // every connect regardless of what was advertised — a mislabelled read that
         // agreed with a real defect while being unable to observe it.
-        tracing::info!(target: "rdv-control",
-            "rendezvous control-WS connected (account {}), advertised {} local candidate(s)",
-            claims.account_id,
-            advertised
-        );
+        tracing::info!(target: "rdv-control", candidate_count = advertised,
+            detail = %claims.account_id, "rendezvous control websocket connected");
 
         let mut pending_relay = PendingRelayGrants::new();
         // Applying the first registry snapshot drains the outbox immediately.
@@ -1043,6 +1040,11 @@ where
         // last advertisement it received.
         let serving = candidate_updates.is_some();
         let mut candidate_producer_open = serving;
+        enum CandidateLoopLog {
+            AdvertiserStopped,
+            LocalAddressChange(usize),
+            Keepalive(usize),
+        }
         let mut checking = false;
         loop {
             // The cursor is seeded by the first signed snapshot. Only start
@@ -1063,6 +1065,7 @@ where
             }
             let check_deadline = liveness.check.map(|(_, deadline)| deadline);
             let relay_deadline = pending_relay.by_seq.values().map(|(_, _, deadline)| *deadline).min();
+            let mut candidate_log = None;
             tokio::select! {
                 () = client.shutdown.cancelled() => return Ok(()),
                 () = gate.wanted(), if !checking => {
@@ -1084,19 +1087,13 @@ where
                 changed = async { candidate_updates.as_deref_mut().expect("candidate producer present").changed().await }, if candidate_producer_open => {
                     if changed.is_err() {
                         candidate_producer_open = false;
-                        tracing::error!(target: "rdv-control",
-                            "local candidate advertiser stopped; keeping the last advertisement until the daemon restarts"
-                        );
-                        client.host.candidate_producer_closed();
-                        continue;
+                        candidate_log = Some(CandidateLoopLog::AdvertiserStopped);
+                    } else {
+                        let candidates = candidate_updates.as_deref_mut().expect("candidate producer present").borrow_and_update().clone();
+                        let advertised = send_candidate_update(ws, &mut state, &candidates).await?;
+                        next_candidate_keepalive = Instant::now() + CANDIDATE_KEEPALIVE_INTERVAL;
+                        candidate_log = Some(CandidateLoopLog::LocalAddressChange(advertised));
                     }
-                    let candidates = candidate_updates.as_deref_mut().expect("candidate producer present").borrow_and_update().clone();
-                    let advertised = send_candidate_update(ws, &mut state, &candidates).await?;
-                    next_candidate_keepalive = Instant::now() + CANDIDATE_KEEPALIVE_INTERVAL;
-                    tracing::info!(target: "rdv-control",
-                        "local address change detected; re-advertised {} candidate(s)",
-                        advertised
-                    );
                 }
                 // Re-send the last settled advertisement so a stable address set
                 // cannot expire out of discovery while this socket stays up, and
@@ -1110,10 +1107,7 @@ where
                     let candidates = candidate_updates.as_deref().expect("candidate producer present").borrow().clone();
                     let advertised = send_candidate_update(ws, &mut state, &candidates).await?;
                     next_candidate_keepalive = Instant::now() + CANDIDATE_KEEPALIVE_INTERVAL;
-                    tracing::debug!(target: "rdv-control",
-                        "candidate advertisement keepalive; re-advertised {} candidate(s)",
-                        advertised
-                    );
+                    candidate_log = Some(CandidateLoopLog::Keepalive(advertised));
                 }
                 _ = ack_outbox_poll.tick(), if state.server_cursor.expected_next.is_some() => {
                     drain_ack_outbox(ws, client.host, &mut state).await?;
@@ -1199,6 +1193,26 @@ where
                         send_relay_open(ws, &mut state, &mut pending_relay, request).await?;
                     }
                 }
+            }
+            match candidate_log {
+                Some(CandidateLoopLog::AdvertiserStopped) => {
+                    tracing::error!(target: "rdv-control",
+                        "local candidate advertiser stopped; keeping the last advertisement until the app restarts"
+                    );
+                    client.host.candidate_producer_closed();
+                    continue;
+                }
+                Some(CandidateLoopLog::LocalAddressChange(advertised)) => {
+                    tracing::info!(target: "rdv-control", candidate_count = advertised,
+                        "local address change detected; re-advertised the local candidates"
+                    );
+                }
+                Some(CandidateLoopLog::Keepalive(advertised)) => {
+                    tracing::debug!(target: "rdv-control", candidate_count = advertised,
+                        "candidate advertisement keepalive; re-advertised the local candidates"
+                    );
+                }
+                None => {}
             }
         }
         Ok(())
@@ -1351,8 +1365,8 @@ where
                 if context.serving {
                     // The signed row shows the service's current capabilities,
                     // which may differ from what the host requested.
-                    tracing::info!(target: "rdv-control",
-                        "rendezvous lists this device's capabilities: {capabilities:?}"
+                    tracing::info!(target: "rdv-control", detail = ?capabilities,
+                        "rendezvous lists this device's capabilities"
                     );
                 }
                 if !state.capability_update_checked {
@@ -1403,14 +1417,14 @@ where
                 let of_seq = match decimal_u64("refusal of_seq", refusal.of_seq.as_str()) {
                     Ok(of_seq) => of_seq,
                     Err(error) => {
-                        tracing::warn!(target: "rdv-control",
-                            "rendezvous returned an invalid connect_request refusal sequence: {error}"
+                        tracing::warn!(target: "rdv-control", %error,
+                            "rendezvous returned an invalid connect_request refusal sequence"
                         );
                         return Ok(());
                     }
                 };
                 let Some(peer) = state.clear_requested_seq(of_seq) else {
-                    tracing::debug!(target: "rdv-control", "ignoring stale connect_request refusal for cleared seq {of_seq}");
+                    tracing::debug!(target: "rdv-control", of_seq = of_seq, "ignoring stale connect_request refusal for a cleared sequence");
                     return Ok(());
                 };
                 if refusal.code == "rate_limited" {
@@ -1429,10 +1443,8 @@ where
                     state.enqueue_connect_retry(peer, due, false);
                 } else {
                     tracing::warn!(target: "rdv-control",
-                        "rendezvous refused connect_request seq {} with {}: {}",
-                        refusal.of_seq.as_str(),
-                        refusal.code,
-                        refusal.message
+                        code = refusal.code.as_str(), of_seq = refusal.of_seq.as_str(),
+                        detail = %refusal.message, "the rendezvous refused a connect_request"
                     );
                 }
             } else if refusal.of_type == "candidate_update" {
@@ -1455,21 +1467,17 @@ where
                     .unwrap_or(CANDIDATE_UPDATE_RETRY_DEFAULT)
                     .max(CANDIDATE_UPDATE_RETRY_FLOOR);
                 tracing::warn!(target: "rdv-control",
-                    "rendezvous refused candidate_update seq {} with {}: {}; resending in {:?}",
-                    refusal.of_seq.as_str(),
-                    refusal.code,
-                    refusal.message,
-                    retry_after
+                    code = refusal.code.as_str(), of_seq = refusal.of_seq.as_str(),
+                    retry_after_ms = retry_after.as_millis(), detail = %refusal.message,
+                    "the rendezvous refused a candidate_update; will resend"
                 );
                 let now = Instant::now();
                 state.candidate_republish_at = Some(now.checked_add(retry_after).unwrap_or(now));
             } else {
                 tracing::warn!(target: "rdv-control",
-                    "rendezvous refused {} seq {} with {}: {}",
-                    refusal.of_type,
-                    refusal.of_seq.as_str(),
-                    refusal.code,
-                    refusal.message
+                    kind = refusal.of_type.as_str(), code = refusal.code.as_str(),
+                    of_seq = refusal.of_seq.as_str(), detail = %refusal.message,
+                    "the rendezvous refused a control message"
                 );
             }
         }
@@ -1531,8 +1539,8 @@ fn advertise_notices<H: ControlHooks>(
             continue;
         };
         if capabilities.len() == MAX_REGISTRY_CAPABILITIES {
-            tracing::warn!(target: "rdv-control",
-                "cannot advertise {token}: adding the token would exceed the rendezvous capability limit"
+            tracing::warn!(target: "rdv-control", capability = %token,
+                "cannot advertise a capability because adding it would exceed the rendezvous capability limit"
             );
             continue;
         }
@@ -1550,16 +1558,18 @@ fn advertise_notices<H: ControlHooks>(
     // The bounded HTTP request is independent of the control socket and must
     // not keep operating with the device bearer after shutdown.
     tokio::spawn(async move {
+        let mut advertise_error = None;
         tokio::select! {
             biased;
             () = shutdown.cancelled() => {}
             result = update_device_capabilities(&config, &device_token, &capabilities) => {
-                if let Err(error) = result {
-                    tracing::warn!(target: "rdv-control",
-                        "could not advertise {added}: {error}; will retry on the next control connection"
-                    );
-                }
+                advertise_error = result.err();
             }
+        }
+        if let Some(error) = advertise_error {
+            tracing::warn!(target: "rdv-control", detail = %added, %error,
+                "could not advertise capabilities to the rendezvous; will retry on the next control connection"
+            );
         }
     });
 }
@@ -1653,10 +1663,8 @@ where
                 // `local_candidates` simply stays empty and every ConnectAccept
                 // offers the peer no address, which presents to the far end as a
                 // peer that cannot be dialled rather than as an error here.
-                tracing::warn!(target: "rdv-control",
-                    "registry snapshot carried {row_count} row(s) and none was this device; \
-                     the rendezvous service is holding no row for us, so peers will be \
-                     offered no address to dial"
+                tracing::warn!(target: "rdv-control", row_count,
+                    "the registry snapshot has no row for this device; peers will be offered no address to dial"
                 );
             }
         }
@@ -1730,9 +1738,8 @@ where
                 // for a request this session no longer holds (superseded,
                 // expired, or from an earlier session) carries an older
                 // candidate set than the peer's current one, so it is dropped.
-                tracing::debug!(target: "rdv-control",
-                    "dropping connect_accepted from {} that answers no outstanding connect_request",
-                    pubkey.fingerprint()
+                tracing::debug!(target: "rdv-control", peer_id = %pubkey.fingerprint(),
+                    "dropping connect_accepted that answers no outstanding connect_request"
                 );
                 return Ok(());
             }
@@ -1859,10 +1866,13 @@ where
             })
             .collect::<Vec<_>>()
             .join(",");
-        tracing::info!(target: "rdv-control",
-            "rendezvous mirror of this device: {} candidate(s) [{}]",
-            row.candidates.len(),
-            if kinds.is_empty() { "none" } else { &kinds }
+        let kinds = if kinds.is_empty() {
+            "none"
+        } else {
+            kinds.as_str()
+        };
+        tracing::info!(target: "rdv-control", count = row.candidates.len(), kinds = %kinds,
+            "rendezvous mirror of this device"
         );
         state.local_candidates = row.candidates;
         state.saw_self_row = true;
@@ -1887,19 +1897,13 @@ where
         .map(|seen| now_ms.saturating_sub(seen) / (60 * 60 * 1000));
     match stale_hours {
         Some(hours) if row.candidates.is_empty() => tracing::warn!(target: "rdv-control",
-            "rendezvous peer {peer_name} ({}…, fp {}…) has no candidates and has not been \
-             seen for {hours}h; past the {}h candidate lifetime this row cannot become \
-             dialable on its own, so the device may have enrolled into another account \
-             — which this account cannot observe",
-            &row.x25519_pubkey_hex[..8.min(row.x25519_pubkey_hex.len())],
-            &pubkey.fingerprint()[..8],
-            REGISTRY_ROW_STALE_AFTER_MS / (60 * 60 * 1000),
+            peer_id = %pubkey.fingerprint(), name = %peer_name, hours = hours,
+            "a peer in the registry has no candidates and has not been seen for longer than \
+             the candidate lifetime; it may have joined another account",
         ),
         _ => tracing::info!(target: "rdv-control",
-            "rendezvous discovered peer {peer_name} ({}…, fp {}…) with {} candidate(s)",
-            &row.x25519_pubkey_hex[..8.min(row.x25519_pubkey_hex.len())],
-            &pubkey.fingerprint()[..8],
-            row.candidates.len()
+            peer_id = %pubkey.fingerprint(), name = %peer_name, count = row.candidates.len(),
+            "rendezvous discovered a peer"
         ),
     }
     if !matches!(persistence, RegistryRowPersistence::PerRow) {

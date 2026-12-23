@@ -300,7 +300,7 @@ Err::<reqwest::Client, _>("no TLS backend")));
     let errors = retry_logs(&h, mark)
         .into_iter()
         .filter(|(level, line)| {
-            *level == tracing::Level::ERROR && line.contains("reason=http_client.build;")
+            *level == tracing::Level::ERROR && line.contains("reason=http_client.build ")
         })
         .count();
     assert_eq!(errors, 1, "one ERROR must name the missing HTTP client");

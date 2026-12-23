@@ -346,9 +346,13 @@ fn log_manifest_metadata() -> cortexkit_log_manifest::ManifestMetadata {
 }
 
 /// The packages whose log lines a problem report may show.
-fn logging_packages() -> [PathBuf; 2] {
+fn logging_packages() -> [PathBuf; 3] {
     let module = Path::new(env!("CARGO_MANIFEST_DIR"));
-    [module.to_owned(), module.join("../fed-core")]
+    [
+        module.to_owned(),
+        module.join("../fed-core"),
+        module.join("../fed-client"),
+    ]
 }
 
 #[test]
@@ -445,7 +449,7 @@ fn non_test_include_faults(package: &Path) -> Vec<String> {
                 for (line, target) in production_includes(&source) {
                     if target
                         .as_deref()
-                        .is_some_and(|target| is_test_source_file(&Path::new(target)))
+                        .is_some_and(|target| is_test_source_file(Path::new(target)))
                     {
                         continue;
                     }

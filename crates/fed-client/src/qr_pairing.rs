@@ -225,8 +225,7 @@ async fn account_computer<S: RegistryStore>(
         Ok(Err(error)) => error.to_string(),
         Err(error) => error.to_string(),
     };
-    tracing::error!(target: "fed_client", computer = %computer.fingerprint(),
-        "the account's device list couldn't be read for a pairing: {error}");
+    tracing::error!(target: "fed_client", peer_id = %computer.fingerprint(), %error, "the account's device list couldn't be read for a pairing");
     Err(QrPairingResult::Failed(QrPairingFailure::Store))
 }
 
@@ -269,7 +268,7 @@ async fn dial<S>(
         let mut stream = match connect_direct_socket(&address, ready(true)).await {
             Ok(stream) => stream,
             Err(error) => {
-                tracing::debug!(target: "fed_client", %address, "QR pairing address failed: {error}");
+                tracing::debug!(target: "fed_client", %address, %error, "QR pairing address failed");
                 continue;
             }
         };
@@ -290,7 +289,7 @@ async fn dial<S>(
                 return Err(QrPairingResult::Failed(QrPairingFailure::Identity(error)))
             }
             Err(error) => {
-                tracing::debug!(target: "fed_client", %address, "QR pairing handshake failed: {error}");
+                tracing::debug!(target: "fed_client", %address, %error, "QR pairing handshake failed");
             }
         }
     }
@@ -325,7 +324,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Session<T> {
                 .recv_chunk(&mut self.noise, &mut self.stream, &mut plaintext)
                 .await
             {
-                tracing::debug!(target: "fed_client", "QR pairing connection ended: {error}");
+                tracing::debug!(target: "fed_client", %error, "QR pairing connection ended");
                 return End::Silence;
             }
             let read = self.verdict.feed(&plaintext);
@@ -467,8 +466,7 @@ impl<S: ClientStore> Ceremony<S> {
         })
         .await
         .unwrap_or_else(|error| {
-            tracing::error!(target: "fed_client", computer = %key.fingerprint(),
-                "saving a paired computer failed: {error}");
+            tracing::error!(target: "fed_client", peer_id = %key.fingerprint(), %error, "saving a paired computer failed");
             QrPairingResult::Failed(QrPairingFailure::Store)
         })
     }
@@ -488,7 +486,6 @@ async fn save<S: ClientStore>(store: Arc<S>, computer: PairedComputer) -> QrPair
         Ok(Err(error)) => error.to_string(),
         Err(error) => error.to_string(),
     };
-    tracing::error!(target: "fed_client", computer = %key.fingerprint(),
-        "the computer granted the pairing, but its key couldn't be saved: {error}");
+    tracing::error!(target: "fed_client", peer_id = %key.fingerprint(), %error, "the computer granted the pairing, but its key couldn't be saved");
     QrPairingResult::Failed(QrPairingFailure::Store)
 }

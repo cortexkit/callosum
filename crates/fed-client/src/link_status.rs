@@ -80,6 +80,19 @@ pub enum AwayReason {
     Failed,
 }
 
+/// The lowercase code for a problem report's `reason` field of an [`AwayReason`].
+fn away_reason_code(reason: AwayReason) -> &'static str {
+    match reason {
+        AwayReason::Restarting => "restarting",
+        AwayReason::NoNetwork => "no_network",
+        AwayReason::NotAnswering => "not_answering",
+        AwayReason::ClosedWithoutAnswer => "closed_without_answer",
+        AwayReason::NotPaired => "not_paired",
+        AwayReason::RecordMismatch => "record_mismatch",
+        AwayReason::Failed => "failed",
+    }
+}
+
 /// What a link's reconnect loop has reached.
 pub(crate) enum LinkPhase {
     Disconnected,
@@ -271,7 +284,7 @@ impl LinkReport {
             }
         });
         if changed && poisoned {
-            tracing::error!(target: "fed_client", peer = %self.peer.fingerprint(), %epoch, "leaf activation refused for poisoned ledger epoch");
+            tracing::error!(target: "fed_client", peer_id = %self.peer.fingerprint(), %epoch, "leaf activation refused for poisoned ledger epoch");
         }
         changed
     }
@@ -322,10 +335,10 @@ impl LinkReport {
             // Logged where the epoch was observed.
             Some((AwayReason::RecordMismatch, _)) => {}
             Some((reason, Some(detail))) => {
-                tracing::info!(target: "fed_client", peer = %peer(), ?reason, "no connection to the computer: {detail}");
+                tracing::info!(target: "fed_client", peer_id = %peer(), reason = away_reason_code(reason), detail = %detail, "no connection to the computer");
             }
             Some((reason, None)) => {
-                tracing::info!(target: "fed_client", peer = %peer(), ?reason, "no connection to the computer");
+                tracing::info!(target: "fed_client", peer_id = %peer(), reason = away_reason_code(reason), "no connection to the computer");
             }
         }
     }

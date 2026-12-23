@@ -124,25 +124,15 @@ fn warn_device_joined_without_event_id(payload: &Value) {
         warned.len() < WARNED_JOINS_WITHOUT_EVENT_ID_LIMIT && warned.insert(pubkey.clone())
     };
     if first {
-        tracing::warn!(target: "rdv-control",
-            "dropping device_joined for device '{}' ({pubkey}) without join_event_id: it cannot be stored or acknowledged",
-            field("name")
-        );
+        tracing::warn!(target: "rdv-control", name = %field("name"), pubkey = %pubkey, "dropping device_joined without join_event_id: it cannot be stored or acknowledged");
     }
 }
 
 pub fn log_dropped_registry_rows(rows: &[RegistryRow], local_pubkey: PublicKey) {
     for row in rows {
-        tracing::warn!(target: "rdv-control",
-            "dropped registry row for device '{}' ({}): candidate list exceeds protocol caps",
-            row.name,
-            row.x25519_pubkey_hex
-        );
+        tracing::warn!(target: "rdv-control", name = %row.name, pubkey = %row.x25519_pubkey_hex, "dropped registry row because its candidate list exceeds protocol limits");
         if row.x25519_pubkey_hex == local_pubkey.to_hex() {
-            tracing::warn!(target: "rdv-control",
-                "dropped our own registry row for device '{}': rendezvous is holding more candidates than this daemon published",
-                row.name
-            );
+            tracing::warn!(target: "rdv-control", name = %row.name, pubkey = %row.x25519_pubkey_hex, "dropped our own registry row because the rendezvous holds more candidates than this device published");
         }
     }
 }

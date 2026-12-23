@@ -394,7 +394,7 @@ pub async fn reconcile_peer<S: ClientStore, A: RecoveryAccounting, O: RecoveryWa
 ) -> ReconcileResult {
     let owner = context.owner.as_ref();
     if owner.is_some_and(|owner| !owner.matches_peer(&peer_fp)) {
-        tracing::error!(target: "recovery", "recovery owner peer does not match reconciliation target {peer_fp}");
+        tracing::error!(target: "recovery", peer_id = %peer_fp, "recovery owner peer does not match reconciliation target");
         return ReconcileResult::Incomplete;
     }
     let epoch_key = (peer_fp.clone(), peer_ledger_epoch.clone());
@@ -433,7 +433,7 @@ pub async fn reconcile_peer<S: ClientStore, A: RecoveryAccounting, O: RecoveryWa
                     OwnedRowAction::Stop => return ReconcileResult::Incomplete,
                 },
                 Err(error) => {
-                    tracing::error!(target: "recovery", "send-log recovery registry probe failed: {error}");
+                    tracing::error!(target: "recovery", %error, "send-log recovery registry probe failed");
                     return ReconcileResult::Incomplete;
                 }
             }
@@ -457,7 +457,7 @@ pub async fn reconcile_peer<S: ClientStore, A: RecoveryAccounting, O: RecoveryWa
     let (mut poisoned, sentinel) = match sentinel {
         Some(Ok(sentinel)) => sentinel,
         Some(Err(error)) => {
-            tracing::error!(target: "recovery", "send-log sentinel scan failed for peer {peer_fp}: {error}");
+            tracing::error!(target: "recovery", peer_id = %peer_fp, %error, "send-log sentinel scan failed");
             return ReconcileResult::Incomplete;
         }
         None => return ReconcileResult::Incomplete,
@@ -496,9 +496,7 @@ pub async fn reconcile_peer<S: ClientStore, A: RecoveryAccounting, O: RecoveryWa
                     "same-epoch complete miss for recorded sentinel {}:{}",
                     effect.incarnation, effect.seq
                 );
-                tracing::error!(target: "recovery",
-                    "FED_LEDGER_EPOCH_POISON peer={peer_fp} epoch={peer_ledger_epoch}: {reason}"
-                );
+                tracing::error!(target: "recovery", peer_id = %peer_fp, epoch = %peer_ledger_epoch, detail = reason.as_str(), "FED_LEDGER_EPOCH_POISON: a recorded call is missing from the peer's complete send log");
                 let latched = permit
                     .work
                     .recovery_poison
@@ -524,7 +522,7 @@ pub async fn reconcile_peer<S: ClientStore, A: RecoveryAccounting, O: RecoveryWa
     let rows = match rows {
         Some(Ok(rows)) => rows,
         Some(Err(error)) => {
-            tracing::error!(target: "recovery", "send-log recovery scan failed for peer {peer_fp}: {error}");
+            tracing::error!(target: "recovery", peer_id = %peer_fp, %error, "send-log recovery scan failed");
             return ReconcileResult::Incomplete;
         }
         None => return ReconcileResult::Incomplete,
@@ -714,7 +712,7 @@ async fn persist_pending_poison<S: ClientStore, O: RecoveryWaiters>(
     {
         Some(Ok(())) => true,
         Some(Err(error)) => {
-            tracing::error!(target: "recovery", "failed to persist pending epoch poison: {error}");
+            tracing::error!(target: "recovery", %error, "failed to persist pending epoch poison");
             false
         }
         None => false,
@@ -738,7 +736,7 @@ async fn store_unit<S: ClientStore, T: Send + 'static>(
     {
         Ok(result) => Some(result),
         Err(error) => {
-            tracing::error!(target: "recovery", "send-log recovery store work did not finish: {error}");
+            tracing::error!(target: "recovery", %error, "send-log recovery store work did not finish");
             None
         }
     }
@@ -768,20 +766,12 @@ pub fn owned_row_action(effect: &EffectRef, row: Option<SendLogRow>) -> OwnedRow
                 Some("response") => CallFrameKind::Response,
                 Some("error") => CallFrameKind::Error,
                 other => {
-                    tracing::warn!(target: "recovery",
-                        "send-log recovery cannot deliver {}:{}: its recorded row has outcome kind {other:?}, not response or error",
-                        effect.incarnation,
-                        effect.seq
-                    );
+                    tracing::warn!(target: "recovery", incarnation = %effect.incarnation, seq = effect.seq, detail = other.unwrap_or("none"), "send-log recovery cannot deliver an effect: recorded outcome kind is not response or error");
                     return OwnedRowAction::Stop;
                 }
             };
             let Some(body) = body else {
-                tracing::warn!(target: "recovery",
-                    "send-log recovery cannot deliver {}:{}: its recorded row has no outcome body",
-                    effect.incarnation,
-                    effect.seq
-                );
+                tracing::warn!(target: "recovery", incarnation = %effect.incarnation, seq = effect.seq, "send-log recovery cannot deliver an effect: its recorded row has no outcome body");
                 return OwnedRowAction::Stop;
             };
             OwnedRowAction::Deliver(RecoverySettlement::Recorded { kind, body, binary })
@@ -1003,11 +993,7 @@ pub async fn reconcile_live_effect<S: ClientStore, A: RecoveryAccounting>(
                 }
                 Some(Ok(None)) | None => ReconcileResult::Incomplete,
                 Some(Err(error)) => {
-                    tracing::error!(target: "recovery",
-                        "live settlement of {}:{} could not read its send-log row: {error}",
-                        effect.incarnation,
-                        effect.seq
-                    );
+                    tracing::error!(target: "recovery", incarnation = %effect.incarnation, seq = effect.seq, %error, "live settlement could not read its send-log row");
                     ReconcileResult::Incomplete
                 }
             }
@@ -1049,11 +1035,7 @@ async fn query_with_retries(
                 sleep(EFFECT_STATUS_BUSY_BACKOFF * attempt as u32).await;
             }
             Ok(StatusQueryAnswer::Busy { .. }) => {
-                tracing::warn!(target: "recovery",
-                    "effect_status stayed busy for {}:{} after {EFFECT_STATUS_BUSY_RETRIES} tries",
-                    effect.incarnation,
-                    effect.seq
-                );
+                tracing::warn!(target: "recovery", incarnation = %effect.incarnation, seq = effect.seq, retry_count = EFFECT_STATUS_BUSY_RETRIES, "effect_status stayed busy after all retries");
                 return Err(RecoveryStop::Incomplete);
             }
             Ok(answer) => return Ok(answer),
@@ -1124,19 +1106,11 @@ pub fn settle_recorded<S: ClientStore, A: RecoveryAccounting>(
             true
         }
         Ok(SettlementTransition::Conflict) => {
-            tracing::error!(target: "recovery",
-                "send-log recovery recorded settlement conflicted for {}:{}",
-                effect.incarnation,
-                effect.seq
-            );
+            tracing::error!(target: "recovery", incarnation = %effect.incarnation, seq = effect.seq, "send-log recovery recorded settlement conflicted");
             false
         }
         Err(e) => {
-            tracing::error!(target: "recovery",
-                "send-log recovery recorded settlement failed for {}:{}: {e}",
-                effect.incarnation,
-                effect.seq
-            );
+            tracing::error!(target: "recovery", incarnation = %effect.incarnation, seq = effect.seq, error = %e, "send-log recovery recorded settlement failed");
             false
         }
     }
@@ -1155,19 +1129,11 @@ pub fn settle_state<S: ClientStore, A: RecoveryAccounting>(
             true
         }
         Ok(SettlementTransition::Conflict) => {
-            tracing::error!(target: "recovery",
-                "send-log recovery {state:?} settlement conflicted for {}:{}",
-                effect.incarnation,
-                effect.seq
-            );
+            tracing::error!(target: "recovery", incarnation = %effect.incarnation, seq = effect.seq, detail = ?state, "send-log recovery unrecorded settlement conflicted");
             false
         }
         Err(e) => {
-            tracing::error!(target: "recovery",
-                "send-log recovery {state:?} settlement failed for {}:{}: {e}",
-                effect.incarnation,
-                effect.seq
-            );
+            tracing::error!(target: "recovery", incarnation = %effect.incarnation, seq = effect.seq, error = %e, detail = ?state, "send-log recovery unrecorded settlement failed");
             false
         }
     }
@@ -1209,12 +1175,12 @@ pub async fn advance_watermark<S: ClientStore>(
                 // The session closed before the watermark could ride a
                 // keepalive. Nothing is lost: the next session derives its
                 // watermark again from the durable send log.
-                tracing::debug!(target: "recovery", "send-log recovery watermark not published for {peer_fp}: {error:?}");
+                tracing::debug!(target: "recovery", peer_id = %peer_fp, error = ?error, "send-log recovery watermark not published");
             }
         }
         Some(Ok(None)) | None => {}
         Some(Err(e)) => {
-            tracing::error!(target: "recovery", "send-log recovery watermark advance failed for {peer_fp}: {e}")
+            tracing::error!(target: "recovery", peer_id = %peer_fp, error = %e, "send-log recovery watermark advance failed")
         }
     }
 }
