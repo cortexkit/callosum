@@ -2,38 +2,57 @@
 
 use std::{
     collections::HashSet,
+    fmt::Display,
     future::{ready, Future},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use fed_core::{
-    identity::{IdentityProvider, ProviderError, PublicKey},
+    identity::{CloudSigner, IdentityProvider, ProviderError, PublicKey},
     pairing::{
         confirmation_words, display_safe, PairingVerdict, ProofChallenge, QrError, QrPayload,
         VerdictReader,
     },
+    rdv::{lower_pubkey_initiates, PipeSide},
     remote_pair::Decision,
     session::send_standalone_frame_bounded,
     transport::{initiate_qr_pairing, NoiseSession, RecordReader, TransportError},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    net::TcpStream,
-    time::{sleep_until, Instant},
+    sync::{Mutex, Notify},
+    time::{sleep, sleep_until, timeout, Instant},
 };
 
 use crate::{
-    control::RegistryStore,
-    dial::connect_direct_socket,
+    control::{RegistryStore, RelayControlError, RelayControlHandle},
+    dial::{
+        connect_through, request_leaf_relay_grant, DialError, DirectConnector, DirectStream,
+        TcpConnector,
+    },
     proof::{make_pairing_proof, AppProof, PairingProofOutcome, ProofSettlement},
+    relay_pipe::open_relay_pipe,
     remote_pairing::registry_target,
-    ClientStore, StoreError,
+    ClientStore, RelayDialError, StoreError,
 };
 
 /// How long the phone waits for a result after the handshake. The computer
 /// decides within 120 s and then needs a moment to send it.
 const RESULT_WAIT: Duration = Duration::from_secs(130);
+/// How long the direct addresses have to themselves. In the same network one of
+/// them has answered by then, so no relay is opened. Elsewhere nobody waits for
+/// dead addresses to time out.
+const RELAY_HEAD_START: Duration = Duration::from_secs(1);
+/// How long the relay's pipe may take to open after the grant. A computer that
+/// doesn't show a code any more never takes its end of the pipe, and the grant
+/// stays valid for a minute. The person shouldn't look at "Connecting" for that
+/// long.
+const PIPE_WAIT: Duration = Duration::from_secs(15);
+
+/// What [`PairedComputer::address`] says when the pairing went over the
+/// account's relay.
+pub const RELAY_ADDRESS: &str = "relay";
 
 /// What [`pair_by_qr`] needs.
 pub struct QrPairing<S> {
@@ -49,6 +68,15 @@ pub struct QrPairing<S> {
     /// Addresses such as `192.0.2.1:9444` that the app knows from elsewhere, for
     /// example from the local network. They're tried after those in the code.
     pub addresses: Vec<String>,
+    /// The account connection, which asks for a relay, and this device's signing
+    /// key. With them the pairing also works where no address of the computer can
+    /// be reached. `None` tries only the addresses.
+    ///
+    /// It takes a device whose key sorts lower than the computer's, because only
+    /// that one may open a relay. A key from
+    /// [`generate_for_app`](fed_core::identity::DeviceKeypair::generate_for_app)
+    /// always does. With another key the relay is left out.
+    pub relay: Option<(RelayControlHandle, Arc<dyn CloudSigner>)>,
     /// Proves that the app is a genuine release build, or `None`.
     pub proof: Option<Arc<dyn AppProof>>,
 }
@@ -58,7 +86,7 @@ pub struct QrPairing<S> {
 #[non_exhaustive]
 pub enum QrPairingProgress {
     /// The code is valid, it belongs to a computer of this account, and the
-    /// computer is being dialed.
+    /// computer is being dialed, at its addresses and over the relay.
     Connecting {
         /// The computer's name from the account's device list, safe to display.
         computer_name: String,
@@ -77,7 +105,10 @@ pub struct PairedComputer {
     pub key: PublicKey,
     /// Its name from the account's device list, safe to display.
     pub name: String,
-    /// The address that answered.
+    /// The address that answered, or [`RELAY_ADDRESS`] if the pairing went over
+    /// the account's relay. An app that keeps it to dial the computer later must
+    /// leave that one out, because it is no address.
+    /// [`direct_addresses`](fed_core::rdv::direct_addresses) does so.
     pub address: String,
 }
 
@@ -106,11 +137,18 @@ pub enum QrPairingResult {
     /// The code is too old, a newer one replaced it, or nobody typed the words
     /// in time. The phone's clock decides whether a scanned code is too old.
     Expired,
-    /// Something answered at an address, but no pairing came of it. A wrong or
-    /// used code, a phone that isn't in the computer's account, and a lost
-    /// connection look the same on purpose.
+    /// Something answered at an address or took the relay's pipe, but no pairing
+    /// came of it. A wrong or used code, a phone that isn't in the computer's
+    /// account, and a lost connection look the same on purpose.
     NoAnswer,
-    /// No connection could be opened to any of the addresses.
+    /// The computer isn't connected to the account right now, and nothing
+    /// answered at any of the addresses. It may be off or asleep, or have no
+    /// internet.
+    ComputerOffline,
+    /// No connection could be opened: neither to any of the addresses, nor over
+    /// the relay. The relay needs [`QrPairing::relay`], a computer that is
+    /// connected to the account and shows a code, and a key of this device that
+    /// sorts lower than the computer's.
     NoNetworkPath,
     /// The scanned text isn't one of our pairing codes.
     NotAPairingCode,
@@ -149,19 +187,36 @@ pub enum QrPairingFailure {
 /// A computer that is already paired gets no question, because the handshake
 /// completes only with the computer that holds the paired key.
 ///
-/// The addresses are tried one after the other. The first computer that proves
-/// it made this code gets the app's proof, if there is a hook, and only then are
-/// the words reported: a proof that arrives after the person has typed them is
-/// lost. The connection stays open until the computer's result, for 130 s at
-/// most.
+/// The addresses are tried one after the other. With [`QrPairing::relay`], the
+/// account's relay is tried beside them, from 1 s after the start or as soon as
+/// no address is left. So the two devices need not share a network, as long as
+/// both are connected to the account. A way that fails, or on which something
+/// other than the computer answers, doesn't rule out the other one. Only one
+/// handshake runs at a time, because the first one that reaches the computer
+/// uses up the code.
 ///
-/// Dropping the returned future cancels the pairing and saves nothing, unless
-/// `confirm` has already returned `Confirm`. A code works only once, so after
-/// any end that followed `Words` the computer must show a new one.
+/// The first computer that proves it made this code gets the app's proof, if
+/// [`QrPairing::proof`] is set, and only then are the words reported: a proof
+/// that arrives after the person has typed them is lost. The connection stays
+/// open until the computer's result, for 130 s at most.
+///
+/// Dropping the returned future cancels the pairing on both ways and saves
+/// nothing, unless `confirm` has already returned `Confirm`. A code works only
+/// once, so after any end that followed `Words` the computer must show a new one.
 ///
 /// `progress` is called in order from the task that polls this future. It must
 /// return quickly.
 pub async fn pair_by_qr<S: RegistryStore, C: Future<Output = Decision> + Send>(
+    request: QrPairing<S>,
+    progress: impl Fn(QrPairingProgress) + Send + Sync,
+    confirm: impl FnOnce(PairedComputer) -> C + Send,
+) -> QrPairingResult {
+    pair_through(&TcpConnector, request, progress, confirm).await
+}
+
+/// [`pair_by_qr`] with another way to reach direct addresses, for tests.
+pub(crate) async fn pair_through<S: RegistryStore, C: Future<Output = Decision> + Send>(
+    connector: &dyn DirectConnector,
     request: QrPairing<S>,
     progress: impl Fn(QrPairingProgress) + Send + Sync,
     confirm: impl FnOnce(PairedComputer) -> C + Send,
@@ -177,7 +232,17 @@ pub async fn pair_by_qr<S: RegistryStore, C: Future<Output = Decision> + Send>(
     progress(QrPairingProgress::Connecting {
         computer_name: name.clone(),
     });
-    let (stream, noise, address) = match dial(&request, &code).await {
+    let dialer = Dialer {
+        request: &request,
+        code: &code,
+        connector,
+        handshake: Mutex::new(()),
+    };
+    let Connected {
+        stream,
+        noise,
+        address,
+    } = match dialer.dial().await {
         Ok(connected) => connected,
         Err(result) => return result,
     };
@@ -253,51 +318,183 @@ fn read_code(scan: &str, now_unix: u64) -> Result<QrPayload, QrPairingResult> {
     })
 }
 
-/// The one place that decides how the addresses are tried.
-async fn dial<S>(
-    request: &QrPairing<S>,
-    code: &QrPayload,
-) -> Result<(TcpStream, NoiseSession, String), QrPairingResult> {
-    let mut reached = false;
-    let mut tried = HashSet::new();
-    let hints = code.hints.iter().map(ToString::to_string);
-    for address in hints.chain(request.addresses.iter().cloned()) {
-        if !tried.insert(address.clone()) {
-            continue;
-        }
-        let mut stream = match connect_direct_socket(&address, ready(true)).await {
-            Ok(stream) => stream,
-            Err(error) => {
-                tracing::debug!(target: "fed_client", %address, %error, "QR pairing address failed");
+/// A connection to the computer whose handshake proved that it made the code.
+struct Connected {
+    stream: DirectStream,
+    noise: NoiseSession,
+    address: String,
+}
+
+/// The one place that decides which ways to the computer are tried, and when.
+struct Dialer<'a, S> {
+    request: &'a QrPairing<S>,
+    code: &'a QrPayload,
+    connector: &'a dyn DirectConnector,
+    /// Held during a handshake, by whichever way does it. The computer marks the
+    /// code as used before it answers, so of two handshakes at once the one that
+    /// is thrown away could be the one that used the code. The lock is fair: a
+    /// pipe that waits has its turn before the next address does.
+    handshake: Mutex<()>,
+}
+
+impl<S> Dialer<'_, S> {
+    /// Try the direct addresses, and the relay beside them. The first completed
+    /// handshake wins, and returning drops the other way with whatever it was
+    /// opening. An error is the result of the pairing.
+    async fn dial(&self) -> Result<Connected, QrPairingResult> {
+        let no_address_left = Notify::new();
+        let direct = async {
+            let ended = self.direct().await;
+            no_address_left.notify_one();
+            ended
+        };
+        let relay = async {
+            tokio::select! {
+                biased;
+                () = no_address_left.notified() => {}
+                () = sleep(RELAY_HEAD_START) => {}
+            }
+            self.relay().await
+        };
+        tokio::pin!(direct, relay);
+        let (ended, other) = tokio::select! {
+            biased;
+            ended = &mut direct => match ended {
+                Err(ended) => (ended, relay.await),
+                connected => return connected,
+            },
+            ended = &mut relay => match ended {
+                Err(ended) => (ended, direct.await),
+                connected => return connected,
+            },
+        };
+        other.map_err(|other| {
+            if says_more(&other) > says_more(&ended) {
+                other
+            } else {
+                ended
+            }
+        })
+    }
+
+    async fn direct(&self) -> Result<Connected, QrPairingResult> {
+        let mut result = QrPairingResult::NoNetworkPath;
+        let mut tried = HashSet::new();
+        let hints = self.code.hints.iter().map(ToString::to_string);
+        for address in hints.chain(self.request.addresses.iter().cloned()) {
+            if !tried.insert(address.clone()) {
                 continue;
             }
+            let stream = match connect_through(self.connector, &address).await {
+                Ok(stream) => stream,
+                Err(error) => {
+                    log_no_connection(&address, &error);
+                    continue;
+                }
+            };
+            match self.shake_hands(stream, address).await {
+                Err(QrPairingResult::NoAnswer) => result = QrPairingResult::NoAnswer,
+                ended => return ended,
+            }
+        }
+        Err(result)
+    }
+
+    async fn relay(&self) -> Result<Connected, QrPairingResult> {
+        let computer = self.code.computer_key;
+        let failed = |error: &dyn Display| {
+            log_no_connection(RELAY_ADDRESS, error);
+            QrPairingResult::NoNetworkPath
         };
-        reached = true;
+        let Some((control, signer)) = &self.request.relay else {
+            return Err(QrPairingResult::NoNetworkPath);
+        };
+        let identity = &self.request.identity;
+        if !lower_pubkey_initiates(identity.public_key(), computer) {
+            return Err(failed(&"this device's key isn't the lower one"));
+        }
+        let ticket = request_leaf_relay_grant(control, computer, || ready(true))
+            .await
+            .map_err(|error| {
+                let result = failed(&error);
+                match error {
+                    DialError::Grant(RelayControlError::Refused { code, .. })
+                        if code == "target_offline" =>
+                    {
+                        QrPairingResult::ComputerOffline
+                    }
+                    _ => result,
+                }
+            })?;
+        if ticket.grant().side != PipeSide::A {
+            return Err(failed(&"the grant is for the other side of the pipe"));
+        }
+        let opening = open_relay_pipe(
+            identity.as_ref(),
+            signer.as_ref(),
+            computer,
+            &ticket,
+            |_| {},
+        );
+        let pipe = match timeout(PIPE_WAIT, opening).await {
+            Ok(Ok(pipe)) => pipe,
+            Ok(Err(RelayDialError::PopProvider(error))) => {
+                return Err(QrPairingResult::Failed(QrPairingFailure::Identity(error)))
+            }
+            Ok(Err(error)) => return Err(failed(&error)),
+            Err(_) => return Err(failed(&"the computer didn't take its end of the pipe")),
+        };
+        self.shake_hands(Box::new(pipe), RELAY_ADDRESS.into()).await
+    }
+
+    /// `NoAnswer` means that another way may still work.
+    async fn shake_hands(
+        &self,
+        mut stream: DirectStream,
+        address: String,
+    ) -> Result<Connected, QrPairingResult> {
+        let _only_one = self.handshake.lock().await;
         // The computer marks the code as used before it answers. Leaving early
         // would waste the code, so this waits for the full handshake limit and not
         // for the shorter one of an ordinary dial.
-        match initiate_qr_pairing(
+        let shaken = initiate_qr_pairing(
             &mut stream,
-            Arc::clone(&request.identity),
-            code.computer_key,
-            &code.secret,
+            Arc::clone(&self.request.identity),
+            self.code.computer_key,
+            &self.code.secret,
         )
-        .await
-        {
-            Ok(noise) => return Ok((stream, noise, address)),
+        .await;
+        match shaken {
+            Ok(noise) => Ok(Connected {
+                stream,
+                noise,
+                address,
+            }),
             Err(TransportError::Provider(error)) => {
-                return Err(QrPairingResult::Failed(QrPairingFailure::Identity(error)))
+                Err(QrPairingResult::Failed(QrPairingFailure::Identity(error)))
             }
             Err(error) => {
                 tracing::debug!(target: "fed_client", %address, %error, "QR pairing handshake failed");
+                Err(QrPairingResult::NoAnswer)
             }
         }
     }
-    Err(if reached {
-        QrPairingResult::NoAnswer
-    } else {
-        QrPairingResult::NoNetworkPath
-    })
+}
+
+/// Which of two failed ways to report: the one with the higher number.
+fn says_more(failure: &QrPairingResult) -> u8 {
+    match failure {
+        QrPairingResult::NoNetworkPath => 0,
+        QrPairingResult::ComputerOffline => 1,
+        QrPairingResult::NoAnswer => 2,
+        // The app's own key is something to repair, so it isn't hidden behind
+        // what the network did.
+        _ => 3,
+    }
+}
+
+fn log_no_connection(address: &str, error: &dyn Display) {
+    tracing::debug!(target: "fed_client", %address, %error, "QR pairing address failed");
 }
 
 /// How the session ended, before the app and the store know about it.

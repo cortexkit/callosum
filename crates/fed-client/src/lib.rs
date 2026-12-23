@@ -5,7 +5,7 @@
 //! registry transactions that skip the leaf client's checks on which peers are
 //! paired, revoked or allowed to open a relay.
 //!
-//! `own-networks` is for apps on computers; it adds [`own_networks`], which
+//! `own-networks` is for apps on computers; it adds `own_networks`, which
 //! reads the networks that the computer is in.
 //!
 //! `store-tests` is for an app's own tests only; it adds `store_rules`, the

@@ -124,6 +124,11 @@ impl Routes {
         self.refresh();
     }
 
+    /// The account connection's relay, once this device has joined.
+    pub(crate) fn relay(&self) -> Option<RelayControlHandle> {
+        self.relay.get().cloned()
+    }
+
     /// Dial a computer this device has a pin for, in place of any other.
     pub(crate) fn connect(&self, peer: PublicKey, hints: Hints) -> Result<(), CoordinatorError> {
         let mut paired = self.paired();

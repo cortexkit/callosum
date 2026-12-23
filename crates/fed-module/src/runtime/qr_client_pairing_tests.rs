@@ -177,6 +177,7 @@ async fn scan(
         store: store.clone(),
         account_binding: "account-a".into(),
         addresses: vec![addr.to_string()],
+        relay: None,
         proof,
     };
     let result = tokio::time::timeout(

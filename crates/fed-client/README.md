@@ -69,6 +69,12 @@ that the person types on the computer. After the computer has granted, it asks
 the app whether the computer accepted the words, and only a yes saves the
 computer's key and returns `Paired`.
 
+Give `QrPairing::relay` the same account connection and signer as
+`LeafDialConfig::relay`. The pairing then also works when no address of the
+computer can be reached, for example from mobile data to a rented server. Both
+devices must be connected to the account. `PairedComputer::address` is then
+`RELAY_ADDRESS`, which is no address: don't dial it.
+
 A phone app proves that it is a genuine release build with one `proof::AppProof`
 hook. Give it to `ClientCoordinator::with_proof`, which uses it in each session
 and in remote pairing, and to `QrPairing::proof`. The library computes the

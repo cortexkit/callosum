@@ -96,7 +96,7 @@ pub(crate) trait DirectIo: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> DirectIo for T {}
 pub(crate) type DirectStream = Box<dyn DirectIo>;
 
-/// How a leaf link reaches a direct address. Tests replace TCP with streams in
+/// How a leaf link or a pairing by QR code reaches a direct address. Tests replace TCP with streams in
 /// memory, because a paused clock runs ahead of real sockets.
 #[async_trait]
 pub(crate) trait DirectConnector: Send + Sync {
@@ -114,6 +114,17 @@ impl DirectConnector for TcpConnector {
     }
 }
 
+/// Open one direct address within the time for one, without a handshake.
+pub(crate) async fn connect_through(
+    connector: &dyn DirectConnector,
+    address: &str,
+) -> Result<DirectStream, DialError> {
+    timeout(DIRECT_CANDIDATE_BUDGET, connector.connect(address))
+        .await
+        .map_err(|_| DialError::DirectTimeout)?
+        .map_err(DialError::Connect)
+}
+
 /// [`connect_direct_candidate`] for a leaf link, over its own connector.
 pub(crate) async fn connect_leaf_candidate(
     connector: &dyn DirectConnector,
@@ -125,10 +136,7 @@ pub(crate) async fn connect_leaf_candidate(
     if !admitted.await {
         return Err(DialError::NotAdmitted);
     }
-    let mut stream = timeout(DIRECT_CANDIDATE_BUDGET, connector.connect(address))
-        .await
-        .map_err(|_| DialError::DirectTimeout)?
-        .map_err(DialError::Connect)?;
+    let mut stream = connect_through(connector, address).await?;
     let noise = authenticate_direct(&mut stream, identity, peer).await?;
     Ok((stream, noise))
 }
