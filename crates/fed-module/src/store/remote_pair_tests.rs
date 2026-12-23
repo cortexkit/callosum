@@ -827,7 +827,7 @@ impl FirstAppRig {
                     "attempt",
                     computer,
                     &MachineId::from_bytes([0xcc; 16]),
-                    &MachineId::from_bytes([computer.as_bytes()[0]; 16]),
+                    &MachineId::from_bytes(*computer.as_bytes().first_chunk().unwrap()),
                     confirmed_with,
                     allow_remote_pairing,
                     now,

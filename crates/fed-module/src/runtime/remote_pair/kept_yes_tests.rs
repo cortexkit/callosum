@@ -209,7 +209,7 @@ impl Laptop {
                     "attempt",
                     window.target,
                     &MachineId::from_bytes([0xcc; 16]),
-                    &MachineId::from_bytes([window.target.as_bytes()[0]; 16]),
+                    &MachineId::from_bytes(*window.target.as_bytes().first_chunk().unwrap()),
                     confirmed_with,
                     false,
                     now,
