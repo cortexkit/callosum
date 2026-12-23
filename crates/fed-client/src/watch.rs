@@ -336,6 +336,11 @@ impl Watch {
     /// gives every notice whether or not this is called, and this takes none
     /// away. The future can be dropped and called again at any time.
     ///
+    /// The computer answers within about 90 seconds: that long it waits for a
+    /// module that is starting again. "Open" means that the module has the
+    /// request, not that it works on it. To find a module that hangs, call one of
+    /// its queries with a time limit.
+    ///
     /// If the computer refuses the watch, or the session closes first, this
     /// returns the error that the stream would have given; the stream is then
     /// finished. It can be called again and gives the same answer, also after
