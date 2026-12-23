@@ -87,8 +87,9 @@ impl LeafDialConfig {
 /// A reconnecting ordinary leaf link. Clones observe the same current session.
 /// Use one reconnecting link per peer on a coordinator. Dropping the last link
 /// handle stops that link without blocking, and says goodbye to the computer in
-/// the background; [`Self::close`] waits for that. Engine handover requires
-/// shutdown.
+/// the background; [`Self::close`] waits for that. Before another coordinator
+/// opens the same store, stop this one with [`Self::shutdown`], so that the two
+/// never write to it at the same time.
 pub struct ReconnectingSession<S> {
     engine: Arc<ClientCoordinator<S>>,
     current: watch::Receiver<LinkState>,
