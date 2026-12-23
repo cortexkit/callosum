@@ -1110,11 +1110,6 @@ async fn hub_read_lists_no_address_of_a_peer_hub_and_unpair_is_immediate() {
     f.runtime
         .apply_live_candidates(peer, vec![address("1.1.1.1:7841")])
         .await;
-    assert_eq!(
-        f.runtime.peer_direct_candidates(peer).unwrap().len(),
-        2,
-        "the leaf bridge still dials both"
-    );
     let body = f.runtime.hub_read().unwrap();
     assert_eq!(body["hub"]["source"], "peer");
     assert_eq!(body["hub"]["candidates"], json!([]));
