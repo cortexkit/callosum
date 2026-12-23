@@ -239,3 +239,98 @@ async fn check_now_finishes_when_its_caller_goes_away() {
     link.shutdown().await;
     assert_eq!(link.check_now().await, LinkCheck::Ended);
 }
+
+/// A connected link, and the computer's end of it to play by hand.
+async fn connected_by_hand() -> (
+    Rig,
+    ReconnectingSession<MemoryStore>,
+    DuplexStream,
+    NoiseSession,
+) {
+    let mut rig = Rig::new(&[("good", Site::Computer)]);
+    let link = rig.client.reconnect_leaf(rig.config.clone()).unwrap();
+    let (mut stream, mut noise) = rig.authenticate().await;
+    let mut hello = modern_hello();
+    hello.max_body_bytes = 8 << 20;
+    exchange_hello(&mut stream, &mut noise, &hello)
+        .await
+        .unwrap();
+    session(&link).await;
+    (rig, link, stream, noise)
+}
+
+/// Check the link while the computer sends a part of a large reply after each
+/// of these pauses, and return the result and how long the check took.
+async fn check_while_a_reply_arrives(
+    pauses: impl IntoIterator<Item = u64>,
+) -> (LinkCheck, Duration) {
+    let (_rig, link, mut stream, mut noise) = connected_by_hand().await;
+    let start = Instant::now();
+    let check = tokio::spawn(async move { (link.check_now().await, start.elapsed()) });
+    let header = call_frame_header(ORIGIN_INCARNATION, 1, "response", true, true, false);
+    let wire = encode_frame(&header, &vec![7; 1 << 20]).unwrap();
+    for (part, pause) in wire.chunks(60 * 1024).zip(pauses) {
+        tokio::time::sleep(Duration::from_secs(pause)).await;
+        if check.is_finished() {
+            break;
+        }
+        noise.send_all(&mut stream, part).await.unwrap();
+    }
+    check.await.unwrap()
+}
+
+fn assert_took(took: Duration, seconds: u64) {
+    let expected = Duration::from_secs(seconds);
+    assert!(
+        took >= expected && took < expected + Duration::from_millis(50),
+        "took {took:?} instead of {expected:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn check_now_keeps_a_session_on_which_a_large_reply_still_arrives() {
+    let (result, took) = check_while_a_reply_arrives([1; 15]).await;
+    assert_eq!(result, LinkCheck::Kept);
+    assert_took(took, 10);
+    // On a very slow connection a record takes seconds.
+    let (result, took) = check_while_a_reply_arrives([1, 4, 4, 4]).await;
+    assert_eq!(result, LinkCheck::Kept);
+    assert_took(took, 10);
+}
+
+#[tokio::test(start_paused = true)]
+async fn check_now_replaces_a_session_whose_large_reply_stops() {
+    let (result, took) = check_while_a_reply_arrives([1; 3]).await;
+    assert_eq!(result, LinkCheck::Dialing);
+    assert_took(took, 3 + 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn check_now_takes_no_proof_from_its_own_upload() {
+    let (_rig, link, mut stream, mut noise) = connected_by_hand().await;
+    let upload = OutboundFrame {
+        header_json: call_header(
+            ORIGIN_INCARNATION,
+            1,
+            "remote",
+            None,
+            None,
+            None,
+            ORIGIN_DEADLINE_MS,
+        ),
+        body: vec![7; 4 << 20],
+    };
+    session(&link).await.handle.send(upload).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let start = Instant::now();
+    let check = tokio::spawn(async move { (link.check_now().await, start.elapsed()) });
+    // The network takes a part of the upload every second.
+    while !check.is_finished() {
+        let mut bytes = Vec::new();
+        noise.recv_chunk(&mut stream, &mut bytes).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let (result, took) = check.await.unwrap();
+    assert_eq!(result, LinkCheck::Dialing);
+    assert_took(took, 10);
+}

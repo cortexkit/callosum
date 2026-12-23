@@ -38,10 +38,14 @@ use tokio::{
 
 #[path = "approvals.rs"]
 mod approvals;
+#[path = "arriving_answers.rs"]
+mod arriving_answers;
 #[path = "dial/check_now.rs"]
 mod check_now;
 #[path = "dial/ordinary.rs"]
 mod dial_ordinary;
+#[path = "late_changes.rs"]
+mod late_changes;
 #[path = "qr_pairing.rs"]
 mod qr_pairing;
 #[path = "dial/racing.rs"]
@@ -1649,7 +1653,7 @@ async fn dropped_leaf_call_mutation_settles_late_terminal() {
 }
 
 #[tokio::test]
-async fn dropped_leaf_call_mutation_fences_at_backstop() {
+async fn dropped_leaf_call_mutation_without_a_status_answer_ends_the_session() {
     assert_dropped_mutation_lifecycle(false).await;
 }
 
@@ -1705,7 +1709,12 @@ async fn assert_dropped_mutation_lifecycle(late_terminal: bool) {
         .expect("late terminal did not settle");
         wire.no_write().await;
     } else {
+        // The change is asked about on its session first. Unanswered, the
+        // question ends the session. The paused clock passes that wait.
+        tokio::time::pause();
+        wire.expect_status(&effect).await;
         assert!(matches!(wire.next_event().await, SessionEvent::Closed(_)));
+        tokio::time::resume();
         let mut successor = Wire::connect_origin(&client, true, true).await;
         let pass = successor.spawn_install(Arc::clone(&client));
         successor.expect_status(&effect).await;
@@ -1838,7 +1847,7 @@ async fn origin_deadline_during_recorded_settlement_reports_the_effect() {
 }
 
 #[tokio::test]
-async fn origin_deadline_during_live_status_releases_the_lane() {
+async fn origin_deadline_during_live_status_leaves_the_question_open() {
     let client = Arc::new(Client::new(MemoryStore::new()));
     let mut wire = Wire::connect_origin(&client, true, true).await;
     let session = wire.install_origin(&client).await;
@@ -1865,13 +1874,24 @@ async fn origin_deadline_during_live_status_releases_the_lane() {
         SendLogState::Unsettled
     ));
 
-    let mut successor = Wire::connect_origin(&client, true, true).await;
-    let installing = successor.spawn_install(Arc::clone(&client));
-    successor.expect_status(&effect).await;
-    successor
-        .status(&effect, EffectStatusKind::Recorded, false)
+    // The answer still settles the row, and the session goes on.
+    wire.status(&effect, EffectStatusKind::Recorded, false)
         .await;
-    timeout(GUARD, installing).await.unwrap().unwrap().unwrap();
+    timeout(GUARD, async {
+        while matches!(
+            row_state(&client, effect.clone()).await,
+            SendLogState::Unsettled
+        ) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        row_state(&client, effect).await,
+        SendLogState::Recorded { .. }
+    ));
+    assert!(!wire.origin.is_closed());
 }
 
 #[tokio::test]
@@ -1880,7 +1900,7 @@ async fn origin_mutation_advisory_times_out_and_leaves_row_unsettled() {
 }
 
 #[tokio::test]
-async fn timed_out_written_mutation_retires_transport_for_recovery() {
+async fn timed_out_mutation_without_a_status_answer_retires_transport_for_recovery() {
     assert_uncertain_mutation_retires_transport(false).await;
 }
 
@@ -1909,12 +1929,18 @@ async fn assert_uncertain_mutation_retires_transport(reply: bool) {
             },
         )
         .await;
-        // The uncertain outcome is first asked about on the live session.
-        // Unanswered, once the recovery bound passes the origin closes the
-        // session and leaves the row to reconnect recovery. The paused clock
-        // lets that bound pass without real waiting.
+    }
+    // The client first asks for the outcome on the same session: at once after
+    // an error that says the outcome is uncertain, or soon after the deadline
+    // if nothing came. If the question gets no answer in 10 seconds, the client
+    // closes the session, and the next connection's recovery settles the row.
+    // The paused clock passes that time without real waiting.
+    if reply {
         wire.expect_status(&effect).await;
         tokio::time::pause();
+    } else {
+        tokio::time::pause();
+        wire.expect_status(&effect).await;
     }
     assert!(matches!(wire.next_event().await, SessionEvent::Closed(_)));
     if reply {
@@ -1923,8 +1949,8 @@ async fn assert_uncertain_mutation_retires_transport(reply: bool) {
             "advisory returned before the caller's deadline without a recovery answer"
         );
         tokio::time::advance(Duration::from_millis(deadline_ms)).await;
-        tokio::time::resume();
     }
+    tokio::time::resume();
     let error = timeout(GUARD, call).await.unwrap().unwrap().unwrap_err();
     assert!(
         matches!(&error, OriginCallError::OutcomeUnknown { effect: actual, .. } if *actual == effect),

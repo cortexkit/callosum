@@ -6,15 +6,18 @@ use fed_core::{session::EchoError, time::LastHeard};
 
 use crate::OriginSession;
 
-/// How long the computer has to answer an echo request.
+/// How long the computer has to answer an echo request while no long frame
+/// arrives from it.
 pub(crate) const ECHO_WAIT: Duration = Duration::from_millis(1500);
-/// How long a large body that keeps arriving may put the answer off.
+/// How long a check may take at most. If parts of a long frame still arrive
+/// then, the connection works.
 pub(crate) const ECHO_LIMIT: Duration = Duration::from_secs(10);
 
 /// What a check of a connection led to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkCheck {
-    /// The other side answered, so the connection stays.
+    /// The other side answered, or a large reply was still arriving at the end
+    /// of the check. The connection stays.
     Kept,
     /// There is no working connection. A new attempt has begun, or begins as
     /// soon as the one already under way fails.

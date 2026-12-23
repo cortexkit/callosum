@@ -251,8 +251,11 @@ impl<S: ClientStore> ReconnectingSession<S> {
     ///   too old to be asked, is replaced without asking.
     /// - Otherwise the computer is asked. If it answers, the session and the
     ///   calls running on it stay as they are. The answer usually takes one
-    ///   network round trip; the check gives up after 1.5 seconds, or up to 10
-    ///   while a large reply is still arriving.
+    ///   network round trip, and the check gives up after 1.5 seconds.
+    /// - The computer can't answer in the middle of a large reply. While one
+    ///   arrives, the check gives up only if nothing more of it comes for 5
+    ///   seconds. If it is still arriving after 10 seconds, the connection
+    ///   works, and the session stays. Your own upload is no such proof.
     ///
     /// Replacing a connection loses no change: one whose outcome isn't known
     /// yet is settled with the computer after the reconnect and never sent

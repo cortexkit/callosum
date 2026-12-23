@@ -67,6 +67,11 @@ is all that a person or a settings file has to give your app.
 answer. If it returns an error instead, `OriginCallError::verdict` says whether
 the change certainly didn't run and may be sent again, or whether nobody knows.
 
+A change that isn't answered by its deadline returns `OutcomeUnknown`. The
+connection stays, and reads and watches go on. The library asks the computer
+what became of the change and sends the next one only when it knows. If the
+computer doesn't answer that either, the library connects again and asks then.
+
 ## Testing your own store
 
 A change runs exactly once only if your app's store keeps the rules in the

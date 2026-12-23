@@ -279,9 +279,11 @@ mod echo {
         );
     }
 
-    /// Start an echo while the far end delivers one part of a large body
-    /// every second, `parts` times, and return the result and how long it took.
-    async fn echo_while_a_body_arrives(parts: usize) -> (Result<(), EchoError>, Duration) {
+    /// Start an echo while the far end delivers part of a large body after each
+    /// of these pauses, and return the result and how long it took.
+    async fn echo_while_a_body_arrives(
+        pauses: impl IntoIterator<Item = u64>,
+    ) -> (Result<(), EchoError>, Duration) {
         let features = [FEATURE_ECHO_V1];
         let (driver, handle, _events, mut far) = far_end(&features, &features, 1 << 20).await;
         tokio::spawn(driver.run());
@@ -292,8 +294,8 @@ mod echo {
         far.asked().await;
         let body = call_with_body(1, 1024 * 1024);
         let wire = encode_frame(&body.header_json, &body.body).unwrap();
-        for part in wire.chunks(1024).take(parts) {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+        for (part, pause) in wire.chunks(1024).zip(pauses) {
+            tokio::time::sleep(Duration::from_secs(pause)).await;
             if asking.is_finished() {
                 break;
             }
@@ -303,15 +305,40 @@ mod echo {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn an_arriving_body_extends_the_wait_up_to_the_limit() {
+    async fn a_body_that_stops_arriving_ends_the_wait_after_five_seconds() {
         assert_eq!(
-            echo_while_a_body_arrives(3).await,
-            (Err(EchoError::Unanswered), Duration::from_secs(3) + QUIET)
+            echo_while_a_body_arrives([1; 3]).await,
+            (Err(EchoError::Unanswered), Duration::from_secs(3 + 5))
         );
-        assert_eq!(
-            echo_while_a_body_arrives(100).await,
-            (Err(EchoError::Unanswered), LIMIT)
-        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_that_still_arrives_at_the_limit_proves_the_session() {
+        assert_eq!(echo_while_a_body_arrives([1; 100]).await, (Ok(()), LIMIT));
+        let slow = std::iter::once(1).chain(std::iter::repeat(4));
+        assert_eq!(echo_while_a_body_arrives(slow).await, (Ok(()), LIMIT));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn our_own_upload_never_proves_the_session() {
+        let features = [FEATURE_ECHO_V1];
+        let (driver, handle, _events, mut far) = far_end(&features, &features, 64 * 1024).await;
+        tokio::spawn(driver.run());
+        handle.send(call_with_body(1, 2 << 20)).await.unwrap();
+        settle().await;
+        let asking = tokio::spawn(async move {
+            let start = Instant::now();
+            (handle.echo(QUIET, LIMIT).await, start.elapsed())
+        });
+        // The upload moves all the time, but the far end sends nothing.
+        while !asking.is_finished() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let mut plaintext = Vec::new();
+            noise_recv(&mut far.stream, &mut far.noise, &mut plaintext)
+                .await
+                .unwrap();
+        }
+        assert_eq!(asking.await.unwrap(), (Err(EchoError::Unanswered), LIMIT));
     }
 
     #[tokio::test(start_paused = true)]
