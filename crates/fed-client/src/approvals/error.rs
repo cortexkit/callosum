@@ -20,6 +20,9 @@ pub enum SignerError {
 pub struct Refusal {
     /// The service's code, such as `rate_limited`. It comes from this library's own table, so
     /// it never carries text the service chose.
+    ///
+    /// `merge_already_committed` means only that a link no longer waits. The service sends it
+    /// also when the link was stopped, so never show it as "linked".
     pub code: &'static str,
     pub status: u16,
     /// How long to wait, on the refusals that end by themselves.
@@ -39,6 +42,9 @@ pub enum ApprovalError {
     /// and one device. For a device's own removal, the approval key is of another account or
     /// device than the one to remove.
     AccountMismatch,
+    /// A link of two accounts was to be approved. It can only be stopped; if nobody does, it
+    /// happens by itself. Nobody was asked and nothing was sent.
+    LinkCanOnlyBeStopped,
     /// The saved registration of the approval key is damaged. Register a key.
     InvalidRegistration,
     /// The service no longer takes this device token, because it expired or was revoked. Renew
@@ -81,6 +87,9 @@ impl fmt::Display for ApprovalError {
             Self::WrongCredential => "the device token doesn't belong to this device",
             Self::AccountMismatch => {
                 "the device token, the approval key and the card don't belong together"
+            }
+            Self::LinkCanOnlyBeStopped => {
+                "a link of two accounts can only be stopped; otherwise it happens by itself"
             }
             Self::InvalidRegistration => "the saved approval key registration is damaged",
             Self::RenewToken => "the device token must be renewed",

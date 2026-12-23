@@ -1,7 +1,7 @@
 //! The exact pipe-separated lines a computer signs or hashes in CortexKit Account's device
 //! approval protocol: the approval fingerprint (F) whose digest gives a device's 12-digit code,
-//! approve and cancel lines (A), possession lines (P), removal lines, and the computer pair's
-//! possession line (Q). The account service's published test vectors pin every one.
+//! approve and cancel lines (A), possession lines (P), removal lines, the line that stops the
+//! merge of two accounts (M), and the computer pair's possession line (Q). The account service's published test vectors pin every one.
 //!
 //! A computer pair is one enrollment that adds a new computer's account machine key and its
 //! Connected Devices keys together, behind one code and one approval. `pair` appears only as a
@@ -777,6 +777,45 @@ impl Removal {
             &self.challenge.nonce.0,
             &self.challenge.expires_at_ms.0.to_string(),
         ]))
+    }
+}
+
+/// Stops the merge of two accounts that still waits. A device of either account may sign it,
+/// so the line names both accounts and the one the signer belongs to. Only phones sign it here.
+pub struct MergeCancel {
+    pub merge_id: Ulid,
+    pub merge_version: PositiveDecimal,
+    pub primary_account: Ulid,
+    pub primary_lifecycle_generation: Decimal,
+    pub secondary_account: Ulid,
+    pub secondary_lifecycle_generation: Decimal,
+    pub actor_account: Ulid,
+    pub actor: X25519PublicKey,
+    pub actor_approval_generation: PositiveDecimal,
+    pub phone_key_id: Ulid,
+    pub challenge: Challenge,
+}
+
+impl MergeCancel {
+    pub fn build(&self) -> Transcript {
+        transcript(&[
+            "ck-phone-device-merge-cancel-v1",
+            "account.cortexkit.io",
+            &self.merge_id.0,
+            &self.merge_version.0 .0.to_string(),
+            &self.primary_account.0,
+            &self.primary_lifecycle_generation.0.to_string(),
+            &self.secondary_account.0,
+            &self.secondary_lifecycle_generation.0.to_string(),
+            &self.actor_account.0,
+            "rendezvous",
+            &self.actor.0 .0,
+            &self.actor_approval_generation.0 .0.to_string(),
+            &self.phone_key_id.0,
+            &self.challenge.id.0,
+            &self.challenge.nonce.0,
+            &self.challenge.expires_at_ms.0.to_string(),
+        ])
     }
 }
 
