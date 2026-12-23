@@ -891,7 +891,8 @@ Three codes of the table need care:
 
 - `removal_conflict` on `decide: authorize` means that the removal is already
   stored and only a later step failed. A client MUST treat it like a missing
-  answer and MUST NOT show the device as "not removed".
+  answer and MUST NOT show the device as "not removed". It never comes for
+  `decide: cancel`.
 - `enrollment_conflict` on a decision is also the answer for a card that another
   device decided after the challenge was fetched; `enrollment_cancelled` isn't
   guaranteed there. The client reads the list again and shows what it says.
@@ -915,6 +916,9 @@ twice.
   The same holds when the repeat gets a refusal that doesn't depend on the
   challenge, such as `revoked` or `rate_limited`, because the service may give
   it before it looks for the stored answer.
+- `GET /v1/device/removals` keeps decided removals. After an unconfirmed
+  `authorize`, the phone finds the outcome there under the same `removal_id`, as
+  `retiring` or `removed`.
 - A device's removal of itself (`/v1/device/removals/self`) is the exception.
   After the expiry its repeat answers `challenge_expired` although the removal
   may count, so a client MUST NOT take that answer as "not removed".
