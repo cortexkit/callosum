@@ -44,43 +44,6 @@ fn spawn_change(
     })
 }
 
-/// A watch that nobody reads must not end one that is read at once.
-#[tokio::test(start_paused = true)]
-async fn an_unread_watch_does_not_end_another_one() {
-    let client = Arc::new(Client::new(MemoryStore::new()));
-    let mut hello = serving_hello();
-    hello.max_subscriptions = 4;
-    let (opening, mut computer) =
-        SlowComputer::connect_as(&client, &Keys::new(), hello, 1 << 20).await;
-    let session = computer.opened(opening, 1).await;
-    let mut watches = Vec::new();
-    for id in 1..=2 {
-        let watch = session
-            .open_watch("remote", "get.watch", b"{}".to_vec())
-            .await
-            .unwrap();
-        assert!(matches!(computer.next().await, FedHeader::Subscribe { .. }));
-        computer
-            .send(format!(r#"{{"type":"open","id":{id}}}"#).as_bytes(), b"")
-            .await;
-        watches.push(watch);
-    }
-    let mut read_at_once = watches.pop().unwrap();
-    let _unread = watches.pop().unwrap();
-    // 32 notices of the largest size that a computer relays, all for the watch
-    // that the app doesn't read.
-    let notice = vec![b' '; 256 * 1024];
-    for _ in 0..32 {
-        computer.send(br#"{"type":"notice","id":1}"#, &notice).await;
-    }
-    computer.send(br#"{"type":"notice","id":2}"#, b"{}").await;
-    let got = timeout(GUARD, read_at_once.next()).await.expect("an item");
-    assert!(
-        matches!(&got, Some(Ok(body)) if body == b"{}"),
-        "the watch that is read got {got:?}"
-    );
-}
-
 /// The app asked for the second change to wait for the first. The computer
 /// says that the first has no outcome yet, which is also its answer while the
 /// change is still running.

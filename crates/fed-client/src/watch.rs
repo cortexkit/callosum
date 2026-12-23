@@ -1,15 +1,12 @@
 //! Origin subscriptions belong to one transport, never to its successor.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt,
     future::{poll_fn, Future},
     pin::Pin,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
-    task::{Context, Poll},
+    sync::{Arc, Mutex},
+    task::{Context, Poll, Waker},
 };
 
 use fed_core::{
@@ -18,12 +15,7 @@ use fed_core::{
     strict_json::MAX_SAFE_INT,
 };
 use futures_util::Stream;
-use tokio::{
-    runtime::Handle,
-    sync::{mpsc, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore},
-    task::JoinHandle,
-    time::timeout,
-};
+use tokio::{runtime::Handle, sync::Mutex as AsyncMutex, task::JoinHandle, time::timeout};
 
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
@@ -34,7 +26,8 @@ use crate::{coordinator::QUEUE_TIMEOUT, work::Work};
 ///
 /// A phone gets everything at once that came in while its system had stopped the
 /// app, and the session's reader hands on many frames before the app's tasks get
-/// a turn. So there is room for much more than an app has open in normal use.
+/// a turn. So there is room for much more than an app has open in normal use. If
+/// it is used up all the same, the watch that holds the most of it ends.
 const WAITING_NOTICES: usize = 1024;
 const WAITING_BYTES: usize = 8 * 1024 * 1024;
 
@@ -66,8 +59,11 @@ pub enum WatchError {
     /// app read too slowly.
     Ended {
         /// The peer's reason, including reasons not known to this client.
-        /// `lagged` means that notices are missing after the last one, on either
-        /// side: read the data once in full and open the watch again.
+        /// `lagged` means that notices are missing after the last one that you
+        /// got. Either side can say it, and this library also does for notices
+        /// that were waiting to be read, because it drops them if the watches of
+        /// the connection hold too much together. Read the data once in full and
+        /// open the watch again.
         reason: String,
         /// The terminal body, without interpretation.
         body: Vec<u8>,
@@ -109,7 +105,8 @@ pub struct WatchSession {
     cap: Option<u64>,
     negotiated: bool,
     state: Mutex<State>,
-    waiting_bytes: Arc<Semaphore>,
+    /// Locked after `state` if both are needed, and never while a task is woken.
+    unread: Mutex<Unread>,
     closed: CancellationToken,
     retiring: CancellationToken,
     sending: AsyncMutex<()>,
@@ -124,16 +121,105 @@ struct State {
 
 struct Entry {
     opened: bool,
-    /// `None` after this side gave the watch up. The entry stays until the
-    /// peer's end, because the watch counts against the peer's limit that long.
-    sender: Option<mpsc::Sender<Waiting>>,
-    gave_up: Arc<AtomicBool>,
     unsubscribed: bool,
     runtime: Handle,
 }
 
-/// A frame that waits for the app. The permit holds its share of the bytes.
-type Waiting = (FedFrame, OwnedSemaphorePermit);
+/// The frames that wait for the app.
+#[derive(Default)]
+struct Unread {
+    /// All bytes in `queues`.
+    bytes: usize,
+    /// One queue for each [`Watch`] that the app has, also after the peer has
+    /// ended it.
+    queues: HashMap<u64, Queue>,
+}
+
+#[derive(Default)]
+struct Queue {
+    frames: VecDeque<FedFrame>,
+    bytes: usize,
+    /// This side gave the watch up and takes no more frames for it. Its entry in
+    /// [`State`] stays until the peer's end, because the watch counts against
+    /// the peer's limit that long.
+    gave_up: bool,
+    reader: Option<Waker>,
+}
+
+/// What a frame did to the queues.
+#[derive(Default)]
+struct Queued {
+    /// The watches that this side gave up to make room.
+    gave_up: Vec<u64>,
+    wake: Vec<Waker>,
+}
+
+impl Unread {
+    /// Add a frame to the queue of its watch. A watch that the app has dropped
+    /// has no queue and needs none.
+    fn push(&mut self, id: u64, frame: FedFrame) -> Queued {
+        let mut done = Queued::default();
+        let size = frame.body.len();
+        let Some(queue) = self.queues.get_mut(&id).filter(|queue| !queue.gave_up) else {
+            return done;
+        };
+        if queue.frames.len() >= WAITING_NOTICES || size > WAITING_BYTES {
+            // No other watch is to blame. The app can still read what waits.
+            queue.gave_up = true;
+            done.gave_up.push(id);
+            done.wake.extend(queue.reader.take());
+            return done;
+        }
+        while self.bytes + size > WAITING_BYTES {
+            let Some((&largest, queue)) = self
+                .queues
+                .iter_mut()
+                .max_by_key(|(&id, queue)| (queue.bytes, std::cmp::Reverse(id)))
+            else {
+                break;
+            };
+            self.bytes -= std::mem::take(&mut queue.bytes);
+            queue.frames = VecDeque::new();
+            queue.gave_up = true;
+            done.gave_up.push(largest);
+            done.wake.extend(queue.reader.take());
+            if largest == id {
+                return done;
+            }
+        }
+        if let Some(queue) = self.queues.get_mut(&id) {
+            self.bytes += size;
+            queue.bytes += size;
+            queue.frames.push_back(frame);
+            done.wake.extend(queue.reader.take());
+        }
+        done
+    }
+
+    /// The next frame for the app, or `None` if the watch lags. If neither is
+    /// there yet, the task is woken when it is.
+    fn poll_next(&mut self, id: u64, cx: &Context<'_>) -> Poll<Option<FedFrame>> {
+        let Some(queue) = self.queues.get_mut(&id) else {
+            return Poll::Pending;
+        };
+        if let Some(frame) = queue.frames.pop_front() {
+            queue.bytes -= frame.body.len();
+            self.bytes -= frame.body.len();
+            return Poll::Ready(Some(frame));
+        }
+        if queue.gave_up {
+            return Poll::Ready(None);
+        }
+        queue.reader = Some(cx.waker().clone());
+        Poll::Pending
+    }
+
+    fn remove(&mut self, id: u64) {
+        if let Some(queue) = self.queues.remove(&id) {
+            self.bytes -= queue.bytes;
+        }
+    }
+}
 
 impl WatchSession {
     /// Attach watch state to an existing transport, using its single writer.
@@ -151,7 +237,7 @@ impl WatchSession {
             cap: negotiated.peer_max_subscriptions.filter(|cap| *cap > 0),
             negotiated: negotiated.peer_supports_subscriptions(),
             state: Mutex::default(),
-            waiting_bytes: Arc::new(Semaphore::new(WAITING_BYTES)),
+            unread: Mutex::default(),
             closed: CancellationToken::new(),
             retiring: CancellationToken::new(),
             sending: AsyncMutex::default(),
@@ -203,8 +289,6 @@ impl WatchSession {
     ) -> Result<Watch, WatchError> {
         // Allocation and queue order must agree; the peer requires increasing IDs.
         let _sending = self.sending.lock().await;
-        let (sender, frames) = mpsc::channel(WAITING_NOTICES);
-        let gave_up = Arc::new(AtomicBool::new(false));
         let id = {
             let mut state = self
                 .state
@@ -217,6 +301,10 @@ impl WatchSession {
             {
                 return Err(WatchError::SessionClosed);
             }
+            let mut unread = self
+                .unread
+                .lock()
+                .map_err(|_| WatchError::StateUnavailable)?;
             let cap = self.serving_limit()?;
             if state.entries.len() as u64 >= cap {
                 return Err(WatchError::Limit);
@@ -231,19 +319,16 @@ impl WatchSession {
                 id,
                 Entry {
                     opened: false,
-                    sender: Some(sender),
-                    gave_up: Arc::clone(&gave_up),
                     unsubscribed: false,
                     runtime: Handle::current(),
                 },
             );
+            unread.queues.insert(id, Queue::default());
             id
         };
         let mut watch = Watch {
             session: Arc::clone(self),
             id,
-            frames,
-            gave_up,
             closed: Box::pin(self.closed.clone().cancelled_owned()),
             finished: false,
             sent: false,
@@ -273,8 +358,11 @@ impl WatchSession {
     /// Returns `false` for a non-watch frame, unknown ID or invalid transition.
     ///
     /// Never waits, because one slow watch must not hold up the session's other
-    /// frames. If the app leaves too much unread, only that watch ends, with
-    /// [`WatchError::Ended`] and the reason `lagged` after the notices that wait.
+    /// frames. If the app leaves too much unread, a watch ends with
+    /// [`WatchError::Ended`] and the reason `lagged`. If one watch has too many
+    /// notices waiting, that is this watch, and the app can still read them. If
+    /// all watches of the session together have too many bytes waiting, it is the
+    /// one with the most, and its notices that wait are dropped.
     pub fn deliver(self: &Arc<Self>, frame: FedFrame) -> bool {
         let (id, terminal, opened) = match &frame.header {
             FedHeader::Open { id } => (*id, false, false),
@@ -295,37 +383,25 @@ impl WatchSession {
         if entry.opened != opened {
             return false;
         }
+        let queued = {
+            let Ok(mut unread) = self.unread.lock() else {
+                return false;
+            };
+            unread.push(id, frame)
+        };
         entry.opened = true;
-        if let Some(sender) = &entry.sender {
-            if !self.queue(sender, frame) {
-                // The flag must be set before the queue closes, because the app
-                // looks at it when it finds the queue empty and closed.
-                entry.gave_up.store(true, Ordering::Release);
-                entry.sender = None;
-                if !terminal {
-                    self.send_unsubscribe(id, entry);
-                }
-            }
-        }
         if terminal {
             state.entries.remove(&id);
         }
+        for id in queued.gave_up {
+            // The peer has already ended a watch without an entry.
+            if let Some(entry) = state.entries.get_mut(&id) {
+                self.send_unsubscribe(id, entry);
+            }
+        }
+        drop(state);
+        queued.wake.into_iter().for_each(Waker::wake);
         true
-    }
-
-    /// Whether the frame found room. A watch that the app has dropped needs none.
-    fn queue(&self, sender: &mpsc::Sender<Waiting>, frame: FedFrame) -> bool {
-        let Some(room) = u32::try_from(frame.body.len()).ok().and_then(|bytes| {
-            Arc::clone(&self.waiting_bytes)
-                .try_acquire_many_owned(bytes)
-                .ok()
-        }) else {
-            return false;
-        };
-        !matches!(
-            sender.try_send((frame, room)),
-            Err(mpsc::error::TrySendError::Full(_))
-        )
     }
 
     /// Ask the peer once to end this watch, in the background.
@@ -352,8 +428,7 @@ impl WatchSession {
     /// Report that no further frames can arrive on this transport. Streams
     /// without a terminal yield `SessionClosed` after any already-queued notices.
     pub fn close(&self) {
-        // Watch senders can remain in a poisoned map. Wake their receivers
-        // independently of the map so none waits for those senders to drop.
+        // This wakes the watches without the map, which can be poisoned.
         self.closed.cancel();
         if let Ok(mut state) = self.state.lock() {
             state.entries.clear();
@@ -372,8 +447,6 @@ impl WatchSession {
 pub struct Watch {
     session: Arc<WatchSession>,
     id: u64,
-    frames: mpsc::Receiver<Waiting>,
-    gave_up: Arc<AtomicBool>,
     closed: Pin<Box<WaitForCancellationFutureOwned>>,
     finished: bool,
     sent: bool,
@@ -465,11 +538,23 @@ impl Watch {
         // Deliver already-queued notices and the peer's terminal before
         // reporting transport loss. Only an empty, still-open queue needs
         // the independent wakeup.
-        let frame = match self.frames.poll_recv(cx) {
-            Poll::Ready(waiting) => waiting.map(|(frame, _room)| frame),
+        let next = self.session.unread.lock().ok();
+        let next = next.map(|mut unread| unread.poll_next(self.id, cx));
+        let next = next.unwrap_or_else(|| {
+            // Notices may be missing without a trace, so nothing more can be
+            // read on this session.
+            self.session.handle.fence();
+            self.session.close();
+            Poll::Pending
+        });
+        let (frame, gave_up) = match next {
+            Poll::Ready(frame) => {
+                let gave_up = frame.is_none();
+                (frame, gave_up)
+            }
             Poll::Pending => {
                 std::task::ready!(self.closed.as_mut().poll(cx));
-                None
+                (None, false)
             }
         };
         let was_waiting = matches!(self.opening, Opening::Waiting);
@@ -500,7 +585,7 @@ impl Watch {
                 "unsubscribed" => Ok(WatchEnd::Unsubscribed),
                 _ => Err(WatchError::Ended { reason, body }),
             },
-            None if self.gave_up.load(Ordering::Acquire) => Err(WatchError::Ended {
+            None if gave_up => Err(WatchError::Ended {
                 reason: "lagged".into(),
                 body: Vec::new(),
             }),
@@ -547,6 +632,9 @@ impl Drop for Watch {
         } else {
             // Even without a local consumer the peer owns the slot until its terminal.
             self.request_unsubscribe();
+        }
+        if let Ok(mut unread) = self.session.unread.lock() {
+            unread.remove(self.id);
         }
     }
 }
@@ -666,9 +754,13 @@ mod tests {
         let (session, _transport) = watch_session().await;
         let mut watch = open_watch(&session).await;
         // `deliver` refuses this order, so the queue is filled directly.
-        let sender = session.state.lock().unwrap().entries[&1].sender.clone();
         for header in [FedHeader::Notice { id: 1 }, FedHeader::Open { id: 1 }] {
-            assert!(session.queue(sender.as_ref().unwrap(), frame(header, b"early")));
+            let queued = session
+                .unread
+                .lock()
+                .unwrap()
+                .push(1, frame(header, b"early"));
+            assert!(queued.gave_up.is_empty());
         }
         watch.opened().now_or_never().unwrap().unwrap();
         assert_eq!(
@@ -765,37 +857,62 @@ mod tests {
         assert!(watch.next().now_or_never().is_none(), "the watch goes on");
     }
 
+    const LARGE: usize = 256 * 1024;
+
+    /// Open watches that the computer has opened, too.
+    async fn opened_watches<const N: usize>(session: &Arc<WatchSession>) -> [Watch; N] {
+        let mut watches = Vec::new();
+        for _ in 0..N {
+            let watch = open_watch(session).await;
+            assert!(session.deliver(frame(FedHeader::Open { id: watch.id }, b"")));
+            watches.push(watch);
+        }
+        watches.try_into().ok().unwrap()
+    }
+
+    fn notice(session: &Arc<WatchSession>, watch: &Watch, body: &[u8]) {
+        assert!(session.deliver(frame(FedHeader::Notice { id: watch.id }, body)));
+    }
+
+    fn next(watch: &mut Watch) -> Option<Result<Vec<u8>, WatchError>> {
+        watch.next().now_or_never().expect("the watch has an item")
+    }
+
+    fn assert_lagged(watch: &mut Watch) {
+        let item = next(watch);
+        assert!(
+            matches!(&item, Some(Err(WatchError::Ended { reason, .. })) if reason == "lagged"),
+            "{item:?}"
+        );
+        assert!(next(watch).is_none());
+        assert_eq!(watch.end(), None);
+    }
+
     /// The watch that nobody reads ends; the session and its other watches stay.
     #[tokio::test]
     async fn only_the_watch_that_is_not_read_ends() {
-        for (body, fit) in [
-            (Vec::new(), WAITING_NOTICES - 1),
-            (vec![0; 256 * 1024], WAITING_BYTES / (256 * 1024)),
+        // With too many notices, those that wait can still be read. Those that
+        // take too many bytes are dropped.
+        for (body, fit, kept) in [
+            (Vec::new(), WAITING_NOTICES - 1, WAITING_NOTICES - 1),
+            (vec![0; LARGE], WAITING_BYTES / LARGE, 0),
         ] {
             let (session, _transport) = watch_session().await;
-            let mut unread = open_watch(&session).await;
-            let mut other = open_watch(&session).await;
-            for id in [unread.id, other.id] {
-                assert!(session.deliver(frame(FedHeader::Open { id }, b"")));
-            }
+            let [mut unread, mut other] = opened_watches(&session).await;
             for _ in 0..=fit {
-                assert!(session.deliver(frame(FedHeader::Notice { id: unread.id }, &body)));
+                notice(&session, &unread, &body);
             }
             // One that was on its way is dropped and breaks nothing.
-            assert!(session.deliver(frame(FedHeader::Notice { id: unread.id }, b"late")));
+            notice(&session, &unread, b"late");
 
-            for _ in 0..fit {
-                assert_eq!(unread.next().await.unwrap().unwrap(), body);
+            for _ in 0..kept {
+                assert_eq!(next(&mut unread).unwrap().unwrap(), body);
             }
-            assert!(matches!(
-                unread.next().await,
-                Some(Err(WatchError::Ended { reason, .. })) if reason == "lagged"
-            ));
-            assert!(unread.next().await.is_none());
+            assert_lagged(&mut unread);
 
             assert!(!session.handle.is_closed());
-            assert!(session.deliver(frame(FedHeader::Notice { id: other.id }, b"here")));
-            assert_eq!(other.next().await.unwrap().unwrap(), b"here");
+            notice(&session, &other, b"here");
+            assert_eq!(next(&mut other).unwrap().unwrap(), b"here");
 
             // The watch counts until the peer has ended it, and it is asked to.
             let entries = || session.state.lock().unwrap().entries.len();
@@ -809,6 +926,103 @@ mod tests {
             assert!(session.deliver(frame(end, b"")));
             assert_eq!(entries(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn the_watch_with_the_most_unread_bytes_makes_room() {
+        let (session, _transport) = watch_session().await;
+        let [mut less, mut more] = opened_watches(&session).await;
+        let half = WAITING_BYTES / LARGE / 2;
+        for _ in 0..half - 1 {
+            notice(&session, &less, &[1; LARGE]);
+        }
+        for _ in 0..=half {
+            notice(&session, &more, &[2; LARGE]);
+        }
+        // The watch that needs the room isn't the one that has to give it.
+        notice(&session, &less, &[3; LARGE]);
+        assert_lagged(&mut more);
+        for _ in 0..half - 1 {
+            assert_eq!(next(&mut less).unwrap().unwrap(), [1; LARGE]);
+        }
+        assert_eq!(next(&mut less).unwrap().unwrap(), [3; LARGE]);
+        assert_eq!(session.unread.lock().unwrap().bytes, 0);
+        assert!(less.next().now_or_never().is_none(), "the watch goes on");
+    }
+
+    #[tokio::test]
+    async fn a_watch_that_the_computer_has_ended_makes_room_too() {
+        let (session, _transport) = watch_session().await;
+        let [mut done, mut other] = opened_watches(&session).await;
+        for _ in 0..WAITING_BYTES / LARGE {
+            notice(&session, &done, &[0; LARGE]);
+        }
+        let (id, reason) = (done.id, "completed".into());
+        assert!(session.deliver(frame(FedHeader::End { id, reason }, b"")));
+        notice(&session, &other, b"here");
+        assert_eq!(next(&mut other).unwrap().unwrap(), b"here");
+        assert_lagged(&mut done);
+    }
+
+    #[tokio::test]
+    async fn notices_of_a_dropped_watch_take_no_room() {
+        let (session, _transport) = watch_session().await;
+        let [dropped, mut other] = opened_watches(&session).await;
+        let id = dropped.id;
+        for _ in 0..WAITING_BYTES / LARGE {
+            notice(&session, &dropped, &[0; LARGE]);
+        }
+        drop(dropped);
+        assert!(session.deliver(frame(FedHeader::Notice { id }, &[0; LARGE])));
+        assert_eq!(session.unread.lock().unwrap().bytes, 0);
+        notice(&session, &other, b"here");
+        assert_eq!(next(&mut other).unwrap().unwrap(), b"here");
+    }
+
+    #[tokio::test]
+    async fn a_reader_is_woken_by_the_next_notice_and_by_the_end_of_its_watch() {
+        let (session, _transport) = watch_session().await;
+        let [mut watch] = opened_watches(&session).await;
+        let id = watch.id;
+        let (item, mut items) = tokio::sync::mpsc::channel(1);
+        let reader = tokio::spawn(async move {
+            while let Some(next) = watch.next().await {
+                item.send(next).await.unwrap();
+            }
+        });
+        // Let the reader find its queue empty each time.
+        tokio::task::yield_now().await;
+        assert!(session.deliver(frame(FedHeader::Notice { id }, b"here")));
+        let got = timeout(GUARD, items.recv()).await.expect("a notice");
+        assert_eq!(got.unwrap().unwrap(), b"here");
+        tokio::task::yield_now().await;
+        // Too large for the whole room, so there is nothing to wait for.
+        let body = vec![0; WAITING_BYTES + 1];
+        assert!(session.deliver(frame(FedHeader::Notice { id }, &body)));
+        let got = timeout(GUARD, items.recv()).await.expect("the end");
+        assert!(matches!(got, Some(Err(WatchError::Ended { .. }))));
+        timeout(GUARD, reader).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_watch_ends_with_its_session_after_a_panic_in_the_queues() {
+        let (session, _transport) = watch_session().await;
+        let [mut watch] = opened_watches(&session).await;
+        assert!(std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _unread = session.unread.lock().unwrap();
+            panic!("poison the queues");
+        }))
+        .is_err());
+        assert!(!session.deliver(frame(FedHeader::Notice { id: watch.id }, b"lost")));
+        assert!(matches!(
+            session.open("module", "watch", b"{}".to_vec()).await,
+            Err(WatchError::StateUnavailable)
+        ));
+        assert!(matches!(
+            next(&mut watch),
+            Some(Err(WatchError::SessionClosed))
+        ));
+        assert!(next(&mut watch).is_none());
     }
 
     #[tokio::test]

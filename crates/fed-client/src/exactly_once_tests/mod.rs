@@ -70,6 +70,8 @@ mod status;
 mod store_rules;
 #[path = "verdicts.rs"]
 mod verdicts;
+#[path = "watches.rs"]
+mod watches;
 
 const PEER: &str = "peer";
 const ORIGIN_INCARNATION: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
