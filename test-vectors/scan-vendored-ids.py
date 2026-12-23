@@ -618,6 +618,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated push-targets v1.2 vectors)",
         "source_path": "crates/fed-module/src/push_targets.rs",
     },
+    "test-vectors/push-fcm-v1.1/README.md": {
+        "sha256": "12573749e2c46c0676f945f1552a959597d831968de9ecb513457ee848c23889",
+        "source_repo": "callosum (push-fcm-v1.1 samples)",
+        "source_path": "test-vectors/push-fcm-v1.1/README.md",
+    },
+    "test-vectors/push-fcm-v1.1/SHA256SUMS": {
+        "sha256": "f0985872542dc7f4a7f9d6823dfa51468f56e08df8fafd0febda78799b15f425",
+        "source_repo": "callosum (push-fcm-v1.1 samples)",
+        "source_path": "test-vectors/push-fcm-v1.1/README.md",
+    },
+    "test-vectors/push-fcm-v1.1/reader.json": {
+        "sha256": "cf72df26cb96b4927f7eea6da82ab69888bf76ff03ff52b1ca279d4f1ded5c60",
+        "source_repo": "callosum (push-fcm-v1.1 samples)",
+        "source_path": "test-vectors/push-fcm-v1.1/README.md",
+    },
     "test-vectors/push-fcm-v1/README.md": {
         "sha256": "b3e162755e0bb79e09c1333f0909aec9dbad5348d9925246ca957d06844e016f",
         "source_repo": "callosum (push-fcm-v1 samples)",

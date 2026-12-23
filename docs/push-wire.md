@@ -882,8 +882,9 @@ service.
 
 **The app draws every alert itself.** `kind` and `id` stand outside the seal, so
 only what it can open may change a notification that is already there. It opens
-`cks` with the same code and keys as every sealed message, and compares the
-sealed notification ID with `id`:
+`cks` with the same code and keys as every sealed message, and compares `id` with
+the ID that the sealed text carries for its kind, such as `askId` for a question
+and `notificationId` for a card or a confirmation:
 
 | What it finds | What it does |
 | --- | --- |
@@ -902,7 +903,9 @@ withdrawal come from different clocks: once ended, it stays ended until
 `expires_at_ms`. The app may forget an event time after 30 days.
 
 The samples in [`test-vectors/push-fcm-v1/`](../test-vectors/push-fcm-v1/README.md)
-pin the routes, the messages, the answers and what the app does.
+pin the routes, the messages, the answers and what the app does. For the last,
+use [`push-fcm-v1.1/reader.json`](../test-vectors/push-fcm-v1.1/README.md): it
+shows how a confirmation and a settled question really end.
 
 ### 4.4 Alerting is required through kind
 
@@ -4269,5 +4272,6 @@ the test-vector set that publishes them.
 | `computers-read-v1.3`, `computer-pairing-ops-v8` | Added Engram-only pairing and account facts to `callosum.computers_read` and the computer-only automatic `engram/backup-join` share. Existing computer lookup callers keep the same replies. |
 | `devices-local-network-v1` | Added the optional `self.local_network` member of `callosum.devices_read` and `callosum.devices_watch`, which says that macOS refuses `ck-callosum` the local network. |
 | `push-fcm-v1`, `push-submit-vectors-v3.4` | Added Android phones over Firebase Cloud Messaging: the issuer `fcm`, `DELETE /v1/push/route`, the data message and Google's answers (§3.1, §3.2, §4.1a, §4.3b). Readers of routes accept any well-formed issuer name. |
+| `push-fcm-v1.1` | Corrected the app's samples: a confirmation ends with `retraction`, not with `resolved`, and a settled question ends with `resolved` outside and `ask_resolved` inside the seal. Neither the service nor a sender changes. |
 | `android-proof-v1` | Added `callosum.own_proof_read` for phones, and the member `proof` for phones with an Android proof in the rows of `callosum.devices_read` and `callosum.devices_watch` and in the reply of `callosum.pairing_qr_confirm`. Rows and replies for every other device keep their bytes. |
 | `hub-set-v2`, `computer-pairing-ops-v9`, `device-approval-ops-v1.6`, `local-approval-key-v1.3`, `desktop-approver-v1.1` | A missing confirmation says why in `detail.reason` (Why a confirmation is missing), with a sentence for the person as its message; the codes are unchanged. **`callosum.remote_pairing_batch_open` has two new refusals:** `fed_operator_confirmation_refused` and `fed_operator_confirmation_backoff`. Before, it answered every failed confirmation with a batch that ended as declined; now only the person's own decline does. |
