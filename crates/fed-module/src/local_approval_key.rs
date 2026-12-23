@@ -187,9 +187,9 @@ where
     ])
     .to_string();
     let summary = if current.is_some() {
-        "Replace the approval key Alfonso Desktop uses to approve requests from this computer?"
+        "Replace the approval key Alfonso uses to approve requests from this computer?"
     } else {
-        "Let Alfonso Desktop use this key to approve requests from this computer?"
+        "Let Alfonso use this key to approve requests from this computer?"
     };
     let answer = if typed.is_some() {
         Ok(())
@@ -260,4 +260,4 @@ fn cancelled() -> HandlerOutcome {
 
 #[cfg(test)]
 #[path = "local_approval_key_tests.rs"]
-mod tests;
+pub(crate) mod tests;

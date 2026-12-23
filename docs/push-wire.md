@@ -2952,6 +2952,9 @@ after two minutes. It binds the stamped route, the requested key and the
 registration being changed. A stale confirmation does not change the key.
 See `test-vectors/local-approval-key-v1/` for samples, `local-approval-key-v1.3/`
 for the confirmation outcomes, and `local-approval-key-v1.2/` for the status.
+The wording of a prompt is not part of the contract: these sets, and the
+`desktop-approver` ones, still call the app "Alfonso Desktop", its name when they
+were recorded. An app shows the text that arrives.
 
 ### Local batch management on C
 

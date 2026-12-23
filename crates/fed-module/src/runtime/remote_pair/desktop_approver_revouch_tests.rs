@@ -80,7 +80,7 @@ async fn desktop_approver_revouch_vectors_match_production() {
             |summary| {
                 assert_eq!(
                     summary,
-                    "Let Alfonso Desktop on this computer answer approvals from \"Test VM\"?"
+                    "Let Alfonso on this computer answer approvals from \"Test VM\"?"
                 );
                 first_flag.store(true, Ordering::SeqCst);
                 std::future::ready(Ok(()))
@@ -162,7 +162,7 @@ async fn desktop_approver_revouch_vectors_match_production() {
             |summary| {
                 assert_eq!(
                     summary,
-                    "Let Alfonso Desktop on this computer answer approvals from \"Test VM\"?"
+                    "Let Alfonso on this computer answer approvals from \"Test VM\"?"
                 );
                 second_flag.store(true, Ordering::SeqCst);
                 std::future::ready(Ok(()))
@@ -202,7 +202,7 @@ async fn desktop_approver_revouch_vectors_match_production() {
             typed_flag.store(true, Ordering::SeqCst);
             assert_eq!(
                 summary,
-                "Let Alfonso Desktop on this computer answer approvals from \"Test VM\"?"
+                "Let Alfonso on this computer answer approvals from \"Test VM\"?"
             );
             std::future::ready(Err(
                 subc_client_rs::OperatorConfirmError::PresenceUnsupportedPlatform,
@@ -269,7 +269,7 @@ async fn desktop_approver_revouch_vectors_match_production() {
     let fixed_token = "00".repeat(16);
     let typed_challenge_request =
         json!({"method": crate::APPROVAL_KEY_CONFIRM_OPERATION, "params": params});
-    let typed_challenge_reply = json!({"code": crate::trust_confirmation::TYPED_REQUIRED, "message": "this platform requires typed operator confirmation", "detail": {"summary": "Let Alfonso Desktop on this computer answer approvals from \"Test VM\"?", "confirm": fixed_token.clone()}});
+    let typed_challenge_reply = json!({"code": crate::trust_confirmation::TYPED_REQUIRED, "message": "this platform requires typed operator confirmation", "detail": {"summary": "Let Alfonso on this computer answer approvals from \"Test VM\"?", "confirm": fixed_token.clone()}});
     let mut typed_retry_request =
         json!({"method": crate::APPROVAL_KEY_CONFIRM_OPERATION, "params": typed_params.clone()});
     typed_retry_request["params"]["confirm"] = json!(fixed_token.clone());
@@ -299,13 +299,16 @@ async fn desktop_approver_revouch_vectors_match_production() {
             },
         },
     });
-    let mut generated = serde_json::to_vec_pretty(&samples).unwrap();
-    generated.push(b'\n');
+    let mut generated = serde_json::to_string_pretty(&samples).unwrap();
+    generated.push('\n');
     if let Some(output) = std::env::var_os("WRITE_DESKTOP_APPROVER_REVOUCH_VECTORS") {
         std::fs::write(output, generated).unwrap();
     } else {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/desktop-approver-v2.3/cases.json");
-        assert_eq!(std::fs::read(path).unwrap(), generated);
+        assert_eq!(
+            crate::local_approval_key::tests::published_with_current_app_name(
+                "desktop-approver-v2.3"
+            ),
+            generated
+        );
     }
 }

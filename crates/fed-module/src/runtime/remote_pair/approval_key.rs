@@ -182,7 +182,7 @@ where
         key_fingerprint(key.as_bytes()),
     ])
     .to_string();
-    let summary = format!("Let Alfonso Desktop on this computer answer approvals from \"{name}\"?");
+    let summary = format!("Let Alfonso on this computer answer approvals from \"{name}\"?");
     let started = Instant::now();
     let mut queued = false;
     let cancelled = |queued, message| {

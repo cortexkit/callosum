@@ -71,19 +71,55 @@ async fn local_approval_key_vectors_match_production() {
     let rsa = json!({"registered":true,"registered_at_ms":300,"fingerprint":crate::approval_public_key::fixture::FINGERPRINT});
     let mut cases = Vec::new();
     for (name, value, time, prompt, expected) in [
-        ("register", &register_new, 100, Some("Let Alfonso Desktop use this key to approve requests from this computer?"), p256.clone()),
+        (
+            "register",
+            &register_new,
+            100,
+            Some("Let Alfonso use this key to approve requests from this computer?"),
+            p256.clone(),
+        ),
         ("register_same", &register_new, 200, None, p256),
-        ("replace", &replace, 300, Some("Replace the approval key Alfonso Desktop uses to approve requests from this computer?"), rsa.clone()),
+        (
+            "replace",
+            &replace,
+            300,
+            Some("Replace the approval key Alfonso uses to approve requests from this computer?"),
+            rsa.clone(),
+        ),
         ("status", &read, 400, None, rsa),
         ("remove", &remove, 500, None, json!({"removed":true})),
-        ("remove_absent", &remove, 600, None, json!({"removed":false})),
-        ("status_absent", &read, 700, None, json!({"registered":false})),
+        (
+            "remove_absent",
+            &remove,
+            600,
+            None,
+            json!({"removed":false}),
+        ),
+        (
+            "status_absent",
+            &read,
+            700,
+            None,
+            json!({"registered":false}),
+        ),
     ] {
-        let reply = call(&fixture.store, Some(CancellationToken::new()), value, time, prompt).await;
-        let HandlerOutcome::Response(bytes) = reply else { panic!("{name}: {reply:?}") };
+        let reply = call(
+            &fixture.store,
+            Some(CancellationToken::new()),
+            value,
+            time,
+            prompt,
+        )
+        .await;
+        let HandlerOutcome::Response(bytes) = reply else {
+            panic!("{name}: {reply:?}")
+        };
         assert_eq!(bytes, serde_json::to_vec(&expected).unwrap());
         cases.push(json!({"name":name,"caller":"trusted desktop route","request":value,"prompt":prompt,"reply":serde_json::from_slice::<Value>(&bytes).unwrap()}));
-        assert!(fixture.store.consent_key_owners().unwrap().is_empty(), "the local desktop has no peer route");
+        assert!(
+            fixture.store.consent_key_owners().unwrap().is_empty(),
+            "the local desktop has no peer route"
+        );
     }
     let outcome = call(&fixture.store, None, &register_new, 800, None).await;
     let HandlerOutcome::Error { code, message } = outcome else {
@@ -110,13 +146,28 @@ async fn local_approval_key_vectors_match_production() {
         "{}\n",
         serde_json::to_string_pretty(&json!({"version":1,"cases":cases})).unwrap()
     );
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/local-approval-key-v1/cases.json");
     if let Some(output) = std::env::var_os("WRITE_LOCAL_APPROVAL_KEY_VECTORS") {
         std::fs::write(output, generated).unwrap();
     } else {
-        assert_eq!(std::fs::read(path).unwrap(), generated.as_bytes());
+        assert_eq!(
+            published_with_current_app_name("local-approval-key-v1"),
+            generated
+        );
     }
+}
+
+/// The published samples in `test-vectors/<set>/cases.json`, with the name that
+/// today's prompts give the desktop app. It was "Alfonso Desktop" when the sets
+/// were published, and a published set never changes.
+pub(crate) fn published_with_current_app_name(set: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors")
+        .join(set)
+        .join("cases.json");
+    std::fs::read_to_string(path)
+        .unwrap()
+        .replace("Let Alfonso Desktop ", "Let Alfonso ")
+        .replace("approval key Alfonso Desktop ", "approval key Alfonso ")
 }
 
 /// The status also names this computer, with and without a registered key.
@@ -142,7 +193,7 @@ async fn local_approval_key_status_vectors_match_production() {
         ),
     ] {
         if registered {
-            let prompt = "Let Alfonso Desktop use this key to approve requests from this computer?";
+            let prompt = "Let Alfonso use this key to approve requests from this computer?";
             let app = Some(CancellationToken::new());
             let key = registration(&p256());
             let reply = call(&fixture.store, app, &key, 100, Some(prompt)).await;
@@ -359,16 +410,49 @@ async fn local_approval_key_confirmation_vectors_match_production() {
     let rsa_expected = json!({"registered":true,"registered_at_ms":300,"fingerprint":crate::approval_public_key::fixture::FINGERPRINT});
     let mut cases = Vec::new();
     for (name, value, time, prompt, expected) in [
-        ("register", &register_new, 100, Some("Let Alfonso Desktop use this key to approve requests from this computer?"), p256_expected.clone()),
+        (
+            "register",
+            &register_new,
+            100,
+            Some("Let Alfonso use this key to approve requests from this computer?"),
+            p256_expected.clone(),
+        ),
         ("register_same", &register_new, 200, None, p256_expected),
-        ("replace", &replace, 300, Some("Replace the approval key Alfonso Desktop uses to approve requests from this computer?"), rsa_expected.clone()),
+        (
+            "replace",
+            &replace,
+            300,
+            Some("Replace the approval key Alfonso uses to approve requests from this computer?"),
+            rsa_expected.clone(),
+        ),
         ("status", &read, 400, None, rsa_expected),
         ("remove", &remove, 500, None, json!({"removed":true})),
-        ("remove_absent", &remove, 600, None, json!({"removed":false})),
-        ("status_absent", &read, 700, None, json!({"registered":false})),
+        (
+            "remove_absent",
+            &remove,
+            600,
+            None,
+            json!({"removed":false}),
+        ),
+        (
+            "status_absent",
+            &read,
+            700,
+            None,
+            json!({"registered":false}),
+        ),
     ] {
-        let reply = call(&fixture.store, Some(tokio_util::sync::CancellationToken::new()), value, time, prompt).await;
-        let subc_client_rs::HandlerOutcome::Response(bytes) = reply else { panic!("{name}: {reply:?}") };
+        let reply = call(
+            &fixture.store,
+            Some(tokio_util::sync::CancellationToken::new()),
+            value,
+            time,
+            prompt,
+        )
+        .await;
+        let subc_client_rs::HandlerOutcome::Response(bytes) = reply else {
+            panic!("{name}: {reply:?}")
+        };
         assert_eq!(bytes, serde_json::to_vec(&expected).unwrap());
         cases.push(json!({"name":name,"caller":"trusted desktop route","request":value,"prompt":prompt,"reply":serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()}));
     }
@@ -379,7 +463,7 @@ async fn local_approval_key_confirmation_vectors_match_production() {
     assert_eq!(code, "fed_operator_app_only");
     cases.push(json!({"name":"unstamped_direct","caller":"direct without desktop stamp","request":register_new,"reply":{"code":code,"message":message}}));
     let fixed_confirm = "00".repeat(16);
-    let summary = "Let Alfonso Desktop use this key to approve requests from this computer?";
+    let summary = "Let Alfonso use this key to approve requests from this computer?";
     let challenge_request = registration(&p256());
     let challenge = serve(
         std::sync::Arc::clone(&fixture.store),
@@ -486,7 +570,7 @@ async fn local_approval_key_confirmation_vectors_match_production() {
     assert_eq!(code, "fed_operator_confirmation_refused");
     assert_eq!(message, "You declined. No change was made.");
     assert_eq!(detail, json!({"reason": "declined"}));
-    cases.push(json!({"name":"declined","caller":"trusted desktop route","request":replace,"prompt":"Replace the approval key Alfonso Desktop uses to approve requests from this computer?","reply":{"code":code,"message":message,"detail":detail}}));
+    cases.push(json!({"name":"declined","caller":"trusted desktop route","request":replace,"prompt":"Replace the approval key Alfonso uses to approve requests from this computer?","reply":{"code":code,"message":message,"detail":detail}}));
     // Not a published sample: the sentence for a missing setup will change.
     let not_set_up = serve(
         std::sync::Arc::clone(&fixture.store),
@@ -529,7 +613,7 @@ async fn local_approval_key_confirmation_vectors_match_production() {
     };
     assert_eq!(code, "fed_operator_confirmation_refused");
     assert_eq!(message, "the trusted desktop route or request closed");
-    cases.push(json!({"name":"route_closed","caller":"trusted desktop route","request":replace,"prompt":"Replace the approval key Alfonso Desktop uses to approve requests from this computer?","reply":{"code":code,"message":message}}));
+    cases.push(json!({"name":"route_closed","caller":"trusted desktop route","request":replace,"prompt":"Replace the approval key Alfonso uses to approve requests from this computer?","reply":{"code":code,"message":message}}));
     assert_eq!(
         fixture
             .store
@@ -571,7 +655,7 @@ async fn local_approval_key_confirmation_vectors_match_production() {
         detail,
         json!({"reason": "declined", "retry_after_ms": 30000})
     );
-    cases.push(json!({"name":"backoff","caller":"trusted desktop route","request":replace,"prompt":"Replace the approval key Alfonso Desktop uses to approve requests from this computer?","reply":{"code":code,"message":message,"detail":detail}}));
+    cases.push(json!({"name":"backoff","caller":"trusted desktop route","request":replace,"prompt":"Replace the approval key Alfonso uses to approve requests from this computer?","reply":{"code":code,"message":message,"detail":detail}}));
     assert_eq!(
         fixture
             .store
@@ -585,11 +669,12 @@ async fn local_approval_key_confirmation_vectors_match_production() {
         "{}\n",
         serde_json::to_string_pretty(&json!({"version": 1.3, "cases": cases})).unwrap()
     );
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/local-approval-key-v1.3/cases.json");
     if let Some(output) = std::env::var_os("WRITE_LOCAL_APPROVAL_KEY_V13_VECTORS") {
         std::fs::write(output, generated).unwrap();
     } else {
-        assert_eq!(std::fs::read(path).unwrap(), generated.as_bytes());
+        assert_eq!(
+            published_with_current_app_name("local-approval-key-v1.3"),
+            generated
+        );
     }
 }

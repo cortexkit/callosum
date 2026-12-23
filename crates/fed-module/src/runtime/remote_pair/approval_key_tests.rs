@@ -153,7 +153,7 @@ async fn send_and_capture(
                 assert!(!typed, "a valid typed retry does not prompt again");
                 assert_eq!(
                     summary,
-                    "Let Alfonso Desktop on this computer answer approvals from \"Test VM\"?"
+                    "Let Alfonso on this computer answer approvals from \"Test VM\"?"
                 );
                 ready(Ok(()))
             },
@@ -667,9 +667,12 @@ async fn desktop_approval_vectors_match_production() {
     if let Some(output) = std::env::var_os("WRITE_DESKTOP_APPROVER_VECTORS") {
         std::fs::write(output, generated).unwrap();
     } else {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/desktop-approver-v1.1/cases.json");
-        assert_eq!(std::fs::read_to_string(path).unwrap(), generated);
+        assert_eq!(
+            crate::local_approval_key::tests::published_with_current_app_name(
+                "desktop-approver-v1.1"
+            ),
+            generated
+        );
     }
 }
 
@@ -698,7 +701,7 @@ impl ModuleHandler for RecordedConfirmation {
                 assert!(self.app && request["params"].get("confirm").is_none());
                 assert_eq!(
                     summary,
-                    "Let Alfonso Desktop on this computer answer approvals from \"Test VM\"?"
+                    "Let Alfonso on this computer answer approvals from \"Test VM\"?"
                 );
                 ready(if self.typed {
                     Err(OperatorConfirmError::PresenceUnsupportedPlatform)
@@ -902,14 +905,17 @@ async fn desktop_approver_exchange_vectors_match_production() {
     samples["tag"] = json!("desktop-approver-v2.1");
     samples["approval_key_confirm"] = confirm_exchanges().await;
     samples["vault_hold"] = crate::runtime::desktop_held_vault_exchanges().await;
-    let mut generated = serde_json::to_vec_pretty(&samples).unwrap();
-    generated.push(b'\n');
+    let mut generated = serde_json::to_string_pretty(&samples).unwrap();
+    generated.push('\n');
     if let Some(output) = std::env::var_os("WRITE_DESKTOP_APPROVER_EXCHANGE_VECTORS") {
         std::fs::write(output, generated).unwrap();
     } else {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/desktop-approver-v2.1/cases.json");
-        assert_eq!(std::fs::read(path).unwrap(), generated);
+        assert_eq!(
+            crate::local_approval_key::tests::published_with_current_app_name(
+                "desktop-approver-v2.1"
+            ),
+            generated
+        );
     }
 }
 
