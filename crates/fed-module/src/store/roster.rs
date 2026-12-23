@@ -1090,6 +1090,8 @@ impl FedStore {
                 .ok_or_else(|| domain_error(StoreDomain::Roster, "roster_version overflow"))?;
             entry.roster_version = entry.roster_version.max(next);
             let before = super::consent_key::voucher_before(tx, &peer_hex)?;
+            let ending_keys =
+                super::consent_key::keys_ending_with_trust_reset(tx, &peer_hex, entry.provenance)?;
             tx.execute(
                 "INSERT INTO roster
                     (peer_pubkey_hex, provenance, roster_version, device_epoch,
@@ -1145,6 +1147,7 @@ impl FedStore {
                 ],
             )?;
             super::consent_key::voucher_after(tx, &peer_hex, before)?;
+            super::consent_key::end_keys(tx, &peer_hex, ending_keys)?;
             Ok(entry.clone())
         })?;
         Ok(result)
@@ -1776,6 +1779,8 @@ fn write_roster_entry_conn(
         device_class: _,
     } = entry;
     let before = super::consent_key::voucher_before(conn, peer_hex)?;
+    let ending_keys =
+        super::consent_key::keys_ending_with_trust_reset(conn, peer_hex, *provenance)?;
     conn.prepare_cached(
         "INSERT INTO roster
             (peer_pubkey_hex, provenance, roster_version, device_epoch,
@@ -1828,7 +1833,8 @@ fn write_roster_entry_conn(
         reenrollment_enrollment_id,
         i64::from(*resync_required),
     ])?;
-    super::consent_key::voucher_after(conn, peer_hex, before)
+    super::consent_key::voucher_after(conn, peer_hex, before)?;
+    super::consent_key::end_keys(conn, peer_hex, ending_keys)
 }
 
 pub(super) fn exposure_record_conn(

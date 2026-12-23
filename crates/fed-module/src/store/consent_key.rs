@@ -5,9 +5,11 @@
 //! belongs to one pairing of the phone: the row is keyed by the peer's static
 //! key and the pairing id (`<store incarnation>:<ceremony counter>`), and the
 //! unpair, re-pair and roster-retirement transactions delete it together with
-//! the pairing. The table is never part of a trust export, and a trust import
-//! clears it, so a restored store starts with no keys. The local desktop's
-//! approval key lives here too, but is not associated with a pairing.
+//! the pairing. So do the transactions that store the device's removal from the
+//! account and that reset its trust after it was enrolled again. The table is
+//! never part of a trust export, and a trust import clears it, so a restored
+//! store starts with no keys. The local desktop's approval key lives here too,
+//! but is not associated with a pairing.
 //! Explicit removals survive a restore separately from the active keys.
 
 use super::*;
@@ -351,13 +353,23 @@ fn write_key(
             )?;
         }
     }
+    // A device keeps its key, so the same one comes back after a new pairing.
+    let fleet_since_ms = fleet_restart_ms(tx, public_key, now_ms)?;
     tx.execute(
         "INSERT INTO consent_keys (peer_pubkey_hex, pairing_id, public_key, registered_ms, source, vouched_by, fleet_since_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?4) ON CONFLICT(peer_pubkey_hex, pairing_id) DO UPDATE
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(peer_pubkey_hex, pairing_id) DO UPDATE
          SET public_key = excluded.public_key, registered_ms = excluded.registered_ms,
              source = excluded.source, vouched_by = excluded.vouched_by,
              fleet_since_ms = excluded.fleet_since_ms",
-        rusqlite::params![peer_hex, pairing, public_key, now_ms, source, vouched_by],
+        rusqlite::params![
+            peer_hex,
+            pairing,
+            public_key,
+            now_ms,
+            source,
+            vouched_by,
+            fleet_since_ms
+        ],
     )?;
     Ok(if existing.is_some() {
         ConsentKeyRegistration::Replaced
@@ -501,6 +513,114 @@ pub(super) fn backfill_voucher_keys(store: &SqliteStore) -> Result<(), StoreErro
     })
 }
 
+/// The keys that end when `next` is written into the device's roster row, or
+/// `None` if none do. A verified row goes back to pending when the device was
+/// enrolled again, and only a new pairing makes it count again. The removal
+/// that came before the enrollment may arrive later, and ends nothing by then.
+/// A suspended membership isn't such an end: it can come back by itself.
+pub(super) fn keys_ending_with_trust_reset(
+    conn: &rusqlite::Connection,
+    peer_hex: &str,
+    next: Provenance,
+) -> rusqlite::Result<Option<std::collections::BTreeSet<Vec<u8>>>> {
+    if next != Provenance::Local(LocalTrust::Pending)
+        || !super::roster::roster_entry_conn(conn, peer_hex)?
+            .is_some_and(|current| current.effective_verified())
+    {
+        return Ok(None);
+    }
+    eligible_keys_before_removal(conn, peer_hex).map(Some)
+}
+
+/// Delete what [`keys_ending_with_trust_reset`] found and record the removal, in
+/// the transaction that wrote the roster row.
+pub(super) fn end_keys(
+    tx: &rusqlite::Transaction<'_>,
+    peer_hex: &str,
+    ending: Option<std::collections::BTreeSet<Vec<u8>>>,
+) -> rusqlite::Result<()> {
+    let Some(eligible) = ending else {
+        return Ok(());
+    };
+    delete_peer_keys_with_eligibility(tx, peer_hex, None, sql_integer(now_unix_ms())?, &eligible)
+}
+
+/// Delete the approval keys of devices whose pairing has ended: the account
+/// removed them, or they were enrolled again and not paired since.
+///
+/// Earlier versions left the key in place in both cases. Each start looks
+/// again, because an earlier version can also have run in between. A store
+/// without such a key is only read.
+///
+/// Where the device was unpaired or paired again after that, an earlier version
+/// recorded the key's removal without the key. Only its fingerprint is left
+/// there, so what that key signed can't be verified any more.
+pub(super) fn delete_keys_of_ended_pairings(store: &SqliteStore) -> Result<(), StoreError> {
+    type Ended = Vec<(String, std::collections::BTreeSet<Vec<u8>>)>;
+    fn ended(conn: &rusqlite::Connection) -> rusqlite::Result<Ended> {
+        let owners = conn
+            .prepare(
+                "SELECT DISTINCT peer_pubkey_hex FROM consent_keys
+                 WHERE peer_pubkey_hex != ?1 ORDER BY peer_pubkey_hex",
+            )?
+            .query_map([LOCAL_DESKTOP_OWNER], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut ended = Vec::new();
+        for owner in owners {
+            match keys_of_ended_pairing(conn, &owner) {
+                Ok(None) => {}
+                Ok(Some(eligible)) => ended.push((owner, eligible)),
+                // One damaged row must not keep the store from opening.
+                Err(error) => tracing::warn!(target: "store",
+                    peer_id = %trust_row_fingerprint(&owner), %error,
+                    "could not tell whether the pairing of a device has ended; keeping its approval key"),
+            }
+        }
+        Ok(ended)
+    }
+    store.with_conn(|conn| {
+        if ended(conn)?.is_empty() {
+            return Ok(());
+        }
+        let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let now_ms = sql_integer(now_unix_ms())?;
+        for (owner, eligible) in ended(&tx)? {
+            delete_peer_keys_with_eligibility(&tx, &owner, None, now_ms, &eligible)?;
+        }
+        tx.commit()
+    })
+}
+
+/// If the device's pairing has ended, those of its keys that counted until
+/// then. Afterwards [`eligible_keys_before_removal`] finds only vouched keys,
+/// which depend on the computer that vouched. A phone's own key counted as
+/// well, because only a verified phone can register one.
+fn keys_of_ended_pairing(
+    conn: &rusqlite::Connection,
+    peer_hex: &str,
+) -> rusqlite::Result<Option<std::collections::BTreeSet<Vec<u8>>>> {
+    let entry = super::roster::roster_entry_conn(conn, peer_hex)?;
+    let is_pending = entry
+        .as_ref()
+        .is_some_and(|entry| entry.provenance == Provenance::Local(LocalTrust::Pending));
+    if !is_pending && !super::rendezvous::rdv_is_tombstoned_conn(conn, peer_hex)? {
+        return Ok(None);
+    }
+    let mut keys = eligible_keys_before_removal(conn, peer_hex)?;
+    if entry.is_some_and(|entry| {
+        entry.device_class == Some(DeviceClass::Phone) && (is_pending || entry.effective_verified())
+    }) {
+        let mut own = conn.prepare(
+            "SELECT public_key FROM consent_keys
+             WHERE peer_pubkey_hex = ?1 AND source = ?2 AND vouched_by IS NULL",
+        )?;
+        for key in own.query_map([peer_hex, SELF_REGISTERED], |row| row.get(0))? {
+            keys.insert(key?);
+        }
+    }
+    Ok(Some(keys))
+}
+
 /// Delete the pairing's key and record its removal in the same commit.
 fn remove_key(
     tx: &rusqlite::Transaction<'_>,
@@ -547,7 +667,11 @@ pub(super) fn eligible_keys_before_removal(
             conn.prepare("SELECT pairing_id FROM consent_keys WHERE peer_pubkey_hex = ?1")?;
         for pairing in query.query_map([peer_hex], |row| row.get::<_, String>(0))? {
             if let Some(row) = read_registration(conn, peer_hex, &pairing?)? {
-                if fleet_records_conn(conn, peer_hex, &row)? {
+                // The device leaves whether or not this can be told: a damaged
+                // row, perhaps of the computer that vouched, must not hold up
+                // the removal. The key is kept then, which is safe, because a
+                // removed key verifies only what takes permissions away.
+                if fleet_records_conn(conn, peer_hex, &row).unwrap_or(true) {
                     keys.insert(row.bytes);
                 }
             }
