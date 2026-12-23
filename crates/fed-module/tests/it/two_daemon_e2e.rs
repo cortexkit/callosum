@@ -790,7 +790,8 @@ fn callosum_log(data_home: &Path) -> String {
 /// Wait until callosum's log shows `cause` as a teardown cause followed by the
 /// teardown's completion line, and panic naming what is missing otherwise.
 async fn wait_for_teardown_logged(data_home: &Path, cause: &str) {
-    let started = format!("tearing down detail=\"{cause}\"");
+    // The cause can go on, for example with how the connection ended.
+    let started = format!("tearing down detail=\"{cause}");
     let completed = "teardown complete elapsed_ms=";
     // The connection-end hook allows main up to 20 s to tear down and flush
     // its logs before the SDK exits. Bound the positive wait outside that
