@@ -1015,7 +1015,7 @@ where
         // every connect regardless of what was advertised — a mislabelled read that
         // agreed with a real defect while being unable to observe it.
         tracing::info!(target: "rdv-control", candidate_count = advertised,
-            detail = %claims.account_id, "rendezvous control websocket connected");
+            account = %claims.account_id, "rendezvous control websocket connected");
 
         let mut pending_relay = PendingRelayGrants::new();
         // Applying the first registry snapshot drains the outbox immediately.
@@ -1365,7 +1365,7 @@ where
                 if context.serving {
                     // The signed row shows the service's current capabilities,
                     // which may differ from what the host requested.
-                    tracing::info!(target: "rdv-control", detail = ?capabilities,
+                    tracing::info!(target: "rdv-control", ?capabilities,
                         "rendezvous lists this device's capabilities"
                     );
                 }

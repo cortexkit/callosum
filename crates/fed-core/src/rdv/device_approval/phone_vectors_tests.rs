@@ -1,6 +1,7 @@
 //! The account service's recorded phone set, read at the level of lines, keys and signatures.
-//! The client library's tests replay the same set over HTTP. Two families stay out because no
-//! caller exists: joining two accounts (`M`) and a phone's removal of itself (`selfRevoke`).
+//! The client library's tests replay the same set over HTTP. Two families stay out: joining two
+//! accounts (`M`), which has no caller, and a phone's removal of itself (`selfRevoke`), which
+//! `approval_wire.rs` and the client library's `own_removal` tests cover.
 
 use super::*;
 use crate::rdv::{

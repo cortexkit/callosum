@@ -496,7 +496,7 @@ pub async fn reconcile_peer<S: ClientStore, A: RecoveryAccounting, O: RecoveryWa
                     "same-epoch complete miss for recorded sentinel {}:{}",
                     effect.incarnation, effect.seq
                 );
-                tracing::error!(target: "recovery", peer_id = %peer_fp, epoch = %peer_ledger_epoch, detail = reason.as_str(), "FED_LEDGER_EPOCH_POISON: a recorded call is missing from the peer's complete send log");
+                tracing::error!(target: "recovery", peer_id = %peer_fp, epoch = %peer_ledger_epoch, detail = reason.as_str(), "FED_LEDGER_EPOCH_POISON: the peer's ledger no longer has a change that this device recorded");
                 let latched = permit
                     .work
                     .recovery_poison

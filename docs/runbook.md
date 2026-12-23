@@ -575,7 +575,7 @@ trap - EXIT HUP INT TERM
 The daemon keeps the device token in its own vault module space and replaces
 it with `expected_version` on login and renewal. The CLI accepts no daemon
 credential or identity-key path. After the next control connection, the log
-shows `rendezvous lists this device's capabilities` with `detail` listing them (for example `detail="[\"fed-serve\"]"`). This is
+shows `rendezvous lists this device's capabilities` with `capabilities=["fed-serve"]`. This is
 what makes the computer appear in the phone's "Add a computer" list.
 
 A pending enrollment shows its verification code at once and polls through the
