@@ -130,10 +130,10 @@ fn session_end_label(reason: &CloseReason) -> String {
     format!("closed:{reason:?}")
 }
 
-/// Whether a computer's closed mutation gate only says that no session is ready
-/// yet: there is none, one is being set up, or the device isn't on the
-/// account's list. Any other reason keeps the gate closed however good the
-/// connection is.
+/// While a computer's mutation gate is closed, this computer sends it no changes.
+/// This says whether the gate is closed only because no session is ready yet: there is
+/// none, one is being set up, or the device isn't on the account's list. Any other
+/// reason keeps the gate closed however good the connection is.
 fn gate_waits_for_connection(reason: &str) -> bool {
     matches!(
         reason,
@@ -1471,7 +1471,8 @@ impl HealthState {
     /// suspended, or it was restored from a trust backup and isn't confirmed.
     /// A computer is also unavailable when its ledger epoch is poisoned (its
     /// record of earlier calls contradicts this computer's), or its mutation
-    /// gate is closed for a reason other than the connection.
+    /// gate (no changes are sent while it's closed) is closed for a reason other
+    /// than the connection.
     ///
     /// The first boolean marks failure: nothing is connected and at least one
     /// device is unavailable, there are no devices and rendezvous is refused,

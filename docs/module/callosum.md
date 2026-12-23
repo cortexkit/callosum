@@ -859,7 +859,7 @@ reasons, separated by `;`. The reasons are:
   was restored from a backup and neither your account's device list nor a new
   pairing has confirmed it yet. A paired computer is also unavailable when the
   two computers' records of earlier calls don't match, or when this computer
-  couldn't settle earlier calls with it.
+  couldn't find out from it whether earlier changes ran.
 - **Could not find network addresses to share with paired devices.** The
   computer couldn't list its network interfaces. Check its network connection.
 - **The network route for incoming device connections was lost.** The router
