@@ -1,3 +1,5 @@
+use super::*;
+
 /// How soon a failed read of the reasons below is repeated.
 const LOCAL_NETWORK_NEED_RETRY: Duration = Duration::from_secs(1);
 
@@ -117,23 +119,23 @@ impl LocalNetwork {
 
     /// Whether to announce this computer over mDNS, given the
     /// `/network/announce_on_local_network` setting.
-    fn announces(&self, setting: bool) -> bool {
+    pub(super) fn announces(&self, setting: bool) -> bool {
         self.need.borrow().announce() && self.listener.borrow().announces_on_local_network(setting)
     }
 
     /// The port to map through the router, given the
     /// `/network/router_port_mapping` setting.
-    fn port_to_map(&self, setting: bool) -> Option<u16> {
+    pub(super) fn port_to_map(&self, setting: bool) -> Option<u16> {
         (setting && self.need.borrow().announce())
             .then(|| self.listener.borrow().port_to_map())
             .flatten()
     }
 
-    fn listener(&self) -> BoundListener {
+    pub(super) fn listener(&self) -> BoundListener {
         self.listener.borrow().clone()
     }
 
-    async fn changed(&mut self) {
+    pub(super) async fn changed(&mut self) {
         tokio::select! {
             Ok(()) = self.need.changed() => {},
             Ok(()) = self.listener.changed() => {},
@@ -160,13 +162,13 @@ pub struct DirectListener {
     address: String,
     local_addr: SocketAddr,
     stage: std::sync::Mutex<ListenStage>,
-    bound: watch::Sender<BoundListener>,
+    pub(super) bound: watch::Sender<BoundListener>,
     health: Arc<crate::runtime::HealthState>,
 }
 
 impl DirectListener {
     /// `address` is the configured text, which announcements use.
-    fn new(
+    pub(super) fn new(
         address: &str,
         socket: socket2::Socket,
         health: Arc<crate::runtime::HealthState>,
@@ -323,7 +325,7 @@ fn report_listen_failure(
 
 /// Request dual-stack explicitly; if the OS refuses, advertise only what the
 /// resulting socket accepts. Concrete IPv6 binds remain IPv6-only.
-fn bind_candidate_socket(address: &str) -> std::io::Result<socket2::Socket> {
+pub(super) fn bind_candidate_socket(address: &str) -> std::io::Result<socket2::Socket> {
     let address: SocketAddr = address
         .parse()
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
@@ -345,7 +347,9 @@ fn bind_candidate_socket(address: &str) -> std::io::Result<socket2::Socket> {
     Ok(socket)
 }
 
-fn listen_on_socket(socket: socket2::Socket) -> std::io::Result<tokio::net::TcpListener> {
+pub(super) fn listen_on_socket(
+    socket: socket2::Socket,
+) -> std::io::Result<tokio::net::TcpListener> {
     socket.listen(1024)?;
     tokio::net::TcpListener::from_std(socket.into())
 }

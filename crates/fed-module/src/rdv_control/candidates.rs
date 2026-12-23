@@ -1,10 +1,12 @@
+use super::*;
+
 const TAILNET_ULA_PREFIX: [u8; 6] = [0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0];
 /// Twelve 30-second refreshes give a network transition six minutes to recover,
 /// well beyond the observed 90-second default-route outage.
-const CANDIDATE_ENUMERATION_FAILURE_BOUND: usize = 12;
+pub(super) const CANDIDATE_ENUMERATION_FAILURE_BOUND: usize = 12;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum CandidateEnumerationError {
+pub(super) enum CandidateEnumerationError {
     Other(String),
 }
 
@@ -18,42 +20,42 @@ impl fmt::Display for CandidateEnumerationError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InterfaceTable {
-    default_interface: String,
-    interfaces: Vec<InterfaceRecord>,
+    pub(super) default_interface: String,
+    pub(super) interfaces: Vec<InterfaceRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct InterfaceRecord {
-    name: String,
-    index: u32,
-    addresses: Vec<IpAddr>,
-    ipv4_subnets: Vec<Ipv4Subnet>,
-    ipv6_subnets: Vec<PrivateSubnet>,
-    deprecated_addresses: HashSet<IpAddr>,
-    temporary_addresses: HashSet<IpAddr>,
+pub(super) struct InterfaceRecord {
+    pub(super) name: String,
+    pub(super) index: u32,
+    pub(super) addresses: Vec<IpAddr>,
+    pub(super) ipv4_subnets: Vec<Ipv4Subnet>,
+    pub(super) ipv6_subnets: Vec<PrivateSubnet>,
+    pub(super) deprecated_addresses: HashSet<IpAddr>,
+    pub(super) temporary_addresses: HashSet<IpAddr>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Ipv4Subnet {
-    address: Ipv4Addr,
-    netmask: Ipv4Addr,
+pub(super) struct Ipv4Subnet {
+    pub(super) address: Ipv4Addr,
+    pub(super) netmask: Ipv4Addr,
 }
 
 impl Ipv4Subnet {
-    fn contains(self, address: Ipv4Addr) -> bool {
+    pub(super) fn contains(self, address: Ipv4Addr) -> bool {
         let mask = u32::from(self.netmask);
         u32::from(self.address) & mask == u32::from(address) & mask
     }
 
-    fn network(self) -> Ipv4Addr {
+    pub(super) fn network(self) -> Ipv4Addr {
         Ipv4Addr::from(u32::from(self.address) & u32::from(self.netmask))
     }
 
-    fn prefix_len(self) -> u8 {
+    pub(super) fn prefix_len(self) -> u8 {
         u32::from(self.netmask).count_ones() as u8
     }
 
-    fn is_network_or_broadcast(self) -> bool {
+    pub(super) fn is_network_or_broadcast(self) -> bool {
         if self.prefix_len() > 30 {
             return false;
         }
@@ -68,10 +70,10 @@ impl Ipv4Subnet {
 /// ordered, capped advertisement the rendezvous service will receive.
 #[derive(Debug, Clone)]
 pub struct CandidateSet {
-    listen_port: u16,
-    lan_candidates: Vec<LanCandidate>,
-    public_candidates: Vec<PublicCandidate>,
-    inventory_lan_addrs: Vec<String>,
+    pub(super) listen_port: u16,
+    pub(super) lan_candidates: Vec<LanCandidate>,
+    pub(super) public_candidates: Vec<PublicCandidate>,
+    pub(super) inventory_lan_addrs: Vec<String>,
 }
 
 impl CandidateSet {
@@ -88,7 +90,7 @@ impl CandidateSet {
         self.inventory_lan_addrs.clone()
     }
 
-    fn empty() -> Self {
+    pub(super) fn empty() -> Self {
         Self {
             listen_port: 0,
             lan_candidates: Vec::new(),
@@ -121,15 +123,15 @@ impl Eq for CandidateSet {}
 /// Tracks the last cloud and mDNS advertisement plus a candidate set awaiting
 /// confirmation by the next interface poll.
 #[derive(Default)]
-struct CandidatePublicationState {
-    enumeration_failures: fed_core::time::FailureLogThrottle,
-    last_published: Option<CandidateSet>,
-    pending: Option<CandidateSet>,
-    mdns_installed: Option<Option<MdnsAdvertisement>>,
+pub(super) struct CandidatePublicationState {
+    pub(super) enumeration_failures: fed_core::time::FailureLogThrottle,
+    pub(super) last_published: Option<CandidateSet>,
+    pub(super) pending: Option<CandidateSet>,
+    pub(super) mdns_installed: Option<Option<MdnsAdvertisement>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CandidatePublicationMode {
+pub(super) enum CandidatePublicationMode {
     /// Interface polls wait one interval to absorb a one-poll address flap.
     Settle,
     /// A sustained route-enumeration failure withdraws candidates for safety.
@@ -140,14 +142,17 @@ const MDNS_SERVICE_TYPE: &str = "_cortexkit._tcp.local.";
 const MDNS_TXT_FINGERPRINT: &str = "fingerprint";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct MdnsAdvertisement {
-    port: u16,
-    addresses: Vec<IpAddr>,
-    txt_fingerprint: String,
+pub(super) struct MdnsAdvertisement {
+    pub(super) port: u16,
+    pub(super) addresses: Vec<IpAddr>,
+    pub(super) txt_fingerprint: String,
 }
 
 impl MdnsAdvertisement {
-    fn from_candidates(candidates: &CandidateSet, transport_pubkey: PublicKey) -> Option<Self> {
+    pub(super) fn from_candidates(
+        candidates: &CandidateSet,
+        transport_pubkey: PublicKey,
+    ) -> Option<Self> {
         if candidates.listen_port == 0 {
             return None;
         }
@@ -184,14 +189,14 @@ impl MdnsAdvertisement {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MdnsPublicationOutcome {
+pub(super) enum MdnsPublicationOutcome {
     Registered,
     Withdrawn,
     Disabled,
     Failed,
 }
 
-trait MdnsPublisher {
+pub(super) trait MdnsPublisher {
     fn set_advertisement(
         &mut self,
         advertisement: Option<MdnsAdvertisement>,
@@ -200,7 +205,7 @@ trait MdnsPublisher {
     fn shutdown(&mut self) {}
 }
 
-enum LocalMdnsPublisher {
+pub(super) enum LocalMdnsPublisher {
     Disabled,
     Starting {
         retry_at: Instant,
@@ -210,7 +215,7 @@ enum LocalMdnsPublisher {
 }
 
 impl LocalMdnsPublisher {
-    fn new(enabled: bool) -> Self {
+    pub(super) fn new(enabled: bool) -> Self {
         if !enabled {
             return Self::Disabled;
         }
@@ -220,7 +225,7 @@ impl LocalMdnsPublisher {
         }
     }
 
-    fn try_start(
+    pub(super) fn try_start(
         &mut self,
         now: Instant,
         start: impl FnOnce() -> Result<MdnsSdPublisher, mdns_sd::Error>,
@@ -267,7 +272,7 @@ impl MdnsPublisher for LocalMdnsPublisher {
     }
 }
 
-struct MdnsSdPublisher {
+pub(super) struct MdnsSdPublisher {
     daemon: ServiceDaemon,
     fullname: Option<String>,
 }
@@ -346,7 +351,7 @@ impl MdnsSdPublisher {
 /// successful enumeration publishes immediately; later enumerated changes must
 /// remain unchanged for one full poll interval. mDNS is a hint, so failure to
 /// announce it cannot block cloud candidate publication.
-fn publish_changed_local_candidates<M, F>(
+pub(super) fn publish_changed_local_candidates<M, F>(
     state: &mut CandidatePublicationState,
     mode: CandidatePublicationMode,
     mdns_advertise: bool,
@@ -515,7 +520,7 @@ pub async fn spawn_local_candidate_advertiser(
 /// The advertiser loop. `new_mdns` makes a publisher that is on or off, and
 /// `new_mapping` a controller for a port; `local_sender` is how a refusal of the
 /// local network is noticed. Tests pass recording ones.
-async fn run_local_candidate_advertiser<M, C, E, R>(
+pub(super) async fn run_local_candidate_advertiser<M, C, E, R>(
     shared: Arc<Shared>,
     mut network: LocalNetwork,
     updates: watch::Sender<CandidateSet>,
@@ -674,7 +679,7 @@ pub const ADVERTISER_SHUTDOWN_TIMEOUT: Duration =
 /// stop mDNS.
 const ADVERTISER_SHUTDOWN_MARGIN: Duration = Duration::from_secs(1);
 
-async fn advertiser_refresh(
+pub(super) async fn advertiser_refresh(
     shutdown: &tokio_util::sync::CancellationToken,
     operation: impl std::future::Future<Output = ()>,
 ) -> bool {
@@ -807,7 +812,7 @@ async fn refresh_local_candidates_with_mapping<M, C, E, R>(
 /// extra change and each enumeration still counts once towards the one-interval
 /// settle rule. `published` fires right after that first publication.
 #[allow(clippy::too_many_arguments)]
-async fn publish_candidates_around_mapping_refresh<M, C, E, R>(
+pub(super) async fn publish_candidates_around_mapping_refresh<M, C, E, R>(
     shared: &Shared,
     candidate_publication: &mut CandidatePublicationState,
     mdns_advertise: bool,
@@ -953,7 +958,7 @@ async fn publish_candidates_around_mapping_refresh<M, C, E, R>(
     }
 }
 
-fn prioritize_mapped_public_candidate(
+pub(super) fn prioritize_mapped_public_candidate(
     candidates: &mut CandidateSet,
     mapped: Option<PublicCandidate>,
 ) {
@@ -1012,7 +1017,7 @@ fn mapping_lan_ips(candidates: &CandidateSet) -> Vec<IpAddr> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn refresh_local_candidates_with<M, F>(
+pub(super) fn refresh_local_candidates_with<M, F>(
     shared: &Shared,
     candidate_publication: &mut CandidatePublicationState,
     mode: CandidatePublicationMode,
@@ -1141,8 +1146,8 @@ fn sorted_candidate_addrs(candidates: &[LanCandidate]) -> Vec<&str> {
 const INTERFACE_RESCUE_INTERVAL: Duration = Duration::from_secs(600);
 
 #[derive(Default)]
-struct InterfaceCache {
-    last: Option<(
+pub(super) struct InterfaceCache {
+    pub(super) last: Option<(
         Vec<InterfaceRecord>,
         InterfaceTable,
         Option<String>,
@@ -1333,7 +1338,7 @@ fn local_candidate_advertisement(
     Ok((candidates, table))
 }
 
-fn local_candidate_advertisement_from_table(
+pub(super) fn local_candidate_advertisement_from_table(
     listen_addr: Option<&str>,
     listener_families: ListenerFamilies,
     table: &InterfaceTable,
@@ -1346,7 +1351,7 @@ fn local_candidate_advertisement_from_table(
     Ok(candidates)
 }
 
-fn cache_inventory_lan_addrs(
+pub(super) fn cache_inventory_lan_addrs(
     candidates: &mut CandidateSet,
     default_interface: Option<&str>,
     interfaces: &[InterfaceRecord],
@@ -1374,7 +1379,10 @@ pub(crate) fn qr_lan_hints(
         .collect())
 }
 
-fn publish_private_subnets(updates: &watch::Sender<Vec<PrivateSubnet>>, table: &InterfaceTable) {
+pub(super) fn publish_private_subnets(
+    updates: &watch::Sender<Vec<PrivateSubnet>>,
+    table: &InterfaceTable,
+) {
     replace_private_subnets(updates, private_subnets_from_interface_table(table));
 }
 
@@ -1425,7 +1433,9 @@ fn private_subnets_from_interface_table(table: &InterfaceTable) -> Vec<PrivateSu
     subnets
 }
 
-async fn enumerate_local_candidates_with<F, T>(enumerate: F) -> Result<T, CandidateEnumerationError>
+pub(super) async fn enumerate_local_candidates_with<F, T>(
+    enumerate: F,
+) -> Result<T, CandidateEnumerationError>
 where
     F: FnOnce() -> Result<T, CandidateEnumerationError> + Send + 'static,
     T: Send + 'static,
@@ -1438,12 +1448,14 @@ where
 /// Families accepted by the bound socket, rather than inferred from OS defaults.
 #[derive(Clone, Copy, Default)]
 pub struct ListenerFamilies {
-    ipv4: bool,
-    ipv6: bool,
+    pub(super) ipv4: bool,
+    pub(super) ipv6: bool,
 }
 
 impl ListenerFamilies {
-    fn from_socket<'a>(socket: impl Into<socket2::SockRef<'a>>) -> std::io::Result<Self> {
+    pub(super) fn from_socket<'a>(
+        socket: impl Into<socket2::SockRef<'a>>,
+    ) -> std::io::Result<Self> {
         let socket = socket.into();
         let address = socket
             .local_addr()?
@@ -1455,7 +1467,7 @@ impl ListenerFamilies {
         })
     }
 
-    fn accepts(self, address: &str) -> bool {
+    pub(super) fn accepts(self, address: &str) -> bool {
         address.parse::<SocketAddr>().is_ok_and(|address| {
             if address.is_ipv4() {
                 self.ipv4
@@ -1466,7 +1478,7 @@ impl ListenerFamilies {
     }
 }
 
-fn retain_listener_families(candidates: &mut CandidateSet, families: ListenerFamilies) {
+pub(super) fn retain_listener_families(candidates: &mut CandidateSet, families: ListenerFamilies) {
     candidates
         .lan_candidates
         .retain(|c| families.accepts(&c.addr));
@@ -1484,21 +1496,21 @@ fn retain_listener_families(candidates: &mut CandidateSet, families: ListenerFam
 /// and announces nothing.
 #[derive(Clone, Default)]
 pub struct BoundListener {
-    address: Option<String>,
-    families: ListenerFamilies,
+    pub(super) address: Option<String>,
+    pub(super) families: ListenerFamilies,
     /// Whether connections are accepted yet. Candidate publication doesn't
     /// wait for this, so the addresses are known when a device is paired. Until
     /// then another computer that tries one of them to pair fails and uses the
     /// relay: Linux and Windows refuse it at once, on macOS it runs into its
     /// connect time limit.
-    listening: bool,
+    pub(super) listening: bool,
 }
 
 impl BoundListener {
     /// Keeps the configured address text rather than the socket's address:
     /// a configured port of zero has no stable endpoint to announce, and the
     /// candidate rules recognise it only in that form.
-    fn from_socket(address: &str, socket: &socket2::Socket) -> std::io::Result<Self> {
+    pub(super) fn from_socket(address: &str, socket: &socket2::Socket) -> std::io::Result<Self> {
         Ok(Self {
             address: Some(address.to_owned()),
             families: ListenerFamilies::from_socket(socket)?,
@@ -1530,7 +1542,7 @@ impl BoundListener {
     }
 }
 
-fn candidate_advertisement_from_listen_addr<F>(
+pub(super) fn candidate_advertisement_from_listen_addr<F>(
     listen_addr: Option<&str>,
     enumerate: F,
 ) -> Result<CandidateSet, CandidateEnumerationError>
@@ -1590,7 +1602,7 @@ where
     }
 }
 
-fn enumerate_interface_table() -> Result<InterfaceTable, CandidateEnumerationError> {
+pub(super) fn enumerate_interface_table() -> Result<InterfaceTable, CandidateEnumerationError> {
     #[cfg(test)]
     assert!(
         !INTERFACE_ENUMERATION_FORBIDDEN.get(),
@@ -1605,7 +1617,7 @@ fn enumerate_interface_table() -> Result<InterfaceTable, CandidateEnumerationErr
 
 #[cfg(test)]
 thread_local! {
-    static INTERFACE_ENUMERATION_FORBIDDEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static INTERFACE_ENUMERATION_FORBIDDEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn prioritize_default_route_addresses(
@@ -1643,7 +1655,7 @@ fn prioritize_default_route_addresses(
     preferred
 }
 
-fn interface_table_with_optional_default(
+pub(super) fn interface_table_with_optional_default(
     interfaces: Vec<default_net::Interface>,
     default_interface: Result<String, String>,
 ) -> Result<InterfaceTable, CandidateEnumerationError> {
@@ -1658,7 +1670,7 @@ fn interface_table_with_optional_default(
 
 /// Unknown per-address flags are not evidence of stability. Withhold IPv6
 /// when the flag source is unavailable, leaving IPv4 and relay usable.
-fn interface_records(
+pub(super) fn interface_records(
     interfaces: Vec<default_net::Interface>,
     address_flags: Result<Ipv6AddressFlagsByInterface, String>,
 ) -> Vec<InterfaceRecord> {
@@ -1751,10 +1763,10 @@ fn warn_ipv6_flags_unavailable(error: &str) {
 /// Privacy and deprecation belong to individual IPv6 addresses, not the
 /// interface flags returned by `getifaddrs`.
 #[derive(Default)]
-struct Ipv6AddressFlagsByInterface {
-    deprecated: HashMap<String, HashSet<IpAddr>>,
-    temporary: HashMap<String, HashSet<IpAddr>>,
-    observed: Option<HashMap<String, HashSet<IpAddr>>>,
+pub(super) struct Ipv6AddressFlagsByInterface {
+    pub(super) deprecated: HashMap<String, HashSet<IpAddr>>,
+    pub(super) temporary: HashMap<String, HashSet<IpAddr>>,
+    pub(super) observed: Option<HashMap<String, HashSet<IpAddr>>>,
 }
 
 /// A command for a fixed system binary, by absolute path, with the module's
@@ -1774,7 +1786,7 @@ pub(crate) fn system_tool_command(absolute_path: &str) -> std::process::Command 
 }
 
 #[cfg(target_os = "macos")]
-fn ipv6_address_flags_by_interface(
+pub(super) fn ipv6_address_flags_by_interface(
     _interfaces: &[default_net::Interface],
 ) -> Result<Ipv6AddressFlagsByInterface, String> {
     let output = system_tool_command("/sbin/ifconfig")
@@ -1790,7 +1802,7 @@ fn ipv6_address_flags_by_interface(
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn parse_ipv6_address_flags_by_interface(output: &str) -> Ipv6AddressFlagsByInterface {
+pub(super) fn parse_ipv6_address_flags_by_interface(output: &str) -> Ipv6AddressFlagsByInterface {
     let mut address_flags = Ipv6AddressFlagsByInterface::default();
     let mut current_interface = None;
     for line in output.lines() {
@@ -1837,7 +1849,7 @@ fn parse_ipv6_address_flags_by_interface(output: &str) -> Ipv6AddressFlagsByInte
 }
 
 #[cfg(windows)]
-fn ipv6_address_flags_by_interface(
+pub(super) fn ipv6_address_flags_by_interface(
     interfaces: &[default_net::Interface],
 ) -> Result<Ipv6AddressFlagsByInterface, String> {
     let snapshot = winnet::ipv6_snapshot(interfaces.iter().map(|interface| interface.index))
@@ -1899,7 +1911,7 @@ fn ipv6_address_flags_by_interface(
 }
 
 #[cfg(windows)]
-fn classify_windows_ipv6_flags(row: &winnet::Ipv6Address) -> Option<(bool, bool)> {
+pub(super) fn classify_windows_ipv6_flags(row: &winnet::Ipv6Address) -> Option<(bool, bool)> {
     use winnet::{DadState, SuffixOrigin};
 
     let deprecated = match row.dad_state {
@@ -1919,7 +1931,10 @@ fn classify_windows_ipv6_flags(row: &winnet::Ipv6Address) -> Option<(bool, bool)
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn classify_linux_ipv6_flags(flags: u32, preferred_lifetime: Option<u32>) -> (bool, bool) {
+pub(super) fn classify_linux_ipv6_flags(
+    flags: u32,
+    preferred_lifetime: Option<u32>,
+) -> (bool, bool) {
     // Linux IFA_F_TEMPORARY aliases IFA_F_SECONDARY, but the reader calls
     // this classifier only for IPv6. A zero preferred lifetime is deprecated
     // even if the kernel has not yet updated IFA_F_DEPRECATED.
@@ -1932,7 +1947,7 @@ fn classify_linux_ipv6_flags(flags: u32, preferred_lifetime: Option<u32>) -> (bo
 }
 
 #[cfg(target_os = "linux")]
-fn ipv6_address_flags_by_interface(
+pub(super) fn ipv6_address_flags_by_interface(
     interfaces: &[default_net::Interface],
 ) -> Result<Ipv6AddressFlagsByInterface, String> {
     read_linux_ipv6_flags(interfaces).map_err(|error| format!("read rtnetlink IPv6 flags: {error}"))
@@ -2027,7 +2042,7 @@ fn read_linux_ipv6_flags(
 }
 
 #[cfg(target_os = "linux")]
-fn record_linux_ipv6_row(
+pub(super) fn record_linux_ipv6_row(
     result: &mut Ipv6AddressFlagsByInterface,
     name: &str,
     address: netlink_packet_route::AddressMessage,
@@ -2110,7 +2125,7 @@ fn linux_ipv6_netlink_excludes_tentative_and_dad_failed_rows() {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-fn ipv6_address_flags_by_interface(
+pub(super) fn ipv6_address_flags_by_interface(
     _interfaces: &[default_net::Interface],
 ) -> Result<Ipv6AddressFlagsByInterface, String> {
     Err("IPv6 address flags are unsupported on this operating system".into())
@@ -2140,7 +2155,7 @@ pub(crate) fn bound_interface_for_gateway(
         .ok_or_else(|| format!("no interface contains IGD gateway {gateway}"))
 }
 
-fn candidates_from_interface_table(
+pub(super) fn candidates_from_interface_table(
     port: u16,
     table: &InterfaceTable,
 ) -> (u16, Vec<LanCandidate>, Vec<PublicCandidate>) {
@@ -2240,7 +2255,7 @@ fn candidates_for_ip(
     (lan, public)
 }
 
-fn is_carrier_grade_nat(ip: IpAddr) -> bool {
+pub(super) fn is_carrier_grade_nat(ip: IpAddr) -> bool {
     const CGNAT_NETWORK: u32 = (100 << 24) | (64 << 16);
     const CGNAT_MASK: u32 = 0xffc0_0000;
 
@@ -2267,7 +2282,7 @@ fn is_link_local(ip: IpAddr) -> bool {
     }
 }
 
-fn is_lan_advertisable(ip: IpAddr) -> bool {
+pub(super) fn is_lan_advertisable(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => !v4.is_unspecified() && (v4.is_private() || v4.is_link_local()),
         IpAddr::V6(v6) => {
