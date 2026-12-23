@@ -10,6 +10,24 @@ fn failure(_: impl std::fmt::Display) -> HandlerOutcome {
         "device approval cloud or credential request failed; retry later",
     )
 }
+
+/// What `ck callosum devices` prints for a refusal of the account service.
+fn refusal_message(cloud_code: &str) -> String {
+    let is_code = (1..=64).contains(&cloud_code.len())
+        && cloud_code
+            .bytes()
+            .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_'));
+    match cloud_code {
+        // On these routes the code means only this (rdv-wire §3.6), and waiting
+        // doesn't help, although the reply names a time.
+        "activation_pending" => "Your account has no room for another device. \
+            Remove one you don't use, then approve this one again."
+            .into(),
+        code if is_code => format!("the account service refused the request ({code})"),
+        _ => "the account service refused the request".into(),
+    }
+}
+
 fn cloud_failure(e: Failure) -> HandlerOutcome {
     match e {
         Failure::Refusal {
@@ -18,7 +36,7 @@ fn cloud_failure(e: Failure) -> HandlerOutcome {
             retry,
         } => HandlerOutcome::ErrorWithDetail {
             code: "fed_device_approval_refused".into(),
-            message: "cloud refused device approval request".into(),
+            message: refusal_message(&code),
             detail: json!({"cloud_code":code,"http_status":status,"retry_after_s":retry}),
         },
         other => failure(other),
@@ -86,7 +104,7 @@ impl Backend for Cloud {
         self.renewal.check_for_approval_after_rejection(rejected).await.map_err(|refusal| {
             HandlerOutcome::ErrorWithDetail {
                 code: "fed_device_approval_refused".into(),
-                message: "cloud refused device approval request".into(),
+                message: refusal_message(refusal.code),
                 detail: json!({"cloud_code":refusal.code,"http_status":refusal.status,"retry_after_s":refusal.retry_after_s}),
             }
         })
@@ -216,5 +234,47 @@ impl Cloud {
         })
         .await
         .map_err(failure)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_account_is_told_apart_from_a_busy_service() {
+        let refused = |code: &str| {
+            let HandlerOutcome::ErrorWithDetail {
+                code: outer,
+                message,
+                detail,
+            } = cloud_failure(Failure::Refusal {
+                code: code.into(),
+                status: 503,
+                retry: 60,
+            })
+            else {
+                panic!("a refusal keeps its detail")
+            };
+            assert_eq!(outer, "fed_device_approval_refused");
+            assert_eq!(
+                detail,
+                json!({"cloud_code": code, "http_status": 503, "retry_after_s": 60})
+            );
+            message
+        };
+        assert_eq!(
+            refused("activation_pending"),
+            "Your account has no room for another device. Remove one you don't use, then approve \
+             this one again."
+        );
+        assert_eq!(
+            refused("approval_unavailable"),
+            "the account service refused the request (approval_unavailable)"
+        );
+        assert_eq!(
+            refused("Not a code\u{1b}[31m"),
+            "the account service refused the request"
+        );
     }
 }

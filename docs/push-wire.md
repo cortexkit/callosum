@@ -1549,7 +1549,10 @@ starts, route loss cannot guarantee that the cloud did not apply the action.
 Missing configuration is `fed_not_ready`. Network, invalid cloud data and local
 credential failures are `fed_target_unavailable`, never a successful empty list.
 Cloud refusals use `fed_device_approval_refused` with detail `cloud_code`,
-`http_status`, and `retry_after_s`. Operator failures use
+`http_status`, and `retry_after_s`. For the approval of a join, `cloud_code`
+`activation_pending` means that the account has no room for another device:
+nothing was decided, waiting doesn't help, and the same join can be approved
+again once a device has been removed. Operator failures use
 `fed_operator_confirmation_refused` or `fed_operator_confirmation_backoff`,
 with `detail` as in [Why a confirmation is
 missing](#why-a-confirmation-is-missing). At the Locked safety level the daemon refuses
@@ -2109,8 +2112,16 @@ one without a proof. It is always in a phone's catalog. It answers about the
 calling phone only and needs no exposure entry:
 
 ```json
-{"state":"refused","reason":"unlocked"}
+{"state":"refused","reason":"unlocked","session_proven":false}
 ```
+
+`session_proven` speaks of the session that asks: `true` if the phone proved in
+it that it runs the genuine app, which every approval needs. The other members
+speak of what the computer has recorded, so `accepted` with `false` is possible:
+the key counts, but this session began without a valid signature. A new session
+puts that right. The answer is final for the session, because the computer judges
+the signature before the phone's first question. An older Callosum doesn't send
+the member; then the phone doesn't know.
 
 | `state` | `reason` | Meaning |
 |---|---|---|
@@ -2133,7 +2144,7 @@ and take an unknown `state` for one that allows nothing.
 
 Simulators, desktop apps and computers get `fed_not_exposed`. A param of any
 name gets `fed_bad_request`, and an unreadable store `fed_target_unavailable`.
-[`android-proof-v1`](../test-vectors/android-proof-v1) has every answer.
+[`android-proof-v1.1`](../test-vectors/android-proof-v1.1) has every answer.
 
 ### Watching the inventory: `callosum.devices_watch`
 
@@ -4275,3 +4286,5 @@ the test-vector set that publishes them.
 | `push-fcm-v1.1` | Corrected the app's samples: a confirmation ends with `retraction`, not with `resolved`, and a settled question ends with `resolved` outside and `ask_resolved` inside the seal. Neither the service nor a sender changes. |
 | `android-proof-v1` | Added `callosum.own_proof_read` for phones, and the member `proof` for phones with an Android proof in the rows of `callosum.devices_read` and `callosum.devices_watch` and in the reply of `callosum.pairing_qr_confirm`. Rows and replies for every other device keep their bytes. |
 | `hub-set-v2`, `computer-pairing-ops-v9`, `device-approval-ops-v1.6`, `local-approval-key-v1.3`, `desktop-approver-v1.1` | A missing confirmation says why in `detail.reason` (Why a confirmation is missing), with a sentence for the person as its message; the codes are unchanged. **`callosum.remote_pairing_batch_open` has two new refusals:** `fed_operator_confirmation_refused` and `fed_operator_confirmation_backoff`. Before, it answered every failed confirmation with a batch that ended as declined; now only the person's own decline does. |
+| `android-proof-v1.1` | Added `session_proven` to the reply of `callosum.own_proof_read`: whether the session that asks is proven. The other samples of `android-proof-v1` are unchanged. |
+| Full account | Named what `cloud_code` `activation_pending` means when a join is approved. No message changes. |

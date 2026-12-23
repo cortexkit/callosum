@@ -542,16 +542,18 @@ impl OwnDeclaredOperations {
     }
 
     async fn proof(&self) -> Result<Vec<u8>, HandlerOutcome> {
-        self.access(own_proof::READ)?;
+        let (_, session) = self.access(own_proof::READ)?;
         let store = Arc::clone(&self.shared.store);
         let peer = self.peer;
-        let state = run_blocking("own proof read", move || own_proof::read(&store, peer))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .ok_or_else(|| {
-                crate::sharing::error("fed_target_unavailable", "could not read the proof")
-            })?;
+        let state = run_blocking("own proof read", move || {
+            own_proof::read(&store, peer, session)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| {
+            crate::sharing::error("fed_target_unavailable", "could not read the proof")
+        })?;
         Ok(serde_json::to_vec(&state).expect("JSON values serialize"))
     }
 

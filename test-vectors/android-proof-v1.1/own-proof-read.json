@@ -1,0 +1,144 @@
+{
+  "cases": [
+    {
+      "id": "no_proof",
+      "reply": {
+        "session_proven": false,
+        "state": "none"
+      },
+      "request": {
+        "method": "callosum.own_proof_read",
+        "params": {}
+      }
+    },
+    {
+      "id": "waiting",
+      "reply": {
+        "reason": "list_too_old",
+        "session_proven": false,
+        "state": "waiting"
+      },
+      "request": {
+        "method": "callosum.own_proof_read",
+        "params": {}
+      }
+    },
+    {
+      "id": "accepted",
+      "reply": {
+        "session_proven": true,
+        "state": "accepted"
+      },
+      "request": {
+        "method": "callosum.own_proof_read",
+        "params": {}
+      }
+    },
+    {
+      "id": "accepted_session_without_proof",
+      "reply": {
+        "session_proven": false,
+        "state": "accepted"
+      },
+      "request": {
+        "method": "callosum.own_proof_read",
+        "params": {}
+      }
+    },
+    {
+      "id": "withdrawn",
+      "reply": {
+        "reason": "revoked",
+        "session_proven": false,
+        "state": "withdrawn"
+      },
+      "request": {
+        "method": "callosum.own_proof_read",
+        "params": {}
+      }
+    },
+    {
+      "id": "refused_unlocked",
+      "reply": {
+        "reason": "unlocked",
+        "session_proven": false,
+        "state": "refused"
+      },
+      "request": {
+        "method": "callosum.own_proof_read",
+        "params": {}
+      }
+    },
+    {
+      "id": "refused_not_hardware",
+      "reply": {
+        "reason": "not_hardware",
+        "session_proven": false,
+        "state": "refused"
+      },
+      "request": {
+        "method": "callosum.own_proof_read",
+        "params": {}
+      }
+    },
+    {
+      "id": "refused_revoked",
+      "reply": {
+        "reason": "revoked",
+        "session_proven": false,
+        "state": "refused"
+      },
+      "request": {
+        "method": "callosum.own_proof_read",
+        "params": {}
+      }
+    },
+    {
+      "id": "refused_other_app",
+      "reply": {
+        "reason": "other_app",
+        "session_proven": false,
+        "state": "refused"
+      },
+      "request": {
+        "method": "callosum.own_proof_read",
+        "params": {}
+      }
+    },
+    {
+      "id": "refused_invalid",
+      "reply": {
+        "reason": "invalid",
+        "session_proven": false,
+        "state": "refused"
+      },
+      "request": {
+        "method": "callosum.own_proof_read",
+        "params": {}
+      }
+    },
+    {
+      "id": "refused_list_too_old",
+      "reply": {
+        "reason": "list_too_old",
+        "session_proven": false,
+        "state": "refused"
+      },
+      "request": {
+        "method": "callosum.own_proof_read",
+        "params": {}
+      }
+    },
+    {
+      "id": "iphone",
+      "reply": {
+        "session_proven": false,
+        "state": "accepted"
+      },
+      "request": {
+        "method": "callosum.own_proof_read",
+        "params": {}
+      }
+    }
+  ]
+}

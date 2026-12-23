@@ -92,8 +92,9 @@ impl Http {
         }
         let value = fed_core::strict_json::parse(&raw).map_err(invalid)?;
         if !status.is_success() {
+            // The service adds a text for people to some refusals. It is not
+            // used, and it must not hide which refusal this is.
             #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
             struct Refusal {
                 error: String,
                 retry_after_s: Option<u64>,

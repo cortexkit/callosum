@@ -419,9 +419,11 @@ async fn a_signed_session_gets_what_the_state_of_its_proof_allows() {
         let mut phone = computer.signed().await;
         // The answer comes after the signature was judged, because the session
         // handles its frames in order.
+        let mut answer = own.clone();
+        answer["session_proven"] = json!(marked);
         assert_eq!(
             phone.call("callosum", "management", own_proof::READ).await,
-            (CallFrameKind::Response, own.clone())
+            (CallFrameKind::Response, answer)
         );
         let expected = Offers {
             declared: offered,
@@ -549,7 +551,11 @@ async fn only_the_rows_own_kind_and_key_in_the_first_frame_count() {
     for (name, frames, marked) in cases {
         let mut phone = computer.dial(Some(frames)).await;
         let (_, own) = phone.call("callosum", "management", own_proof::READ).await;
-        assert_eq!(own, json!({"state": "accepted"}), "{name}");
+        assert_eq!(
+            own,
+            json!({"state": "accepted", "session_proven": marked}),
+            "{name}"
+        );
         let expected = Offers {
             declared: marked,
             registers_key: marked,
@@ -579,8 +585,8 @@ async fn only_the_rows_own_kind_and_key_in_the_first_frame_count() {
     let (_, own) = phone.call("callosum", "management", own_proof::READ).await;
     assert_eq!(
         own,
-        json!({"state": "accepted"}),
-        "an iPhone reads accepted"
+        json!({"state": "accepted", "session_proven": false}),
+        "an iPhone's key counts, but this session is signed in the Android form"
     );
     let offers = phone.catalog(|_| true).await;
     assert!(!offers.declared && !offers.registers_key, "{offers:?}");
@@ -628,7 +634,7 @@ async fn withdrawing_a_proof_closes_the_session_and_the_next_one_has_no_mark() {
             .call("callosum", "management", own_proof::READ)
             .await
             .1,
-        json!({"state": "withdrawn", "reason": "revoked"})
+        json!({"state": "withdrawn", "reason": "revoked", "session_proven": false})
     );
     let expected = Offers {
         declared: true,
@@ -732,12 +738,13 @@ async fn only_a_phone_reads_its_proof() {
     computer.close().await;
 }
 
-/// Compare generated samples with `test-vectors/android-proof-v1`, or write
+/// Compare generated samples with `test-vectors/<version>`, or write
 /// them to the folder that `ANDROID_PROOF_VECTOR_OUTPUT` names.
-fn check_vector(file: &str, value: &Value) {
+fn check_vector(version: &str, file: &str, value: &Value) {
     let text = serde_json::to_string_pretty(value).unwrap() + "\n";
-    let directory =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-vectors/android-proof-v1");
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test-vectors")
+        .join(version);
     if let Some(directory) = std::env::var_os("ANDROID_PROOF_VECTOR_OUTPUT") {
         let directory = PathBuf::from(directory);
         std::fs::create_dir_all(&directory).unwrap();
@@ -777,6 +784,7 @@ fn android_frame_vectors_match_production() {
     };
     let key = passed(0).public_key.unwrap();
     check_vector(
+        "android-proof-v1",
         "frames.json",
         &json!({
             "pairing_attestation_qr": pairing(ProofChallenge::qr_pairing(&hash)),
@@ -795,18 +803,24 @@ fn android_frame_vectors_match_production() {
 async fn own_proof_read_vectors_match_production() {
     let request = json!({"method": own_proof::READ, "params": {}});
     let computer = Computer::with(DeviceClass::Phone).await;
-    let mut phone = computer.signed().await;
     let mut cases = Vec::new();
-    let mut read = async |id: &str| {
+    // A new session each time, because a changed proof ends the running one.
+    let mut read_in = async |mut phone: PhoneSession, id: &str| {
         let (kind, reply) = phone.call("callosum", "management", own_proof::READ).await;
         assert_eq!(kind, CallFrameKind::Response, "{id}");
         cases.push(json!({"id": id, "request": request, "reply": reply}));
+        phone.handle.fence();
+        let _ = phone.driver.await;
     };
+    let mut read = async |id: &str| read_in(computer.signed().await, id).await;
     read("no_proof").await;
     computer.prove(&[], None);
     read("waiting").await;
     computer.prove(&[OTHER_SERIAL], None);
     read("accepted").await;
+    let unsigned = computer.dial(None).await;
+    read_in(unsigned, "accepted_session_without_proof").await;
+    let mut read = async |id: &str| read_in(computer.signed().await, id).await;
     computer.prove(&[OTHER_SERIAL], Some(&[SERIAL]));
     read("withdrawn").await;
     for refusal in [
@@ -840,7 +854,7 @@ async fn own_proof_read_vectors_match_production() {
         .roster_set_attestation(computer.key(), Some(&iphone))
         .unwrap();
     read("iphone").await;
-    check_vector("own-proof-read.json", &json!({ "cases": cases }));
+    check_vector("android-proof-v1.1", "own-proof-read.json", &json!({ "cases": cases }));
     computer.close().await;
 }
 
@@ -880,6 +894,6 @@ async fn devices_row_vectors_match_production() {
         .store()
         .android_record_for_test(computer.key(), &passed(unix_now_ms()));
     row("waiting");
-    check_vector("devices-rows.json", &Value::Object(rows));
+    check_vector("android-proof-v1", "devices-rows.json", &Value::Object(rows));
     computer.close().await;
 }

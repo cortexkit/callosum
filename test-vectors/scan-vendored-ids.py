@@ -174,6 +174,22 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         }.items()
     },
     **{
+        f"test-vectors/android-proof-v1.1/{name}": {
+            "sha256": sha256,
+            "source_repo": "callosum (production-generated android-proof-v1.1 vectors)",
+            "source_path": (
+                f"test-vectors/android-proof-v1.1/{name}"
+                if name in ("README.md", "SHA256SUMS")
+                else "crates/fed-module/src/runtime/android_proof_tests.rs"
+            ),
+        }
+        for name, sha256 in {
+            "README.md": "74e423fa6dcee1c644c36109f9542b2807f44ebd607b2add95380f28017ec068",
+            "SHA256SUMS": "f4224b6b3c4e997e4398127f4e37081fd7dd0524cb4b2f505ea67983097fe94c",
+            "own-proof-read.json": "09ee21c7e8fddea5e8c5103c0d5c04cfafec6c727a935dc57cfca99d3c8fec36",
+        }.items()
+    },
+    **{
         f"test-vectors/android-key-attestation-v1/{name}": {
             "sha256": digest,
             "source_repo": (

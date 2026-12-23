@@ -1171,6 +1171,25 @@ fn replacement_card_shows_the_predecessor_and_signs_a_proof_for_it() {
         .is_err());
 }
 
+/// The service adds a text for people to `revoked` and `auth_failed`. It must not
+/// hide which refusal it is: the person would read "retry later" for a token
+/// that the service no longer accepts.
+#[test]
+fn a_text_beside_a_refusal_keeps_its_code() {
+    let mut step = Step::get("/v1/device/approvals", json!({})).refusal(401, "revoked");
+    step.body["message"] = json!("this token was replaced");
+    let server = Server::new(vec![step]);
+    let reply = Http::new(&server.url).unwrap().request::<Value>(
+        "v1/device/approvals",
+        Some("enrollment-secret"),
+        None,
+    );
+    assert!(
+        matches!(reply, Err(Failure::Refusal { ref code, status: 401, .. }) if code == "revoked")
+    );
+    assert_eq!(server.finish(), 1);
+}
+
 #[test]
 fn mistyped_code_refuses_without_any_http_request() {
     let actor = DeviceKeypair::generate().unwrap();

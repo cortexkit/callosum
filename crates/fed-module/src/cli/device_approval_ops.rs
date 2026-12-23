@@ -6,7 +6,7 @@ use serde_json::json;
 use std::io::{BufRead, Write};
 
 fn ops_error((code, message): (String, String)) -> CliError {
-    if crate::trust_confirmation::speaks_to_person(&code) {
+    if crate::trust_confirmation::speaks_to_person(&code) || code == "fed_device_approval_refused" {
         return CliError::new(EXIT_FAILURE, message);
     }
     CliError::new(EXIT_FAILURE, format!("{code}: {message}"))

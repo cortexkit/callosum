@@ -7,14 +7,22 @@ use serde_json::{json, Value};
 
 pub(crate) const READ: &str = "callosum.own_proof_read";
 
-/// `Err` is a failed store read. Blocking.
-pub(super) fn read(store: &FedStore, phone: PublicKey) -> Result<Value, StoreError> {
-    if let Some(proof) = store.android_proof(phone)? {
-        return Ok(proof.state.to_json());
-    }
-    let state = match store.session_proof_row(phone)? {
-        SessionProofRow::AppAttest(..) => "accepted",
-        SessionProofRow::Absent | SessionProofRow::Android(..) => "none",
+/// `session` is the level of the session that asks. `Err` is a failed store
+/// read. Blocking.
+pub(super) fn read(
+    store: &FedStore,
+    phone: PublicKey,
+    session: ProofLevel,
+) -> Result<Value, StoreError> {
+    let mut answer = if let Some(proof) = store.android_proof(phone)? {
+        proof.state.to_json()
+    } else {
+        let state = match store.session_proof_row(phone)? {
+            SessionProofRow::AppAttest(..) => "accepted",
+            SessionProofRow::Absent | SessionProofRow::Android(..) => "none",
+        };
+        json!({ "state": state })
     };
-    Ok(json!({ "state": state }))
+    answer["session_proven"] = session.carries_mark().into();
+    Ok(answer)
 }
