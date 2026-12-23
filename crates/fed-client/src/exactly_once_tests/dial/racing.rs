@@ -20,6 +20,12 @@ pub(super) enum Site {
     Dead,
     /// Nothing listens there.
     Refused,
+    /// This device has no route there.
+    NoRoute,
+    /// A router says that the host doesn't answer.
+    HostDown,
+    /// Something accepts the connection and closes it without a word.
+    Closes,
     /// Another program accepts the connection and says nothing.
     Silent,
     /// Another program accepts and answers in its own protocol.
@@ -68,6 +74,9 @@ impl DirectConnector for Net {
         match site {
             Site::Dead => std::future::pending().await,
             Site::Refused => return Err(std::io::ErrorKind::ConnectionRefused.into()),
+            Site::NoRoute => return Err(std::io::ErrorKind::NetworkUnreachable.into()),
+            Site::HostDown => return Err(std::io::ErrorKind::HostUnreachable.into()),
+            Site::Closes => {}
             Site::Silent => self.held.lock().unwrap().push(remote),
             Site::Foreign => {
                 remote

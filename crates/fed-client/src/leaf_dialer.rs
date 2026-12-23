@@ -1,8 +1,8 @@
 //! Dial-only transport acquisition, relay routing, and reconnect lifetime.
 
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -22,8 +22,12 @@ use crate::{
         connect_leaf_candidate, next_dial_delay, request_leaf_relay_grant, DialError, DirectStream,
         DIAL_BACKOFF_CAP, DIAL_BACKOFF_INITIAL,
     },
-    leaf_session::{LeafHello, ObserveEpoch},
+    leaf_session::{LeafExit, LeafHello},
     link_check::session_works,
+    link_status::{
+        direct_failure, observed, opening_failure, relay_failure, AwayReason, Failure, LinkPhase,
+        LinkReport, LinkState, LinkStatus, Observer, Round,
+    },
     map_relay_noise_error,
     race::{race, Step},
     relay_pipe::{initiate_relay_noise, open_relay_pipe},
@@ -31,6 +35,10 @@ use crate::{
     AppliedCatalog, ClientCoordinator, ClientStore, CoordinatorError, LeafSessionError, LinkCheck,
     OriginSession, RelayCarrier, RelayDialError,
 };
+
+/// The wait between two rounds while the computer restarts. It is back after a
+/// few seconds, so a growing wait would only make the interruption longer.
+const RESTART_DIAL_WAIT: Duration = Duration::from_secs(2);
 
 /// An authenticated path to the computer, before hello.
 enum LeafCarrier {
@@ -80,7 +88,7 @@ impl LeafDialConfig {
 /// handle stops that link without blocking; engine handover requires shutdown.
 pub struct ReconnectingSession<S> {
     engine: Arc<ClientCoordinator<S>>,
-    current: watch::Receiver<LeafLinkState>,
+    current: watch::Receiver<LinkState>,
     link: Arc<LinkControl>,
 }
 
@@ -99,13 +107,6 @@ impl LinkControl {
     }
 }
 
-enum LeafLinkState {
-    Disconnected,
-    Connected(Box<OriginSession>),
-    PoisonedEpoch(String),
-    Terminal(TerminalReason),
-}
-
 impl<S> Clone for ReconnectingSession<S> {
     fn clone(&self) -> Self {
         Self {
@@ -122,11 +123,11 @@ impl<S: ClientStore> ReconnectingSession<S> {
     /// its first catalog. To wait for changes, select a session with
     /// [`Self::session`] and use [`OriginSession::wait_for_catalog_change`].
     pub fn applied_catalog(&self) -> Option<AppliedCatalog> {
-        let session = match &*self.current.borrow() {
-            LeafLinkState::Connected(session) => session.as_ref().clone(),
-            LeafLinkState::Disconnected
-            | LeafLinkState::PoisonedEpoch(_)
-            | LeafLinkState::Terminal(_) => return None,
+        let session = match &self.current.borrow().phase {
+            LinkPhase::Connected(session) => session.as_ref().clone(),
+            LinkPhase::Disconnected | LinkPhase::PoisonedEpoch(_) | LinkPhase::Terminal(_) => {
+                return None
+            }
         };
         if !session.accepting_calls() {
             return None;
@@ -148,17 +149,71 @@ impl<S: ClientStore> ReconnectingSession<S> {
         let session = tokio::select! {
             biased;
             () = self.engine.work.stopping() => return Err(CoordinatorError::Stopped),
-            session = current.wait_for(|session| match session {
-                LeafLinkState::Connected(session) => session.accepting_calls(),
-                LeafLinkState::PoisonedEpoch(_) | LeafLinkState::Terminal(_) => true,
-                LeafLinkState::Disconnected => false,
+            session = current.wait_for(|state| match &state.phase {
+                LinkPhase::Connected(session) => session.accepting_calls(),
+                LinkPhase::PoisonedEpoch(_) | LinkPhase::Terminal(_) => true,
+                LinkPhase::Disconnected => false,
             }) => session.map_err(|_| CoordinatorError::Stopped)?,
         };
-        match &*session {
-            LeafLinkState::Connected(session) => Ok(session.as_ref().clone()),
-            LeafLinkState::PoisonedEpoch(_) => Err(CoordinatorError::PoisonedEpoch),
-            LeafLinkState::Terminal(reason) => Err(CoordinatorError::Terminal(reason.clone())),
-            LeafLinkState::Disconnected => Err(CoordinatorError::Stopped),
+        match &session.phase {
+            LinkPhase::Connected(session) => Ok(session.as_ref().clone()),
+            LinkPhase::PoisonedEpoch(_) => Err(CoordinatorError::PoisonedEpoch),
+            LinkPhase::Terminal(reason) => Err(CoordinatorError::Terminal(reason.clone())),
+            LinkPhase::Disconnected => Err(CoordinatorError::Stopped),
+        }
+    }
+
+    /// What the link is doing now, or why the computer isn't there.
+    ///
+    /// Use this to show a person the state of the connection. To send
+    /// something, wait for [`Self::session`] instead: a status can be out of
+    /// date a moment later.
+    pub fn status(&self) -> LinkStatus {
+        if self.engine.work.is_stopped() {
+            return LinkStatus::Stopped;
+        }
+        let status = self.current.borrow().status();
+        // Only a link that has ended for good stops reporting. Otherwise its
+        // task is gone, and nobody dials any more.
+        if self.current.has_changed().is_err() && !matches!(status, LinkStatus::Ended(_)) {
+            return LinkStatus::Stopped;
+        }
+        status
+    }
+
+    /// Wait until the status differs from `seen`, and return the new one. This
+    /// returns at once if it already differs.
+    ///
+    /// Pass the status that your app shows, and no change is lost, however long
+    /// your app was busy in between. If the status changed several times
+    /// meanwhile, you get only the last one. You can drop the returned future
+    /// at any time and call this again.
+    ///
+    /// After [`LinkStatus::Stopped`] nothing changes any more, so waiting for
+    /// something else than that never ends.
+    pub async fn wait_for_status_change(&self, seen: &LinkStatus) -> LinkStatus {
+        let mut current = self.current.clone();
+        loop {
+            // Marked as seen before it is read, so that a change in between
+            // ends the wait below.
+            current.mark_unchanged();
+            let status = self.status();
+            if status != *seen {
+                return status;
+            }
+            if status == LinkStatus::Stopped {
+                return std::future::pending().await;
+            }
+            tokio::select! {
+                biased;
+                () = self.engine.work.stopping() => {}
+                changed = current.changed() => {
+                    // A link that has ended for good can still be stopped.
+                    if changed.is_err() && self.status() == *seen {
+                        self.engine.work.stopping().await;
+                    }
+                }
+            }
         }
     }
 
@@ -196,10 +251,10 @@ impl<S: ClientStore> ReconnectingSession<S> {
         if self.engine.work.is_stopped() {
             return LinkCheck::Ended;
         }
-        let session = match &*self.current.borrow() {
-            LeafLinkState::Connected(session) => Some(session.as_ref().clone()),
-            LeafLinkState::Disconnected | LeafLinkState::PoisonedEpoch(_) => None,
-            LeafLinkState::Terminal(_) => return LinkCheck::Ended,
+        let session = match &self.current.borrow().phase {
+            LinkPhase::Connected(session) => Some(session.as_ref().clone()),
+            LinkPhase::Disconnected | LinkPhase::PoisonedEpoch(_) => None,
+            LinkPhase::Terminal(_) => return LinkCheck::Ended,
         };
         let Some(session) = session else {
             self.link.dial_now();
@@ -280,14 +335,14 @@ impl<S: ClientStore> ClientCoordinator<S> {
         &self,
         config: &LeafDialConfig,
         direct: &[String],
-        observe_epoch: ObserveEpoch<'_>,
-    ) -> Result<(OriginSession, JoinHandle<crate::leaf_session::LeafExit>), LeafSessionError> {
+        round: Observer<'_>,
+    ) -> Result<(OriginSession, JoinHandle<LeafExit>), LeafSessionError> {
         self.work
             .run_ordered(async {
                 tokio::select! {
                     biased;
                     () = self.work.stopping() => Err(CoordinatorError::Stopped.into()),
-                    result = self.try_leaf_carriers(config, direct, observe_epoch) => result,
+                    result = self.try_leaf_carriers(config, direct, round) => result,
                 }
             })
             .await?
@@ -297,8 +352,8 @@ impl<S: ClientStore> ClientCoordinator<S> {
         &self,
         config: &LeafDialConfig,
         direct: &[String],
-        observe_epoch: ObserveEpoch<'_>,
-    ) -> Result<(OriginSession, JoinHandle<crate::leaf_session::LeafExit>), LeafSessionError> {
+        round: Observer<'_>,
+    ) -> Result<(OriginSession, JoinHandle<LeafExit>), LeafSessionError> {
         let admitted = move || self.leaf_peer_admitted(config.peer);
         let hello = LeafHello {
             device_name: config.device_name.clone(),
@@ -310,7 +365,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
             .iter()
             .map(|address| -> Step<'_, LeafCarrier> {
                 Box::pin(async move {
-                    connect_leaf_candidate(
+                    let result = connect_leaf_candidate(
                         self.connector.as_ref(),
                         Arc::clone(&config.identity),
                         config.peer,
@@ -322,7 +377,8 @@ impl<S: ClientStore> ClientCoordinator<S> {
                     .map_err(|error| match error {
                         DialError::NotAdmitted => LeafSessionError::NotAdmitted,
                         error => LeafSessionError::Dial(error),
-                    })
+                    });
+                    observed(round, result, direct_failure)
                 })
             })
             .collect();
@@ -331,22 +387,28 @@ impl<S: ClientStore> ClientCoordinator<S> {
             .as_ref()
             .filter(|_| lower_pubkey_initiates(config.identity.public_key(), config.peer))
             .map(|(control, signer)| -> Step<'_, LeafCarrier> {
-                Box::pin(self.connect_relay(config, control, signer.as_ref()))
+                Box::pin(async move {
+                    let result = self.connect_relay(config, control, signer.as_ref()).await;
+                    observed(round, result, |error| {
+                        relay_failure(error, control.is_connected())
+                    })
+                })
             });
         race(steps, relay, |carrier| {
             let hello = hello.clone();
             let attempt = Some(attempt_id());
             Box::pin(async move {
-                match carrier {
+                let result = match carrier {
                     LeafCarrier::Direct(stream, noise) => {
-                        self.open_leaf_with_attempt(stream, noise, hello, attempt, observe_epoch)
+                        self.open_leaf_with_attempt(stream, noise, hello, attempt, round)
                             .await
                     }
                     LeafCarrier::Relay(pipe, noise) => {
-                        self.open_leaf_with_attempt(*pipe, noise, hello, attempt, observe_epoch)
+                        self.open_leaf_with_attempt(*pipe, noise, hello, attempt, round)
                             .await
                     }
-                }
+                };
+                observed(round, result, opening_failure)
             })
         })
         .await
@@ -393,7 +455,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         self: &Arc<Self>,
         config: LeafDialConfig,
     ) -> Result<ReconnectingSession<S>, CoordinatorError> {
-        let (current, receive) = watch::channel(LeafLinkState::Disconnected);
+        let (report, receive) = LinkReport::new(config.peer, Arc::clone(&self.sleep_clock));
         let (direct, addresses) = watch::channel(config.direct.clone());
         let (dial_now, dial_requests) = watch::channel(0);
         let engine = Arc::clone(self);
@@ -403,18 +465,11 @@ impl<S: ClientStore> ClientCoordinator<S> {
             // `reconnect_loop`.
             tokio::select! {
                 biased;
-                () = current.closed() => {},
-                () = engine.reconnect_loop(config, &current, addresses, dial_requests) => {},
+                () = report.unused() => {},
+                () = engine.reconnect_loop(config, &report, addresses, dial_requests) => {},
+                () = report.end_restarts() => {},
             }
-            current.send_if_modified(|state| {
-                if let LeafLinkState::Connected(session) = state {
-                    session.close();
-                    *state = LeafLinkState::Disconnected;
-                    true
-                } else {
-                    false
-                }
-            });
+            report.close();
         })?;
         Ok(ReconnectingSession {
             engine: Arc::clone(self),
@@ -430,78 +485,66 @@ impl<S: ClientStore> ClientCoordinator<S> {
     async fn reconnect_loop(
         &self,
         config: LeafDialConfig,
-        current: &watch::Sender<LeafLinkState>,
+        report: &LinkReport,
         mut addresses: watch::Receiver<Vec<String>>,
         mut dial_requests: watch::Receiver<u64>,
     ) {
         let mut backoff = DIAL_BACKOFF_INITIAL;
         loop {
             let direct = addresses.borrow_and_update().clone();
-            let reset_backoff = AtomicBool::new(false);
-            let observe_epoch = |epoch: &str, poisoned| {
-                let changed = current.send_if_modified(|state| {
-                    if poisoned {
-                        if matches!(state, LeafLinkState::PoisonedEpoch(previous) if previous.as_str() == epoch) {
-                            return false;
-                        }
-                        *state = LeafLinkState::PoisonedEpoch(epoch.to_owned());
-                    } else if matches!(state, LeafLinkState::PoisonedEpoch(previous) if previous.as_str() != epoch) {
-                        *state = LeafLinkState::Disconnected;
-                    } else {
-                        return false;
-                    }
-                    true
-                });
-                if changed && poisoned {
-                    tracing::error!(target: "fed_client", peer = %config.peer.fingerprint(), %epoch, "leaf activation refused for poisoned ledger epoch");
-                } else if changed {
-                    reset_backoff.store(true, Ordering::Relaxed);
-                }
-            };
+            let round = Round::new(report);
             let attempt = tokio::select! {
                 biased;
                 () = self.work.stopping() => return,
-                attempt = self.dial_leaf_attempt(&config, &direct, Some(&observe_epoch)) => attempt,
+                attempt = self.dial_leaf_attempt(&config, &direct, Some(&round)) => attempt,
             };
-            if reset_backoff.load(Ordering::Relaxed) {
+            if round.found_new_epoch() {
                 backoff = DIAL_BACKOFF_INITIAL;
             }
             match attempt {
                 Ok((session, routed)) => {
                     // This connection answers every request made before it.
                     dial_requests.mark_unchanged();
-                    current.send_replace(LeafLinkState::Connected(Box::new(session)));
+                    report.connected(session);
                     // On shutdown the session's route task ends it: the
                     // driver's owner queues `fed_shutdown` and the route task
                     // waits, bounded, for the driver to report Closed. So the
                     // route task is awaited even then; closing the session here
                     // would fence it before the bye is written.
                     let exit = routed.await.ok();
-                    if exit == Some(crate::leaf_session::LeafExit::AccountDeleted) {
-                        current
-                            .send_replace(LeafLinkState::Terminal(TerminalReason::AccountDeleted));
+                    if exit == Some(LeafExit::AccountDeleted) {
+                        report.ended(TerminalReason::AccountDeleted);
                         return;
                     }
-                    current.send_replace(LeafLinkState::Disconnected);
+                    report.disconnected(exit == Some(LeafExit::Restarting));
                     if self.work.is_stopped() {
                         return;
                     }
                     backoff = DIAL_BACKOFF_INITIAL;
-                    if exit == Some(crate::leaf_session::LeafExit::Rotation) {
+                    if exit == Some(LeafExit::Rotation) {
                         continue;
                     }
                 }
-                Err(LeafSessionError::Coordinator(CoordinatorError::PoisonedEpoch)) => {}
                 Err(error) => {
                     if let Some(reason) = error.terminal_reason() {
-                        current.send_replace(LeafLinkState::Terminal(reason));
+                        report.ended(reason);
                         return;
                     }
-                    tracing::debug!(target: "fed_client", "leaf reconnect attempt failed: {error}")
+                    let account_connected = config
+                        .relay
+                        .as_ref()
+                        .is_some_and(|(control, _)| control.is_connected());
+                    let mut failure = round.failure(&error, account_connected);
+                    if failure.reason == AwayReason::NotPaired {
+                        failure = self.check_missing_pairing(config.peer, failure).await;
+                    }
+                    report.round_failed(failure);
                 }
             }
-            let wait = if matches!(*current.borrow(), LeafLinkState::PoisonedEpoch(_)) {
+            let wait = if report.is_poisoned() {
                 DIAL_BACKOFF_CAP
+            } else if report.is_restarting() {
+                RESTART_DIAL_WAIT
             } else {
                 next_dial_delay(&mut backoff, DIAL_BACKOFF_CAP)
             };
@@ -518,6 +561,26 @@ impl<S: ClientStore> ClientCoordinator<S> {
                     backoff = DIAL_BACKOFF_INITIAL;
                 }
             }
+        }
+    }
+
+    /// The dial also refuses a computer whose pairing can't be read. Say that
+    /// it isn't paired only if the store says so, because an app would offer to
+    /// pair again.
+    async fn check_missing_pairing(&self, peer: PublicKey, failure: Failure) -> Failure {
+        let paired = self
+            .store_call(move |store| Ok(store.is_pinned(peer)? && !store.is_tombstoned(peer)?))
+            .await;
+        match paired {
+            Ok(false) => failure,
+            Ok(true) => Failure {
+                reason: AwayReason::Failed,
+                ..failure
+            },
+            Err(error) => Failure {
+                reason: AwayReason::Failed,
+                detail: error.to_string(),
+            },
         }
     }
 }

@@ -56,6 +56,10 @@ impl CheckGate {
         }
     }
 
+    pub(super) fn is_connected(&self) -> bool {
+        self.state.borrow().connected
+    }
+
     /// Ask for a check. While one runs, this joins it.
     pub(super) async fn check(&self) -> LinkCheck {
         let mut mine = 0;
