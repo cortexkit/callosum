@@ -480,10 +480,10 @@ async fn a_restart_keeps_the_port_despite_closed_connections() {
     let first = DirectListener::for_test(Default::default());
     let address = first.local_addr();
     assert!(first.listen());
-    let ListenStage::Listening(listener) = &mut *crate::lock_poison::lock(&first.stage) else {
-        panic!("the listener is open");
+    let listener = match &mut *crate::lock_poison::lock(&first.stage) {
+        ListenStage::Listening(listener) => listener.take().unwrap(),
+        _ => panic!("the listener is open"),
     };
-    let listener = listener.take().unwrap();
     let (client, accepted) = tokio::join!(tokio::net::TcpStream::connect(address), listener.accept());
     // The side that closes first keeps the closed connection.
     drop(accepted.unwrap());
