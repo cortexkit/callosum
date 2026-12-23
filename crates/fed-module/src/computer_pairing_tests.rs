@@ -1922,7 +1922,7 @@ async fn pairing_prompt_fits_the_daemon_limit_for_computer_pairing() {
             "{summary}"
         );
         assert!(
-            summary.contains("confirm new phones and desktops"),
+            summary.contains("add your phones, and Alfonso with sign-ins and keys"),
             "{summary}"
         );
         assert!(summary.contains(&name[..8]), "{summary}");
@@ -1970,4 +1970,38 @@ async fn pairing_computer_open_reads_only_the_selected_computer() {
         matches!(refused, HandlerOutcome::Error { ref code, .. } if code == "fed_bad_request"),
         "{refused:?}"
     );
+}
+
+/// A yes allows exactly what the question says, and the condition with the
+/// digits is the last thing that a person reads before answering.
+#[test]
+fn the_question_names_what_a_yes_allows_and_ends_with_the_digits() {
+    let fingerprint = "0123456789abcdef";
+    assert_eq!(
+        question("Ada's laptop", fingerprint, "482 913", false),
+        "Pair this computer with \"Ada's laptop\" (key 0123 4567)? Only if both computers show the code 482 913."
+    );
+    let allowing = |name: &str| question(name, fingerprint, "482 913", true);
+    assert_eq!(
+        allowing("Ada's laptop"),
+        "Pair this computer with \"Ada's laptop\" (key 0123 4567)? It may then add your phones, and Alfonso with sign-ins and keys. Only if both computers show the code 482 913."
+    );
+
+    let room = 200 - allowing("").chars().count();
+    let fits = "ä".repeat(room);
+    let text = allowing(&fits);
+    assert_eq!(text.chars().count(), 200);
+    assert!(text.contains(&format!("\"{fits}\"")), "{text}");
+    for longer in [room + 1, 10_000] {
+        let text = allowing(&"ä".repeat(longer));
+        assert_eq!(text.chars().count(), 200);
+        let shown = format!("\"{}…\" (key 0123 4567)?", "ä".repeat(room - 1));
+        assert!(text.contains(&shown), "{text}");
+        assert!(
+            text.ends_with(
+                " It may then add your phones, and Alfonso with sign-ins and keys. Only if both computers show the code 482 913."
+            ),
+            "{text}"
+        );
+    }
 }

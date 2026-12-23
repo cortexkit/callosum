@@ -131,8 +131,21 @@ ck callosum pair --computer <name or fingerprint>
 
 The command waits for the other computer to take part. It then shows a
 comparison code and asks `Do they match? [y/n]:`. Answer `y` only if the code
-matches the one on the other computer, then verify it's you when this computer
-asks.
+matches the one on the other computer.
+
+The command then asks whether the other computer may also add your phones and
+Alfonso to this computer:
+
+```text
+Let "Ada's laptop" also add your phones and Alfonso to this computer?
+You need this to use this computer from Alfonso there. [y/n]:
+```
+
+If you answer `n`, the computers still pair, but the other one can't add any
+device here. To answer in advance, add `--allow` or `--no-allow` to the command.
+
+At the end, verify it's you when this computer asks. That question names
+everything you allow, and nothing is paired without your confirmation.
 If a name matches more than one computer, the command lists the matches with
 their fingerprints. Use the fingerprint instead.
 
@@ -142,6 +155,31 @@ computer: `claustrum/vault`, `ckbus/hub`, `entorhinal/hub-move`,
 `engram/backup-join`. A switch only grants access while its module offers it.
 Backup and Restore uses `engram/backup-join` to let the paired computer ask to
 join the backup and check the request status. Every other switch starts off.
+
+### Use a server without a screen from Alfonso on your laptop
+
+Both computers must be enrolled in the same account.
+
+1. In Alfonso on the laptop, start pairing with the server.
+2. On the server, for example over SSH, run
+   `ck callosum pair --computer <laptop>`.
+3. Compare the code on both screens. On the server, answer both questions with
+   `y`, then type your account's password for the server when it asks.
+4. On the laptop, confirm the pairing. Then pair Alfonso with the server there.
+
+That is all you do on the server. The laptop may then:
+
+- **Use the server** through the sharing switches listed above.
+- **Add your phones and Alfonso to the server.** To take this away, run
+  `ck callosum remote-pair allow <laptop> --off` on the server.
+- **Let the first Alfonso that it adds use the server's sign-ins and keys.** This
+  works for ten minutes after the pairing, and ends when Connected Devices restarts on the
+  server. After that, and for every phone and every further Alfonso, run
+  `ck callosum vault-hold clear <device>` on the server first.
+
+At the safety level Locked, the server doesn't accept this confirmation from a
+terminal. If no phone or Alfonso is paired with it that could confirm instead,
+choose another level with `ck safety`, pair, then go back to Locked.
 
 ### Pair a phone or desktop app with another of your computers
 
@@ -156,8 +194,10 @@ the one in front of you. The two computers must already be paired.
    `ck callosum remote-pair add <target computer> <device>`.
 3. When it prints `Ready`, start pairing with the target on the phone or app.
 4. Compare the six-digit code on both screens. Type `yes` only if they match.
-5. For a phone, Credential Vault access stays on hold until you approve it on
-   the target: run `ck callosum vault-hold clear <phone>` there.
+5. Credential Vault access stays on hold until you approve it on the target: run
+   `ck callosum vault-hold clear <device>` there. Only the first desktop app
+   doesn't need this, if you add it within ten minutes after you paired the two
+   computers and allowed it then (see "Pair two computers").
 
 ### List your devices
 
@@ -687,8 +727,8 @@ Default: `"computer"`. The `ck` commands and the Alfonso app can make local
 access changes, subject to the usual approval checks. Set it to `"app_only"`
 to require the Alfonso app for pairing on this computer, setting a device
 type, giving a device more access, turning on sharing, letting another
-computer add devices here, or lifting a phone's vault hold (a phone paired
-through another computer gets no vault actions here until you lift it). You can still
+computer add devices here, or lifting a vault hold (a phone or app paired
+through another computer usually gets no vault actions here until you lift it). You can still
 remove access, turn off sharing and unpair a device from `ck`. Remote pairing
 still asks on the confirming computer, and previously granted permissions to
 add devices still stand until you withdraw them.
@@ -728,8 +768,9 @@ You can also run each command as `ck-callosum <command>`, for example when
   entering four words, and approving the pairing on this computer.
 - `ck callosum pair --qr --attest <fingerprint>`: records that an already
   paired phone runs a verified release build, with your approval.
-- `ck callosum pair --computer <name or fingerprint>`: pairs two computers in
-  your account.
+- `ck callosum pair --computer <name or fingerprint> [--allow | --no-allow]`:
+  pairs two computers in your account. The flags answer in advance whether the
+  other computer may add your phones and Alfonso to this one.
 - `ck callosum add-peer --name <name> --pubkey <hex> [--address <host:port>]`:
   records an unverified device by public key. This does not grant trust or access.
 - `ck callosum peer set-profile --peer <name> --profile <group>`:
@@ -750,8 +791,8 @@ You can also run each command as `ck-callosum <command>`, for example when
   pairing of that class. Clearing it disables remote pairing for that class.
 - `ck callosum remote-pair add <target computer> <device> [--class phone|app]`:
   adds a phone or desktop app to another of your computers.
-- `ck callosum vault-hold clear <phone>`: lets a phone added through remote
-  pairing use this computer's Credential Vault.
+- `ck callosum vault-hold clear <device>`: lets a phone or desktop app added
+  through another computer use this computer's Credential Vault.
 - `ck callosum share <fingerprint> <module>/<share> on|off`: turns a sharing
   switch on or off for a paired computer.
 - `ck callosum unpair <device> [--yes] [--json]`: unpairs a paired computer,

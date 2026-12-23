@@ -743,3 +743,352 @@ fn trust_import_replaying_a_retirement_drops_the_peers_remote_pair_rows() {
         .unwrap();
     assert_eq!(remaining, 0);
 }
+
+/// A server with two other computers, two apps and a phone in its account.
+struct FirstAppRig {
+    fixture: Fixture,
+    store: std::sync::Arc<FedStore>,
+    path: std::path::PathBuf,
+    laptop: PublicKey,
+    other: PublicKey,
+    apps: [PublicKey; 2],
+    phone: PublicKey,
+    windows: std::cell::Cell<u8>,
+}
+
+impl FirstAppRig {
+    fn new() -> Self {
+        let fixture = Fixture::new();
+        let mut keys = (0..4).map(|_| DeviceKeypair::generate().unwrap().public());
+        let mut key = || keys.next().unwrap();
+        let (laptop, other, apps) = (key(), key(), [key(), key()]);
+        let phone = fixture.phone;
+        fixture.seed(&[laptop, other, apps[0], apps[1], phone]);
+        let rig = Self {
+            store: fixture.store.clone(),
+            path: fixture.path.clone(),
+            fixture,
+            laptop,
+            other,
+            apps,
+            phone,
+            windows: 0.into(),
+        };
+        rig.list(laptop, "macos", r#"["fed-serve"]"#);
+        rig.list(other, "windows", r#"["fed-serve"]"#);
+        for app in apps {
+            rig.list(app, "macos", "[]");
+        }
+        rig.list(phone, "ios", "[]");
+        rig
+    }
+
+    /// What the account's device list says about a device.
+    fn list(&self, key: PublicKey, platform: &str, capabilities: &str) {
+        rusqlite::Connection::open(&self.path)
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO rdv_registry_platform (peer_pubkey_hex, platform, registry_name,
+                     updated_ms, enrollment_id, supersession_generation, capabilities)
+                 VALUES (?1, ?2, 'Test device', 0, 'enrollment', '0', ?3)",
+                rusqlite::params![key.to_hex(), platform, capabilities],
+            )
+            .unwrap();
+    }
+
+    /// Pair with a computer as its confirmation on this one does.
+    fn pair(&self, computer: PublicKey, confirmed_with: &str, allow_remote_pairing: bool) {
+        let (own, now) = (self.fixture.local.public(), fed_core::time::now_ms());
+        let window = self
+            .store
+            .cpair_open(own, computer, now)
+            .unwrap()
+            .expect("the computer is available");
+        let hold = (window.role == fed_core::cpair::Role::Acceptor).then(|| {
+            self.store
+                .cpair_hold(own, computer, "hold", now, 10_000)
+                .unwrap()
+                .unwrap();
+            "hold"
+        });
+        assert!(self
+            .store
+            .cpair_take_ownership(window.id, window.generation, "attempt", hold, now)
+            .unwrap());
+        assert!(self
+            .store
+            .cpair_consume(window.id, window.generation, "attempt")
+            .unwrap());
+        assert_eq!(
+            self.store
+                .cpair_grant(
+                    window.id,
+                    window.generation,
+                    "attempt",
+                    computer,
+                    &MachineId::from_bytes([0xcc; 16]),
+                    &MachineId::from_bytes([computer.as_bytes()[0]; 16]),
+                    confirmed_with,
+                    allow_remote_pairing,
+                    now,
+                )
+                .unwrap(),
+            CpairGrantOutcome::Granted
+        );
+    }
+
+    fn allow_apps(&self, computer: PublicKey, app: bool) {
+        let (generation, before) = self
+            .store
+            .remote_pair_permission(computer)
+            .unwrap()
+            .unwrap();
+        assert!(self
+            .store
+            .remote_pair_permission_set(
+                computer,
+                generation,
+                before,
+                RemotePairPermission { phone: true, app },
+            )
+            .unwrap());
+    }
+
+    fn try_add(
+        &self,
+        computer: PublicKey,
+        device: PublicKey,
+        cancelled: bool,
+    ) -> Result<(), RefusalCode> {
+        self.windows.set(self.windows.get() + 1);
+        let class = if device == self.phone {
+            Class::Phone
+        } else {
+            Class::App
+        };
+        let row = self
+            .store
+            .remote_pair_open(RemotePairOpen {
+                own: self.fixture.local.public(),
+                confirmer: computer,
+                confirmer_generation: self
+                    .store
+                    .remote_pair_computer_generation(computer)
+                    .unwrap()
+                    .unwrap(),
+                session_id: "session",
+                device,
+                class,
+                profile: None,
+                id: [self.windows.get(); 16],
+            })
+            .unwrap()
+            .expect("the computer may add this device");
+        assert!(self.store.remote_pair_claim(row.wire, "owner").unwrap());
+        assert!(self.store.remote_pair_consume(row.wire, "owner").unwrap());
+        let transcript = [7; 32];
+        assert!(self
+            .store
+            .remote_pair_record_transcript(
+                wire::Attempt {
+                    window: row.wire,
+                    transcript_hash: transcript,
+                },
+                "owner",
+            )
+            .unwrap());
+        let live = tokio_util::sync::CancellationToken::new();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        if cancelled {
+            cancel.cancel();
+        }
+        let outcome = self
+            .store
+            .remote_pair_grant(RemotePairGrant {
+                window: &row,
+                owner: "owner",
+                authenticated_key: device,
+                profile: None,
+                transcript: &transcript,
+                attestation: None,
+                android_proof: None,
+                cancelled: &cancel,
+                control_ended: &live,
+                session_id: &row.session_id,
+                stored_device: Some((self.fixture.local.public(), "Added device")),
+            })
+            .unwrap();
+        if outcome.is_err() {
+            self.store
+                .remote_pair_end(&row, RefusalCode::Expired.as_str(), false)
+                .unwrap();
+        }
+        outcome
+    }
+
+    /// Add a device through `computer`, and return whether it starts with the
+    /// vault hold: as calls are checked, as the device list shows it and as the
+    /// audit records it.
+    #[track_caller]
+    fn held_after_adding(&self, computer: PublicKey, device: PublicKey) -> bool {
+        assert_eq!(self.try_add(computer, device, false), Ok(()));
+        let held = self.store.remote_pair_vault_hold(device).unwrap().is_some();
+        assert_eq!(
+            self.store.devices_metadata_many(&[device]).unwrap()[0].vault_held,
+            held
+        );
+        let row = audit_cli_rows(&self.path).unwrap().pop().unwrap();
+        assert_eq!(
+            (row.tool.as_str(), row.decision.as_str()),
+            ("remote_pair", "granted")
+        );
+        assert_eq!(row.peer_fingerprint, device.fingerprint());
+        let detail: serde_json::Value =
+            serde_json::from_str(row.detail.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            detail.get("vault_hold").and_then(|value| value.as_str()),
+            (!held).then_some("none_first_app_allowed_by_pairing")
+        );
+        held
+    }
+}
+
+#[test]
+fn the_first_app_of_a_pairing_that_allowed_it_starts_without_the_vault_hold() {
+    let rig = FirstAppRig::new();
+    rig.pair(rig.laptop, "prompt", true);
+    assert!(
+        rig.held_after_adding(rig.laptop, rig.phone),
+        "a phone always starts with the hold"
+    );
+    assert_eq!(
+        rig.try_add(rig.laptop, rig.apps[0], true),
+        Err(RefusalCode::Expired)
+    );
+    assert!(
+        !rig.held_after_adding(rig.laptop, rig.apps[0]),
+        "neither the phone nor the failed attempt used it up"
+    );
+    assert!(
+        rig.held_after_adding(rig.laptop, rig.apps[1]),
+        "only the first app starts without it"
+    );
+}
+
+#[test]
+fn an_app_starts_with_the_vault_hold_if_the_question_did_not_say_otherwise() {
+    for (confirmed_with, allow) in [("prompt", false), ("typed", true)] {
+        let rig = FirstAppRig::new();
+        rig.pair(rig.laptop, confirmed_with, allow);
+        if !allow {
+            // `ck callosum remote-pair allow` names no sign-ins and keys.
+            rig.allow_apps(rig.laptop, true);
+        }
+        assert!(
+            rig.held_after_adding(rig.laptop, rig.apps[0]),
+            "{confirmed_with}"
+        );
+    }
+}
+
+#[test]
+fn an_app_added_through_another_computer_starts_with_the_vault_hold() {
+    let rig = FirstAppRig::new();
+    rig.pair(rig.other, "prompt", false);
+    rig.allow_apps(rig.other, true);
+    rig.pair(rig.laptop, "prompt", true);
+    assert!(rig.held_after_adding(rig.other, rig.apps[0]));
+    assert!(
+        !rig.held_after_adding(rig.laptop, rig.apps[1]),
+        "the other computer's app doesn't use it up"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_first_app_may_start_without_the_vault_hold_for_ten_minutes() {
+    for (after, held) in [(599, false), (600, true)] {
+        let rig = FirstAppRig::new();
+        rig.pair(rig.laptop, "prompt", true);
+        tokio::time::advance(Duration::from_secs(after)).await;
+        assert_eq!(
+            rig.held_after_adding(rig.laptop, rig.apps[0]),
+            held,
+            "{after} s"
+        );
+    }
+}
+
+/// The paused clock above stands for a clock that stops while the computer
+/// sleeps. The system clock goes on, and it ends the ten minutes, too.
+#[test]
+fn a_sleeping_computer_does_not_extend_the_ten_minutes() {
+    let rig = FirstAppRig::new();
+    rig.pair(rig.laptop, "prompt", true);
+    rig.store
+        .first_apps
+        .lock()
+        .get_mut(&rig.laptop)
+        .unwrap()
+        .until_ms = fed_core::time::now_ms();
+    assert!(rig.held_after_adding(rig.laptop, rig.apps[0]));
+}
+
+#[test]
+fn a_new_pairing_ends_what_the_older_one_allowed() {
+    let rig = FirstAppRig::new();
+    let unpair = || {
+        crate::cli::unpair::unpair(&rig.path, &rig.laptop.fingerprint()).unwrap();
+        // Unpairing forgets this until the account's list arrives again.
+        rig.list(rig.laptop, "macos", r#"["fed-serve"]"#);
+    };
+    rig.pair(rig.laptop, "prompt", true);
+    unpair();
+    rig.pair(rig.laptop, "prompt", false);
+    rig.allow_apps(rig.laptop, true);
+    assert!(rig.held_after_adding(rig.laptop, rig.apps[0]));
+    unpair();
+    rig.pair(rig.laptop, "prompt", true);
+    assert!(!rig.held_after_adding(rig.laptop, rig.apps[1]));
+}
+
+#[test]
+fn a_withdrawn_permission_ends_what_the_pairing_allowed() {
+    let rig = FirstAppRig::new();
+    rig.pair(rig.laptop, "prompt", true);
+    rig.allow_apps(rig.laptop, false);
+    rig.allow_apps(rig.laptop, true);
+    assert!(rig.held_after_adding(rig.laptop, rig.apps[0]));
+}
+
+#[test]
+fn after_a_restart_the_first_app_starts_with_the_vault_hold() {
+    let mut rig = FirstAppRig::new();
+    rig.pair(rig.laptop, "prompt", true);
+    // A store is open in one place at a time, so the next process gets a copy.
+    let directory = rig.fixture.dir.join("restarted");
+    std::fs::create_dir(&directory).unwrap();
+    let path = directory.join("store.db");
+    rusqlite::Connection::open(&rig.path)
+        .unwrap()
+        .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+        .unwrap();
+    let descriptor = StorageDescriptor {
+        module_id: "qr-test".into(),
+        storage_namespace: "default".into(),
+        isolation: cortexkit_store::Isolation::Module,
+        backend: cortexkit_store::StorageBackend::Sqlite {
+            path: path.to_string_lossy().into_owned(),
+        },
+    };
+    rig.store = std::sync::Arc::new(FedStore::open(&descriptor).unwrap());
+    rig.path = path;
+    assert!(
+        rig.store
+            .remote_pair_permission(rig.laptop)
+            .unwrap()
+            .unwrap()
+            .1
+            .app
+    );
+    assert!(rig.held_after_adding(rig.laptop, rig.apps[0]));
+}

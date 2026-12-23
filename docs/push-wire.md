@@ -2774,11 +2774,19 @@ was unpaired, removed from the account or retired before its admission took effe
 other computer is sent `fed_pairing_failed`).
 
 `callosum.pairing_computer_confirm` (mutate) takes `{"window_id": <integer>,
-"match": <boolean>}` and replies `{}`. It is valid only while the window shows
+"match": <boolean>, "allow_remote_pairing": <optional boolean>}` and replies
+`{}`. `allow_remote_pairing` defaults to `false`; with `match: false` it has no
+effect. It is valid only while the window shows
 its code (`code` or `peer_confirmed`), once; otherwise `fed_pairing_not_pending`
 (or `fed_pairing_not_found` for an unknown id). `match: false` needs no
 prompt. `match: true` first asks the daemon's operator confirmation with kind
-`enrollment`. A prompt that would exceed the daemon's 200-scalar limit has its names shortened with an ellipsis, the longest first; its key, code and access description stay whole. An approval counts as `confirmed_with: "prompt"`. The daemon's
+`enrollment`. The question is
+`Pair this computer with "<name>" (key <4 hex> <4 hex>)? Only if both computers show the code <NNN NNN>.`
+With `allow_remote_pairing: true` it is
+`Pair this computer with "<name>" (key <4 hex> <4 hex>)? It may then add your phones, and Alfonso with sign-ins and keys. Only if both computers show the code <NNN NNN>.`
+If the question would exceed the daemon's 200-scalar limit, the name is shortened with an ellipsis; the key, the code and what the other computer may do stay whole. What a yes allows is what this question says,
+whichever program sent the request: see
+[What `allow_remote_pairing` allows](#what-allow_remote_pairing-allows). An approval counts as `confirmed_with: "prompt"`. The daemon's
 answer that this platform has no prompt (`operator_presence_unavailable` with
 `reason: "unsupported_platform"`) leaves the direct caller's own answer as the
 operator act, `confirmed_with: "typed"`. Every other outcome, including a
@@ -2788,13 +2796,37 @@ fails the attempt (`failed {reason: "confirm_failed"}`) and replies
 [reason](#why-a-confirmation-is-missing) unless the request was cancelled. At the Locked safety level the daemon
 refuses without prompting (`operator_presence_unavailable` with reason
 `app_only`); the attempt fails the same way but the reply is
-`fed_operator_app_only`:
-`This computer's safety level allows this change only from the Alfonso app.` If the attempt ends while the prompt is
+`fed_operator_app_only`. If a paired phone or app has an approval key and
+answers questions from other computers, the message is
+`At the safety level Locked, this can be confirmed only in the Alfonso app or on a phone.`
+If there is none, a computer without a screen could never confirm a pairing, so
+the message says how to go on:
+`At the safety level Locked, this can be confirmed only in the Alfonso app or on a phone, and none is paired with this computer yet. Choose another level first with ck safety, pair, then go back to Locked.`
+If the paired devices can't be read, it is the first message. If the attempt ends while the prompt is
 open (the window is cancelled or replaced, the code's deadline passes, or the
 other computer declines or disconnects), callosum withdraws the prompt request
 and replies `fed_pairing_not_pending`. The grant writes the peer to the roster as
 a verified `computer` with the transcript's machine id, and adds a profile
 entry with no `expose_profile`, so a new computer peer is granted nothing.
+
+#### What `allow_remote_pairing` allows
+
+The other computer may add phones and desktop apps to this one, as after
+`callosum.remote_pairing_permission_set` with both classes. The permission is
+saved in the same transaction as the pairing.
+
+The question also names sign-ins and keys, so the first `app` that the other
+computer adds within ten minutes after the pairing starts without the vault hold
+(see `callosum.vault_hold_clear` below). This holds for the first `app` whose
+grant is saved; an attempt that fails doesn't use it up. Phones and simulators,
+every later app and an app added through another computer start as they do without
+it. It ends early when the two computers are unpaired or paired again, and when
+the permission to add apps is withdrawn, even if it's given again later.
+Callosum keeps it in memory only, so after a restart of Callosum the hold
+applies. It also applies where the system has no prompt (`confirmed_with:
+"typed"`), because the person wasn't shown the question. The audit row of the
+app's grant carries `"vault_hold": "none_first_app_allowed_by_pairing"` in its
+detail.
 
 `callosum.pairing_cancel` (mutate) takes `{"window_id": <integer>}` and replies
 `{}` for a QR window or a computer window. An active window ends as expired:
@@ -2866,7 +2898,8 @@ new device's side of the ceremony.
   off class is the typed confirmation.
   Success replies `{}`. The permission defaults off and does not survive a
   re-pair. `callosum.pairing_computer_confirm` can also opt in locally with
-  the optional `allow_remote_pairing: true`, granting both classes at pairing.
+  the optional `allow_remote_pairing: true`, granting both classes at pairing;
+  see [What `allow_remote_pairing` allows](#what-allow_remote_pairing-allows).
 - `callosum.vault_hold_clear {fingerprint, clear}` requires `clear: true` and
   enrollment confirmation on the target computer, then clears the named
   phone or app's hold and replies `{}`. A Locked-level refusal
@@ -2874,7 +2907,8 @@ new device's side of the ceremony.
   `fed_operator_app_only`:
   `This computer's safety level allows this change only from the Alfonso app.` If the target reports the platform does not
   support the prompt, `clear: true` is the typed confirmation. A remotely
-  paired phone or app starts held; a QR-paired device does not. While held, the vault
+  paired phone or app starts held, except for the first app after a pairing that
+  [allowed it](#what-allow_remote_pairing-allows); a QR-paired device does not. While held, the vault
   actions are omitted from its catalog and refuse with `fed_not_exposed`.
 
 T chooses the initial permission group from its stored `phone` or `app`
@@ -2994,6 +3028,8 @@ not admit a caller as D.
    C builds the system prompt and typed `summary` from its own records, with
    display-safe names:
    `Give <phone|desktop app> "<D name>" (key <8 hex>) standard access to: "<T name>", "<T name>"? Each still confirms its vault actions.`
+   For a desktop app, the last sentence is `Each may still confirm its vault
+   actions.`, because a target may have allowed them when it paired with C.
    A target's name is followed by `(key <8 hex>)` only if another target has the
    same name, ignoring case. A name that isn't display-safe or contains a quote
    is replaced by the first 8 hex digits of its key. The text is for people and
@@ -3003,6 +3039,7 @@ not admit a caller as D.
     Before asking, C checks that Alfonso can show a review on this computer or
     a paired device. The review title and summary are identical:
     `Give <phone|desktop app> "<D name>" (key <8 hex>) standard access to <N> computers? Each still confirms its vault actions.`
+    with the same change for a desktop app.
     The **Device** section gives D's name, system and short key. The **Computers**
     section lists every frozen target in order, applying the same rules for unsafe
     or quoted names as the prompt, with a short key beside every name.

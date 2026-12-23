@@ -977,7 +977,7 @@ async fn remote_pair_batch_typed_approval_and_app_gate_pin_the_prompt() {
             HandlerOutcome::Error { code, .. } if code == "fed_not_authorized")
         );
     }
-    let summary = format!("Give desktop app \"Test phone\" (key {}) standard access to: \"Test computer\"? Each still confirms its vault actions.", &d.control.key.fingerprint()[..8]);
+    let summary = format!("Give desktop app \"Test phone\" (key {}) standard access to: \"Test computer\"? Each may still confirm its vault actions.", &d.control.key.fingerprint()[..8]);
     let HandlerOutcome::Response(reply) = crate::remote_pairing_batch::open(
         &rig.hub,
         Some(route),
@@ -1099,7 +1099,7 @@ async fn remote_pair_batch_largest_review_passes_protocol_validation() {
         .unwrap();
     assert!(selection.summary().chars().count() > 200);
     let review = selection.review();
-    assert_eq!(review.title, format!("Give desktop app \"{name}\" (key {}) standard access to 16 computers? Each still confirms its vault actions.", &device_key.fingerprint()[..8]));
+    assert_eq!(review.title, format!("Give desktop app \"{name}\" (key {}) standard access to 16 computers? Each may still confirm its vault actions.", &device_key.fingerprint()[..8]));
     assert_eq!(
         review.sections[0].entries[1].detail.as_deref(),
         Some("macOS")

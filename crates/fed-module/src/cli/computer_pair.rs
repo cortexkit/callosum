@@ -4,8 +4,8 @@
 //! The ceremony itself runs inside the daemon (fed-wire §3.8): this command
 //! drives it through callosum's local management operations as the daemon's
 //! direct caller, exactly as the desktop app does. It opens a window for the
-//! named computer, prints the code, takes a typed `y` or `n`, and prints how
-//! the pairing ended.
+//! named computer, prints the code, asks whether both computers show it and
+//! what the other computer may do here, and prints how the pairing ended.
 
 use super::*;
 use std::future::Future;
@@ -34,8 +34,9 @@ pub(super) fn ops_error((code, message): (String, String)) -> CliError {
 }
 
 /// Pick the computer the operator named: an exact fingerprint, or a
-/// registry name naming exactly one available computer.
-fn choose(devices: &Value, wanted: &str) -> Result<String, CliError> {
+/// registry name naming exactly one available computer. Returns its
+/// fingerprint and the name to show.
+fn choose(devices: &Value, wanted: &str) -> Result<(String, String), CliError> {
     let devices = devices["devices"].as_array().cloned().unwrap_or_default();
     let matches: Vec<&Value> = devices
         .iter()
@@ -48,10 +49,13 @@ fn choose(devices: &Value, wanted: &str) -> Result<String, CliError> {
         [] => Err(CliError::usage(format!(
             "no computer named {wanted:?} is in the account's device list"
         ))),
-        [device] if device["state"] == "available" => Ok(device["fingerprint"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string()),
+        [device] if device["state"] == "available" => Ok((
+            device["fingerprint"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+            fed_core::pairing::display_safe(device["name"].as_str().unwrap_or(wanted)),
+        )),
         [device] => {
             let name = fed_core::pairing::display_safe(device["name"].as_str().unwrap_or(wanted));
             let state = device["state"].as_str().unwrap_or("unavailable");
@@ -82,11 +86,30 @@ fn choose(devices: &Value, wanted: &str) -> Result<String, CliError> {
     }
 }
 
-/// Run the ceremony for the computer named `wanted`. `answers` yields the
-/// operator's typed lines. Returns whether the computers were paired.
+/// The question that the person at the terminal answers next.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Question {
+    /// Whether both computers show the same code.
+    Match,
+    /// Whether the other computer may add the person's phones and Alfonso.
+    AddDevices,
+}
+
+fn yes_or_no(typed: &str) -> Option<bool> {
+    match typed.trim() {
+        "y" | "Y" | "yes" => Some(true),
+        "n" | "N" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+/// Run the ceremony for the computer named `wanted`. `allow` answers whether
+/// that computer may add phones and Alfonso here; `None` asks. `answers` yields
+/// the operator's typed lines. Returns whether the computers were paired.
 pub(crate) async fn pair_computer(
     ops: &impl PairOps,
     wanted: &str,
+    allow: Option<bool>,
     answers: &mut TypedLines,
     output: &mut impl Write,
 ) -> Result<bool, CliError> {
@@ -100,7 +123,7 @@ pub(crate) async fn pair_computer(
             "waiting for your account's device list; enroll and let Connected Devices read the list first",
         ));
     }
-    let fingerprint = choose(&candidates, wanted)?;
+    let (fingerprint, name) = choose(&candidates, wanted)?;
     // What pairing turns on by itself, by label; the same for every candidate.
     let automatic_shares = candidates["automatic_shares"]
         .as_array()
@@ -125,7 +148,7 @@ pub(crate) async fn pair_computer(
     let mut events = ops.watch(window_id).await.map_err(ops_error)?;
     let mut asked = false;
     let mut last = String::new();
-    let mut answer = None;
+    let mut question = Some(Question::Match);
     // Closed input (Ctrl-D, or stdin read from nothing) yields no more lines;
     // reading it again would return at once, so stop asking and wait for the
     // ceremony's own outcome.
@@ -133,28 +156,54 @@ pub(crate) async fn pair_computer(
     loop {
         let event = tokio::select! {
             event = events.recv() => event,
-            typed = answers.next(), if asked && answer.is_none() && input_open => {
-                let Some(typed) = typed else {
-                    input_open = false;
-                    writeln!(output, "\nNo answer can be read; waiting for the pairing to end.")
-                        .map_err(io)?;
+            typed = answers.next(), if asked && question.is_some() && input_open => {
+                let answer = match &typed {
+                    Some(typed) => yes_or_no(typed),
+                    None => {
+                        input_open = false;
+                        if question == Some(Question::Match) {
+                            writeln!(output, "\nNo answer can be read; waiting for the pairing to end.")
+                                .map_err(io)?;
+                            continue;
+                        }
+                        // The person has already said that the codes match, so
+                        // the pairing goes on without this permission.
+                        writeln!(output, "\nNo answer can be read, so {name} can't add devices here.")
+                            .map_err(io)?;
+                        Some(false)
+                    }
+                };
+                let Some(yes) = answer else {
+                    write!(output, "Type y or n: ").map_err(io)?;
+                    output.flush().map_err(io)?;
                     continue;
                 };
-                let matched = match typed.trim() {
-                    "y" | "Y" | "yes" => true,
-                    "n" | "N" | "no" => false,
-                    _ => {
-                        write!(output, "Type y or n: ").map_err(io)?;
+                // Both answers go in one request: the person confirms it once,
+                // and that question names everything they allow.
+                let params = match (question, allow) {
+                    (Some(Question::Match), _) if !yes => {
+                        serde_json::json!({"window_id": window_id, "match": false})
+                    }
+                    (Some(Question::Match), None) => {
+                        question = Some(Question::AddDevices);
+                        write!(
+                            output,
+                            "Let \"{name}\" also add your phones and Alfonso to this computer?\nYou need this to use this computer from Alfonso there. [y/n]: "
+                        )
+                        .map_err(io)?;
                         output.flush().map_err(io)?;
                         continue;
                     }
+                    (Some(Question::Match), Some(allow)) => serde_json::json!({
+                        "window_id": window_id, "match": true, "allow_remote_pairing": allow
+                    }),
+                    (Some(Question::AddDevices) | None, _) => serde_json::json!({
+                        "window_id": window_id, "match": true, "allow_remote_pairing": yes
+                    }),
                 };
-                answer = Some(matched);
+                question = None;
                 if let Err(refusal) = ops
-                    .call(
-                        "callosum.pairing_computer_confirm",
-                        serde_json::json!({"window_id": window_id, "match": matched}),
-                    )
+                    .call("callosum.pairing_computer_confirm", params)
                     .await
                 {
                     writeln!(output, "Your answer wasn't taken: {}", refusal.1).map_err(io)?;
@@ -195,6 +244,14 @@ pub(crate) async fn pair_computer(
                         output,
                         "Code: {}\nDo they match? [y/n]: ",
                         event["code"].as_str().unwrap_or_default()
+                    )
+                    .map_err(io)?;
+                    output.flush().map_err(io)?;
+                } else if question == Some(Question::AddDevices) && input_open {
+                    // The line above came between the question and its answer.
+                    write!(
+                        output,
+                        "Let \"{name}\" also add your phones and Alfonso to this computer? [y/n]: "
                     )
                     .map_err(io)?;
                     output.flush().map_err(io)?;
@@ -365,13 +422,32 @@ impl PairOps for DaemonOps {
     }
 }
 
-pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
-    if let Some(flag) = args.first().filter(|flag| *flag != "--computer") {
-        return Err(unexpected_argument(flag));
+/// The computer to pair with, and the answer that `--allow` or `--no-allow`
+/// gives to whether it may add phones and Alfonso here.
+fn parse(args: &[OsString]) -> Result<(String, Option<bool>), CliError> {
+    let mut wanted = None;
+    let mut allow = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let answer = match arg.to_str() {
+            Some("--computer") if wanted.is_none() => {
+                let name = required_argument(args.next(), "computer for --computer")?;
+                wanted = Some(string_arg(name, "--computer")?);
+                continue;
+            }
+            Some("--allow") => true,
+            Some("--no-allow") => false,
+            _ => return Err(unexpected_argument(arg)),
+        };
+        if allow.replace(answer).is_some_and(|before| before != answer) {
+            return Err(CliError::usage("--allow and --no-allow can't be combined"));
+        }
     }
-    let wanted = required_argument(args.get(1), "computer for --computer")?;
-    no_extra_arguments(args.get(2))?;
-    let wanted = string_arg(wanted, "--computer")?;
+    Ok((require_flag(wanted, "--computer")?, allow))
+}
+
+pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
+    let (wanted, allow) = parse(args)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -393,7 +469,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
         let mut output = io::stdout().lock();
         verify_you::before_a_code(&ops, EXIT_UNVERIFIED, &mut output).await?;
         let mut answers = TypedLines::terminal();
-        let paired = pair_computer(&ops, &wanted, &mut answers, &mut output).await?;
+        let paired = pair_computer(&ops, &wanted, allow, &mut answers, &mut output).await?;
         if paired {
             Ok(())
         } else {

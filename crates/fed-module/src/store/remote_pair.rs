@@ -1,6 +1,6 @@
 use super::*;
 use fed_core::remote_pair::{self as wire, Class, RefusalCode};
-use std::num::NonZeroU64;
+use std::{collections::HashMap, num::NonZeroU64, time::Duration};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct RemotePairPermission {
@@ -15,6 +15,63 @@ impl RemotePairPermission {
             Class::App => self.app,
         }
     }
+}
+
+/// How long after a pairing the other computer may add its first app without
+/// the vault hold.
+const FIRST_APP_LIFETIME: Duration = Duration::from_secs(10 * 60);
+
+/// One pairing whose question on this computer also allowed Alfonso to use the
+/// sign-ins and keys here.
+struct FirstApp {
+    /// The pairing that the person confirmed. A new pairing with the same
+    /// computer has another generation, so this one no longer matches.
+    generation: u64,
+    until: tokio::time::Instant,
+    /// The same moment on the system clock, which also runs while the computer
+    /// sleeps.
+    until_ms: u64,
+}
+
+/// The pairings whose first app starts without the vault hold, by the key of
+/// the computer that may add it.
+///
+/// This is deliberately kept in memory only. After a restart nobody can tell
+/// whether the person still sits at both computers, so the hold applies.
+#[derive(Default)]
+pub(crate) struct FirstApps(std::sync::Mutex<HashMap<PublicKey, FirstApp>>);
+
+impl FirstApps {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<PublicKey, FirstApp>> {
+        crate::lock_poison::lock(&self.0)
+    }
+
+    /// A pairing with `computer` was saved. `generation` is that pairing's if
+    /// its question named the sign-ins and keys, otherwise `None`.
+    pub(super) fn paired(&self, computer: PublicKey, generation: Option<u64>) {
+        let mut apps = self.lock();
+        apps.remove(&computer);
+        if let Some(generation) = generation {
+            apps.insert(
+                computer,
+                FirstApp {
+                    generation,
+                    until: tokio::time::Instant::now() + FIRST_APP_LIFETIME,
+                    until_ms: fed_core::time::now_ms() + FIRST_APP_LIFETIME.as_millis() as u64,
+                },
+            );
+        }
+    }
+}
+
+/// Whether the app that `window` adds is the first one its pairing allowed.
+fn starts_without_hold(apps: &HashMap<PublicKey, FirstApp>, window: &RemotePairWindow) -> bool {
+    window.class == Class::App
+        && apps.get(&window.confirmer).is_some_and(|first| {
+            first.generation == window.confirmer_generation
+                && tokio::time::Instant::now() < first.until
+                && fed_core::time::now_ms() < first.until_ms
+        })
 }
 
 #[derive(Debug, Clone)]
@@ -164,6 +221,9 @@ impl FedStore {
         expected: RemotePairPermission,
         permission: RemotePairPermission,
     ) -> Result<bool, StoreError> {
+        // Taken before the write, so that no app can be saved between the
+        // change and the end of what the pairing allowed.
+        let mut first_apps = self.first_apps.lock();
         let saved = with_write_transaction(self, |tx| {
             if verified_generation(tx, peer, "computer")? != Some(generation)
                 || permission_conn(tx, &peer.to_hex(), generation)? != expected
@@ -182,6 +242,12 @@ impl FedStore {
             Ok(true)
         })?;
         if saved {
+            // Without this, allowing apps again would also bring back what the
+            // withdrawn permission had ended.
+            if !(expected.app && permission.app) {
+                first_apps.remove(&peer);
+            }
+            drop(first_apps);
             self.management_signals.remote_pairing_changed();
             if expected.app != permission.app {
                 self.management_signals.pairing_changed();
@@ -316,6 +382,7 @@ fn audit(
     window: &RemotePairWindow,
     outcome: &str,
     refunded: bool,
+    without_hold: bool,
     now: u64,
 ) -> rusqlite::Result<()> {
     pair_audit(
@@ -328,6 +395,7 @@ fn audit(
         ),
         outcome,
         refunded,
+        without_hold,
         now,
     )
 }
@@ -337,25 +405,33 @@ fn pair_audit(
     (device, confirmer, class, id): (PublicKey, PublicKey, &str, wire::WindowId),
     outcome: &str,
     refunded: bool,
+    without_hold: bool,
     now: u64,
 ) -> rusqlite::Result<()> {
-    append_audit_rows_tx(tx, &[AuditEvent {
-        ts_unix_ms: now,
-        peer_fingerprint: device.fingerprint(),
-        incarnation: String::new(),
-        seq: 0,
-        module: "callosum".into(),
-        tool: "remote_pair".into(),
-        decision: outcome.into(),
-        outcome: Some(outcome.into()),
-        duration_ms: None,
-        detail: Some(serde_json::json!({
-            "confirmer": confirmer.fingerprint(),
-            "class": class,
-            "window_id": hex::encode(id),
-            "hourly_refund": refunded.then_some("crossed_authenticated_legs_before_transcript"),
-        }).to_string()),
-    }])?;
+    let mut detail = serde_json::json!({
+        "confirmer": confirmer.fingerprint(),
+        "class": class,
+        "window_id": hex::encode(id),
+        "hourly_refund": refunded.then_some("crossed_authenticated_legs_before_transcript"),
+    });
+    if without_hold {
+        detail["vault_hold"] = "none_first_app_allowed_by_pairing".into();
+    }
+    append_audit_rows_tx(
+        tx,
+        &[AuditEvent {
+            ts_unix_ms: now,
+            peer_fingerprint: device.fingerprint(),
+            incarnation: String::new(),
+            seq: 0,
+            module: "callosum".into(),
+            tool: "remote_pair".into(),
+            decision: outcome.into(),
+            outcome: Some(outcome.into()),
+            duration_ms: None,
+            detail: Some(detail.to_string()),
+        }],
+    )?;
     Ok(())
 }
 
@@ -406,6 +482,7 @@ fn reap_dead(tx: &rusqlite::Transaction<'_>, now: u64, restarting: bool) -> rusq
                 (device, confirmer, &class, id),
                 RefusalCode::Expired.as_str(),
                 true,
+                false,
                 now,
             )?;
         }
@@ -654,7 +731,7 @@ impl FedStore {
                     ],
                 )?;
             }
-            audit(tx, window, cause, refund, now)?;
+            audit(tx, window, cause, refund, false, now)?;
             let current = super::roster::roster_entry_conn(tx, &window.device.key.to_hex())?
                 .map_or(0, |row| row.roster_version);
             if save_receipt
@@ -725,6 +802,10 @@ impl FedStore {
         let window = grant.window;
         let peer_hex = window.device.key.to_hex();
         let mut journal = lock_roster_retirement_journal(self.data_dir())?;
+        // Held until the grant is saved, so that of two apps added at the same
+        // moment only one starts without the hold.
+        let mut first_apps = self.first_apps.lock();
+        let mut without_hold = false;
         #[cfg(test)]
         let _busy_probe = GrantBusyProbe::arm(self.remote_pair_grant_busy.lock().unwrap().take());
         let outcome = with_maybe_write_transaction(self, |tx| {
@@ -823,9 +904,10 @@ impl FedStore {
                 [&peer_hex],
                 |row| sql_unsigned(row, 0),
             )?;
+            without_hold = starts_without_hold(&first_apps, window);
             tx.execute("INSERT INTO remote_pair_grants (peer_pubkey_hex, pairing_generation, confirmer, vault_held)
-                VALUES (?1, ?2, ?3, 1)", rusqlite::params![peer_hex, sql_integer(generation)?, window.confirmer.to_hex()])?;
-            audit(tx, window, "granted", false, now)?;
+                VALUES (?1, ?2, ?3, ?4)", rusqlite::params![peer_hex, sql_integer(generation)?, window.confirmer.to_hex(), !without_hold])?;
+            audit(tx, window, "granted", false, without_hold, now)?;
             let pairing = pairing_id(self.incarnation(), generation);
             receipt(tx, window, Some(grant.transcript), Some(&pairing), now)?;
             tx.execute(
@@ -841,6 +923,16 @@ impl FedStore {
             })
         })?;
         if outcome.is_ok() {
+            // The first app that is saved uses the permission up, whether or
+            // not it still counted.
+            if window.class == Class::App {
+                first_apps.remove(&window.confirmer);
+            }
+            if without_hold {
+                tracing::info!(target: "store", peer_id = %window.device.key.fingerprint(),
+                    confirmer = %window.confirmer.fingerprint(),
+                    "added a desktop app without a vault hold: the pairing with the computer that added it allowed that");
+            }
             if let Err(error) = pairing_roster_repair(
                 &mut journal,
                 self.data_dir(),

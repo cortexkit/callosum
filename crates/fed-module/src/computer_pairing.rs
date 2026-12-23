@@ -458,10 +458,33 @@ where
     }
 }
 
-/// `callosum.pairing_computer_confirm {window_id, match}` → `{}`. Valid only
-/// while the window shows its code. "They match" goes through the daemon's
-/// operator confirmation (kind `enrollment`) before it reaches the session;
-/// a refused, broken or timed-out confirmation fails the attempt.
+/// The question that the daemon asks before this computer pairs. A yes allows
+/// exactly what it says, so it names everything that `allow_remote_pairing`
+/// lets the other computer do. The condition with the digits stands last,
+/// where a person reads it just before answering.
+fn question(name: &str, fingerprint: &str, code: &str, allow_remote_pairing: bool) -> String {
+    // Only the name is shortened if the text would exceed the daemon's limit.
+    crate::trust_confirmation::fit_prompt(&[name], |names| {
+        let pair = format!(
+            "Pair this computer with \"{}\" (key {} {})?",
+            names[0],
+            &fingerprint[..4],
+            &fingerprint[4..8],
+        );
+        let allowed = if allow_remote_pairing {
+            " It may then add your phones, and Alfonso with sign-ins and keys."
+        } else {
+            ""
+        };
+        format!("{pair}{allowed} Only if both computers show the code {code}.")
+    })
+}
+
+/// `callosum.pairing_computer_confirm {window_id, match, allow_remote_pairing}`
+/// → `{}`. Valid only while the window shows its code. "They match" goes
+/// through the daemon's operator confirmation (kind `enrollment`) before it
+/// reaches the session; a refused, broken or timed-out confirmation fails the
+/// attempt.
 pub async fn confirm<F, Fut>(
     hub: Option<&Arc<CpairHub>>,
     caller: Option<&Principal>,
@@ -506,26 +529,11 @@ where
             not_pending()
         };
     }
-    let fingerprint = slot.window.target.fingerprint();
-    // The name is shortened if the prompt would exceed the daemon's limit;
-    // the key, code and question stay whole.
-    let summary = crate::trust_confirmation::fit_prompt(
-        &[&crate::cpair_runtime::display_name(&slot.window)],
-        |names| {
-            let name = &names[0];
-            let mut summary = format!(
-                "Pair this computer with \"{name}\" (key {} {})? Only if both computers show the code {}.",
-                &fingerprint[..4],
-                &fingerprint[4..8],
-                slot.code
-            );
-            if params.allow_remote_pairing {
-                summary.push_str(&format!(
-                    " Also let \"{name}\" confirm new phones and desktops for this computer?"
-                ));
-            }
-            summary
-        },
+    let summary = question(
+        &crate::cpair_runtime::display_name(&slot.window),
+        &slot.window.target.fingerprint(),
+        &slot.code,
+        params.allow_remote_pairing,
     );
     tokio::pin!(cancelled);
     // The prompt names this attempt, so it must not outlive it: when the
@@ -555,6 +563,17 @@ where
                     "fed_operator_confirmation_refused",
                     "confirmation request was cancelled; the pairing failed",
                 ),
+                Some(OperatorConfirmError::PresenceAppOnly) => {
+                    let store = Arc::clone(hub.store());
+                    let can_approve =
+                        crate::blocking::run_blocking("pairing approver lookup", move || {
+                            store.presence_device_can_approve()
+                        })
+                        .await;
+                    crate::trust_confirmation::pairing_app_only(
+                        can_approve.ok().and_then(Result::ok),
+                    )
+                }
                 Some(refusal) => {
                     crate::trust_confirmation::refused_attempt(&refusal, "The pairing failed.")
                 }

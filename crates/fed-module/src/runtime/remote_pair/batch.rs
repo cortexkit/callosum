@@ -86,6 +86,16 @@ impl Selection {
         (kind, name, self.key.fingerprint()[..8].to_owned())
     }
 
+    /// What stays held back on the computers. A computer may have allowed its
+    /// sign-ins and keys for the first app when it paired with this one. It
+    /// doesn't say so here, so an app's text must be true in both cases.
+    fn vault_note(&self) -> &'static str {
+        match self.class {
+            wire::Class::Phone => "Each still confirms its vault actions.",
+            wire::Class::App => "Each may still confirm its vault actions.",
+        }
+    }
+
     /// The confirmation text. It names every computer, in few words, because
     /// a system prompt can't show a long list whole.
     pub(crate) fn summary(&self) -> String {
@@ -112,13 +122,16 @@ impl Selection {
             return format!("{give} no computers? None is available right now.");
         }
         let computers = listed.join(", ");
-        format!("{give}: {computers}? Each still confirms its vault actions.")
+        format!("{give}: {computers}? {}", self.vault_note())
     }
 
     pub(crate) fn review(&self) -> OperatorReview {
         let (kind, name, key) = self.confirmation_device();
         let count = self.targets.len();
-        let title = format!("Give {kind} \"{name}\" (key {key}) standard access to {count} computers? Each still confirms its vault actions.");
+        let title = format!(
+            "Give {kind} \"{name}\" (key {key}) standard access to {count} computers? {}",
+            self.vault_note()
+        );
         // Review fields, unlike quoted names in the prompt, cannot have padding.
         let entry = |label: &str, detail: String| OperatorReviewEntry {
             label: label.to_owned(),

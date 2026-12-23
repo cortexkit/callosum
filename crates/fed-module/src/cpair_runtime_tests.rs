@@ -2029,11 +2029,79 @@ async fn a_declined_prompt_fails_the_attempt() {
     assert_eq!(a.roster(b.key()), None);
 }
 
-/// At the Locked safety level the daemon refuses without prompting; the
-/// attempt fails like any other refusal but the reply names the app.
+/// Pair a phone that takes this computer's questions.
+fn add_answering_phone(computer: &Computer) {
+    use fed_core::app_attest::{AttestedKey, Environment};
+    let phone = DeviceKeypair::generate().unwrap().public();
+    crate::store::rdv_cli_begin_pairing_ceremony_for_machine(
+        &computer.store_path,
+        phone,
+        i64::MAX as u64,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        crate::store::rdv_cli_confirm_pairing_ceremony_for_device(
+            &computer.store_path,
+            phone,
+            None,
+            "phone"
+        )
+        .unwrap(),
+        crate::store::RdvPairingConfirmationOutcome::Granted
+    );
+    let counter = computer
+        .store
+        .remote_pair_verified_generation(phone, "phone")
+        .unwrap()
+        .unwrap();
+    let signing = p256::ecdsa::SigningKey::from_slice(&[0x5a; 32]).unwrap();
+    let point: [u8; 65] = signing
+        .verifying_key()
+        .to_encoded_point(false)
+        .as_bytes()
+        .try_into()
+        .unwrap();
+    assert!(computer
+        .store
+        .roster_set_attestation(
+            phone,
+            Some(&AttestedKey {
+                public_key: point,
+                counter: 0,
+                environment: Environment::Production,
+            }),
+        )
+        .unwrap());
+    computer
+        .store
+        .consent_key_register(phone, counter, &point, || 1)
+        .unwrap()
+        .expect("the phone's approval key is saved");
+    assert!(computer
+        .store
+        .presence_set_opt_in(phone, counter, true, None)
+        .unwrap());
+}
+
+/// At the Locked safety level the daemon refuses without prompting. The attempt
+/// fails like any other refusal, but the reply says where it can be confirmed,
+/// and what to do if nothing that could confirm it is paired yet.
 #[tokio::test]
-async fn an_app_only_refusal_fails_the_attempt_with_the_app_sentence() {
+async fn at_the_locked_level_the_refusal_says_how_to_go_on() {
+    for (answering_phone, expected) in [
+        (true, "At the safety level Locked, this can be confirmed only in the Alfonso app or on a phone."),
+        (false, "At the safety level Locked, this can be confirmed only in the Alfonso app or on a phone, and none is paired with this computer yet. Choose another level first with ck safety, pair, then go back to Locked."),
+    ] {
+        locked_refusal(answering_phone, expected).await;
+    }
+}
+
+async fn locked_refusal(answering_phone: bool, expected: &str) {
     let (a, b) = pair().await;
+    if answering_phone {
+        add_answering_phone(&a);
+    }
     let (id_a, id_b) = to_code(&a, &b).await;
     match confirm_with(
         &a,
@@ -2044,10 +2112,7 @@ async fn an_app_only_refusal_fails_the_attempt_with_the_app_sentence() {
     {
         subc_client_rs::HandlerOutcome::Error { code, message } => {
             assert_eq!(code, "fed_operator_app_only");
-            assert_eq!(
-                message,
-                "This computer's safety level allows this change only from the Alfonso app."
-            );
+            assert_eq!(message, expected);
         }
         other => panic!("unexpected confirm outcome: {other:?}"),
     }
