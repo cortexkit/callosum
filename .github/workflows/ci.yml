@@ -45,6 +45,11 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Compiling fed-module's tests with full debug information takes about 12 GB
+  # in one process. The hosted Linux runners have 16 GB, and some of them were
+  # shut down in the middle of it. Line tables keep the lines in a backtrace,
+  # need less memory and disk, and compile faster.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   test:
