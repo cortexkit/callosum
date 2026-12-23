@@ -133,12 +133,7 @@ impl AppProof for AndroidProof {
         };
         Ok(Some(PairingProof::AndroidKey { chain }))
     }
-    async fn pairing_proof_settled(
-        &self,
-        _: PublicKey,
-        _: ProofChallenge,
-        outcome: PairingProofOutcome,
-    ) {
+    async fn pairing_proof_settled(&self, _: PublicKey, _: ProofChallenge, outcome: PairingProofOutcome) {
         self.settled.lock().unwrap().push(outcome);
     }
     async fn session_proof(
