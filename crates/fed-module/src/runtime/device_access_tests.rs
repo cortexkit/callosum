@@ -404,6 +404,50 @@ fn catalog_entry(
     (plain, filtered)
 }
 
+/// The declaration is written for the person who decides what a device may do; the
+/// catalog's text is for programs. A tool can carry its title only there.
+#[tokio::test]
+async fn device_access_shows_the_text_declared_for_paired_devices_first() {
+    let mut f = Fixture::new();
+    f.proof.store(true, Ordering::Release);
+    let (mut remote, mut filtered) =
+        catalog_entry("remote", "Notes", &["search"], &["read", "write"]);
+    remote.operation_titles = BTreeMap::from([
+        ("read".into(), "Titled for everybody".into()),
+        ("write".into(), "Write notes".into()),
+    ]);
+    let declaration = json!({"version": 1, "phone_operations": [
+        {"surface": "tool", "name": "search", "audience": ["phone"],
+            "title": "Search notes", "description": "Find a note by its words."},
+        {"surface": "management", "name": "read", "audience": ["phone"],
+            "title": "Read notes", "description": "Show your notes."},
+        {"surface": "management", "name": "write", "audience": ["phone"]},
+    ]});
+    filtered.effective_declarations = Some(BTreeMap::from([(
+        "callosum".into(),
+        declaration.as_object().unwrap().clone(),
+    )]));
+    let (catalog, _server, _, _) = phone_catalog_script_modules(vec![
+        (None, 1, vec![remote], Duration::ZERO),
+        (Some("remote"), 1, vec![filtered], Duration::ZERO),
+    ])
+    .await;
+    f.inventory
+        .shared
+        .sharing
+        .install_access_catalog(&catalog.list().await.unwrap());
+    let access = f.read("declared_text").await;
+    for (name, title, description) in [
+        ("search", "Search notes", "Find a note by its words."),
+        ("read", "Read notes", "Show your notes."),
+        ("write", "Write notes", "Management operation: write"),
+    ] {
+        let row = row(&access, name);
+        assert_eq!(row["title"], title, "{name}");
+        assert_eq!(row["description"], description, "{name}");
+    }
+}
+
 #[tokio::test]
 async fn device_access_catalog_metadata_drives_read_and_save() {
     let mut f = Fixture::new();

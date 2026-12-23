@@ -2043,8 +2043,12 @@ or `change`; `source` is `profile`, `declared` or `both`. An unavailable row has
 one of these reasons: `requires_unavailable`, `release_build_required`, or
 `module_not_running`. A module that is not running has null operation title,
 description and kind. Stale entries for missing operations in running modules
-are omitted. Module and group state is `on`, `off` or `mixed`, ignoring
-unavailable operations.
+are omitted. An operation's title and description come from the module's
+declaration for paired devices if it has them there (at most 60 and 120
+characters, without control characters); otherwise the title comes from the
+manifest's `operation_titles` and the description from the catalog. Tools can
+have a title only in the declaration. Module and group state is `on`, `off` or
+`mixed`, ignoring unavailable operations.
 
 Each change specifies `{module}`, `{module, group}`, `{module, view_only: true}`
 or `{module, surface, name}`, plus `enabled`. Off withdraws profile grants as

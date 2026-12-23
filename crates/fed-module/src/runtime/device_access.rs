@@ -76,8 +76,16 @@ fn catalog_facts_with(
                 display_name: module.module_id.clone(),
                 ..ModuleFacts::default()
             });
-        let declaration = declarations.get(&module.module_id);
+        // A module's declaration for paired devices can carry a title and a description
+        // for people, so they come before the catalog's, which are for programs.
+        let declared = |surface, name: &str| {
+            declarations
+                .get(&module.module_id)?
+                .operations
+                .get(&(surface, name.to_owned()))
+        };
         for tool in &module.tools {
+            let declared = declared(PhoneOperationSurface::Tool, &tool.name);
             entry.operations.insert(
                 (Surface::Tool, tool.name.clone()),
                 Facts {
@@ -86,13 +94,10 @@ fn catalog_facts_with(
                     } else {
                         Kind::Change
                     }),
-                    description: tool.description.clone().or_else(|| {
-                        declaration?
-                            .operations
-                            .get(&(PhoneOperationSurface::Tool, tool.name.clone()))?
-                            .description
-                            .clone()
-                    }),
+                    title: declared.and_then(|declared| declared.title.clone()),
+                    description: declared
+                        .and_then(|declared| declared.description.clone())
+                        .or_else(|| tool.description.clone()),
                     ..Facts::default()
                 },
             );
@@ -102,19 +107,16 @@ fn catalog_facts_with(
             .iter()
             .flat_map(|surface| &surface.operations)
         {
-            let description = declaration.and_then(|declaration| {
-                declaration
-                    .management_descriptions
-                    .get(&operation.name)
-                    .cloned()
-                    .or_else(|| {
-                        declaration
-                            .operations
-                            .get(&(PhoneOperationSurface::Management, operation.name.clone()))?
-                            .description
-                            .clone()
-                    })
-            });
+            let declared = declared(PhoneOperationSurface::Management, &operation.name);
+            let description = declared
+                .and_then(|declared| declared.description.clone())
+                .or_else(|| {
+                    declarations
+                        .get(&module.module_id)?
+                        .management_descriptions
+                        .get(&operation.name)
+                        .cloned()
+                });
             entry.operations.insert(
                 (Surface::Management, operation.name.clone()),
                 Facts {
@@ -123,6 +125,7 @@ fn catalog_facts_with(
                     } else {
                         Kind::Change
                     }),
+                    title: declared.and_then(|declared| declared.title.clone()),
                     description,
                     ..Facts::default()
                 },
@@ -161,7 +164,9 @@ fn catalog_facts_with(
             }
         }
         for ((_, name), operation) in &mut entry.operations {
-            operation.title = metadata.titles.get(name).cloned();
+            if operation.title.is_none() {
+                operation.title = metadata.titles.get(name).cloned();
+            }
             operation.group = group_by_name.get(name).map(|id| (*id).clone());
             operation.requires = requirements.get(name).cloned().unwrap_or_default();
         }
