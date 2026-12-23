@@ -393,6 +393,126 @@ fn every_log_line_is_a_fixed_sentence() {
     );
 }
 
+/// The literal path a production `include!` in `source` names, or `None` for a
+/// call whose argument isn't one string literal (such as `include!(concat!(..))`).
+fn production_includes(source: &str) -> Vec<(usize, Option<String>)> {
+    let production = crate::source_scan_context::production_text(source);
+    let code = crate::source_scan::code(source);
+    let mut found = Vec::new();
+    for (start, _) in production.match_indices("include!") {
+        // `code` blanks string literals at the same offsets, so a mismatch here
+        // means the match is text inside a string literal rather than a macro call.
+        if !code[start..].starts_with("include!") {
+            continue;
+        }
+        let line = production[..start].matches('\n').count() + 1;
+        let argument = production[start + "include!".len()..].trim_start();
+        let Some(argument) = argument.strip_prefix('(') else {
+            continue;
+        };
+        let target = argument
+            .trim_start()
+            .strip_prefix('"')
+            .and_then(|rest| rest.find('"').map(|end| rest[..end].to_owned()));
+        found.push((line, target));
+    }
+    found
+}
+
+/// Whether `path` is a test file rather than shipped source: in a `tests`
+/// directory or named like a test module. Only test files may be `include!`d.
+fn is_test_source_file(path: &Path) -> bool {
+    path.components().any(|part| part.as_os_str() == "tests")
+        || path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.ends_with("_tests.rs") || name.ends_with("_test.rs") || name == "tests.rs"
+            })
+}
+
+/// Non-test `include!` calls in the `src/` files of one package, as readable lines.
+fn non_test_include_faults(package: &Path) -> Vec<String> {
+    let mut faults = Vec::new();
+    let mut pending = vec![package.join("src")];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                let source = fs::read_to_string(&path).unwrap();
+                for (line, target) in production_includes(&source) {
+                    if target
+                        .as_deref()
+                        .is_some_and(|target| is_test_source_file(&Path::new(target)))
+                    {
+                        continue;
+                    }
+                    faults.push(format!(
+                        "{}:{line}: include!({})",
+                        path.display(),
+                        target.as_deref().unwrap_or("<not a literal path>")
+                    ));
+                }
+            }
+        }
+    }
+    faults.sort();
+    faults
+}
+
+/// The log manifest generator follows `mod` and `#[path]` declarations, never
+/// `include!`. Code pulled in with `include!` is invisible to it, so log lines in
+/// such a file never appear in a problem report and whoever reads the report
+/// doesn't learn that anything happened.
+#[test]
+fn doctor_log_packages_do_not_include_non_test_files() {
+    // Planted controls, checked before the real packages: the scanner must
+    // report a production `include!` of a non-test file (literal or built path)
+    // and pass test-only includes, test-file targets and non-code text.
+    let planted = r#"
+include!("helpers.rs");
+include!("subdir/more.rs");
+include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/also.rs"));
+#[cfg(test)]
+mod tests {
+    include!("test_only_helper.rs");
+}
+include!("allowed_tests.rs");
+// include!("commented.rs");
+let text = "include!(\"in_string.rs\")";
+#[path = "declared.rs"]
+mod declared;
+"#;
+    let planted_found: Vec<_> = production_includes(planted)
+        .into_iter()
+        .filter(|(_, target)| {
+            !target
+                .as_deref()
+                .is_some_and(|target| is_test_source_file(Path::new(target)))
+        })
+        .map(|(line, _)| line)
+        .collect();
+    assert_eq!(
+        planted_found,
+        vec![2, 3, 4],
+        "the include! scanner must report exactly the three production includes"
+    );
+
+    let mut faults = Vec::new();
+    for package in logging_packages() {
+        faults.extend(non_test_include_faults(&package));
+    }
+    assert!(
+        faults.is_empty(),
+        "these `include!` calls pull non-test files into shipped source where the log list \
+         (doctor-manifest.json) cannot see them, so their log lines never appear in a problem \
+         report; declare each file as a module (`mod ...;` or `#[path] mod ...;`) instead:\n{}",
+        faults.join("\n")
+    );
+}
+
 /// The field names that hold free text, which may name a person, a computer or
 /// an address. A problem report publishes a field only if its name has a kind,
 /// so these names must never get one.
