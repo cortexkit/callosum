@@ -735,6 +735,7 @@ dependencies = [
  "p256",
  "rand 0.9.4",
  "reqwest",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",
@@ -774,6 +775,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "unicode-normalization",
+ "url",
  "x509-cert",
  "zeroize",
 ]
@@ -1193,7 +1195,6 @@ dependencies = [
  "cortexkit-fed-core",
  "futures-util",
  "hex",
- "reqwest",
  "rustls",
  "serde_json",
  "tokio",

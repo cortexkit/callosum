@@ -274,7 +274,8 @@ pub enum EnrollmentError {
     Transport,
     /// A pending-enrollment request was refused by the service.
     Refusal {
-        /// Service error code.
+        /// The service's error code: 1 to 64 characters of `a-z`, `0-9` and `_`. It is
+        /// `unknown` if the reply has something else there, which could repeat a token.
         code: String,
         /// HTTP status.
         status: u16,
@@ -287,8 +288,10 @@ pub enum EnrollmentError {
         stage: &'static str,
         /// HTTP status.
         status: u16,
-        /// Service refusal details.
-        detail: String,
+        /// The service's error code, if the reply has one that is 1 to 64
+        /// characters of `a-z`, `0-9` and `_`. Nothing else of the reply is
+        /// kept, because the service's text could repeat a token sent to it.
+        code: Option<String>,
     },
     /// This attempt cannot be continued, and its pending request was removed.
     Terminal {
@@ -323,8 +326,11 @@ impl std::fmt::Display for EnrollmentError {
             Self::StartRefusal {
                 stage,
                 status,
-                detail,
-            } => write!(f, "enroll {stage} failed (HTTP {status}): {detail}"),
+                code,
+            } => {
+                let code = code.as_deref().unwrap_or("no error code");
+                write!(f, "enroll {stage} failed (HTTP {status}): {code}")
+            }
             Self::Terminal { message, .. } => f.write_str(message),
             Self::Invalid(reason) => f.write_str(reason),
             Self::ActiveCredentialMismatch => f.write_str(

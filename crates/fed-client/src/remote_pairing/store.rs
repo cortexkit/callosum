@@ -65,6 +65,9 @@ impl PairingRecord {
 /// Durable state for the device (D) role only. Implement this alongside
 /// [`ClientStore`] on the backend that owns peer pins. All methods run on the
 /// blocking pool; reads must not return speculative or uncertain state.
+///
+/// When the account removes a computer, `RegistryStore::apply_registry` also
+/// deletes its pairing record here, whatever state that is in.
 pub trait RemotePairingStore: ClientStore {
     /// Durably replace this target's previous record (including a receipt) with
     /// this single-computer pending start. Serialize with the grant commit.

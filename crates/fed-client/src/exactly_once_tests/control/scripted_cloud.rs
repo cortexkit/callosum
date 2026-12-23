@@ -70,24 +70,34 @@ impl RegistryStore for MemoryStore {
                         .registry
                         .retain(|(account, peer), _| account != binding || retained.contains(peer));
                     for row in rows {
-                        let peer = PublicKey::from_hex(&row.x25519_pubkey_hex).unwrap();
-                        if !state.tombstones.contains(&peer) {
-                            state.registry.insert((binding.to_owned(), peer), row);
-                        }
+                        state.write_row(binding, row);
                     }
                 }
                 RegistryUpdateView::Delta { change, row, .. } => {
-                    let peer = PublicKey::from_hex(&row.x25519_pubkey_hex).unwrap();
                     if matches!(change, RegistryChange::Removed) {
+                        let peer = PublicKey::from_hex(&row.x25519_pubkey_hex).unwrap();
                         state.registry.remove(&(binding.to_owned(), peer));
-                    } else if !state.tombstones.contains(&peer) {
-                        state.registry.insert((binding.to_owned(), peer), row);
+                    } else {
+                        state.write_row(binding, row);
                     }
                 }
                 RegistryUpdateView::Tombstone(record) => {
                     let peer = PublicKey::from_hex(&record.x25519_pubkey_hex).unwrap();
-                    state.tombstones.insert(peer);
-                    state.registry.remove(&(binding.to_owned(), peer));
+                    let removal = (peer, record.generation.parse_u64().unwrap());
+                    if state.tombstones.contains_key(&removal) {
+                        return Ok(());
+                    }
+                    let lineage = record.supersession_generation.as_ref();
+                    state
+                        .tombstones
+                        .insert(removal, lineage.map(|n| n.parse_u64().unwrap()));
+                    // The pairing ends for good, but the record of changes stays.
+                    state.pins.remove(&peer);
+                    state.machine_ids.remove(&peer);
+                    state.pairing.remove(&peer);
+                    if state.is_removed(peer) {
+                        state.registry.remove(&(binding.to_owned(), peer));
+                    }
                 }
             }
             Ok(())
@@ -106,6 +116,22 @@ impl RegistryStore for MemoryStore {
             .registry
             .get(&(binding.to_owned(), peer))
             .cloned())
+    }
+}
+
+impl super::State {
+    fn write_row(&mut self, binding: &str, row: RegistryRow) {
+        let peer = PublicKey::from_hex(&row.x25519_pubkey_hex).unwrap();
+        if let (true, Some(lineage)) =
+            (row.reenrolled_after_tombstone, &row.supersession_generation)
+        {
+            let lineage = lineage.parse_u64().unwrap();
+            let highest = self.reenrolled.entry(peer).or_insert(lineage);
+            *highest = lineage.max(*highest);
+        }
+        if !self.is_removed(peer) {
+            self.registry.insert((binding.to_owned(), peer), row);
+        }
     }
 }
 
@@ -703,8 +729,7 @@ async fn leaf_dial_revoked_between_relay_request_and_grant_does_not_redeem() {
             .state
             .lock()
             .unwrap()
-            .tombstones
-            .insert(cloud.peer.public());
+            .remove_for_good(cloud.peer.public());
         const PIPE_ID: &str = "01JTESTREAYZPJPE0000000000";
         send_server(
             &mut ws,

@@ -13,7 +13,6 @@ use fed_core::{
     identity::{DeviceKeypair, PublicKey},
     profile::RendezvousConfig,
 };
-use reqwest::Url;
 use tokio::{
     sync::{watch, Mutex},
     task::JoinHandle,
@@ -73,37 +72,10 @@ impl Account {
 pub(crate) struct Endpoint(RendezvousConfig);
 
 impl Endpoint {
-    /// Derive the account connection's address from the service's base
-    /// address, which is all that a person or a settings file gives an app.
     pub(crate) fn new(control_url: &str, allow_plain_http: bool) -> Result<Self, Fault> {
-        let refused = || {
-            Fault::new(
-                "bad_request",
-                "`control_url` must be the account service's https address, without a user name",
-            )
-        };
-        let mut url = Url::parse(control_url).map_err(|_| refused())?;
-        if !url.username().is_empty() || url.password().is_some() || !url.has_host() {
-            return Err(refused());
-        }
-        let secure = match url.scheme() {
-            "https" => true,
-            "http" if allow_plain_http => false,
-            _ => return Err(refused()),
-        };
-        let scheme = if secure { "wss" } else { "ws" };
-        url.set_scheme(scheme).map_err(|()| refused())?;
-        url.set_path("/v1/ws");
-        url.set_query(None);
-        url.set_fragment(None);
-        Ok(Self(RendezvousConfig {
-            // The relay shares the service's host. The library checks each
-            // relay grant against this origin.
-            relay_base_url: url.origin().ascii_serialization(),
-            control_url: url.into(),
-            allow_insecure_relay: !secure,
-            allow_insecure_enrollment: !secure,
-        }))
+        RendezvousConfig::for_service(control_url, allow_plain_http)
+            .map(Self)
+            .map_err(|error| Fault::new("bad_request", format!("`control_url`: {error}")))
     }
 
     /// Open the account connection and keep it open in the background.

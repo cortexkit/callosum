@@ -294,6 +294,77 @@ pub struct RendezvousConfig {
     pub allow_insecure_enrollment: bool,
 }
 
+impl RendezvousConfig {
+    /// Everything that the account connection and its relay need, from the one
+    /// address of the account service that a person or a settings file gives an
+    /// app, for example `https://account.example`.
+    ///
+    /// The address must be `https`, with a host and optionally a port. One with
+    /// a user name, a password, a path, a query or a fragment is refused.
+    ///
+    /// `insecure: true` is only for tests. It also allows `http`, and then TLS
+    /// encrypts nothing: whoever can read the network traffic can read the
+    /// device's token and take over its account connection. An `https` address
+    /// stays encrypted either way.
+    pub fn for_service(url: &str, insecure: bool) -> Result<Self, ServiceAddressError> {
+        let mut url = url::Url::parse(url).map_err(|_| ServiceAddressError::NotAnAddress)?;
+        let secure = match url.scheme() {
+            "https" => true,
+            "http" if insecure => false,
+            "http" => return Err(ServiceAddressError::NotEncrypted),
+            _ => return Err(ServiceAddressError::NotAnAddress),
+        };
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err(ServiceAddressError::Credentials);
+        }
+        if url.path() != "/" || url.query().is_some() || url.fragment().is_some() {
+            return Err(ServiceAddressError::MoreThanHost);
+        }
+        url.set_scheme(if secure { "wss" } else { "ws" })
+            .map_err(|()| ServiceAddressError::NotAnAddress)?;
+        // The relay shares the service's host, and each relay grant is checked
+        // against this origin.
+        let relay_base_url = url.origin().ascii_serialization();
+        url.set_path(CONTROL_WS_PATH);
+        Ok(Self {
+            control_url: url.into(),
+            relay_base_url,
+            allow_insecure_relay: !secure,
+            allow_insecure_enrollment: !secure,
+        })
+    }
+}
+
+/// Why [`RendezvousConfig::for_service`] refused an address. It never repeats
+/// the address, because someone could paste one that holds a password.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceAddressError {
+    /// It isn't a web address with a host.
+    NotAnAddress,
+    /// It is an `http` address, and only `https` is allowed.
+    NotEncrypted,
+    /// It holds a user name or a password.
+    Credentials,
+    /// It has a path, a query or a fragment after the host.
+    MoreThanHost,
+}
+
+impl std::fmt::Display for ServiceAddressError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotAnAddress => "the account service's address isn't an https address",
+            Self::NotEncrypted => "the account service's address must be https, not http",
+            Self::Credentials => {
+                "the account service's address must not hold a user name or a password"
+            }
+            Self::MoreThanHost => "the account service's address must end after the host",
+        })
+    }
+}
+
+impl std::error::Error for ServiceAddressError {}
+
 #[derive(Debug, Clone)]
 pub struct Peer {
     /// Display only; never an identity.
@@ -3786,3 +3857,7 @@ mod project_root_tests;
 #[cfg(test)]
 #[path = "profile/load_refusal_tests.rs"]
 mod load_refusal_tests;
+
+#[cfg(test)]
+#[path = "profile/service_address_tests.rs"]
+mod service_address_tests;

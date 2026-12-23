@@ -532,7 +532,15 @@ struct State {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalReason {
-    /// The service reports that the device was removed from the account.
+    /// The service reports that this device was removed from the account.
+    ///
+    /// Every computer has then ended its half of the pairing with this device.
+    /// So the app must forget all its saved computers (their keys, their machine
+    /// names and unfinished pairings) before the device joins an account again;
+    /// otherwise it dials computers that no longer know it, and pairing leaves
+    /// them out as already paired. Keep the record of changes, because a change
+    /// that is still open may have run. The library can't do this itself, since
+    /// the store belongs to the app.
     DeviceRemoved,
     /// The service reports that the bearer was revoked.
     Revoked,

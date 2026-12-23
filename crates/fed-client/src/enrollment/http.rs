@@ -17,7 +17,6 @@ const CANDIDATE_REPLY_BYTES: usize = 256;
 const DEVICE_REPLY_BYTES: usize = 4 * 1024
     + (MAX_LAN_CANDIDATES + MAX_PUBLIC_CANDIDATES + MAX_RELAY_CANDIDATES) * CANDIDATE_REPLY_BYTES;
 const MAX_ACTIVE_REPLY_BODY: usize = MAX_REPLY_BODY + MAX_REGISTRY_DEVICES * DEVICE_REPLY_BYTES;
-const MAX_ERROR_DETAIL: usize = 256;
 
 pub(super) fn control_base(control_url: &str) -> Result<Url, EnrollmentError> {
     let mut url = Url::parse(control_url)
@@ -177,17 +176,11 @@ impl Http {
             } else {
                 early_cleanup
             };
-            let detail = match (code, message.and_then(Value::as_str)) {
-                (Some(code), Some(message)) => {
-                    format!("{{\"error\":\"{code}\",\"message\":\"{message}\"}}")
-                }
-                _ => String::from_utf8_lossy(&bytes).into_owned(),
-            };
             return Err(StartFailure {
                 error: EnrollmentError::StartRefusal {
                     stage,
                     status,
-                    detail: short_detail(&detail).to_owned(),
+                    code: code.filter(|code| is_error_code(code)).map(str::to_owned),
                 },
                 cleanup,
             });
@@ -195,7 +188,7 @@ impl Http {
         let value = parse(&bytes).map_err(|error| {
             invalid(format!(
                 "enroll {stage} response was invalid: {}",
-                short_detail(&error.to_string())
+                unreadable(error)
             ))
         })?;
         Ok((value, retry))
@@ -225,7 +218,8 @@ impl Http {
             MAX_REPLY_BODY
         };
         let raw = read_body(response, limit, || EnrollmentError::Transport).await?;
-        let value = fed_core::strict_json::parse(&raw).map_err(short_invalid)?;
+        let value =
+            fed_core::strict_json::parse(&raw).map_err(|error| invalid(unreadable(error)))?;
         if !status.is_success() {
             if let Some(error) = classify_deletion_refusal(status.as_u16(), &value, false) {
                 return Err(error);
@@ -236,15 +230,20 @@ impl Http {
                 error: String,
                 retry_after_s: Option<u64>,
             }
-            let refusal: Refusal = serde_json::from_value(value).map_err(short_invalid)?;
+            let refusal: Refusal =
+                serde_json::from_value(value).map_err(|error| invalid(unreadable(error)))?;
             return Err(EnrollmentError::Refusal {
-                code: short_detail(&refusal.error).to_owned(),
+                code: if is_error_code(&refusal.error) {
+                    refusal.error
+                } else {
+                    "unknown".into()
+                },
                 status: status.as_u16(),
                 retry: retry.max(refusal.retry_after_s.unwrap_or(0)),
             });
         }
         Ok(Reply {
-            value: serde_json::from_value(value).map_err(short_invalid)?,
+            value: serde_json::from_value(value).map_err(|error| invalid(unreadable(error)))?,
             retry,
         })
     }
@@ -293,16 +292,24 @@ async fn read_body(
     Ok(raw)
 }
 
-fn short_detail(detail: &str) -> &str {
-    let mut end = detail.len().min(MAX_ERROR_DETAIL);
-    while !detail.is_char_boundary(end) {
-        end -= 1;
-    }
-    &detail[..end]
+fn is_error_code(code: &str) -> bool {
+    (1..=64).contains(&code.len())
+        && code
+            .bytes()
+            .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_'))
 }
 
-fn short_invalid(error: impl ToString) -> EnrollmentError {
-    invalid(short_detail(&error.to_string()))
+/// What is wrong with a reply, without its text: serde quotes the value that it didn't expect,
+/// and that could be a token. The name of a missing member is our own.
+fn unreadable(error: impl ToString) -> String {
+    let error = error.to_string();
+    match error
+        .strip_prefix("missing field `")
+        .and_then(|rest| rest.split_once('`'))
+    {
+        Some((name, _)) => format!("the service's reply has no `{name}`"),
+        None => "the service's reply can't be read".into(),
+    }
 }
 
 fn retry_after(response: &reqwest::Response) -> u64 {
@@ -409,13 +416,80 @@ mod tests {
         }
     }
 
+    /// Every message here can end up in a log or on a screen, and the service's text could
+    /// repeat the token that was sent to it, or hold the new one.
     #[tokio::test]
-    async fn enrollment_http_truncates_service_details_on_a_utf8_boundary() {
-        for body in [
-            serde_json::json!({"error":"refused","message":"☃".repeat(1024)}).to_string(),
-            "☃".repeat(1024),
+    async fn an_error_about_a_reply_never_repeats_its_text() {
+        #[derive(Debug, Deserialize)]
+        struct Collected {
+            _device_token: String,
+            _seq: u64,
+        }
+        let refused = |code: &str| format!("device approval refused: {code} (HTTP 409)");
+        let cannot_read = "the service's reply can't be read".to_owned();
+        for (status, body, expected) in [
+            (
+                "409 Conflict",
+                r#"{"error":"device_pending"}"#,
+                refused("device_pending"),
+            ),
+            (
+                "409 Conflict",
+                r#"{"error":"test-bearer"}"#,
+                refused("unknown"),
+            ),
+            (
+                "409 Conflict",
+                r#"{"error":["test-bearer"]}"#,
+                cannot_read.clone(),
+            ),
+            (
+                "409 Conflict",
+                r#"{"error":"x","test-bearer":1}"#,
+                cannot_read.clone(),
+            ),
+            (
+                "200 OK",
+                r#"{"_device_token":"a","_seq":"test-bearer"}"#,
+                cannot_read.clone(),
+            ),
+            (
+                "200 OK",
+                r#"{"test-bearer":1,"test-bearer":2}"#,
+                cannot_read.clone(),
+            ),
+            ("200 OK", "test-bearer", cannot_read),
+            (
+                "200 OK",
+                r#"{"_device_token":"test-bearer"}"#,
+                "the service's reply has no `_seq`".into(),
+            ),
         ] {
-            let http = with_reply("403 Forbidden", body).await;
+            let http = with_reply(status, body.into()).await;
+            let result = http.request::<Collected>("test-status", "test-bearer", None);
+            let error = result.await.map(|reply| reply.value).unwrap_err();
+            assert_eq!(error.to_string(), expected, "{body}");
+            assert!(!format!("{error:?}").contains("test-bearer"), "{error:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_refusal_keeps_only_a_well_formed_error_code() {
+        let long = "a".repeat(64);
+        for (body, expected) in [
+            (
+                r#"{"error":"auth_failed","message":"no test-bearer"}"#.to_owned(),
+                Some("auth_failed"),
+            ),
+            (format!(r#"{{"error":"{long}"}}"#), Some(long.as_str())),
+            (format!(r#"{{"error":"{long}a"}}"#), None),
+            (r#"{"error":""}"#.into(), None),
+            (r#"{"error":"test-bearer"}"#.into(), None),
+            (r#"{"error":"Refused"}"#.into(), None),
+            (r#"{"error":7,"message":"test-bearer"}"#.into(), None),
+            ("test-bearer".into(), None),
+        ] {
+            let http = with_reply("403 Forbidden", body.clone()).await;
             let result = http
                 .enroll(
                     "test-bearer",
@@ -429,11 +503,16 @@ mod tests {
                 )
                 .await
                 .map_err(|failure| failure.error);
-            let Err(EnrollmentError::StartRefusal { detail, .. }) = result else {
-                panic!("expected start refusal, got {result:?}");
+            let Err(error) = result else {
+                panic!("expected a refusal of {body}");
             };
-            assert!(detail.len() <= 256);
-            assert!(detail.contains('☃'));
+            assert!(
+                matches!(&error, EnrollmentError::StartRefusal { code, .. } if code.as_deref() == expected),
+                "{body}: {error:?}"
+            );
+            for text in [format!("{error}"), format!("{error:?}")] {
+                assert!(!text.contains("test-bearer"), "{text}");
+            }
         }
     }
 }

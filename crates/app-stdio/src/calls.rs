@@ -9,7 +9,7 @@ use std::{
 use cortexkit_fed_client::{
     classify_call, AppliedCatalog, CallMutability, CoordinatorError, MutationVerdict,
     OperationDelivery, OperationKind, OriginCallError, OriginRequest, OriginSession, Terminal,
-    ToolExecutionMode, WatchError,
+    ToolExecutionMode, WatchEnd, WatchError,
 };
 use fed_core::{
     frame::{CallFrameKind, CallSurface},
@@ -115,20 +115,11 @@ impl Device {
                     )
                     .await
                 {
-                    Ok((terminal, verdict)) => {
-                        return reply(
-                            terminal,
-                            Some(match verdict {
-                                MutationVerdict::Ran => Ran::Yes,
-                                MutationVerdict::DidNotRun => Ran::No,
-                                MutationVerdict::Unknown => Ran::Unknown,
-                            }),
-                        )
-                    }
+                    Ok((terminal, verdict)) => return reply(terminal, Some(ran(verdict))),
                     // Not sent: a newer catalog calls this a read.
                     Err(OriginCallError::NotMutating) => {}
                     Err(error) => {
-                        return Err(self.call_fault(&error).with_ran(Some(ran(&error))));
+                        return Err(self.call_fault(&error).with_ran(Some(ran(error.verdict()))));
                     }
                 }
             }
@@ -182,10 +173,12 @@ impl Device {
                     replies.event(json!({ "notice": notice })).await;
                     continue;
                 }
-                // The library reports a finished stream and our own
-                // `unwatch` the same way.
-                None if give_up.is_some() => "unsubscribed".to_owned(),
-                None => "completed".to_owned(),
+                // Without an end of its own, the wait for the computer to
+                // confirm our `unwatch` is over.
+                None => match watch.end() {
+                    Some(WatchEnd::Completed) => "completed".to_owned(),
+                    Some(WatchEnd::Unsubscribed) | None => "unsubscribed".to_owned(),
+                },
                 Some(Err(WatchError::Ended { reason, body })) if reason == "module_error" => {
                     return Err(module_fault(&body));
                 }
@@ -364,37 +357,10 @@ fn module_fault(body: &[u8]) -> Fault {
     }
 }
 
-/// Whether a change ran, when the library answers with an error instead of a
-/// verdict. Only errors it documents as coming before the send say no.
-fn ran(error: &OriginCallError) -> Ran {
-    match error {
-        OriginCallError::NotSent
-        | OriginCallError::CatalogNotReady
-        | OriginCallError::InvalidCatalog(_)
-        | OriginCallError::MutationRequired
-        | OriginCallError::NotMutating
-        | OriginCallError::SurfaceUnsupported
-        | OriginCallError::FramingUnsupported
-        | OriginCallError::InvalidHead
-        | OriginCallError::PayloadUnsupported
-        | OriginCallError::PayloadTooLarge
-        | OriginCallError::BodyTooLarge
-        | OriginCallError::InvalidDeadline
-        | OriginCallError::Deadline
-        | OriginCallError::SessionClosed
-        | OriginCallError::Coordinator(
-            CoordinatorError::Stopped
-            | CoordinatorError::EffectsUnsupported
-            | CoordinatorError::RecoveryRequired
-            | CoordinatorError::SessionReplaced
-            | CoordinatorError::PoisonedEpoch
-            | CoordinatorError::WriteTimedOut
-            | CoordinatorError::Send(_),
-        ) => Ran::No,
-        OriginCallError::OutcomeUnknown { .. }
-        | OriginCallError::StateUnavailable
-        | OriginCallError::BodyOmitted
-        | OriginCallError::Ambiguous
-        | OriginCallError::Coordinator(_) => Ran::Unknown,
+fn ran(verdict: MutationVerdict) -> Ran {
+    match verdict {
+        MutationVerdict::Ran => Ran::Yes,
+        MutationVerdict::DidNotRun => Ran::No,
+        MutationVerdict::Unknown => Ran::Unknown,
     }
 }

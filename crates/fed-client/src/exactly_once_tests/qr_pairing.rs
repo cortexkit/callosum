@@ -683,7 +683,7 @@ async fn qr_pairing_dials_only_a_live_computer_of_this_account() {
     let not_a_computer = Phone::of_account(key);
     not_a_computer.list(row(key, "ios", true));
     let removed = Phone::of_account(key);
-    removed.store.state.lock().unwrap().tombstones.insert(key);
+    removed.store.state.lock().unwrap().remove_for_good(key);
     let unreadable = Phone::of_account(key);
     unreadable
         .store
