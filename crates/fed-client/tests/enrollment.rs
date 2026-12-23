@@ -2071,3 +2071,49 @@ async fn poll_keeps_waiting_after_a_fault_as_the_service_reports_it() {
         .unwrap();
     }
 }
+
+/// A device can be approved and removed again before it collected its sign-in, for example because
+/// its lid was closed. The service then reports the enrollment as `removed`. That ends the request.
+/// If it stays, the device can neither finish it, nor withdraw it, nor start another one.
+#[tokio::test]
+async fn a_device_removed_before_it_collected_can_join_again() {
+    timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let saved = serde_json::to_vec(&PendingEnrollment {
+            enrollment: view(&device, false),
+            enrollment_token: "staged".into(),
+            enrollment_token_issued_at_ms: None,
+            control_url: url.clone(),
+            push_seal_pubkey_hex: None,
+        })
+        .unwrap();
+        let mut removed = view(&device, true);
+        removed.state = "removed".into();
+        removed.access_ready = false;
+        let peer = tokio::spawn(async move {
+            let get = format!("GET /v1/device/enrollments/{ENROLLMENT} HTTP/1.1");
+            let reply = json!({"enrollment": removed, "retry_after_s": 5});
+            loop {
+                exchange(&listener, &get, "staged", &reply).await;
+            }
+        });
+        let store = Arc::new(Memory::default());
+        store.0.lock().unwrap().pending = Some(saved);
+        let client = client(Arc::clone(&store), device, false).with_insecure_http(true);
+        for round in 1..=2 {
+            eprintln!("poll {round}: {:?}", client.poll(None, 0).await.err());
+        }
+        eprintln!("withdraw: {:?}", client.withdraw_pair().await.err());
+        let start = client.start(start_params(url, ACCOUNT)).await.err();
+        eprintln!("start: {start:?}");
+        peer.abort();
+        assert!(
+            store.0.lock().unwrap().pending.is_none(),
+            "the ended request is still in the way"
+        );
+    })
+    .await
+    .unwrap();
+}
