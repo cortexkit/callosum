@@ -81,15 +81,65 @@ where
         warn_device_joined_without_event_id(&raw.payload);
         return Ok(None);
     }
-    let ParsedSignedPayload {
-        payload,
-        dropped_registry_rows,
-    } = parse_payload(raw.payload).map_err(ControlError::SignedPayloadParse)?;
-    Ok(Some(AuthenticatedSignedPayload {
-        payload,
-        dropped_registry_rows,
-        is_snapshot,
-    }))
+    let notice = UnreadableNotice::possible(&raw.payload);
+    match (parse_payload(raw.payload), notice) {
+        (
+            Ok(ParsedSignedPayload {
+                payload,
+                dropped_registry_rows,
+            }),
+            _,
+        ) => Ok(Some(AuthenticatedSignedPayload {
+            payload,
+            dropped_registry_rows,
+            is_snapshot,
+        })),
+        // Like the join notice above: without a receipt the service sends the
+        // notice again on every new session, so ending this one would keep the
+        // device off the account until its program is updated.
+        (Err(error), Some(notice)) => {
+            notice.warn(&error);
+            Ok(None)
+        }
+        (Err(error), None) => Err(ControlError::SignedPayloadParse(error)),
+    }
+}
+
+/// A notice that only tells the person something (rdv-wire §5.7 and §5.8). It
+/// decides nothing about access, so one that can't be read may be left out.
+/// Every other payload changes what this device admits, and a device that can't
+/// read one must not go on as if it hadn't arrived.
+struct UnreadableNotice {
+    kind: &'static str,
+    id: String,
+}
+
+impl UnreadableNotice {
+    /// The notice that `payload` is, if it is one.
+    fn possible(payload: &Value) -> Option<Self> {
+        let kind = match payload.get("type").and_then(Value::as_str)? {
+            "device_approval_pending" => "device_approval_pending",
+            "device_approval_resolved" => "device_approval_resolved",
+            "device_removal_pending" => "device_removal_pending",
+            "device_removal_resolved" => "device_removal_resolved",
+            "device_merge_pending" => "device_merge_pending",
+            "device_merge_resolved" => "device_merge_resolved",
+            "account_deletion_pending" => "account_deletion_pending",
+            "account_deletion_resolved" => "account_deletion_resolved",
+            _ => return None,
+        };
+        let id = payload.get("notice_id").and_then(Value::as_str);
+        Some(Self {
+            kind,
+            id: id.unwrap_or("<missing>").to_owned(),
+        })
+    }
+
+    fn warn(&self, error: &MessageError) {
+        if first_warning(&format!("{} {}", self.kind, self.id)) {
+            tracing::warn!(target: "rdv-control", kind = self.kind, notice_id = %self.id, %error, "dropping a notice from the account service that this version can't read");
+        }
+    }
 }
 
 fn is_device_joined_without_event_id(payload: &Value) -> bool {
@@ -100,12 +150,19 @@ fn is_device_joined_without_event_id(payload: &Value) -> bool {
             .is_none()
 }
 
-/// Devices already warned about, so a notice replayed on every reconnect
-/// logs once per device for the life of the process. Bounded because the
-/// key comes from the frame; past the bound the warning is no longer logged.
-static WARNED_JOINS_WITHOUT_EVENT_ID: LazyLock<std::sync::Mutex<HashSet<String>>> =
+/// Dropped notices already warned about, by device or by notice id, so one that
+/// is replayed on every reconnect logs once for the life of the process.
+/// Bounded because the key comes from the frame; past the bound the warning is
+/// no longer logged.
+static WARNED_NOTICES: LazyLock<std::sync::Mutex<HashSet<String>>> =
     LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
-const WARNED_JOINS_WITHOUT_EVENT_ID_LIMIT: usize = 1024;
+const WARNED_NOTICES_LIMIT: usize = 1024;
+
+fn first_warning(key: &str) -> bool {
+    WARNED_NOTICES
+        .lock()
+        .is_ok_and(|mut warned| warned.len() < WARNED_NOTICES_LIMIT && warned.insert(key.into()))
+}
 
 fn warn_device_joined_without_event_id(payload: &Value) {
     let device = payload.get("device");
@@ -117,13 +174,7 @@ fn warn_device_joined_without_event_id(payload: &Value) {
             .to_string()
     };
     let pubkey = field("x25519_pubkey_hex");
-    let first = {
-        let Ok(mut warned) = WARNED_JOINS_WITHOUT_EVENT_ID.lock() else {
-            return;
-        };
-        warned.len() < WARNED_JOINS_WITHOUT_EVENT_ID_LIMIT && warned.insert(pubkey.clone())
-    };
-    if first {
+    if first_warning(&pubkey) {
         tracing::warn!(target: "rdv-control", name = %field("name"), pubkey = %pubkey, "dropping device_joined without join_event_id: it cannot be stored or acknowledged");
     }
 }
