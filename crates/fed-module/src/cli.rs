@@ -648,7 +648,7 @@ async fn peer_access_with_ops(
     output: &mut impl Write,
 ) -> Result<(), CliError> {
     let refused = |refusal: (String, String)| {
-        CliError::new(EXIT_FAILURE, format!("{} ({})", refusal.1, refusal.0))
+        CliError::new(EXIT_FAILURE, refusal_text(&refusal.0, &refusal.1))
     };
     let inventory = ops
         .call(crate::DEVICES_READ_OPERATION, serde_json::json!({}))
@@ -722,14 +722,46 @@ async fn connect_daemon() -> Result<computer_pair::DaemonOps, CliError> {
     })
 }
 
+/// A refusal as a person reads it. A code follows only a message that wasn't
+/// written for them, where it's the one thing to search for.
+fn refusal_text(code: &str, message: &str) -> String {
+    if crate::trust_confirmation::speaks_to_person(code) {
+        message.to_owned()
+    } else {
+        format!("{message} ({code})")
+    }
+}
+
 async fn confirm_trust_op(
     ops: &computer_pair::DaemonOps,
     method: &str,
-    mut params: Value,
+    params: Value,
 ) -> Result<Value, CliError> {
+    confirm_management(ops, method, params)
+        .await?
+        .map_err(|refusal| {
+            let message = if method == crate::remote_pairing_batch::BATCH_OPEN
+                && refusal.code == "fed_prompt_too_long"
+            {
+                crate::remote_pairing_batch::PROMPT_TOO_LONG_MESSAGE
+            } else {
+                &refusal.message
+            };
+            CliError::new(EXIT_FAILURE, refusal_text(&refusal.code, message))
+        })
+}
+
+/// Call a management operation that may ask the person to confirm, with the
+/// typed confirmation where the daemon asks for one. The outer error is a
+/// failure in this terminal, the inner one the daemon's refusal.
+async fn confirm_management(
+    ops: &computer_pair::DaemonOps,
+    method: &str,
+    mut params: Value,
+) -> Result<Result<Value, subc_protocol::ErrorBody>, CliError> {
     loop {
         let refusal = match ops.call_management(method, params.clone()).await {
-            Ok(reply) => return Ok(reply),
+            Ok(reply) => return Ok(Ok(reply)),
             Err(error) => error,
         };
         let retry = params
@@ -742,22 +774,12 @@ async fn confirm_trust_op(
             continue;
         }
         if retry || refusal.code != crate::trust_confirmation::TYPED_REQUIRED {
-            let message = if method == crate::remote_pairing_batch::BATCH_OPEN
-                && refusal.code == "fed_prompt_too_long"
-            {
-                crate::remote_pairing_batch::PROMPT_TOO_LONG_MESSAGE
-            } else {
-                &refusal.message
-            };
-            return Err(CliError::new(
-                EXIT_FAILURE,
-                format!("{message} ({})", refusal.code),
-            ));
+            return Ok(Err(refusal));
         }
         params["confirm"] = Value::String(
             typed_confirmation(refusal.detail.as_ref())
                 .await
-                .map_err(device_store_error)?,
+                .map_err(|error| CliError::new(EXIT_FAILURE, error))?,
         );
     }
 }
@@ -774,7 +796,7 @@ async fn typed_confirmation(detail: Option<&Value>) -> Result<String, String> {
         .as_str()
         .ok_or("missing confirmation token")?;
     if !std::io::stdin().is_terminal() {
-        return Err("typed operator confirmation requires a terminal; no change made".into());
+        return Err("Typing the confirmation needs a terminal. No change was made.".into());
     }
     eprint!("{summary} Type yes to confirm: ");
     std::io::stderr()
@@ -784,7 +806,7 @@ async fn typed_confirmation(detail: Option<&Value>) -> Result<String, String> {
         .await
         .map_err(|error| error.to_string())?;
     if answer.trim() != "yes" {
-        return Err("operator declined; no change made".into());
+        return Err("You declined. No change was made.".into());
     }
     Ok(token.to_owned())
 }

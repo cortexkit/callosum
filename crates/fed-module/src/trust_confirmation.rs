@@ -17,6 +17,108 @@ const MAX_PENDING: usize = 128;
 /// scalars.
 pub(crate) const MAX_PROMPT_CHARS: usize = 200;
 
+pub(crate) const REFUSED: &str = "fed_operator_confirmation_refused";
+pub(crate) const BACKOFF: &str = "fed_operator_confirmation_backoff";
+
+/// What stays true after most refusals.
+pub(crate) const NO_CHANGE: &str = "No change was made.";
+
+/// Why the person didn't confirm: the `detail.reason` that apps match on, and
+/// the sentence a person reads. The reasons are a closed list that
+/// `docs/push-wire.md` publishes. Every sentence lives here and nowhere else.
+fn reason_and_sentence(refusal: &OperatorConfirmError) -> (&'static str, String) {
+    use OperatorConfirmError as E;
+    let (reason, sentence) = match refusal {
+        E::Declined => ("declined", "You declined."),
+        // The daemon holds new questions back for a short time after a
+        // person's decline, so the decline is still the reason.
+        E::Backoff { retry_after_ms } => {
+            let wait = match retry_after_ms.map(|ms| ms.div_ceil(1000).max(1)) {
+                Some(1) => "in 1 second".to_owned(),
+                Some(seconds) => format!("in {seconds} seconds"),
+                None => "in a moment".to_owned(),
+            };
+            return (
+                "declined",
+                format!("You declined a moment ago, so this computer didn't ask again. Try again {wait}."),
+            );
+        }
+        // The setup only lets a person at the computer's own screen answer,
+        // so the sentence must not promise that it helps over SSH.
+        E::PresenceSetupRequired => (
+            "setup_required",
+            "This computer can't ask whether it's you. On a computer with a screen, run ck setup operator-prompt, then try again.",
+        ),
+        E::PresenceTimedOut => (
+            "timed_out",
+            "Nobody answered the question on this computer in time.",
+        ),
+        E::PresenceBusy => (
+            "busy",
+            "Another question is open on this computer. Answer that one first, then try again.",
+        ),
+        E::ConnectionLost => (
+            "connection_lost",
+            "The CortexKit daemon on this computer didn't answer.",
+        ),
+        // Everything else, including variants the SDK adds later. Why the
+        // question couldn't be asked isn't known, so nothing is guessed.
+        _ => (
+            "unavailable",
+            "This computer couldn't ask whether it's you.",
+        ),
+    };
+    (reason, sentence.to_owned())
+}
+
+/// The answer to a caller whose change the person didn't confirm. `after` is
+/// the sentence that says what stays true now. Never call this for an answer
+/// that may still be confirmed by typing (see [`authorize`]).
+pub(crate) fn refused(refusal: &OperatorConfirmError, after: &str) -> HandlerOutcome {
+    let OperatorConfirmError::Backoff { retry_after_ms } = refusal else {
+        return refused_attempt(refusal, after);
+    };
+    let (reason, sentence) = reason_and_sentence(refusal);
+    let mut detail = json!({"reason": reason});
+    if let Some(ms) = retry_after_ms {
+        detail["retry_after_ms"] = json!(ms);
+    }
+    HandlerOutcome::ErrorWithDetail {
+        code: BACKOFF.into(),
+        message: format!("{sentence} {after}"),
+        detail,
+    }
+}
+
+/// Like [`refused`], for a pairing attempt that the missing confirmation
+/// ended. Waiting can't reopen it, so a backoff has the refused code too.
+/// Where only the app may approve, the answer has its own code instead.
+pub(crate) fn refused_attempt(refusal: &OperatorConfirmError, after: &str) -> HandlerOutcome {
+    if matches!(refusal, OperatorConfirmError::PresenceAppOnly) {
+        return crate::sharing::app_only();
+    }
+    let (reason, sentence) = reason_and_sentence(refusal);
+    HandlerOutcome::ErrorWithDetail {
+        code: REFUSED.into(),
+        message: format!("{sentence} {after}"),
+        detail: json!({"reason": reason}),
+    }
+}
+
+/// Whether the message of a refusal with this code is written for the person
+/// who ran the command, so that a terminal shows it without the code.
+pub(crate) fn speaks_to_person(code: &str) -> bool {
+    matches!(
+        code,
+        REFUSED
+            | BACKOFF
+            | STALE
+            | "fed_operator_app_only"
+            | "fed_app_only"
+            | "fed_prompt_too_long"
+    )
+}
+
 /// A daemon-stamped desktop route is trusted only until that route ends.
 pub(crate) fn trusted_desktop_route(
     app_route: Option<CancellationToken>,
@@ -117,10 +219,7 @@ pub(crate) fn authorize(
             let now = Instant::now();
             tickets.retain(|_, ticket| ticket.expires > now);
             if tickets.len() >= MAX_PENDING {
-                return Err(error(
-                    "fed_operator_confirmation_backoff",
-                    "too many pending confirmations",
-                ));
+                return Err(error(BACKOFF, "too many pending confirmations"));
             }
             let token = format!("{:032x}", rand::random::<u128>());
             tickets.insert(
@@ -136,30 +235,199 @@ pub(crate) fn authorize(
                 detail: json!({"summary": summary, "confirm": token}),
             })
         }
-        Err(OperatorConfirmError::Backoff {
-            retry_after_ms: Some(ms),
-        }) => Err(HandlerOutcome::ErrorWithDetail {
-            code: "fed_operator_confirmation_backoff".into(),
-            message: "operator confirmation is backed off; no change made".into(),
-            detail: json!({"retry_after_ms": ms}),
-        }),
-        Err(OperatorConfirmError::Backoff {
-            retry_after_ms: None,
-        }) => Err(error(
-            "fed_operator_confirmation_backoff",
-            "operator confirmation is backed off; no change made",
-        )),
-        Err(OperatorConfirmError::PresenceAppOnly) => Err(crate::sharing::app_only()),
-        Err(_) => Err(error(
-            "fed_operator_confirmation_refused",
-            "operator confirmation declined or unavailable; no change made",
-        )),
+        Err(refusal) => Err(refused(&refusal, NO_CHANGE)),
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// The code of a refusal, with or without detail.
+    pub(crate) fn refusal_code(outcome: &HandlerOutcome) -> &str {
+        match outcome {
+            HandlerOutcome::Error { code, .. } | HandlerOutcome::ErrorWithDetail { code, .. } => {
+                code
+            }
+            other => panic!("expected a refusal: {other:?}"),
+        }
+    }
+
+    /// The caller learns that this computer isn't set up to ask, and what
+    /// stays true (`after`).
+    #[track_caller]
+    pub(crate) fn assert_setup_required(outcome: &HandlerOutcome, after: &str) {
+        let HandlerOutcome::ErrorWithDetail {
+            code,
+            message,
+            detail,
+        } = outcome
+        else {
+            panic!("expected a refusal with detail: {outcome:?}")
+        };
+        assert_eq!(code, "fed_operator_confirmation_refused");
+        assert_eq!(*detail, json!({"reason": "setup_required"}));
+        assert_eq!(
+            *message,
+            format!("This computer can't ask whether it's you. On a computer with a screen, run ck setup operator-prompt, then try again. {after}")
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every variant of the SDK's error. It is non-exhaustive, so the
+    /// compiler can't name one that a later SDK adds.
+    const EVERY_REFUSAL: [OperatorConfirmError; 17] = {
+        use OperatorConfirmError as E;
+        [
+            E::Declined,
+            E::Backoff {
+                retry_after_ms: Some(29_001),
+            },
+            E::Backoff {
+                retry_after_ms: None,
+            },
+            E::PresenceUnavailable,
+            E::PresenceUnsupportedPlatform,
+            E::SummaryInvalid,
+            E::OperationInvalid,
+            E::NotPermitted,
+            E::Unsupported,
+            E::PresenceTimedOut,
+            E::PresenceSetupRequired,
+            E::PresenceBusy,
+            E::ConnectionLost,
+            E::PresenceAppOnly,
+            E::PresenceNoKey,
+            E::PresenceNotConnected,
+            E::PresenceWithdrawn,
+        ]
+    };
+
+    #[test]
+    fn every_refusal_has_its_code_reason_and_sentence() {
+        use OperatorConfirmError as E;
+        const NOT_ASKED: &str = "This computer couldn't ask whether it's you.";
+        for refusal in EVERY_REFUSAL {
+            let (reason, sentence) = match refusal {
+                E::PresenceAppOnly => {
+                    for outcome in [
+                        refused(&refusal, NO_CHANGE),
+                        refused_attempt(&refusal, NO_CHANGE),
+                    ] {
+                        assert!(matches!(
+                            outcome,
+                            HandlerOutcome::Error { code, message }
+                                if code == "fed_operator_app_only"
+                                    && message == "This computer's safety level allows this change only from the Alfonso app."
+                        ));
+                    }
+                    continue;
+                }
+                E::Declined => ("declined", "You declined."),
+                E::Backoff { retry_after_ms: Some(_) } => (
+                    "declined",
+                    "You declined a moment ago, so this computer didn't ask again. Try again in 30 seconds.",
+                ),
+                E::Backoff { retry_after_ms: None } => (
+                    "declined",
+                    "You declined a moment ago, so this computer didn't ask again. Try again in a moment.",
+                ),
+                E::PresenceSetupRequired => (
+                    "setup_required",
+                    "This computer can't ask whether it's you. On a computer with a screen, run ck setup operator-prompt, then try again.",
+                ),
+                E::PresenceTimedOut => (
+                    "timed_out",
+                    "Nobody answered the question on this computer in time.",
+                ),
+                E::PresenceBusy => (
+                    "busy",
+                    "Another question is open on this computer. Answer that one first, then try again.",
+                ),
+                E::ConnectionLost => (
+                    "connection_lost",
+                    "The CortexKit daemon on this computer didn't answer.",
+                ),
+                _ => ("unavailable", NOT_ASKED),
+            };
+            let expected = |code: &str, detail| {
+                (
+                    code.to_owned(),
+                    format!("{sentence} Nothing was sent."),
+                    detail,
+                )
+            };
+            let parts = |outcome| match outcome {
+                HandlerOutcome::ErrorWithDetail {
+                    code,
+                    message,
+                    detail,
+                } => (code, message, detail),
+                other => panic!("{refusal:?}: {other:?}"),
+            };
+            let detail = json!({ "reason": reason });
+            assert_eq!(
+                parts(refused_attempt(&refusal, "Nothing was sent.")),
+                expected("fed_operator_confirmation_refused", detail.clone()),
+                "{refusal:?}"
+            );
+            let (code, detail) = match refusal {
+                E::Backoff {
+                    retry_after_ms: Some(ms),
+                } => (
+                    "fed_operator_confirmation_backoff",
+                    json!({"reason": reason, "retry_after_ms": ms}),
+                ),
+                E::Backoff { .. } => ("fed_operator_confirmation_backoff", detail),
+                _ => ("fed_operator_confirmation_refused", detail),
+            };
+            assert_eq!(
+                parts(refused(&refusal, "Nothing was sent.")),
+                expected(code, detail),
+                "{refusal:?}"
+            );
+        }
+    }
+
+    /// A typed "yes" may replace the daemon's question only where the daemon
+    /// says that the system has none. A missing setup, a server nobody sits
+    /// at, a lost daemon and every other failure must never open that way,
+    /// not even with a valid ticket.
+    #[test]
+    fn a_typed_yes_counts_only_where_the_system_has_no_prompt() {
+        for refusal in EVERY_REFUSAL {
+            let no_prompt = matches!(refusal, OperatorConfirmError::PresenceUnsupportedPlatform);
+            assert_eq!(
+                presence_unavailable_is_platform_absence(&refusal),
+                no_prompt,
+                "{refusal:?}"
+            );
+            assert_eq!(
+                crate::sharing::direct_confirmation(Err(refusal)).is_ok(),
+                no_prompt,
+                "{refusal:?}"
+            );
+            let offer = authorize(Err(refusal), "Authorize?", "binding".into(), None).unwrap_err();
+            assert_eq!(
+                test_support::refusal_code(&offer) == TYPED_REQUIRED,
+                no_prompt,
+                "{refusal:?}"
+            );
+            let ticket = Ticket {
+                binding: "binding".into(),
+                expires: Instant::now() + Duration::from_secs(120),
+            };
+            assert_eq!(
+                authorize(Err(refusal), "Authorize?", "binding".into(), Some(&ticket)).is_ok(),
+                no_prompt,
+                "{refusal:?}"
+            );
+        }
+    }
 
     #[test]
     fn fit_prompt_shortens_the_longest_name_first_and_keeps_the_rest() {
@@ -236,7 +504,7 @@ mod tests {
                     "binding".into(),
                     None,
                 ),
-                Err(HandlerOutcome::Error { code, .. })
+                Err(HandlerOutcome::ErrorWithDetail { code, .. })
                     if code == "fed_operator_confirmation_refused"
             ),
             "declines keep their code"

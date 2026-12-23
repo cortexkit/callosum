@@ -350,6 +350,20 @@ async fn local_cases() -> Value {
     let declined = export_reply(declined);
     assert_eq!(declined["code"], "fed_operator_confirmation_refused");
     cases.push(declined);
+    // Not a published sample: the sentence for a missing setup will change.
+    let not_set_up = confirm(
+        Some(&rig.hub),
+        Some(route.clone()),
+        &params,
+        (7, 3),
+        |_| ready(Err(OperatorConfirmError::PresenceSetupRequired)),
+        pending(),
+    )
+    .await;
+    crate::trust_confirmation::test_support::assert_setup_required(
+        &not_set_up,
+        "No change was made.",
+    );
 
     let refused = send_and_reply(&rig, &mut link, params.clone(), route.clone(), false).await;
     assert_eq!(refused["code"], "fed_approval_key_refused");
@@ -643,7 +657,7 @@ async fn desktop_approval_rsa_vectors_match_production() {
 
 #[tokio::test]
 async fn desktop_approval_vectors_match_production() {
-    let data = json!({"tag": "desktop-approver-v1.0", "local_replies": local_cases().await,
+    let data = json!({"tag": "desktop-approver-v1.1", "local_replies": local_cases().await,
         "target": remote_cases().await,
         "presence": crate::presence::desktop_app_presence_cases().await,
         "paired_devices": crate::paired_devices_read::desktop_app_paired_devices_cases().await,
@@ -654,7 +668,7 @@ async fn desktop_approval_vectors_match_production() {
         std::fs::write(output, generated).unwrap();
     } else {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/desktop-approver-v1/cases.json");
+            .join("../../test-vectors/desktop-approver-v1.1/cases.json");
         assert_eq!(std::fs::read_to_string(path).unwrap(), generated);
     }
 }

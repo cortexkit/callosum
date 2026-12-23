@@ -292,24 +292,8 @@ where
         )
     };
     let answer = crate::sharing::direct_confirmation(confirm(summary).await);
-    if let Err(error) = answer {
-        return match error {
-            OperatorConfirmError::Backoff {
-                retry_after_ms: Some(ms),
-            } => HandlerOutcome::ErrorWithDetail {
-                code: "fed_operator_confirmation_backoff".into(),
-                message: "hub choice unchanged".into(),
-                detail: json!({"retry_after_ms": ms}),
-            },
-            OperatorConfirmError::Backoff {
-                retry_after_ms: None,
-            } => crate::sharing::error("fed_operator_confirmation_backoff", "hub choice unchanged"),
-            OperatorConfirmError::PresenceAppOnly => crate::sharing::app_only(),
-            _ => crate::sharing::error(
-                "fed_operator_confirmation_refused",
-                "operator confirmation declined or unavailable; hub unchanged",
-            ),
-        };
+    if let Err(refusal) = answer {
+        return crate::trust_confirmation::refused(&refusal, "The hub is unchanged.");
     }
     runtime.hub_commit(target).await
 }

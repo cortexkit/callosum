@@ -438,31 +438,12 @@ where
                 names[0], names[1]
             )
         });
-        // On a platform the daemon says has no operator prompt (Linux today),
+        // Only on a platform the daemon says has no operator prompt,
         // the direct caller's own "on" counts as the operator act, as for
         // computer pairing. Every other refusal fails closed.
         let answer = direct_confirmation(confirm(summary).await);
         if let Err(refusal) = answer {
-            return match refusal {
-                subc_client_rs::OperatorConfirmError::Backoff {
-                    retry_after_ms: Some(ms),
-                } => subc_client_rs::HandlerOutcome::ErrorWithDetail {
-                    code: "fed_operator_confirmation_backoff".into(),
-                    message: "operator confirmation is backed off; sharing unchanged".into(),
-                    detail: serde_json::json!({"retry_after_ms": ms}),
-                },
-                subc_client_rs::OperatorConfirmError::Backoff {
-                    retry_after_ms: None,
-                } => error(
-                    "fed_operator_confirmation_backoff",
-                    "operator confirmation is backed off; sharing unchanged",
-                ),
-                subc_client_rs::OperatorConfirmError::PresenceAppOnly => app_only(),
-                _ => error(
-                    "fed_operator_confirmation_refused",
-                    "operator confirmation declined or unavailable; sharing unchanged",
-                ),
-            };
+            return crate::trust_confirmation::refused(&refusal, "Sharing is unchanged.");
         }
     }
     match runtime.sharing_commit_async(target, enabled).await {

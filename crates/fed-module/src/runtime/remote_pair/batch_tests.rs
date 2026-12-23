@@ -42,7 +42,7 @@ async fn remote_pair_batch_prompt_names_five_computers_within_the_limit() {
         false,
         |summary| {
             *shown.lock().unwrap() = summary;
-            std::future::ready(Err(OperatorConfirmError::OperationInvalid))
+            std::future::ready(Err(OperatorConfirmError::Declined))
         },
         None,
         std::future::pending(),
@@ -1028,7 +1028,7 @@ async fn remote_pair_batch_prompt_boundary_with_no_review_viewer() {
         |summary| {
             assert_eq!(summary.chars().count(), 200);
             assert!(summary.len() > 200);
-            std::future::ready(Err(OperatorConfirmError::OperationInvalid))
+            std::future::ready(Err(OperatorConfirmError::Declined))
         },
         None,
         std::future::pending(),
@@ -1142,10 +1142,13 @@ mod review_requests {
     const EPOCH: u32 = scripted_daemon::ROUTE_EPOCH;
     const OPEN_CORR: u64 = 20;
 
+    /// The batch reply, or the refusal's `detail.reason`.
+    type Completed = Result<b::PairedDeviceOpenReply, serde_json::Value>;
+
     struct Handler {
         hub: Arc<RemotePairHub>,
         handle: Arc<std::sync::OnceLock<ModuleHandle>>,
-        completed: mpsc::UnboundedSender<b::PairedDeviceOpenReply>,
+        completed: mpsc::UnboundedSender<Completed>,
     }
 
     #[async_trait::async_trait]
@@ -1161,10 +1164,15 @@ mod review_requests {
                 &ctx,
             )
             .await;
-            if let HandlerOutcome::Response(body) = &result {
-                self.completed
-                    .send(serde_json::from_slice(body).unwrap())
-                    .unwrap();
+            match &result {
+                HandlerOutcome::Response(body) => self
+                    .completed
+                    .send(Ok(serde_json::from_slice(body).unwrap()))
+                    .unwrap(),
+                HandlerOutcome::ErrorWithDetail { detail, .. } => {
+                    self.completed.send(Err(detail["reason"].clone())).unwrap()
+                }
+                _ => {}
             }
             result
         }
@@ -1173,7 +1181,7 @@ mod review_requests {
     struct Daemon {
         stream: tokio::net::TcpStream,
         module: JoinHandle<Result<(), SubcModuleError>>,
-        completed: mpsc::UnboundedReceiver<b::PairedDeviceOpenReply>,
+        completed: mpsc::UnboundedReceiver<Completed>,
     }
 
     impl Daemon {
@@ -1480,27 +1488,33 @@ mod review_requests {
     }
 
     #[tokio::test]
-    async fn remote_pair_batch_review_refusal_or_unbound_response_declines() {
-        for (ty, response) in [
+    async fn remote_pair_batch_review_refusal_or_unbound_response_starts_nothing() {
+        // Without a reason the person declined and gets the batch reply.
+        for (ty, response, reason) in [
             (
                 FrameType::Error,
                 json!({"code":"operator_declined", "message":"declined", "detail":{"reason":"person"}}),
+                None,
             ),
             (
                 FrameType::Error,
                 json!({"code":"operator_declined", "message":"declined", "detail":{"reason":"backoff", "retry_after_ms":1000}}),
+                None,
             ),
             (
                 FrameType::Error,
                 json!({"code":"operator_presence_unavailable", "message":"unavailable", "detail":{"reason":"timeout"}}),
+                Some("unavailable"),
             ),
             (
                 FrameType::Error,
                 json!({"code":"operator_presence_unavailable", "message":"unavailable", "detail":{"reason":"review_unsupported"}}),
+                Some("unavailable"),
             ),
             (
                 FrameType::Response,
                 json!({"op":"operator.confirm", "outcome":"confirmed", "request_id":"a".repeat(32)}),
+                Some("connection_lost"),
             ),
         ] {
             let rig = Rig::new();
@@ -1515,8 +1529,19 @@ mod review_requests {
             let (corr, confirm) = daemon.confirm().await;
             assert!(confirm.review.is_some());
             daemon.send(ty, 0, 0, corr, response).await;
-            let reply = daemon.batch_reply().await;
-            assert_declined(&rig, &reply);
+            if let Some(reason) = reason {
+                let refusal = daemon.next().await;
+                assert_eq!(
+                    (refusal.header.ty, refusal.header.corr),
+                    (FrameType::Error, OPEN_CORR)
+                );
+                let body: subc_protocol::ErrorBody = serde_json::from_slice(&refusal.body).unwrap();
+                assert_eq!(body.code, "fed_operator_confirmation_refused");
+                assert_eq!(body.detail.unwrap()["reason"], reason);
+            } else {
+                let reply = daemon.batch_reply().await;
+                assert_declined(&rig, &reply);
+            }
             assert!(timeout(Duration::from_millis(40), watch.next())
                 .await
                 .is_err());
@@ -1562,7 +1587,7 @@ mod review_requests {
     }
 
     #[tokio::test]
-    async fn remote_pair_batch_review_lost_daemon_declines() {
+    async fn remote_pair_batch_review_lost_daemon_starts_nothing() {
         let rig = Rig::new();
         let d = d_peer(&rig, &rig.device, true).await;
         let mut targets = long_targets(&rig).await;
@@ -1575,8 +1600,12 @@ mod review_requests {
             mut completed,
         } = daemon;
         drop(stream);
-        let reply = timeout(WAIT, completed.recv()).await.unwrap().unwrap();
-        assert_declined(&rig, &reply);
+        // The lost connection ends the review and the calling route; either
+        // can be noticed first.
+        match timeout(WAIT, completed.recv()).await.unwrap().unwrap() {
+            Ok(reply) => assert_declined(&rig, &reply),
+            Err(reason) => assert_eq!(reason, "connection_lost"),
+        }
         for target in &mut targets {
             no_frame(target).await;
         }
@@ -1609,6 +1638,7 @@ mod review_requests {
         );
         let reply = timeout(WAIT, daemon.completed.recv())
             .await
+            .unwrap()
             .unwrap()
             .unwrap();
         assert_declined(&rig, &reply);
@@ -1956,4 +1986,62 @@ async fn remote_pair_batch_open_reports_app_only() {
     );
     rig.shutdown.cancel();
     assert!(rig.hub.drain(WAIT).await);
+}
+
+/// A person who wasn't asked mustn't hear that the pairing was declined, so
+/// every failure but their own decline is a refusal with its reason.
+#[tokio::test]
+async fn remote_pair_batch_open_names_why_the_person_was_not_asked() {
+    let after = "No pairing was started.";
+    for (refusal, code, reason) in [
+        (
+            OperatorConfirmError::PresenceSetupRequired,
+            "fed_operator_confirmation_refused",
+            "setup_required",
+        ),
+        (
+            OperatorConfirmError::PresenceTimedOut,
+            "fed_operator_confirmation_refused",
+            "timed_out",
+        ),
+        (
+            OperatorConfirmError::Backoff {
+                retry_after_ms: Some(29_000),
+            },
+            "fed_operator_confirmation_backoff",
+            "declined",
+        ),
+    ] {
+        let rig = Rig::new();
+        let d = d_peer(&rig, &rig.device, true).await;
+        let mut target = t_peer(&rig, &rig.confirmer, "Study").await;
+        let result = crate::remote_pairing_batch::open(
+            &rig.hub,
+            None,
+            params(&d),
+            true,
+            |_| async move { Err(refusal) },
+            None,
+            std::future::pending(),
+        )
+        .await;
+        if reason == "setup_required" {
+            crate::trust_confirmation::test_support::assert_setup_required(&result, after);
+        }
+        let HandlerOutcome::ErrorWithDetail {
+            code: actual,
+            message,
+            detail,
+        } = result
+        else {
+            panic!("{refusal:?}: {result:?}")
+        };
+        assert_eq!(actual, code);
+        assert_eq!(detail["reason"], reason);
+        assert!(message.ends_with(after), "{message}");
+        // The batch ended: no computer gets a pairing window.
+        no_frame(&mut target).await;
+        rig.shutdown.cancel();
+        assert!(rig.hub.drain(WAIT).await);
+    }
 }

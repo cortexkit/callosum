@@ -1915,10 +1915,10 @@ async fn store_grant_compares_lineage_and_liveness() {
     }
 }
 
-/// A prompt that can't be collected fails the attempt; on this SDK no
-/// refusal counts as the operator's act.
+/// A question that this computer isn't set up to ask fails the attempt, and
+/// the caller learns why.
 #[tokio::test]
-async fn presence_unavailable_fails_the_attempt() {
+async fn a_missing_prompt_setup_fails_the_attempt_and_is_named() {
     let (a, b) = pair().await;
     let (id_a, id_b) = to_code(&a, &b).await;
     let outcome = crate::computer_pairing::confirm(
@@ -1926,15 +1926,11 @@ async fn presence_unavailable_fails_the_attempt() {
         Some(&direct()),
         &serde_json::json!({"method": "callosum.pairing_computer_confirm",
             "params": {"window_id": id_a, "match": true}}),
-        |_| async { Err(subc_client_rs::OperatorConfirmError::PresenceUnavailable) },
+        |_| async { Err(subc_client_rs::OperatorConfirmError::PresenceSetupRequired) },
         std::future::pending(),
     )
     .await;
-    assert!(matches!(
-        outcome,
-        subc_client_rs::HandlerOutcome::Error { ref code, .. }
-            if code == "fed_operator_confirmation_refused"
-    ));
+    crate::trust_confirmation::test_support::assert_setup_required(&outcome, "The pairing failed.");
     assert_eq!(
         a.wait_status(id_a, WatchState::is_terminal).await,
         failed("confirm_failed")
@@ -2038,7 +2034,8 @@ async fn a_declined_prompt_fails_the_attempt() {
             Err(subc_client_rs::OperatorConfirmError::Declined)
         )
         .await,
-        subc_client_rs::HandlerOutcome::Error { .. }
+        subc_client_rs::HandlerOutcome::ErrorWithDetail { ref detail, .. }
+            if detail["reason"] == "declined"
     ));
     assert_eq!(
         a.wait_status(id_a, WatchState::is_terminal).await,

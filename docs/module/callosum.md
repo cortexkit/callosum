@@ -103,6 +103,9 @@ ck callosum pair --qr --class phone
 2. On the phone, open **Add a computer** and scan the code, or paste it.
 3. The phone shows four words. Type them on the computer, and approve the
    pairing when your computer asks you to confirm. A blank answer declines.
+   If your computer couldn't ask, or you declined by mistake, the command says
+   why. You can then type the words again without a second scan, within two
+   minutes of the first one.
 4. On the phone, answer **Yes, it accepted them**.
 
 If an Android phone can't prove that it runs the genuine app on an intact system,
@@ -385,8 +388,12 @@ Connected Devices runs on Windows, Linux and macOS. These parts differ:
 - **Verify it's you.** The CortexKit daemon shows this step. On macOS, it's
   Touch ID or your account password. On Windows, it's Windows Hello, or your
   account credentials when Windows Hello isn't set up. On Linux, it's the
-  system authentication prompt (polkit), or typed confirmation in the CLI if
-  the daemon says no system prompt is supported.
+  system authentication prompt (polkit). Set it up once with
+  `ck setup operator-prompt`. Then you can answer only at the computer's own
+  screen and keyboard: over SSH the question never appears. On a Linux computer
+  without a screen, this step isn't possible yet. Typing a confirmation in the
+  terminal counts only where the daemon says that the operating system has no
+  such question at all. That is not the case on Linux.
 - **Sign-in files.** On Linux and macOS, `enroll`, `login` and `devices remove`
   refuse a sign-in or token file that other users can read. Windows has no
   such check, so keep those files private yourself.
@@ -489,8 +496,9 @@ checks that signature before it accepts the answer.
 
 Removing access, preparing a group for an unpaired device, turning a switch
 off, unpairing, and cancelling a join request don't ask you to verify it's you.
-Where this computer can't show that step, commands that need explicit approval
-may ask you to type a confirmation instead.
+If this computer can't ask you, nothing changes and the command says why. Only
+on an operating system without such a question do these commands ask you to type
+a confirmation instead.
 
 You can turn off Verify it's you for sharing switches and message hub changes in
 [Settings](#settings). You can also require the Alfonso app for local changes
@@ -877,6 +885,16 @@ as unavailable.
   `/network/listen_address`.
 - If the phone app was reinstalled and its stored keys were cleared, the phone
   has a new key and is a new device to Connected Devices. Pair it again.
+
+### This computer can't ask whether it's you
+
+- On a Linux computer with a screen, run `ck setup operator-prompt` once, then
+  try again at that computer. Over SSH, the question doesn't appear.
+- On a Linux computer without a screen, such as a server, verifying it's you
+  isn't possible yet, and `ck setup operator-prompt` doesn't change that. Actions
+  that need it can't be approved there.
+- If another question is open on this computer, answer that one first.
+- If you declined, wait 30 seconds. Until then, this computer doesn't ask again.
 
 ### A computer behind carrier NAT
 

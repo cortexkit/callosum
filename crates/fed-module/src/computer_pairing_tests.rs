@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v8";
+const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v9";
 const UPDATE_ENV: &str = "UPDATE_COMPUTER_PAIRING_VECTORS";
 
 /// A fixed, valid X25519 public key whose 32 bytes all equal `byte`.
@@ -196,6 +196,8 @@ fn unpair_request(peer: PublicKey) -> Value {
 struct ErrorBody {
     code: String,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<Value>,
 }
 
 /// One request and what the production handler answered. A reply body is
@@ -234,7 +236,26 @@ async fn run(
             );
             (Some(reply), None)
         }
-        HandlerOutcome::Error { code, message } => (None, Some(ErrorBody { code, message })),
+        HandlerOutcome::Error { code, message } => (
+            None,
+            Some(ErrorBody {
+                code,
+                message,
+                detail: None,
+            }),
+        ),
+        HandlerOutcome::ErrorWithDetail {
+            code,
+            message,
+            detail,
+        } => (
+            None,
+            Some(ErrorBody {
+                code,
+                message,
+                detail: Some(detail),
+            }),
+        ),
         other => panic!("{id}: unexpected outcome {other:?}"),
     };
     Case {
@@ -287,7 +308,11 @@ async fn run_devices_watch(
     .await;
     let error = match outcome {
         HandlerOutcome::Streamed => None,
-        HandlerOutcome::Error { code, message } => Some(ErrorBody { code, message }),
+        HandlerOutcome::Error { code, message } => Some(ErrorBody {
+            code,
+            message,
+            detail: None,
+        }),
         other => panic!("{id}: unexpected outcome {other:?}"),
     };
     let notices = (error.is_none()).then(|| {
@@ -339,7 +364,26 @@ fn outcome_case(
             );
             (Some(reply), None)
         }
-        HandlerOutcome::Error { code, message } => (None, Some(ErrorBody { code, message })),
+        HandlerOutcome::Error { code, message } => (
+            None,
+            Some(ErrorBody {
+                code,
+                message,
+                detail: None,
+            }),
+        ),
+        HandlerOutcome::ErrorWithDetail {
+            code,
+            message,
+            detail,
+        } => (
+            None,
+            Some(ErrorBody {
+                code,
+                message,
+                detail: Some(detail),
+            }),
+        ),
         other => panic!("{id}: unexpected outcome {other:?}"),
     };
     Case {
@@ -1230,7 +1274,7 @@ async fn sharing_cases() -> Vec<Case> {
                 if approve {
                     Ok(())
                 } else {
-                    Err(subc_client_rs::OperatorConfirmError::OperationInvalid)
+                    Err(subc_client_rs::OperatorConfirmError::Declined)
                 }
             },
         )
@@ -1470,7 +1514,7 @@ async fn generated_cases() -> String {
     format!(
         "{}\n",
         serde_json::to_string_pretty(&Document {
-            version: "computer-pairing-ops-v8",
+            version: "computer-pairing-ops-v9",
             cases,
         })
         .unwrap()
@@ -1559,6 +1603,13 @@ async fn vectors_match_production() {
                 .remove("automatic_shares")
                 .unwrap()
                 .is_array());
+        }
+        if now["id"] == "sharing_refused" {
+            // The code is what apps match on. The message is for people, and
+            // later versions add the reason beside it.
+            assert_eq!(previous_shape["error"]["code"], before["error"]["code"]);
+            assert_eq!(previous_shape["error"]["detail"]["reason"], "declined");
+            previous_shape["error"] = before["error"].clone();
         }
         assert_eq!(&previous_shape, before, "case {}", now["id"]);
     }

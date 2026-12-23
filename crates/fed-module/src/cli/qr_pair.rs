@@ -1,4 +1,5 @@
 use super::*;
+use crate::trust_confirmation as confirmation;
 use std::io::{self, IsTerminal};
 
 const CONSUMED: &str = "A device used this code but wasn't added. If your phone couldn't connect, someone may have photographed the code.";
@@ -226,43 +227,19 @@ async fn run_daemon(purpose: Purpose) -> Result<(), CliError> {
                             .unwrap_or("(no name from the registry)"),
                         notice["source_addr"].as_str().unwrap_or("unknown address")
                     );
-                    print!("Type the four words shown on the device (blank to decline): ");
-                    io::stdout().flush().map_err(failure)?;
-                    let words = read_operator_line();
-                    tokio::pin!(words);
-                    let words = loop {
-                        tokio::select! {
-                            answer = &mut words => break answer.map_err(failure)?,
-                            event = watch.events().recv() => {
-                                let event = event.ok_or_else(|| failure("pairing watch ended"))?;
-                                let notice: Value = serde_json::from_slice(&event).map_err(failure)?;
-                                match notice["state"].as_str() {
-                                    Some("foreign_attempt") => eprintln!("{CONSUMED}"),
-                                    Some("granted") => return Ok(None),
-                                    Some("expired" | "declined") => return Err(failure("window ended; no change made")),
-                                    _ => return Err(failure("unexpected watch response")),
-                                }
-                            }
-                        }
-                    };
-                    let reply = confirm_trust_op(
-                        &ops,
-                        crate::PAIRING_QR_CONFIRM_OPERATION,
-                        serde_json::json!({"window_id": id, "words": words.trim()}),
+                    return answer_claim(
+                        watch.events(),
+                        read_operator_line,
+                        |words| {
+                            confirm_management(
+                                &ops,
+                                crate::PAIRING_QR_CONFIRM_OPERATION,
+                                serde_json::json!({"window_id": id, "words": words}),
+                            )
+                        },
+                        &mut io::stdout(),
                     )
-                    .await?;
-                    let proof = crate::android_proof::wording::sentence(&reply["proof"]);
-                    return match reply["result"].as_str() {
-                        Some("granted") => Ok(proof),
-                        // The words were right: the phone's proof was refused.
-                        Some("mismatch") if proof.is_some() => {
-                            Err(failure(proof.unwrap_or_default()))
-                        }
-                        Some("mismatch") => Err(failure(
-                            "words did not match or pairing was declined; no change made",
-                        )),
-                        _ => Err(failure("unexpected confirmation response")),
-                    };
+                    .await;
                 }
                 Some("granted") => return Ok(None),
                 Some("expired" | "declined") => {
@@ -301,6 +278,72 @@ async fn run_daemon(purpose: Purpose) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Ask for the four words of the device that scanned the code, until the
+/// window is settled. A confirmation that failed on this computer leaves the
+/// window pending, so the person can answer again without a second scan.
+/// Returns what to say about an Android phone's proof, if there is any.
+async fn answer_claim<R, RF, C, CF>(
+    events: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+    read_line: R,
+    confirm: C,
+    output: &mut impl Write,
+) -> Result<Option<&'static str>, CliError>
+where
+    R: Fn() -> RF,
+    RF: std::future::Future<Output = io::Result<String>>,
+    C: Fn(String) -> CF,
+    CF: std::future::Future<Output = Result<Result<Value, subc_protocol::ErrorBody>, CliError>>,
+{
+    let mut question = "Type the four words shown on the device (blank to decline): ";
+    loop {
+        write!(output, "{question}").map_err(failure)?;
+        output.flush().map_err(failure)?;
+        let words = read_line();
+        tokio::pin!(words);
+        let words = loop {
+            tokio::select! {
+                answer = &mut words => break answer.map_err(failure)?,
+                event = events.recv() => {
+                    let event = event.ok_or_else(|| failure("pairing watch ended"))?;
+                    let notice: Value = serde_json::from_slice(&event).map_err(failure)?;
+                    match notice["state"].as_str() {
+                        Some("foreign_attempt") => eprintln!("{CONSUMED}"),
+                        Some("granted") => return Ok(None),
+                        Some("expired" | "declined") => return Err(failure("window ended; no change made")),
+                        _ => return Err(failure("unexpected watch response")),
+                    }
+                }
+            }
+        };
+        let refusal = match confirm(words.trim().to_owned()).await? {
+            Ok(reply) => {
+                let proof = crate::android_proof::wording::sentence(&reply["proof"]);
+                return match (reply["result"].as_str(), proof) {
+                    (Some("granted"), proof) => Ok(proof),
+                    // The words were right: the phone's proof was refused.
+                    (Some("mismatch"), Some(proof)) => Err(failure(proof)),
+                    (Some("mismatch"), None) => Err(failure(
+                        "words did not match or pairing was declined; no change made",
+                    )),
+                    _ => Err(failure("unexpected confirmation response")),
+                };
+            }
+            Err(refusal) => refusal,
+        };
+        if !matches!(
+            refusal.code.as_str(),
+            confirmation::REFUSED | confirmation::BACKOFF
+        ) {
+            return Err(CliError::new(
+                EXIT_FAILURE,
+                refusal_text(&refusal.code, &refusal.message),
+            ));
+        }
+        writeln!(output, "{}", refusal.message).map_err(failure)?;
+        question = "To try again, type the four words again (blank to decline): ";
+    }
+}
+
 /// Call `callosum.pairing_qr_cancel` for window `id` on Ctrl-C. Returns `true`
 /// when this call cancelled the window and `false` when it had already ended
 /// (`fed_pairing_not_pending`). Bounded so Ctrl-C cannot hang on a stuck daemon.
@@ -322,7 +365,7 @@ where
         Ok(reply) if reply["result"].as_str() == Some("cancelled") => Ok(true),
         Ok(_) => Err(failure("unexpected cancel response")),
         Err(error) if error.code == "fed_pairing_not_pending" => Ok(false),
-        Err(error) => Err(failure(format!("{} ({})", error.message, error.code))),
+        Err(error) => Err(failure(refusal_text(&error.code, &error.message))),
     }
 }
 
@@ -336,6 +379,149 @@ pub(crate) struct OpenedWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use subc_client_rs::{HandlerOutcome, OperatorConfirmError};
+
+    const SCAN: &str =
+        "The code stays valid for two minutes after the scan, so you don't have to scan it again.";
+
+    fn refusal(error: OperatorConfirmError) -> subc_protocol::ErrorBody {
+        let HandlerOutcome::ErrorWithDetail {
+            code,
+            message,
+            detail,
+        } = confirmation::refused(&error, SCAN)
+        else {
+            panic!("a refusal without a reason")
+        };
+        let mut body = subc_protocol::ErrorBody::new(code, message);
+        body.detail = Some(detail);
+        body
+    }
+
+    /// Runs the terminal's side of a claimed window against scripted replies.
+    /// Every question is answered with the same four words. Returns the
+    /// result, the terminal's text and the number of confirmations sent.
+    async fn answer_with(
+        replies: Vec<Result<Value, subc_protocol::ErrorBody>>,
+    ) -> (Result<Option<&'static str>, CliError>, String, usize) {
+        let (_events, mut watch) = tokio::sync::mpsc::channel(1);
+        let replies = std::cell::RefCell::new(replies.into_iter());
+        let sent = std::cell::Cell::new(0);
+        let mut output = Vec::new();
+        let result = answer_claim(
+            &mut watch,
+            || std::future::ready(Ok("one two three four\n".to_owned())),
+            |words| {
+                assert_eq!(words, "one two three four");
+                sent.set(sent.get() + 1);
+                std::future::ready(Ok(replies.borrow_mut().next().expect("another reply")))
+            },
+            &mut output,
+        )
+        .await;
+        (result, String::from_utf8(output).unwrap(), sent.get())
+    }
+
+    /// The person reads why this computer couldn't ask, without a code in
+    /// brackets, and pairs in the same window once that is fixed.
+    #[tokio::test]
+    async fn a_failed_confirmation_says_why_and_asks_again_in_the_same_window() {
+        let (result, output, sent) = answer_with(vec![
+            Err(refusal(OperatorConfirmError::PresenceSetupRequired)),
+            Err(refusal(OperatorConfirmError::Backoff {
+                retry_after_ms: Some(12_000),
+            })),
+            Ok(serde_json::json!({"result": "granted"})),
+        ])
+        .await;
+        result.unwrap();
+        assert_eq!(sent, 3);
+        assert_eq!(
+            output,
+            "Type the four words shown on the device (blank to decline): \
+             This computer can't ask whether it's you. On a computer with a screen, run ck setup operator-prompt, then try again. \
+             The code stays valid for two minutes after the scan, so you don't have to scan it again.\n\
+             To try again, type the four words again (blank to decline): \
+             You declined a moment ago, so this computer didn't ask again. Try again in 12 seconds. \
+             The code stays valid for two minutes after the scan, so you don't have to scan it again.\n\
+             To try again, type the four words again (blank to decline): "
+        );
+    }
+
+    /// The words were right in both cases. A phone whose proof was refused is
+    /// told apart from a wrong answer.
+    #[tokio::test]
+    async fn the_answer_says_what_became_of_an_android_phones_proof() {
+        let unlocked = serde_json::json!({"state": "refused", "reason": "unlocked"});
+        let sentence = crate::android_proof::wording::sentence(&unlocked).unwrap();
+        let (granted, _, _) = answer_with(vec![Ok(
+            serde_json::json!({"result": "granted", "proof": unlocked}),
+        )])
+        .await;
+        assert_eq!(granted.unwrap(), Some(sentence));
+        let (refused, _, _) = answer_with(vec![Ok(
+            serde_json::json!({"result": "mismatch", "proof": unlocked}),
+        )])
+        .await;
+        assert_eq!(refused.unwrap_err().to_string(), sentence);
+        let (wrong, _, _) = answer_with(vec![Ok(serde_json::json!({"result": "mismatch"}))]).await;
+        assert!(wrong
+            .unwrap_err()
+            .to_string()
+            .contains("words did not match"));
+    }
+
+    #[tokio::test]
+    async fn other_refusals_end_the_command_and_keep_only_unknown_codes() {
+        for (code, message, shown) in [
+            (
+                "fed_operator_app_only",
+                "This computer's safety level allows this change only from the Alfonso app.",
+                "This computer's safety level allows this change only from the Alfonso app.",
+            ),
+            (
+                "fed_target_unavailable",
+                "could not read QR window",
+                "could not read QR window (fed_target_unavailable)",
+            ),
+        ] {
+            let (result, _, sent) =
+                answer_with(vec![Err(subc_protocol::ErrorBody::new(code, message))]).await;
+            assert_eq!(result.unwrap_err().to_string(), shown);
+            assert_eq!(sent, 1);
+        }
+    }
+
+    /// The window can end while the question to try again is open.
+    #[tokio::test]
+    async fn an_ended_window_stops_the_question_to_try_again() {
+        let (events, mut watch) = tokio::sync::mpsc::channel(1);
+        let asked = std::cell::Cell::new(false);
+        let error = answer_claim(
+            &mut watch,
+            || {
+                let first = !asked.replace(true);
+                async move {
+                    if first {
+                        Ok("one two three four\n".to_owned())
+                    } else {
+                        std::future::pending().await
+                    }
+                }
+            },
+            |_| {
+                events.try_send(br#"{"state":"expired"}"#.to_vec()).unwrap();
+                std::future::ready(Ok(Err(refusal(
+                    OperatorConfirmError::PresenceSetupRequired,
+                ))))
+            },
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("window ended"), "{error}");
+    }
+
     #[tokio::test]
     async fn ctrl_c_cancel_calls_pairing_qr_cancel_and_maps_outcomes() {
         let cancelled = cancel_window_for_interrupt(42, |method, params| async move {

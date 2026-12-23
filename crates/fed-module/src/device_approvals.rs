@@ -389,7 +389,7 @@ where
             format!("Remove \"{name}\" ({platform}) from your account?")
         };
         let confirmed = tokio::select! { biased; _ = &mut cancelled => return error("fed_operator_confirmation_refused", "approval request cancelled"), result = operator(summary) => result };
-        // On a platform the daemon says has no operator prompt (Linux today),
+        // Only on a platform the daemon says has no operator prompt,
         // the direct caller's typed code counts as the operator act, as for
         // computer pairing. Every other refusal fails closed.
         let confirmed = match confirmed {
@@ -401,20 +401,7 @@ where
             other => other,
         };
         if let Err(e) = confirmed {
-            return match e {
-                OperatorConfirmError::Backoff { retry_after_ms } => {
-                    HandlerOutcome::ErrorWithDetail {
-                        code: "fed_operator_confirmation_backoff".into(),
-                        message: "operator confirmation is backed off; nothing sent".into(),
-                        detail: json!({"retry_after_ms":retry_after_ms}),
-                    }
-                }
-                OperatorConfirmError::PresenceAppOnly => crate::sharing::app_only(),
-                _ => error(
-                    "fed_operator_confirmation_refused",
-                    "operator confirmation declined or unavailable; nothing sent",
-                ),
-            };
+            return crate::trust_confirmation::refused(&e, "Nothing was sent.");
         }
     }
     tokio::select! { biased; _ = &mut cancelled => return error("fed_operator_confirmation_refused", "approval request cancelled"), _ = std::future::ready(()) => {} }

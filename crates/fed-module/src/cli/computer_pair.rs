@@ -30,7 +30,7 @@ pub(crate) trait PairOps {
 }
 
 pub(super) fn ops_error((code, message): (String, String)) -> CliError {
-    CliError::new(EXIT_FAILURE, format!("{message} ({code})"))
+    CliError::new(EXIT_FAILURE, refusal_text(&code, &message))
 }
 
 /// Pick the computer the operator named: an exact fingerprint, or a
@@ -240,10 +240,15 @@ pub(crate) async fn pair_computer(
                 return Ok(false);
             }
             "failed" => {
+                // Without a confirmation the attempt ends right after the
+                // refusal, whose sentence was shown above.
+                let why = match event["reason"].as_str() {
+                    Some("confirm_failed") => String::new(),
+                    reason => format!(" ({})", reason.unwrap_or("unknown")),
+                };
                 writeln!(
                     output,
-                    "Pairing failed ({}). If the other computer reports that it paired, unpair this computer there first; then start again on both computers.",
-                    event["reason"].as_str().unwrap_or("unknown")
+                    "Pairing failed{why}. If the other computer reports that it paired, unpair this computer there first; then start again on both computers.",
                 )
                 .map_err(io)?;
                 return Ok(false);

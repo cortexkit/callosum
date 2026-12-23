@@ -181,6 +181,7 @@ async fn remote_pair_ops_permission_and_hold_typed_confirmations_require_explici
             OperatorConfirmError::Backoff {
                 retry_after_ms: Some(31),
             },
+            OperatorConfirmError::PresenceSetupRequired,
         ] {
             let outcome = serve(
                 Some(&hub),
@@ -193,9 +194,15 @@ async fn remote_pair_ops_permission_and_hold_typed_confirmations_require_explici
             )
             .await;
             assert!(
-                matches!(&outcome, HandlerOutcome::Error { code, .. } if code == "fed_operator_confirmation_refused")
+                matches!(&outcome, HandlerOutcome::ErrorWithDetail { code, .. } if code == "fed_operator_confirmation_refused")
                     || matches!(&outcome, HandlerOutcome::ErrorWithDetail { code, detail, .. } if code == "fed_operator_confirmation_backoff" && detail["retry_after_ms"] == 31)
             );
+            if error == OperatorConfirmError::PresenceSetupRequired {
+                trust_confirmation::test_support::assert_setup_required(
+                    &outcome,
+                    "No change was made.",
+                );
+            }
             assert!(!notifications.has_changed().unwrap());
         }
         let outcome = serve(
@@ -263,14 +270,14 @@ fn remote_pairing_refusal_maps_app_only_to_the_app_sentence() {
             operator_refusal(OperatorConfirmError::Backoff {
                 retry_after_ms: None
             }),
-            HandlerOutcome::Error { code, .. } if code == "fed_operator_confirmation_backoff"
+            HandlerOutcome::ErrorWithDetail { code, .. } if code == "fed_operator_confirmation_backoff"
         ),
         "backoff keeps its code"
     );
     assert!(
         matches!(
             operator_refusal(OperatorConfirmError::Declined),
-            HandlerOutcome::Error { code, .. } if code == "fed_operator_confirmation_refused"
+            HandlerOutcome::ErrorWithDetail { code, .. } if code == "fed_operator_confirmation_refused"
         ),
         "declines keep their code"
     );

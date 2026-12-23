@@ -1,7 +1,8 @@
 //! Direct management operations for remote pairing and its local permissions.
 
 use crate::{
-    blocking::run_blocking, remote_pair_runtime::RemotePairHub, store::RemotePairPermission, *,
+    blocking::run_blocking, remote_pair_runtime::RemotePairHub, store::RemotePairPermission,
+    trust_confirmation, *,
 };
 use fed_core::remote_pair::{Class, Decision};
 use serde::{de::DeserializeOwned, Deserialize};
@@ -112,9 +113,6 @@ fn error(code: &str) -> HandlerOutcome {
             "the selected device is not currently eligible in the account registry"
         }
         "fed_class_not_allowed" => "the selected device does not match that class",
-        "fed_operator_confirmation_refused" => {
-            "operator confirmation declined, cancelled or unavailable"
-        }
         "fed_not_allowed" => "the phone does not have a vault hold for its current pairing",
         _ => "remote pairing request refused",
     };
@@ -125,22 +123,7 @@ fn error(code: &str) -> HandlerOutcome {
 }
 
 fn operator_refusal(refusal: OperatorConfirmError) -> HandlerOutcome {
-    let code = "fed_operator_confirmation_backoff".to_owned();
-    let message = "operator confirmation is backed off; remote pairing unchanged".to_owned();
-    match refusal {
-        OperatorConfirmError::Backoff {
-            retry_after_ms: Some(ms),
-        } => HandlerOutcome::ErrorWithDetail {
-            code,
-            message,
-            detail: json!({"retry_after_ms": ms}),
-        },
-        OperatorConfirmError::Backoff {
-            retry_after_ms: None,
-        } => HandlerOutcome::Error { code, message },
-        OperatorConfirmError::PresenceAppOnly => crate::sharing::app_only(),
-        _ => error("fed_operator_confirmation_refused"),
-    }
+    trust_confirmation::refused(&refusal, trust_confirmation::NO_CHANGE)
 }
 
 fn params<T: DeserializeOwned>(value: &Value) -> Result<T, HandlerOutcome> {
@@ -266,13 +249,10 @@ where
             if let Err(refusal) = approved {
                 // The attempt was declined above, so even a backed-off prompt
                 // is a refusal: no retry can reopen this attempt.
-                return match refusal {
-                    OperatorConfirmError::Backoff { .. } => HandlerOutcome::Error {
-                        code: "fed_operator_confirmation_refused".into(),
-                        message: "operator confirmation is backed off; the remote pairing attempt was declined".into(),
-                    },
-                    refusal => operator_refusal(refusal),
-                };
+                return trust_confirmation::refused_attempt(
+                    &refusal,
+                    "This pairing attempt ended.",
+                );
             }
             match sent {
                 Ok(()) => response(json!({})),

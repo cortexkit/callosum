@@ -331,6 +331,19 @@ async fn sharing_set_counts_only_platform_absence_as_the_operator_act() {
         Some(&Principal::Direct),
         &request(peer, true),
         true,
+        |_| async { Err(OperatorConfirmError::PresenceSetupRequired) },
+    )
+    .await;
+    crate::trust_confirmation::test_support::assert_setup_required(
+        &outcome,
+        "Sharing is unchanged.",
+    );
+    assert!(f.shared.store.sharing_approvals(peer).unwrap().is_empty());
+    let outcome = set_with(
+        Some(f.runtime.clone()),
+        Some(&Principal::Direct),
+        &request(peer, true),
+        true,
         |_| async { Err(OperatorConfirmError::PresenceUnsupportedPlatform) },
     )
     .await;
@@ -515,7 +528,7 @@ async fn sharing_backoff_and_declaration_races_leave_approval_unchanged() {
     )
     .await;
     assert!(
-        matches!(result, HandlerOutcome::ErrorWithDetail { code, detail, .. } if code == "fed_operator_confirmation_backoff" && detail == json!({"retry_after_ms":123}))
+        matches!(result, HandlerOutcome::ErrorWithDetail { code, detail, .. } if code == "fed_operator_confirmation_backoff" && detail == json!({"reason":"declined","retry_after_ms":123}))
     );
     let target = f
         .runtime
