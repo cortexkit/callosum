@@ -105,9 +105,7 @@ fn join_fault(error: EnrollmentError, request: &Join) -> Fault {
         )
     };
     match error {
-        EnrollmentError::StartRefusal { status, detail, .. } => {
-            refusal(status, start_refusal_code(&detail))
-        }
+        EnrollmentError::StartRefusal { status, code, .. } => refusal(status, code.as_deref()),
         EnrollmentError::Refusal { code, status, .. } => refusal(status, Some(&code)),
         EnrollmentError::Terminal { reason, .. } => {
             let why = match reason {
@@ -129,13 +127,6 @@ fn join_fault(error: EnrollmentError, request: &Join) -> Fault {
         ),
         other => Fault::new("join_failed", scrub(&other.to_string(), &secrets)),
     }
-}
-
-/// The code in a start refusal, whose detail is the reply's text cut to a
-/// fixed length, so it may no longer parse as JSON.
-fn start_refusal_code(detail: &str) -> Option<&str> {
-    let rest = detail.strip_prefix("{\"error\":\"")?;
-    Some(rest.split_once('"')?.0)
 }
 
 fn is_service_code(code: &str, secrets: &[&str]) -> bool {
@@ -188,20 +179,17 @@ mod tests {
 
     #[test]
     fn a_refusal_passes_on_the_service_code_but_never_a_secret() {
-        for (detail, expected) in [
-            (
-                r#"{"error":"auth_failed","message":"no short_token"}"#,
-                "auth_failed",
-            ),
-            (r#"{"error":"short_token","message":"x"}"#, "no readable"),
-            (r#"{"error":"short_conte","message":"x"}"#, "no readable"),
-            ("short_token", "no readable"),
+        for (code, expected) in [
+            (Some("auth_failed"), "auth_failed"),
+            (Some("short_token"), "no readable"),
+            (Some("short_conte"), "no readable"),
+            (None, "no readable"),
         ] {
             let fault = join_fault(
                 EnrollmentError::StartRefusal {
                     stage: "enrollment",
                     status: 401,
-                    detail: detail.into(),
+                    code: code.map(Into::into),
                 },
                 &join(),
             );

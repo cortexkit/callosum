@@ -238,7 +238,8 @@ pub trait ClientStore: Send + Sync + 'static {
     fn settled_watermark(&self, peer: &str) -> Result<Option<EffectRef>, StoreError>;
 
     /// Read the durable pin for an authenticated static key. Lookup failure is
-    /// not a negative result and must refuse admission.
+    /// not a negative result and must refuse admission. When the account removes
+    /// a computer, its pin goes for good, also if the removal is lifted later.
     fn is_pinned(&self, peer: PublicKey) -> Result<bool, StoreError>;
 
     /// The machine name bound to this peer's current pin at pairing, if any.
@@ -247,8 +248,8 @@ pub trait ClientStore: Send + Sync + 'static {
         Ok(None)
     }
 
-    /// Read whether the static key has a durable tombstone. Lookup failure
-    /// must refuse admission.
+    /// Read whether the account has removed this static key, and no newer
+    /// enrollment has lifted the removal. Lookup failure must refuse admission.
     fn is_tombstoned(&self, peer: PublicKey) -> Result<bool, StoreError>;
 
     /// Durably publish an already-authorized pin before success. A backend may

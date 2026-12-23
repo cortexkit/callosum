@@ -1,11 +1,15 @@
 use super::*;
 
+use cortexkit_fed_client::control::{RegistryUpdate, RegistryUpdateView};
 use cortexkit_fed_client::remote_pairing::{
     BatchAlert, BatchChannel, BatchChannelError, BatchConsentTarget, BatchDecision, BatchEnd,
     BatchHandle, BatchHooks, BatchProgress, BatchTargetState, BatchWatch,
 };
 use fed_core::{
-    rdv::{Candidate, CandidateKind, CandidateProvenance, RegistryRow, FED_SERVE_CAPABILITY},
+    rdv::{
+        Candidate, CandidateKind, CandidateProvenance, LocalTombstoneRecord, RegistryChange,
+        RegistryRow, FED_SERVE_CAPABILITY,
+    },
     remote_pair_batch::{
         self as wire, BatchOutcome, BatchState, DeviceTarget, ExcludedTarget, ExclusionReason,
         LocalAppOpenReply, LowerHex, OfferAcceptParams, OfferReportParams, OfferWatchParams,
@@ -1509,4 +1513,83 @@ async fn acknowledge_mutation(computer: &mut LeafPeer, method: &str) -> serde_js
         .await
         .unwrap();
     request["params"].clone()
+}
+
+/// A row of the computer's new enrollment lifts its removal, but the computer
+/// has forgotten its paired devices, so the batch must offer it again.
+#[tokio::test]
+async fn batch_offers_a_computer_that_was_removed_and_joined_again() {
+    let fixture = Fixture::new();
+    let store = &fixture.store;
+    let target = fixture.peer.public();
+    seed(&fixture, target, None, true);
+    let first = store.state.lock().unwrap().registry[&(ACCOUNT.into(), target)].clone();
+    let mirror = RegistryMirror::new(Arc::clone(store));
+    let apply = async |update| {
+        guarded(mirror.apply(
+            ACCOUNT.into(),
+            fixture.leaf.public(),
+            RegistryUpdate::verified(update),
+        ))
+        .await
+        .unwrap();
+    };
+    let added = |row| RegistryUpdateView::Delta {
+        server_seq: 1,
+        change: RegistryChange::Added,
+        row,
+    };
+
+    let receipt = saved_receipt(&fixture);
+    let effect = EffectRef {
+        incarnation: ORIGIN_INCARNATION.into(),
+        seq: 1,
+    };
+    {
+        let mut state = store.state.lock().unwrap();
+        state.pins.insert(target);
+        state.machine_ids.insert(target, TARGET_MACHINE_ID);
+        state
+            .pairing
+            .insert(target, PairingRecord::Matched(receipt));
+    }
+    let peer = PeerEpoch {
+        fingerprint: target.fingerprint(),
+        incarnation: PEER_INCARNATION.into(),
+        ledger_epoch: EPOCH.into(),
+    };
+    store
+        .record_intent(&peer, &effect, "remote", "run")
+        .unwrap();
+
+    apply(RegistryUpdateView::Tombstone(LocalTombstoneRecord {
+        x25519_pubkey_hex: target.to_hex(),
+        enrollment_id: "enrolled".into(),
+        generation: 1_u64.into(),
+        supersession_generation: Some(2_u64.into()),
+        issued_at_ms: 1_u64.into(),
+    }))
+    .await;
+    assert!(store.is_tombstoned(target).unwrap());
+    apply(added(RegistryRow {
+        reenrolled_after_tombstone: true,
+        enrollment_id: "enrolled-again".into(),
+        supersession_generation: Some(3_u64.into()),
+        ..first
+    }))
+    .await;
+    assert!(!store.is_tombstoned(target).unwrap());
+
+    let mut script = Script::new(&fixture, &fixture.client(None), &[target]);
+    let (card, (accept, ack)) = script.choose(BatchDecision::AcceptAll).await;
+    assert_eq!(card[0].excluded, None, "the removed pairing still counted");
+    assert_eq!(accept.targets, [wire_key(target)]);
+    ack.send(()).unwrap();
+    assert_eq!(store.state.lock().unwrap().machine_ids.get(&target), None);
+    // A change that was open when the computer was removed may have run.
+    assert!(matches!(
+        store.effect(&effect).unwrap().unwrap().state,
+        SendLogState::Unsettled
+    ));
+    fixture.engine.shutdown().await;
 }

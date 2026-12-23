@@ -198,6 +198,68 @@ pub enum OriginCallError {
     Coordinator(CoordinatorError),
 }
 
+impl OriginCallError {
+    /// Whether the change ran, when a mutating call ends with this error
+    /// instead of a terminal.
+    ///
+    /// [`MutationVerdict::DidNotRun`] is given only when it is certain that the
+    /// change never ran; it may then be sent again.
+    /// In every other case the answer is [`MutationVerdict::Unknown`], also
+    /// where a run is only unlikely. An error never proves that the change ran,
+    /// so the answer is never [`MutationVerdict::Ran`].
+    ///
+    /// Use it with the errors of [`ClientCoordinator::call_mutating`] and
+    /// [`ClientCoordinator::call_mutating_with_verdict`].
+    pub fn verdict(&self) -> MutationVerdict {
+        match self {
+            // Checks on the arguments and on the session, all made before the
+            // request is queued.
+            Self::CatalogNotReady
+            | Self::InvalidCatalog(_)
+            | Self::MutationRequired
+            | Self::NotMutating
+            | Self::SurfaceUnsupported
+            | Self::FramingUnsupported
+            | Self::InvalidHead
+            | Self::PayloadUnsupported
+            | Self::PayloadTooLarge
+            | Self::BodyTooLarge
+            | Self::InvalidDeadline
+            // Once the request is queued, a deadline or a closed session is
+            // reported as `OutcomeUnknown`, never as one of these two.
+            | Self::Deadline
+            | Self::SessionClosed
+            // The computer's own record says that the change never ran.
+            | Self::NotSent => MutationVerdict::DidNotRun,
+            Self::Coordinator(error) => match error {
+                // Refusals before the request is queued. As above, the same
+                // events after that are reported as `OutcomeUnknown`.
+                CoordinatorError::Stopped
+                | CoordinatorError::EffectsUnsupported
+                | CoordinatorError::RecoveryRequired
+                | CoordinatorError::SessionReplaced
+                | CoordinatorError::PoisonedEpoch
+                | CoordinatorError::WriteTimedOut
+                | CoordinatorError::Send(_) => MutationVerdict::DidNotRun,
+                CoordinatorError::Terminal(_)
+                | CoordinatorError::TaskFailed(_)
+                | CoordinatorError::Store(_)
+                | CoordinatorError::FeatureDowngrade
+                | CoordinatorError::Recovery(_)
+                | CoordinatorError::SettlementConflict
+                | CoordinatorError::InvalidMutationState
+                | CoordinatorError::NonSettling { .. }
+                | CoordinatorError::LaneUnavailable => MutationVerdict::Unknown,
+            },
+            // The state that says whether the request was queued can't be read.
+            Self::StateUnavailable
+            | Self::OutcomeUnknown { .. }
+            | Self::BodyOmitted
+            | Self::Ambiguous => MutationVerdict::Unknown,
+        }
+    }
+}
+
 impl fmt::Display for OriginCallError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {

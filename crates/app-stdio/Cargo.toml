@@ -17,8 +17,6 @@ async-trait = "0.1"
 cortexkit-fed-client = { path = "../fed-client" }
 fed-core = { package = "cortexkit-fed-core", path = "../fed-core" }
 futures-util = { workspace = true }
-# Only for its URL type; the features match cortexkit-fed-client's.
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider", "json"] }
 rustls = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["io-std"] }

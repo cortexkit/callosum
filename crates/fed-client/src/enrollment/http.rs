@@ -177,17 +177,11 @@ impl Http {
             } else {
                 early_cleanup
             };
-            let detail = match (code, message.and_then(Value::as_str)) {
-                (Some(code), Some(message)) => {
-                    format!("{{\"error\":\"{code}\",\"message\":\"{message}\"}}")
-                }
-                _ => String::from_utf8_lossy(&bytes).into_owned(),
-            };
             return Err(StartFailure {
                 error: EnrollmentError::StartRefusal {
                     stage,
                     status,
-                    detail: short_detail(&detail).to_owned(),
+                    code: code.filter(|code| is_error_code(code)).map(str::to_owned),
                 },
                 cleanup,
             });
@@ -291,6 +285,13 @@ async fn read_body(
         raw.extend_from_slice(&chunk);
     }
     Ok(raw)
+}
+
+fn is_error_code(code: &str) -> bool {
+    (1..=64).contains(&code.len())
+        && code
+            .bytes()
+            .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_'))
 }
 
 fn short_detail(detail: &str) -> &str {
@@ -410,12 +411,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enrollment_http_truncates_service_details_on_a_utf8_boundary() {
-        for body in [
-            serde_json::json!({"error":"refused","message":"☃".repeat(1024)}).to_string(),
-            "☃".repeat(1024),
+    async fn a_start_refusal_keeps_only_a_well_formed_error_code() {
+        let long = "a".repeat(64);
+        for (body, expected) in [
+            (
+                r#"{"error":"auth_failed","message":"no test-bearer"}"#.to_owned(),
+                Some("auth_failed"),
+            ),
+            (format!(r#"{{"error":"{long}"}}"#), Some(long.as_str())),
+            (format!(r#"{{"error":"{long}a"}}"#), None),
+            (r#"{"error":""}"#.into(), None),
+            (r#"{"error":"test-bearer"}"#.into(), None),
+            (r#"{"error":"Refused"}"#.into(), None),
+            (r#"{"error":7,"message":"test-bearer"}"#.into(), None),
+            ("test-bearer".into(), None),
         ] {
-            let http = with_reply("403 Forbidden", body).await;
+            let http = with_reply("403 Forbidden", body.clone()).await;
             let result = http
                 .enroll(
                     "test-bearer",
@@ -429,11 +440,16 @@ mod tests {
                 )
                 .await
                 .map_err(|failure| failure.error);
-            let Err(EnrollmentError::StartRefusal { detail, .. }) = result else {
-                panic!("expected start refusal, got {result:?}");
+            let Err(error) = result else {
+                panic!("expected a refusal of {body}");
             };
-            assert!(detail.len() <= 256);
-            assert!(detail.contains('☃'));
+            assert!(
+                matches!(&error, EnrollmentError::StartRefusal { code, .. } if code.as_deref() == expected),
+                "{body}: {error:?}"
+            );
+            for text in [format!("{error}"), format!("{error:?}")] {
+                assert!(!text.contains("test-bearer"), "{text}");
+            }
         }
     }
 }

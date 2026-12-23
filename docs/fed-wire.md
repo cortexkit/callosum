@@ -666,6 +666,21 @@ the inbound mode `02` relay even when a lower-key T is relay-only. D still
 dials candidates from its own registry mirror and authenticates only the
 offered key.
 
+**A removal ends D's pairing.** A computer that is removed from the account
+forgets its paired devices. So when D takes in a removal (tombstone) of a
+computer from the account's signed list, it MUST, in the same transaction,
+delete the key it pins for that computer, the machine name bound to it, and
+any pending start, claim or half-pair receipt for it. A later entry with
+`reenrolled_after_tombstone` and a higher `supersession_generation` lifts the
+removal (`rdv-wire.md` §13a), but the pairing doesn't come back: such a
+computer isn't `already_paired`, and the person pairs again. A removal ends the
+pairing when D first takes it in, also if the newer entry arrived before it. A
+redelivery of a removal that D has stored changes nothing, so it can't end a
+newer pairing. D MUST keep its record of changes sent to that computer,
+because a change that is still open must never be reported as not run. When D
+itself was removed from the account, every computer has ended its half, so D
+MUST forget all its saved computers before it joins again.
+
 **Comparison and match.** D checks the window names C's static key (from the
 case-(a) `batch_open` reply or case-(b) pinned session) and D's own class.
 Both sides still perform the full §3.10 exchange. Neither D nor C displays

@@ -2,7 +2,7 @@
 //! of sent changes and its copy of the account's device list.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{btree_map::Entry, BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Mutex, MutexGuard},
 };
 
@@ -19,7 +19,7 @@ use cortexkit_fed_client::{
 use fed_core::{
     frame::{CallFrameKind, EffectRef},
     identity::PublicKey,
-    rdv::{AccountSigningKeyPin, RegistryChange, RegistryRow},
+    rdv::{AccountSigningKeyPin, DecimalString, LocalTombstoneRecord, RegistryChange, RegistryRow},
 };
 
 /// One device's storage for the life of the process. Nothing reaches a disk,
@@ -50,7 +50,11 @@ struct State {
     poisons: HashSet<(String, String)>,
     pins: HashSet<PublicKey>,
     pairing: HashMap<PublicKey, PairingRecord>,
-    tombstones: HashSet<PublicKey>,
+    /// Each computer's removals, by their revocation number, with the lineage
+    /// number that a new enrollment must exceed. `None` is a final removal.
+    tombstones: HashMap<PublicKey, BTreeMap<u64, Option<u64>>>,
+    /// The highest lineage number of a new enrollment after a removal.
+    reenrolled: HashMap<PublicKey, u64>,
     registry: HashMap<(String, PublicKey), RegistryRow>,
     /// Account bindings whose device list has arrived at least once.
     listed_accounts: HashSet<String>,
@@ -64,12 +68,59 @@ struct State {
 impl State {
     fn write_row(&mut self, account: &str, row: RegistryRow) -> Result<(), StoreError> {
         let peer = row_key(&row.x25519_pubkey_hex)?;
+        if let (true, Some(lineage)) =
+            (row.reenrolled_after_tombstone, &row.supersession_generation)
+        {
+            let lineage = number(lineage)?;
+            let highest = self.reenrolled.entry(peer).or_insert(lineage);
+            *highest = lineage.max(*highest);
+        }
         // A late or replayed row must not bring back a removed device.
-        if !self.tombstones.contains(&peer) {
+        if !self.is_removed(peer) {
             self.registry.insert((account.to_owned(), peer), row);
         }
         Ok(())
     }
+
+    fn is_removed(&self, peer: PublicKey) -> bool {
+        let reenrolled = self.reenrolled.get(&peer);
+        self.tombstones.get(&peer).is_some_and(|removals| {
+            removals
+                .values()
+                .any(|removal| removal.is_none() || reenrolled <= removal.as_ref())
+        })
+    }
+
+    /// Take a removal in. It ends the saved pairing for good, but not the
+    /// record of changes: one that is still open may have run.
+    fn remove(&mut self, record: &LocalTombstoneRecord) -> Result<(), StoreError> {
+        let peer = row_key(&record.x25519_pubkey_hex)?;
+        let lineage = record
+            .supersession_generation
+            .as_ref()
+            .map(number)
+            .transpose()?;
+        let removals = self.tombstones.entry(peer).or_default();
+        // The service sends a removal again until it is acknowledged. The
+        // person may have paired again since the first time.
+        let Entry::Vacant(new) = removals.entry(number(&record.generation)?) else {
+            return Ok(());
+        };
+        new.insert(lineage);
+        self.pins.remove(&peer);
+        self.pairing.remove(&peer);
+        // The row of a newer enrollment can arrive before the removal.
+        if self.is_removed(peer) {
+            self.registry.retain(|(_, listed), _| *listed != peer);
+        }
+        Ok(())
+    }
+}
+
+fn number(value: &DecimalString) -> Result<u64, StoreError> {
+    value
+        .parse_u64()
+        .map_err(|error| StoreError::Backend(Box::new(error)))
 }
 
 fn row_key(hex: &str) -> Result<PublicKey, StoreError> {
@@ -142,13 +193,7 @@ impl MemoryStore {
                 state.registry.remove(&(account.to_owned(), peer));
             }
             RegistryUpdateView::Delta { row, .. } => state.write_row(account, row)?,
-            RegistryUpdateView::Tombstone(record) => {
-                let peer = row_key(&record.x25519_pubkey_hex)?;
-                state.tombstones.insert(peer);
-                state.pins.remove(&peer);
-                state.pairing.remove(&peer);
-                state.registry.retain(|(_, listed), _| *listed != peer);
-            }
+            RegistryUpdateView::Tombstone(record) => state.remove(&record)?,
         }
         Ok(())
     }
@@ -156,7 +201,7 @@ impl MemoryStore {
     /// Look a computer up in the account's device list.
     pub(crate) fn listing(&self, account: &str, peer: PublicKey) -> Listing {
         let state = self.state();
-        if state.tombstones.contains(&peer) {
+        if state.is_removed(peer) {
             return Listing::Absent;
         }
         match state.registry.get(&(account.to_owned(), peer)) {
@@ -353,12 +398,12 @@ impl ClientStore for MemoryStore {
     }
 
     fn is_tombstoned(&self, peer: PublicKey) -> Result<bool, StoreError> {
-        Ok(self.state().tombstones.contains(&peer))
+        Ok(self.state().is_removed(peer))
     }
 
     fn pin_peer(&self, peer: PublicKey) -> Result<(), StoreError> {
         let mut state = self.state();
-        if state.tombstones.contains(&peer) {
+        if state.is_removed(peer) {
             return Err(refused("the account removed this device"));
         }
         state.pins.insert(peer);
@@ -369,7 +414,7 @@ impl ClientStore for MemoryStore {
 impl RemotePairingStore for MemoryStore {
     fn begin_pairing(&self, start: PairingStart) -> Result<(), StoreError> {
         let mut state = self.state();
-        if state.tombstones.contains(&start.target) {
+        if state.is_removed(start.target) {
             return Err(refused("the account removed this computer"));
         }
         state
@@ -380,7 +425,7 @@ impl RemotePairingStore for MemoryStore {
 
     fn begin_batch_pairing(&self, start: PairingStart) -> Result<bool, StoreError> {
         let mut state = self.state();
-        if state.tombstones.contains(&start.target) {
+        if state.is_removed(start.target) {
             return Err(refused("the account removed this computer"));
         }
         if state.pins.contains(&start.target)
@@ -412,7 +457,7 @@ impl RemotePairingStore for MemoryStore {
             return Ok(false);
         }
         if let Some(next) = next {
-            if next.start().target != target || state.tombstones.contains(&target) {
+            if next.start().target != target || state.is_removed(target) {
                 return Err(refused("this pairing record can't be replaced"));
             }
             state.pairing.insert(target, next);
@@ -426,7 +471,7 @@ impl RemotePairingStore for MemoryStore {
         let mut state = self.state();
         if state.pairing.get(&expected.start.target) != Some(&PairingRecord::Matched(*expected))
             || !expected.is_unexpired()
-            || state.tombstones.contains(&expected.start.target)
+            || state.is_removed(expected.start.target)
         {
             return Ok(false);
         }

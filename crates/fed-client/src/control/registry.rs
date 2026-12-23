@@ -20,7 +20,7 @@ use crate::{ClientStore, StoreError};
 pub struct RegistryUpdate(RegistryUpdateView);
 
 impl RegistryUpdate {
-    pub(super) fn verified(view: RegistryUpdateView) -> Self {
+    pub(crate) fn verified(view: RegistryUpdateView) -> Self {
         Self(view)
     }
 
@@ -59,9 +59,41 @@ pub enum RegistryUpdateView {
 /// engine never treats a registry row as a pairing pin.
 pub trait RegistryStore: ClientStore {
     /// Apply an authenticated change durably before returning success. A
-    /// snapshot must be atomic; a replay or lost write acknowledgment must
-    /// not revive a tombstoned device. A permanent tombstone conflict can be
+    /// snapshot must be atomic. A permanent tombstone conflict can be
     /// acknowledged only if an equally strong durable refusal remains.
+    ///
+    /// # When the account removes a computer
+    ///
+    /// A [`RegistryUpdateView::Tombstone`] says that the account removed a
+    /// computer. From then on [`ClientStore::is_tombstoned`] is true for its
+    /// key, and a late or replayed row must not change that.
+    ///
+    /// Such a removal also **ends the saved pairing for good**. In the same
+    /// transaction, delete the computer's saved key, its machine name and an
+    /// unfinished pairing with it. The computer forgets its paired devices when
+    /// it is removed, so a key that stays saved leads to a computer that
+    /// doesn't know this device, and pairing with several computers leaves it
+    /// out as already paired.
+    ///
+    /// Keep the send log and the poisons of that computer. A change that is
+    /// still open may have run, and must never turn into "didn't run".
+    ///
+    /// A removed computer can join the account again with the same key. A row
+    /// with `reenrolled_after_tombstone` lifts the removal if its
+    /// `supersession_generation` is higher than the one of every tombstone
+    /// stored for the key; a tombstone without that number is final. Lifting it
+    /// makes the computer available for pairing again and restores nothing: the
+    /// person pairs again.
+    ///
+    /// Two orders of arrival need care:
+    ///
+    /// - The service sends a tombstone again until it is acknowledged. One that
+    ///   is already stored (same key and `generation`) changes nothing, because
+    ///   the person may have paired again in the meantime.
+    /// - A device that was offline can get the new row first and the older
+    ///   tombstone after it. The tombstone still ends the pairing, but the
+    ///   computer isn't removed any more. A pairing made between the two is
+    ///   ended as well; the person then pairs once more.
     fn apply_registry(
         &self,
         account_binding: &str,

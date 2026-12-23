@@ -287,8 +287,10 @@ pub enum EnrollmentError {
         stage: &'static str,
         /// HTTP status.
         status: u16,
-        /// Service refusal details.
-        detail: String,
+        /// The service's error code, if the reply has one that is 1 to 64
+        /// characters of `a-z`, `0-9` and `_`. Nothing else of the reply is
+        /// kept, because the service's text could repeat a token sent to it.
+        code: Option<String>,
     },
     /// This attempt cannot be continued, and its pending request was removed.
     Terminal {
@@ -323,8 +325,11 @@ impl std::fmt::Display for EnrollmentError {
             Self::StartRefusal {
                 stage,
                 status,
-                detail,
-            } => write!(f, "enroll {stage} failed (HTTP {status}): {detail}"),
+                code,
+            } => {
+                let code = code.as_deref().unwrap_or("no error code");
+                write!(f, "enroll {stage} failed (HTTP {status}): {code}")
+            }
             Self::Terminal { message, .. } => f.write_str(message),
             Self::Invalid(reason) => f.write_str(reason),
             Self::ActiveCredentialMismatch => f.write_str(

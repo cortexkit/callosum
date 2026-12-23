@@ -52,6 +52,8 @@ mod remote_pairing_device;
 mod scripted_cloud;
 #[path = "session_proof.rs"]
 mod session_proof;
+#[path = "verdicts.rs"]
+mod verdicts;
 
 const PEER: &str = "peer";
 const ORIGIN_INCARNATION: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";
@@ -74,9 +76,26 @@ struct State {
     machine_ids: BTreeMap<PublicKey, MachineId>,
     registry: BTreeMap<(String, PublicKey), fed_core::rdv::RegistryRow>,
     registry_commits: usize,
-    tombstones: HashSet<PublicKey>,
+    /// The lineage number of each removal, by key and revocation number.
+    /// `None` is a final removal.
+    tombstones: BTreeMap<(PublicKey, u64), Option<u64>>,
+    /// The highest lineage number of a new enrollment after a removal.
+    reenrolled: HashMap<PublicKey, u64>,
     tombstone_lookup_failed: bool,
     pairing: HashMap<PublicKey, cortexkit_fed_client::remote_pairing::PairingRecord>,
+}
+
+impl State {
+    fn is_removed(&self, peer: PublicKey) -> bool {
+        let reenrolled = self.reenrolled.get(&peer);
+        self.tombstones.iter().any(|((removed, _), lineage)| {
+            *removed == peer && (lineage.is_none() || reenrolled <= lineage.as_ref())
+        })
+    }
+
+    fn remove_for_good(&mut self, peer: PublicKey) {
+        self.tombstones.insert((peer, 0), None);
+    }
 }
 
 struct CommitPause {
@@ -334,7 +353,7 @@ impl<const MACHINE_IDS: bool> ClientStore for MemoryStore<MACHINE_IDS> {
             .machine_ids
             .get(&peer)
             .copied()
-            .filter(|_| state.pins.contains(&peer) && !state.tombstones.contains(&peer)))
+            .filter(|_| state.pins.contains(&peer) && !state.is_removed(peer)))
     }
 
     fn is_tombstoned(&self, peer: PublicKey) -> Result<bool, StoreError> {
@@ -342,7 +361,7 @@ impl<const MACHINE_IDS: bool> ClientStore for MemoryStore<MACHINE_IDS> {
         if state.tombstone_lookup_failed {
             return Err(StoreError::Unsupported);
         }
-        Ok(state.tombstones.contains(&peer))
+        Ok(state.is_removed(peer))
     }
 
     fn pin_peer(&self, peer: PublicKey) -> Result<(), StoreError> {
@@ -2672,7 +2691,7 @@ async fn leaf_catalog_history_clears_a_tombstone_observed_during_admission() {
     let key = session.leaf_peer.unwrap();
     let peer = key.fingerprint();
     assert_eq!(client.catalog_history_incarnations(&peer), 1);
-    client.store.state.lock().unwrap().tombstones.insert(key);
+    client.store.state.lock().unwrap().remove_for_good(key);
     assert!(!client.leaf_peer_admitted(key).await);
     assert_eq!(client.catalog_history_incarnations(&peer), 0);
 }

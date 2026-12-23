@@ -89,3 +89,49 @@ fn a_tombstone_removes_the_computer_for_good() {
     assert!(!store.is_pinned(peer).unwrap());
     assert!(store.pin_peer(peer).is_err());
 }
+
+#[test]
+fn a_new_enrollment_lifts_a_removal_but_not_the_ended_pairing() {
+    let store = MemoryStore::new();
+    let peer = key();
+    let rejoined = |lineage: u64| {
+        let mut row = row(peer, &["192.0.2.1:9444"], false);
+        row.reenrolled_after_tombstone = true;
+        row.supersession_generation = Some(lineage.into());
+        delta(RegistryChange::Added, row)
+    };
+    let removed = |generation: u64, lineage: u64| {
+        let RegistryUpdateView::Tombstone(mut record) = tombstone(peer) else {
+            unreachable!()
+        };
+        record.generation = generation.into();
+        record.supersession_generation = Some(lineage.into());
+        RegistryUpdateView::Tombstone(record)
+    };
+    let apply = |update| store.apply_registry_view(ACCOUNT, update).unwrap();
+    let state = || {
+        (
+            store.is_tombstoned(peer).unwrap(),
+            store.is_pinned(peer).unwrap(),
+        )
+    };
+
+    store.pin_peer(peer).unwrap();
+    apply(removed(1, 2));
+    apply(rejoined(2));
+    assert_eq!(state(), (true, false), "a row of the removed enrollment");
+    apply(rejoined(3));
+    assert_eq!(state(), (false, false));
+    assert!(address(&store, peer).is_some());
+
+    // The person paired again, and the old removal is delivered once more.
+    store.pin_peer(peer).unwrap();
+    apply(removed(1, 2));
+    assert_eq!(state(), (false, true));
+
+    // The next removal arrives after the row of the enrollment that followed it.
+    apply(rejoined(5));
+    apply(removed(2, 4));
+    assert_eq!(state(), (false, false));
+    assert!(address(&store, peer).is_some());
+}

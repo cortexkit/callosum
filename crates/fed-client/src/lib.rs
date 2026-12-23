@@ -60,7 +60,7 @@ pub use terminal::{
     ledgered_terminal_disposition, nonsettling_terminal, settles_on_live_session,
     LedgeredTerminalDisposition, MutationVerdict, Terminal,
 };
-pub use watch::{Watch, WatchError, WatchSession};
+pub use watch::{Watch, WatchEnd, WatchError, WatchSession};
 
 #[cfg(test)]
 extern crate self as cortexkit_fed_client;

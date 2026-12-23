@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     fmt,
-    future::Future,
+    future::{poll_fn, Future},
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
@@ -77,6 +77,15 @@ impl fmt::Display for WatchError {
 }
 
 impl std::error::Error for WatchError {}
+
+/// How a watch ended without an error, from [`Watch::end`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchEnd {
+    /// The module on the computer was done and sent its last notice.
+    Completed,
+    /// The app asked for the end with [`Watch::unsubscribe`].
+    Unsubscribed,
+}
 
 /// Origin subscription state and reader hooks for one negotiated transport.
 /// An owner providing its own reader and writer must report session closure.
@@ -210,6 +219,9 @@ impl WatchSession {
             finished: false,
             cancelled: false,
             sent: false,
+            opening: Opening::Waiting,
+            early: None,
+            end: None,
         };
         let frame = subscription_frame("subscribe", id, Some((module, op)), body);
         tokio::select! {
@@ -279,7 +291,8 @@ impl WatchSession {
 }
 
 /// A stream of exact notice bodies from a single session. A normal peer end
-/// finishes the stream; an abnormal end or session loss yields one error item.
+/// finishes the stream, and [`Watch::end`] then says which end it was; an
+/// abnormal end or session loss yields one error item.
 /// Dropping an unfinished watch requests unsubscribe without waiting for the peer.
 /// That request is sent in the background, so a watch opened right after the drop
 /// can reach the peer first, while the old one still counts against its limit. To
@@ -294,9 +307,64 @@ pub struct Watch {
     finished: bool,
     cancelled: bool,
     sent: bool,
+    opening: Opening,
+    /// A notice that [`Watch::opened`] took from the queue, for the stream.
+    early: Option<Vec<u8>>,
+    end: Option<WatchEnd>,
+}
+
+/// What the peer answered to the subscribe, as far as it has been read. An
+/// error is kept so that each call of [`Watch::opened`] gives the same answer.
+enum Opening {
+    Waiting,
+    Open,
+    Refused(String),
+    SessionClosed,
+}
+
+enum Event {
+    Open,
+    Notice(Vec<u8>),
+    Finished(Result<WatchEnd, WatchError>),
 }
 
 impl Watch {
+    /// Wait until the computer has opened the watch.
+    ///
+    /// Use it to tell a watch that is open but has nothing to report from one
+    /// that the computer hasn't answered yet. It isn't required: the stream
+    /// gives every notice whether or not this is called, and this takes none
+    /// away. The future can be dropped and called again at any time.
+    ///
+    /// If the computer refuses the watch, or the session closes first, this
+    /// returns the error that the stream would have given; the stream is then
+    /// finished. It can be called again and gives the same answer, also after
+    /// the watch has ended.
+    pub async fn opened(&mut self) -> Result<(), WatchError> {
+        match &self.opening {
+            Opening::Waiting => {}
+            Opening::Open => return Ok(()),
+            Opening::Refused(code) => return Err(WatchError::Refused { code: code.clone() }),
+            Opening::SessionClosed => return Err(WatchError::SessionClosed),
+        }
+        match poll_fn(|cx| self.poll_event(cx)).await {
+            Event::Open => {}
+            Event::Notice(body) => self.early = Some(body),
+            Event::Finished(result) => {
+                result?;
+            }
+        }
+        Ok(())
+    }
+
+    /// How the watch ended, once the stream has returned `None`.
+    ///
+    /// It is `None` while the watch runs, and also after an error: the error
+    /// itself then says why the watch ended.
+    pub fn end(&self) -> Option<WatchEnd> {
+        self.end
+    }
+
     /// Request unsubscribe once, without releasing the slot. Keep polling for
     /// the peer's terminal; notices already in flight can still arrive.
     pub async fn unsubscribe(&mut self) {
@@ -337,56 +405,79 @@ impl Watch {
     }
 }
 
+impl Watch {
+    /// The next thing the peer said about this watch. Not to be polled again
+    /// after [`Event::Finished`].
+    fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<Event> {
+        // Deliver already-queued notices and the peer's terminal before
+        // reporting transport loss. Only an empty, still-open queue needs
+        // the independent wakeup.
+        let frame = match self.frames.poll_recv(cx) {
+            Poll::Ready(frame) => frame,
+            Poll::Pending => {
+                std::task::ready!(self.closed.as_mut().poll(cx));
+                None
+            }
+        };
+        let was_waiting = matches!(self.opening, Opening::Waiting);
+        if was_waiting {
+            self.opening = Opening::Open;
+        }
+        let result = match frame {
+            Some(FedFrame {
+                header: FedHeader::Open { .. },
+                ..
+            }) => return Poll::Ready(Event::Open),
+            Some(FedFrame {
+                header: FedHeader::Notice { .. },
+                body,
+            }) => return Poll::Ready(Event::Notice(body)),
+            Some(FedFrame {
+                header: FedHeader::SubscriptionRefused { code, .. },
+                ..
+            }) => {
+                self.opening = Opening::Refused(code.clone());
+                Err(WatchError::Refused { code })
+            }
+            Some(FedFrame {
+                header: FedHeader::End { reason, .. },
+                body,
+            }) => match reason.as_str() {
+                "completed" => Ok(WatchEnd::Completed),
+                "unsubscribed" => Ok(WatchEnd::Unsubscribed),
+                _ => Err(WatchError::Ended { reason, body }),
+            },
+            None => {
+                if was_waiting {
+                    self.opening = Opening::SessionClosed;
+                }
+                Err(WatchError::SessionClosed)
+            }
+            Some(_) => unreachable!("the watch reader routes only subscription replies"),
+        };
+        self.finished = true;
+        self.end = result.as_ref().ok().copied();
+        Poll::Ready(Event::Finished(result))
+    }
+}
+
 impl Stream for Watch {
     type Item = Result<Vec<u8>, WatchError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(body) = self.early.take() {
+            return Poll::Ready(Some(Ok(body)));
+        }
         if self.finished {
             return Poll::Ready(None);
         }
-        let end = loop {
-            // Deliver already-queued notices and the peer's terminal before
-            // reporting transport loss. Only an empty, still-open queue needs
-            // the independent wakeup.
-            let frame = match self.frames.poll_recv(cx) {
-                Poll::Ready(frame) => frame,
-                Poll::Pending => {
-                    std::task::ready!(self.closed.as_mut().poll(cx));
-                    break Some(Err(WatchError::SessionClosed));
-                }
-            };
-            match frame {
-                Some(FedFrame {
-                    header: FedHeader::Open { .. },
-                    ..
-                }) => {}
-                Some(FedFrame {
-                    header: FedHeader::Notice { .. },
-                    body,
-                }) => {
-                    return Poll::Ready(Some(Ok(body)));
-                }
-                Some(FedFrame {
-                    header: FedHeader::SubscriptionRefused { code, .. },
-                    ..
-                }) => {
-                    break Some(Err(WatchError::Refused { code }));
-                }
-                Some(FedFrame {
-                    header: FedHeader::End { reason, .. },
-                    body,
-                }) => {
-                    break match reason.as_str() {
-                        "completed" | "unsubscribed" => None,
-                        _ => Some(Err(WatchError::Ended { reason, body })),
-                    };
-                }
-                None => break Some(Err(WatchError::SessionClosed)),
-                Some(_) => unreachable!("the watch reader routes only subscription replies"),
+        loop {
+            match std::task::ready!(self.poll_event(cx)) {
+                Event::Open => {}
+                Event::Notice(body) => return Poll::Ready(Some(Ok(body))),
+                Event::Finished(result) => return Poll::Ready(result.err().map(Err)),
             }
-        };
-        self.finished = true;
-        Poll::Ready(end)
+        }
     }
 }
 
@@ -430,12 +521,13 @@ mod tests {
         },
         transport::{initiate, respond},
     };
-    use futures_util::StreamExt;
+    use futures_util::{FutureExt, StreamExt};
     use std::{panic::AssertUnwindSafe, time::Duration};
 
-    #[tokio::test]
-    async fn close_wakes_watch_even_after_state_lock_panics() {
-        let guard = Duration::from_secs(30);
+    const GUARD: Duration = Duration::from_secs(30);
+
+    async fn watch_session() -> (Arc<WatchSession>, impl Sized) {
+        let guard = GUARD;
         let (mut local, mut remote) = tokio::io::duplex(1 << 16);
         let ours = Arc::new(DeviceKeypair::generate().unwrap());
         let theirs = Arc::new(DeviceKeypair::generate().unwrap());
@@ -473,13 +565,138 @@ mod tests {
         .unwrap();
         let negotiated = negotiated.unwrap();
         peer_hello.unwrap();
-        let (_driver, handle, _events) =
+        let (driver, handle, events) =
             SessionDriver::new(local, local_noise, negotiated.clone(), local_params);
         let session = WatchSession::new(handle, &negotiated);
-        let mut watch = session
+        (session, (driver, events, remote))
+    }
+
+    async fn open_watch(session: &Arc<WatchSession>) -> Watch {
+        session
             .open("module", "watch", b"{}".to_vec())
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    fn frame(header: FedHeader, body: &[u8]) -> FedFrame {
+        FedFrame {
+            header,
+            body: body.to_vec(),
+        }
+    }
+
+    #[tokio::test]
+    async fn opened_waits_for_the_open_and_keeps_the_notice_that_came_with_it() {
+        let (session, _transport) = watch_session().await;
+        let mut watch = open_watch(&session).await;
+        assert!(
+            watch.opened().now_or_never().is_none(),
+            "opened before the computer answered"
+        );
+        assert!(session.deliver(frame(FedHeader::Open { id: 1 }, b"")));
+        assert!(session.deliver(frame(FedHeader::Notice { id: 1 }, b"first")));
+        for _ in 0..2 {
+            watch.opened().now_or_never().unwrap().unwrap();
+        }
+        assert_eq!(
+            watch.next().now_or_never().unwrap().unwrap().unwrap(),
+            b"first"
+        );
+    }
+
+    #[tokio::test]
+    async fn opened_keeps_a_notice_that_came_before_the_open() {
+        let (session, _transport) = watch_session().await;
+        let mut watch = open_watch(&session).await;
+        // `deliver` refuses this order, so the queue is filled directly.
+        let sender = session.state.lock().unwrap().entries[&1].sender.clone();
+        for header in [FedHeader::Notice { id: 1 }, FedHeader::Open { id: 1 }] {
+            sender.try_send(frame(header, b"early")).unwrap();
+        }
+        watch.opened().now_or_never().unwrap().unwrap();
+        assert_eq!(
+            watch.next().now_or_never().unwrap().unwrap().unwrap(),
+            b"early"
+        );
+        assert!(watch.next().now_or_never().is_none());
+    }
+
+    #[tokio::test]
+    async fn opened_gives_the_refusal_that_the_stream_gives() {
+        let (session, _transport) = watch_session().await;
+        for use_opened in [false, true] {
+            let mut watch = open_watch(&session).await;
+            assert!(session.deliver(frame(
+                FedHeader::SubscriptionRefused {
+                    id: watch.id,
+                    code: "fed_not_exposed".into(),
+                },
+                b"",
+            )));
+            for _ in 0..2 {
+                let error = if use_opened {
+                    watch.opened().now_or_never().unwrap().unwrap_err()
+                } else if let Some(Err(error)) = watch.next().now_or_never().unwrap() {
+                    error
+                } else {
+                    break;
+                };
+                assert!(matches!(error, WatchError::Refused { code } if code == "fed_not_exposed"));
+            }
+            assert!(watch.next().now_or_never().unwrap().is_none());
+            assert_eq!(watch.end(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn opened_reports_a_session_that_closed_first() {
+        let (session, _transport) = watch_session().await;
+        let mut watch = open_watch(&session).await;
+        session.close();
+        for _ in 0..2 {
+            assert!(matches!(
+                watch.opened().now_or_never().unwrap(),
+                Err(WatchError::SessionClosed)
+            ));
+        }
+        assert!(watch.next().now_or_never().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_finished_watch_says_which_end_it_was() {
+        let (session, _transport) = watch_session().await;
+        for (reason, end) in [
+            ("completed", Some(WatchEnd::Completed)),
+            ("unsubscribed", Some(WatchEnd::Unsubscribed)),
+            ("lagged", None),
+        ] {
+            let mut watch = open_watch(&session).await;
+            let id = watch.id;
+            assert!(session.deliver(frame(FedHeader::Open { id }, b"")));
+            assert!(session.deliver(frame(FedHeader::Notice { id }, b"last")));
+            assert!(session.deliver(frame(
+                FedHeader::End {
+                    id,
+                    reason: reason.into(),
+                },
+                b"",
+            )));
+            assert!(watch.next().now_or_never().unwrap().unwrap().is_ok());
+            assert_eq!(watch.end(), None, "ended before its last notice was read");
+            match watch.next().now_or_never().unwrap() {
+                None => assert!(end.is_some()),
+                Some(Err(WatchError::Ended { reason, .. })) => assert_eq!(reason, "lagged"),
+                item => panic!("unexpected item {item:?}"),
+            }
+            assert_eq!(watch.end(), end);
+        }
+    }
+
+    #[tokio::test]
+    async fn close_wakes_watch_even_after_state_lock_panics() {
+        let guard = GUARD;
+        let (session, _transport) = watch_session().await;
+        let mut watch = open_watch(&session).await;
         assert!(std::panic::catch_unwind(AssertUnwindSafe(|| {
             let _state = session.state.lock().unwrap();
             panic!("poison watch state");

@@ -68,7 +68,7 @@ async fn leaf_dial_refuses_unpinned_tombstoned_and_unreadable_before_connect() {
     ));
 
     store.pin_peer(peer.public()).unwrap();
-    store.state.lock().unwrap().tombstones.insert(peer.public());
+    store.state.lock().unwrap().remove_for_good(peer.public());
     assert!(matches!(
         client.dial_leaf(&config).await,
         Err(LeafSessionError::NotAdmitted)

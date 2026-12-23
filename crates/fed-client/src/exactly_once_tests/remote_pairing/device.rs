@@ -57,7 +57,7 @@ impl<const MACHINE_IDS: bool> MemoryStore<MACHINE_IDS> {
         let mut state = self.state.lock().unwrap();
         let target = expected.start().target;
         if state.pairing.get(&target) != Some(expected)
-            || (next.is_some() && state.tombstones.contains(&target))
+            || (next.is_some() && state.is_removed(target))
         {
             return Ok(false);
         }
@@ -96,7 +96,7 @@ impl<const MACHINE_IDS: bool> MemoryStore<MACHINE_IDS> {
         let mut state = self.state.lock().unwrap();
         if state.pairing.get(&receipt.start.target) != Some(&PairingRecord::Matched(*receipt))
             || !receipt.is_unexpired()
-            || state.tombstones.contains(&receipt.start.target)
+            || state.is_removed(receipt.start.target)
         {
             return Ok(false);
         }
@@ -126,7 +126,7 @@ macro_rules! pairing_store_methods {
 
         fn begin_batch_pairing(&self, start: PairingStart) -> Result<bool, StoreError> {
             let mut state = self.state.lock().unwrap();
-            if state.tombstones.contains(&start.target) || state.tombstone_lookup_failed {
+            if state.is_removed(start.target) || state.tombstone_lookup_failed {
                 return Err(StoreError::Backend("target is not admitted".into()));
             }
             if state.pins.contains(&start.target)
@@ -1104,7 +1104,7 @@ async fn d_role_status_admission_refuses_tombstone_lookup_failure_expiry_and_no_
             let mut store = fixture.store.state.lock().unwrap();
             match case {
                 "tombstone" => {
-                    store.tombstones.insert(fixture.peer.public());
+                    store.remove_for_good(fixture.peer.public());
                 }
                 "read_error" => store.tombstone_lookup_failed = true,
                 "expired" => {
@@ -1286,8 +1286,7 @@ async fn d_role_does_not_commit_before_binding_or_accept_early_or_wrong_key_gran
                         .state
                         .lock()
                         .unwrap()
-                        .tombstones
-                        .insert(fixture.peer.public());
+                        .remove_for_good(fixture.peer.public());
                     (valid_grant, PairingFailure::NotAdmitted)
                 }
                 _ => unreachable!(),
