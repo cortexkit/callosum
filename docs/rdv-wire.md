@@ -923,6 +923,22 @@ twice.
   After the expiry its repeat answers `challenge_expired` although the removal
   may count, so a client MUST NOT take that answer as "not removed".
 
+**A phone's removal of itself.** The requests are the ones in the table above,
+without a bearer, so an expired token doesn't matter. Which key signs depends
+only on whether this phone has registered an approval key:
+
+- **It has:** it puts its `phone_key_id` where a computer puts `-`, and signs with
+  the approval key under the tag `ck-phone-device-removal-authorize-v1`. Its
+  device key isn't accepted then. A phone that lost its approval key needs a
+  fresh sign-in or another device.
+- **It has none:** it does what a computer does, with `-` and its device key under
+  the tag `ck-device-removal-authorize-v1`.
+
+A challenge asked for with the wrong one of the two answers `removal_not_found`,
+as for a device that is no longer in the account. If the phone registers its
+approval key between the two requests, the second one answers `approver_changed`;
+the phone then asks for a new challenge.
+
 **Phones.** A phone answers with a P-256 key in its secure hardware, not with
 its Ed25519 device key. It registers that key once for each enrollment:
 
