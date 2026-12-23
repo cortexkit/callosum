@@ -790,6 +790,103 @@ fn consent_key_registered_again_after_a_clock_correction_counts_for_shared_permi
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// An app's key counts because a computer vouched for it. That computer staying
+/// trusted must not keep the key alive after the app itself has left.
+#[test]
+fn consent_key_of_an_app_that_left_approves_no_shared_permission() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    use cortexkit_fleet_records::{self as records, Context, DeviceKey, KeyBook, Kind};
+    struct Book(std::collections::BTreeMap<String, DeviceKey>);
+    impl KeyBook for Book {
+        fn device(&self, id: &str) -> Option<DeviceKey> {
+            self.0.get(id).cloned()
+        }
+        fn computer(&self, _: &str) -> Vec<[u8; 32]> {
+            vec![]
+        }
+    }
+    let vectors: serde_json::Value = serde_json::from_str(records::vectors::VECTORS_JSON).unwrap();
+    let id = "d12fb2a6953f71ca1db2bb3853709e1afa1835b83c0dd113b64eeadeddeb4913";
+    let key = URL_SAFE_NO_PAD
+        .decode(vectors["keys"]["devices"][id].as_str().unwrap())
+        .unwrap();
+    let key = crate::approval_public_key::ApprovalKey::parse(&key).unwrap();
+    let grant = vectors["wire"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "grant_p256")
+        .unwrap();
+    let mut still_counts = Vec::new();
+    for left in ["unpaired here", "removed from the account"] {
+        let dir = temp_dir("consent-key-app-left");
+        drop(FedStore::open(&descriptor(&dir)).unwrap());
+        let path = dir.join("store.db");
+        let [app, voucher] = std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+        for (peer, class) in [(app, "app"), (voucher, "computer")] {
+            rdv_cli_begin_pairing_ceremony_for_machine(&path, peer, now_unix_ms() + 30_000, None)
+                .unwrap();
+            assert_eq!(
+                rdv_cli_confirm_pairing_ceremony_for_device(&path, peer, None, class).unwrap(),
+                RdvPairingConfirmationOutcome::Granted
+            );
+        }
+        let store = FedStore::open(&descriptor(&dir)).unwrap();
+        let (generation, expected) = store.remote_pair_permission(voucher).unwrap().unwrap();
+        let allowed = RemotePairPermission {
+            phone: false,
+            app: true,
+        };
+        assert!(store
+            .remote_pair_permission_set(voucher, generation, expected, allowed)
+            .unwrap());
+        store
+            .approval_key_vouch(
+                voucher,
+                current_counter(&store, voucher),
+                [1; 16],
+                *app.as_bytes(),
+                Some(&key),
+                || true,
+            )
+            .unwrap()
+            .unwrap();
+        let counts = || {
+            let book = Book(store.fleet_device_keys().unwrap());
+            records::verify(
+                grant["container"].as_str().unwrap().as_bytes(),
+                &Context {
+                    expected_kinds: &[Kind::Grant],
+                    fleet_id: vectors["fleet_id"].as_str().unwrap(),
+                    machine_id: vectors["machine_id"].as_str().unwrap(),
+                    now_ms: 1_000_000,
+                    keys: &book,
+                    first_apply: false,
+                },
+            )
+            .is_ok()
+        };
+        assert!(counts(), "the key counts while the app is paired");
+        if left == "unpaired here" {
+            store.roster_delete(app).unwrap();
+        } else {
+            store
+                .rdv_append_tombstone(&supersession_tombstone(app, 1, None, "left"))
+                .unwrap();
+            assert!(store.rdv_is_tombstoned(app).unwrap());
+        }
+        if counts() {
+            still_counts.push(left);
+        }
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    assert!(
+        still_counts.is_empty(),
+        "the key still approves permissions after the app was {still_counts:?}"
+    );
+}
+
 #[test]
 fn consent_key_fleet_book_does_not_retain_a_never_counted_vouch() {
     let dir = temp_dir("fleet-never-counted");
