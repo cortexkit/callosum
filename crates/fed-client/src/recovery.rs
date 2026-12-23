@@ -22,11 +22,13 @@ use futures_util::{stream::FuturesUnordered, StreamExt};
 
 use fed_core::{
     frame::{CallFrameKind, EffectRef, EffectStatusKind, FedFrame, FedHeader},
-    session::{effect_status_header, NegotiatedSession, OutboundFrame, SessionHandle},
+    session::{
+        effect_status_header, AnswerDeadline, NegotiatedSession, OutboundFrame, SessionHandle,
+    },
 };
 use tokio::{
     sync::{oneshot, Mutex, OwnedMutexGuard},
-    time::{sleep, timeout, Interval, MissedTickBehavior},
+    time::{sleep, timeout, Instant, Interval, MissedTickBehavior},
 };
 
 use crate::{
@@ -38,6 +40,8 @@ use crate::{
 pub const EFFECT_STATUS_CONCURRENT_LIMIT: usize = 16;
 /// Ledger status queries per second on a recovery session.
 pub const EFFECT_STATUS_RATE_PER_SECOND: f64 = 32.0;
+/// The time to queue a status query, and then again the time to wait for its
+/// answer. The second leaves out the time in which long frames arrive.
 const EFFECT_STATUS_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 const EFFECT_STATUS_BUSY_RETRIES: usize = 3;
 const EFFECT_STATUS_BUSY_BACKOFF: Duration = Duration::from_millis(100);
@@ -1093,10 +1097,16 @@ async fn query_effect_status(
         return Err(StatusQueryError::WriteFailed);
     }
 
-    match timeout(EFFECT_STATUS_RESPONSE_TIMEOUT, reply_rx).await {
-        Ok(Ok(answer)) => Ok(answer),
-        Ok(Err(_)) => Err(StatusQueryError::SessionClosed),
-        Err(_) => {
+    // The answer can be behind a long frame, such as the computer's list of
+    // operations, which arrives while the session starts.
+    let mut answer_by = AnswerDeadline::new(
+        Instant::now() + EFFECT_STATUS_RESPONSE_TIMEOUT,
+        handle.receive_clock(),
+    );
+    match answer_by.limit(reply_rx).await {
+        Some(Ok(answer)) => Ok(answer),
+        Some(Err(_)) => Err(StatusQueryError::SessionClosed),
+        None => {
             pending.lock().await.remove(effect);
             Err(StatusQueryError::NoResponse)
         }

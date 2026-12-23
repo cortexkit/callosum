@@ -16,7 +16,8 @@ use fed_core::{
     frame::{CallFrameKind, EffectRef},
     identity::PublicKey,
     session::{
-        CatalogCreditPool, NegotiatedSession, SessionDriver, SessionHandle, SessionSendError,
+        CatalogCreditPool, NegotiatedSession, ReceiveClock, SessionDriver, SessionHandle,
+        SessionSendError,
     },
     time::{SleepClock, SystemSleepClock},
 };
@@ -24,7 +25,7 @@ use fed_core::{
 use fed_core::{frame::ConfirmedRange, session::OutboundFrame};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::{Mutex as AsyncMutex, OwnedMutexGuard},
+    sync::{watch, Mutex as AsyncMutex, OwnedMutexGuard},
     task::{JoinError, JoinHandle},
     time::timeout,
 };
@@ -276,6 +277,9 @@ struct PeerLane {
     mutex: Arc<AsyncMutex<()>>,
     generation: AtomicU64,
     replies: Arc<RecoveryReplies>,
+    /// The clock of the newest session that asks for the outcomes of earlier
+    /// changes. A change that waits for its outcome follows it.
+    receiving: watch::Sender<Option<ReceiveClock>>,
 }
 
 /// An authenticated origin session that completed its installation barrier.
@@ -308,6 +312,12 @@ impl OriginSession {
 
     pub(crate) fn installation_generation(&self) -> u64 {
         self.generation
+    }
+
+    /// The clock of the session on which this peer's recovery runs, now and
+    /// after each reconnect.
+    pub(crate) fn recovery_clock(&self) -> watch::Receiver<Option<ReceiveClock>> {
+        self.lane.receiving.subscribe()
     }
 }
 
@@ -451,6 +461,8 @@ impl<S: ClientStore> ClientCoordinator<S> {
             .lease(&peer, &negotiated.peer_incarnation)?;
         let lane = self.peer_lane(&peer)?;
         let guard = self.peer_guard(&lane).await?;
+        lane.receiving
+            .send_replace(Some(handle.receive_clock().clone()));
         let generation = lane
             .generation
             .load(Ordering::Acquire)

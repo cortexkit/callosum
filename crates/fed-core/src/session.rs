@@ -46,6 +46,10 @@ use crate::{
     },
 };
 
+mod receive_clock;
+pub use receive_clock::{AnswerDeadline, ReceiveClock};
+use receive_clock::{ReceiveMeter, RECORD_GAP};
+
 /// Inner protocol versions this build speaks (fed-wire §6).
 pub const SUPPORTED_VERSIONS: &[u64] = &[1];
 
@@ -678,6 +682,7 @@ pub struct SessionHandle {
     tx: mpsc::Sender<SessionCommand>,
     notices: mpsc::Sender<QueuedNotice>,
     echoes: mpsc::Sender<EchoRequest>,
+    receive_clock: ReceiveClock,
     fence: Arc<SessionFence>,
     _lifetime: Arc<HandleLifetime>,
 }
@@ -849,17 +854,31 @@ impl SessionHandle {
         self.fence.fence();
     }
 
+    /// How long the frames of this session have kept answers waiting; an
+    /// [`AnswerDeadline`] needs it.
+    pub fn receive_clock(&self) -> &ReceiveClock {
+        &self.receive_clock
+    }
+
     /// Ask the peer to prove that this session still works (fed-wire §9).
     ///
     /// Sends a fresh random value ahead of queued frames and waits for the
     /// peer to send it back. Frames that arrived earlier can't be mistaken for
     /// the answer, however long they waited in a buffer.
     ///
-    /// `quiet` is the time allowed for the answer. It starts again whenever
-    /// part of a large inbound frame arrives, and, until the request itself is
-    /// written, whenever the frame ahead of it makes progress: the peer can't
-    /// answer from the middle of a frame, nor before the request reaches it.
-    /// `limit` bounds the whole wait.
+    /// `quiet` is the time allowed for the answer. The peer can't answer from
+    /// the middle of a frame, so while an inbound frame that needs more than
+    /// one record is incomplete, its next record has 5 seconds instead, and
+    /// `quiet` starts again after its last one. `quiet` also starts again when
+    /// an outbound frame ahead of the request makes progress, because the
+    /// request hasn't reached the peer yet.
+    ///
+    /// `limit` bounds the whole wait. If a record of such an inbound frame came
+    /// in the last 5 seconds before the limit, the result is `Ok`: bytes that
+    /// still arrive so long after the question come from the network and not
+    /// from a buffer, so the session works. That holds only if `limit` is
+    /// clearly longer than those 5 seconds. Outbound progress is no such proof,
+    /// because the system's send buffer takes the bytes.
     ///
     /// A new request replaces one that is still open on the same session.
     pub async fn echo(&self, quiet: Duration, limit: Duration) -> Result<(), EchoError> {
@@ -867,7 +886,9 @@ impl SessionHandle {
             return Err(EchoError::Unsupported);
         }
         let start = Instant::now();
-        let mut answer_by = start + quiet;
+        let give_up = start + limit;
+        let mut asked_at = start;
+        let mut clock = self.receive_clock.clone();
         let progress = Arc::new(Notify::new());
         let (answered, answer) = oneshot::channel();
         let request = EchoRequest {
@@ -883,11 +904,33 @@ impl SessionHandle {
         };
         tokio::pin!(exchange);
         loop {
+            let inbound = clock.now();
+            let mut answer_by = asked_at + quiet;
+            if let Some(heard) = inbound.last_record {
+                let next = if inbound.in_frame { RECORD_GAP } else { quiet };
+                answer_by = answer_by.max(heard + next);
+            }
+            let until = answer_by.min(give_up);
+            let now = Instant::now();
+            if now >= until {
+                let arriving = now >= give_up
+                    && inbound
+                        .last_record
+                        .is_some_and(|heard| heard > start && now - heard <= RECORD_GAP);
+                return if arriving {
+                    Ok(())
+                } else {
+                    Err(EchoError::Unanswered)
+                };
+            }
+            // A record that arrives meanwhile doesn't end this turn; the next
+            // one takes it into account.
             tokio::select! {
                 biased;
                 result = &mut exchange => return result,
-                () = progress.notified() => answer_by = Instant::now() + quiet,
-                () = sleep_until(answer_by.min(start + limit)) => return Err(EchoError::Unanswered),
+                () = progress.notified() => asked_at = Instant::now(),
+                () = clock.sooner() => {}
+                () = sleep_until(until) => {}
             }
         }
     }
@@ -922,7 +965,8 @@ impl std::error::Error for EchoError {}
 /// A caller of [`SessionHandle::echo`] waiting in the driver.
 struct EchoRequest {
     answered: oneshot::Sender<Result<(), EchoError>>,
-    /// Signalled when the caller's wait for the answer should start again.
+    /// Signalled when the frame ahead of the request, or the request itself,
+    /// makes progress on its way out.
     progress: Arc<Notify>,
 }
 
@@ -1560,6 +1604,7 @@ pub struct SessionDriver<S> {
     open_echo: Option<OpenEcho>,
     /// The newest value the peer asked us to send back.
     echo_owed: Option<String>,
+    receive_meter: ReceiveMeter,
     fence: Arc<SessionFence>,
     shutdown: Arc<Notify>,
     terminal_events: VecDeque<SessionEvent>,
@@ -1833,6 +1878,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         let shutdown = Arc::new(Notify::new());
         let peer_max_body_bytes = negotiated.peer_max_body_bytes;
         let call_origin_v1 = negotiated.peer_supports_call_origin();
+        let receive_meter = ReceiveMeter::new();
+        let receive_clock = receive_meter.clock();
         (
             Self {
                 stream: Some(stream),
@@ -1851,6 +1898,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 echo_v1,
                 open_echo: None,
                 echo_owed: None,
+                receive_meter,
                 fence: Arc::clone(&fence),
                 shutdown: Arc::clone(&shutdown),
                 terminal_events: VecDeque::new(),
@@ -1888,6 +1936,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 tx: cmd_tx,
                 notices: notice_tx,
                 echoes: echo_tx,
+                receive_clock,
                 fence,
                 _lifetime: Arc::new(HandleLifetime { shutdown }),
             },
@@ -2223,20 +2272,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
             // credit: those events may hold the semaphore permits we need.
             if let Some(offset) = input_offset {
                 if credit_needed.is_none() && acquisition.is_none() && pending_event.is_none() {
-                    let mid_frame = assembler.in_progress();
                     let (consumed, frames, malformed) = assembler
                         .feed_until_catalog_body_keeping_completed(
                             &self.plaintext_scratch[offset..],
                         );
                     input_offset = Some(offset + consumed);
-                    // The peer can't answer an echo request from the middle
-                    // of a frame, so its answer is late only once the frame
-                    // stops arriving.
-                    if mid_frame || assembler.in_progress() {
-                        if let Some(open) = &self.open_echo {
-                            open.request.progress.notify_one();
-                        }
-                    }
+                    let completed = !frames.is_empty();
+                    // A body that waits for credit may already be in this
+                    // record as a whole. Every other unfinished frame needs
+                    // the next record.
+                    let unread = self.plaintext_scratch.len() - offset - consumed;
+                    let needs_more = assembler.in_progress()
+                        && assembler
+                            .pending_catalog_body_len()
+                            .or(assembler.pending_share_body_len())
+                            .is_none_or(|body| body > unread);
                     // Completed frames end their own assembly budget. Any
                     // following partial frame starts a fresh independent one.
                     if !frames.is_empty() {
@@ -2260,6 +2310,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                             }
                         }
                     }
+                    self.receive_meter
+                        .record(completed, needs_more, staged_events.len());
                     if let Some(error) = malformed {
                         // The frames completed before the malformed one went
                         // out above, as they would have had the malformed bytes
@@ -2496,6 +2548,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 && input_offset.is_none()
                 && acquisition.is_none()
                 && closing.is_none();
+            self.receive_meter.before_wait(
+                assembler.in_progress(),
+                !inbound_enabled && closing.is_none(),
+                queued_body_bytes >= event_byte_budget,
+            );
             // The pending event goes out when the queue has room for its body
             // too; one frame always goes out into an empty queue.
             let deliverable = pending_event.as_ref().is_some_and(|event| {
@@ -2554,6 +2611,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                             delivered_bodies.push_back(bytes);
                             queued_body_bytes += bytes;
                             permit.send(event);
+                            self.receive_meter.delivered();
                         }
                         Err(_) => {
                             // Undeliverable events must not keep the biased permit arm
@@ -3714,6 +3772,7 @@ mod tests {
     include!("session_assertion_tests.rs");
     include!("session_close_tests.rs");
     include!("session_echo_tests.rs");
+    include!("session/receive_clock_tests.rs");
     use super::*;
     use crate::identity::DeviceKeypair;
     use crate::transport::{initiate, respond, WsCarrier};

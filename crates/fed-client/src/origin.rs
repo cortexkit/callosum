@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     error::Error,
     fmt,
+    future::Future,
     sync::{Arc, Mutex},
 };
 
@@ -14,8 +15,8 @@ use fed_core::{
     },
     frame::{CallFrameKind, CallSurface, EffectRef, FedFrame, FedHeader},
     session::{
-        call_cancel_header, call_header, NegotiatedSession, OutboundFrame, SessionHandle,
-        SessionSendError, FEATURE_PRESENCE_REVIEW_V1,
+        call_cancel_header, call_header, AnswerDeadline, NegotiatedSession, OutboundFrame,
+        SessionHandle, SessionSendError, FEATURE_PRESENCE_REVIEW_V1,
     },
     strict_json,
 };
@@ -994,6 +995,15 @@ impl<S: ClientStore> ClientCoordinator<S> {
     /// The name must be listed as pure in the peer's catalog; an unlisted name
     /// is refused with [`OriginCallError::MutationRequired`] and must be sent
     /// through the mutating entry point.
+    ///
+    /// `deadline_ms` is the time without an arriving answer: how long to wait
+    /// for a computer that sends nothing. Give the patience you really want,
+    /// for example 20 seconds, and use no timer of your own. Time doesn't count
+    /// while a large frame arrives on the session, whether it is this answer or
+    /// one that this answer has to wait behind. It counts again when nothing
+    /// more of the frame comes for 5 seconds. One call can take 10 minutes
+    /// longer than `deadline_ms` at most. The computer is told `deadline_ms` as
+    /// the time in which the module has to finish.
     pub async fn call_unary(
         &self,
         session: &OriginSession,
@@ -1013,6 +1023,9 @@ impl<S: ClientStore> ClientCoordinator<S> {
 
     /// Send a pure framed management request to an operation with a payload
     /// declaration. The terminal bytes have no dependence on request framing.
+    ///
+    /// `deadline_ms` is the time without an arriving answer, as in
+    /// [`Self::call_unary`].
     pub async fn call_framed(
         &self,
         session: &OriginSession,
@@ -1038,6 +1051,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         deadline_ms: u64,
     ) -> Result<Terminal, OriginCallError> {
         let (request, deadline) = self.prepare_call(session, module, input, deadline_ms, false)?;
+        let answer_by = AnswerDeadline::new(deadline, session.handle.receive_clock());
         let effect = timeout_at(
             deadline,
             self.store_call(|store| {
@@ -1058,10 +1072,10 @@ impl<S: ClientStore> ClientCoordinator<S> {
             runtime: Handle::current(),
             work: Arc::clone(&self.work),
             handle: session.handle.clone(),
-            deadline,
+            answer_by: answer_by.clone(),
             effect: Some(effect.clone()),
         };
-        let reply = wait_reply(&self.work, deadline, reply).await;
+        let reply = wait_reply(&self.work, answer_by, reply).await;
         cancel.effect = None;
         let reply = reply.map_err(|error| OriginCallError::OutcomeUnknown {
             effect: effect.clone(),
@@ -1084,6 +1098,12 @@ impl<S: ClientStore> ClientCoordinator<S> {
     /// [`OriginCallError::OutcomeUnknown`] if it cannot establish the outcome.
     /// The terminal is returned only after its durable settlement.
     /// Use [`Self::call_mutating_with_verdict`] to also get the dispatch verdict.
+    ///
+    /// `deadline_ms` is the time without an arriving answer, as in
+    /// [`Self::call_unary`]; after a reconnect, the frames of the new session
+    /// count. Once the request is queued, a deadline that passes gives
+    /// [`OriginCallError::OutcomeUnknown`], and recovery still settles the
+    /// change later.
     pub async fn call_mutating(
         &self,
         session: &OriginSession,
@@ -1102,7 +1122,8 @@ impl<S: ClientStore> ClientCoordinator<S> {
     /// recovery returns [`OriginCallError::NotSent`] only if it proves the call
     /// did not run, and [`OriginCallError::OutcomeUnknown`] otherwise.
     /// [`MutationVerdict::DidNotRun`] permits retrying the same change;
-    /// [`MutationVerdict::Unknown`] never does.
+    /// [`MutationVerdict::Unknown`] never does. `deadline_ms` has the same
+    /// meaning as in [`Self::call_mutating`].
     pub async fn call_mutating_with_verdict(
         &self,
         session: &OriginSession,
@@ -1111,6 +1132,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         deadline_ms: u64,
     ) -> Result<(Terminal, MutationVerdict), OriginCallError> {
         let (request, deadline) = self.prepare_call(session, module, input, deadline_ms, true)?;
+        let answer_by = AnswerDeadline::new(deadline, session.handle.receive_clock());
         let guard = timeout_at(deadline, self.mutation_slot(session))
             .await
             .map_err(|_| OriginCallError::Deadline)?
@@ -1162,11 +1184,11 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 };
                 mutation.mark_queued();
                 let task = QueuedMutation {
-                    session: session.clone(), work: Arc::clone(&work), mutation, deadline,
+                    session: session.clone(), work: Arc::clone(&work), mutation, answer_by,
                     caller_cancelled, live, recovered,
                 };
                 // After handoff, cancellation is only a wire hint. Keep
-                // waiting for the terminal or the call deadline.
+                // waiting for the terminal or the end of the call's wait.
                 match work.run_origin_task(task.finish()).await {
                     Ok(result) => result,
                     Err(error) => {
@@ -1177,9 +1199,28 @@ impl<S: ClientStore> ClientCoordinator<S> {
                     }
                 }
             });
-        match timeout_at(deadline, task).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(error)) => {
+        tokio::pin!(task);
+        let ended = match timeout_at(deadline, &mut task).await {
+            Ok(ended) => ended,
+            Err(_) => {
+                {
+                    // As below: only a readable handoff may report `Deadline`.
+                    let Ok(mut handoff) = handoff.lock() else {
+                        return Err(OriginCallError::StateUnavailable);
+                    };
+                    if handoff.expire().is_none() {
+                        return Err(OriginCallError::Deadline);
+                    }
+                }
+                // The request is queued. Its task knows whether an answer is
+                // still arriving, also after a reconnect, and ends every one of
+                // its waits at the right time.
+                task.await
+            }
+        };
+        match ended {
+            Ok(result) => result,
+            Err(error) => {
                 if !self.work.is_stopped() {
                     session.close();
                 }
@@ -1193,16 +1234,6 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 Err(match handoff.expire() {
                     Some(effect) => unknown_mutation(effect, error.to_string()),
                     None => error.into(),
-                })
-            }
-            Err(_) => {
-                // As above: only a readable handoff may report `Deadline`.
-                let Ok(mut handoff) = handoff.lock() else {
-                    return Err(OriginCallError::StateUnavailable);
-                };
-                Err(match handoff.expire() {
-                    Some(effect) => unknown_mutation(effect, OriginCallError::Deadline.to_string()),
-                    None => OriginCallError::Deadline,
                 })
             }
         }
@@ -1329,7 +1360,7 @@ struct CancelPureOnDrop {
     runtime: Handle,
     work: Arc<Work>,
     handle: SessionHandle,
-    deadline: Instant,
+    answer_by: AnswerDeadline,
     effect: Option<EffectRef>,
 }
 
@@ -1339,9 +1370,9 @@ impl Drop for CancelPureOnDrop {
             let _runtime = self.runtime.enter();
             let work = Arc::clone(&self.work);
             let handle = self.handle.clone();
-            let deadline = self.deadline;
+            let answer_by = self.answer_by.clone();
             let _ = self.work.spawn(async move {
-                send_call_cancel(&work, &handle, &effect, deadline).await;
+                send_call_cancel(&work, &handle, &effect, answer_by).await;
             });
         }
     }
@@ -1351,7 +1382,7 @@ struct QueuedMutation<S> {
     session: OriginSession,
     work: Arc<Work>,
     mutation: OriginMutation<S>,
-    deadline: Instant,
+    answer_by: AnswerDeadline,
     caller_cancelled: CancellationToken,
     live: RegisteredReply<LiveReply>,
     recovered: RegisteredReply<RecoverySettlement>,
@@ -1363,7 +1394,7 @@ impl<S: ClientStore> QueuedMutation<S> {
             session,
             work,
             mut mutation,
-            deadline,
+            mut answer_by,
             caller_cancelled,
             live,
             recovered,
@@ -1371,7 +1402,7 @@ impl<S: ClientStore> QueuedMutation<S> {
         let effect = mutation.effect().clone();
         let (_live_registration, live) = live;
         let (_recovery_registration, recovered) = recovered;
-        let reply = wait_reply(&work, deadline, live);
+        let reply = wait_reply(&work, answer_by.clone(), live);
         tokio::pin!(reply);
         let received = tokio::select! {
             biased;
@@ -1382,7 +1413,7 @@ impl<S: ClientStore> QueuedMutation<S> {
                 tokio::select! {
                     biased;
                     result = &mut reply => result,
-                    () = send_call_cancel(&work, &session.handle, &effect, deadline) => reply.await,
+                    () = send_call_cancel(&work, &session.handle, &effect, answer_by.clone()) => reply.await,
                 }
             }
         };
@@ -1402,19 +1433,17 @@ impl<S: ClientStore> QueuedMutation<S> {
                         tracing::warn!(target: "fed_client", incarnation = %effect.incarnation, seq = effect.seq,
                             "binary error terminal cannot prove the mutation outcome");
                     }
-                    return match timeout_at(
-                        deadline,
-                        mutation.settle_live(reply.terminal, reply.body_omitted),
-                    )
-                    .await
+                    return match answer_by
+                        .limit(mutation.settle_live(reply.terminal, reply.body_omitted))
+                        .await
                     {
-                        Ok(result) => result.map_err(|error| {
+                        Some(result) => result.map_err(|error| {
                             if !work.is_stopped() {
                                 session.close();
                             }
                             unknown_mutation(effect, error.to_string())
                         }),
-                        Err(_) => Err(expire_queued_mutation(&session, &work, effect)),
+                        None => Err(expire_queued_mutation(&session, &work, effect)),
                     };
                 }
                 // A terminal that leaves the session up is settled on it, under
@@ -1424,12 +1453,13 @@ impl<S: ClientStore> QueuedMutation<S> {
                     &reply.terminal.body,
                     reply.body_omitted,
                 ) {
-                    match timeout_at(deadline, mutation.reconcile_live(&session.origin.pending))
+                    match answer_by
+                        .limit(mutation.reconcile_live(&session.origin.pending))
                         .await
                     {
-                        Ok(Ok(settlement)) => return recovered_outcome(effect, settlement),
-                        Ok(Err(unsettled)) => mutation = *unsettled,
-                        Err(_) => return Err(expire_queued_mutation(&session, &work, effect)),
+                        Some(Ok(settlement)) => return recovered_outcome(effect, settlement),
+                        Some(Err(unsettled)) => mutation = *unsettled,
+                        None => return Err(expire_queued_mutation(&session, &work, effect)),
                     }
                 }
                 // During shutdown the driver owns the farewell; fencing here
@@ -1461,7 +1491,7 @@ impl<S: ClientStore> QueuedMutation<S> {
         }
         // Recovery needs this same lane to read and settle the durable row.
         drop(mutation);
-        if Instant::now() >= deadline {
+        if answer_by.has_passed() {
             return Err(unknown_mutation(
                 effect,
                 OriginCallError::Deadline.to_string(),
@@ -1470,7 +1500,7 @@ impl<S: ClientStore> QueuedMutation<S> {
         // The next connection takes over this call and answers only once it has
         // asked the peer for the call's recorded outcome and saved it. A closed
         // transport by itself proves nothing about whether the call ran.
-        match wait_reply(&work, deadline, recovered).await {
+        match wait_recovered(&session, &work, answer_by, recovered).await {
             Ok(settlement) => recovered_outcome(effect, settlement),
             Err(error) => Err(unknown_mutation(effect, error.to_string())),
         }
@@ -1516,10 +1546,9 @@ async fn send_call_cancel(
     work: &Work,
     handle: &SessionHandle,
     effect: &EffectRef,
-    deadline: Instant,
+    mut answer_by: AnswerDeadline,
 ) {
-    if Instant::now() < deadline {
-        let queue_deadline = (Instant::now() + QUEUE_TIMEOUT).min(deadline);
+    if !answer_by.has_passed() {
         let frame = OutboundFrame {
             header_json: call_cancel_header(&effect.incarnation, effect.seq),
             body: Vec::new(),
@@ -1527,21 +1556,43 @@ async fn send_call_cancel(
         tokio::select! {
             biased;
             () = work.stopping() => {},
-            _ = timeout_at(queue_deadline, handle.send(frame)) => {},
+            _ = answer_by.limit(timeout(QUEUE_TIMEOUT, handle.send(frame))) => {},
         }
     }
 }
 
 async fn wait_reply<T>(
     work: &Work,
-    deadline: Instant,
-    reply: oneshot::Receiver<T>,
+    mut answer_by: AnswerDeadline,
+    reply: impl Future<Output = Result<T, oneshot::error::RecvError>>,
 ) -> Result<T, OriginCallError> {
     tokio::select! {
         biased;
         () = work.stopping() => Err(CoordinatorError::Stopped.into()),
-        result = timeout_at(deadline, reply) => result
-            .map_err(|_| OriginCallError::Deadline)?
+        result = answer_by.limit(reply) => result
+            .ok_or(OriginCallError::Deadline)?
             .map_err(|_| OriginCallError::SessionClosed),
+    }
+}
+
+/// Wait for an outcome that recovery asks for on a later session. Frames that
+/// arrive on that session can hold the outcome up, so the wait goes on with the
+/// clock of each new session.
+async fn wait_recovered(
+    session: &OriginSession,
+    work: &Work,
+    mut answer_by: AnswerDeadline,
+    mut recovered: oneshot::Receiver<RecoverySettlement>,
+) -> Result<RecoverySettlement, OriginCallError> {
+    let mut sessions = session.recovery_clock();
+    loop {
+        if let Some(clock) = &*sessions.borrow_and_update() {
+            answer_by.follow(clock);
+        }
+        tokio::select! {
+            biased;
+            result = wait_reply(work, answer_by.clone(), &mut recovered) => return result,
+            Ok(()) = sessions.changed() => {}
+        }
     }
 }
