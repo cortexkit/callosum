@@ -217,6 +217,9 @@ const PURE_CLASSIFY_ATTEMPTS: usize = 3;
 #[derive(Debug, Default)]
 pub struct ServingDrain {
     draining: AtomicBool,
+    /// Whether the first drain notice was about a restart. Written once, before
+    /// `draining` is set.
+    restarting: std::sync::OnceLock<bool>,
     ledgered_in_flight: AtomicU64,
     /// The ledgered dispatches an effect-status query can wait for.
     running_dispatches: Arc<RunningDispatches>,
@@ -236,6 +239,21 @@ impl ServingDrain {
     /// Close admission for the rest of this process's life. Returns true only
     /// for the call that set the latch, so the caller can log it once.
     pub fn begin_draining(&self) -> bool {
+        self.drain(false)
+    }
+
+    /// Like [`Self::begin_draining`], for the daemon's notice with `reason`.
+    /// Only the first notice says whether this module comes back.
+    pub fn begin_draining_for(&self, reason: &subc_client_rs::RouteCloseReason) -> bool {
+        use subc_client_rs::RouteCloseReason;
+        self.drain(matches!(
+            reason,
+            RouteCloseReason::Restart | RouteCloseReason::Reload
+        ))
+    }
+
+    fn drain(&self, restarting: bool) -> bool {
+        let _ = self.restarting.set(restarting);
         let first = !self.draining.swap(true, AtomicOrdering::SeqCst);
         if first {
             self.drain_started.notify_waiters();
@@ -250,6 +268,12 @@ impl ServingDrain {
             self.begin_draining();
         }
         self.draining.load(AtomicOrdering::SeqCst)
+    }
+
+    /// Whether this module stops now and the daemon starts it again at once. A
+    /// stop without a notice, or for another reason, promises nothing.
+    pub fn is_restarting(&self) -> bool {
+        self.restarting.get() == Some(&true)
     }
 
     #[cfg(test)]

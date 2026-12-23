@@ -173,6 +173,7 @@ async fn a_long_call_holds_up_no_other_request_and_ends_with_the_input() {
     assert_eq!(answer["error"]["ran"], "no");
     let message = answer["error"]["message"].as_str().unwrap();
     assert!(message.contains("hasn't joined an account"), "{message}");
+    assert_eq!(answer["error"]["reason"], "connecting");
 
     let rest: [Value; 2] = app.end().await.try_into().unwrap();
     let rest = by_id(rest);
@@ -183,6 +184,24 @@ async fn a_long_call_holds_up_no_other_request_and_ends_with_the_input() {
         rest[1],
         json!({"id": "watch", "ok": {"ended": "unsubscribed"}})
     );
+}
+
+#[tokio::test]
+async fn an_unreachable_computer_comes_with_the_reason() {
+    let (device, computer) = device_with_silent_computer().await;
+    // It hangs up on a device that it doesn't know.
+    let closing = tokio::spawn(async move {
+        loop {
+            drop(computer.accept().await.unwrap());
+        }
+    });
+    let mut app = App::start(device);
+    let mut call = call(1);
+    call["timeout_ms"] = json!(1000);
+    let answer = app.ask(call).await;
+    assert_eq!(answer["error"]["code"], "computer_unreachable");
+    assert_eq!(answer["error"]["reason"], "closed_without_answer");
+    closing.abort();
 }
 
 /// Read one HTTP request and answer it. Returns the request line, the

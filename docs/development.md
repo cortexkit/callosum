@@ -103,6 +103,12 @@ show a new one.
   how the connection to the account service is doing. That connection brings the
   device list with the computer's addresses. A call doesn't need it once the
   computer is connected.
+- The same error has a `reason`, which says why there is no connection to the
+  computer: `connecting` (no attempt has failed yet), `restarting` (the computer
+  said so), `no_network`, `not_answering`, `closed_without_answer` (as a computer
+  does to a device it doesn't know), `not_paired` (this device has no pairing),
+  `record_mismatch`, `failed`, or `other` for one that this program doesn't know.
+  Without `reason`, the connection was just lost or has just come back.
 - The error `computer_removed` means that the account's device list no longer
   offers the computer. The program stops dialing it.
 

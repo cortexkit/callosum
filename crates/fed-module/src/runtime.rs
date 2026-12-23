@@ -2494,6 +2494,10 @@ pub(crate) mod tests {
     mod session_assertion_tests {
         include!("runtime/session_assertion_tests.rs");
     }
+
+    mod restart_goodbye_tests {
+        include!("runtime/restart_goodbye_tests.rs");
+    }
 }
 
 /// The session half of peer identity (N1 design §2.3, §3.3, §4.2): what the
@@ -2774,6 +2778,7 @@ source_files!(
         "runtime/catalog_device_class_tests.rs",
         "runtime/catalog_drop_tests.rs",
         "runtime/catalog_restart_tests.rs",
+        "runtime/restart_goodbye_tests.rs",
         "runtime/catalog_send_cap_tests.rs",
         "runtime/device_removed_tests.rs",
         "runtime/dial_planning_churn_tests.rs",

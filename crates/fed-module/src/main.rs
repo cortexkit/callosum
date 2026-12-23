@@ -2882,7 +2882,7 @@ impl ModuleHandler for FedModuleHandler {
         deadline: std::time::SystemTime,
     ) {
         let drain = self.state.health.serving_drain();
-        if drain.begin_draining() {
+        if drain.begin_draining_for(&reason) {
             let deadline_unix_ms = deadline
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |since| since.as_millis());
@@ -5339,6 +5339,37 @@ mod tests {
         assert!(handler.state.health.serving_drain().is_draining());
         let metrics = handler.health().await.metrics.unwrap();
         assert_eq!(metrics["draining"], true);
+        assert!(handler.state.health.serving_drain().is_restarting());
+    }
+
+    /// Only a restart or a reload brings this module back soon, and only the
+    /// first notice says which one it is.
+    #[tokio::test]
+    async fn the_first_drain_notice_decides_whether_this_is_a_restart() {
+        use subc_client_rs::RouteCloseReason;
+        for (reason, restarting) in [
+            (RouteCloseReason::Restart, true),
+            (RouteCloseReason::Reload, true),
+            (RouteCloseReason::DaemonShutdown, false),
+            (RouteCloseReason::Disable, false),
+            (RouteCloseReason::Crash, false),
+            (RouteCloseReason::Unknown("new".into()), false),
+        ] {
+            let handler = test_handler();
+            let later = if restarting {
+                RouteCloseReason::Disable
+            } else {
+                RouteCloseReason::Restart
+            };
+            for reason in [reason.clone(), later] {
+                handler
+                    .on_draining(reason, std::time::SystemTime::now())
+                    .await;
+            }
+            let drain = handler.state.health.serving_drain();
+            assert!(drain.is_draining());
+            assert_eq!(drain.is_restarting(), restarting, "{reason:?}");
+        }
     }
 
     /// The manifest names claustrum as a service it consumes and declares no

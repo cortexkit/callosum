@@ -64,6 +64,8 @@ pub(crate) enum Ran {
 pub(crate) struct Fault {
     code: String,
     message: String,
+    /// Why there is no connection to the computer.
+    reason: Option<&'static str>,
     detail: Option<Value>,
     ran: Option<Ran>,
 }
@@ -73,9 +75,15 @@ impl Fault {
         Self {
             code: code.into(),
             message: message.into(),
+            reason: None,
             detail: None,
             ran: None,
         }
+    }
+
+    pub(crate) fn with_reason(mut self, reason: Option<&'static str>) -> Self {
+        self.reason = reason;
+        self
     }
 
     pub(crate) fn with_detail(mut self, detail: Option<Value>) -> Self {
@@ -90,6 +98,9 @@ impl Fault {
 
     fn into_json(self) -> Value {
         let mut error = json!({"code": self.code, "message": self.message});
+        if let Some(reason) = self.reason {
+            error["reason"] = reason.into();
+        }
         if let Some(detail) = self.detail {
             error["detail"] = detail;
         }
