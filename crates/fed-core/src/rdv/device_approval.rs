@@ -1,7 +1,8 @@
 //! The exact pipe-separated lines a computer signs or hashes in CortexKit Account's device
 //! approval protocol: the approval fingerprint (F) whose digest gives a device's 12-digit code,
 //! approve and cancel lines (A), possession lines (P), removal lines, the line that stops the
-//! merge of two accounts (M), and the computer pair's possession line (Q). The account service's published test vectors pin every one.
+//! merge of two accounts (M), and the computer pair's possession line (Q). The account service's
+//! published test vectors pin every one.
 //!
 //! A computer pair is one enrollment that adds a new computer's account machine key and its
 //! Connected Devices keys together, behind one code and one approval. `pair` appears only as a
