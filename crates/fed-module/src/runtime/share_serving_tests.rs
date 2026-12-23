@@ -3239,7 +3239,21 @@ mod share_sheet {
         }
 
         async fn phone(&self) -> Phone {
-            let mut phone = Phone::open_v2(&self.context, &self.harness.phone_keypair).await;
+            let mut phone = Phone::open_with_stream(
+                &self.context,
+                &self.harness.phone_keypair,
+                false,
+                Some("share"),
+                &HelloAnnouncement::default(),
+                &[FEATURE_MGMT_V1, fed_core::session::FEATURE_SHARE_V2],
+                |stream, ours| {
+                    // The computer gives up on a phone that is silent for three
+                    // intervals. This is longer than any test moves its clock.
+                    ours.keepalive_interval_ms = 60_000;
+                    Box::new(stream)
+                },
+            )
+            .await;
             phone.ready().await;
             phone
         }
