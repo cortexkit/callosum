@@ -183,9 +183,10 @@ async fn a_proven_phone_without_an_access_list_uses_the_share_sheet() {
     change_roster(
         "attest_public_key = zeroblob(65), attest_counter = 0, build_class = 'production'",
     );
-    // The daemon reads the changed pairing on its own schedule, and until then
-    // it answers that it isn't ready.
-    let deadline = tokio::time::Instant::now() + WAIT;
+    // The daemon notices a change from outside only at its next look at the
+    // store, and until then it answers that it isn't ready. Each try dials, and
+    // the listener refuses a source that dials too often.
+    let deadline = tokio::time::Instant::now() + 2 * WAIT;
     let mut suffix = 2;
     loop {
         let (kind, never_ran, body) = call(suffix, "upload.begin").await;
@@ -196,7 +197,7 @@ async fn a_proven_phone_without_an_access_list_uses_the_share_sheet() {
         }
         assert!(never_ran && body["code"] == "fed_not_ready", "{body}");
         assert!(tokio::time::Instant::now() < deadline, "{body}");
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
     }
     let (kind, _, body) = call(suffix, "session.enqueue_user_message").await;
     assert_eq!(kind, ShareResultKind::Response, "{body}");
