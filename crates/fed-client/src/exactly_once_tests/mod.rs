@@ -54,6 +54,8 @@ mod qr_pairing;
 mod racing;
 #[path = "remote_pairing/device.rs"]
 mod remote_pairing_device;
+#[path = "dial/routed.rs"]
+mod routed;
 #[path = "control/scripted_cloud.rs"]
 mod scripted_cloud;
 #[path = "session_proof.rs"]

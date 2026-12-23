@@ -732,6 +732,7 @@ dependencies = [
  "cortexkit-fed-core",
  "futures-util",
  "hex",
+ "if-addrs",
  "p256",
  "rand 0.9.4",
  "reqwest",

@@ -39,6 +39,27 @@ while status != LinkStatus::Stopped {
 The library has no texts for people, so give each `AwayReason` your own words.
 New reasons can come in later versions, so keep a general text for them.
 
+## Which addresses to try
+
+`fed_core::rdv::direct_addresses` makes the list of addresses for a link. It
+needs the addresses learned while pairing, the computer's row in the account's
+device list and the networks that your device is in now:
+
+```rust,ignore
+let networks = tokio::task::spawn_blocking(own_networks).await?;
+let addresses = direct_addresses(&learned, row.as_ref(), &networks);
+link.update_direct_candidates(addresses);
+```
+
+An address in a network that your device isn't in could belong to somebody
+else's device. The list has such addresses only if a router or a VPN may lead to
+them, and the link tries them last. Make the list again whenever the row or your
+device's networks change; an equal list does nothing.
+
+`own_networks` is for apps on macOS, Windows and Linux and needs the feature
+`own-networks`. On a phone, take address and prefix of each interface from the
+system and make a `PrivateSubnet` of each.
+
 ## Pairing by QR code, and the proof of the genuine app
 
 `qr_pairing::pair_by_qr` pairs with a computer whose code was scanned. A code

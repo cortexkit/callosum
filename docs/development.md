@@ -69,6 +69,13 @@ already paired gets no question, so `pair` ends without `{"granted":true}`. A co
 never holds a loopback address, so a test on one machine passes `127.0.0.1:<port>`
 in `addresses`.
 
+**Which addresses it dials.** Like every app, it asks the library: the address that
+answered while pairing and those in the account's device list, as far as they can
+lead to the computer from this machine's own networks. It looks every 5 seconds
+whether those networks changed. An address from `addresses` that pairing used is
+always dialed, whatever network it is in. Then the program tries no addresses in
+networks that this machine isn't in.
+
 `pair` ends with one of these error codes if it doesn't succeed:
 
 | Code | Meaning |

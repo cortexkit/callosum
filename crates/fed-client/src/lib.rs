@@ -5,6 +5,9 @@
 //! registry transactions that skip the leaf client's checks on which peers are
 //! paired, revoked or allowed to open a relay.
 //!
+//! `own-networks` is for apps on computers; it adds [`own_networks`], which
+//! reads the networks that the computer is in.
+//!
 //! `store-tests` is for an app's own tests only; it adds `store_rules`, the
 //! tests that the app's store must pass.
 
@@ -23,6 +26,8 @@ mod leaf_session;
 mod link_check;
 mod link_status;
 mod origin;
+#[cfg(feature = "own-networks")]
+mod own_networks;
 pub mod proof;
 pub mod qr_pairing;
 mod race;
@@ -30,6 +35,7 @@ mod recovery;
 mod relay_pipe;
 pub mod remote_pairing;
 pub mod renewal;
+mod routed;
 mod store;
 #[cfg(any(test, feature = "store-tests"))]
 pub mod store_rules;
@@ -49,6 +55,8 @@ pub use origin::{
     classify_call, AppliedCatalog, AppliedModule, AppliedOperation, AppliedTool, CallMutability,
     OperationDelivery, OriginCallError, OriginRequest,
 };
+#[cfg(feature = "own-networks")]
+pub use own_networks::own_networks;
 pub use recovery::{
     pending_status_queries, reconcile_live_effect, reconcile_peer, route_status_reply,
     LiveReconcile, PendingStatusQueries, ReconcileResult, RecoveryAccounting, RecoveryContext,

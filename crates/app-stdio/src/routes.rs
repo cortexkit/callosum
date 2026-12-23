@@ -1,23 +1,33 @@
 //! Which addresses to dial for the paired computer, kept in step with the
-//! account's device list.
+//! account's device list and this device's own networks.
 
 use std::{
-    net::SocketAddr,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock, Weak,
+    },
+    time::Duration,
 };
 
 use cortexkit_fed_client::{
     control::{account_binding_for_pin, RelayControlHandle},
-    AwayReason, ClientCoordinator, CoordinatorError, CredentialStore, LeafDialConfig, LinkStatus,
-    ReconnectingSession,
+    own_networks, AwayReason, ClientCoordinator, CoordinatorError, CredentialStore, LeafDialConfig,
+    LinkStatus, ReconnectingSession,
 };
 use fed_core::{
     identity::{DeviceKeypair, PublicKey},
-    rdv::{lower_pubkey_initiates, CandidateKind, RegistryRow, FED_SERVE_CAPABILITY},
+    rdv::{
+        direct_addresses, lower_pubkey_initiates, CandidateKind, DirectAddresses, PrivateSubnet,
+        RegistryRow, FED_SERVE_CAPABILITY,
+    },
 };
 use tokio::sync::watch;
 
 use crate::memory::{Listing, MemoryStore};
+
+/// How often to look whether this device moved to other networks. An app with a
+/// window would let the operating system tell it.
+const NETWORK_CHECK: Duration = Duration::from_secs(5);
 
 /// The library's connection to the paired computer. It dials again by itself.
 pub(crate) type Link = ReconnectingSession<MemoryStore>;
@@ -36,15 +46,26 @@ pub(crate) enum Computer {
 
 #[derive(Clone, PartialEq, Eq)]
 struct Plan {
-    direct: Vec<String>,
+    direct: DirectAddresses,
     relay: bool,
+}
+
+/// The addresses known without the account's device list. They keep the computer
+/// reachable before the list arrives, and when it names no address that works.
+#[derive(Clone)]
+pub(crate) enum Hints {
+    /// Learned while pairing. They are tried where they can lead to the
+    /// computer, as every app should do it.
+    Learned(Vec<String>),
+    /// Given by whoever drives this program, and always tried. A test needs
+    /// that for a computer on the same machine, because the library drops
+    /// loopback addresses.
+    Given(Vec<String>),
 }
 
 struct Paired {
     peer: PublicKey,
-    /// Addresses learned while pairing. They keep the computer reachable
-    /// before the device list arrives, and when it names no address that works.
-    hints: Vec<String>,
+    hints: Hints,
     /// The plan the current link was given, if there is a link.
     plan: Option<Plan>,
 }
@@ -56,6 +77,8 @@ pub(crate) struct Routes {
     device_name: OnceLock<String>,
     relay: OnceLock<RelayControlHandle>,
     paired: Mutex<Option<Paired>>,
+    own_networks: Mutex<Vec<PrivateSubnet>>,
+    follows_networks: AtomicBool,
     computer: watch::Sender<Computer>,
 }
 
@@ -72,6 +95,8 @@ impl Routes {
             device_name: OnceLock::new(),
             relay: OnceLock::new(),
             paired: Mutex::default(),
+            own_networks: Mutex::default(),
+            follows_networks: AtomicBool::new(false),
             computer: watch::Sender::new(Computer::NotPaired),
         }
     }
@@ -100,11 +125,7 @@ impl Routes {
     }
 
     /// Dial a computer this device has a pin for, in place of any other.
-    pub(crate) fn connect(
-        &self,
-        peer: PublicKey,
-        hints: Vec<String>,
-    ) -> Result<(), CoordinatorError> {
+    pub(crate) fn connect(&self, peer: PublicKey, hints: Hints) -> Result<(), CoordinatorError> {
         let mut paired = self.paired();
         let mut next = Paired {
             peer,
@@ -116,7 +137,35 @@ impl Routes {
         Ok(())
     }
 
-    /// Bring the link in step with the device list as it now is.
+    /// Keep the addresses in step with this device's networks, from now until
+    /// the device is gone. Further calls do nothing.
+    pub(crate) fn follow_networks(self: &Arc<Self>) {
+        if !self.follows_networks.swap(true, Ordering::Relaxed) {
+            tokio::spawn(follow_networks(Arc::downgrade(self), own_networks));
+        }
+    }
+
+    /// Take in the networks that this device is in now. Returns whether they
+    /// changed.
+    fn moved_to(&self, networks: Vec<PrivateSubnet>) -> bool {
+        let mut known = self.networks();
+        if *known == networks {
+            return false;
+        }
+        *known = networks;
+        drop(known);
+        self.refresh();
+        true
+    }
+
+    fn networks(&self) -> std::sync::MutexGuard<'_, Vec<PrivateSubnet>> {
+        self.own_networks
+            .lock()
+            .expect("the network lock was poisoned")
+    }
+
+    /// Bring the link in step with the device list and the networks as they
+    /// now are.
     pub(crate) fn refresh(&self) {
         if let Some(paired) = &mut *self.paired() {
             if let Err(error) = self.update(paired) {
@@ -168,25 +217,23 @@ impl Routes {
     }
 
     /// The addresses to dial, or `None` when the computer must not be dialed.
-    fn plan(&self, peer: PublicKey, hints: &[String]) -> Option<Plan> {
+    fn plan(&self, peer: PublicKey, hints: &Hints) -> Option<Plan> {
         let listing = match self.store.account_pin() {
             Ok(Some((account, pin))) => self
                 .store
                 .listing(&account_binding_for_pin(&account, &pin), peer),
             _ => Listing::NotReceived,
         };
-        let (mut direct, relay) = match listing {
-            Listing::NotReceived => (Vec::new(), false),
+        let row = match listing {
+            Listing::NotReceived => None,
             Listing::Absent => return None,
-            Listing::Row(row) => offered(&row)?,
+            Listing::Row(row) if serves_others(&row) => Some(row),
+            Listing::Row(_) => return None,
         };
-        for hint in hints {
-            if !direct.contains(hint) {
-                direct.push(hint.clone());
-            }
-        }
+        let mut offered = row.iter().flat_map(|row| &row.candidates);
+        let relay = offered.any(|candidate| candidate.kind == CandidateKind::Relay);
         Some(Plan {
-            direct,
+            direct: addresses(hints, row.as_deref(), &self.networks()),
             // An ordinary session goes through the relay only from the
             // device whose key sorts lower.
             relay: relay
@@ -214,28 +261,48 @@ fn reason_name(status: &LinkStatus) -> Option<&'static str> {
     })
 }
 
-/// The direct addresses and the relay a row offers, or `None` for a device
-/// that doesn't serve others.
-fn offered(row: &RegistryRow) -> Option<(Vec<String>, bool)> {
-    if !row
-        .capabilities
+fn addresses(
+    hints: &Hints,
+    row: Option<&RegistryRow>,
+    own_networks: &[PrivateSubnet],
+) -> DirectAddresses {
+    match hints {
+        Hints::Learned(learned) => direct_addresses(learned, row, own_networks),
+        Hints::Given(given) => {
+            let mut all = direct_addresses(&[], row, own_networks).near().to_vec();
+            for address in given {
+                if !all.contains(address) {
+                    all.push(address.clone());
+                }
+            }
+            all.into()
+        }
+    }
+}
+
+fn serves_others(row: &RegistryRow) -> bool {
+    row.capabilities
         .iter()
         .any(|capability| capability == FED_SERVE_CAPABILITY)
-    {
-        return None;
+}
+
+async fn follow_networks(routes: Weak<Routes>, read: fn() -> Vec<PrivateSubnet>) {
+    loop {
+        // Asking the operating system can block for a moment.
+        let networks = tokio::task::spawn_blocking(read).await;
+        let Some(routes) = routes.upgrade() else {
+            return;
+        };
+        if networks.is_ok_and(|networks| routes.moved_to(networks)) {
+            let computer = routes.computer.borrow().clone();
+            if let Computer::Linked(link) = computer {
+                // The old connection may have died with the old network.
+                link.check_now().await;
+            }
+        }
+        drop(routes);
+        tokio::time::sleep(NETWORK_CHECK).await;
     }
-    let direct = row
-        .candidates
-        .iter()
-        .filter(|candidate| candidate.kind != CandidateKind::Relay)
-        .filter_map(|candidate| candidate.addr.clone())
-        .filter(|addr| addr.parse::<SocketAddr>().is_ok())
-        .collect();
-    let relay = row
-        .candidates
-        .iter()
-        .any(|candidate| candidate.kind == CandidateKind::Relay);
-    Some((direct, relay))
 }
 
 #[cfg(test)]

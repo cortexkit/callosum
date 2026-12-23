@@ -31,7 +31,7 @@ pub(super) fn ordered_keys() -> (DeviceKeypair, DeviceKeypair) {
 
 fn config(leaf: &DeviceKeypair, peer: &DeviceKeypair, direct: Vec<String>) -> LeafDialConfig {
     let mut config = LeafDialConfig::new(Arc::new(leaf.clone()), "leaf".into(), peer.public());
-    config.direct = direct;
+    config.direct = direct.into();
     config
 }
 
@@ -567,7 +567,7 @@ async fn leaf_dial_reconnects_to_updated_candidates_and_shuts_down() {
     let mut last_generation = 0;
     for index in 0..2u64 {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        link.update_direct_candidates(vec![listener.local_addr().unwrap().to_string()]);
+        link.update_direct_candidates(vec![listener.local_addr().unwrap().to_string()].into());
         let (mut tcp, _) = timeout(GUARD, listener.accept()).await.unwrap().unwrap();
         let mut noise = respond(&mut tcp, Arc::new(peer.clone()), &[leaf.public()])
             .await

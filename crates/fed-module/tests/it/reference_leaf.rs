@@ -78,7 +78,7 @@ impl BatchLeaf {
             .unwrap();
         let leaf = Arc::new(Leaf::new(store.clone()));
         let mut config = LeafDialConfig::new(device.clone(), "Reference phone".into(), confirmer);
-        config.direct = vec![confirmer_addr];
+        config.direct = vec![confirmer_addr].into();
         let session = timeout(WAIT, leaf.dial_leaf(&config))
             .await
             .expect("reference leaf dial stalled")
@@ -469,7 +469,7 @@ async fn reference_app_pairs_calls_watches_and_recovers() {
         identity: d.clone(),
         device_name: "Reference Leaf".into(),
         peer: t.public(),
-        direct: vec![address.clone()],
+        direct: vec![address.clone()].into(),
         relay: None,
         max_body_bytes: fed_core::profile::DEFAULT_MAX_BODY_BYTES,
     };
@@ -495,7 +495,7 @@ async fn reference_app_pairs_calls_watches_and_recovers() {
     let leaf = Arc::new(Leaf::new(store.clone()));
     assert!(store.is_pinned(t.public()).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    config.direct = vec![listener.local_addr().unwrap().to_string()];
+    config.direct = vec![listener.local_addr().unwrap().to_string()].into();
     let link = leaf.reconnect_leaf(config).unwrap();
     let mut carrier = timeout(WAIT, Carrier::accept(&listener, target_addr))
         .await

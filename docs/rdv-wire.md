@@ -1880,6 +1880,14 @@ never by an ad-hoc vendor denylist:
   publish an IPv4 network or broadcast address (for prefixes /30 and
   shorter) as a candidate, since no peer can dial one.
 
+  The client library `cortexkit-fed-client` uses this extension: once every
+  `lan` and `public` address has had its turn, it probes these candidates within
+  one connect deadline and does one handshake per round, under the pinned key,
+  with the first that accepts, while the relay never waits for them (conditions
+  3 and 5). It leaves an address whose handshake failed out for 5 minutes, or
+  until the device's own networks change, which makes it another path
+  (condition 4).
+
 ### 6.5.2 Serving vs dial-only devices (normative)
 
 **A device that accepts inbound peer sessions MUST publish at least one

@@ -14,7 +14,7 @@ name = "fed_app_stdio"
 [dependencies]
 async-trait = "0.1"
 # Without `daemon-host`: this program may use only what an ordinary app can.
-cortexkit-fed-client = { path = "../fed-client" }
+cortexkit-fed-client = { path = "../fed-client", features = ["own-networks"] }
 fed-core = { package = "cortexkit-fed-core", path = "../fed-core" }
 futures-util = { workspace = true }
 rustls = { workspace = true }

@@ -13,7 +13,7 @@ use crate::{
     join,
     memory::MemoryStore,
     protocol::{Fault, Join, Replies},
-    routes::Routes,
+    routes::{Hints, Routes},
 };
 
 /// One device: its key, its storage and its connections. Everything lives in
@@ -64,14 +64,21 @@ impl Device {
     }
 
     /// Start dialing a computer, in place of any other. The store must
-    /// already hold a pin for it, which pairing puts there. `direct` are the
-    /// addresses pairing learned, such as `192.0.2.1:9444`.
+    /// already hold a pin for it, which pairing puts there. The addresses in
+    /// `direct`, such as `127.0.0.1:9444`, are tried whatever network this
+    /// device is in.
     pub fn connect(
         &self,
         computer: PublicKey,
         direct: Vec<String>,
     ) -> Result<(), CoordinatorError> {
-        self.routes.connect(computer, direct)
+        self.dial(computer, Hints::Given(direct))
+    }
+
+    pub(crate) fn dial(&self, computer: PublicKey, hints: Hints) -> Result<(), CoordinatorError> {
+        self.routes.connect(computer, hints)?;
+        self.routes.follow_networks();
+        Ok(())
     }
 
     pub(crate) async fn join(

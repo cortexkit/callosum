@@ -146,6 +146,60 @@ fn classify_address(
     Ok(Some(socket))
 }
 
+/// The addresses at which to try a computer, in order. Compare two values to
+/// see if they differ.
+///
+/// [`direct_addresses`] makes this value. A plain list of addresses converts
+/// into it, too: then every address counts as [near](Self::near).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DirectAddresses {
+    near: Vec<String>,
+    routed: Vec<String>,
+    own_networks: Vec<PrivateSubnet>,
+}
+
+impl From<Vec<String>> for DirectAddresses {
+    fn from(near: Vec<String>) -> Self {
+        Self {
+            near,
+            ..Self::default()
+        }
+    }
+}
+
+impl DirectAddresses {
+    /// Whether there is no address to try.
+    pub fn is_empty(&self) -> bool {
+        self.near.is_empty() && self.routed.is_empty()
+    }
+
+    /// All addresses, in the order in which to try them.
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.near.iter().chain(&self.routed).map(String::as_str)
+    }
+
+    /// Public addresses, and private ones in a network that this device is in.
+    pub fn near(&self) -> &[String] {
+        &self.near
+    }
+
+    /// Private addresses that this device can reach only if a router leads
+    /// there. In a foreign network, somebody else's device may have such an
+    /// address, or the network may answer for one that nobody has. So they
+    /// are tried last, and one that fails its handshake is left out for a
+    /// while (rdv-wire §6.5.1, "Routed-private extension").
+    pub fn routed(&self) -> &[String] {
+        &self.routed
+    }
+
+    /// The networks that this device was in when the value was made, sorted.
+    /// They are part of the comparison, because the same addresses can lead
+    /// somewhere else from another network. Empty for a plain list.
+    pub fn own_networks(&self) -> &[PrivateSubnet] {
+        &self.own_networks
+    }
+}
+
 /// The addresses at which a device may try a computer that it is paired with, in
 /// the order in which to try them, each once. For a device that only dials, such
 /// as a phone.
@@ -156,10 +210,14 @@ fn classify_address(
 /// - `own_networks`: address and prefix of every network interface that this
 ///   device has now, Tailscale included.
 ///
-/// An address in a private network counts only if this device is in that network
-/// now, so a phone elsewhere doesn't try a stranger's computer. A Tailscale
-/// address counts only if this device has one, too. Relay candidates are left
-/// out, because a relay has no address.
+/// An address in one of this device's own networks comes before a public one. A
+/// Tailscale address counts only if this device has one, too. Relay candidates
+/// are left out, because a relay has no address.
+///
+/// Another private address may still be reachable, in an office with several
+/// networks or through a VPN into the home. It comes last, and only if the
+/// computer itself lists it in `row` and this device is in a private network or
+/// a tailnet at all.
 ///
 /// Neither the age of a candidate nor the row's `online` matters. `online` speaks
 /// only of the computer's connection to the account service. And without internet
@@ -169,7 +227,7 @@ pub fn direct_addresses(
     learned: &[String],
     row: Option<&RegistryRow>,
     own_networks: &[PrivateSubnet],
-) -> Vec<String> {
+) -> DirectAddresses {
     let learned = learned.iter().filter_map(|address| {
         let socket = SocketAddr::from_str(address).ok()?;
         let kind = if is_global_unicast(socket.ip()) {
@@ -179,25 +237,58 @@ pub fn direct_addresses(
         };
         dialable(kind, Some(address), own_networks)
     });
-    let listed = |kind| {
+    let candidates = |kind| {
         row.into_iter()
             .flat_map(|row| &row.candidates)
             .filter(move |candidate| candidate.kind == kind)
-            .filter_map(|candidate| {
-                dialable(candidate.kind, candidate.addr.as_deref(), own_networks)
-            })
     };
-    let mut addresses = Vec::new();
-    for socket in learned
+    let listed = |kind| {
+        candidates(kind).filter_map(|candidate| {
+            dialable(candidate.kind, candidate.addr.as_deref(), own_networks)
+        })
+    };
+    let near = learned
         .chain(listed(CandidateKind::Lan))
-        .chain(listed(CandidateKind::Public))
-    {
+        .chain(listed(CandidateKind::Public));
+    let in_private_network = own_networks
+        .iter()
+        .any(|own| is_private_lan_ip(own.network()));
+    let routed = candidates(CandidateKind::Lan)
+        .filter(|candidate| {
+            in_private_network && candidate.provenance == CandidateProvenance::SelfReported
+        })
+        .filter_map(|candidate| routed_address(candidate.addr.as_deref()?, own_networks));
+    let mut own_networks = own_networks.to_vec();
+    own_networks.sort_unstable_by_key(|own| (own.network, own.prefix_len));
+    own_networks.dedup();
+    DirectAddresses {
+        near: each_once(near),
+        routed: each_once(routed),
+        own_networks,
+    }
+}
+
+fn each_once(sockets: impl Iterator<Item = SocketAddr>) -> Vec<String> {
+    let mut addresses = Vec::new();
+    for socket in sockets {
         let address = socket.to_string();
         if !addresses.contains(&address) {
             addresses.push(address);
         }
     }
     addresses
+}
+
+/// A private address whose only fault is that this device isn't in its network.
+fn routed_address(address: &str, own_networks: &[PrivateSubnet]) -> Option<SocketAddr> {
+    let socket = SocketAddr::from_str(address).ok()?;
+    // No router leads into a tailnet that this device isn't part of. If it is
+    // part of it, the address is near.
+    if is_tailnet_ip(socket.ip()) {
+        return None;
+    }
+    let verdict = classify_address(CandidateKind::Lan, Some(address), true, own_networks);
+    (verdict == Err(CandidateRejectReason::NotOwnPrivateSubnet)).then_some(socket)
 }
 
 fn dialable(
@@ -548,6 +639,7 @@ mod tests {
                 .iter()
                 .map(|(kind, addr)| Candidate {
                     kind: *kind,
+                    provenance: CandidateProvenance::SelfReported,
                     addr: (!addr.is_empty()).then(|| (*addr).to_owned()),
                     ..public_candidate(String::new())
                 })
@@ -579,19 +671,22 @@ mod tests {
             (Relay, ""),
         ]);
         let learned = ["192.168.1.20:7841".to_owned(), "127.0.0.1:7841".into()];
-        let tried = |own: &[(&str, u8)]| direct_addresses(&learned, Some(&row), &networks(own));
+        let near = |own: &[(&str, u8)]| {
+            let addresses = direct_addresses(&learned, Some(&row), &networks(own));
+            addresses.near().to_vec()
+        };
 
         // At home: the learned address first, and only once.
         assert_eq!(
-            tried(&[("192.168.1.5", 24)]),
+            near(&[("192.168.1.5", 24)]),
             ["192.168.1.20:7841", "1.1.1.1:7841"]
         );
         // On mobile data. The phone company's own 100.64.0.0/10 is no tailnet.
-        assert_eq!(tried(&[("100.70.1.2", 10)]), ["1.1.1.1:7841"]);
-        assert_eq!(tried(&[]), ["1.1.1.1:7841"]);
+        assert_eq!(near(&[("100.70.1.2", 10)]), ["1.1.1.1:7841"]);
+        assert_eq!(near(&[]), ["1.1.1.1:7841"]);
         // With Tailscale, which gives the interface single addresses.
         assert_eq!(
-            tried(&[("100.70.1.2", 32), ("fd7a:115c:a1e0::5", 128)]),
+            near(&[("100.70.1.2", 32), ("fd7a:115c:a1e0::5", 128)]),
             [
                 "100.101.102.103:7841",
                 "[fd7a:115c:a1e0::20]:7841",
@@ -613,10 +708,130 @@ mod tests {
         .map(str::to_owned);
         let own = networks(&[("192.168.1.5", 24), ("fd7a:115c:a1e0::5", 128)]);
         assert_eq!(
-            direct_addresses(&learned, None, &own),
+            all(&direct_addresses(&learned, None, &own)),
             ["1.1.1.1:7841", "192.168.1.20:7841"]
         );
         assert!(direct_addresses(&[], None, &own).is_empty());
+    }
+
+    fn all(addresses: &DirectAddresses) -> Vec<&str> {
+        addresses.iter().collect()
+    }
+
+    #[test]
+    fn addresses_in_other_private_networks_come_last() {
+        use CandidateKind::{Lan, Public};
+        let row = computer(&[
+            (Lan, "10.0.0.20:7841"),
+            (Lan, "192.168.1.20:7841"),
+            (Lan, "10.0.0.20:7841"),
+            (Lan, "[fd12:3456:789a::20]:7841"),
+            (Public, "1.1.1.1:7841"),
+        ]);
+        let addresses = direct_addresses(&[], Some(&row), &networks(&[("192.168.1.5", 24)]));
+        let (near, routed) = (
+            ["192.168.1.20:7841", "1.1.1.1:7841"],
+            ["10.0.0.20:7841", "[fd12:3456:789a::20]:7841"],
+        );
+        assert_eq!(addresses.near(), near);
+        assert_eq!(addresses.routed(), routed);
+        assert_eq!(all(&addresses), [near, routed].concat());
+        assert!(!addresses.is_empty());
+
+        // A computer that has no other address is still worth a try.
+        let row = computer(&[(Lan, "10.0.0.20:7841")]);
+        let addresses = direct_addresses(&[], Some(&row), &networks(&[("192.168.1.5", 24)]));
+        assert!(!addresses.is_empty());
+        assert_eq!(all(&addresses), ["10.0.0.20:7841"]);
+    }
+
+    #[test]
+    fn routed_addresses_need_a_private_network_or_a_tailnet_here() {
+        let row = computer(&[(CandidateKind::Lan, "10.0.0.20:7841")]);
+        let routed = |own: &[(&str, u8)]| {
+            let addresses = direct_addresses(&[], Some(&row), &networks(own));
+            addresses.routed().len()
+        };
+        let cases: [(&[(&str, u8)], usize); 6] = [
+            // On mobile data, also behind the phone company's own NAT.
+            (&[], 0),
+            (&[("100.70.1.2", 10)], 0),
+            (&[("1.1.1.5", 24), ("fe80::5", 64), ("127.0.0.1", 8)], 0),
+            (&[("172.16.4.5", 24)], 1),
+            (&[("fd12:3456:789a::5", 64)], 1),
+            (&[("fd7a:115c:a1e0::5", 128)], 1),
+        ];
+        for (own, expected) in cases {
+            assert_eq!(routed(own), expected, "{own:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_computers_own_lan_rows_are_routed() {
+        let own = networks(&[("192.168.1.5", 24)]);
+        let learned = ["10.0.0.20:7841".to_owned()];
+        assert!(direct_addresses(&learned, None, &own).is_empty());
+        let mut row = computer(&[(CandidateKind::Public, "10.0.0.20:7841")]);
+        assert!(direct_addresses(&learned, Some(&row), &own).is_empty());
+
+        row = computer(&[(CandidateKind::Lan, "10.0.0.20:7841")]);
+        let listed = direct_addresses(&learned, Some(&row), &own);
+        assert_eq!(listed.routed(), learned);
+        assert!(listed.near().is_empty());
+
+        row.candidates[0].provenance = CandidateProvenance::Observed;
+        assert!(direct_addresses(&learned, Some(&row), &own).is_empty());
+    }
+
+    #[test]
+    fn what_cannot_be_a_computers_address_is_not_routed_either() {
+        let own = networks(&[("192.168.1.5", 24), ("10.1.0.5", 16)]);
+        for address in [
+            // Tailscale, which this device doesn't have.
+            "100.101.102.103:7841",
+            "[fd7a:115c:a1e0::20]:7841",
+            // The network and broadcast addresses of the own networks.
+            "192.168.1.0:7841",
+            "192.168.1.255:7841",
+            "10.1.255.255:7841",
+            // Loopback, link-local, multicast, unspecified, broadcast.
+            "127.0.0.1:7841",
+            "[::1]:7841",
+            "169.254.1.1:7841",
+            "[fe80::1]:7841",
+            "224.0.0.1:7841",
+            "[ff02::1]:7841",
+            "0.0.0.0:7841",
+            "255.255.255.255:7841",
+            // Not a LAN address, or no address at all.
+            "1.1.1.1:7841",
+            "10.0.0.20:0",
+            "10.0.0.20",
+            "computer.example:7841",
+        ] {
+            let row = computer(&[(CandidateKind::Lan, address)]);
+            let addresses = direct_addresses(&[], Some(&row), &own);
+            assert!(addresses.is_empty(), "{address}: {addresses:?}");
+        }
+    }
+
+    #[test]
+    fn equal_addresses_from_another_network_differ() {
+        let row = computer(&[(CandidateKind::Public, "1.1.1.1:7841")]);
+        let from = |own: &[(&str, u8)]| direct_addresses(&[], Some(&row), &networks(own));
+        let home = from(&[("192.168.1.5", 24), ("10.0.0.5", 8)]);
+        // Neither the order of the interfaces nor the own address matters.
+        assert_eq!(
+            home,
+            from(&[("10.0.0.6", 8), ("192.168.1.9", 24), ("192.168.1.5", 24)])
+        );
+        let elsewhere = from(&[("192.168.7.5", 24)]);
+        assert_eq!(all(&home), all(&elsewhere));
+        assert_ne!(home, elsewhere);
+
+        let plain = DirectAddresses::from(vec!["1.1.1.1:7841".to_owned()]);
+        assert_eq!(all(&plain), all(&home));
+        assert!(plain.own_networks().is_empty() && plain.routed().is_empty());
     }
 
     fn assert_public_rejected(ip: IpAddr) {
