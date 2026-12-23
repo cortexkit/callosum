@@ -5639,7 +5639,11 @@ pub(crate) mod scripted_daemon {
     impl ScriptedDaemon {
         /// The next frame the consumer sent of type `ty`, skipping others.
         pub(crate) async fn next_of(&mut self, ty: FrameType) -> Frame {
-            tokio::time::timeout(Duration::from_secs(30), async {
+            self.next_of_within(ty, Duration::from_secs(30)).await
+        }
+
+        pub(crate) async fn next_of_within(&mut self, ty: FrameType, limit: Duration) -> Frame {
+            tokio::time::timeout(limit, async {
                 loop {
                     let frame = self
                         .received
