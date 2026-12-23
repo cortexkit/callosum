@@ -353,6 +353,77 @@ async fn a_phone_pairs_over_the_relay_and_then_calls_over_a_new_pipe() {
     }
 }
 
+/// The client library's `pair_by_qr` and this computer's real runtime, with
+/// nothing but the account's relay between them.
+#[tokio::test]
+async fn the_library_pairs_with_this_computer_over_the_relay() {
+    use crate::runtime::qr_pairing_tests::client::PhoneStore;
+    use cortexkit_fed_client::{
+        control::relay_control_channel,
+        qr_pairing::{
+            pair_by_qr, PairedComputer, QrPairing, QrPairingProgress, QrPairingResult,
+            RELAY_ADDRESS,
+        },
+        ClientStore,
+    };
+    let phone = phone();
+    let computer = Computer::with(&[&phone]).await;
+    let own = computer.fixture.local.public();
+    let (id, code) = computer.new_phone_code().await;
+    let store = Arc::new(PhoneStore::new(vec![phone.public(), own]));
+    let (control, mut requests) = relay_control_channel();
+    let request = QrPairing {
+        scan: code.encode().unwrap(),
+        identity: phone.clone(),
+        store: store.clone(),
+        account_binding: "account-a".into(),
+        addresses: vec![],
+        relay: Some((control, phone.clone())),
+        proof: None,
+    };
+    let (shown, words) = tokio::sync::oneshot::channel();
+    let shown = std::sync::Mutex::new(Some(shown));
+    let pairing = pair_by_qr(
+        request,
+        |step| {
+            if let QrPairingProgress::Words(words) = step {
+                let shown = shown.lock().unwrap().take().expect("one set of words");
+                shown.send(words.join(" ")).unwrap();
+            }
+        },
+        |_| async { fed_core::remote_pair::Decision::Confirm },
+    );
+    // The account service, and then the person at the computer.
+    let others = async {
+        let (relay, _relay) = stand_in_relay().await;
+        let asked = requests.recv().await.expect("the phone asks for a relay");
+        assert_eq!(asked.peer, own);
+        let granted = asked.response.send(Ok(relay_ticket(relay, PipeSide::A, own)));
+        assert!(granted.is_ok());
+        computer
+            .runtime
+            .apply_relay_grant(relay_ticket(relay, PipeSide::B, phone.public()))
+            .await;
+        computer.confirm(id, &words.await.unwrap()).await;
+    };
+    let (result, ()) = timeout(WAIT, async { tokio::join!(pairing, others) })
+        .await
+        .expect("the pairing ends");
+    assert_eq!(
+        result,
+        QrPairingResult::Paired(PairedComputer {
+            key: own,
+            name: "Example Computer".into(),
+            address: RELAY_ADDRESS.into(),
+        })
+    );
+    assert!(store.is_pinned(own).unwrap());
+    let entry = computer.fixture.store.roster_entry(phone.public());
+    assert!(entry.unwrap().unwrap().effective_verified());
+    assert_eq!(computer.call(&phone).await["state"], "none");
+    computer.close().await;
+}
+
 #[tokio::test]
 async fn only_an_open_window_lets_an_unpaired_phones_grant_in() {
     let (phone, other) = (phone(), phone());

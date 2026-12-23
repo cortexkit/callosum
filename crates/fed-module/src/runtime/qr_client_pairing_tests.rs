@@ -21,9 +21,19 @@ use std::sync::Mutex;
 
 /// A phone's store with the account's device list and the paired computers. A
 /// pairing needs nothing else.
-struct PhoneStore {
+pub(crate) struct PhoneStore {
     pins: Mutex<Vec<PublicKey>>,
     devices: Vec<PublicKey>,
+}
+
+impl PhoneStore {
+    /// `devices` is the account's device list. No computer is paired.
+    pub(crate) fn new(devices: Vec<PublicKey>) -> Self {
+        Self {
+            pins: Mutex::default(),
+            devices,
+        }
+    }
 }
 
 type Stored<T> = Result<T, StoreError>;
