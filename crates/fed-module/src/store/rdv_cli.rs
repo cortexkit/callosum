@@ -356,7 +356,7 @@ fn read_pairing_candidates(
                 continue;
             }
             let pairing_ended =
-                super::cpair::pairing_ended_by_rejoin(&snapshot, &hex, entry.as_ref())?;
+                super::cpair::computer_pairing_ended_by_rejoin(&snapshot, &hex, entry.as_ref())?;
             let state = if rdv_is_tombstoned_conn(&snapshot, &hex)?
                 || entry
                     .as_ref()

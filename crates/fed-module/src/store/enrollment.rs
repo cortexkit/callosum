@@ -6,7 +6,7 @@ use super::*;
 pub(crate) const DELETED_ACCOUNT: &str = "deleted_account";
 pub(crate) const REMOVED_FROM_ACCOUNT: &str = "removed_from_account";
 
-/// Kept in the enrollment state table: the computers that were paired here when
+/// Kept in the enrollment state table: the devices that were paired here when
 /// this computer joined an account again after a removal, each with the id of
 /// that pairing. Entries are never deleted: a new pairing has a new id, so an
 /// entry stops applying by itself.

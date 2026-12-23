@@ -286,9 +286,8 @@ fn sweep(tx: &rusqlite::Transaction<'_>, now: u64) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn is_paired_computer(entry: &RosterEntry) -> bool {
+fn is_paired(entry: &RosterEntry) -> bool {
     entry.provenance == Provenance::Local(LocalTrust::Verified)
-        && matches!(entry.device_class, None | Some(DeviceClass::Computer))
 }
 
 fn current_pairing_id(conn: &rusqlite::Connection, hex: &str) -> rusqlite::Result<Option<String>> {
@@ -306,11 +305,11 @@ fn current_pairing_id(conn: &rusqlite::Connection, hex: &str) -> rusqlite::Resul
     .optional()
 }
 
-/// The computers paired here now, as an object from peer key to pairing id.
+/// The devices paired here now, as an object from peer key to pairing id.
 pub(super) fn current_pairings(conn: &rusqlite::Connection) -> rusqlite::Result<serde_json::Value> {
     let mut pairings = serde_json::Map::new();
     for (peer, entry) in super::roster::roster_entries_conn(conn)? {
-        if is_paired_computer(&entry) {
+        if is_paired(&entry) {
             let hex = peer.to_hex();
             if let Some(id) = current_pairing_id(conn, &hex)? {
                 pairings.insert(hex, id.into());
@@ -320,16 +319,19 @@ pub(super) fn current_pairings(conn: &rusqlite::Connection) -> rusqlite::Result<
     Ok(serde_json::Value::Object(pairings))
 }
 
-/// Whether the pairing saved here with this computer ended because one of the
+/// Whether the pairing saved here with this device ended because one of the
 /// two was removed from the account and joined it again. It can't work any more,
 /// so it must not stand in the way of a new ceremony, although its row and its
 /// paired device are still here:
 ///
-/// - This computer rejoined. The other one dropped its half when it saw the
-///   re-enrollment, and nothing here shows that, so the row stays verified. It
-///   counts only while it is the very pairing remembered at the rejoin.
-/// - The other computer rejoined, and its re-enrollment reset the row to pending.
-pub(super) fn pairing_ended_by_rejoin(
+/// - This computer rejoined. The device saw that this computer had been removed,
+///   and nothing here shows that, so the row stays verified. It counts only
+///   while it is the very pairing remembered at the rejoin.
+/// - The device rejoined, and its re-enrollment reset the row to pending.
+///
+/// Callers use the two forms below, because a computer pairs only in its own
+/// ceremony and every other device only by QR code or through another computer.
+fn pairing_ended_by_rejoin(
     conn: &rusqlite::Connection,
     hex: &str,
     entry: Option<&RosterEntry>,
@@ -337,7 +339,7 @@ pub(super) fn pairing_ended_by_rejoin(
     let Some(entry) = entry else {
         return Ok(false);
     };
-    if is_paired_computer(entry) {
+    if is_paired(entry) {
         let remembered = super::enrollment::read_field(conn, super::PAIRINGS_BEFORE_REJOIN)?;
         let Some(remembered) = remembered
             .as_ref()
@@ -348,11 +350,37 @@ pub(super) fn pairing_ended_by_rejoin(
         return Ok(current_pairing_id(conn, hex)?.as_deref() == Some(remembered));
     }
     Ok(entry.provenance == Provenance::Local(LocalTrust::Pending)
-        && matches!(entry.device_class, None | Some(DeviceClass::Computer))
         && entry
             .reenrollment_enrollment_id
             .as_deref()
             .is_some_and(|enrollment| !enrollment.is_empty()))
+}
+
+/// [`pairing_ended_by_rejoin`] for a computer. A row without a class counts as
+/// one here, as everywhere in computer pairing.
+pub(super) fn computer_pairing_ended_by_rejoin(
+    conn: &rusqlite::Connection,
+    hex: &str,
+    entry: Option<&RosterEntry>,
+) -> rusqlite::Result<bool> {
+    let class = entry.and_then(|entry| entry.device_class);
+    Ok(matches!(class, None | Some(DeviceClass::Computer))
+        && pairing_ended_by_rejoin(conn, hex, entry)?)
+}
+
+/// [`pairing_ended_by_rejoin`] for a phone, a simulator or a desktop app. A row
+/// without a class may be a computer's, so it doesn't count.
+pub(super) fn device_pairing_ended_by_rejoin(
+    conn: &rusqlite::Connection,
+    peer: PublicKey,
+) -> rusqlite::Result<bool> {
+    let hex = peer.to_hex();
+    let entry = super::roster::roster_entry_conn(conn, &hex)?;
+    let class = entry.as_ref().and_then(|entry| entry.device_class);
+    Ok(matches!(
+        class,
+        Some(DeviceClass::Phone | DeviceClass::Sim | DeviceClass::App)
+    ) && pairing_ended_by_rejoin(conn, &hex, entry.as_ref())?)
 }
 
 /// Whether `target` is a computer this one may open a window for: a
@@ -395,7 +423,9 @@ fn available_target(
             provenance: Provenance::Local(LocalTrust::Pending),
             ..
         }) => Ok(Some(Some(name))),
-        entry if pairing_ended_by_rejoin(tx, &hex, entry.as_ref())? => Ok(Some(Some(name))),
+        entry if computer_pairing_ended_by_rejoin(tx, &hex, entry.as_ref())? => {
+            Ok(Some(Some(name)))
+        }
         Some(_) => Ok(None),
     }
 }
@@ -822,7 +852,7 @@ impl FedStore {
                     [&hex],
                     |row| row.get::<_, bool>(0),
                 )?
-                && !pairing_ended_by_rejoin(
+                && !computer_pairing_ended_by_rejoin(
                     tx,
                     &hex,
                     super::roster::roster_entry_conn(tx, &hex)?.as_ref(),

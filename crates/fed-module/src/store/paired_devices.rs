@@ -263,6 +263,20 @@ fn write(conn: &rusqlite::Connection, state: &DeviceConfiguration) -> rusqlite::
     bump_revision(conn)
 }
 
+/// Drop the device saved by a pairing that a rejoin ended, before
+/// [`record_paired_device`] stores its new pairing. Otherwise the old address,
+/// local session name and display name would stay with the new pairing.
+pub(super) fn forget_ended_device(
+    tx: &rusqlite::Connection,
+    peer: PublicKey,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM paired_devices WHERE public_key_hex = ?1",
+        [peer.to_hex()],
+    )?;
+    Ok(())
+}
+
 /// Store a confirmed peer with its grant. A retry or re-pair preserves the
 /// configured address, local session name and user-selected display name.
 pub(super) fn record_paired_device(

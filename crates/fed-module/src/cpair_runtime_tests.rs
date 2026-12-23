@@ -1381,7 +1381,7 @@ impl Computer {
 
     /// What this computer receives when `peer` is removed and joins again: the
     /// tombstone, then a snapshot whose row says so.
-    async fn observe_rejoin_of(&self, peer: PublicKey, name: &str) {
+    async fn observe_rejoin_of(&self, peer: PublicKey, name: &str, platform: &str) {
         use fed_core::rdv::{DecimalString, LocalTombstoneRecord, RegistryRow};
         assert!(
             self.runtime
@@ -1394,13 +1394,17 @@ impl Computer {
                 })
                 .await
         );
-        assert_eq!(self.offered(peer), "unavailable");
-        let row = |key: PublicKey, name: &str, rejoined: bool| RegistryRow {
+        assert!(self.store.rdv_is_tombstoned(peer).unwrap());
+        let row = |key: PublicKey, name: &str, platform: &str, rejoined: bool| RegistryRow {
             x25519_pubkey_hex: key.to_hex(),
             ed25519_pubkey_hex: "22".repeat(32),
             name: name.into(),
-            platform: "linux".into(),
-            capabilities: vec![fed_core::rdv::FED_SERVE_CAPABILITY.into()],
+            platform: platform.into(),
+            capabilities: if platform == "linux" {
+                vec![fed_core::rdv::FED_SERVE_CAPABILITY.into()]
+            } else {
+                Vec::new()
+            },
             candidates: Vec::new(),
             last_seen_ms: DecimalString::from(4_102_444_700_000),
             online: true,
@@ -1418,8 +1422,8 @@ impl Computer {
             self.runtime
                 .apply_registry_snapshot_retaining(
                     &[
-                        row(self.key(), "This computer", false),
-                        row(peer, name, true)
+                        row(self.key(), "This computer", "linux", false),
+                        row(peer, name, platform, true)
                     ],
                     2,
                     binding,
@@ -1483,7 +1487,7 @@ async fn paired_computers_pair_again_after_one_of_them_rejoined_the_account() {
 
         rejoined.rejoin_after_removal();
         other
-            .observe_rejoin_of(rejoined.key(), "Rejoined computer")
+            .observe_rejoin_of(rejoined.key(), "Rejoined computer", "linux")
             .await;
         assert_eq!(
             rejoined.roster(other.key()).unwrap().0,
@@ -1576,9 +1580,172 @@ async fn a_remembered_pairing_opens_nothing_else() {
     set("UPDATE roster SET device_class = 'app' WHERE peer_pubkey_hex = ?1");
     assert_eq!(a.offered(b.key()), "unavailable");
     assert!(a.hub.open(b.key()).is_err());
+    // A phone pairs by QR code, so it is no candidate here either.
+    set("UPDATE roster SET device_class = 'phone' WHERE peer_pubkey_hex = ?1");
+    assert_ne!(a.offered(b.key()), "available");
+    assert!(a.hub.open(b.key()).is_err());
     set("UPDATE roster SET device_class = 'computer', provenance = 'local_revoked' WHERE peer_pubkey_hex = ?1");
     assert_eq!(a.offered(b.key()), "unavailable");
     assert!(a.hub.open(b.key()).is_err());
+}
+
+async fn computer_with_phone() -> (Computer, PublicKey) {
+    // The key that the QR tests' phone dials with.
+    let phone = crate::runtime::qr_pairing_tests::Fixture::new().phone;
+    let computer = Computer::new(
+        DeviceKeypair::generate().unwrap(),
+        &[(phone, "Test phone")],
+        0xaa,
+    )
+    .await;
+    (computer, phone)
+}
+
+/// The whole QR pairing with the phone, through the real listener and the commit
+/// behind `callosum.pairing_qr_confirm`. Checks that the phone hears the same
+/// answer, and returns whether it was granted.
+async fn pair_by_qr(computer: &Computer, class: &str) -> bool {
+    use fed_core::pairing::{declined_frame, derive_psk, granted_frame};
+    let secret = [9; 32];
+    let id = crate::store::qr_cli_open_managed(
+        &computer.store_path,
+        &derive_psk(computer.key(), &secret),
+        class,
+        None,
+        None,
+        now_ms(),
+    )
+    .unwrap();
+    let mut phone = crate::runtime::qr_pairing_tests::Phone::dial_computer(
+        computer.key(),
+        &secret,
+        computer.addr,
+    )
+    .await;
+    let (row, approval) = crate::store::qr_pending_approval(&computer.store_path, id)
+        .unwrap()
+        .expect("the phone has its words only once the window is pending");
+    let granted =
+        crate::pairing_qr::confirm_managed(&computer.store_path, &row, &phone.words, &approval)
+            .unwrap()
+            .expect("nothing changed since the approval was read");
+    let answer = if granted {
+        granted_frame()
+    } else {
+        declined_frame()
+    };
+    phone.result(&answer).await;
+    granted
+}
+
+/// Settings of a pairing that a new one must not have.
+fn personalize(computer: &Computer, phone: PublicKey) {
+    let conn = rusqlite::Connection::open(&computer.store_path).unwrap();
+    for change in [
+        "UPDATE paired_devices SET name = 'Renamed', address = '192.0.2.7:7000', bind_session = 'old-session' WHERE public_key_hex = ?1",
+        "INSERT INTO peer_sharing (peer_pubkey_hex, module, share, approved_operations, approved_digest) VALUES (?1, 'notes', 'list', '[]', 'digest')",
+        "INSERT INTO device_access_choices (peer_pubkey_hex, pairing_id, position, choice) VALUES (?1, 'old-pairing', 1, '{}')",
+    ] {
+        assert_eq!(conn.execute(change, [phone.to_hex()]).unwrap(), 1);
+    }
+}
+
+/// A phone, a simulator or a desktop app is removed and joins again, or this
+/// computer does. In both cases the old device row is still here, and pairing by
+/// QR code replaces it with what a first pairing would have saved.
+#[tokio::test]
+async fn a_device_pairs_by_qr_again_after_a_rejoin() {
+    for (class, platform) in [("phone", "ios"), ("sim", "ios"), ("app", "macos")] {
+        for device_rejoins in [true, false] {
+            let case = format!("{class}, device rejoins: {device_rejoins}");
+            let (computer, phone) = computer_with_phone().await;
+            assert!(pair_by_qr(&computer, class).await, "{case}");
+            let old = computer.ceremony(phone);
+            personalize(&computer, phone);
+            let name = if device_rejoins {
+                computer
+                    .observe_rejoin_of(phone, "Rejoined phone", platform)
+                    .await;
+                assert_eq!(computer.roster(phone).unwrap().0, "local_pending", "{case}");
+                "Rejoined phone"
+            } else {
+                computer.rejoin_after_removal();
+                assert_eq!(
+                    computer.roster(phone).unwrap().0,
+                    "local_verified",
+                    "{case}"
+                );
+                "Test phone"
+            };
+            assert_eq!(computer.paired_devices()[0].name, "Renamed", "{case}");
+
+            assert!(pair_by_qr(&computer, class).await, "{case}");
+            assert!(computer.ceremony(phone) > old, "{case}");
+            let (provenance, stored_class, _) = computer.roster(phone).unwrap();
+            assert_eq!(
+                (provenance.as_str(), stored_class.as_deref()),
+                ("local_verified", Some(class)),
+                "{case}"
+            );
+            assert_eq!(
+                computer.paired_devices(),
+                [crate::store::PairedDevice {
+                    public_key: phone,
+                    name: name.into(),
+                    address: None,
+                    bind_session: format!("fed-peer-{name}"),
+                    permission_group: None,
+                }],
+                "{case}"
+            );
+            let left: i64 = rusqlite::Connection::open(&computer.store_path)
+                .unwrap()
+                .query_row(
+                    "SELECT (SELECT COUNT(*) FROM peer_sharing WHERE peer_pubkey_hex = ?1 AND module = 'notes')
+                          + (SELECT COUNT(*) FROM device_access_choices WHERE peer_pubkey_hex = ?1)",
+                    [phone.to_hex()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(left, 0, "{case}");
+
+            assert!(
+                !pair_by_qr(&computer, class).await,
+                "the new pairing is a real one again: {case}"
+            );
+        }
+    }
+}
+
+/// A device that is really paired is declined and told so, also after another
+/// sign-in. So is every row that a rejoin doesn't open: one granted by an
+/// organization, a computer's, and one whose class isn't known.
+#[tokio::test]
+async fn qr_pairing_still_declines_a_paired_device() {
+    let (computer, phone) = computer_with_phone().await;
+    assert!(pair_by_qr(&computer, "phone").await);
+    let paired = (computer.ceremony(phone), computer.paired_devices());
+    assert!(!pair_by_qr(&computer, "phone").await);
+    computer.sign_in_again(|_| {}, "another-sign-in");
+    assert!(!pair_by_qr(&computer, "phone").await);
+
+    computer.rejoin_after_removal();
+    for change in [
+        "UPDATE roster SET device_class = 'computer' WHERE peer_pubkey_hex = ?1",
+        "UPDATE roster SET device_class = NULL WHERE peer_pubkey_hex = ?1",
+        "UPDATE roster SET device_class = 'phone', provenance = 'org_member', org = 'org', account = 'account', membership_epoch = 1, grant_ref = 'grant' WHERE peer_pubkey_hex = ?1",
+    ] {
+        rusqlite::Connection::open(&computer.store_path)
+            .unwrap()
+            .execute(change, [phone.to_hex()])
+            .unwrap();
+        assert!(!pair_by_qr(&computer, "phone").await, "{change}");
+    }
+    assert_eq!(
+        (computer.ceremony(phone), computer.paired_devices()),
+        paired,
+        "a declined pairing changes nothing"
+    );
 }
 
 async fn to_code(a: &Computer, b: &Computer) -> (i64, i64) {
