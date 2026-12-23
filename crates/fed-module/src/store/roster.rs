@@ -313,12 +313,6 @@ impl FedStore {
                 return Ok(StoredPairingProof::Absent);
             };
             let android = super::android_proof::stored_proof_conn(&tx, &peer_hex)?;
-            if android.as_ref().is_some_and(|proof| {
-                proof.state == crate::android_proof::ProofState::Waiting
-                    && proof.public_key.is_some()
-            }) {
-                return Ok(StoredPairingProof::Waiting);
-            }
             let (app_attest, key, build_class) = tx.query_row(
                 "SELECT attest_format IS NULL, attest_public_key, build_class
                  FROM roster WHERE peer_pubkey_hex = ?1",
@@ -332,7 +326,13 @@ impl FedStore {
                 },
             )?;
             let Some(key) = key.filter(|_| build_class.as_deref() == Some("production")) else {
-                return Ok(StoredPairingProof::Absent);
+                let waits = android
+                    .is_some_and(|proof| proof.state == crate::android_proof::ProofState::Waiting);
+                return Ok(if waits {
+                    StoredPairingProof::Waiting
+                } else {
+                    StoredPairingProof::Absent
+                });
             };
             let public_key = key.try_into().map_err(|_| rusqlite::Error::InvalidQuery)?;
             if !app_attest

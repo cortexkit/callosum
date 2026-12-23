@@ -2988,7 +2988,9 @@ mod share_sheet {
         let mut routes = HashMap::new();
         let mut channel = scripted_daemon::FIRST_ROUTE_CHANNEL;
         loop {
-            let frame = daemon.next_of(FrameType::Request).await;
+            // Longer than any test moves its clock.
+            let limit = Duration::from_secs(3600);
+            let frame = daemon.next_of_within(FrameType::Request, limit).await;
             let answer = |ty, body: Value| {
                 scripted_daemon::reply(
                     ty,

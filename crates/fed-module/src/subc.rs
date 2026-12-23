@@ -3215,9 +3215,7 @@ impl ConsumerDispatchShared {
                 RouteTarget::ManagementSurface {
                     module_id: module.into(),
                 },
-                // A separate identity from the one used for this computer's own
-                // vault keys, so a fleet guard never receives that identity's grants.
-                BindIdentity::new("callosum-fleet", "callosum-fleet-guard"),
+                fleet_guard_bind_identity(module),
                 pin,
                 body,
                 CallOptions {
@@ -3392,6 +3390,18 @@ fn own_key_bind_identity() -> BindIdentity {
         "callosum-self".to_string(),
         "callosum-own-key-record".to_string(),
     )
+}
+
+/// The route on which a guard gets fleet records. The vault serves Callosum only
+/// on the harness of this computer's own rights and answers any other name with
+/// `not_found`. Every other guard sees a name that carries no rights.
+fn fleet_guard_bind_identity(module: &str) -> BindIdentity {
+    let harness = if module == VAULT_MODULE_ID {
+        own_key_bind_identity().harness
+    } else {
+        "callosum-fleet".to_string()
+    };
+    BindIdentity::new(harness, "callosum-fleet-guard".to_string())
 }
 
 #[async_trait::async_trait]
@@ -5639,7 +5649,11 @@ pub(crate) mod scripted_daemon {
     impl ScriptedDaemon {
         /// The next frame the consumer sent of type `ty`, skipping others.
         pub(crate) async fn next_of(&mut self, ty: FrameType) -> Frame {
-            tokio::time::timeout(Duration::from_secs(30), async {
+            self.next_of_within(ty, Duration::from_secs(30)).await
+        }
+
+        pub(crate) async fn next_of_within(&mut self, ty: FrameType, limit: Duration) -> Frame {
+            tokio::time::timeout(limit, async {
                 loop {
                     let frame = self
                         .received
