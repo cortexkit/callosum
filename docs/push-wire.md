@@ -2002,6 +2002,17 @@ existing vault route and its checks, not a module-declaration digest; they do
 not allow the vault to offer its own declarations. A remote-paired device's
 vault hold applies to this source too (see `callosum.vault_hold_clear` below).
 
+A phone's share sheet opens its own short connection (fed-wire §8.10), and an
+iOS share extension can't prove the genuine app there. So a share connection
+gets only the operations on the fixed `PHONE_SHARE_OPERATIONS` list, and only
+those that the running module declares for `phone`: `upload.begin`,
+`upload.chunk`, `upload.finish`, `upload.abort`, `upload.place` and
+`session.enqueue_user_message` of `occipital`, and `rooms.post` of
+`prefrontal`. The proof that counts there is the accepted one that came with
+the phone's current pairing. The switches below apply to share connections too,
+and an entry in the permission group's `share_operations` keeps working as
+before, without a proof or a declaration.
+
 The device's profile and eligible declarations are the ceiling for access.
 Saved switches can narrow either source. A module-declaration-only request must reach the same spawn,
 incarnation and effective declaration digest that granted it. A mismatch fails
@@ -2045,6 +2056,16 @@ one of these reasons: `requires_unavailable`, `release_build_required`, or
 description and kind. Stale entries for missing operations in running modules
 are omitted. Module and group state is `on`, `off` or `mixed`, ignoring
 unavailable operations.
+
+A phone doesn't have to be connected for this. It counts as proven if its live
+session proved a release build, or if the proof that came with its current
+pairing is stored and accepted. So `release_build_required` means that this
+pairing never proved the genuine app, or that the proof was withdrawn. A live
+session on a withdrawn Android proof still lists the declared operations that
+it is offered. If the stored proof can't be read, the answer is
+`fed_target_unavailable`. This rule is only for these five operations: what a
+phone may call follows its session's own proof. The watch sends a new body when
+a proof is recorded or withdrawn.
 
 Each change specifies `{module}`, `{module, group}`, `{module, view_only: true}`
 or `{module, surface, name}`, plus `enabled`. Off withdraws profile grants as

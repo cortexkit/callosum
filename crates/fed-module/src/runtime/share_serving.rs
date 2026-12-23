@@ -959,8 +959,8 @@ async fn call(
                 // no attempt reached the module (fed-wire §8.8, r6.11).
                 // `Unavailable` and `Internal` carry no such proof, so they
                 // fall through to ambiguous below.
-                // On a declared call it mostly means that the process which
-                // allowed the call is gone, so the phone hears that it can retry.
+                // If a declaration allowed the call, the process that made it is
+                // most likely gone, so the phone hears that it can try again.
                 Some(crate::forwarder::DispatchOutcome::NotDispatched(..)) => {
                     let code = if declared {
                         FED_NOT_READY

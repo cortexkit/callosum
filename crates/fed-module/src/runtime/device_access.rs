@@ -474,7 +474,15 @@ impl RendezvousRuntime {
                 .map_or_else(Vec::new, |peer| peer.expose.clone()),
         };
         let level = if class == DeviceClass::Phone {
-            self.shared.health.proof_level(key)
+            // People also change access while the phone is away. Then the
+            // proof that came with its pairing says what it will be offered.
+            match self.shared.health.proof_level(key) {
+                ProofLevel::Full => ProofLevel::Full,
+                live => store
+                    .pairing_proof(key)
+                    .map_err(|_| unavailable())?
+                    .map_or(live, |_| ProofLevel::Full),
+            }
         } else {
             ProofLevel::None
         };
