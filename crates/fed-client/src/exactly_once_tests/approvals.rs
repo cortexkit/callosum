@@ -1,8 +1,8 @@
 //! Approvals against a fake account service, with the service's recorded phone set.
 //!
-//! The recorded set also covers joining two accounts, a phone's removal of itself and a new
-//! phone's own waiting (`collect`, `refresh`, `withdraw`), which this module doesn't do. The
-//! tests name those routes and fail if the set grows another one.
+//! The recorded set also covers joining two accounts and a new phone's own waiting (`collect`,
+//! `refresh`, `withdraw`), which this module doesn't do. The tests name those routes and fail if
+//! the set grows another one. A device's removal of itself has its own tests in `own_removal`.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -36,6 +36,9 @@ use tokio::{
 };
 
 use super::{check_now::HandClock, GUARD};
+
+#[path = "own_removal.rs"]
+mod own_removal;
 
 const ACCOUNT: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 const ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAW";
@@ -92,6 +95,8 @@ struct Service {
     config: RendezvousConfig,
     replies: Arc<Mutex<HashMap<String, VecDeque<Reply>>>>,
     seen: Arc<Mutex<Vec<(String, String)>>>,
+    /// The request line and headers of every request, in lower case.
+    heads: Arc<Mutex<Vec<String>>>,
     /// Sent as the `Date` header.
     date: Arc<Mutex<Option<&'static str>>>,
     task: tokio::task::JoinHandle<()>,
@@ -110,8 +115,10 @@ impl Service {
         let address = listener.local_addr().unwrap();
         let replies = Arc::<Mutex<HashMap<String, VecDeque<Reply>>>>::default();
         let seen = Arc::<Mutex<Vec<(String, String)>>>::default();
+        let heads = Arc::<Mutex<Vec<String>>>::default();
         let date = Arc::<Mutex<Option<&'static str>>>::default();
         let (queues, requests, clock) = (replies.clone(), seen.clone(), date.clone());
+        let all_heads = heads.clone();
         let task = tokio::spawn(async move {
             let mut silent = Vec::new();
             loop {
@@ -131,6 +138,7 @@ impl Service {
                 }
                 let mut body = vec![0; length];
                 socket.read_exact(&mut body).await.unwrap();
+                all_heads.lock().unwrap().push(head.to_ascii_lowercase());
                 let mut request = head.lines().next().unwrap().split(' ');
                 let (method, target) = (request.next().unwrap(), request.next().unwrap());
                 assert_eq!(method, if length == 0 { "GET" } else { "POST" });
@@ -174,6 +182,7 @@ impl Service {
             },
             replies,
             seen,
+            heads,
             date,
             task,
         };

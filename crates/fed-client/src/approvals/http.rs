@@ -3,7 +3,8 @@
 //!
 //! A signed request whose answer is missing is sent once more, byte for byte. The service keeps
 //! the answer of a used challenge and returns it to the same signature, also after the challenge
-//! has expired, so the repeat can't count twice and needs no second prompt.
+//! has expired, so the repeat can't count twice and needs no second prompt. A device's removal of
+//! itself is the exception: the service returns its answer only until the challenge expires.
 
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
 use tokio::time::{sleep, Instant};
 
-use super::{ApprovalError, Refusal};
+use super::{ApprovalError, Refusal, RemovalChallenge, RemovalResult, RemovalView};
 use crate::{capabilities::device_route_url, renewal::TerminalReason};
 
 const REQUEST_LIMIT: Duration = Duration::from_secs(30);
@@ -36,12 +37,15 @@ pub(super) enum Route {
     RemovalChallenge,
     AuthorizeRemoval,
     CancelRemoval,
+    OwnRemovalChallenge,
+    OwnRemoval,
 }
 
 type Codes = &'static [(u16, &'static str)];
 
 // These lists are the ones of docs/rdv-wire.md §3.6, "Refusals of each route". The three
 // answers to a bad device token and `account_deleted` are read before them.
+/// Every route that takes a device token.
 const EVERY_ROUTE: Codes = &[
     (400, "invalid_request"),
     (401, "auth_failed"),
@@ -72,6 +76,21 @@ const DEVICE_ANSWER: Codes = &[(409, "enrollment_conflict")];
 const APPROVE: Codes = &[(503, "activation_pending")];
 const REMOVAL: Codes = &[(404, "removal_not_found"), (409, "removal_already_decided")];
 const AUTHORIZE: Codes = &[(409, "removal_conflict")];
+// These two replace `EVERY_ROUTE`: without a device token, the service can't refuse one.
+const OWN_REMOVAL_CHALLENGE: Codes = &[
+    (400, "invalid_request"),
+    (404, "removal_not_found"),
+    (429, "rate_limited"),
+    (503, "approval_unavailable"),
+];
+const OWN_REMOVAL: Codes = &[
+    (400, "invalid_request"),
+    (401, "approver_removed"),
+    (403, "account_not_active"),
+    (409, "approver_changed"),
+    (429, "rate_limited"),
+    (503, "approval_unavailable"),
+];
 
 impl Route {
     fn refusals(self) -> &'static [Codes] {
@@ -104,7 +123,13 @@ impl Route {
                 &[EVERY_ROUTE, POST, SIGNED, CARD, ANSWER, REMOVAL, AUTHORIZE]
             }
             Self::CancelRemoval => &[EVERY_ROUTE, POST, SIGNED, CARD, ANSWER, REMOVAL],
+            Self::OwnRemovalChallenge => &[OWN_REMOVAL_CHALLENGE, POST],
+            Self::OwnRemoval => &[OWN_REMOVAL, POST, SIGNED, CARD, ANSWER, AUTHORIZE],
         }
+    }
+
+    fn takes_a_token(self) -> bool {
+        !matches!(self, Self::OwnRemovalChallenge | Self::OwnRemoval)
     }
 
     fn refusal(self, status: u16, body: &Value) -> ApprovalError {
@@ -130,7 +155,9 @@ fn known_refusal(route: Route, status: u16, body: &Value) -> Option<ApprovalErro
     }
     match (status, error) {
         // `revoked` also answers a token that was only replaced by a newer one.
-        (401, "device_token_expired" | "revoked") => return Some(ApprovalError::RenewToken),
+        (401, "device_token_expired" | "revoked") if route.takes_a_token() => {
+            return Some(ApprovalError::RenewToken)
+        }
         (403, "account_deleted") => {
             return Some(ApprovalError::Terminal(TerminalReason::AccountDeleted))
         }
@@ -174,23 +201,24 @@ fn is_no_usable_answer(error: &ApprovalError) -> bool {
 /// Whether this refusal of the repeat also tells that the first request didn't count. The
 /// service gives these only after it looked for the stored answer of the challenge. Every other
 /// one, such as `revoked` or `rate_limited`, may come from a check before that.
-fn settles_the_first(error: &ApprovalError) -> bool {
-    matches!(
-        error,
-        ApprovalError::Refused(Refusal {
-            code: "signature_invalid"
-                | "challenge_expired"
-                | "challenge_spent"
-                | "sequence_exhausted"
-                | "enrollment_conflict"
-                | "enrollment_cancelled"
-                | "enrollment_already_active"
-                | "activation_pending"
-                | "removal_already_decided"
-                | "phone_action_key_conflict",
-            ..
-        })
-    )
+fn settles_the_first(route: Route, error: &ApprovalError) -> bool {
+    let ApprovalError::Refused(refusal) = error else {
+        return false;
+    };
+    match refusal.code {
+        // The service returns the stored answer of a device's own removal only until the
+        // challenge expires. After that it answers like this although the removal may count.
+        "challenge_expired" | "challenge_spent" => route != Route::OwnRemoval,
+        "signature_invalid"
+        | "sequence_exhausted"
+        | "enrollment_conflict"
+        | "enrollment_cancelled"
+        | "enrollment_already_active"
+        | "activation_pending"
+        | "removal_already_decided"
+        | "phone_action_key_conflict" => true,
+        _ => false,
+    }
 }
 
 pub(super) struct Reply<T> {
@@ -263,18 +291,62 @@ impl Http {
         body: &impl Serialize,
         accept: impl Fn(T) -> Option<R>,
     ) -> Result<R, SignedFailure> {
-        let accept = &accept;
-        let attempt = |mut request: Request, limit| {
-            *request.timeout_mut() = Some(limit);
-            async move {
-                let reply = self.send(route, request).await?;
-                accept(reply.value).ok_or(ApprovalError::InvalidReply)
-            }
-        };
         let request = self
             .url(path)
             .and_then(|url| build(self.client.post(url).json(body), bearer))
             .map_err(SignedFailure::NotCounted)?;
+        self.send_signed(route, request, |answer| {
+            accept(answer?).ok_or(ApprovalError::InvalidReply)
+        })
+        .await
+    }
+
+    /// Ask for the challenge of this device's own removal. It takes no device token, so an
+    /// expired one doesn't matter. The route is fixed here so that no other one can be called
+    /// without a token by mistake.
+    pub(super) async fn post_own_removal_challenge(
+        &self,
+        body: &impl Serialize,
+    ) -> Result<Reply<RemovalChallenge>, ApprovalError> {
+        let url = self.url("/v1/device/removals/self/challenge")?;
+        let request = build_open(self.client.post(url).json(body))?;
+        self.send(Route::OwnRemovalChallenge, request).await
+    }
+
+    /// Send this device's signed removal of itself, without a device token, and repeat it as
+    /// [`Self::post_signed`] does. `accept` says whether a view is about the removal that was
+    /// signed. `Ok` means that the service has stored the removal.
+    pub(super) async fn post_own_removal(
+        &self,
+        body: &impl Serialize,
+        accept: impl Fn(&RemovalView) -> bool,
+    ) -> Result<(), SignedFailure> {
+        let request = self
+            .url("/v1/device/removals/self")
+            .and_then(|url| build_open(self.client.post(url).json(body)))
+            .map_err(SignedFailure::NotCounted)?;
+        self.send_signed(Route::OwnRemoval, request, |answer| match answer {
+            Ok(RemovalResult { removal }) if accept(&removal) => Ok(()),
+            Ok(_) => Err(ApprovalError::InvalidReply),
+            // The removal is stored and only a later step failed.
+            Err(ApprovalError::Refused(refusal)) if refusal.code == "removal_conflict" => Ok(()),
+            Err(error) => Err(error),
+        })
+        .await
+    }
+
+    /// `read` turns each of the at most two answers into the result, or into why there is none.
+    async fn send_signed<T: DeserializeOwned, R>(
+        &self,
+        route: Route,
+        request: Request,
+        read: impl Fn(Result<T, ApprovalError>) -> Result<R, ApprovalError>,
+    ) -> Result<R, SignedFailure> {
+        let read = &read;
+        let attempt = |mut request: Request, limit| {
+            *request.timeout_mut() = Some(limit);
+            async move { read(self.send(route, request).await.map(|reply| reply.value)) }
+        };
         // Only a streamed body can't be copied, and this one is a buffer.
         let same = request
             .try_clone()
@@ -291,7 +363,7 @@ impl Http {
         let stored =
             matches!(&first, ApprovalError::Refused(refusal) if refusal.code == "removal_conflict");
         attempt(same, left).await.map_err(|error| {
-            if settles_the_first(&error) && !stored {
+            if settles_the_first(route, &error) && !stored {
                 SignedFailure::NotCounted(error)
             } else {
                 SignedFailure::MayHaveCounted(error)
@@ -341,8 +413,10 @@ impl Http {
 }
 
 fn build(request: RequestBuilder, bearer: &str) -> Result<Request, ApprovalError> {
-    request
-        .bearer_auth(bearer)
-        .build()
-        .map_err(|_| ApprovalError::Transport)
+    build_open(request.bearer_auth(bearer))
+}
+
+/// Without a device token. Only the two requests of a device's own removal go out like this.
+fn build_open(request: RequestBuilder) -> Result<Request, ApprovalError> {
+    request.build().map_err(|_| ApprovalError::Transport)
 }
