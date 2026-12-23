@@ -487,10 +487,9 @@ impl CpairHub {
             attempts: StdMutex::new(0),
         });
         self.live().insert(row.id, Arc::clone(&live));
-        tracing::info!(target: "runtime",
-            "computer pairing window {} opened for {} (fp {}) as the {}",
-            row.id, display_name(&row), &row.target.fingerprint()[..8], row.role.as_str()
-        );
+        tracing::info!(target: "runtime", window_id = row.id, peer_id = %row.target.fingerprint(),
+            name = %display_name(&row), role = row.role.as_str(),
+            "opened a computer pairing window");
         // Watchers see an open window expire at its five minutes even when
         // nothing dials it; an owned window ends by its session's deadline.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -780,7 +779,8 @@ impl CpairHub {
                 {
                     Ok(carrier) => carrier,
                     Err(error) => {
-                        tracing::debug!(target: "runtime", "computer pairing relay pipe failed: {error}");
+                        tracing::debug!(target: "runtime", %error,
+                            "the relay connection for a computer pairing failed");
                         return None;
                     }
                 };
@@ -1199,7 +1199,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         match crate::blocking::run_blocking("pairing session store", move || work(&store)).await {
             Ok(Ok(value)) => Some(value),
             Ok(Err(error)) => {
-                tracing::warn!(target: "runtime", "computer pairing window store write failed: {error}");
+                tracing::warn!(target: "runtime", %error,
+                    "could not write a computer pairing window to the store");
                 None
             }
             Err(_) => None,
@@ -1208,10 +1209,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
 
     /// End the owned window: send `bye` (if any), record how it ended, and
     /// tell its watchers.
-    async fn end(&mut self, bye: Option<ByeCode>, state: CpairState, detail: &'static str) {
+    async fn end(&mut self, bye: Option<ByeCode>, state: CpairState, reason: &'static str) {
         let (id, attempt) = (self.id, self.attempt.clone());
         // The durable end comes first; a bye write can take its whole budget.
-        self.blocking(move |store| store.cpair_end(id, Some(&attempt), state, detail, now_ms()))
+        self.blocking(move |store| store.cpair_end(id, Some(&attempt), state, reason, now_ms()))
             .await;
         // Read how the window ended before the bye, so watchers learn it as
         // soon as the peer does.
@@ -1219,12 +1220,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         if let Some(code) = bye {
             self.send(CpairFrame::Bye(code)).await;
         }
-        tracing::info!(target: "runtime",
-            "computer pairing window {}: attempt ended {} ({detail})", self.id, state.as_str());
+        tracing::info!(target: "runtime", window_id = self.id, state = state.as_str(),
+            reason, "a computer pairing attempt ended");
         // Watchers see this end even if the store write failed: an owned
         // window never goes back to waiting.
         self.hub
-            .settle_terminal(self.id, ended, WatchState::terminal(state, detail));
+            .settle_terminal(self.id, ended, WatchState::terminal(state, reason));
     }
 
     /// The window ended under this attempt (cancelled, replaced or past its
@@ -1428,8 +1429,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                 } else if cancel.is_cancelled() && !self.hub.shutting_down() {
                     self.send(CpairFrame::Bye(ByeCode::Expired)).await;
                 }
-                tracing::debug!(target: "runtime",
-                    "computer pairing window {}: a hold lapsed without pair_commit; the window stays open", self.id);
+                tracing::debug!(target: "runtime", window_id = self.id,
+                    "the hold on a computer pairing window lapsed without a commit; the window stays open");
                 self.hub
                     .settle_hold_lapse(self.id, self.acceptor_attempt, ended);
                 #[cfg(test)]
@@ -1546,8 +1547,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
                 confirm_by_ms: exchange.confirm_by_ms,
             },
         );
-        tracing::info!(target: "runtime",
-            "computer pairing window {}: code shown; waiting up to 120 s for both operators", self.id);
+        tracing::info!(target: "runtime", window_id = self.id,
+            "showing the code of a computer pairing; waiting up to 120 s for both operators");
         let mut local = None;
         let mut peer_confirmed = false;
         let mut answered = false;
@@ -1677,12 +1678,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         match outcome {
             Some(CpairGrantOutcome::Granted) => {}
             Some(CpairGrantOutcome::GrantedJournalRepairFailed(reason)) => {
-                tracing::warn!(target: "runtime",
-                    "computer pairing window {}: trust granted; journal repair failed: {reason}; a future trust import will retire this peer, so re-pair after fixing the journal", self.id);
+                tracing::warn!(target: "runtime", window_id = self.id, error = %reason,
+                    "paired a computer, but could not repair the retirement journal; a later trust import will retire this computer, so pair it again after fixing the journal");
             }
             Some(CpairGrantOutcome::Refused(reason)) => {
-                tracing::warn!(target: "runtime",
-                    "computer pairing window {}: grant refused: {reason}", self.id);
+                tracing::warn!(target: "runtime", window_id = self.id, detail = %reason,
+                    "a computer pairing ended without trust");
                 let ended = self.hub.read_window_end(self.id).await;
                 let bye = match &ended {
                     Some(Ok(Some(row))) if row.state == CpairState::Expired => ByeCode::Expired,
@@ -1715,8 +1716,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
         {
             return self.grant_withdrawn().await;
         }
-        tracing::info!(target: "runtime",
-            "computer pairing window {}: {} paired as a computer", self.id, display_name(&self.window));
+        tracing::info!(target: "runtime", window_id = self.id,
+            peer_id = %self.window.target.fingerprint(), name = %display_name(&self.window),
+            "paired a computer");
         self.hub.publish_end(self.id).await;
         // Sent only after the grant committed. No bye follows it.
         if !self.send(CpairFrame::Granted).await {
@@ -1758,8 +1760,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Session<S> {
             store.cpair_mark_grant_withdrawn(id, generation, &attempt, now_ms())
         })
         .await;
-        tracing::warn!(target: "runtime",
-            "computer pairing window {}: the grant was withdrawn before it took effect; the attempt failed", self.id);
+        tracing::warn!(target: "runtime", window_id = self.id,
+            "the trust of a computer pairing was withdrawn before it took effect; the attempt failed");
         self.hub.settle_terminal(
             self.id,
             None,
@@ -1992,7 +1994,8 @@ async fn dial_relay(
         match tokio::time::timeout(Duration::from_secs(10), control.request_grant(target)).await {
             Ok(Ok(ticket)) => ticket,
             Ok(Err(error)) => {
-                tracing::debug!(target: "runtime", "computer pairing relay grant failed: {error}");
+                tracing::debug!(target: "runtime", %error,
+                    "could not get a relay connection for a computer pairing");
                 return None;
             }
             Err(_) => return None,

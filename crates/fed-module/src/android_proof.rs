@@ -485,13 +485,13 @@ pub(crate) async fn check(
     let key = match verified {
         Ok(Ok(key)) => key,
         Ok(Err(error)) => {
-            tracing::info!(target: "runtime",
-                "{pairing}: Android proof refused: {error} check failed");
+            tracing::info!(target: "runtime", pairing, %error,
+                "refused an Android proof because a check failed");
             return refused(error.refusal());
         }
         Err(_) => {
-            tracing::info!(target: "runtime",
-                "{pairing}: Android proof refused: the check did not finish");
+            tracing::info!(target: "runtime", pairing,
+                "refused an Android proof because its check did not finish");
             return refused(Refusal::Invalid);
         }
     };
@@ -510,16 +510,11 @@ pub(crate) async fn check(
         .and_then(Result::ok)
         .flatten();
     proof.state = proof.judge(list.as_ref(), now_ms());
-    tracing::info!(target: "runtime",
-        "{pairing}: Android proof {}{}: {:?}, {:?}, system {}, patches {}{}",
-        proof.state.name(),
-        proof.state.reason().map_or_else(String::new, |reason| format!(" ({reason})")),
-        key.security_level,
-        key.provisioning,
-        key.os_version.map_or_else(|| "unknown".into(), |version| version.to_string()),
-        key.os_patch_level.map_or_else(|| "unknown".into(), |level| level.to_string()),
-        if key.written_loosely { ", loosely encoded" } else { "" },
-    );
+    tracing::info!(target: "runtime", pairing, state = proof.state.name(),
+        reason = proof.state.reason(), security_level = ?key.security_level,
+        provisioning = ?key.provisioning, os_version = key.os_version,
+        os_patch_level = key.os_patch_level, is_loosely_encoded = key.written_loosely,
+        "checked an Android proof");
     proof
 }
 
@@ -580,8 +575,8 @@ async fn refresh(store: &Arc<FedStore>, waits_after_failure: bool) {
     proofs.note_fetch(installed.is_ok());
     match installed {
         Ok(()) => tracing::info!(target: "runtime", "loaded Google's list of withdrawn keys"),
-        Err(error) => tracing::warn!(target: "runtime",
-            "could not load Google's list of withdrawn keys, keeping the old copy: {error}"),
+        Err(error) => tracing::warn!(target: "runtime", %error,
+            "could not load Google's list of withdrawn keys, keeping the old copy"),
     }
 }
 
@@ -589,12 +584,9 @@ async fn refresh(store: &Arc<FedStore>, waits_after_failure: bool) {
 fn close_changed(store: &FedStore, changes: &[ProofChange]) {
     for change in changes {
         proofs(store).state_changed(change.peer);
-        tracing::info!(target: "runtime",
-            "the Android proof of {} is {} now{}",
-            &change.peer.fingerprint()[..8],
-            change.state.name(),
-            change.state.reason().map_or_else(String::new, |reason| format!(" ({reason})")),
-        );
+        tracing::info!(target: "runtime", peer_id = %change.peer.fingerprint(),
+            state = change.state.name(), reason = change.state.reason(),
+            "the Android proof of a device has a new state");
     }
 }
 
@@ -604,8 +596,8 @@ pub async fn serve(store: Arc<FedStore>, shutdown: CancellationToken) {
     match HttpKeyList::new(KEY_LIST_URL, FETCH_TIMEOUT) {
         Ok(source) => proofs(&store).install_source(Arc::new(source)),
         Err(error) => {
-            tracing::warn!(target: "runtime",
-                "Google's list of withdrawn keys can't be loaded: {error}");
+            tracing::warn!(target: "runtime", %error,
+                "Google's list of withdrawn keys can't be loaded");
         }
     }
     keep_list(store, shutdown).await;
@@ -625,7 +617,7 @@ pub(crate) async fn keep_list(store: Arc<FedStore>, shutdown: CancellationToken)
         .await
         .unwrap_or_else(|_| Ok(Default::default()))
         .unwrap_or_else(|error| {
-            tracing::warn!(target: "runtime", "could not review Android proofs: {error}");
+            tracing::warn!(target: "runtime", %error, "could not review Android proofs");
             Default::default()
         });
         let wait = if upkeep.needed && proofs(&store).source.get().is_some() {

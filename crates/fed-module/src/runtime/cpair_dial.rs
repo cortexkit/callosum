@@ -23,10 +23,8 @@ pub(crate) fn cpair_direct_candidates(
     let stored = match store.rdv_candidates_with_timing(target) {
         Ok(stored) => stored,
         Err(error) => {
-            tracing::warn!(target: "runtime",
-                "computer pairing: could not read candidates for {}: {error}",
-                &target.fingerprint()[..8]
-            );
+            tracing::warn!(target: "runtime", peer_id = %target.fingerprint(), %error,
+                "computer pairing: could not read the candidates of the other computer");
             return Vec::new();
         }
     };

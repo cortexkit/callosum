@@ -44,7 +44,8 @@ pub async fn handle_identity_read(
         };
     };
     let Some(ed25519_pubkey_hex) = keypair.cloud_signing_public_hex() else {
-        tracing::error!(target: "callosum", "callosum.identity_read requested without an Ed25519 signing key");
+        tracing::error!(target: "callosum",
+            "this computer's identity was requested, but it has no Ed25519 signing key");
         return HandlerOutcome::Error {
             code: "fed_internal".to_string(),
             message: "device identity signing key is unavailable".to_string(),
@@ -78,7 +79,8 @@ pub(crate) async fn resolve_account_name(
     {
         Ok(lookup) => identity_account_name(Some(lookup)),
         Err(failed) => {
-            tracing::warn!(target: "callosum", "callosum.identity_read registry name lookup failed: {failed}; omitting account_name");
+            tracing::warn!(target: "callosum", error = %failed,
+                "the task that reads this computer's account name failed; leaving the name out");
             None
         }
     }
@@ -95,7 +97,8 @@ fn identity_account_name(
         Some(Ok(Some(name))) if !name.is_empty() => Some(name),
         Some(Ok(_)) => None,
         Some(Err(error)) => {
-            tracing::warn!(target: "callosum", "callosum.identity_read registry name lookup failed: {error}; omitting account_name");
+            tracing::warn!(target: "callosum", %error,
+                "could not read this computer's account name; leaving the name out");
             None
         }
         None => None,
@@ -176,11 +179,13 @@ fn inventory_or_log(
     match lookup {
         Ok(Ok(reply)) => Some(reply),
         Ok(Err(error)) => {
-            tracing::warn!(target: "callosum", "callosum.devices_read store lookup failed: {error}");
+            tracing::warn!(target: "callosum", %error,
+                "could not read the paired devices from the store");
             None
         }
         Err(error) => {
-            tracing::warn!(target: "callosum", "callosum.devices_read lookup task failed: {error}");
+            tracing::warn!(target: "callosum", %error,
+                "the task that reads the paired devices failed");
             None
         }
     }
@@ -496,29 +501,9 @@ mod tests {
 
     /// Run `f` with a subscriber that records every event, and return the log.
     fn captured_log(f: impl FnOnce()) -> String {
-        use std::sync::{Arc, Mutex};
-        #[derive(Clone)]
-        struct LogBuffer(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for LogBuffer {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let output = LogBuffer(Arc::new(Mutex::new(Vec::new())));
-        let writer = output.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::DEBUG)
-            .with_writer(move || writer.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, f);
-        let bytes = output.0.lock().unwrap().clone();
-        String::from_utf8(bytes).unwrap()
+        let log = crate::rdv_control::test_log::CapturedLog::up_to(tracing::Level::DEBUG);
+        log.during(f);
+        log.text()
     }
 
     #[test]
@@ -544,7 +529,7 @@ mod tests {
         assert_eq!(result, None);
         assert!(log.contains("WARN"), "{log}");
         assert!(
-            log.contains("callosum.identity_read registry name lookup failed"),
+            log.contains("could not read this computer's account name"),
             "{log}"
         );
         assert!(log.contains("disk image is malformed"), "{log}");

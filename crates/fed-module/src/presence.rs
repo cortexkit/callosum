@@ -107,7 +107,8 @@ pub(crate) fn add_to_snapshot(snapshot: &mut Value, version: &str, supports_watc
 /// computer must never be told "no such request" or "no key" because of it:
 /// those answers are final, and the same read can succeed a moment later.
 fn read_failed(read: &str, error: impl std::fmt::Display) -> &'static str {
-    tracing::warn!(target: "presence", "{read} failed: {error}");
+    tracing::warn!(target: "presence", operation = read, %error,
+        "a read for a confirmation request failed");
     "internal"
 }
 
@@ -1493,9 +1494,11 @@ impl PresenceRegistry {
         {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
-                tracing::warn!(target: "presence", "presence audit append failed: {error}")
+                tracing::warn!(target: "presence", %error,
+                    "could not write the audit row of a confirmation request")
             }
-            Err(error) => tracing::warn!(target: "presence", "presence audit task failed: {error}"),
+            Err(error) => tracing::warn!(target: "presence", %error,
+                "the task that writes the audit row of a confirmation request failed"),
         }
     }
 

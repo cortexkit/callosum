@@ -160,14 +160,16 @@ pub(crate) async fn candidates(
             response(candidates_reply(&candidates, &automatic_shares))
         }
         Ok(Err(failure)) => {
-            tracing::warn!(target: "callosum", "callosum.pairing_candidates_read store read failed: {failure}");
+            tracing::warn!(target: "callosum", error = %failure,
+                "could not read the pairing candidates from the store");
             error(
                 "fed_target_unavailable",
                 "could not read pairing candidates",
             )
         }
         Err(failure) => {
-            tracing::warn!(target: "callosum", "callosum.pairing_candidates_read task failed: {failure}");
+            tracing::warn!(target: "callosum", error = %failure,
+                "the task that reads the pairing candidates failed");
             error(
                 "fed_target_unavailable",
                 "could not read pairing candidates",
@@ -233,11 +235,12 @@ async fn unpair_peer(pairing: Option<&Arc<LocalPairing>>, value: &Value) -> Hand
             "no device with that fingerprint is paired or on the roster",
         ),
         Ok(Err(UnpairError::Storage(message))) => {
-            tracing::warn!(target: "callosum", "callosum.unpair failed: {message}");
+            tracing::warn!(target: "callosum", error = %message, "could not unpair a device");
             error("fed_target_unavailable", &message)
         }
         Err(failure) => {
-            tracing::warn!(target: "callosum", "callosum.unpair task failed: {failure}");
+            tracing::warn!(target: "callosum", error = %failure,
+                "the task that unpairs a device failed");
             error(
                 "fed_target_unavailable",
                 "unpair stopped before it finished; read the devices and unpair again",
@@ -335,7 +338,8 @@ pub async fn open(
         Ok(Ok(Some(target))) => target,
         Ok(Ok(None)) => return not_available(),
         Ok(Err(failure)) => {
-            tracing::warn!(target: "callosum", "callosum.pairing_computer_open lookup failed: {failure}");
+            tracing::warn!(target: "callosum", error = %failure,
+                "could not look up the computer to pair with");
             return error(
                 "fed_target_unavailable",
                 "could not read pairing candidates",
@@ -369,7 +373,8 @@ pub async fn open(
             "this computer has no machine id yet; restart the daemon and try again",
         ),
         Ok(Err(CpairOpenError::Store(failure))) => {
-            tracing::warn!(target: "callosum", "callosum.pairing_computer_open failed: {failure}");
+            tracing::warn!(target: "callosum", error = %failure,
+                "could not open a computer pairing window");
             error("fed_target_unavailable", "could not open a computer pairing window")
         }
         Err(_) => error("fed_target_unavailable", "could not open a computer pairing window"),
@@ -608,7 +613,8 @@ pub async fn cancel(
         Ok(Ok(Some(_))) => response(json!({})),
         Ok(Ok(None)) => error("fed_pairing_not_found", "no pairing window has that id"),
         Ok(Err(failure)) => {
-            tracing::warn!(target: "callosum", "callosum.pairing_cancel failed: {failure}");
+            tracing::warn!(target: "callosum", error = %failure,
+                "could not cancel a pairing window");
             error(
                 "fed_target_unavailable",
                 "could not cancel the pairing window",

@@ -853,7 +853,11 @@ struct Notices {
 
 impl Notices {
     fn inconsistent(&mut self, row: &QrWindow, reason: &str) -> Vec<Notice> {
-        tracing::error!(window_id = row.id, reason, "QR pairing store inconsistency");
+        tracing::error!(
+            window_id = row.id,
+            detail = reason,
+            "QR pairing store inconsistency"
+        );
         self.ended = true;
         vec![Notice::Expired]
     }

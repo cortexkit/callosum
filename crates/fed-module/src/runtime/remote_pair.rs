@@ -720,11 +720,18 @@ impl RemotePairHub {
             for retry in 0..3 {
                 match store.remote_pair_mark_dead(row.wire, failure.save_receipt) {
                     Ok(true) => break,
-                    Ok(false) => return store.remote_pair_was_granted(row.wire).map(|granted| {
-                        if granted { wire::DoneOutcome::Granted } else { wire::DoneOutcome::NotGranted }
-                    }),
+                    Ok(false) => {
+                        return store.remote_pair_was_granted(row.wire).map(|granted| {
+                            if granted {
+                                wire::DoneOutcome::Granted
+                            } else {
+                                wire::DoneOutcome::NotGranted
+                            }
+                        })
+                    }
                     Err(error) if retry == 2 => {
-                        tracing::warn!(target: "runtime", "remote pairing window invalidation failed: {error}");
+                        tracing::warn!(target: "runtime", %error,
+                            "remote pairing window invalidation failed");
                         // The confirmer still needs a final answer. The
                         // window's cancellation was set before this fence, and
                         // the grant transaction checks it, so a grant that
@@ -732,7 +739,11 @@ impl RemotePairHub {
                         // this read fails, nothing is sent and the confirmer
                         // reports the result as unknown.
                         return store.remote_pair_was_granted(row.wire).map(|granted| {
-                            if granted { wire::DoneOutcome::Granted } else { wire::DoneOutcome::NotGranted }
+                            if granted {
+                                wire::DoneOutcome::Granted
+                            } else {
+                                wire::DoneOutcome::NotGranted
+                            }
                         });
                     }
                     Err(_) => std::thread::sleep(Duration::from_millis(25)),
@@ -741,12 +752,14 @@ impl RemotePairHub {
             for retry in 0..3 {
                 match store.remote_pair_end(&row, failure.cause, failure.save_receipt) {
                     Ok(_) => return Ok(wire::DoneOutcome::NotGranted),
-                    Err(error) if retry == 2 => tracing::warn!(target: "runtime", "remote pairing window cleanup failed: {error}"),
+                    Err(error) if retry == 2 => tracing::warn!(target: "runtime", %error,
+                        "remote pairing window cleanup failed"),
                     Err(_) => std::thread::sleep(Duration::from_millis(25)),
                 }
             }
             Ok(wire::DoneOutcome::NotGranted)
-        }).await;
+        })
+        .await;
         self.remove_target(window);
         if let Ok(Ok(mut outcome)) = outcome {
             // Cancellation can race a commit. A durable grant reported by

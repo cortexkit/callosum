@@ -250,7 +250,8 @@ impl ConsentKeys {
             Ok(Some(registered)) => registered,
             Ok(None) => return unavailable("this phone is not paired"),
             Err(error) => {
-                tracing::warn!(target: "consent", "consent key registration failed: {error}");
+                tracing::warn!(target: "consent", %error,
+                    "could not store the approval key of a device");
                 return unavailable("the approval key could not be stored");
             }
         };
@@ -260,8 +261,8 @@ impl ConsentKeys {
             ConsentKeyRegistration::AlreadyRegistered => "already_registered",
             ConsentKeyRegistration::Replaced => "replaced",
         };
-        tracing::info!(target: "consent",
-            "phone {} {state} an approval key", &peer.fingerprint()[..8]);
+        tracing::info!(target: "consent", peer_id = %peer.fingerprint(), state,
+            "a phone sent its approval key");
         if outcome == ConsentKeyRegistration::Replaced {
             let peer_name = peer_name.to_owned();
             let notice = async move {
@@ -315,7 +316,8 @@ impl ConsentKeys {
             }
             Ok(Ok(None)) => unavailable("this device is not paired"),
             Ok(Err(error)) => {
-                tracing::warn!(target: "consent", "consent key read failed: {error}");
+                tracing::warn!(target: "consent", %error,
+                    "could not read the approval key of a device");
                 unavailable("the approval key could not be read")
             }
             Err(_) => unavailable("the approval key could not be read"),
@@ -348,7 +350,8 @@ async fn remove(
         Ok(Some(removed)) => respond(json!({"state": if removed { "removed" } else { "none" }})),
         Ok(None) => unavailable("this device is not paired"),
         Err(error) => {
-            tracing::warn!(target: "consent", "consent key removal failed: {error}");
+            tracing::warn!(target: "consent", %error,
+                "could not remove the approval key of a device");
             unavailable("the approval key could not be removed")
         }
     }

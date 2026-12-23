@@ -1094,27 +1094,8 @@ async fn recv_terminal(peer: &mut ScriptedDialer) -> CpairFrame {
 
 #[test]
 fn cpair_grant_publication_timeout_sends_granted_and_warns_once() {
-    #[derive(Clone, Default)]
-    struct LogBuffer(Arc<StdMutex<Vec<u8>>>);
-    impl std::io::Write for LogBuffer {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let logs = LogBuffer::default();
-    let writer = logs.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .with_writer(move || writer.clone())
-        .finish();
-    tracing::subscriber::with_default(subscriber, || {
+    let logs = crate::rdv_control::test_log::CapturedLog::up_to(tracing::Level::WARN);
+    logs.during(|| {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1138,7 +1119,7 @@ fn cpair_grant_publication_timeout_sends_granted_and_warns_once() {
                     "the stored device policy was not applied"
                 );
                 assert_eq!(computer.roster(key).unwrap().0, "local_verified");
-                let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+                let text = logs.text();
                 let warning: Vec<_> = text
                     .lines()
                     .filter(|line| line.contains("ordinary admission publication timed out"))
