@@ -36,7 +36,8 @@ pub enum ApprovalError {
     /// The device token can't be read, or it belongs to another device key.
     WrongCredential,
     /// The device token, the registered approval key and the card aren't all of one account
-    /// and one device.
+    /// and one device. For a device's own removal, the approval key is of another account or
+    /// device than the one to remove.
     AccountMismatch,
     /// The saved registration of the approval key is damaged. Register a key.
     InvalidRegistration,
@@ -54,8 +55,8 @@ pub enum ApprovalError {
     Refused(Refusal),
     /// The service's answer isn't one that belongs to this route.
     InvalidReply,
-    /// The service asked for a signature over something else than the card on the screen or
-    /// the key being registered. The approval key wasn't used.
+    /// The service asked for a signature over something else than the card on the screen, the
+    /// key being registered or this device's own removal. Nothing was signed.
     ChallengeMismatch,
     /// The device's own Ed25519 key couldn't sign, or signed with another key than it names.
     DeviceKey,

@@ -1,4 +1,5 @@
-//! Answering new devices and removals from a phone (`docs/rdv-wire.md` §3.6).
+//! Answering new devices and removals from a phone, and a device's removal of itself
+//! (`docs/rdv-wire.md` §3.6).
 //!
 //! A phone signs each answer with a P-256 key in its secure hardware, and the key store asks
 //! the person every time. So one card that the person looked at leads to one prompt and one
@@ -8,17 +9,23 @@
 //! If no usable answer to a signed request comes back, exactly the same request is sent once
 //! more, about a second later. The service returns the stored answer to it, so nothing counts
 //! twice and nobody is asked twice. Without an answer to the repeat either, the result is
-//! [`Outcome::Unconfirmed`] or [`ApprovalError::RegistrationUnconfirmed`].
+//! [`Outcome::Unconfirmed`], [`OwnRemoval::Unconfirmed`] or
+//! [`ApprovalError::RegistrationUnconfirmed`].
 //!
 //! The order is: [`ApprovalClient::register_key`] once for each enrollment of the phone, then
 //! [`ApprovalClient::list`], then [`ApprovalClient::decide`] with one of the listed cards.
-//! Cards can't be built or changed by the app, and nothing here signs or sends without one.
+//! Cards can't be built or changed by the app, and no card is answered without one.
+//!
+//! [`ApprovalClient::remove_this_device`] takes the device itself off the account, for an app's
+//! "Sign out". It needs no card and no valid device token, and it also works for a device that
+//! has no approval key.
 //!
 //! The process must have a default `rustls` crypto provider before a client is created, as for
 //! every other HTTP client of this library.
 
 mod error;
 mod http;
+mod own_removal;
 mod patience;
 
 use std::{collections::HashSet, sync::Arc, time::Duration};
@@ -46,6 +53,7 @@ pub use fed_core::rdv::{
     approval_key::P256PublicKey,
     approval_wire::{EnrollmentView, PairMachine, PhoneRegistration, PredecessorView, RemovalView},
 };
+pub use own_removal::{ApprovalKey, OwnRemoval};
 
 use crate::{account_deletion::required_nullable, control::wire::decode_device_token_claims};
 use http::{Http, Reply, Route, SignedFailure};

@@ -819,11 +819,44 @@ impl RemovalChallenge {
         self.transcript_for(action)
     }
 
+    /// The line with which a device removes itself, signed by its device key. Every member of
+    /// the challenge must name this device as both the target and the one who asks.
     pub fn build_self(
         &self,
         account: &str,
         device_id: &str,
         ed25519: &str,
+    ) -> Result<bytes::Transcript, String> {
+        self.build_self_with_key(account, device_id, ed25519, "-")
+    }
+
+    /// The same checks for a phone that has registered an approval key, which then signs in
+    /// place of the device key. The challenge must also name the lifecycle, approval generation
+    /// and key id of that registration.
+    pub fn build_self_for_phone(
+        &self,
+        ed25519: &str,
+        phone: &PhoneRegistration,
+    ) -> Result<bytes::Transcript, String> {
+        phone.validate()?;
+        require(
+            self.lifecycle_generation == phone.lifecycle_generation
+                && self.actor_approval_generation == phone.approval_generation,
+        )?;
+        self.build_self_with_key(
+            &phone.account,
+            &phone.device_id,
+            ed25519,
+            &phone.phone_key_id,
+        )
+    }
+
+    fn build_self_with_key(
+        &self,
+        account: &str,
+        device_id: &str,
+        ed25519: &str,
+        actor_key_id: &str,
     ) -> Result<bytes::Transcript, String> {
         checked_code(
             &self.target_roster,
@@ -843,7 +876,7 @@ impl RemovalChallenge {
                 && self.removal_version == "1"
                 && self.actor_roster == "rendezvous"
                 && self.actor_device_id == device_id
-                && self.actor_key_id == "-"
+                && self.actor_key_id == actor_key_id
                 && self.actor_approval_generation == self.target_approval_generation,
         )?;
         self.transcript_for("authorize")
@@ -1436,5 +1469,94 @@ mod tests {
             differs.build(&view, "approve", X_ACTOR).unwrap_err(),
             "challenge or view context does not match the requested card"
         );
+    }
+
+    /// The recorded challenge of a phone that removes itself with its approval key, and that
+    /// phone's registration.
+    fn own_removal() -> (Value, PhoneRegistration) {
+        let set: Value = serde_json::from_str(include_str!(
+            "../../../../test-vectors/device-approval-phone/routes.json"
+        ))
+        .unwrap();
+        let route = set["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|route| route["route"] == "selfRevoke")
+            .unwrap();
+        let challenge: Value =
+            serde_json::from_str(route["challenge_body"].as_str().unwrap()).unwrap();
+        let text = |name: &str| challenge[name].as_str().unwrap().to_owned();
+        let phone = PhoneRegistration {
+            account: text("account"),
+            lifecycle_generation: text("lifecycle_generation"),
+            device_id: text("target_device_id"),
+            approval_generation: text("target_approval_generation"),
+            phone_key_id: text("actor_key_id"),
+            p256_pubkey_hex: route["proofs"][0]["public_key_hex"]
+                .as_str()
+                .unwrap()
+                .into(),
+        };
+        (challenge, phone)
+    }
+
+    #[test]
+    fn a_phone_builds_its_own_removal_only_for_its_registered_key() {
+        let (recorded, phone) = own_removal();
+        let ed25519 = recorded["ed25519_pubkey_hex"].as_str().unwrap();
+        let read = |value: &Value| serde_json::from_value::<RemovalChallenge>(value.clone());
+        let good = read(&recorded).unwrap();
+        let line = good.build_self_for_phone(ed25519, &phone).unwrap();
+        assert_eq!(line.as_str(), good.transcript);
+        assert!(line
+            .as_str()
+            .starts_with("ck-phone-device-removal-authorize-v1|"));
+
+        // The device key's form and the approval key's form never accept each other's challenge.
+        assert!(good
+            .build_self(&phone.account, &phone.device_id, ed25519)
+            .is_err());
+        let mut for_device_key = good.clone();
+        for_device_key.actor_key_id = "-".into();
+        let mut fields: Vec<&str> = good.transcript.split('|').collect();
+        fields[0] = "ck-device-removal-authorize-v1";
+        fields[14] = "-";
+        for_device_key.transcript = fields.join("|");
+        for_device_key
+            .build_self(&phone.account, &phone.device_id, ed25519)
+            .unwrap();
+        assert!(for_device_key
+            .build_self_for_phone(ed25519, &phone)
+            .is_err());
+
+        assert!(good.build_self_for_phone(ACTOR_ED, &phone).is_err());
+        for (member, value) in [
+            ("account", "01ARZ3NDEKTSV4RRFFQ69G5FAZ"),
+            ("lifecycle_generation", "1"),
+            ("device_id", X_ACTOR),
+            ("approval_generation", "4"),
+            ("phone_key_id", "01ARZ3NDEKTSV4RRFFQ69G5FAZ"),
+            ("p256_pubkey_hex", "04"),
+        ] {
+            let mut other = serde_json::to_value(&phone).unwrap();
+            other[member] = json!(value);
+            let other: PhoneRegistration = serde_json::from_value(other).unwrap();
+            assert!(
+                good.build_self_for_phone(ed25519, &other).is_err(),
+                "{member}"
+            );
+        }
+        for member in recorded.as_object().unwrap().keys() {
+            let mut bad = recorded.clone();
+            bad[member] = json!(format!("{}1", recorded[member].as_str().unwrap()));
+            assert!(
+                read(&bad)
+                    .unwrap()
+                    .build_self_for_phone(ed25519, &phone)
+                    .is_err(),
+                "{member}"
+            );
+        }
     }
 }
