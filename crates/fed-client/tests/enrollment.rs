@@ -879,7 +879,8 @@ async fn an_enrollment_whose_answer_was_lost_is_sent_again_unchanged() {
 }
 
 /// The repeat of a lost request can be refused although the first one counted, for example because
-/// the sign-in ran out in between. The service gives the enrollment back only to the same key.
+/// the sign-in ran out in between. If the first one let the device in at once, the service gives
+/// its answer again only to a request that names the same push sealing key.
 #[tokio::test]
 async fn a_refused_repeat_keeps_the_key_of_the_lost_request() {
     timeout(Duration::from_secs(30), async {
@@ -2074,7 +2075,7 @@ async fn poll_keeps_waiting_after_a_fault_as_the_service_reports_it() {
 
 /// A device can be approved and removed again before it collected its sign-in, for example because
 /// its lid was closed. The service then reports the enrollment as `removed`. That ends the request.
-/// If it stays, the device can neither finish it, nor withdraw it, nor start another one.
+/// If the saved request stays, the device can neither finish it, nor withdraw it, nor start another.
 #[tokio::test]
 async fn a_device_removed_before_it_collected_can_join_again() {
     timeout(Duration::from_secs(30), async {
