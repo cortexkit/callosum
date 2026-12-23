@@ -2521,6 +2521,7 @@ Vectors 4–9 require deterministic fault-injection hooks in the implementation 
 ## 14d. Conformance checklist (QR pairing, §3.6)
 
 The `fed-pairing-v1` vectors drive these, through each implementation's real responder or initiator path.
+The [`fed-pairing-relay-v1`](../test-vectors/fed-pairing-relay-v1/) vectors record complete relay pairing exchanges, including direct fallback, attestation, and refusal.
 
 1. **Bytes:** the QR codec and every refusal, the PSK, the three-output HKDF, messages 1 and 2 with fixed keys and ephemerals, the handshake hash, and the four confirmation words, all byte-identical to the vectors.
 2. **Zero bytes on every refusal:** a wrong secret, an expired or used window, no window, a plain IK message 1 from an unpinned key, and a replayed message 1 each get no response byte.

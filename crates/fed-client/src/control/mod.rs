@@ -66,7 +66,8 @@ pub use relay::{
 };
 #[cfg(test)]
 pub(crate) use relay::{
-    relay_control_channel_with_clock, PendingRelayGrants as TestPendingRelayGrants,
+    relay_control_channel_with_clock, send_relay_open as test_send_relay_open,
+    GrantRoute as TestGrantRoute, PendingRelayGrants as TestPendingRelayGrants,
 };
 pub use wire::decode_device_token_account_id;
 
