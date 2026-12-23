@@ -130,11 +130,8 @@ impl LedgerReachability {
             Ok(LedgerRetentionResult::Noop) => self.give_back(claimed_ms),
             Err(error) => {
                 self.give_back(claimed_ms);
-                tracing::error!(target: "ledger",
-                    "serving ledger retention pass failed for {}: {}",
-                    self.peer_fp,
-                    error
-                );
+                tracing::error!(target: "ledger", peer_id = %self.peer_fp, %error,
+                    "a retention pass over the call ledger failed");
             }
         }
     }
@@ -161,11 +158,8 @@ impl LedgerReachability {
             Ok(LedgerRetentionResult::Noop) => self.give_back(claimed_ms),
             Err(error) => {
                 self.give_back(claimed_ms);
-                tracing::error!(target: "ledger",
-                    "serving ledger reachable-time close flush failed for {}: {}",
-                    self.peer_fp,
-                    error
-                );
+                tracing::error!(target: "ledger", peer_id = %self.peer_fp, %error,
+                    "could not flush the call ledger while a session closed");
             }
         }
         // A failed flush leaves the time in memory only, where a restart loses
@@ -329,12 +323,9 @@ impl LedgerRetention {
             }
             Ok(None) => {}
             Err(error) => {
-                tracing::error!(target: "ledger",
-                    "serving ledger watermark update failed for {}:{}: {}",
-                    self.peer_fp,
-                    watermark.seq,
-                    error
-                );
+                tracing::error!(target: "ledger", peer_id = %self.peer_fp, seq = watermark.seq,
+                    %error,
+                    "could not update the confirmed position in the call ledger");
             }
         }
     }
@@ -377,12 +368,9 @@ impl LedgerRetention {
         {
             Ok(meta) => meta.and_then(|meta| meta.confirmed_watermark_seq),
             Err(error) => {
-                tracing::warn!(target: "ledger",
-                    "serving ledger watermark read failed for {}:{}; writing it instead: {}",
-                    self.peer_fp,
-                    watermark.seq,
-                    error
-                );
+                tracing::warn!(target: "ledger", peer_id = %self.peer_fp, seq = watermark.seq,
+                    %error,
+                    "could not read the confirmed position in the call ledger; writing it instead");
                 None
             }
         };
@@ -663,12 +651,8 @@ impl EffectAdmission for LedgerAdmission {
         match self.store.abandon_admitted(peer_fp, effect) {
             Ok(()) => true,
             Err(error) => {
-                tracing::error!(target: "ledger",
-                    "serving ledger orphan release refused for {}:{}: {}",
-                    effect.incarnation,
-                    effect.seq,
-                    error
-                );
+                tracing::error!(target: "ledger", effect_id = %effect, %error,
+                    "the call ledger refused to release a call");
                 false
             }
         }

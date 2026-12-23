@@ -1,27 +1,42 @@
-use std::cell::RefCell;
-use std::sync::Once;
+use std::sync::{Arc, Mutex};
 
 use fed_core::catalog::{translate_snapshot, CatalogNegotiation, RemoteModule};
 use fed_core::frame::parse_header;
 use serde_json::{json, Value};
+use tracing::{field, span, Event, Level, Metadata, Subscriber};
 
-struct Capture;
-thread_local! {
-    static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-}
+/// Collects the text of every warning.
+#[derive(Clone, Default)]
+struct Capture(Arc<Mutex<Vec<String>>>);
 
-impl log::Log for Capture {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.level() == log::Level::Warn
+impl Subscriber for Capture {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        *metadata.level() == Level::WARN
     }
 
-    fn log(&self, record: &log::Record<'_>) {
-        if self.enabled(record.metadata()) {
-            WARNINGS.with(|warnings| warnings.borrow_mut().push(record.args().to_string()));
+    fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+        span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        struct Text(String);
+        impl field::Visit for Text {
+            fn record_debug(&mut self, field: &field::Field, value: &dyn std::fmt::Debug) {
+                self.0 += &format!("{field}={value:?} ");
+            }
         }
+        let mut text = Text(String::new());
+        event.record(&mut text);
+        self.0.lock().unwrap().push(text.0);
     }
 
-    fn flush(&self) {}
+    fn enter(&self, _: &span::Id) {}
+
+    fn exit(&self, _: &span::Id) {}
 }
 
 fn tool_module(id: &str) -> Value {
@@ -32,18 +47,17 @@ fn tool_module(id: &str) -> Value {
 }
 
 fn translate_with_warnings(snapshot: &Value) -> (Vec<RemoteModule>, Vec<String>) {
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
-        log::set_logger(&Capture).unwrap();
-        log::set_max_level(log::LevelFilter::Warn);
-    });
-    WARNINGS.with(|warnings| warnings.borrow_mut().clear());
+    let log = Capture::default();
+    // With a single subscriber in the process, tracing would let the thread that
+    // reaches a log call first decide for all threads whether it is wanted.
+    let _second = tracing::Dispatch::new(log.clone());
+    let _guard = tracing::subscriber::set_default(log.clone());
     let modules = translate_snapshot(
         &serde_json::to_vec(snapshot).unwrap(),
         CatalogNegotiation::default(),
     )
     .expect("an unusable module must not reject its snapshot");
-    let warnings = WARNINGS.with(|warnings| std::mem::take(&mut *warnings.borrow_mut()));
+    let warnings = std::mem::take(&mut *log.0.lock().unwrap());
     (modules, warnings)
 }
 

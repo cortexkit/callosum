@@ -798,7 +798,8 @@ impl FedStore {
             Err(error) => {
                 // Owned windows end only by a grant or for good: a grant that
                 // can't start fails the window.
-                tracing::warn!(target: "store", "computer pairing grant: {error}");
+                tracing::warn!(target: "store", %error,
+                    "computer pairing grant failed: the roster retirement journal could not be locked");
                 self.cpair_end(id, Some(attempt), CpairState::Failed, "interrupted", now)?;
                 return Ok(CpairGrantOutcome::Refused(
                     "the roster retirement journal could not be locked",

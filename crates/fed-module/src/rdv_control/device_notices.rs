@@ -41,7 +41,7 @@ pub(super) async fn record_and_log(
             &binding,
             owned.notice_context().expect("typed device notice"),
             unix_now_ms(),
-            || tracing::info!(target: "rdv-control", "{line}"),
+            line,
         )
     })
     .await?
@@ -49,35 +49,54 @@ pub(super) async fn record_and_log(
     Ok(())
 }
 
-fn notice_line(payload: &SignedPayload) -> Result<String, ControlError> {
+/// Check a notice and prepare its log line, to be written once the notice is stored.
+fn notice_line(payload: &SignedPayload) -> Result<Box<dyn FnOnce() + Send>, ControlError> {
     Ok(match payload {
         SignedPayload::DeviceApprovalPending(n) => {
             let code = n.enrollment.validate().map_err(ControlError::Protocol)?;
             let name = escaped_name(&n.enrollment.device_name);
-            format!(
-                "A new device is waiting for approval: {name}, code {code}. Review it with `ck callosum devices list`."
-            )
+            Box::new(move || {
+                tracing::info!(target: "rdv-control", %name, detail = %format_args!("code {code}"),
+                    "a new device is waiting for approval; review it with `ck callosum devices list`");
+            })
         }
         SignedPayload::DeviceRemovalPending(n) => {
             let code = n.removal.validate().map_err(ControlError::Protocol)?;
             let name = escaped_name(&n.removal.device_name);
             let time = card_time_utc(&n.removal.execute_after_ms);
-            format!(
-                "A device is scheduled for removal: {name}, code {code}, at {time}. Cancel it with `ck callosum devices removal-cancel` if you didn't ask for this."
-            )
+            Box::new(move || {
+                tracing::info!(target: "rdv-control", %name, detail = %format_args!("code {code}"), %time,
+                    "a device is scheduled for removal; cancel it with `ck callosum devices removal-cancel` if you didn't ask for this");
+            })
         }
         SignedPayload::DeviceMergePending(n) => {
+            let merge_id = n.merge.merge_id.clone();
             let time = card_time_utc(&n.merge.execute_after_ms);
-            format!(
-                "An account merge is waiting: {}, at {time}.",
-                n.merge.merge_id
-            )
+            Box::new(move || {
+                tracing::info!(target: "rdv-control", %merge_id, %time, "an account merge is waiting");
+            })
         }
         SignedPayload::DeviceApprovalResolved(n) => {
-            outcome_line("approval", &n.enrollment_id, &n.state)
+            let (enrollment_id, state) = (n.enrollment_id.clone(), n.state.clone());
+            Box::new(move || {
+                tracing::info!(target: "rdv-control", %enrollment_id, detail = %state,
+                    "the approval of a device was resolved");
+            })
         }
-        SignedPayload::DeviceRemovalResolved(n) => outcome_line("removal", &n.removal_id, &n.state),
-        SignedPayload::DeviceMergeResolved(n) => outcome_line("merge", &n.merge_id, &n.state),
+        SignedPayload::DeviceRemovalResolved(n) => {
+            let (removal_id, state) = (n.removal_id.clone(), n.state.clone());
+            Box::new(move || {
+                tracing::info!(target: "rdv-control", %removal_id, detail = %state,
+                    "the removal of a device was resolved");
+            })
+        }
+        SignedPayload::DeviceMergeResolved(n) => {
+            let (merge_id, state) = (n.merge_id.clone(), n.state.clone());
+            Box::new(move || {
+                tracing::info!(target: "rdv-control", %merge_id, detail = %state,
+                    "an account merge was resolved");
+            })
+        }
         _ => unreachable!("typed device notice"),
     })
 }
@@ -87,8 +106,4 @@ fn notice_line(payload: &SignedPayload) -> Result<String, ControlError> {
 /// disguise itself, while keeping ordinary punctuation and accents readable.
 fn escaped_name(name: &str) -> String {
     fed_core::pairing::display_safe(name)
-}
-
-fn outcome_line(family: &str, operation_id: &str, state: &str) -> String {
-    format!("Device {family} {operation_id} resolved: {state}.")
 }

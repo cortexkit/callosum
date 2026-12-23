@@ -488,15 +488,21 @@ impl RemotePairHub {
 
     fn batch_alert(&self, id: BatchId, child: &Child, reason: &'static str) {
         let computer = child.control.key.fingerprint();
-        tracing::warn!(target: "runtime", name = %child.name, %computer, "remote pairing alert: {reason}");
+        tracing::warn!(target: "runtime", peer_id = %computer, name = %child.name, detail = reason,
+            "remote pairing alert");
         let Some(notices) = self.notices.get().cloned() else {
             return;
         };
         let params = serde_json::json!({"title": format!("Remote pairing alert for {} ({}): {reason}", child.name, &computer[..8]),
             "severity": "attention", "key": format!("remote-pairing:{}:{computer}", hex::encode(id.0)) });
         self.spawn_tracked(async move {
-            if notices.call("notice.post", params, Duration::from_secs(3)).await.is_err() {
-                tracing::warn!(target: "runtime", %computer, "could not post the remote pairing alert");
+            if notices
+                .call("notice.post", params, Duration::from_secs(3))
+                .await
+                .is_err()
+            {
+                tracing::warn!(target: "runtime", peer_id = %computer,
+                    "could not post the remote pairing alert");
             }
         });
     }

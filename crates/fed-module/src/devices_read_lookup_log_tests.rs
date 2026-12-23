@@ -4,35 +4,13 @@
 // happened and why.
 
 use super::*;
-use std::sync::{Arc, Mutex};
-
-#[derive(Clone)]
-struct LogBuffer(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for LogBuffer {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
+use crate::rdv_control::test_log::CapturedLog;
 
 /// Run `f` with a subscriber that records every event, and return the log.
 fn captured_log(f: impl FnOnce()) -> String {
-    let output = LogBuffer(Arc::new(Mutex::new(Vec::new())));
-    let writer = output.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::DEBUG)
-        .with_writer(move || writer.clone())
-        .finish();
-    tracing::subscriber::with_default(subscriber, f);
-    let bytes = output.0.lock().unwrap().clone();
-    String::from_utf8(bytes).unwrap()
+    let log = CapturedLog::up_to(tracing::Level::DEBUG);
+    log.during(f);
+    log.text()
 }
 
 #[test]
@@ -46,7 +24,7 @@ fn store_failure_is_logged_with_its_error_before_the_refusal() {
     assert_eq!(result, None);
     assert!(log.contains("WARN"), "{log}");
     assert!(
-        log.contains("callosum.devices_read store lookup failed"),
+        log.contains("could not read the paired devices from the store"),
         "{log}"
     );
     assert!(log.contains("disk image is malformed"), "{log}");
@@ -64,7 +42,7 @@ async fn panicked_lookup_is_logged_before_the_refusal() {
     assert_eq!(result, None);
     assert!(log.contains("WARN"), "{log}");
     assert!(
-        log.contains("callosum.devices_read lookup task failed"),
+        log.contains("the task that reads the paired devices failed"),
         "{log}"
     );
     assert!(log.contains("panicked"), "{log}");

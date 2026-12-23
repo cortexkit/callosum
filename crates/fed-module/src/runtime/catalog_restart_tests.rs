@@ -1,10 +1,10 @@
 // The declared operations a device is offered while their module restarts.
 
 use super::*;
+use crate::rdv_control::test_log::CapturedLog;
 use crate::subc::tests::{phone_catalog_entry, phone_catalog_script_modules};
 use serde_json::json;
 use subc_control::{CatalogEntry, CatalogState};
-use tracing::field::{Field, Visit};
 
 const MODULE: &str = "quota";
 const PROFILE_OPERATION: &str = "usage.get";
@@ -267,75 +267,37 @@ async fn failed_declaration_read_after_restart_is_repaired_within_two_seconds() 
     offered.finish().await;
 }
 
-/// The messages logged at INFO, one per event.
-#[derive(Clone, Default)]
-struct InfoLines(Arc<StdMutex<Vec<String>>>);
-
-impl InfoLines {
-    fn catalogs(&self) -> Vec<String> {
-        self.0
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|line| line.starts_with("catalog to "))
-            .cloned()
-            .collect()
-    }
-}
-
-struct Message(String);
-
-impl Visit for Message {
-    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "message" {
-            self.0 = format!("{value:?}");
-        }
-    }
-}
-
-impl tracing::Subscriber for InfoLines {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        *metadata.level() == tracing::Level::INFO
-    }
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn event(&self, event: &tracing::Event<'_>) {
-        let mut message = Message(String::new());
-        event.record(&mut message);
-        self.0.lock().unwrap().push(message.0);
-    }
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
+/// The lines about sent catalogs.
+fn catalogs(log: &CapturedLog) -> Vec<String> {
+    log.records()
+        .into_iter()
+        .map(|record| record.message)
+        .filter(|line| line.starts_with("sent the catalog to a peer "))
+        .collect()
 }
 
 #[tokio::test]
 async fn each_sent_catalog_logs_one_line_and_an_unchanged_one_logs_none() {
-    let logs = InfoLines::default();
-    let _logging = tracing::subscriber::set_default(logs.clone());
-    // While the process has only one subscriber, tracing asks just the thread that reaches a log
-    // line first whether it's wanted, and keeps that answer for every thread. A test without a
-    // subscriber that sends a catalog first would switch the line off here. With a second one
-    // alive, tracing asks all subscribers.
-    let _second = tracing::Dispatch::new(logs.clone());
+    let logs = CapturedLog::up_to(tracing::Level::INFO);
+    let _logging = logs.start();
     let mut offered = Offered::start(DeviceClass::Phone, vec![]).await;
-    let device = format!("peer ({})", &offered.harness.peer_public.fingerprint()[..8]);
-    let first = logs.catalogs();
+    let device = offered.harness.peer_public.fingerprint();
+    let first = catalogs(&logs);
     assert_eq!(first.len(), 1, "{first:?}");
     assert!(
-        first[0].starts_with(&format!("catalog to {device}: generation ")),
+        first[0].starts_with(&format!(
+            "sent the catalog to a peer peer_id={device} name=peer detail=\"generation "
+        )),
         "{first:?}"
     );
     // Callosum's own module comes on top of the scripted one.
     assert!(
-        first[0].contains(", 2 modules, ") && first[0].ends_with("; first of this session"),
+        first[0].contains(", 2 modules, ") && first[0].ends_with("; first of this session\""),
         "{first:?}"
     );
 
     offered.send().await;
-    assert_eq!(logs.catalogs(), first, "an unchanged catalog logs nothing");
+    assert_eq!(catalogs(&logs), first, "an unchanged catalog logs nothing");
 
     let mut without = (*offered.published()).clone();
     without.generation = 2;
@@ -347,12 +309,12 @@ async fn each_sent_catalog_logs_one_line_and_an_unchanged_one_logs_none() {
         .snapshot_send_failures
         .store(1, Ordering::Relaxed);
     offered.send().await;
-    assert_eq!(logs.catalogs(), first, "a failed send logs nothing");
+    assert_eq!(catalogs(&logs), first, "a failed send logs nothing");
     offered.send().await;
-    let lines = logs.catalogs();
+    let lines = catalogs(&logs);
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert!(
-        lines[1].ends_with(&format!("; changed: {MODULE}(-1)")),
+        lines[1].ends_with(&format!("; changed: {MODULE}(-1)\"")),
         "{lines:?}"
     );
     offered.finish().await;

@@ -280,8 +280,9 @@ impl Writer {
             self.health
                 .dropped_reads
                 .fetch_add(dropped_reads, Ordering::Relaxed);
-            tracing::error!(target: "store",
-                "read audit summary backlog full: dropped {dropped_rows} unwritten summary rows counting {dropped_reads} successful reads");
+            tracing::error!(target: "store", dropped_row_count = dropped_rows,
+                dropped_read_count = dropped_reads,
+                "read audit summary backlog full: dropped unwritten summary rows that count successful reads");
         }
         self.publish_backlog();
     }
@@ -338,7 +339,8 @@ impl Writer {
             Err(error) => error.to_string(),
         };
         if let Some(repeated_failures) = self.append_failures.failed(Instant::now()) {
-            tracing::error!(target: "store", repeated_failures, "read audit summary append failed, retrying: {error}");
+            tracing::error!(target: "store", repeated_failures, %error,
+                "read audit summary append failed, retrying");
         }
         self.retry_at = Some(Instant::now() + RETRY_INTERVAL);
         false

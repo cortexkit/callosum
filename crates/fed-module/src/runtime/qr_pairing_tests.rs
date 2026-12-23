@@ -421,8 +421,9 @@ async fn foreign_then_legitimate_preserves_window() {
     })
     .await
     .expect("first foreign attempt was recorded");
-    let refusal_prefix =
-        format!("QR pairing window {id}: refused a device that isn't on this account (fp ");
+    let refusal_prefix = format!(
+        "refused a QR pairing with a device that isn't on this account; the window stays open window_id={id} peer_id="
+    );
     let refusal_records = || {
         crate::rdv_control::test_records_since(log_mark)
             .into_iter()
@@ -434,9 +435,7 @@ async fn foreign_then_legitimate_preserves_window() {
     let first_refusal = refusal_records();
     assert_eq!(first_refusal.len(), 1, "first foreign attempt logs once");
     assert_eq!(first_refusal[0].level, tracing::Level::WARN);
-    assert!(first_refusal[0]
-        .message
-        .ends_with("from 127.0.0.1; the window stays open"));
+    assert!(first_refusal[0].message.ends_with(" address=127.0.0.1"));
     zero_bytes(
         addr,
         &hex::decode(
@@ -477,12 +476,15 @@ async fn foreign_then_legitimate_preserves_window() {
     phone.result(&fed_core::pairing::granted_frame()).await;
     // The recorded phone key sorts above the recorded computer key.
     assert!(fixture.phone > fixture.local.public());
-    let higher_key = format!("QR pairing window {id}: the key of the paired device ");
+    let higher_key = format!("pairing=\"QR pairing window {id}\"");
     assert_eq!(
         crate::rdv_control::test_records_since(log_mark)
             .iter()
             .filter(|record| record.level == tracing::Level::WARN
-                && record.message.starts_with(&higher_key))
+                && record
+                    .message
+                    .starts_with("the key of a paired device is higher ")
+                && record.message.contains(&higher_key))
             .count(),
         1,
         "a phone whose key can't open a relay is named once"
@@ -600,21 +602,19 @@ async fn granted_requires_committed_roster() {
     task.await.unwrap();
     let records = crate::rdv_control::test_records_since(log_mark);
     let claim_prefix = format!(
-        "QR pairing window {id} claimed by Test phone (fp {}) from ",
-        &fixture.phone.fingerprint()[..8]
+        "a device claimed a QR pairing window; waiting up to 120 s for the operator to type the words window_id={id} peer_id={} name=\"Test phone\" address=",
+        fixture.phone.fingerprint()
     );
-    let claim_suffix = "; waiting up to 120 s for the operator to type the words";
     let claim_lines = records
         .iter()
         .filter(|record| {
             record.target == "runtime"
                 && record.level == tracing::Level::INFO
                 && record.message.starts_with(&claim_prefix)
-                && record.message.ends_with(claim_suffix)
         })
         .count();
     assert_eq!(claim_lines, 1, "a claimed window has exactly one INFO line");
-    let ended_line = format!("QR pairing window {id} ended: granted; result sent to the phone");
+    let ended_line = format!("a QR pairing window ended; the result was sent to the phone window_id={id} outcome=granted");
     assert_eq!(
         records
             .iter()

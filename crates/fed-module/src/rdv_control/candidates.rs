@@ -238,7 +238,8 @@ impl LocalMdnsPublisher {
         match start() {
             Ok(publisher) => *self = Self::Active(publisher),
             Err(error) => {
-                tracing::warn!(target: "rdv-control", "could not start local mDNS advertiser: {error}");
+                tracing::warn!(target: "rdv-control", %error,
+                    "could not start the local mDNS advertiser");
                 *retry_at = now + *retry_delay;
                 *retry_delay = (*retry_delay * 2).min(Duration::from_secs(5 * 60));
             }
@@ -304,13 +305,15 @@ impl MdnsSdPublisher {
         ) {
             Ok(service) => service,
             Err(error) => {
-                tracing::warn!(target: "rdv-control", "could not construct local mDNS advertisement: {error}");
+                tracing::warn!(target: "rdv-control", %error,
+                    "could not construct the local mDNS advertisement");
                 return MdnsPublicationOutcome::Failed;
             }
         };
         let fullname = service.get_fullname().to_string();
         if let Err(error) = self.daemon.register(service) {
-            tracing::warn!(target: "rdv-control", "could not publish local mDNS advertisement: {error}");
+            tracing::warn!(target: "rdv-control", %error,
+                "could not publish the local mDNS advertisement");
             return MdnsPublicationOutcome::Failed;
         }
         self.fullname = Some(fullname);
@@ -322,7 +325,8 @@ impl MdnsSdPublisher {
             return MdnsPublicationOutcome::Withdrawn;
         };
         if let Err(error) = self.daemon.unregister(fullname) {
-            tracing::warn!(target: "rdv-control", "could not withdraw local mDNS advertisement: {error}");
+            tracing::warn!(target: "rdv-control", %error,
+                "could not withdraw the local mDNS advertisement");
             return MdnsPublicationOutcome::Failed;
         }
         self.fullname = None;
@@ -332,7 +336,8 @@ impl MdnsSdPublisher {
     fn shutdown(&mut self) {
         let _ = self.withdraw();
         if let Err(error) = self.daemon.shutdown() {
-            tracing::warn!(target: "rdv-control", "could not stop local mDNS advertiser: {error}");
+            tracing::warn!(target: "rdv-control", %error,
+                "could not stop the local mDNS advertiser");
         }
     }
 }
@@ -446,9 +451,9 @@ fn reconcile_mdns_advertisement(
     let absence_reason = registration
         .is_none()
         .then_some(if current.listen_port == 0 {
-            "the listen port is zero"
+            "no_listen_port"
         } else {
-            "there are no usable candidate addresses"
+            "no_usable_address"
         });
     let outcome = mdns.set_advertisement(advertisement.clone());
     // Keep failed mDNS commands pending without changing the address list
@@ -460,28 +465,23 @@ fn reconcile_mdns_advertisement(
     .then_some(advertisement);
     match (outcome, registration) {
         (MdnsPublicationOutcome::Registered, Some((service_name, port, address_count))) => {
-            tracing::info!(target: "rdv-control",
-                "registered local mDNS advertisement: service_name={service_name} service_type={MDNS_SERVICE_TYPE} port={port} address_count={address_count}"
-            );
+            tracing::info!(target: "rdv-control", service_name = %service_name,
+                service_type = MDNS_SERVICE_TYPE, address = port, address_count,
+                "registered local mDNS advertisement");
         }
         (MdnsPublicationOutcome::Withdrawn, None) if had_previous_candidates => {
-            tracing::info!(target: "rdv-control",
-                "withdrew local mDNS advertisement: {}",
-                absence_reason.expect("an absent advertisement has a reason")
-            );
+            tracing::info!(target: "rdv-control", reason = absence_reason,
+                "withdrew local mDNS advertisement");
         }
         (MdnsPublicationOutcome::Withdrawn, None) => {
-            tracing::info!(target: "rdv-control",
-                "did not register local mDNS advertisement: {}",
-                absence_reason.expect("an absent advertisement has a reason")
-            );
+            tracing::info!(target: "rdv-control", reason = absence_reason,
+                "did not register local mDNS advertisement");
         }
         (MdnsPublicationOutcome::Disabled, _) | (MdnsPublicationOutcome::Failed, _) => {}
         (outcome, registration) => {
-            tracing::warn!(target: "rdv-control",
-                "local mDNS publisher returned unexpected outcome {outcome:?} for registration={}",
-                registration.is_some()
-            );
+            tracing::warn!(target: "rdv-control", detail = ?outcome,
+                is_registered = registration.is_some(),
+                "the local mDNS publisher gave an unexpected answer");
         }
     }
 }
@@ -720,14 +720,13 @@ fn mapping_controller(
     PortMappingController<NativeIgdPortMapper, RendezvousAddressEcho, StoredReachabilityMemory>,
 > {
     let rendezvous = shared.profile.rendezvous.as_ref()?;
-    let echo = RendezvousAddressEcho::from_control_url(
-        &rendezvous.control_url,
-        shared.secrets().ok()?,
-    )
-    .map_err(
-        |error| tracing::debug!(target: "rdv-control", "WAN mapping echo unavailable: {error}"),
-    )
-    .ok()?;
+    let echo =
+        RendezvousAddressEcho::from_control_url(&rendezvous.control_url, shared.secrets().ok()?)
+            .map_err(|error| {
+                tracing::debug!(target: "rdv-control", %error,
+            "could not learn the public address of the router mapping")
+            })
+            .ok()?;
     Some(PortMappingController::new(
         NativeIgdPortMapper::new(),
         echo,
@@ -1082,7 +1081,8 @@ fn refresh_local_candidates_with<M, F>(
                 .enumeration_failures
                 .failed(Instant::now())
             {
-                tracing::warn!(target: "rdv-control", repeated_failures, "could not enumerate local interfaces for candidate publication: {error}");
+                tracing::warn!(target: "rdv-control", repeated_failures, %error,
+                    "could not enumerate the local interfaces for candidate publication");
             }
             if *consecutive_failures >= CANDIDATE_ENUMERATION_FAILURE_BOUND {
                 shared
@@ -1091,8 +1091,8 @@ fn refresh_local_candidates_with<M, F>(
                 if *consecutive_failures == CANDIDATE_ENUMERATION_FAILURE_BOUND {
                     // This is a health transition, not another retry warning.
                     tracing::error!(target: "rdv-control",
-                        "local candidate enumeration reached the failure bound after {} consecutive failures; candidate publication health is being escalated",
-                        CANDIDATE_ENUMERATION_FAILURE_BOUND);
+                        failure_count = CANDIDATE_ENUMERATION_FAILURE_BOUND,
+                        "the enumeration of local interfaces failed too often in a row; health now reports it");
                 }
             }
         }
@@ -1743,9 +1743,8 @@ fn interface_records(
 fn warn_ipv6_flags_unavailable(error: &str) {
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-        tracing::warn!(target: "rdv-control",
-            "could not read IPv6 address flags; withholding unclassified IPv6 addresses from candidate publication until the read succeeds: {error}"
-        );
+        tracing::warn!(target: "rdv-control", %error,
+            "could not read IPv6 address flags; withholding unclassified IPv6 addresses from candidate publication until the read succeeds");
     }
 }
 

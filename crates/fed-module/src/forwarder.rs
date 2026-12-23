@@ -1246,11 +1246,8 @@ impl ReleasedCall {
             u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
         );
         if let Err(error) = admission.not_dispatched_audited(peer_fp, &self.call, &[audit]) {
-            tracing::warn!(target: "forwarder",
-                "released admitted row {}:{} stays outcome-unknown: {error}",
-                self.call.effect.incarnation,
-                self.call.effect.seq
-            );
+            tracing::warn!(target: "forwarder", effect_id = %self.call.effect, %error,
+                "a released call keeps an unknown outcome in the call ledger");
             log_refused_abandon(
                 admission.abandon_admitted(peer_fp, &self.call.effect),
                 &self.call.effect,
@@ -1264,11 +1261,8 @@ impl ReleasedCall {
 /// line, not an error the caller acts on.
 fn log_refused_abandon(queued: bool, effect: &EffectRef) {
     if !queued {
-        tracing::error!(target: "forwarder",
-            "serving ledger orphan release queue refused the release of {}:{}",
-            effect.incarnation,
-            effect.seq
-        );
+        tracing::error!(target: "forwarder", effect_id = %effect,
+            "the queue of the call ledger refused to release a call");
     }
 }
 
@@ -2815,7 +2809,9 @@ impl<D: LocalDispatch> Forwarder<D> {
                         Ok(PrecommitCommit::Owned) => None,
                         Ok(PrecommitCommit::Released(ledgered)) => Some(ledgered),
                         Err(reason) => {
-                            tracing::error!(target: "forwarder", "committed admission cannot promote {}:{}: {reason}", late_effect.incarnation, late_effect.seq);
+                            tracing::error!(target: "forwarder", effect_id = %late_effect,
+                                detail = %reason,
+                                "could not activate the admission of a call after it was committed");
                             return Ok(TypedAdmissionResult {
                                 decision: AdmissionDecision::Refuse {
                                     code: "fed_dispatch_ambiguous",
@@ -2892,11 +2888,8 @@ impl<D: LocalDispatch> Forwarder<D> {
                 // An internal failure proves nothing about the row it may
                 // have left: keep it outcome-unknown.
                 owner_guard.released_unrun = None;
-                tracing::error!(target: "forwarder",
-                    "forwarder admission transaction failed for {}:{}: {message}",
-                    effect.incarnation,
-                    effect.seq
-                );
+                tracing::error!(target: "forwarder", effect_id = %effect, error = %message,
+                    "the transaction that admits a call failed");
                 return Some(
                     self.refuse(
                         peer,
@@ -2918,11 +2911,8 @@ impl<D: LocalDispatch> Forwarder<D> {
         match typed.decision {
             AdmissionDecision::Refuse { code, message } => {
                 if code == "fed_internal" {
-                    tracing::error!(target: "forwarder",
-                        "forwarder admission refused for {}:{}: {message}",
-                        effect.incarnation,
-                        effect.seq
-                    );
+                    tracing::error!(target: "forwarder", effect_id = %effect, error = %message,
+                        "an internal error refused a call");
                     return Some(
                         self.refuse(peer, &call, &canonical.name, code, INTERNAL_WIRE_MESSAGE)
                             .await,
@@ -2988,17 +2978,11 @@ impl<D: LocalDispatch> Forwarder<D> {
             // the row stays outcome-unknown.
             owner_guard.released_unrun = None;
             if occupied {
-                tracing::error!(target: "forwarder",
-                    "committed ledger admission collided with an existing in-flight owner for {}:{}",
-                    effect.incarnation,
-                    effect.seq
-                );
+                tracing::error!(target: "forwarder", effect_id = %effect,
+                    "a committed call is already in flight under another owner");
             } else {
-                tracing::error!(target: "forwarder",
-                    "committed admission could not promote pending owner for {}:{}",
-                    effect.incarnation,
-                    effect.seq
-                );
+                tracing::error!(target: "forwarder", effect_id = %effect,
+                    "could not activate a committed call for its waiting owner");
             }
             return Some(
                 self.refuse(
@@ -3173,11 +3157,8 @@ impl<D: LocalDispatch> Forwarder<D> {
                 }
                 Err(AdmissionDecision::Refuse { code, message }) => {
                     if code == "fed_internal" {
-                        tracing::error!(target: "forwarder",
-                            "forwarder admission refused for {}:{}: {message}",
-                            effect.incarnation,
-                            effect.seq
-                        );
+                        tracing::error!(target: "forwarder", effect_id = %effect, error = %message,
+                            "an internal error refused a call");
                         return Some(
                             self.refuse(peer, &call, &canonical.name, code, INTERNAL_WIRE_MESSAGE)
                                 .await,
@@ -3666,30 +3647,35 @@ impl<D: LocalDispatch> Forwarder<D> {
                         outcome,
                         true,
                     );
-                    let (frame, outcome_code, detail, should_settle, not_dispatched) = match dispatch_frame {
-                        DispatchFrame::Terminal {
-                            frame,
-                            outcome_code,
-                            detail,
-                        } => {
-                            let (frame, outcome_code) =
-                                cap_compliant_terminal(frame, outcome_code, peer_max_body_bytes);
-                            let detail = audit_module_error_detail(outcome_code, detail);
-                            (frame, outcome_code, detail, true, false)
-                        }
-                        DispatchFrame::NotDispatched { frame } =>
-                            (frame, "fed_target_unavailable", None, true, true),
-                        DispatchFrame::Ambiguous => {
-                            let (frame, outcome_code) = control_terminal(
-                                &settlement_effect,
-                                FED_DISPATCH_AMBIGUOUS,
-                                "local dispatch outcome is unknown",
-                            );
-                            (frame, outcome_code, None, false, false)
-                        }
-                    };
-                    let settled = settlement_hold.as_ref().is_some_and(|hold| hold.end())
-                        && should_settle;
+                    let (frame, outcome_code, detail, should_settle, not_dispatched) =
+                        match dispatch_frame {
+                            DispatchFrame::Terminal {
+                                frame,
+                                outcome_code,
+                                detail,
+                            } => {
+                                let (frame, outcome_code) = cap_compliant_terminal(
+                                    frame,
+                                    outcome_code,
+                                    peer_max_body_bytes,
+                                );
+                                let detail = audit_module_error_detail(outcome_code, detail);
+                                (frame, outcome_code, detail, true, false)
+                            }
+                            DispatchFrame::NotDispatched { frame } => {
+                                (frame, "fed_target_unavailable", None, true, true)
+                            }
+                            DispatchFrame::Ambiguous => {
+                                let (frame, outcome_code) = control_terminal(
+                                    &settlement_effect,
+                                    FED_DISPATCH_AMBIGUOUS,
+                                    "local dispatch outcome is unknown",
+                                );
+                                (frame, outcome_code, None, false, false)
+                            }
+                        };
+                    let settled =
+                        settlement_hold.as_ref().is_some_and(|hold| hold.end()) && should_settle;
                     if settled {
                         if let Err(error) = audit.settle(
                             settlement_admission.as_ref(),
@@ -3702,17 +3688,12 @@ impl<D: LocalDispatch> Forwarder<D> {
                             if !settlement_admission
                                 .abandon_admitted(&settlement_peer_fingerprint, &settlement_effect)
                             {
-                                tracing::error!(target: "forwarder",
-                                    "serving ledger orphan release queue refused the release of {}:{}",
-                                    settlement_effect.incarnation,
-                                    settlement_effect.seq
-                                );
+                                tracing::error!(target: "forwarder", effect_id = %settlement_effect,
+                                    "the queue of the call ledger refused to release a call");
                             }
-                            tracing::error!(target: "forwarder",
-                                "forwarder settle failed for {}:{}: {error}",
-                                settlement_effect.incarnation,
-                                settlement_effect.seq
-                            );
+                            tracing::error!(target: "forwarder", effect_id = %settlement_effect,
+                                %error,
+                                "could not record the outcome of a call in the call ledger");
                             // Dispatch ran, but its outcome is not durable. Keep the
                             // admitted row and notify the caller without claiming success.
                             return (
@@ -3730,11 +3711,8 @@ impl<D: LocalDispatch> Forwarder<D> {
                         if !settlement_admission
                             .abandon_admitted(&settlement_peer_fingerprint, &settlement_effect)
                         {
-                            tracing::error!(target: "forwarder",
-                                "serving ledger orphan release queue refused the release of {}:{}",
-                                settlement_effect.incarnation,
-                                settlement_effect.seq
-                            );
+                            tracing::error!(target: "forwarder", effect_id = %settlement_effect,
+                                "the queue of the call ledger refused to release a call");
                         }
                     }
                     // A terminal that should have been recorded but was not
@@ -3770,20 +3748,14 @@ impl<D: LocalDispatch> Forwarder<D> {
                         let _ = out.send(frame).await;
                     }
                     Err(error) => {
-                        tracing::error!(target: "forwarder",
-                            "ledgered terminal completion task failed for {}:{}: {error}",
-                            effect.incarnation,
-                            effect.seq
-                        );
+                        tracing::error!(target: "forwarder", effect_id = %effect, %error,
+                            "the task that records the outcome of a call failed");
                         if let Some(hold) = &registry_hold {
                             hold.end();
                         }
                         if !admission.abandon_admitted(&peer_fingerprint, &effect) {
-                            tracing::error!(target: "forwarder",
-                                "serving ledger orphan release queue refused the release of {}:{}",
-                                effect.incarnation,
-                                effect.seq
-                            );
+                            tracing::error!(target: "forwarder", effect_id = %effect,
+                                "the queue of the call ledger refused to release a call");
                         }
                         let frame = control_terminal(
                             &effect,
@@ -3865,16 +3837,12 @@ impl<D: LocalDispatch> Forwarder<D> {
                                     ) {
                                         if !admission.abandon_admitted(&peer_fingerprint, &effect) {
                                             tracing::error!(target: "forwarder",
-                                                "serving ledger orphan release queue refused the release of {}:{}",
-                                                effect.incarnation,
-                                                effect.seq
-                                            );
+                                                effect_id = %effect,
+                                                "the queue of the call ledger refused to release a call");
                                         }
-                                        tracing::error!(target: "forwarder",
-                                            "late serving ledger settle failed for {}:{}: {error}",
-                                            effect.incarnation,
-                                            effect.seq
-                                        );
+                                        tracing::error!(target: "forwarder", effect_id = %effect,
+                                            %error,
+                                            "could not record the late outcome of a call in the call ledger");
                                     }
                                 }
                                 Some(DispatchFrame::NotDispatched { frame }) => {
@@ -3884,24 +3852,23 @@ impl<D: LocalDispatch> Forwarder<D> {
                                         started.elapsed().as_millis() as u64, true,
                                     ) {
                                         log_refused_abandon(admission.abandon_admitted(&peer_fingerprint, &effect), &effect);
-                                        tracing::error!(target: "forwarder", "late non-dispatch completion failed: {error}");
+                                        tracing::error!(target: "forwarder", %error,
+                                            "could not record that a late call was not dispatched");
                                     }
                                 }
                                 Some(DispatchFrame::Ambiguous) | None => {
                                     audit.append_allowed();
                                     if !admission.abandon_admitted(&peer_fingerprint, &effect) {
-                                        tracing::error!(target: "forwarder",
-                                            "serving ledger orphan release queue refused the release of {}:{}",
-                                            effect.incarnation,
-                                            effect.seq
-                                        );
+                                        tracing::error!(target: "forwarder", effect_id = %effect,
+                                            "the queue of the call ledger refused to release a call");
                                     }
                                 }
                             }
                         })
                         .await
                         {
-                            tracing::error!(target: "forwarder", "late completion task failed: {error}");
+                            tracing::error!(target: "forwarder", %error,
+                                "the task that records a late outcome failed");
                         }
                     }
                     None => {
@@ -3931,7 +3898,8 @@ impl<D: LocalDispatch> Forwarder<D> {
                         })
                         .await
                         {
-                            tracing::error!(target: "forwarder", "expired completion task failed: {error}");
+                            tracing::error!(target: "forwarder", %error,
+                                "the task that completes an expired call failed");
                         }
                     }
                 }
@@ -3977,7 +3945,8 @@ impl<D: LocalDispatch> Forwarder<D> {
                 })
                 .await
                 {
-                    tracing::error!(target: "forwarder", "expired completion task failed: {error}");
+                    tracing::error!(target: "forwarder", %error,
+                        "the task that completes an expired call failed");
                 }
                 let _ = out.send(advisory).await;
             }
@@ -4058,11 +4027,11 @@ impl<D: LocalDispatch> Forwarder<D> {
         message: &str,
         payload_len: Option<usize>,
     ) -> OutboundCallFrame {
-        tracing::info!(target: "forwarder",
-            "fed call refused peer={} name={:?} module={:?} op={:?} code={code}",
-            peer.public_key.fingerprint(), fed_core::pairing::display_safe(&peer.name), call.module,
-            canonical_name.is_empty().then(|| call.operation_for_refusal_log()).flatten().as_deref().unwrap_or(canonical_name),
-        );
+        tracing::info!(target: "forwarder", peer_id = %peer.public_key.fingerprint(),
+            name = %fed_core::pairing::display_safe(&peer.name), module_name = %call.module,
+            operation = canonical_name.is_empty().then(|| call.operation_for_refusal_log()).flatten().as_deref().unwrap_or(canonical_name),
+            code,
+            "refused a call from a peer");
         let event = self.audit_event(
             &call.effect,
             &call.module,
@@ -4524,7 +4493,8 @@ fn dispatch_outcome_to_frame(
     };
     let (frame, outcome_code, detail) = match outcome {
         DispatchOutcome::NotDispatched(detail, hint) => {
-            tracing::warn!(target: "forwarder", "dispatch proven unforwarded for {module}: {detail}");
+            tracing::warn!(target: "forwarder", module_name = %module, %detail,
+                "a call provably did not reach its module");
             let frame = OutboundCallFrame {
                 effect: effect.clone(),
                 kind: "error",
@@ -4608,7 +4578,8 @@ fn dispatch_outcome_to_frame(
             (frame, code, None)
         }
         DispatchOutcome::Unavailable(detail, hint) => {
-            tracing::warn!(target: "forwarder", "dispatch unavailable for {module}: {detail}");
+            tracing::warn!(target: "forwarder", module_name = %module, %detail,
+                "the module of a call is unavailable");
             if ledgered {
                 // An unavailable target alone says nothing about earlier attempts.
                 // Only NotDispatched carries a whole-call proof.
@@ -4629,7 +4600,8 @@ fn dispatch_outcome_to_frame(
             )
         }
         DispatchOutcome::Internal(detail) => {
-            tracing::warn!(target: "forwarder", "dispatch internal failure for {module}: {detail}");
+            tracing::warn!(target: "forwarder", module_name = %module, %detail,
+                "an internal error stopped a call on its way to its module");
             if ledgered {
                 return DispatchFrame::Ambiguous;
             }
@@ -4640,7 +4612,8 @@ fn dispatch_outcome_to_frame(
             )
         }
         DispatchOutcome::Ambiguous(detail) => {
-            tracing::warn!(target: "forwarder", "dispatch outcome ambiguous for {module}: {detail}");
+            tracing::warn!(target: "forwarder", module_name = %module, %detail,
+                "it is unknown whether a module ran a call");
             return DispatchFrame::Ambiguous;
         }
     };
@@ -4746,7 +4719,7 @@ fn append_allowed_audit(
 ) {
     let event = allowed_audit_event(peer_fingerprint, effect, module, tool, payload_len);
     if let Err(error) = store.append_audit(&event) {
-        tracing::error!(target: "forwarder", "audit append failed: {error}");
+        tracing::error!(target: "forwarder", %error, "could not write an audit row");
     }
 }
 
@@ -4856,7 +4829,8 @@ impl LedgeredAudit<'_> {
             Ok(true) => Ok(()),
             Ok(false) => {
                 if let Err(error) = self.store.append_audit_batch(&rows) {
-                    tracing::error!(target: "forwarder", "audit append failed: {error}");
+                    tracing::error!(target: "forwarder", %error,
+                        "could not write the audit rows of a call");
                 }
                 Ok(())
             }
@@ -9961,9 +9935,9 @@ mod tests {
             .iter()
             .find(|record| {
                 record.target == "forwarder"
-                    && record
-                        .message
-                        .contains(&format!("dispatch outcome ambiguous for {module}"))
+                    && record.message.starts_with(&format!(
+                        "it is unknown whether a module ran a call module_name={module}"
+                    ))
             })
             .expect("the route-close loss is reported at the dispatch site");
         assert_eq!(warning.level, tracing::Level::WARN);
@@ -11568,7 +11542,7 @@ mod tests {
         assert_eq!(
             lines,
             ["private_tool", "private_op"].map(|op| format!(
-                "fed call refused peer={peer_fp} name={name:?} module=\"stub\" op={op:?} code=fed_not_exposed"
+                "refused a call from a peer peer_id={peer_fp} name={name} module_name=stub operation={op} code=fed_not_exposed"
             ))
         );
         assert_eq!(
@@ -13338,7 +13312,7 @@ mod tests {
                 line.message
             })
             .collect();
-        assert_eq!(lines, vec![format!("fed call refused peer={peer_fp} name={name:?} module=\"stub\" op=\"stub_echo\" code=fed_busy"); 2]);
+        assert_eq!(lines, vec![format!("refused a call from a peer peer_id={peer_fp} name={name} module_name=stub operation=stub_echo code=fed_busy"); 2]);
         assert_eq!(
             store.verify_audit_chain().unwrap(),
             crate::store::AuditChainState::Intact

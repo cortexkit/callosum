@@ -2057,10 +2057,9 @@ pub(super) fn rdv_is_tombstoned_conn(
         // Still tombstoned (fail closed), but say so: a summary maximum that
         // is not a u64 is store corruption, and an unparsable supersession
         // generation below is already reported as an error.
-        tracing::warn!(target: "store",
-            "tombstone summary for {} has an invalid maximum generation {maximum:?}; treating the key as tombstoned",
-            pubkey_hex
-        );
+        tracing::warn!(target: "store", peer_id = %trust_row_fingerprint(pubkey_hex),
+            detail = ?maximum,
+            "tombstone summary has an invalid maximum generation; treating the key as tombstoned");
         return Ok(true);
     };
     let Some(superseded_through) = row.superseded_through else {
@@ -2944,7 +2943,8 @@ fn replace_candidate_row(
     // includes a relay candidate even for offline devices. An empty set carries
     // no version, so only explicit withdrawal/snapshot absence removes stored candidates.
     let Some(incoming_generation) = row.generation else {
-        tracing::debug!(target: "store", peer = %row.peer_hex, "empty registry set carries no candidate information");
+        tracing::debug!(target: "store", peer_id = %trust_row_fingerprint(&row.peer_hex),
+            "empty registry set carries no candidate information");
         return Ok(());
     };
     let mut stmt = conn

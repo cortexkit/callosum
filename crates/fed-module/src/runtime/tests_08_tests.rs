@@ -2125,7 +2125,7 @@
         // One DEBUG line per answered effect: the two singles plus the two
         // list items.
         for (effect, answer) in [(&recorded, "recorded"), (&missing, "not_found")] {
-            let id = format!("{}/{}", effect.incarnation, effect.seq);
+            let id = effect.to_string();
             let lines: Vec<_> = records
                 .iter()
                 .filter(|record| {
@@ -2150,8 +2150,8 @@
             .filter(|record| {
                 record.target == "runtime"
                     && record.level == tracing::Level::INFO
-                    && record.message.contains(&format!("session with peer ({fp8})"))
-                    && record.message.contains("call outcome")
+                    && record.message.contains(&fp8)
+                    && record.message.contains("checking call outcomes")
             })
             .collect();
         assert_eq!(
@@ -2160,9 +2160,7 @@
             "one session leaves one outcome-check line: {checking:?}"
         );
         assert!(
-            checking[0]
-                .message
-                .contains("peer is checking 1 call outcome(s)"),
+            checking[0].message.ends_with(" count=1"),
             "the line names the first query's effect count: {}",
             checking[0].message
         );
@@ -2228,8 +2226,8 @@
             .filter(|record| {
                 record.target == "runtime"
                     && record.level == tracing::Level::INFO
-                    && record.message.contains(&format!("session with peer ({fp8})"))
-                    && record.message.contains("call outcome")
+                    && record.message.contains(&fp8)
+                    && record.message.contains("checking call outcomes")
             })
             .collect();
         assert_eq!(
@@ -2238,14 +2236,12 @@
             "later queries add no second outcome-check line: {checking:?}"
         );
         assert!(
-            checking[0]
-                .message
-                .contains("peer is checking 2 call outcome(s)"),
+            checking[0].message.ends_with(" count=2"),
             "the line names the first list query's effect count: {}",
             checking[0].message
         );
         for effect in [&first, &second] {
-            let id = format!("{}/{}", effect.incarnation, effect.seq);
+            let id = effect.to_string();
             assert!(
                 records.iter().any(|record| {
                     record.target == "runtime"

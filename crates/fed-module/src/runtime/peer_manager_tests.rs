@@ -4,6 +4,7 @@
 // an underfunded effect-status list must follow the busy-then-drop policy.
 
 use super::*;
+use crate::rdv_control::test_log::CapturedLog;
 use tracing::instrument::WithSubscriber;
 
 #[tokio::test]
@@ -188,20 +189,6 @@ async fn in_flight_dial_survives_events_that_yield_no_connection() {
     }
 }
 
-#[derive(Clone)]
-struct CapturedLog(Arc<StdMutex<Vec<u8>>>);
-
-impl std::io::Write for CapturedLog {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[tokio::test]
 async fn startup_watermark_waits_for_recovery_and_never_confirms_poisoned_epoch() {
     for poisoned in [true, false] {
@@ -351,26 +338,19 @@ async fn failed_final_activation_scan_logs_the_store_error() {
             .execute_batch("DROP INDEX send_log_mutating_unsettled_peer_seq")
             .unwrap();
     }));
-    let log = CapturedLog(Arc::new(StdMutex::new(Vec::new())));
-    let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::ERROR)
-        .with_writer(move || writer.clone())
-        .finish();
+    let log = CapturedLog::up_to(tracing::Level::ERROR);
 
     let active = timeout(
         Duration::from_secs(30),
         manager
             .activate_prepared_with_recovery(prepared, ActivationRecovery::Background, None)
-            .with_subscriber(subscriber),
+            .with_subscriber(log.dispatch()),
     )
     .await
     .expect("activation did not finish");
 
     assert!(active.is_none(), "a failed final scan must refuse activation");
-    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let text = log.text();
     assert!(
         text.contains("final unsettled send-log scan before activation failed")
             && text.contains("send_log_mutating_unsettled_peer_seq"),
@@ -393,28 +373,21 @@ async fn panicked_final_activation_scan_refuses_activation_and_logs_once() {
     *manager.before_final_activation_scan.lock().unwrap() = Some(Box::new(|| {
         panic!("final scan seam panic");
     }));
-    let log = CapturedLog(Arc::new(StdMutex::new(Vec::new())));
-    let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::ERROR)
-        .with_writer(move || writer.clone())
-        .finish();
+    let log = CapturedLog::up_to(tracing::Level::ERROR);
 
     let active = timeout(
         Duration::from_secs(30),
         manager
             .activate_prepared_with_recovery(prepared, ActivationRecovery::Background, None)
-            .with_subscriber(subscriber),
+            .with_subscriber(log.dispatch()),
     )
     .await
     .expect("activation did not finish");
 
     assert!(active.is_none(), "a panicked final scan must refuse activation");
-    let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let text = log.text();
     assert_eq!(
-        text.matches("recovery activation scan task panicked: final scan seam panic")
+        text.matches("a blocking task panicked task=\"recovery activation scan\" error=\"final scan seam panic\"")
             .count(),
         1,
         "the panic must be logged once with its message, got: {text}"

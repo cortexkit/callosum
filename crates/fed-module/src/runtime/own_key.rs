@@ -108,15 +108,11 @@ impl VaultOwnKeyRecord {
                 // no trace, and "no failure logged" can't tell a working read
                 // from a read that never ran.
                 if last_failure.take().is_some() {
-                    tracing::info!(target: "runtime",
-                        "this machine's {MSGSIG_KIND} key is readable from the vault again; \
-                         announcing it (version {version:?})"
-                    );
+                    tracing::info!(target: "runtime", kind = MSGSIG_KIND, version,
+                        "this machine's signing key is readable from the vault again; announcing it");
                 } else if previous.is_none() {
-                    tracing::info!(target: "runtime",
-                        "read this machine's {MSGSIG_KIND} key from the vault; announcing it \
-                         (version {version:?})"
-                    );
+                    tracing::info!(target: "runtime", kind = MSGSIG_KIND, version,
+                        "read this machine's signing key from the vault; announcing it");
                 }
                 (previous, Some(record))
             }
@@ -125,10 +121,8 @@ impl VaultOwnKeyRecord {
                 let previous =
                     std::mem::replace(&mut *crate::lock_poison::write(&self.current), now.clone());
                 if last_failure.as_deref() != Some(reason.as_str()) {
-                    tracing::warn!(target: "runtime",
-                        "not announcing this machine's {MSGSIG_KIND} key: {reason}; federation \
-                         continues without it"
-                    );
+                    tracing::warn!(target: "runtime", kind = MSGSIG_KIND, error = %reason,
+                        "not announcing this machine's signing key; federation continues without it");
                     *last_failure = Some(reason);
                 }
                 (previous, now)
@@ -136,10 +130,8 @@ impl VaultOwnKeyRecord {
         };
         drop(last_failure);
         if previous != now {
-            tracing::info!(target: "runtime",
-                "announcing key records: {}",
-                announced_kinds(now.as_ref())
-            );
+            tracing::info!(target: "runtime", detail = %announced_kinds(now.as_ref()),
+                "announcing key records");
             self.record_refreshed(previous.as_ref(), now.as_ref());
         }
         complete
@@ -203,9 +195,8 @@ impl VaultOwnKeyRecord {
             }
             Err(Some(reason)) => {
                 if last.as_deref() != Some(reason.as_str()) {
-                    tracing::warn!(target: "runtime",
-                        "not announcing this machine's {kind} key: {reason}"
-                    );
+                    tracing::warn!(target: "runtime", kind, error = %reason,
+                        "not announcing one of this machine's keys");
                     *last = Some(reason);
                 }
                 Err(())
@@ -382,6 +373,15 @@ pub fn spawn_own_key_record_refresh(shared: Arc<Shared>) -> tokio::task::JoinHan
     })
 }
 
+fn log_watch_fallback(reason: &str) {
+    tracing::info!(target: "runtime", error = reason, "vault key watch fell back to 60 s reads");
+}
+
+fn log_watch_restored(reason: &str) {
+    tracing::info!(target: "runtime", error = reason,
+        "watching the vault for key changes again after a fallback");
+}
+
 pub(super) async fn run_own_key_record_refresh(
     source: &VaultOwnKeyRecord,
     vault: &dyn crate::subc::LocalVaultWatch,
@@ -398,13 +398,9 @@ pub(super) async fn run_own_key_record_refresh(
             let mut watch = None;
             loop {
                 let fallback = watch_own_key_record(source, vault, &mut tracker, watch).await;
-                tracing::info!(target: "runtime",
-                    "vault key watch fell back to 60 s reads: {}", fallback.reason
-                );
+                log_watch_fallback(&fallback.reason);
                 watch = Some(reopen_own_key_watch(source, vault, &mut tracker, &fallback).await);
-                tracing::info!(target: "runtime",
-                    "watching the vault for key changes again; previous fallback: {}", fallback.reason
-                );
+                log_watch_restored(&fallback.reason);
             }
         } => {},
     }

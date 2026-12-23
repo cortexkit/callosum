@@ -20,6 +20,44 @@ impl CapPruneLog {
     }
 }
 
+const PRUNE_LOG_INTERVAL: Duration = Duration::from_secs(3_600);
+
+/// What pruning deleted since the last log line about it.
+///
+/// A prune deletes rows and advances the tamper-evident seal, so it leaves a
+/// line: without one, a worker that prunes looks like a worker that never ran.
+/// On a busy computer nearly every wake prunes, so the line appears at most once
+/// an hour, with the sums since the line before.
+#[derive(Default)]
+pub(super) struct PruneLog {
+    deleted_rows: u64,
+    sealed_row_id: Option<i64>,
+    last_line: Option<tokio::time::Instant>,
+}
+
+impl PruneLog {
+    pub(super) fn add(&mut self, deleted_rows: u64, sealed_row_id: Option<i64>) {
+        self.deleted_rows = self.deleted_rows.saturating_add(deleted_rows);
+        self.sealed_row_id = sealed_row_id.or(self.sealed_row_id);
+    }
+
+    pub(super) fn write_if_due(&mut self, now: tokio::time::Instant) {
+        let due = self
+            .last_line
+            .is_none_or(|last| now.saturating_duration_since(last) >= PRUNE_LOG_INTERVAL);
+        if self.deleted_rows == 0 || !due {
+            return;
+        }
+        tracing::info!(target: "runtime", row_count = self.deleted_rows,
+            sealed_row_id = self.sealed_row_id,
+            "audit retention pruned old rows");
+        *self = Self {
+            last_line: Some(now),
+            ..Self::default()
+        };
+    }
+}
+
 pub(super) fn audit_low_water(max_rows: u64) -> u64 {
     ((u128::from(max_rows) * 3) / 4) as u64
 }
@@ -146,6 +184,7 @@ pub(super) async fn run_audit_retention_wake_with_clock(
         // These tests are about which rows a cutoff selects; the bound on the
         // cutoff has its own tests.
         &mut AuditAgeClock::unbounded(),
+        &mut PruneLog::default(),
     )
     .await
 }
@@ -160,26 +199,12 @@ pub(super) async fn run_audit_retention_batches(
     now_unix_ms: u64,
     continuation_target: Option<AuditPruneContinuation>,
     age_clock: &mut AuditAgeClock,
+    prune_log: &mut PruneLog,
 ) -> AuditRetentionWakeOutcome {
     assert!(max_batches_per_wake > 0);
 
     let mut continuation_target = continuation_target;
 
-    // Totals for the one summary line this wake emits. A prune deletes tens of
-    // thousands of rows and advances the tamper-evident seal; before this, it
-    // did so with no record at all — the worker logged only on error, so a
-    // successful prune was indistinguishable from a worker that never ran. The
-    // checkpoint table shows THAT it happened and never WHEN or how much, which
-    // is the wrong half for anyone watching the first run on real data.
-    // Deliberately unfenced by any test: these feed a log line only, and the
-    // wake function returns whether to re-arm rather than what it deleted. A
-    // test could assert the totals only by capturing log output or by widening
-    // the return type to carry counters no caller consumes — the first tests
-    // the logging framework, the second changes a hot-path signature to make an
-    // observation testable. Store-level prune tests already verify each batch's
-    // returned counts; this code only aggregates those values for observability.
-    let mut wake_deleted_rows: u64 = 0;
-    let mut wake_sealed_row_id: Option<i64> = None;
     let mut wake_cap_pruned = false;
     let mut idle_oldest = None;
     for _ in 0..max_batches_per_wake {
@@ -210,7 +235,7 @@ pub(super) async fn run_audit_retention_batches(
         {
             Ok(Ok(base)) => base,
             Ok(Err(error)) => {
-                tracing::error!(target: "runtime", "audit age base read failed: {error}");
+                tracing::error!(target: "runtime", %error, "audit age base read failed");
                 return AuditRetentionWakeOutcome {
                     idle_oldest: None,
                     continuation_target,
@@ -220,7 +245,7 @@ pub(super) async fn run_audit_retention_batches(
                 };
             }
             Err(error) => {
-                tracing::error!(target: "runtime", "audit age base task failed: {error}");
+                tracing::error!(target: "runtime", %error, "audit age base task failed");
                 return AuditRetentionWakeOutcome {
                     idle_oldest: None,
                     continuation_target,
@@ -264,7 +289,7 @@ pub(super) async fn run_audit_retention_batches(
         let (outcome, oldest) = match outcome {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(error)) => {
-                tracing::error!(target: "runtime", "audit retention prune batch failed: {error}");
+                tracing::error!(target: "runtime", %error, "audit retention prune batch failed");
                 return AuditRetentionWakeOutcome {
                     idle_oldest: None,
                     continuation_target,
@@ -274,7 +299,8 @@ pub(super) async fn run_audit_retention_batches(
                 };
             }
             Err(error) => {
-                tracing::error!(target: "runtime", "audit retention prune batch task failed: {error}");
+                tracing::error!(target: "runtime", %error,
+                    "audit retention prune batch task failed");
                 return AuditRetentionWakeOutcome {
                     idle_oldest: None,
                     continuation_target,
@@ -301,10 +327,7 @@ pub(super) async fn run_audit_retention_batches(
         }
         wake_cap_pruned |= outcome.cap_pruned_within_window;
         idle_oldest = oldest;
-        wake_deleted_rows = wake_deleted_rows.saturating_add(outcome.deleted_rows);
-        if let Some(sealed) = outcome.sealed_row_id {
-            wake_sealed_row_id = Some(sealed);
-        }
+        prune_log.add(outcome.deleted_rows, outcome.sealed_row_id);
         continuation_target = outcome.continuation_target;
         if outcome.deleted_rows == 0 || outcome.target_exhausted {
             continuation_target = None;
@@ -312,18 +335,6 @@ pub(super) async fn run_audit_retention_batches(
         }
         // Let appends and other store users run between bounded transactions.
         tokio::task::yield_now().await;
-    }
-
-    // Only when work actually happened. The worker wakes every 30s for the life
-    // of the process, so logging an idle wake would bury the real event under
-    // thousands of lines saying nothing occurred.
-    if wake_deleted_rows > 0 {
-        tracing::info!(target: "runtime",
-            "audit retention pruned {wake_deleted_rows} row(s); seal now at row {}",
-            wake_sealed_row_id
-                .map(|row| row.to_string())
-                .unwrap_or_else(|| "unchanged".to_string()),
-        );
     }
 
     AuditRetentionWakeOutcome {
@@ -365,11 +376,11 @@ async fn run_relay_attempt_retention_wake(
             Ok(Ok(0)) => return,
             Ok(Ok(_)) => tokio::task::yield_now().await,
             Ok(Err(error)) => {
-                tracing::error!(target: "runtime", "relay-attempt retention prune failed: {error}");
+                tracing::error!(target: "runtime", %error, "relay-attempt retention prune failed");
                 return;
             }
             Err(error) => {
-                tracing::error!(target: "runtime", "relay-attempt retention task failed: {error}");
+                tracing::error!(target: "runtime", %error, "relay-attempt retention task failed");
                 return;
             }
         }
@@ -395,6 +406,7 @@ pub(super) async fn run_audit_retention_task(
     let mut continuation_target: Option<AuditPruneContinuation> = None;
     let mut audit_pruning_disabled = false;
     let mut cap_prune_log = CapPruneLog::default();
+    let mut prune_log = PruneLog::default();
     let mut previous_limits = (retention_ms, max_rows);
     let mut age_clock = AuditAgeClock::default();
     let mut pairing_at = tokio::time::Instant::now();
@@ -440,9 +452,11 @@ pub(super) async fn run_audit_retention_task(
                 unix_now_ms(),
                 continuation_target,
                 &mut age_clock,
+                &mut prune_log,
             )
             .await
         };
+        prune_log.write_if_due(tokio::time::Instant::now());
         if let Some(row_id) = outcome.chain_broken_at {
             // The audit hash chain failed verification at `row_id` and its rows
             // could not be copied to an evidence file. Stop pruning for the
@@ -487,10 +501,10 @@ pub(super) async fn run_audit_retention_task(
                         .unwrap_or_else(|p| p.into_inner()) = evidence;
                 }
                 Ok(Err(error)) => {
-                    tracing::error!(target: "runtime", "audit break status read failed: {error}")
+                    tracing::error!(target: "runtime", %error, "audit break status read failed")
                 }
                 Err(error) => {
-                    tracing::error!(target: "runtime", "audit break status task failed: {error}")
+                    tracing::error!(target: "runtime", %error, "audit break status task failed")
                 }
             }
         }
@@ -527,11 +541,11 @@ pub(super) async fn run_audit_retention_task(
                 Ok(Ok(0)) => break,
                 Ok(Ok(_)) => {}
                 Ok(Err(error)) => {
-                    tracing::error!(target: "runtime", "pairing retention failed: {error}");
+                    tracing::error!(target: "runtime", %error, "pairing retention failed");
                     break;
                 }
                 Err(error) => {
-                    tracing::error!(target: "runtime", "pairing retention task failed: {error}");
+                    tracing::error!(target: "runtime", %error, "pairing retention task failed");
                     break;
                 }
             }
@@ -564,10 +578,10 @@ pub(super) async fn run_audit_retention_task(
                     .unwrap_or_else(|p| p.into_inner()) = oldest
             }
             Ok(Err(error)) => {
-                tracing::error!(target: "runtime", "operational retention failed: {error}")
+                tracing::error!(target: "runtime", %error, "operational retention failed")
             }
             Err(error) => {
-                tracing::error!(target: "runtime", "operational retention task failed: {error}")
+                tracing::error!(target: "runtime", %error, "operational retention task failed")
             }
         }
         if diagnostics_dirty || relay_at <= tokio::time::Instant::now() {

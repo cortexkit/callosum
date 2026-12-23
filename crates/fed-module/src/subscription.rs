@@ -1976,10 +1976,9 @@ impl SubscriptionRelay {
         // subscriptions than the peer has been told about. The count is given
         // back when the subscription ends, or when it is dropped unended.
         let live_count = LiveCount::open(Arc::clone(&self.health), self.peer.public_key);
-        tracing::info!(target: "subscription",
-            "fed subscription open peer={} module={module} op={op} id={id}",
-            self.fp8()
-        );
+        tracing::info!(target: "subscription", peer_id = %self.peer_fp, module_name = %module,
+            operation = %op, subscription_id = id,
+            "fed subscription open");
         timings
             .measure(
                 crate::subc::PeerDispatchStage::RelayReply,
@@ -2167,11 +2166,11 @@ impl SubscriptionRelay {
                     // without it is a `lagged` end: the phone resubscribes from
                     // its cursor and reads what it missed, and no notice
                     // follows the `end`.
-                    tracing::info!(target: "subscription",
-                        "notices of subscription {id} from peer {} were not written for {}s; ending it {END_LAGGED} instead of {reason}",
-                        self.peer.name,
-                        DRAIN_STALL_LIMIT.as_secs()
-                    );
+                    tracing::info!(target: "subscription", peer_id = %self.peer_fp,
+                        name = %self.peer.name, subscription_id = id,
+                        stalled_ms = DRAIN_STALL_LIMIT.as_millis(), reason = END_LAGGED,
+                        replaced_reason = reason,
+                        "the notices of a subscription were not written in time; ending it as lagged");
                     served.discard();
                     END_LAGGED.to_string()
                 }
@@ -2307,12 +2306,9 @@ impl SubscriptionRelay {
     /// written. A session that is gone gets the log line but no frame.
     async fn announce_end(&self, served: &ServedSubscription, reason: &str, body: Vec<u8>) {
         let id = served.id;
-        tracing::info!(target: "subscription",
-            "fed subscription end peer={} module={} op={} id={id} reason={reason}",
-            self.fp8(),
-            served.module,
-            served.op
-        );
+        tracing::info!(target: "subscription", peer_id = %self.peer_fp,
+            module_name = %served.module, operation = %served.op, subscription_id = id, reason,
+            "fed subscription end");
         if reason == END_SESSION_CLOSED {
             return;
         }
@@ -2346,10 +2342,9 @@ impl SubscriptionRelay {
             }
             ModuleWatchEnd::Backpressure => END_LAGGED,
             ModuleWatchEnd::Lost(cause) => {
-                tracing::info!(target: "subscription",
-                    "module side of subscription {id} from peer {} was lost: {cause}",
-                    self.peer.name
-                );
+                tracing::info!(target: "subscription", peer_id = %self.peer_fp,
+                    name = %self.peer.name, subscription_id = id, detail = %cause,
+                    "the module side of a subscription was lost");
                 END_MODULE_RESTARTED
             }
         };
@@ -2693,11 +2688,6 @@ impl SubscriptionRelay {
         }
     }
 
-    /// The first eight characters of the peer's fingerprint, for log lines.
-    fn fp8(&self) -> &str {
-        self.peer_fp.get(..8).unwrap_or(&self.peer_fp)
-    }
-
     fn take_pending(&self, id: u64) -> bool {
         let mut entries = self.entries();
         if matches!(entries.get(&id), Some(Entry::Pending { .. })) {
@@ -2733,10 +2723,10 @@ impl SubscriptionRelay {
 
     /// Write the refusal row, then send the refusal.
     async fn refuse(&self, id: u64, module: &str, op: &str, code: &str) {
-        tracing::info!(target: "subscription",
-            "fed subscription refused peer={} name={:?} module={module:?} op={op:?} code={code}",
-            self.peer_fp, fed_core::pairing::display_safe(&self.peer.name),
-        );
+        tracing::info!(target: "subscription", peer_id = %self.peer_fp,
+            name = %fed_core::pairing::display_safe(&self.peer.name), module_name = module,
+            operation = op, code,
+            "fed subscription refused");
         let mut event = self.audit_event(id, module, op, DECISION_REFUSED, Some(code), None);
         event.detail = Some(AuditEvent::refusal_detail(code, None));
         self.append_audit(event).await;
@@ -2810,10 +2800,10 @@ impl SubscriptionRelay {
         match appended {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
-                tracing::error!(target: "subscription", "subscription audit append failed: {error}")
+                tracing::error!(target: "subscription", %error, "subscription audit append failed")
             }
             Err(error) => {
-                tracing::error!(target: "subscription", "subscription audit task failed: {error}")
+                tracing::error!(target: "subscription", %error, "subscription audit task failed")
             }
         }
     }
@@ -4672,8 +4662,8 @@ mod tests {
         drop(exclusive);
         fixture.expect_open(1).await;
         let marker = format!(
-            "slow peer watch open module={MODULE} op={WATCH} surface=management peer={}",
-            &fixture.fp()[..8]
+            "slow request from a peer activity=\"watch open\" module_name={MODULE} operation={WATCH} surface=management peer_id={}",
+            fixture.fp()
         );
         let lines = crate::rdv_control::test_records_since(mark)
             .into_iter()
@@ -5840,7 +5830,7 @@ mod tests {
 
         /// The `subscription` log lines about this fixture's peer since `mark`.
         fn log_lines(&self, mark: usize) -> Vec<String> {
-            let peer = format!("peer={}", &self.fp()[..8]);
+            let peer = format!("peer_id={}", self.fp());
             crate::rdv_control::test_records_since(mark)
                 .into_iter()
                 .filter(|record| record.target == "subscription" && record.message.contains(&peer))
@@ -5853,15 +5843,15 @@ mod tests {
 
         fn open_line(&self, id: u64) -> String {
             format!(
-                "fed subscription open peer={} module={MODULE} op={WATCH} id={id}",
-                &self.fp()[..8]
+                "fed subscription open peer_id={} module_name={MODULE} operation={WATCH} subscription_id={id}",
+                self.fp()
             )
         }
 
         fn end_line(&self, id: u64, reason: &str) -> String {
             format!(
-                "fed subscription end peer={} module={MODULE} op={WATCH} id={id} reason={reason}",
-                &self.fp()[..8]
+                "fed subscription end peer_id={} module_name={MODULE} operation={WATCH} subscription_id={id} reason={reason}",
+                self.fp()
             )
         }
     }
@@ -5909,7 +5899,7 @@ mod tests {
         let peer_fp = fixture.fp();
         let name = fed_core::pairing::display_safe(&fixture.peer.name);
         assert_eq!(fixture.log_lines(mark), vec![fixture.open_line(1), format!(
-            "fed subscription refused peer={peer_fp} name={name:?} module=\"other\" op={WATCH:?} code=fed_unknown_module"
+            "fed subscription refused peer_id={peer_fp} name={name} module_name=other operation={WATCH} code=fed_unknown_module"
         )]);
         assert_eq!(
             fixture.store.verify_audit_chain().unwrap(),
@@ -6015,6 +6005,11 @@ mod tests {
             fixture.log_lines(mark),
             vec![
                 fixture.open_line(1),
+                format!(
+                    "the module side of a subscription was lost peer_id={} name={} subscription_id=1 detail=\"module reconnected\"",
+                    fixture.fp(),
+                    fixture.peer.name
+                ),
                 fixture.end_line(1, END_MODULE_RESTARTED),
             ]
         );
@@ -6330,13 +6325,14 @@ mod tests {
         );
         assert_eq!(report.late_route_frames, 1);
         assert_eq!(report.unexplained_route_frames, 0);
+        let log = crate::rdv_control::test_log::CapturedLog::up_to(tracing::Level::DEBUG);
+        log.during(|| crate::runtime::log_dropped_frames(&report));
         assert!(
-            report
-                .log_lines()
+            log.records()
                 .iter()
-                .all(|(level, _)| *level == tracing::Level::DEBUG),
-            "a frame for a route callosum closed must not warn: {:?}",
-            report.log_lines()
+                .all(|record| record.level == tracing::Level::DEBUG),
+            "a frame for a route callosum closed must not warn: {}",
+            log.text()
         );
         fixture.cleanup();
     }
@@ -6364,13 +6360,14 @@ mod tests {
         );
         assert_eq!(report.late_route_frames, 1);
         assert_eq!(report.unexplained_route_frames, 0);
+        let log = crate::rdv_control::test_log::CapturedLog::up_to(tracing::Level::DEBUG);
+        log.during(|| crate::runtime::log_dropped_frames(&report));
         assert!(
-            report
-                .log_lines()
+            log.records()
                 .iter()
-                .all(|(level, _)| *level == tracing::Level::DEBUG),
-            "a frame for a route callosum closed must not warn: {:?}",
-            report.log_lines()
+                .all(|record| record.level == tracing::Level::DEBUG),
+            "a frame for a route callosum closed must not warn: {}",
+            log.text()
         );
         fixture.cleanup();
     }

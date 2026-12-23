@@ -63,10 +63,9 @@ impl SessionPreparation {
         let machine_id = match shared.store.machine_id() {
             Ok(id) => id.map(|id| id.as_str().to_string()),
             Err(error) => {
-                tracing::warn!(target: "runtime",
-                    "could not read this machine's id; the hello to {} omits it: {error}",
-                    peer.name
-                );
+                tracing::warn!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
+                    name = %peer.name, %error,
+                    "could not read this machine's id; the hello to a peer omits it");
                 None
             }
         };
@@ -169,12 +168,9 @@ impl SessionPreparation {
                         .and_then(|own| own.get(kind))
                         .map(|key| key.version);
                     if let Some(served) = served.filter(|served| *version > *served) {
-                        tracing::warn!(target: "runtime",
-                            "peer {} ({fingerprint}) holds version {version} of this machine's \
-                             {kind} key, above the version this machine serves ({served}); \
-                             withholding {kind} from that peer from its next session",
-                            peer.name
-                        );
+                        tracing::warn!(target: "runtime", peer_id = %fingerprint, name = %peer.name,
+                            key_kind = %kind, seen_version = version, served_version = served,
+                            "a peer holds a version of one of this machine's keys above the version this machine serves; withholding that key from the peer from its next session");
                     }
                 }
             }
@@ -202,13 +198,10 @@ impl SessionPreparation {
                     shared.health.own_record_sessions().record_changed();
                 }
                 if let Some(conflict) = &name_conflict {
-                    tracing::warn!(target: "runtime",
-                        "peer {} ({fingerprint}) announced machine id {} but was paired as {}; \
-                         its name is withheld until it is re-paired",
-                        peer.name,
-                        conflict.announced,
-                        conflict.bound
-                    );
+                    tracing::warn!(target: "runtime", peer_id = %fingerprint, name = %peer.name,
+                        announced_machine_id = %conflict.announced,
+                        paired_machine_id = %conflict.bound,
+                        "a peer announced another machine id than the one it was paired as; its name is withheld until it is re-paired");
                     shared.health.observe_machine_id_conflict(
                         &fingerprint,
                         &peer.name,
@@ -218,11 +211,9 @@ impl SessionPreparation {
                 }
                 for (kind, outcome) in keys.iter().filter(|(_, outcome)| outcome.warns()) {
                     let detail = format!("{outcome:?}");
-                    tracing::warn!(target: "runtime",
-                        "peer {} ({fingerprint}) announced a {kind} key contradicting the stored \
-                         one: {detail}",
-                        peer.name
-                    );
+                    tracing::warn!(target: "runtime", peer_id = %fingerprint, name = %peer.name,
+                        key_kind = %kind, %detail,
+                        "a peer announced a key contradicting the stored one");
                     shared.health.observe_key_record_warning(
                         &fingerprint,
                         &peer.name,
@@ -235,16 +226,14 @@ impl SessionPreparation {
                 }
             }
             Ok(SessionFactsOutcome::Skipped(reason)) => {
-                tracing::debug!(target: "runtime",
-                    "facts announced by {} were not recorded: {reason:?}",
-                    peer.name
-                );
+                tracing::debug!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
+                    name = %peer.name, detail = ?reason,
+                    "the facts announced by a peer were not recorded");
             }
             Err(error) => {
-                tracing::warn!(target: "runtime",
-                    "recording the facts announced by {} failed: {error}",
-                    peer.name
-                );
+                tracing::warn!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
+                    name = %peer.name, %error,
+                    "recording the facts announced by a peer failed");
             }
         }
     }
@@ -367,10 +356,9 @@ impl SessionPreparation {
         {
             Ok(counter) => counter,
             Err(error) => {
-                tracing::warn!(target: "runtime",
-                    "could not capture the ceremony counter of {}; this session records no facts: {error}",
-                    peer.name
-                );
+                tracing::warn!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
+                    name = %peer.name, %error,
+                    "could not capture the ceremony counter of a peer; this session records no facts");
                 None
             }
         };
@@ -410,12 +398,13 @@ impl SessionPreparation {
                 if matches!(error, fed_core::session::HelloError::Transport(_))
                     && self.admission.has_other_connection_for_hello_log()
                 {
-                    tracing::info!(target: "runtime",
-                        "crossing connection with {} closed during hello; another connection is in use",
-                        peer.name
-                    );
+                    tracing::info!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
+                        name = %peer.name,
+                        "crossing connection with a peer closed during hello; another connection is in use");
                 } else {
-                    tracing::warn!(target: "runtime", "hello with {} failed: {error}", peer.name);
+                    tracing::warn!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
+                        name = %peer.name, %error,
+                        "hello with a peer failed");
                 }
                 return None;
             }
@@ -439,10 +428,9 @@ impl SessionPreparation {
             Some(Provenance::OrgGrant(OrgMembership::Member))
         ) {
             if let Err(error) = self.shared.catalog.ensure_admission_facts_relay().await {
-                tracing::warn!(target: "runtime",
-                    "org-member admission-facts capability probe for {} failed: {error}",
-                    peer.name
-                );
+                tracing::warn!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
+                    name = %peer.name, %error,
+                    "org-member admission-facts capability probe failed");
                 if matches!(
                     error,
                     crate::subc::CatalogClientError::IncompatibleDaemon(_)
@@ -471,10 +459,9 @@ impl SessionPreparation {
         .await
         {
             Err(cortexkit_fed_client::CoordinatorError::FeatureDowngrade) => {
-                tracing::warn!(target: "runtime",
-                    "peer {} omitted effects-v1 while unsettled mutating effects exist",
-                    peer.name
-                );
+                tracing::warn!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
+                    name = %peer.name,
+                    "a peer omitted effects-v1 while unsettled mutating effects exist");
                 log_undelivered_bye(
                     &peer.name,
                     send_bye_bounded(
@@ -489,7 +476,8 @@ impl SessionPreparation {
             }
             Ok(()) => {}
             Err(e) => {
-                tracing::error!(target: "runtime", "send-log feature-stability check failed: {e}");
+                tracing::error!(target: "runtime", error = %e,
+                    "send-log feature-stability check failed");
                 return None;
             }
         }

@@ -232,3 +232,45 @@ async fn cap_pruning_is_reported_and_gauge_handles_empty_and_future_rows() {
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A busy worker prunes on nearly every wake, so the line about it appears at
+/// most once an hour. It must then account for everything since the last one.
+#[test]
+fn pruned_rows_are_logged_at_most_hourly_with_their_sums() {
+    let log = crate::rdv_control::test_log::CapturedLog::up_to(tracing::Level::INFO);
+    let minutes = |minutes: u64| Duration::from_secs(minutes * 60);
+    let start = tokio::time::Instant::now();
+    let mut prune_log = PruneLog::default();
+    let lines = || {
+        log.records()
+            .into_iter()
+            .map(|record| record.message)
+            .collect::<Vec<_>>()
+    };
+    log.during(|| {
+        prune_log.write_if_due(start);
+        assert!(
+            lines().is_empty(),
+            "nothing was pruned, so nothing is logged"
+        );
+        prune_log.add(5, Some(40));
+        prune_log.write_if_due(start);
+        for minute in [1, 30, 59] {
+            prune_log.add(2, Some(40 + minute as i64));
+            prune_log.write_if_due(start + minutes(minute));
+        }
+        // A batch that moved no seal keeps the last seal's row.
+        prune_log.add(1, None);
+        prune_log.write_if_due(start + minutes(59));
+        // An idle wake after the hour writes what is still unlogged.
+        prune_log.write_if_due(start + minutes(60));
+        prune_log.write_if_due(start + minutes(180));
+    });
+    assert_eq!(
+        lines(),
+        [
+            "audit retention pruned old rows row_count=5 sealed_row_id=40",
+            "audit retention pruned old rows row_count=7 sealed_row_id=99",
+        ]
+    );
+}

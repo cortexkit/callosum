@@ -41,7 +41,8 @@ fn pairing_roster_identity(
 
 fn account_fact(read: rusqlite::Result<bool>) -> Option<bool> {
     read.map_err(|error| {
-        tracing::warn!(target: "store", "callosum.computers_read account list lookup failed: {error}; omitting same_account");
+        tracing::warn!(target: "store", %error,
+            "could not look up which computers are on this account; leaving that out of the answer");
     })
     .ok()
 }
@@ -546,14 +547,16 @@ impl FedStore {
                         Ok(Some(facts)) if facts.row_verified && !facts.row_tombstoned => facts,
                         Ok(_) => continue,
                         Err(error) => {
-                            tracing::warn!(target: "store", "reading the learned facts of {} failed; serving none: {error}", peer.fingerprint());
+                            tracing::warn!(target: "store", peer_id = %peer.fingerprint(), %error,
+                                "reading the learned facts of a peer failed; serving none");
                             continue;
                         }
                     };
                     let platform = match platform.query_row([&hex], |row| row.get(0)).optional() {
                         Ok(platform) => platform,
                         Err(error) => {
-                            tracing::warn!(target: "store", "reading cloud-reported registry platform failed; omitting hint: {error}");
+                            tracing::warn!(target: "store", %error,
+                                "reading cloud-reported registry platform failed; omitting hint");
                             None
                         }
                     };

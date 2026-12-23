@@ -1,35 +1,5 @@
 use super::*;
-use std::io::Write;
-
-#[derive(Clone, Default)]
-struct LogBuffer(Arc<StdMutex<Vec<u8>>>);
-
-impl Write for LogBuffer {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl LogBuffer {
-    fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync {
-        let writer = self.clone();
-        tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::WARN)
-            .with_writer(move || writer.clone())
-            .finish()
-    }
-
-    fn text(&self) -> String {
-        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-    }
-}
+use crate::rdv_control::test_log::CapturedLog;
 
 fn runtime_fixture(label: &str) -> (PathBuf, Arc<Shared>, RendezvousRuntime, PublicKey) {
     let (root, shared) = catalog_test_shared(label, Vec::new());
@@ -43,8 +13,8 @@ fn runtime_fixture(label: &str) -> (PathBuf, Arc<Shared>, RendezvousRuntime, Pub
 
 #[test]
 fn epoch_push_refuses_unreadable_roster_without_rolling_back() {
-    let logs = LogBuffer::default();
-    tracing::subscriber::with_default(logs.subscriber(), || {
+    let logs = CapturedLog::up_to(tracing::Level::WARN);
+    logs.during(|| {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -105,8 +75,8 @@ fn epoch_push_refuses_unreadable_roster_without_rolling_back() {
 
 #[test]
 fn org_grant_refuses_unreadable_roster_before_publishing() {
-    let logs = LogBuffer::default();
-    tracing::subscriber::with_default(logs.subscriber(), || {
+    let logs = CapturedLog::up_to(tracing::Level::WARN);
+    logs.during(|| {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -145,8 +115,8 @@ fn org_grant_refuses_unreadable_roster_before_publishing() {
 
 #[test]
 fn reenrollment_logs_failed_read_and_keeps_pending_downgrade() {
-    let logs = LogBuffer::default();
-    tracing::subscriber::with_default(logs.subscriber(), || {
+    let logs = CapturedLog::up_to(tracing::Level::WARN);
+    logs.during(|| {
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

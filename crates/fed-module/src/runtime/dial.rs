@@ -45,7 +45,9 @@ impl DialLegs {
         let kind = candidate.kind;
         let result = match connected {
             Ok((stream, noise)) => {
-                tracing::info!(target: "runtime", "connected to {peer_name} via {kind:?} candidate {addr}");
+                tracing::info!(target: "runtime", peer_id = %self.peer_key.fingerprint(),
+                    name = %peer_name, candidate = ?kind, address = %addr,
+                    "connected to a peer directly");
                 let remote_endpoint = stream
                     .peer_addr()
                     .map(RemoteEndpoint::Outbound)
@@ -61,7 +63,9 @@ impl DialLegs {
             }
             Err(DialError::NotAdmitted) => Err(DialError::NotAdmitted),
             Err(error) => {
-                tracing::debug!(target: "runtime", "direct dial to {peer_name} via {kind:?} candidate {addr} failed: {error}");
+                tracing::debug!(target: "runtime", peer_id = %self.peer_key.fingerprint(),
+                    name = %peer_name, candidate = ?kind, address = %addr, %error,
+                    "direct dial to a peer failed");
                 Ok(None)
             }
         };
@@ -83,7 +87,9 @@ impl DialLegs {
             Ok(ticket) => ticket,
             Err(DialError::NotAdmitted) => return Err(DialError::NotAdmitted),
             Err(error) => {
-                tracing::warn!(target: "runtime", "relay grant for {peer_name} failed: {error}");
+                tracing::warn!(target: "runtime", peer_id = %self.peer_key.fingerprint(),
+                    name = %peer_name, %error,
+                    "could not get a relay grant for a peer");
                 return Ok(None);
             }
         };
@@ -105,7 +111,9 @@ impl DialLegs {
         )
         .await;
         if raw.is_some() {
-            tracing::info!(target: "runtime", "connected to {peer_name} via relay websocket (pipe {pipe_id})");
+            tracing::info!(target: "runtime", peer_id = %self.peer_key.fingerprint(),
+                name = %peer_name, %pipe_id,
+                "connected to a peer through the relay");
         }
         Ok(raw)
     }
@@ -176,10 +184,9 @@ impl CandidateSet {
                     }
                 }
             }
-            Err(e) => tracing::warn!(target: "runtime",
-                "could not load persisted rendezvous candidates for {}: {e}",
-                peer.name
-            ),
+            Err(e) => tracing::warn!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
+                name = %peer.name, error = %e,
+                "could not load the persisted rendezvous candidates of a peer"),
         }
 
         for offer in live_offers {
@@ -460,6 +467,11 @@ pub(super) fn link_has_live_session_without_manager_owner(
     active.is_none() && link.current().is_some()
 }
 
+fn log_interrupted_drain(peer: &Peer) {
+    tracing::info!(target: "runtime", peer_id = %peer.public_key.fingerprint(), name = %peer.name,
+        "roster drain of a peer interrupted by shutdown; fencing without cancelling ledgered work");
+}
+
 impl ConnectionManager {
     pub(super) fn preparation_context(&self) -> SessionPreparation {
         SessionPreparation {
@@ -475,8 +487,9 @@ impl ConnectionManager {
 
     pub(super) fn start_preparation(&mut self, raw: RawConnection) {
         if self.preparations.len() >= MAX_PENDING_PREPARATIONS {
-            tracing::warn!(target: "runtime", peer = %self.peer().name,
-                carrier = ?raw.carrier, "refusing connection: per-peer pending hello limit reached");
+            tracing::warn!(target: "runtime", peer_id = %self.peer().public_key.fingerprint(),
+                name = %self.peer().name, carrier = ?raw.carrier,
+                "refusing connection: per-peer pending hello limit reached");
             return;
         }
         let context = self.preparation_context();
@@ -524,8 +537,9 @@ impl ConnectionManager {
             }
             Ok(_) => None,
             Err(error) => {
-                tracing::warn!(target: "runtime", peer = %self.peer().name,
-                    "hello preparation task failed: {error}");
+                tracing::warn!(target: "runtime", peer_id = %self.peer().public_key.fingerprint(),
+                    name = %self.peer().name, %error,
+                    "hello preparation task failed");
                 None
             }
         }
@@ -563,8 +577,9 @@ impl ConnectionManager {
             None
         };
         if let Some(reason) = refusal {
-            tracing::warn!(target: "runtime", peer = %self.peer().name, pipe_id = %pipe,
-                "refusing relay grant: {reason}");
+            tracing::warn!(target: "runtime", peer_id = %self.peer().public_key.fingerprint(),
+                name = %self.peer().name, pipe_id = %pipe, detail = reason,
+                "refusing relay grant");
             Self::record_relay_cancelled(&self.runtime.shared.store, &ticket, reason).await;
             return;
         }
@@ -589,10 +604,12 @@ impl ConnectionManager {
             // keeps asking every minute or two until it drops this computer.
             if !self.relay_refusal_logged {
                 self.relay_refusal_logged = true;
-                tracing::warn!(target: "runtime", peer = %self.peer().name, pipe_id = %pipe,
+                tracing::warn!(target: "runtime", peer_id = %self.peer().public_key.fingerprint(),
+                    name = %self.peer().name, pipe_id = %pipe,
                     "refusing relay grant: this device isn't paired here, or is revoked; later grants from it are refused quietly");
             } else {
-                tracing::debug!(target: "runtime", peer = %self.peer().name, pipe_id = %pipe,
+                tracing::debug!(target: "runtime", peer_id = %self.peer().public_key.fingerprint(),
+                    name = %self.peer().name, pipe_id = %pipe,
                     "refusing relay grant: device not admitted");
             }
             Self::record_relay_cancelled(&self.runtime.shared.store, &ticket, "not_admitted").await;
@@ -656,7 +673,8 @@ impl ConnectionManager {
             .await;
             if !matches!(result, Ok(Ok(()))) {
                 tracing::warn!(target: "runtime", pipe_id = %ticket.grant().pipe_id,
-                    "could not record cancelled or refused relay attempt: {result:?}");
+                    error = ?result,
+                    "could not record cancelled or refused relay attempt");
             }
         }
     }
@@ -679,8 +697,9 @@ impl ConnectionManager {
                 }
             }
             Err(error) => {
-                tracing::warn!(target: "runtime", peer = %self.peer().name,
-                    "relay dial task failed: {error}");
+                tracing::warn!(target: "runtime", peer_id = %self.peer().public_key.fingerprint(),
+                    name = %self.peer().name, %error,
+                    "relay dial task failed");
                 None
             }
         }
@@ -825,7 +844,7 @@ impl ConnectionManager {
             Ok(away::AwayRestore::Settled) => None,
             Ok(away::AwayRestore::RetryLater) => Some(away::AwayRestoreRetry::new()),
             Err(error) => {
-                tracing::error!(target: "runtime", "cannot restore peer catalog: {error}");
+                tracing::error!(target: "runtime", %error, "cannot restore peer catalog");
                 self.runtime.shared.shutdown.cancel();
                 return;
             }
@@ -873,10 +892,8 @@ impl ConnectionManager {
                 TurnGate::RestoreUnconfirmed => {
                     if !std::mem::replace(&mut self.restore_hold_logged, true) {
                         tracing::warn!(target: "runtime",
-                            "peer {} was restored from a trust backup and stays refused until \
-                             the account's registry lists it or it is paired again",
-                            self.peer().public_key.fingerprint()
-                        );
+                            peer_id = %self.peer().public_key.fingerprint(),
+                            "a peer was restored from a trust backup and stays refused until the account's registry lists it or it is paired again");
                     }
                     self.cancel_pending_connections().await;
                     self.close_active_for_roster(&mut active, &mut dormant)
@@ -954,7 +971,8 @@ impl ConnectionManager {
                             }
                         }
                         Err(error) => {
-                            tracing::error!(target: "runtime", "cannot restore peer catalog: {error}");
+                            tracing::error!(target: "runtime", %error,
+                                "cannot restore peer catalog");
                             self.runtime.shared.shutdown.cancel();
                             return;
                         }
@@ -975,10 +993,8 @@ impl ConnectionManager {
                 // released correctly, which can lead to opening the same relay
                 // path twice.
                 if link_has_live_session_without_manager_owner(&active, &self.link.session) {
-                    tracing::error!(target: "runtime",
-                        "ConnectionManager active slot is empty for peer {} but PeerLink still holds a live session handle; manager/session ownership is inconsistent and can cause duplicate relay dials",
-                        peer_name
-                    );
+                    tracing::error!(target: "runtime", name = %peer_name,
+                        "a peer has no active connection but still holds a live session handle; this inconsistency can cause duplicate relay dials");
                 }
                 // Observe the watch before reading the plan. A move during the
                 // off-thread refresh must still wake the wait that follows it.
@@ -1071,10 +1087,9 @@ impl ConnectionManager {
                 ActiveEvent::SessionClosed(reason) => {
                     drain_deadline = None;
                     tracing::info!(target: "runtime",
-                        "session with {} ({:?}) closed: {reason:?}",
-                        self.peer().name,
-                        current_carrier
-                    );
+                        peer_id = %self.peer().public_key.fingerprint(), name = %self.peer().name,
+                        carrier = ?current_carrier, reason = close_kind(&reason), detail = ?reason,
+                        "session with a peer closed");
                     self.take_active_session(&mut active);
                     let class = self.after_session_close(&reason, current_carrier).await;
                     if matches!(
@@ -1130,7 +1145,9 @@ impl ConnectionManager {
         match store.rdv_is_tombstoned(peer.public_key) {
             Ok(tombstoned) => tombstoned,
             Err(e) => {
-                tracing::error!(target: "runtime", "tombstone lookup for {} failed: {e}", peer.name);
+                tracing::error!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
+                    name = %peer.name, error = %e,
+                    "tombstone lookup for a peer failed");
                 // Fail closed: a lookup error must never admit a possibly-revoked peer.
                 true
             }
@@ -1208,10 +1225,8 @@ impl ConnectionManager {
             Ok(false) => {}
             Ok(true) => return false,
             Err(error) => {
-                tracing::error!(target: "runtime",
-                    "tombstone lookup before dial for {} failed: {error}",
-                    peer.fingerprint()
-                );
+                tracing::error!(target: "runtime", peer_id = %peer.fingerprint(), %error,
+                    "tombstone lookup before a dial failed");
                 return false;
             }
         }
@@ -1272,12 +1287,10 @@ impl ConnectionManager {
                 .await;
             return DormantTransition::Cleared;
         }
-        tracing::trace!(target: "runtime",
-            "peer {} has been dormant for {:?} on incarnation {}",
-            self.peer().name,
-            dormant.since.elapsed(),
-            dormant.negotiated.peer_incarnation
-        );
+        tracing::trace!(target: "runtime", peer_id = %self.peer().public_key.fingerprint(),
+            name = %self.peer().name, dormant_ms = dormant.since.elapsed().as_millis(),
+            peer_incarnation = %dormant.negotiated.peer_incarnation,
+            "a peer is dormant");
         self.runtime.shared.health.set_dormant_for_peer(
             self.peer().public_key,
             &self.peer().name,
@@ -1616,10 +1629,9 @@ impl ConnectionManager {
             ActivationRecovery::SynchronousReconnect => {
                 // Every serving start mints a fresh ledger epoch, so this is the
                 // ordinary path after the peer restarts within the grace window.
-                tracing::info!(target: "runtime",
-                    "peer {} restarted during dormant reconnect; settling old rows before activation",
-                    self.peer().name
-                );
+                tracing::info!(target: "runtime", peer_id = %self.peer().public_key.fingerprint(),
+                    name = %self.peer().name,
+                    "a peer restarted during dormant reconnect; settling old rows before activation");
                 self.link
                     .teardown_reachable_close_inner(false, ProviderStopMode::FlushReplies)
                     .await;
@@ -1688,7 +1700,9 @@ impl ConnectionManager {
 
     pub(super) async fn partition_dormant(&mut self, detail: &str) {
         self.cancel_pending_connections().await;
-        tracing::warn!(target: "runtime", "peer {} left dormant: {detail}", self.peer().name);
+        tracing::warn!(target: "runtime", peer_id = %self.peer().public_key.fingerprint(),
+            name = %self.peer().name, detail,
+            "a peer left dormant");
         let computer = self.link.admission.is_computer();
         if computer {
             self.link.mark_catalog_away(self.peer().public_key).await;
@@ -2005,7 +2019,9 @@ impl ConnectionManager {
             let have_more_direct = !next_direct.is_empty();
             if direct.is_empty() && !have_more_direct && !relay_pending {
                 if relay_candidate.is_some() && relay_target.is_none() {
-                    tracing::warn!(target: "runtime", "relay candidate for {} cannot dial without rendezvous control", legs.peer_name);
+                    tracing::warn!(target: "runtime", peer_id = %legs.peer_key.fingerprint(),
+                        name = %legs.peer_name,
+                        "relay candidate of a peer cannot dial without rendezvous control");
                 }
                 return sweep;
             }
@@ -2185,11 +2201,9 @@ impl ConnectionManager {
             }
             Err(error) => {
                 diagnostics.finish(Some(relay_attempt_failure(&error)));
-                tracing::warn!(target: "runtime",
-                    "relay websocket dial to {} for pipe {} failed: {error}",
-                    ticket.grant().peer,
-                    ticket.grant().pipe_id
-                );
+                tracing::warn!(target: "runtime", peer_id = %peer_key.fingerprint(),
+                    pipe_id = %ticket.grant().pipe_id, %error,
+                    "relay websocket dial to a peer failed");
                 None
             }
         }
@@ -2297,10 +2311,9 @@ impl ConnectionManager {
                 .unwrap_or_else(|e| CloseReason::Transport {
                     what: format!("session task failed: {e}"),
                 });
-            tracing::info!(target: "runtime",
-                "session with {} ({carrier:?}) closed before a new session was admitted: {reason:?}",
-                self.peer().name
-            );
+            tracing::info!(target: "runtime", peer_id = %self.peer().public_key.fingerprint(),
+                name = %self.peer().name, ?carrier, reason = close_kind(&reason), detail = ?reason,
+                "session with a peer closed before a new session was admitted");
             let class = self.after_session_close(&reason, carrier).await;
             if matches!(
                 class,
@@ -2381,7 +2394,8 @@ impl ConnectionManager {
         let durable_unsettled = match self.has_unsettled_for_peer(&peer_fp).await {
             Ok(has_rows) => has_rows,
             Err(error) => {
-                tracing::error!(target: "runtime", "send-log activation scan failed for peer {peer_fp}: {error}");
+                tracing::error!(target: "runtime", peer_id = %peer_fp, %error,
+                    "send-log activation scan failed");
                 true
             }
         };
@@ -2428,9 +2442,15 @@ impl ConnectionManager {
         run_blocking("sentinel send-log read", move || {
             match store.send_log_has_recorded_for_epoch(&peer_fp, &epoch) {
                 Ok(present) => present,
-                Err(error) => { tracing::error!(target: "runtime", "send-log sentinel activation scan failed for peer {peer_fp}: {error}"); true }
+                Err(error) => {
+                    tracing::error!(target: "runtime", peer_id = %peer_fp, %error,
+                    "send-log sentinel activation scan failed");
+                    true
+                }
             }
-        }).await.unwrap_or(true)
+        })
+        .await
+        .unwrap_or(true)
     }
 
     pub(super) async fn activate_prepared_with_recovery(
@@ -2456,10 +2476,9 @@ impl ConnectionManager {
         let candidate = prepared.candidate.clone();
         let source = prepared.source;
         if !self.link.admission.transport_gate_ready() {
-            tracing::warn!(target: "runtime",
-                "refusing org transport session for {} before session-driver creation",
-                peer.name
-            );
+            tracing::warn!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
+                name = %peer.name,
+                "refusing the transport session of an org member before session-driver creation");
             return None;
         }
         let handshake_hash = prepared.noise.handshake_hash();
@@ -2730,7 +2749,8 @@ impl ConnectionManager {
                 }
                 Err(_) => {}
                 Ok(Err(e)) => {
-                    tracing::error!(target: "runtime", "send-log session watermark load failed: {e}")
+                    tracing::error!(target: "runtime", error = %e,
+                        "send-log session watermark load failed")
                 }
             }
             let store = Arc::clone(&self.runtime.shared.store);
@@ -2746,11 +2766,9 @@ impl ConnectionManager {
             {
                 // A failed attestation read leaves this incarnation unmapped, so
                 // quota remains fail-closed while the otherwise healthy session runs.
-                tracing::error!(target: "runtime",
-                    "serving quota supersession observation failed for {}:{}: {error}",
-                    peer_fp,
-                    negotiated.peer_incarnation
-                );
+                tracing::error!(target: "runtime", peer_id = %peer_fp,
+                    peer_incarnation = %negotiated.peer_incarnation, %error,
+                    "could not record that a peer's new incarnation replaces its old serving quota");
             }
         }
         if activation_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -2907,9 +2925,8 @@ impl ConnectionManager {
                 // peer, so the store error is logged here or nowhere. It is
                 // logged on the calling task, not the blocking thread, so it
                 // keeps the caller's tracing context.
-                tracing::error!(target: "runtime",
-                    "final unsettled send-log scan before activation failed for {peer_fp}: {error}"
-                );
+                tracing::error!(target: "runtime", peer_id = %peer_fp, %error,
+                    "final unsettled send-log scan before activation failed");
                 ReconcileResult::Incomplete
             }
         }
@@ -3175,19 +3192,15 @@ impl ConnectionManager {
                 .admission
                 .wait_for_drain(tokio::time::Instant::now() + drain_budget) => settled,
             () = self.runtime.shared.shutdown.cancelled() => {
-                tracing::info!(target: "runtime",
-                    "peer {} roster drain interrupted by shutdown; fencing without cancelling ledgered work",
-                    self.peer().name
-                );
+                log_interrupted_drain(self.peer());
                 self.link.admission.fence_session(FED_SUSPENDED_BYE);
                 return;
             }
         };
         if !settled {
-            tracing::warn!(target: "runtime",
-                "peer {} drain deadline expired; fencing without cancelling ledgered work",
-                self.peer().name
-            );
+            tracing::warn!(target: "runtime", peer_id = %self.peer().public_key.fingerprint(),
+                name = %self.peer().name,
+                "drain deadline of a peer expired; fencing without cancelling ledgered work");
         }
         if let Some(active) = self.take_active_session(active) {
             let carrier = active.carrier;

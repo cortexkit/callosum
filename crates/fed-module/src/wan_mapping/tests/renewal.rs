@@ -3,7 +3,7 @@
 //! through it.
 
 use super::*;
-use crate::{rdv_control::test_log::scoped_test_logger, reachability::OutsideSession};
+use crate::{rdv_control::test_log::CapturedLog, reachability::OutsideSession};
 
 const HOUR: u32 = 3_600;
 const DAY: u32 = 86_400;
@@ -73,7 +73,8 @@ async fn a_router_that_renews_in_place_keeps_the_hour_and_deletes_nothing() {
 
 #[tokio::test(start_paused = true)]
 async fn a_refused_renewal_leads_to_a_day_long_lease_renewed_after_twelve_hours() {
-    let (_guard, records) = scoped_test_logger();
+    let log = CapturedLog::up_to(tracing::Level::DEBUG);
+    let _guard = log.start();
     let now = Instant::now();
     let (mut mapping, leased) = learned(now).await;
     let probes = |mapping: &Controller| mapping.echo.probes.lock().unwrap().len();
@@ -95,7 +96,7 @@ async fn a_refused_renewal_leads_to_a_day_long_lease_renewed_after_twelve_hours(
     assert_eq!(leases(&mapping), [HOUR, HOUR, DAY, DAY, DAY]);
     assert_eq!(deletes(&mapping), 2);
     assert_eq!(mapping.candidate().unwrap().addr, "8.8.8.8:7841");
-    let said = records.lock().unwrap();
+    let said = log.records();
     let said = said.iter().filter(|line| line.message == LEARNED).count();
     assert_eq!(said, 1);
 }
@@ -141,7 +142,8 @@ async fn a_day_long_lease_with_a_lost_answer_is_kept() {
 
 #[tokio::test(start_paused = true)]
 async fn a_connected_outside_device_postpones_the_delete_until_it_leaves() {
-    let (_guard, records) = scoped_test_logger();
+    let log = CapturedLog::up_to(tracing::Level::DEBUG);
+    let _guard = log.start();
     let now = Instant::now();
     let mut mapping = mapping_on(FakeRouter::never_renewing([]), now);
     refresh_at(&mut mapping, now).await;
@@ -170,7 +172,7 @@ async fn a_connected_outside_device_postpones_the_delete_until_it_leaves() {
     refresh_at(&mut mapping, leased + minutes(12 * 60 + 5)).await;
     assert_eq!(leases(&mapping)[4..], [DAY, DAY]);
     assert_eq!(deletes(&mapping), 2);
-    let said = records.lock().unwrap();
+    let said = log.records();
     let waits = said.iter().filter(|line| line.message.contains(WAITS));
     assert_eq!(waits.count(), 2, "one line per postponed renewal");
 }

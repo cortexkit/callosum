@@ -370,9 +370,9 @@ impl FedStore {
             {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
-                    tracing::error!(target: "store", "pure audit append failed: {error}")
+                    tracing::error!(target: "store", %error, "pure audit append failed")
                 }
-                Err(error) => tracing::error!(target: "store", "pure audit task failed: {error}"),
+                Err(error) => tracing::error!(target: "store", %error, "pure audit task failed"),
             }
         }
         self.record_pure_summary(event).await;
@@ -900,9 +900,8 @@ impl FedStore {
                 return self
                     .reseal_past_audit_break(transaction, checkpoint.as_ref(), found)
                     .map_err(|error| {
-                        tracing::error!(target: "store",
-                            "audit chain broken at row {row_id}, and its evidence could not be \
-                             preserved, so audit pruning stays refused: {error}");
+                        tracing::error!(target: "store", row_id, %error,
+                            "audit chain broken, and its evidence could not be preserved, so audit pruning stays refused");
                         rusqlite::Error::InvalidParameterName("audit_chain_broken".into())
                     });
             }
@@ -1225,10 +1224,9 @@ impl FedStore {
             Ok(deleted)
         })()
         .map_err(|error| format!("seal past the break: {error}"))?;
-        tracing::error!(target: "store",
-            "audit chain broken at row {break_row_id}; the rows removed past it were copied to \
-             {AUDIT_BREAKS_DIR}/{file_name} beside the store and pruning sealed past them. Run \
-             `ck callosum audit acknowledge-break` once the file has been examined.");
+        tracing::error!(target: "store", row_id = break_row_id,
+            path = %format_args!("{AUDIT_BREAKS_DIR}/{file_name}"),
+            "audit chain broken; the rows removed past the break were copied to a file beside the store and pruning sealed past them. Run `ck callosum audit acknowledge-break` once the file has been examined.");
         Ok(AuditPruneOutcome {
             chain_broken_at: Some(break_row_id),
             break_preserved: true,

@@ -43,7 +43,8 @@ pub(super) fn upsert_registry_platform_tx(
         || platform.len() > 64
         || !platform.bytes().all(|byte| (0x20..=0x7e).contains(&byte))
     {
-        tracing::debug!(target: "store", "ignoring invalid cloud-reported registry platform for {}", peer.fingerprint());
+        tracing::debug!(target: "store", peer_id = %peer.fingerprint(),
+            "ignoring invalid cloud-reported registry platform");
         conn.execute(
             "INSERT INTO rdv_registry_platform (peer_pubkey_hex, platform, updated_ms)
              VALUES (?1, '', ?2)
@@ -1498,18 +1499,14 @@ fn repair_journal_tail(file: &mut File) -> Result<(), StoreError> {
             .and_then(|()| file.sync_all())
             .map_err(failed)?;
         tracing::warn!(target: "store",
-            "{ROSTER_RETIREMENTS_JOURNAL} ended in a whole entry without its newline; \
-             kept the entry and wrote the newline"
-        );
+            "the roster retirement journal ended in a whole entry without its newline; kept the entry and wrote the newline");
         return Ok(());
     }
     file.set_len(tail_start)
         .and_then(|()| file.sync_all())
         .map_err(failed)?;
-    tracing::warn!(target: "store",
-        "removed {tail_len} bytes of an unterminated final line from {ROSTER_RETIREMENTS_JOURNAL}: \
-         an append a crash interrupted, treated as never written"
-    );
+    tracing::warn!(target: "store", tail_bytes = tail_len,
+        "removed an unterminated final line from the roster retirement journal: an append a crash interrupted, treated as never written");
     Ok(())
 }
 
@@ -2157,11 +2154,8 @@ impl FedStore {
             released
         })?;
         for key in released {
-            tracing::warn!(target: "store",
-                "released restored device {}: this computer is not signed in to an account, \
-                 so no account can have removed it",
-                trust_row_fingerprint(&key)
-            );
+            tracing::warn!(target: "store", peer_id = %trust_row_fingerprint(&key),
+                "released a restored device: this computer is not signed in to an account, so no account can have removed it");
         }
         Ok(std::collections::HashSet::new())
     }

@@ -2433,30 +2433,44 @@ mod tests {
 
     #[test]
     fn parser_does_not_log_unused_profiles() {
-        use std::sync::Mutex;
-        struct Capture(Mutex<Vec<String>>);
-        impl log::Log for Capture {
-            fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        use std::sync::{Arc, Mutex};
+        use tracing::{field, span, Event, Metadata, Subscriber};
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<String>>);
+        impl field::Visit for Capture {
+            fn record_debug(&mut self, field: &field::Field, value: &dyn std::fmt::Debug) {
+                *self.0.lock().unwrap() += &format!("{field}={value:?} ");
+            }
+        }
+        impl Subscriber for Capture {
+            fn enabled(&self, _: &Metadata<'_>) -> bool {
                 true
             }
-            fn log(&self, record: &log::Record<'_>) {
-                self.0.lock().unwrap().push(record.args().to_string());
+            fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+                span::Id::from_u64(1)
             }
-            fn flush(&self) {}
+            fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+            fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+            fn event(&self, event: &Event<'_>) {
+                event.record(&mut self.clone());
+            }
+            fn enter(&self, _: &span::Id) {}
+            fn exit(&self, _: &span::Id) {}
         }
-        static LOGGER: Capture = Capture(Mutex::new(Vec::new()));
-        log::set_logger(&LOGGER).unwrap();
-        log::set_max_level(log::LevelFilter::Trace);
+        let log = Capture::default();
+        // With a single subscriber in the process, tracing would let the thread
+        // that reaches a log call first decide for all whether it is wanted.
+        let _second = tracing::Dispatch::new(log.clone());
         let mut doc: serde_json::Value =
             serde_json::from_str(&minimal_profile_json(&peer_key_hex())).unwrap();
         doc["expose_profiles"]["unused_parser_log_marker"] = serde_json::json!({"expose": []});
-        Profile::parse(&doc.to_string(), own_key()).unwrap();
-        assert!(!LOGGER
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|line| line.contains("unused_parser_log_marker")));
+        tracing::subscriber::with_default(log.clone(), || {
+            tracing::warn!("the capture works");
+            Profile::parse(&doc.to_string(), own_key()).unwrap();
+        });
+        let lines = log.0.lock().unwrap();
+        assert!(lines.contains("the capture works"));
+        assert!(!lines.contains("unused_parser_log_marker"));
     }
 
     #[test]

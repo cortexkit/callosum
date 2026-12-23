@@ -627,10 +627,8 @@ async fn serve_hub_bridge(
         ) => matches!(first, Ok(Ok(()))),
     };
     if !first {
-        tracing::info!(target: "runtime",
-            "leaf bridge with {} ended before the leaf sent anything",
-            peer.fingerprint()
-        );
+        tracing::info!(target: "runtime", peer_id = %peer.fingerprint(),
+            "leaf bridge ended before the leaf sent anything");
         return;
     };
     let connected = tokio::select! {
@@ -647,10 +645,8 @@ async fn serve_hub_bridge(
             Some(leaf)
         }
         _ => {
-            tracing::info!(target: "runtime",
-                "leaf bridge for {} closed: the leaf port did not accept a connection",
-                peer.fingerprint()
-            );
+            tracing::info!(target: "runtime", peer_id = %peer.fingerprint(),
+                "leaf bridge closed: the leaf port did not accept a connection");
             None
         }
     };
@@ -706,13 +702,9 @@ async fn run_bridge(
     // The hub's TLS handshake timer is already running. A slow audit writer
     // must not delay the first bytes or keep a slot after the sockets close.
     let ((), (closed, duration_ms)) = tokio::join!(opened, pump);
-    tracing::info!(target: "runtime",
-        "leaf bridge with {} closed ({}): {} bytes to the leaf, {} from it",
-        peer.fingerprint(),
-        closed.end.label(),
-        closed.traffic.to_leaf,
-        closed.traffic.from_leaf
-    );
+    tracing::info!(target: "runtime", peer_id = %peer.fingerprint(), outcome = closed.end.label(),
+        to_leaf_bytes = closed.traffic.to_leaf, from_leaf_bytes = closed.traffic.from_leaf,
+        "leaf bridge closed");
     append_bridge_audit(
         shared,
         bridge_audit(peer, role, bridge_id, Some((&closed, duration_ms))),

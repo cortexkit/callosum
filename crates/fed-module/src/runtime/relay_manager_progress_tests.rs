@@ -1562,7 +1562,7 @@ mod relay_manager_progress {
                 .into_iter()
                 .map(|record| record.message)
                 .filter(|message| {
-                    message.starts_with("announcing key records: ")
+                    message.starts_with("announcing key records ")
                         && message.contains(&TRANSFER_VERSION.to_string())
                 })
                 .collect();
@@ -1570,13 +1570,13 @@ mod relay_manager_progress {
                 announcing,
                 vec![
                     format!(
-                        "announcing key records: {MSGSIG_KIND} v{MSGSIG_VERSION}, \
-                         {VAULT_TRANSFER_KIND} v{TRANSFER_VERSION}"
+                        "announcing key records detail=\"{MSGSIG_KIND} v{MSGSIG_VERSION}, \
+                         {VAULT_TRANSFER_KIND} v{TRANSFER_VERSION}\""
                     ),
-                    format!("announcing key records: {VAULT_TRANSFER_KIND} v{TRANSFER_VERSION}"),
+                    format!("announcing key records detail=\"{VAULT_TRANSFER_KIND} v{TRANSFER_VERSION}\""),
                     format!(
-                        "announcing key records: {MSGSIG_KIND} v{MSGSIG_VERSION}, \
-                         {VAULT_TRANSFER_KIND} v{TRANSFER_VERSION}"
+                        "announcing key records detail=\"{MSGSIG_KIND} v{MSGSIG_VERSION}, \
+                         {VAULT_TRANSFER_KIND} v{TRANSFER_VERSION}\""
                     ),
                 ],
             );
@@ -1611,15 +1611,15 @@ mod relay_manager_progress {
             let announcing: Vec<&str> = ours
                 .iter()
                 .copied()
-                .filter(|message| message.starts_with("announcing key records: "))
+                .filter(|message| message.starts_with("announcing key records "))
                 .collect();
             assert_eq!(
                 announcing,
                 vec![
-                    format!("announcing key records: {MSGSIG_KIND} v{MSGSIG_VERSION}"),
+                    format!("announcing key records detail=\"{MSGSIG_KIND} v{MSGSIG_VERSION}\""),
                     format!(
-                        "announcing key records: {MSGSIG_KIND} v{MSGSIG_VERSION}, \
-                         {VAULT_TRANSFER_KIND} v{TRANSFER_VERSION}"
+                        "announcing key records detail=\"{MSGSIG_KIND} v{MSGSIG_VERSION}, \
+                         {VAULT_TRANSFER_KIND} v{TRANSFER_VERSION}\""
                     ),
                 ],
                 "{ours:?}"

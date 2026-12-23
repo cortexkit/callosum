@@ -8,6 +8,10 @@ pub(super) struct DrainingRegistration {
     stop: Option<ModuleStopHandle>,
 }
 
+fn log_serve_loop_end(error: &impl std::fmt::Display) {
+    tracing::warn!(target: "runtime", %error, "re-export provider serve loop ended");
+}
+
 impl DrainingRegistration {
     fn new(entry: ProviderEntry) -> Self {
         Self {
@@ -278,8 +282,8 @@ impl ProviderCatalog {
             // Also check once after HELLO, in case the value changed while
             // registration was in flight.
             if let Err(error) = self.update_visibility().await {
-                tracing::warn!(target: "runtime",
-                    "catalog.update for fed:{peer}:{module} failed ({error})");
+                tracing::warn!(target: "runtime", peer_id = peer, module_name = module, %error,
+                    "catalog update for a re-exported module failed");
                 tokio::time::sleep(Duration::from_secs(5)).await;
             } else {
                 crate::settings::changed(&mut settings).await;
@@ -305,9 +309,8 @@ pub(super) fn manifest_preflight_outcome(
     let (manifest_bytes, manifests) = match preflight {
         Ok(preflight) => preflight,
         Err(error) => {
-            tracing::error!(target: "runtime",
-                "translated manifest serialization failed for peer {fingerprint}: {error}"
-            );
+            tracing::error!(target: "runtime", peer_id = fingerprint, %error,
+                "translated manifest serialization failed");
             return Err(
                 "catalog_local_refusal:translated_manifest_serialization_failed".to_string(),
             );
@@ -456,10 +459,8 @@ impl ProviderSet {
                 admission.wait_provider_fully_quiescent(generation).await;
                 let _ = admission.retire_provider(generation);
             });
-            tracing::info!(target: "runtime",
-                "re-export fed:{}:{id} withdrawn after membership drain",
-                self.fingerprint
-            );
+            tracing::info!(target: "runtime", peer_id = %self.fingerprint, module_name = %id,
+                "re-export withdrawn after membership drain");
         }
         self.shared
             .health
@@ -537,7 +538,9 @@ impl ProviderSet {
                         .1,
                     Some(reason.clone()),
                 );
-                tracing::warn!(target: "runtime", "peer {} catalog locally refused: {reason}", self.peer_name);
+                tracing::warn!(target: "runtime", peer_id = %self.fingerprint,
+                    name = %self.peer_name, detail = %reason,
+                    "a peer's catalog was refused locally");
                 return ProviderReconcileStage::Ignored;
             }
         };
@@ -557,7 +560,9 @@ impl ProviderSet {
                         .1,
                     Some(reason.clone()),
                 );
-                tracing::warn!(target: "runtime", "peer {} catalog locally refused: {reason}", self.peer_name);
+                tracing::warn!(target: "runtime", peer_id = %self.fingerprint,
+                    name = %self.peer_name, detail = %reason,
+                    "a peer's catalog was refused locally");
                 return ProviderReconcileStage::Ignored;
             }
         };
@@ -619,10 +624,9 @@ impl ProviderSet {
                             continue;
                         }
                         Err(e) => {
-                            tracing::warn!(target: "runtime",
-                                "catalog.update for fed:{}:{id} failed ({e}); re-HELLO",
-                                self.fingerprint
-                            );
+                            tracing::warn!(target: "runtime", peer_id = %self.fingerprint,
+                                module_name = %id, error = %e,
+                                "catalog update for a re-exported module failed; registering it again");
                         }
                     }
                 }
@@ -720,10 +724,9 @@ impl ProviderSet {
             let drained = match force_cancelled {
                 Some(force_cancelled) => {
                     if force_cancelled {
-                        tracing::warn!(target: "runtime",
-                            "re-export fed:{}:{remote_id} drain deadline elapsed during {reason}; accepted handlers were force-cancelled",
-                            self.fingerprint
-                        );
+                        tracing::warn!(target: "runtime", peer_id = %self.fingerprint,
+                            module_name = %remote_id, detail = %reason,
+                            "the drain deadline of a re-export elapsed; accepted handlers were force-cancelled");
                     }
                     self.admission.retire_provider(generation)
                 }
@@ -737,16 +740,14 @@ impl ProviderSet {
             if replacing {
                 if !drained {
                     spawn_ids.remove(&remote_id);
-                    tracing::warn!(target: "runtime",
-                        "re-export fed:{}:{remote_id} remains deferred until old-generation recovery quiesces",
-                        self.fingerprint
-                    );
+                    tracing::warn!(target: "runtime", peer_id = %self.fingerprint,
+                        module_name = %remote_id,
+                        "re-export remains deferred until old-generation recovery quiesces");
                 }
             } else {
-                tracing::info!(target: "runtime",
-                    "re-export fed:{}:{remote_id} withdrawn (module gone)",
-                    self.fingerprint
-                );
+                tracing::info!(target: "runtime", peer_id = %self.fingerprint,
+                    module_name = %remote_id,
+                    "re-export withdrawn because its module is gone");
             }
         }
 
@@ -790,15 +791,13 @@ impl ProviderSet {
                     if self.shared.shutdown.is_cancelled()
                         || self.shared.health.serving_drain().is_draining()
                     {
-                        tracing::debug!(target: "runtime",
-                            "re-export provider fed:{}:{id} not registered while stopping: {e}",
-                            self.fingerprint
-                        );
+                        tracing::debug!(target: "runtime", peer_id = %self.fingerprint,
+                            module_name = %id, error = %e,
+                            "re-export provider not registered while stopping");
                     } else {
-                        tracing::warn!(target: "runtime",
-                            "re-export provider fed:{}:{id} failed to register, will retry: {e}",
-                            self.fingerprint
-                        );
+                        tracing::warn!(target: "runtime", peer_id = %self.fingerprint,
+                            module_name = %id, error = %e,
+                            "re-export provider failed to register, will retry");
                     }
                 }
             }
@@ -1008,7 +1007,7 @@ impl ProviderSet {
                     tokio::select! {
                         result = serve_future => {
                             if let Err(e) = result {
-                                tracing::warn!(target: "runtime", "re-export provider serve loop ended: {e}");
+                                log_serve_loop_end(&e);
                             }
                         }
                         () = watch_settings => {}
@@ -1020,7 +1019,8 @@ impl ProviderSet {
         registration.attach_task(&task);
         #[cfg(test)]
         self.wait_after_provider_attached().await;
-        tracing::info!(target: "runtime", "re-export fed:{}:{remote_id} registered", self.fingerprint);
+        tracing::info!(target: "runtime", peer_id = %self.fingerprint, module_name = %remote_id,
+            "re-export registered");
         Ok(SpawnedProvider {
             entry: ProviderEntry {
                 operation_delivery: module.operation_delivery.clone(),
@@ -1062,10 +1062,8 @@ impl ProviderSet {
                 admission.wait_provider_fully_quiescent(generation).await;
                 let _ = admission.retire_provider(generation);
             });
-            tracing::info!(target: "runtime",
-                "re-export fed:{}:{id} retiring (session loss)",
-                self.fingerprint
-            );
+            tracing::info!(target: "runtime", peer_id = %self.fingerprint, module_name = %id,
+                "re-export retiring because its session was lost");
         }
         self.last_applied_generation = None;
         self.shared

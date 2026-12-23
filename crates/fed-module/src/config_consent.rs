@@ -589,8 +589,8 @@ impl ConsentHandler {
                     let Err(check) = self.check_answer(&record, card).await else {
                         return Settled::Approved;
                     };
-                    tracing::warn!(target: "consent", check = check.name(),
-                        "refused a settings approval: the {} check failed", check.name());
+                    tracing::warn!(target: "consent", reason = check.name(),
+                        "refused a settings approval because one of its checks failed");
                     let Some(seq) = seq else {
                         return Settled::Declined;
                     };
@@ -1501,7 +1501,8 @@ impl StoreDirectory {
 /// so a failed read is logged here and counts as nothing found.
 fn found_or_logged<T>(what: &str, read: Result<Option<T>, StoreError>) -> Option<T> {
     read.unwrap_or_else(|error| {
-        tracing::warn!(target: "consent", "{what} read failed: {error}");
+        tracing::warn!(target: "consent", record = what, %error,
+            "could not read a stored record that a settings approval needs");
         None
     })
 }
@@ -1547,7 +1548,8 @@ impl PhoneDirectory for StoreDirectory {
                         .is_some_and(|key| !is_phone || !key.is_rsa())
             }),
             Err(error) => {
-                tracing::warn!(target: "consent", "consent key read failed: {error}");
+                tracing::warn!(target: "consent", %error,
+                    "could not read which devices have an approval key");
                 false
             }
         }

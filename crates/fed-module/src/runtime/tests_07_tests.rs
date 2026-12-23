@@ -1432,7 +1432,7 @@
             .filter(|line| {
                 line.target == "runtime"
                     && line.message.contains(&peer_fp)
-                    && line.message.starts_with("fed call refused ")
+                    && line.message.starts_with("refused a call from a peer ")
             })
             .map(|line| {
                 assert_eq!(line.level, tracing::Level::INFO);
@@ -1441,7 +1441,7 @@
             .collect();
         assert_eq!(
             lines,
-            [format!("fed call refused peer={peer_fp} name={name:?} module=\"remote\" op=\"mutate\" code=fed_busy")]
+            [format!("refused a call from a peer peer_id={peer_fp} name={name} module_name=remote operation=mutate code=fed_busy")]
         );
         assert!(crate::store::audit_cli_rows(&harness.root.join("store.db"))
             .unwrap()

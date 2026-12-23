@@ -161,7 +161,8 @@ pub(crate) async fn run(
             }
             Err(error) => {
                 if !warned {
-                    tracing::warn!(target: "runtime", "device removal bus delivery unavailable; retaining outbox and retrying: {error}");
+                    tracing::warn!(target: "runtime", %error,
+                        "device removal bus delivery unavailable; retaining outbox and retrying");
                     warned = true;
                 }
                 let delay = backoff;

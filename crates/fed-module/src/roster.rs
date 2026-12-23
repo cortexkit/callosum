@@ -15,8 +15,8 @@ use std::sync::atomic::AtomicUsize;
 /// and that the admissions it decides are now refused for this process.
 fn note_poisoned_admission_lock(logged: &AtomicBool, lock: &str) {
     if !logged.swap(true, Ordering::Relaxed) {
-        tracing::error!(target: "roster",
-            "the {lock} lock was poisoned by a panic; refusing the new admissions it decides for the rest of this process");
+        tracing::error!(target: "roster", lock,
+            "a panic poisoned a lock that decides admissions; refusing the new admissions it decides for the rest of this process");
     }
 }
 

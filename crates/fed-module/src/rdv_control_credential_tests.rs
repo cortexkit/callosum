@@ -326,7 +326,7 @@ async fn stale_pending_companion_key_is_ignored_for_active_credential() {
         .filter(|r| {
             r.target == "rdv-enrollment"
                 && r.level == tracing::Level::WARN
-                && r.message.contains(&shared.keypair.public().to_hex())
+                && r.message.contains(&shared.keypair.public().fingerprint())
         })
         .collect::<Vec<_>>();
     assert_eq!(
@@ -604,7 +604,8 @@ async fn unenrolled_control_reports_healthy_with_account_state() {
 
 #[tokio::test(start_paused = true)]
 async fn unenrolled_control_logs_once_at_info_and_renewal_stays_quiet() {
-    let (_guard, records) = super::super::test_log::scoped_test_logger();
+    let log = super::super::test_log::CapturedLog::up_to(tracing::Level::DEBUG);
+    let _guard = log.start();
     let (listener, root, shared, renewal, task) = start_unenrolled_control("unenrolled-logs").await;
     // A pending-enrollment update may wake control without changing the account state.
     cortexkit_fed_client::enrollment::EnrollmentStore::delete_pending(
@@ -627,7 +628,7 @@ async fn unenrolled_control_logs_once_at_info_and_renewal_stays_quiet() {
         .await
         .unwrap()
         .unwrap();
-    let records = records.lock().unwrap();
+    let records = log.records();
     let account_records: Vec<_> = records
         .iter()
         .filter(|record| record.target == "rdv-control")

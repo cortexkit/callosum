@@ -12,6 +12,7 @@ use super::{
     *,
 };
 use crate::{
+    rdv_control::test_log::CapturedLog,
     roster::DeviceClass,
     runtime::{PeerKeys, FLEET_RECORD_KIND},
 };
@@ -134,30 +135,13 @@ fn history_uses_public_key_match_and_keeps_hello_rotations() {
 
 #[test]
 fn key_mismatch_warns_once_until_the_keys_change() {
-    #[derive(Clone, Default)]
-    struct Logs(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for Logs {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let logs = Logs::default();
-    let writer = logs.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .without_time()
-        .with_ansi(false)
-        .finish();
+    let log = CapturedLog::up_to(tracing::Level::WARN);
     let view = Arc::new(reply(
         Some(HUB_SPKI),
         false,
         vec![member(OTHER, Some([22; 32]), &[], false)],
     ));
-    tracing::subscriber::with_default(subscriber, || {
+    log.during(|| {
         let mut history = ComputerHistory::default();
         for (key, version) in [([23; 32], 1), ([23; 32], 1), ([24; 32], 2), ([24; 32], 2)] {
             history.build(
@@ -168,10 +152,8 @@ fn key_mismatch_warns_once_until_the_keys_change() {
             );
         }
     });
-    let log = logs.0.lock().unwrap();
     assert_eq!(
-        std::str::from_utf8(&log)
-            .unwrap()
+        log.text()
             .matches("WARN runtime: hub member key does not match")
             .count(),
         2

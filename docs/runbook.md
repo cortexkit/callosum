@@ -728,15 +728,16 @@ the metrics show `bus: "not_set_up"` instead; that state does not degrade health
 
 Refused inbound handshakes are silent on the wire (zero bytes, no log line per
 refusal) and never degrade health, but they are counted. At most once a minute
-the log carries one INFO line on target `runtime`, like `inbound handshakes
-dropped in the last minute: 7 (msg1 rate 5, source half-open 2, global
-half-open 0) from 2 sources`. The health payload carries lifetime totals per
-reason (`inbound_handshakes_dropped_msg1_rate`,
+the log carries one INFO line on target `runtime`, like `dropped inbound
+handshakes in the last minute count=7 msg1_rate_count=5
+source_half_open_count=2 global_half_open_count=0 source_count=2`. The health
+payload carries lifetime totals per reason
+(`inbound_handshakes_dropped_msg1_rate`,
 `inbound_handshakes_dropped_source_half_open`,
-`inbound_handshakes_dropped_global_half_open`) and the time of the last refusal
-(`inbound_handshakes_last_drop_unix_ms`, null when there was none). Neither the
-log line nor the payload contains an address. When a phone cannot connect
-directly, these numbers tell whether the limiter dropped it.
+`inbound_handshakes_dropped_global_half_open`) and the time of the last
+refusal (`inbound_handshakes_last_drop_unix_ms`, null when there was none).
+Neither the log line nor the payload contains an address. When a phone cannot
+connect directly, these numbers tell whether the limiter dropped it.
 
 ## 6. Partition behavior (what you will see)
 
@@ -1035,7 +1036,7 @@ Adding the new key to the paired-device list does not grant trust. The roster
 is the trust authority, so an unconfirmed key is refused with:
 
 ```
-accepted peer <fp> has no roster authority; refusing connection
+accepted peer has no roster authority; refusing connection peer_id=<fp>
 ```
 
 and the peer receives `fed_suspended`.

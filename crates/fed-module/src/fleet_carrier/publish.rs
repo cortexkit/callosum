@@ -540,6 +540,7 @@ async fn read_back(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rdv_control::test_log::CapturedLog;
     use crate::subc::LocalManagementCallError;
 
     struct VaultRefusal(Option<&'static str>);
@@ -586,26 +587,8 @@ mod tests {
             panic!("expected an answer refusal");
         };
 
-        #[derive(Clone, Default)]
-        struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for Logs {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let logs = Logs::default();
-        let writer = logs.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::WARN)
-            .with_writer(move || writer.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
+        let logs = CapturedLog::up_to(tracing::Level::WARN);
+        logs.during(|| {
             let mut warned = BTreeSet::new();
             let short = Duration::from_secs(8);
             assert_eq!(
@@ -619,8 +602,7 @@ mod tests {
             }
             assert_eq!(warned, BTreeSet::from(["answer_mismatch".into()]));
         });
-        let bytes = logs.0.lock().unwrap();
-        let log = std::str::from_utf8(&bytes).unwrap();
+        let log = logs.text();
         assert_eq!(log.matches("WARN runtime:").count(), 1, "{log}");
         assert!(log.contains("reason=answer_mismatch"), "{log}");
         assert!(!log.contains("revoke_not_requested"), "{log}");

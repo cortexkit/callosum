@@ -136,14 +136,20 @@ async fn registry_without_name_claims_and_watches_as_null() {
         phone.result(&fed_core::pairing::granted_frame()).await;
         shutdown.cancel();
         listener.await.unwrap();
-        let prefix = format!("QR pairing window {id} claimed by (no name from the registry) (fp ");
+        let window = format!("window_id={id} ");
         assert_eq!(
             crate::rdv_control::test_records_since(log_mark)
                 .iter()
                 .filter(|record| {
                     record.target == "runtime"
                         && record.level == tracing::Level::INFO
-                        && record.message.starts_with(&prefix)
+                        && record
+                            .message
+                            .starts_with("a device claimed a QR pairing window; ")
+                        && record.message.contains(&window)
+                        && record
+                            .message
+                            .contains("name=\"(no name from the registry)\"")
                 })
                 .count(),
             1,

@@ -307,7 +307,8 @@ impl RelayDiagnostics {
                 match result {
                     Ok(Ok(Ok(()))) => {}
                     Ok(error) => {
-                        tracing::warn!(target: "rdv-relay", %pipe_id, "relay diagnostic write failed: {error:?}")
+                        tracing::warn!(target: "rdv-relay", %pipe_id, error = ?error,
+                            "relay diagnostic write failed")
                     }
                     Err(_) => {
                         tracing::warn!(target: "rdv-relay", %pipe_id, "relay diagnostic write timed out");

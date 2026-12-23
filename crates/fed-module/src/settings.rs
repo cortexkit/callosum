@@ -153,7 +153,8 @@ impl DeveloperFlags {
         fn enabled(name: &str) -> bool {
             let enabled = std::env::var(name).is_ok_and(|value| value == "1");
             if enabled {
-                tracing::warn!(target: "callosum", "insecure development option enabled: {name}");
+                tracing::warn!(target: "callosum", option = name,
+                    "an insecure development option is enabled");
             }
             enabled
         }

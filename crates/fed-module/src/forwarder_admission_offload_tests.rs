@@ -151,20 +151,20 @@ async fn slow_peer_dispatch_includes_claimless_admission_before_fast_dispatch() 
         recv_frame(&mut rx, "slow admission terminal").await.kind,
         "response"
     );
-    let peer_marker = format!("peer={}", &peer.fingerprint()[..8]);
+    let peer_marker = format!("peer_id={}", peer.fingerprint());
     let lines = crate::rdv_control::test_records_since(mark)
         .into_iter()
         .filter(|record| {
             record.target == "subc"
-                && record.message.starts_with("slow peer dispatch ")
+                && record.message.starts_with("slow request from a peer ")
                 && record.message.contains(&peer_marker)
         })
         .collect::<Vec<_>>();
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0].level, tracing::Level::INFO);
-    assert!(lines[0]
-        .message
-        .starts_with("slow peer dispatch module=stub op=stub_echo surface="));
+    assert!(lines[0].message.starts_with(
+        "slow request from a peer activity=dispatch module_name=stub operation=stub_echo surface="
+    ));
     assert!(
         lines[0].message.contains("total_ms=1300 "),
         "{}",

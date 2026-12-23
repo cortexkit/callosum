@@ -327,10 +327,8 @@ pub(crate) struct Pending {
 /// home. Its key generator missed the rule for apps (rdv-wire §6.5.2).
 pub(crate) fn warn_of_higher_key(way: &str, peer: PublicKey, own: PublicKey) {
     if !fed_core::rdv::lower_pubkey_initiates(peer, own) {
-        tracing::warn!(target: "runtime",
-            "{way}: the key of the paired device {} is higher than this computer's, so it can never use the relay; its app must generate a low key",
-            &peer.fingerprint()[..8],
-        );
+        tracing::warn!(target: "runtime", pairing = way, peer_id = %peer.fingerprint(),
+            "the key of a paired device is higher than this computer's, so it can never use the relay; its app must generate a low key");
     }
 }
 
@@ -400,7 +398,8 @@ fn retire_disconnected(
         match store.qr_expire_session(id, now_ms()) {
             Ok(row) => row,
             Err(error) => {
-                tracing::warn!(target: "runtime", "could not retire disconnected QR window {id}: {error}");
+                tracing::warn!(target: "runtime", window_id = id, %error,
+                    "could not retire a disconnected QR pairing window");
                 None
             }
         }
@@ -530,11 +529,9 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
             .await?;
             let Some(mut guard) = guard else {
                 if outcome.foreign_attempt_recorded {
-                    tracing::warn!(target: "runtime",
-                        "QR pairing window {id}: refused a device that isn't on this account (fp {}) from {}; the window stays open",
-                        &peer.fingerprint()[..8],
-                        source.ip(),
-                    );
+                    tracing::warn!(target: "runtime", window_id = id, peer_id = %peer.fingerprint(),
+                        address = %source.ip(),
+                        "refused a QR pairing with a device that isn't on this account; the window stays open");
                 }
                 limits.allowed(source.ip(), true);
                 return Err("pairing claim refused".into());
@@ -548,10 +545,9 @@ pub(crate) async fn accept_with_computer_pairing<S: AsyncRead + AsyncWrite + Unp
                     .as_deref()
                     .unwrap_or("(no name from the registry)"),
             );
-            tracing::info!(target: "runtime",
-                "QR pairing window {id} claimed by {device_name} (fp {}) from {source}; waiting up to 120 s for the operator to type the words",
-                &peer.fingerprint()[..8],
-            );
+            tracing::info!(target: "runtime", window_id = id, peer_id = %peer.fingerprint(),
+                name = %device_name, address = %source,
+                "a device claimed a QR pairing window; waiting up to 120 s for the operator to type the words");
             let completed = handshake.finish().map_err(|e| e.to_string())?;
             let handshake_hash = completed.handshake_hash;
             let digest =
@@ -697,7 +693,8 @@ async fn stage_android_proof(
     let state = proof.state;
     let staged = blocking(move || store.qr_record_android_proof(id, &proof, now_ms())).await;
     if let Err(error) = &staged {
-        tracing::warn!(target: "runtime", "QR pairing window {id}: could not keep the Android proof: {error}");
+        tracing::warn!(target: "runtime", window_id = id, %error,
+            "could not keep the Android proof of a QR pairing");
     }
     Some(state)
 }
@@ -840,10 +837,8 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
     {
         // The device was unpaired or retired while its admission was being
         // published. The phone is told declined; the window records the same.
-        tracing::warn!(target: "runtime",
-            "QR pairing window {}: the grant was withdrawn before it took effect; the phone is told declined",
-            pending.id,
-        );
+        tracing::warn!(target: "runtime", window_id = pending.id,
+            "the trust of a QR pairing was withdrawn before it took effect; the phone is told declined");
         let withdrawn = store.clone();
         let _ = blocking(move || withdrawn.qr_mark_grant_withdrawn(pending.id, now_ms())).await;
         result = PairingResult::Declined;
@@ -856,13 +851,15 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
         );
     }
     if verified {
-        tracing::info!(target: "runtime", "QR pairing window {}: release build verified", pending.id);
+        tracing::info!(target: "runtime", window_id = pending.id,
+            "verified the release build of a device that paired by QR code");
     } else if !android_checked {
         // The check of an Android proof has logged its own result.
         let reason = verification_error
             .map(|error| error.to_string())
             .unwrap_or_else(|| "absent".into());
-        tracing::info!(target: "runtime", "QR pairing window {}: no release-build proof: {reason}", pending.id);
+        tracing::info!(target: "runtime", window_id = pending.id, detail = %reason,
+            "a device that paired by QR code gave no valid proof of its release build");
     }
     let outcome = match &result {
         PairingResult::Granted => "granted",
@@ -870,14 +867,10 @@ pub(crate) async fn quarantine<S: AsyncRead + AsyncWrite + Unpin>(
         PairingResult::Expired => "expired",
     };
     match send_pairing_result_bounded(&mut stream, &mut noise, result).await {
-        Ok(()) => tracing::info!(target: "runtime",
-            "QR pairing window {} ended: {outcome}; result sent to the phone",
-            pending.id,
-        ),
-        Err(error) => tracing::warn!(target: "runtime",
-            "QR pairing window {} ended: {outcome}; result frame not delivered: {error}",
-            pending.id,
-        ),
+        Ok(()) => tracing::info!(target: "runtime", window_id = pending.id, outcome,
+            "a QR pairing window ended; the result was sent to the phone"),
+        Err(error) => tracing::warn!(target: "runtime", window_id = pending.id, outcome, %error,
+            "a QR pairing window ended, but its result did not reach the phone"),
     }
 }
 

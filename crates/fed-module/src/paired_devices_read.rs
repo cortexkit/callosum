@@ -208,11 +208,13 @@ async fn read_reply(
             })
         }
         Ok(Err(error)) => {
-            tracing::warn!(target: "callosum", "callosum.paired_devices_read: store read failed: {error}");
+            tracing::warn!(target: "callosum", %error,
+                "could not read the snapshot of paired devices from the store");
             Err(())
         }
         Err(error) => {
-            tracing::warn!(target: "callosum", "callosum.paired_devices_read: read task failed: {error}");
+            tracing::warn!(target: "callosum", %error,
+                "the task that reads the snapshot of paired devices failed");
             Err(())
         }
     };

@@ -337,15 +337,25 @@ fn summaries_fit_the_wire_limit() {
     }
 }
 
-#[test]
-fn doctor_manifest_is_fresh() {
-    let metadata = cortexkit_log_manifest::ManifestMetadata::new(
+fn log_manifest_metadata() -> cortexkit_log_manifest::ManifestMetadata {
+    cortexkit_log_manifest::ManifestMetadata::new(
         cortexkit_doctor::ModuleId::new("callosum").unwrap(),
         "https://github.com/cortexkit/callosum",
         vec![cortexkit_doctor::LogSource::new("logs/*.log").unwrap()],
-    );
-    let (generated, _diagnostics) =
-        cortexkit_log_manifest::generate(env!("CARGO_MANIFEST_DIR"), &metadata).unwrap();
+    )
+}
+
+/// The packages whose log lines a problem report may show.
+fn logging_packages() -> [PathBuf; 2] {
+    let module = Path::new(env!("CARGO_MANIFEST_DIR"));
+    [module.to_owned(), module.join("../fed-core")]
+}
+
+#[test]
+fn doctor_manifest_is_fresh() {
+    let (generated, _skipped) =
+        cortexkit_log_manifest::generate_many(&logging_packages(), &log_manifest_metadata())
+            .unwrap();
     let expected = generated.to_canonical_bytes().unwrap();
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("doctor-manifest.json");
     if std::env::var_os("CK_CALLOSUM_WRITE_DOCTOR_MANIFEST").as_deref()
@@ -359,5 +369,143 @@ fn doctor_manifest_is_fresh() {
         "doctor-manifest.json is stale; regenerate it with \
          CK_CALLOSUM_WRITE_DOCTOR_MANIFEST=1 cargo test --locked -p fed-module --lib \
          doctor::tests::doctor_manifest_is_fresh -- --exact"
+    );
+}
+
+/// A log call that the manifest can't describe never reaches a problem report,
+/// so whoever reads the report doesn't learn that anything happened.
+#[test]
+fn every_log_line_is_a_fixed_sentence() {
+    let mut skipped = Vec::new();
+    for package in logging_packages() {
+        let (_, calls) =
+            cortexkit_log_manifest::generate(&package, &log_manifest_metadata()).unwrap();
+        let package = package.canonicalize().unwrap();
+        let package = package.file_name().unwrap().to_string_lossy().into_owned();
+        skipped.extend(calls.iter().map(|call| format!("crates/{package}/{call}")));
+    }
+    assert!(
+        skipped.is_empty(),
+        "these log lines can't appear in a problem report. Write each as one literal sentence \
+         without values, put the values into fields before it, and move a call out of an \
+         enclosing macro such as tokio::select!:\n{}",
+        skipped.join("\n")
+    );
+}
+
+/// The field names that hold free text, which may name a person, a computer or
+/// an address. A problem report publishes a field only if its name has a kind,
+/// so these names must never get one.
+const FREE_TEXT_FIELDS: [&str; 4] = ["error", "name", "address", "detail"];
+
+#[test]
+fn free_text_names_have_no_kind() {
+    for name in FREE_TEXT_FIELDS {
+        assert_eq!(cortexkit_doctor::field_kind(name), None, "{name}");
+    }
+}
+
+/// The `(line, name, value)` of each field in the log calls of `source`, with
+/// the `%` or `?` in front of the value.
+fn log_fields(source: &str) -> Vec<(usize, String, String)> {
+    let code = crate::source_scan::code(source);
+    let mut fields = Vec::new();
+    for level in ["trace!(", "debug!(", "info!(", "warn!(", "error!("] {
+        for (start, _) in code.match_indices(level) {
+            let line = code[..start].matches('\n').count() + 1;
+            let mut from = start + level.len();
+            let mut depth = 1;
+            for (offset, character) in code[from..].char_indices() {
+                match character {
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => depth -= 1,
+                    _ => {}
+                }
+                if depth > 1 || (depth == 1 && character != ',') {
+                    continue;
+                }
+                let end = start + level.len() + offset;
+                let argument = code[from..end].trim();
+                from = end + 1;
+                if depth == 0 {
+                    // The sentence, or its trailing comma, ends the call.
+                    break;
+                }
+                if argument.starts_with("target:") {
+                    continue;
+                }
+                let (name, value) = match argument.split_once('=') {
+                    Some((name, value)) => (name.trim(), value.trim()),
+                    None => (argument.trim_start_matches(['%', '?']), argument),
+                };
+                if !name.is_empty() {
+                    fields.push((line, name.to_owned(), value.to_owned()));
+                }
+            }
+        }
+    }
+    fields
+}
+
+/// Why `value` can't be the single word of a closed set that the public field
+/// `name` promises. A name without such a kind has no reason.
+fn free_text_reason(name: &str, value: &str) -> Option<&'static str> {
+    if cortexkit_doctor::field_kind(name) != Some(cortexkit_doctor::EvidenceKind::Code) {
+        return None;
+    }
+    if value.starts_with('?') {
+        return Some("is a Debug rendering");
+    }
+    if value.contains("format") || value.contains("to_string") || value.contains("lossy") {
+        return Some("is built text");
+    }
+    let last = value
+        .rsplit(|character: char| !character.is_alphanumeric() && character != '_')
+        .next()
+        .unwrap_or_default();
+    (FREE_TEXT_FIELDS.contains(&last) || matches!(last, "message" | "text"))
+        .then_some("is free text")
+}
+
+/// A name such as `reason` or `state` publishes its value. The scan finds the
+/// values that are visibly free text; `test_log::rendered_line` checks the
+/// values themselves whenever a test captures a line.
+#[test]
+fn public_one_word_fields_hold_no_free_text() {
+    // Planted controls: an empty result below must not come from a blind scan.
+    let planted = "tracing::warn!(target: \"runtime\", reason = %error, state = ?x, code = y.code(), %detail, \"a, b\");";
+    let found: Vec<_> = log_fields(planted)
+        .into_iter()
+        .filter(|(_, name, value)| free_text_reason(name, value).is_some())
+        .map(|(_, name, _)| name)
+        .collect();
+    assert_eq!(found, ["reason", "state"]);
+    assert_eq!(log_fields(planted).len(), 4);
+
+    let mut faults = Vec::new();
+    for package in logging_packages() {
+        let mut pending = vec![package.join("src")];
+        while let Some(directory) = pending.pop() {
+            for entry in fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    let source = fs::read_to_string(&path).unwrap();
+                    faults.extend(log_fields(&source).into_iter().filter_map(
+                        |(line, name, value)| {
+                            free_text_reason(&name, &value).map(|why| {
+                                format!("{}:{line}: {name} = {value} {why}", path.display())
+                            })
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    assert!(
+        faults.is_empty(),
+        "a problem report publishes these fields; put free text into `error` or `detail`:\n{}",
+        faults.join("\n")
     );
 }

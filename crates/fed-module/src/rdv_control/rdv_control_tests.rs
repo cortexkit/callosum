@@ -6561,7 +6561,7 @@ fn a_single_transport_failure_does_not_surface_as_a_deterministic_refusal() {
 fn reading_the_shared_test_log_does_not_consume_it() {
     let log_mark = install_test_logger();
     let marker = format!("log-read-marker-{}", std::process::id());
-    tracing::info!(target: "rdv-control", "{marker}");
+    tracing::info!(target: "rdv-control", %marker, "a line of this test");
     let first = test_log_since(log_mark);
     let second = test_log_since(log_mark);
     assert!(first.iter().any(|line| line.contains(&marker)));
@@ -8547,12 +8547,11 @@ fn mdns_registration_and_withdrawal_log_transitions() {
     assert!(logs.iter().any(|line| {
         line.contains("registered local mDNS advertisement")
             && line.contains(&format!("service_name=cortexkit-{fingerprint}"))
-            && line.contains("port=7841")
+            && line.contains("address=7841")
             && line.contains("address_count=1")
     }));
     assert!(logs.iter().any(|line| {
-        line.contains("withdrew local mDNS advertisement")
-            && line.contains("the listen port is zero")
+        line.contains("withdrew local mDNS advertisement") && line.contains("reason=no_listen_port")
     }));
 }
 
@@ -8594,11 +8593,11 @@ fn mdns_absence_logs_whether_the_port_or_addresses_are_missing() {
     let logs = test_log_since(log_mark);
     assert!(logs.iter().any(
         |line| line.contains("did not register local mDNS advertisement")
-            && line.contains("the listen port is zero")
+            && line.contains("reason=no_listen_port")
     ));
     assert!(logs.iter().any(
         |line| line.contains("did not register local mDNS advertisement")
-            && line.contains("there are no usable candidate addresses")
+            && line.contains("reason=no_usable_address")
     ));
 }
 
@@ -9015,15 +9014,17 @@ fn candidate_enumeration_give_up_log_is_distinct_from_failure_warning() {
     let logs = test_log_since(log_mark);
     assert_eq!(
         logs.iter()
-            .filter(|line| line.contains("could not enumerate local interfaces")
-                && line.contains(injected_error))
+            .filter(
+                |line| line.contains("could not enumerate the local interfaces")
+                    && line.contains(injected_error)
+            )
             .count(),
         1,
         "repeated failures must not repeat the warning"
     );
     assert!(logs
         .iter()
-        .any(|line| line.contains("reached the failure bound")));
+        .any(|line| line.contains("failed too often in a row")));
     shared.shutdown.cancel();
     drop(shared);
     std::fs::remove_dir_all(root).ok();

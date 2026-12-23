@@ -397,16 +397,11 @@ impl PeerAdmission {
                     .get_mut()
                     .expect("new authority lock is not poisoned");
                 if !mark_exposure_indeterminate_locked(state) {
-                    tracing::error!(target: "runtime",
-                        "exposure authority generation exhausted while latching restart failure for {}",
-                        peer.fingerprint()
-                    );
+                    tracing::error!(target: "runtime", peer_id = %peer.fingerprint(),
+                        "exposure authority generation exhausted while latching a restart failure");
                 }
-                tracing::error!(target: "runtime",
-                    "restart reload of durable exposure failed for {}; \
-                     exposure remains indeterminate and denied until recovery: {error}",
-                    peer.fingerprint()
-                );
+                tracing::error!(target: "runtime", peer_id = %peer.fingerprint(), %error,
+                    "restart reload of durable exposure failed; exposure remains indeterminate and denied until recovery");
             }
         }
         authority
@@ -459,7 +454,8 @@ impl PeerAdmission {
 
     pub(super) fn checked_generation_increment(value: u64, counter: &'static str) -> Option<u64> {
         value.checked_add(1).or_else(|| {
-            tracing::error!(target: "runtime", "{counter} exhausted; refusing the authority transition");
+            tracing::error!(target: "runtime", counter,
+                "an authority counter is exhausted; refusing the authority transition");
             None
         })
     }
@@ -1202,10 +1198,8 @@ impl PeerAdmission {
                 authority_generation: 0,
             },
             Err(error) => {
-                tracing::error!(target: "runtime",
-                    "exposure CAS winner read failed for {}; authority is indeterminate: {error}",
-                    peer.fingerprint()
-                );
+                tracing::error!(target: "runtime", peer_id = %peer.fingerprint(), %error,
+                    "could not read the exposure that won a concurrent change; authority is indeterminate");
                 let _ = self.mark_exposure_retry_indeterminate(request);
                 return false;
             }
@@ -1349,11 +1343,13 @@ impl PeerAdmission {
                     let _ = self.publish_exposure_retry_commit(&request, committed);
                 }
                 Ok(None) => {
-                    tracing::error!(target: "runtime", "exposure retry committed for {} but the durable row is absent; authority is indeterminate", peer.fingerprint());
+                    tracing::error!(target: "runtime", peer_id = %peer.fingerprint(),
+                        "exposure retry committed but the durable row is absent; authority is indeterminate");
                     let _ = self.mark_exposure_retry_indeterminate(&request);
                 }
                 Err(error) => {
-                    tracing::error!(target: "runtime", "exposure retry publish read failed for {}; authority is indeterminate: {error}", peer.fingerprint());
+                    tracing::error!(target: "runtime", peer_id = %peer.fingerprint(), %error,
+                        "could not read the exposure back after a retry; authority is indeterminate");
                     let _ = self.mark_exposure_retry_indeterminate(&request);
                 }
             },
@@ -1361,7 +1357,9 @@ impl PeerAdmission {
                 let _ = self.install_exposure_cas_winner(peer, store, &request);
             }
             Err(error) => {
-                tracing::warn!(target: "runtime", "exposure retry failed for {} at generation {}: {error}", peer.fingerprint(), request.cas_base);
+                tracing::warn!(target: "runtime", peer_id = %peer.fingerprint(),
+                    generation = request.cas_base, %error,
+                    "exposure retry failed");
                 return Err(());
             }
         }
@@ -1430,20 +1428,16 @@ impl PeerAdmission {
             return match self.recover_indeterminate_exposure_locked(peer, &store) {
                 Ok(_) => true,
                 Err(error) => {
-                    tracing::error!(target: "runtime",
-                        "exposure recovery read failed for {}; retaining indeterminate denial: {error}",
-                        peer.fingerprint()
-                    );
+                    tracing::error!(target: "runtime", peer_id = %peer.fingerprint(), %error,
+                        "exposure recovery read failed; retaining indeterminate denial");
                     false
                 }
             };
         }
         if self.exposure_indeterminate() {
             if let Err(error) = self.recover_indeterminate_exposure_locked(peer, &store) {
-                tracing::error!(target: "runtime",
-                    "exposure recovery before reconcile failed for {}; retaining indeterminate denial: {error}",
-                    peer.fingerprint()
-                );
+                tracing::error!(target: "runtime", peer_id = %peer.fingerprint(), %error,
+                    "exposure recovery before reconcile failed; retaining indeterminate denial");
                 return false;
             }
         }
@@ -1458,17 +1452,13 @@ impl PeerAdmission {
             ),
             ExposureClaimPresence::PresentNonEmpty => {
                 let Some(exposure) = claims.federation_exposure else {
-                    tracing::error!(target: "runtime",
-                        "present-nonempty exposure claim was missing its payload for {}",
-                        peer.fingerprint()
-                    );
+                    tracing::error!(target: "runtime", peer_id = %peer.fingerprint(),
+                        "an exposure claim that should have entries was missing its payload");
                     return false;
                 };
                 if exposure.is_empty() {
-                    tracing::error!(target: "runtime",
-                        "present-nonempty exposure claim was empty for {}; refusing transition",
-                        peer.fingerprint()
-                    );
+                    tracing::error!(target: "runtime", peer_id = %peer.fingerprint(),
+                        "an exposure claim that should have entries was empty; refusing transition");
                     return false;
                 }
                 (Some(exposure.into()), ExposureProvenance::OrgGrant)
@@ -1477,10 +1467,8 @@ impl PeerAdmission {
         let durable = match store.exposure_record(peer) {
             Ok(record) => record,
             Err(error) => {
-                tracing::error!(target: "runtime",
-                    "exposure reconcile read failed for {}; retaining fail-closed state: {error}",
-                    peer.fingerprint()
-                );
+                tracing::error!(target: "runtime", peer_id = %peer.fingerprint(), %error,
+                    "exposure reconcile read failed; retaining fail-closed state");
                 return false;
             }
         };
@@ -1594,10 +1582,8 @@ impl PeerAdmission {
         let next_exposure_generation = match cas_base.checked_add(1) {
             Some(next) => next,
             None => {
-                tracing::error!(target: "runtime",
-                    "exposure generation exhausted for {}; fencing the peer",
-                    peer.fingerprint()
-                );
+                tracing::error!(target: "runtime", peer_id = %peer.fingerprint(),
+                    "exposure generation exhausted; fencing the peer");
                 self.close("exposure generation exhausted");
                 return false;
             }
@@ -1646,9 +1632,8 @@ impl PeerAdmission {
             Ok(true) => ExposureCasOutcome::Won,
             Ok(false) => ExposureCasOutcome::Lost,
             Err(error) => {
-                tracing::warn!(target: "runtime",
-                    "exposure CAS failed for {}: {error}", peer.fingerprint()
-                );
+                tracing::warn!(target: "runtime", peer_id = %peer.fingerprint(), %error,
+                    "could not store a changed exposure");
                 ExposureCasOutcome::Exhausted
             }
         };
@@ -1674,18 +1659,14 @@ impl PeerAdmission {
                 let committed = match store.exposure_record(peer) {
                     Ok(Some(record)) => record,
                     Ok(None) => {
-                        tracing::error!(target: "runtime",
-                            "exposure CAS committed for {} but the durable row is absent",
-                            peer.fingerprint()
-                        );
+                        tracing::error!(target: "runtime", peer_id = %peer.fingerprint(),
+                            "stored a changed exposure but the durable row is absent");
                         self.enqueue_exposure_retry(request);
                         return false;
                     }
                     Err(error) => {
-                        tracing::error!(target: "runtime",
-                            "exposure publish read failed for {}; retaining latch for retry: {error}",
-                            peer.fingerprint()
-                        );
+                        tracing::error!(target: "runtime", peer_id = %peer.fingerprint(), %error,
+                            "could not read the exposure back to publish it; retaining latch for retry");
                         self.enqueue_exposure_retry(request);
                         return false;
                     }
@@ -1848,13 +1829,12 @@ impl PeerAdmission {
             .session
             .as_ref()
             .expect("validated session disappeared");
-        tracing::trace!(target: "runtime",
-            "opening peer admission generation {generation}: incarnation={}, epoch={}, effects_v1={}, body_cap={}",
-            session.facts.peer_incarnation,
-            session.facts.peer_ledger_epoch,
-            session.facts.peer_effects_v1,
-            session.facts.peer_max_body,
-        );
+        tracing::trace!(target: "runtime", generation,
+            peer_incarnation = %session.facts.peer_incarnation,
+            epoch = %session.facts.peer_ledger_epoch,
+            has_effects_v1 = session.facts.peer_effects_v1,
+            body_cap_bytes = session.facts.peer_max_body,
+            "opening the admission of a peer");
         let exact_handle = session.handle.clone();
         // Resize while the authority lock still keeps this session closed to
         // inbound dispatch, so the new primary and its capacity linearize once.
@@ -2374,10 +2354,9 @@ impl PeerAdmission {
                 }
             }
             Err(error) => {
-                tracing::error!(target: "runtime",
-                    "membership lookup for {} failed; refusing reach: {error}",
-                    peer.name
-                );
+                tracing::error!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
+                    name = %peer.name, %error,
+                    "membership lookup failed; refusing reach");
                 PeerMembershipStatus::Refused
             }
         }
@@ -2803,7 +2782,8 @@ impl PeerAdmission {
         let snapshot = match store.send_log_capacity_snapshot(peer_fp) {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                tracing::error!(target: "runtime", "send-log capacity reconstruction failed for {peer_fp}: {error}");
+                tracing::error!(target: "runtime", peer_id = %peer_fp, %error,
+                    "send-log capacity reconstruction failed");
                 let mut state = self.lock_state();
                 state.origin_send_log.ready = false;
                 state.origin_send_log.drained = true;
@@ -3564,7 +3544,7 @@ impl PeerAdmission {
             session.fence.cancel();
         }
         self.publish_gate_state(state);
-        tracing::debug!(target: "runtime", "peer admission session fenced: {reason}");
+        tracing::debug!(target: "runtime", detail = reason, "peer admission session fenced");
     }
 
     fn close_session_admission_locked(state: &mut PeerAdmissionState, reason: &str) {
@@ -4034,10 +4014,8 @@ impl ExactSession {
     }
 
     pub(super) async fn send(&self, frame: OutboundFrame) -> Result<(), SessionSendError> {
-        tracing::trace!(target: "runtime",
-            "sending follow-up through peer session generation {}",
-            self.generation
-        );
+        tracing::trace!(target: "runtime", generation = self.generation,
+            "sending follow-up through a peer session");
         self.handle.send(frame).await
     }
 
@@ -4055,10 +4033,8 @@ impl TransmitToken {
         frame: OutboundFrame,
         deadline: Duration,
     ) -> Result<ExactSession, PeerLinkSendError> {
-        tracing::trace!(target: "runtime",
-            "transmitting through peer session generation {}",
-            self.generation
-        );
+        tracing::trace!(target: "runtime", generation = self.generation,
+            "transmitting through a peer session");
         tokio::time::timeout(deadline, self.handle.send(frame))
             .await
             .map_err(|_| PeerLinkSendError::Busy)??;

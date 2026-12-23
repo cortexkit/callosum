@@ -27,7 +27,7 @@ fn federated_scope_initialization_logs_unavailable_daemon_and_errors() {
     );
     let records = test_records_since(mark);
     for version in ["0.20.157", "unknown"] {
-        let expected = format!("federated scopes are unavailable: daemon {version} does not advertise scope-federated/v1; on-behalf-v1 won't be offered");
+        let expected = format!("federated scopes are unavailable: the daemon does not advertise scope-federated/v1; on-behalf-v1 won't be offered daemon_version={version}");
         let matching: Vec<_> = records.iter().filter(|r| r.message == expected).collect();
         assert_eq!(matching.len(), 1, "{records:?}");
         assert_eq!(matching[0].level, tracing::Level::INFO);
@@ -35,7 +35,7 @@ fn federated_scope_initialization_logs_unavailable_daemon_and_errors() {
     }
     let matching: Vec<_> = records
         .iter()
-        .filter(|r| r.message == format!("federated scope initialization failed: {error}"))
+        .filter(|r| r.message == format!("federated scope initialization failed error={error:?}"))
         .collect();
     assert_eq!(matching.len(), 1, "{records:?}");
     assert_eq!(matching[0].level, tracing::Level::WARN);
@@ -1434,8 +1434,8 @@ async fn slow_peer_dispatch_reports_held_window_and_keeps_fast_refusals_quiet() 
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0].level, tracing::Level::INFO);
     assert_eq!(lines[0].message, format!(
-        "slow peer dispatch module={module} op=window_op surface=management peer={} total_ms=1300 pre_forwarder_ms=0 lookup_ms=0 claim_placement_ms=0 admission_ms=0 permit_ms=0 final_start_ms=0 module_restart_ms=0 relay_route_lock_ms=0 relay_audit_ms=0 relay_reply_ms=0 scope_ms=0 rebind_ms=0 window_ms=1300 bind_route_ms=0 rebind2_ms=0 call_ms=0",
-        &peer.fingerprint()[..8],
+        "slow request from a peer activity=dispatch module_name={module} operation=window_op surface=management peer_id={} total_ms=1300 pre_forwarder_ms=0 lookup_ms=0 claim_placement_ms=0 admission_ms=0 permit_ms=0 final_start_ms=0 module_restart_ms=0 relay_route_lock_ms=0 relay_audit_ms=0 relay_reply_ms=0 scope_ms=0 rebind_ms=0 window_ms=1300 bind_route_ms=0 rebind2_ms=0 call_ms=0",
+        peer.fingerprint(),
     ));
     let mark = crate::rdv_control::install_test_logger();
     assert!(matches!(

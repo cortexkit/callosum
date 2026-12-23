@@ -292,7 +292,8 @@ pub(super) fn connection_lost(reason: &CloseReason) -> bool {
 pub(super) fn classify_close(reason: &CloseReason, carrier: CarrierKind) -> SessionCloseClass {
     match reason {
         CloseReason::LocalOverload { queue } => {
-            tracing::warn!(target: "runtime", "federation session closed due to local receiver overload: queue={queue}");
+            tracing::warn!(target: "runtime", queue,
+                "federation session closed due to local receiver overload");
             SessionCloseClass::Partition
         }
         // A local close is classified by the bye we meant to send, whether or
@@ -421,24 +422,42 @@ pub(super) fn log_settled_hello(
             .map(|feature| fed_core::pairing::display_safe(feature))
             .collect()
     };
-    tracing::info!(target: "runtime",
-        "hello with {} ({}) settled features [{}]; {}; attempt ours={} theirs={}; offered ours {:?}; theirs {:?}",
-        fed_core::pairing::display_safe(&peer.name),
-        &peer.public_key.fingerprint()[..8],
-        settled_features(negotiated).join(", "),
-        remote_endpoint,
-        ours.connection_attempt_id.as_deref().unwrap_or("-"),
-        negotiated.peer_connection_attempt_id.as_deref().unwrap_or("-"),
-        display_features(&ours.features),
-        display_features(&negotiated.peer_offered_features),
-    );
+    tracing::info!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
+        name = %fed_core::pairing::display_safe(&peer.name),
+        features = %settled_features(negotiated).join(", "), address = %remote_endpoint,
+        attempt_id = ours.connection_attempt_id.as_deref(),
+        peer_attempt_id = negotiated.peer_connection_attempt_id.as_deref(),
+        offered_features = ?display_features(&ours.features),
+        peer_offered_features = ?display_features(&negotiated.peer_offered_features),
+        "the hello with a peer settled the features of the session");
+}
+
+fn log_early_close(peer: &Peer, reason: &CloseReason) {
+    tracing::info!(target: "runtime", peer_id = %peer.public_key.fingerprint(), name = %peer.name,
+        reason = close_kind(reason), detail = ?reason,
+        "session with a peer closed before startup barrier completed");
+}
+
+/// Why a session closed, in one word for a public problem report. The full
+/// reason can hold text that the peer sent, so it stays in the local log.
+pub(super) fn close_kind(reason: &CloseReason) -> &'static str {
+    match reason {
+        CloseReason::PeerBye { .. } => "peer_bye",
+        CloseReason::Stale => "stale",
+        CloseReason::LocalOverload { .. } => "local_overload",
+        CloseReason::Violation { .. } => "violation",
+        CloseReason::TransportClosed { .. } => "transport_closed",
+        CloseReason::Transport { .. } => "transport_failed",
+        CloseReason::LocalBye { .. } => "local_bye",
+        CloseReason::LocalClose { .. } => "local_close",
+    }
 }
 
 /// Record a closing `bye` that did not reach the peer. The session is closing
 /// regardless, so the failure changes nothing but the log.
 pub(super) fn log_undelivered_bye(peer_name: &str, sent: Result<(), ByeSendError>) {
     if let Err(error) = sent {
-        tracing::debug!(target: "runtime", "bye to {peer_name} not delivered: {error}");
+        tracing::debug!(target: "runtime", name = peer_name, %error, "bye to a peer not delivered");
     }
 }
 
@@ -476,9 +495,9 @@ impl StartupBufferBudget {
             })
             .unwrap_or_else(|current| current);
         if previous < body_bytes {
-            tracing::error!(target: "runtime",
-                "startup buffer aggregate accounting underflow: released {body_bytes} bytes with {previous} retained"
-            );
+            tracing::error!(target: "runtime", released_bytes = body_bytes,
+                retained_bytes = previous,
+                "startup buffer aggregate accounting underflow: more bytes released than retained");
         }
     }
 
@@ -1397,21 +1416,17 @@ impl PeerSession {
             {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => {
-                    tracing::error!(target: "runtime", "audit append failed: {error}")
+                    tracing::error!(target: "runtime", %error, "audit append failed")
                 }
                 Err(error) => {
-                    tracing::error!(target: "runtime", "audit append task failed: {error}")
+                    tracing::error!(target: "runtime", %error, "audit append task failed")
                 }
             }
         }
         if body.len() as u64 > self.negotiated.peer_max_body_bytes {
-            tracing::error!(target: "runtime",
-                "forwarder emitted {} bytes above peer body cap {} for {}:{}",
-                body.len(),
-                self.negotiated.peer_max_body_bytes,
-                effect.incarnation,
-                effect.seq,
-            );
+            tracing::error!(target: "runtime", body_bytes = body.len(),
+                body_cap_bytes = self.negotiated.peer_max_body_bytes, effect_id = %effect,
+                "the answer to a call is above the body cap of the peer");
         }
         let header = call_frame_header(
             &effect.incarnation,
@@ -1551,7 +1566,7 @@ impl PeerSession {
                     }
                     Some(SessionEvent::Closed(reason)) => {
                         barrier.pending_status.lock().await.clear();
-                        tracing::info!(target: "runtime", "session with {} closed before startup barrier completed: {reason:?}", self.peer().name);
+                        log_early_close(self.peer(), &reason);
                         self.shared
                             .health
                             .set_session_ended_for_peer(
@@ -1584,10 +1599,9 @@ impl PeerSession {
         pending_status: &PendingStatusQueries,
     ) -> CloseReason {
         pending_status.lock().await.clear();
-        tracing::warn!(target: "runtime",
-            "session activation for {} ended without opening the startup barrier; closing fail-closed",
-            self.peer().name
-        );
+        tracing::warn!(target: "runtime", peer_id = %self.peer().public_key.fingerprint(),
+            name = %self.peer().name,
+            "session activation for a peer ended without opening the startup barrier; closing fail-closed");
         // A BYE so the peer can learn why the session ended. The handle is not
         // fenced, because a fence stops the driver at once and would drop the
         // queued BYE.
@@ -1688,10 +1702,9 @@ impl PeerSession {
     ) -> CloseReason {
         buffered_events.clear();
         pending_status.lock().await.clear();
-        tracing::warn!(target: "runtime",
-            "startup recovery buffer overflow for {} ({overflow:?}); closing fail-closed",
-            self.peer().name
-        );
+        tracing::warn!(target: "runtime", peer_id = %self.peer().public_key.fingerprint(),
+            name = %self.peer().name, detail = ?overflow,
+            "startup recovery buffer overflow for a peer; closing fail-closed");
         self.close_with_bye(STARTUP_BUFFER_OVERFLOW_BYE).await;
         // Keep the owner alive until the driver reports Closed, allowing the
         // active frame and bye to finish if writes succeed within their existing
@@ -1867,11 +1880,13 @@ impl PeerSession {
                 // next confirmation.
                 let _ = run_blocking("keepalive confirmation", move || {
                     #[cfg(test)]
-                    if let Some(hook) = before_store { hook(); }
+                    if let Some(hook) = before_store {
+                        hook();
+                    }
                     let _admission_guard = _admission_guard;
                     if let Some(ranges) = confirmed_effects.filter(|ranges| !ranges.is_empty()) {
                         if let Err(error) = store.ledger_apply_confirmed_ranges(&peer_fp, &ranges) {
-                            tracing::error!(target: "runtime", "confirmation apply failed: {error}");
+                            tracing::error!(target: "runtime", %error, "confirmation apply failed");
                         } else {
                             retention.note_retention_input_changed();
                         }
@@ -1879,11 +1894,14 @@ impl PeerSession {
                     if let Some(watermark) = confirmed_watermark {
                         retention.note_watermark(&watermark);
                     }
-                }).await;
+                })
+                .await;
                 None
             }
             Some(SessionEvent::Closed(reason)) => {
-                tracing::info!(target: "runtime", "session with {} closed: {reason:?}", self.peer().name);
+                tracing::info!(target: "runtime", peer_id = %self.peer().public_key.fingerprint(),
+                    name = %self.peer().name, reason = close_kind(&reason), detail = ?reason,
+                    "session with a peer closed");
                 self.shared.health.set_session_ended_for_peer(
                     self.peer().public_key,
                     &self.peer().name,
@@ -1906,10 +1924,8 @@ impl PeerSession {
                 None
             }
             Some(Err(terminal)) => {
-                tracing::error!(target: "runtime",
-                    "catalog daemon wire-version incompatibility; refusing to retry: {}",
-                    terminal.message
-                );
+                tracing::error!(target: "runtime", error = %terminal.message,
+                    "the daemon's catalog has an incompatible wire version; refusing to retry");
                 self.close_with_bye(INCOMPATIBLE_DAEMON_BYE).await;
                 Some(CloseReason::LocalBye {
                     code: INCOMPATIBLE_DAEMON_BYE.to_string(),
@@ -2128,10 +2144,9 @@ impl PeerSession {
             {
                 #[cfg(test)]
                 self.shared.health.note_sender_catalog_suppression_log();
-                tracing::warn!(target: "runtime",
-                    "peer {} entering sender catalog suppression: {reason}",
-                    self.peer().name
-                );
+                tracing::warn!(target: "runtime", peer_id = %self.peer().public_key.fingerprint(),
+                    name = %self.peer().name, detail = %reason,
+                    "entering sender catalog suppression for a peer");
             }
         } else {
             if self
@@ -2141,10 +2156,9 @@ impl PeerSession {
             {
                 #[cfg(test)]
                 self.shared.health.note_sender_catalog_suppression_log();
-                tracing::info!(target: "runtime",
-                    "peer {} leaving sender catalog suppression",
-                    self.peer().name
-                );
+                tracing::info!(target: "runtime", peer_id = %self.peer().public_key.fingerprint(),
+                    name = %self.peer().name,
+                    "leaving sender catalog suppression for a peer");
             }
         }
         let body = if suppressed {
@@ -2187,7 +2201,7 @@ impl PeerSession {
         {
             Ok(Ok(g)) => g,
             Ok(Err(e)) => {
-                tracing::error!(target: "runtime", "catalog generation mint failed: {e}");
+                tracing::error!(target: "runtime", error = %e, "catalog generation mint failed");
                 return false;
             }
             // Logged by `run_blocking`; no snapshot is sent, as for a store error.
@@ -2216,16 +2230,10 @@ impl PeerSession {
                 SentOffer::of(&body_value)
             };
             let peer = self.peer();
-            tracing::info!(target: "runtime",
-                "catalog to {} ({}): {}",
-                fed_core::pairing::display_safe(&peer.name),
-                &peer.public_key.fingerprint()[..8],
-                offer.describe(
-                    generation,
-                    suppressed,
-                    last_sent_catalog.as_ref().map(|last| &last.offer),
-                ),
-            );
+            tracing::info!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
+                name = %fed_core::pairing::display_safe(&peer.name),
+                detail = %offer.describe(generation, suppressed, last_sent_catalog.as_ref().map(|last| &last.offer)),
+                "sent the catalog to a peer");
             *last_sent_catalog = Some(SentCatalog {
                 key: catalog_key,
                 authority_generation: authority.authority_generation,
@@ -2314,11 +2322,10 @@ impl PeerSession {
     async fn refuse_inbound_call(&self, call: &InboundCall, code: &str, message: &str) {
         let effect = &call.effect;
         let peer = self.peer();
-        tracing::info!(target: "runtime",
-            "fed call refused peer={} name={:?} module={:?} op={:?} code={code}",
-            peer.public_key.fingerprint(), fed_core::pairing::display_safe(&peer.name), call.module,
-            call.operation_for_refusal_log().unwrap_or_default(),
-        );
+        tracing::info!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
+            name = %fed_core::pairing::display_safe(&peer.name), module_name = %call.module,
+            operation = %call.operation_for_refusal_log().unwrap_or_default(), code,
+            "refused a call from a peer");
         #[cfg(test)]
         let wait = self
             .rotation_refusal_wait
@@ -2499,9 +2506,8 @@ impl PeerSession {
                 // closed before any admission state or dispatch exists.
                 if framed && !self.negotiated.peer_supports_framed_calls() {
                     tracing::warn!(target: "runtime",
-                        "peer {} sent a framed call without framed-calls-v1",
-                        self.peer().name
-                    );
+                        peer_id = %self.peer().public_key.fingerprint(), name = %self.peer().name,
+                        "a peer sent a framed call without framed-calls-v1");
                     return self.begin_protocol_close().await;
                 }
                 debug_assert!(catalog_credit.is_none());
@@ -2543,9 +2549,8 @@ impl PeerSession {
                 }
                 if self.negotiated.peer_supports_effects() && mutating.is_none() {
                     tracing::warn!(target: "runtime",
-                        "peer {} omitted mutating on an effects-v1 call",
-                        self.peer().name
-                    );
+                        peer_id = %self.peer().public_key.fingerprint(), name = %self.peer().name,
+                        "a peer did not say whether an effects-v1 call mutates");
                     return self.begin_protocol_close().await;
                 }
                 let Some(permit) = self.link.admission.inbound_permit_with_local_generation(
@@ -2598,36 +2603,37 @@ impl PeerSession {
                     .await;
                     return PeerSessionState::Active;
                 }
-                let dispatch_guard = if let Some(ranges) = confirmed_effects {
-                    let store = Arc::clone(&self.shared.store);
-                    let retention = Arc::clone(retention);
-                    let peer_fp = self.peer().public_key.fingerprint();
-                    #[cfg(test)]
-                    let before_store = self.before_confirmation_store.lock().unwrap().take();
-                    let applied = run_blocking("call confirmation", move || {
+                let dispatch_guard =
+                    if let Some(ranges) = confirmed_effects {
+                        let store = Arc::clone(&self.shared.store);
+                        let retention = Arc::clone(retention);
+                        let peer_fp = self.peer().public_key.fingerprint();
+                        #[cfg(test)]
+                        let before_store = self.before_confirmation_store.lock().unwrap().take();
+                        let applied = run_blocking("call confirmation", move || {
                         #[cfg(test)]
                         if let Some(hook) = before_store { hook(); }
                         if let Err(error) = store.ledger_apply_confirmed_ranges(&peer_fp, &ranges) {
-                            tracing::error!(target: "runtime", "confirmation apply failed: {error}");
+                            tracing::error!(target: "runtime", %error, "confirmation apply failed");
                         } else {
                             retention.note_retention_input_changed();
                         }
                         dispatch_guard
                     }).await;
-                    match applied {
-                        Ok(dispatch_guard) => dispatch_guard,
-                        // The dispatch guard was dropped with the panicked unit,
-                        // and what that unit left in the ledger is unknown. End
-                        // the session, as when no dispatch guard can be had; the
-                        // peer reconnects and resynchronises.
-                        Err(_) => {
-                            self.close_with_bye("fed_admission_fenced").await;
-                            return PeerSessionState::Closing;
+                        match applied {
+                            Ok(dispatch_guard) => dispatch_guard,
+                            // The dispatch guard was dropped with the panicked unit,
+                            // and what that unit left in the ledger is unknown. End
+                            // the session, as when no dispatch guard can be had; the
+                            // peer reconnects and resynchronises.
+                            Err(_) => {
+                                self.close_with_bye("fed_admission_fenced").await;
+                                return PeerSessionState::Closing;
+                            }
                         }
-                    }
-                } else {
-                    dispatch_guard
-                };
+                    } else {
+                        dispatch_guard
+                    };
                 let ledgered =
                     self.negotiated.peer_supports_effects() && matches!(mutating, Some(true));
                 let fallback_watermark = confirmed_watermark.clone();
@@ -2730,12 +2736,12 @@ impl PeerSession {
                     // accepted afresh.
                     Err(CatalogAcceptError::Local(error)) => {
                         tracing::error!(target: "runtime",
-                            "could not record the catalog of {}; keeping the session and its current catalog: {error}",
-                            self.peer().name
-                        );
+                            peer_id = %self.peer().public_key.fingerprint(),
+                            name = %self.peer().name, %error,
+                            "could not record the catalog of a peer; keeping the session and its current catalog");
                     }
                     Err(CatalogAcceptError::Peer(error)) => {
-                        tracing::warn!(target: "runtime", "peer snapshot rejected: {error}");
+                        tracing::warn!(target: "runtime", %error, "peer snapshot rejected");
                         return self.begin_protocol_close().await;
                     }
                 }
@@ -2921,13 +2927,15 @@ impl PeerSession {
                     let frame = match answer {
                         Ok(Ok(frame)) => frame,
                         Ok(Err(error)) => {
-                            tracing::error!(target: "runtime", "effect-status list lookup failed: {error}");
+                            tracing::error!(target: "runtime", %error,
+                                "effect-status list lookup failed");
                             fed_core::session::effect_status_list_result_frame(
                                 query_id, &epoch, None, cap,
                             )
                         }
                         Err(error) => {
-                            tracing::error!(target: "runtime", "effect-status list task failed: {error}");
+                            tracing::error!(target: "runtime", %error,
+                                "effect-status list task failed");
                             fed_core::session::effect_status_list_result_frame(
                                 query_id, &epoch, None, cap,
                             )
@@ -3002,12 +3010,9 @@ impl PeerSession {
                     let (header, body) = match answer {
                         Ok(answer) => answer,
                         Err(error) => {
-                            tracing::error!(target: "runtime",
-                                "effect-status lookup task failed for {}:{} from {}: {error}",
-                                fallback_effect.incarnation,
-                                fallback_effect.seq,
-                                fallback_peer_fp
-                            );
+                            tracing::error!(target: "runtime", effect_id = %fallback_effect,
+                                peer_id = %fallback_peer_fp, %error,
+                                "effect-status lookup task failed");
                             crate::effect_status_list::log_effect_status_answer(
                                 &fallback_peer_fp,
                                 &fallback_effect,
@@ -3041,12 +3046,9 @@ impl PeerSession {
                     .await;
             }
             EffectStatusAdmission::Drop => {
-                tracing::warn!(target: "runtime",
-                    "dropping over-rate effect_status from {} for {}:{}",
-                    self.peer().name,
-                    effect.incarnation,
-                    effect.seq
-                );
+                tracing::warn!(target: "runtime", peer_id = %self.peer().public_key.fingerprint(),
+                    name = %self.peer().name, effect_id = %effect,
+                    "dropping an effect-status query because the peer sends them too fast");
             }
         }
     }
@@ -3090,11 +3092,8 @@ pub(super) fn effect_status_answer_for_session(
                 (header, body, EffectStatusKind::Recorded)
             }
             None => {
-                tracing::error!(target: "runtime",
-                    "ledger row for {}:{} has invalid recorded kind '{kind}'",
-                    effect.incarnation,
-                    effect.seq
-                );
+                tracing::error!(target: "runtime", effect_id = %effect, detail = %kind,
+                    "a ledger row has an invalid recorded kind");
                 let (header, body) = busy_effect_status(effect, store.ledger_epoch());
                 (header, body, EffectStatusKind::Busy)
             }
@@ -3148,11 +3147,8 @@ pub(super) fn effect_status_answer_for_session(
             (header, Vec::new(), EffectStatusKind::Expired)
         }
         Err(e) => {
-            tracing::error!(target: "runtime",
-                "ledger lookup failed for {}:{} from {peer_fp}: {e}",
-                effect.incarnation,
-                effect.seq
-            );
+            tracing::error!(target: "runtime", effect_id = %effect, peer_id = %peer_fp, error = %e,
+                "ledger lookup failed");
             let (header, body) = busy_effect_status(effect, store.ledger_epoch());
             (header, body, EffectStatusKind::Busy)
         }
@@ -3295,11 +3291,9 @@ impl PeerSession {
 
     fn log_release_build(&self, outcome: &str) {
         let peer = self.peer();
-        tracing::info!(target: "runtime",
-            "session with {} ({}): {outcome}",
-            peer.name,
-            &peer.public_key.fingerprint()[..8]
-        );
+        tracing::info!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
+            name = %peer.name, detail = outcome,
+            "checked the release build of the peer of a session");
     }
 
     /// One INFO line per session, the first time the peer sends any status
@@ -3316,11 +3310,9 @@ impl PeerSession {
             .is_ok()
         {
             let peer = self.peer();
-            tracing::info!(target: "runtime",
-                "session with {} ({}): peer is checking {count} call outcome(s)",
-                peer.name,
-                &peer.public_key.fingerprint()[..8]
-            );
+            tracing::info!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
+                name = %peer.name, count,
+                "a peer is checking call outcomes in this session");
         }
     }
 

@@ -472,7 +472,10 @@ impl RemotePairHub {
                     "{name} was paired with this computer, confirmed on {}",
                     window.binding.confirmer_name.as_str()
                 );
-                tracing::info!(target: "runtime", "{title}");
+                tracing::info!(target: "runtime", peer_id = %window.row.device.key.fingerprint(),
+                    %name,
+                    detail = %format_args!("confirmed on {}", window.binding.confirmer_name.as_str()),
+                    "a device was paired with this computer by remote pairing");
                 crate::qr_pairing::warn_of_higher_key(
                     "Remote pairing",
                     window.row.device.key,
@@ -862,14 +865,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
         run_blocking("commit remote pairing", move || {
             let row = &window.row;
             let name = safe_name(row.device.name.as_deref().unwrap_or_default(), key);
-            let grant = || store.remote_pair_grant(crate::store::RemotePairGrant {
-                window: row, owner: &owner, authenticated_key: key,
-                profile: None, transcript: &attempt.transcript_hash,
-                attestation: proof.app_attest.as_ref(), android_proof: proof.android.as_ref(),
-                cancelled: &window.cancel, control_ended: &window.control.ended,
-                session_id: &hex::encode(window.control.session),
-                stored_device: Some((own, &name)),
-            });
+            let grant = || {
+                store.remote_pair_grant(crate::store::RemotePairGrant {
+                    window: row,
+                    owner: &owner,
+                    authenticated_key: key,
+                    profile: None,
+                    transcript: &attempt.transcript_hash,
+                    attestation: proof.app_attest.as_ref(),
+                    android_proof: proof.android.as_ref(),
+                    cancelled: &window.cancel,
+                    control_ended: &window.control.ended,
+                    session_id: &hex::encode(window.control.session),
+                    stored_device: Some((own, &name)),
+                })
+            };
             let result = store
                 .management_signals
                 .android_proofs()
@@ -881,14 +891,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ceremony<'_, S> {
             }
             match result {
                 Ok(Ok(())) => Ok(()),
-                Ok(Err(_)) if window.control.ended.is_cancelled() => Err(GrantFailure::Refused(EndFailure::SESSION_LOST)),
+                Ok(Err(_)) if window.control.ended.is_cancelled() => {
+                    Err(GrantFailure::Refused(EndFailure::SESSION_LOST))
+                }
                 Ok(Err(code)) => Err(code.into()),
                 Err(error) => {
-                    tracing::warn!(target: "runtime", "remote pairing grant transaction failed: {error}");
-                    Err(GrantFailure::Refused(EndFailure::untyped("grant_store_failed")))
+                    tracing::warn!(target: "runtime", %error,
+                        "remote pairing grant transaction failed");
+                    Err(GrantFailure::Refused(EndFailure::untyped(
+                        "grant_store_failed",
+                    )))
                 }
             }
-        }).await.unwrap_or(Err(GrantFailure::Refused(EndFailure::untyped("grant_worker_failed"))))
+        })
+        .await
+        .unwrap_or(Err(GrantFailure::Refused(EndFailure::untyped(
+            "grant_worker_failed",
+        ))))
     }
 }
 

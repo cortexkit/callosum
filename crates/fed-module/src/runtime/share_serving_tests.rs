@@ -1133,7 +1133,8 @@ async fn refusal_diagnostics_for_share_admission_and_malformed_calls() {
     assert_eq!(
         lines,
         cases.map(|(_, _, op, code, _)| format!(
-            "fed share call refused peer={peer_fp} name={name:?} module=\"occipital\" op={op:?} code={code}"
+            "refused a share call from a peer peer_id={peer_fp} name={name} module_name=occipital operation={} code={code}",
+            if op.is_empty() { "\"\"" } else { op }
         ))
     );
     assert_eq!(dispatch.dispatched_calls(), 0);
@@ -2758,11 +2759,11 @@ async fn share_session_logs_open_and_close_with_call_count() {
         .await
         .expect("share log line")
     }
-    let open = wait_for_share_line(mark, &fp8, "share hello with").await;
+    let open = wait_for_share_line(mark, &fp8, "opened a share session").await;
     assert_eq!(
         open,
         format!(
-            "share hello with {peer_name} ({fp8}) settled version v1; via relay; budget 8 calls"
+            "opened a share session with a peer peer_id={peer_fp} name={peer_name} share_version=1 address=\"via relay\" call_budget=8"
         )
     );
     for suffix in 1..=2 {
@@ -2774,20 +2775,20 @@ async fn share_session_logs_open_and_close_with_call_count() {
     phone
         .send(&fed_core::session::bye_header(BYE_SHARE_DONE, "done"), &[])
         .await;
-    let closed = wait_for_share_line(mark, &fp8, "share session with").await;
+    let closed = wait_for_share_line(mark, &fp8, "share session with a peer closed").await;
     assert!(
         closed.starts_with(&format!(
-            "share session with {peer_name} ({fp8}) closed after "
+            "share session with a peer closed peer_id={peer_fp} name={peer_name} elapsed_ms="
         )),
         "close line names the peer and its lifetime: {closed}"
     );
     assert!(
         closed.contains(&format!(
-            "; served 2 calls: peer closed ({BYE_SHARE_DONE})"
+            " served_count=2 detail=\"peer closed ({BYE_SHARE_DONE})\""
         )),
         "close line carries the call count and the peer's bye: {closed}"
     );
-    for needle in ["share hello with", "share session with"] {
+    for needle in ["opened a share session", "share session with a peer closed"] {
         let lines = crate::rdv_control::test_records_since(mark)
             .into_iter()
             .filter(|record| {
@@ -2811,27 +2812,8 @@ async fn share_session_logs_open_and_close_with_call_count() {
 /// that failure is a gap in the audit log and must be logged, never dropped.
 #[tokio::test]
 async fn a_share_refusal_audit_append_failure_is_logged() {
-    #[derive(Clone, Default)]
-    struct Logs(Arc<StdMutex<Vec<u8>>>);
-    impl std::io::Write for Logs {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let logs = Logs::default();
-    let writer = logs.clone();
-    let _logging = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .without_time()
-            .with_ansi(false)
-            .with_max_level(tracing::Level::ERROR)
-            .with_writer(move || writer.clone())
-            .finish(),
-    );
+    let logs = crate::rdv_control::test_log::CapturedLog::up_to(tracing::Level::ERROR);
+    let _logging = logs.start();
     let mut harness = Harness::new(&[FEATURE_MGMT_V1]).await;
     let (_context, session, _events, _dispatch) = context(&mut harness);
     // A timestamp past SQLite's INTEGER range is refused by the append.
@@ -2854,7 +2836,7 @@ async fn a_share_refusal_audit_append_failure_is_logged() {
         "fed_busy",
     )
     .await;
-    let text = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    let text = logs.text();
     assert!(
         text.contains("share refusal audit append failed"),
         "the refused append was not logged: {text:?}"

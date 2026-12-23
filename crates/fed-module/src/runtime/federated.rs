@@ -334,7 +334,7 @@ impl ScopeState {
 
     fn refuse_peer(&mut self, peer: PublicKey, reason: String) {
         if self.failures.get(&peer) != Some(&reason) {
-            tracing::warn!(target: "runtime", peer = %peer.fingerprint(), %reason,
+            tracing::warn!(target: "runtime", peer_id = %peer.fingerprint(), detail = %reason,
                 "federated base scope unavailable for peer");
             self.failures.insert(peer, reason);
         }
@@ -887,12 +887,11 @@ fn finish_federated_scope_initialization(
 ) -> Result<(), String> {
     match &result {
         Ok(false) => tracing::info!(target: "runtime",
-            "federated scopes are unavailable: daemon {} does not advertise scope-federated/v1; on-behalf-v1 won't be offered",
-            fed_core::pairing::display_safe(daemon_version.unwrap_or("unknown")),
-        ),
-        Err(error) => tracing::warn!(target: "runtime",
-            "federated scope initialization failed: {error}"
-        ),
+            daemon_version = %fed_core::pairing::display_safe(daemon_version.unwrap_or("unknown")),
+            "federated scopes are unavailable: the daemon does not advertise scope-federated/v1; on-behalf-v1 won't be offered"),
+        Err(error) => {
+            tracing::warn!(target: "runtime", %error, "federated scope initialization failed")
+        }
         Ok(true) => {}
     }
     result.map(|_| ())
@@ -974,7 +973,8 @@ impl RendezvousRuntime {
         if let Err(error) = &result {
             // Keeping a stale epoch after an authority change would preserve
             // routes that should have closed. A fresh process will sync in full.
-            tracing::error!(target: "runtime", "federated scope reconciliation failed; stopping: {error}");
+            tracing::error!(target: "runtime", %error,
+                "federated scope reconciliation failed; stopping");
             self.shared.shutdown.cancel();
         }
         result
@@ -989,7 +989,8 @@ impl RendezvousRuntime {
             .lock_state()
             .and_then(|mut state| scopes.close_idle_routes(&mut state));
         if let Err(error) = result {
-            tracing::error!(target: "runtime", "federated route reconciliation failed; stopping: {error}");
+            tracing::error!(target: "runtime", %error,
+                "federated route reconciliation failed; stopping");
             self.shared.shutdown.cancel();
         }
     }
@@ -2751,7 +2752,7 @@ impl FederatedScopes {
                             .or_insert_with(|| RenamePause::start(admission));
                         if !pause.quiescent() {
                             if first_pause {
-                                tracing::info!(target: "runtime", peer = %peer.key.fingerprint(),
+                                tracing::info!(target: "runtime", peer_id = %peer.key.fingerprint(),
                                     old_name = %old_name, new_name = %peer.attributes.peer_name,
                                     "deferring federated scope rename until admitted calls drain");
                             }
@@ -2941,9 +2942,9 @@ impl FederatedScopes {
                 .federated
                 .as_ref()
                 .expect("base attributes");
-            tracing::info!(target: "runtime", peer = %facts.peer_fingerprint,
+            tracing::info!(target: "runtime", peer_id = %facts.peer_fingerprint,
                 scope_ref = %record.scope_ref, epoch = record.scope_epoch,
-                peer_class = ?facts.peer_class, peer_name = %facts.peer_name,
+                peer_class = ?facts.peer_class, name = %facts.peer_name,
                 "applied federated base scope");
         }
         waiting.retain(|key| bases.contains_key(key));

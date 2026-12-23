@@ -58,6 +58,13 @@ pub struct EffectRef {
     pub seq: u64,
 }
 
+/// `incarnation:seq`, the form in which logs name an effect.
+impl std::fmt::Display for EffectRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.incarnation, self.seq)
+    }
+}
+
 /// Non-terminal / terminal relay kinds for `call_frame` (fed-wire §8.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallFrameKind {

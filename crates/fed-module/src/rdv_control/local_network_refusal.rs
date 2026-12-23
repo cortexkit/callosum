@@ -188,8 +188,8 @@ impl LocalNetworkRefusal {
         match (counted, self.counts()) {
             (false, true) => tracing::info!(target: "rdv-control",
                 "macOS refuses ck-callosum the local network: this computer can't announce itself, use the router or connect directly to another computer. It can be allowed in System Settings, Privacy & Security, Local Network"),
-            (true, false) => tracing::info!(target: "rdv-control",
-                "macOS's refusal of the local network no longer counts: {cleared_by}"),
+            (true, false) => tracing::info!(target: "rdv-control", detail = cleared_by,
+                "macOS's refusal of the local network no longer counts"),
             _ => {}
         }
         self.counts()

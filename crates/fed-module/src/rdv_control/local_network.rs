@@ -107,7 +107,8 @@ impl LocalNetwork {
         match read {
             Ok(Ok(need)) => Some(need),
             Ok(Err(error)) => {
-                tracing::debug!(target: "rdv-control", "could not read whether a device is paired: {error}");
+                tracing::debug!(target: "rdv-control", %error,
+                    "could not read whether a device is paired");
                 None
             }
             Err(_) => None,
@@ -214,7 +215,8 @@ impl DirectListener {
             Ok(listener) => {
                 *stage = ListenStage::Listening(Some(listener));
                 self.bound.send_modify(|bound| bound.listening = true);
-                tracing::info!(target: "rdv-control", "fed listener on {}", self.local_addr);
+                tracing::info!(target: "rdv-control", address = %self.local_addr,
+                    "listening for connections from other devices");
                 true
             }
             Err(error) => {
@@ -314,9 +316,8 @@ fn report_listen_failure(
     error: &std::io::Error,
     health: &crate::runtime::HealthState,
 ) {
-    tracing::warn!(target: "rdv-control",
-        "can't listen on {address}: {error}; devices connect through the relay only"
-    );
+    tracing::warn!(target: "rdv-control", address, %error,
+        "can't listen for connections; devices connect through the relay only");
     health.set_listen_failed(address, error);
 }
 
@@ -335,7 +336,8 @@ fn bind_candidate_socket(address: &str) -> std::io::Result<socket2::Socket> {
     socket.set_reuse_address(true)?;
     if address.is_ipv6() {
         if let Err(error) = socket.set_only_v6(!address.ip().is_unspecified()) {
-            tracing::warn!(target: "rdv-control", "could not set listener IPv6-only policy: {error}");
+            tracing::warn!(target: "rdv-control", %error,
+                "could not set the IPv6-only policy of the listener");
         }
     }
     socket.set_nonblocking(true)?;
