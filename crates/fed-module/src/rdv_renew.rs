@@ -3,8 +3,10 @@
 use crate::secret_source::SecretSource;
 use std::sync::Arc;
 
+pub(crate) use cortexkit_fed_client::renewal::decode_token_claims;
+#[cfg(test)]
+pub(crate) use cortexkit_fed_client::renewal::CheckOutcome;
 pub use cortexkit_fed_client::renewal::Renewal;
-pub(crate) use cortexkit_fed_client::renewal::{decode_token_claims, CheckOutcome};
 
 /// Build renewal over the daemon's existing vault and loaded device keys.
 pub fn production(secrets: Arc<SecretSource>, control_url: &str) -> Renewal {
@@ -1444,6 +1446,37 @@ pub(crate) mod tests {
         );
         assert_eq!(reply.retry_after_s, vector_reply(vector).retry_after_s);
         reply
+    }
+
+    /// The service renews a device's token once an hour. A person who removes two devices in
+    /// that hour must not be refused because of a renewal that nobody needed.
+    #[tokio::test]
+    async fn a_request_renews_only_an_expired_token() {
+        for remaining_ms in [DAY_MS as i64, 60 * DAY_MS as i64] {
+            // The fake service has no answer ready, so any request would panic.
+            let h = Harness::new(remaining_ms);
+            h.renewal.ensure_unexpired().await.unwrap();
+            assert_eq!(h.http.count(), 0);
+        }
+        for remaining_ms in [-1, 60_000] {
+            let h = Harness::new(remaining_ms);
+            h.http.push(Ok(reply(
+                200,
+                serde_json::json!({"challenge_id":CHALLENGE_ID,"nonce":NONCE,"expires_at_ms":"2000000000000"}),
+            )));
+            let mut limited = reply(
+                429,
+                serde_json::json!({"error":"rate_limited","retry_after_s":418}),
+            );
+            limited.retry_after_s = Some(418);
+            h.http.push(Ok(limited));
+            for _ in 0..2 {
+                let refusal = h.renewal.ensure_unexpired().await.unwrap_err();
+                assert_eq!((refusal.code, refusal.status), ("rate_limited", Some(429)));
+                assert!((400..=418).contains(&refusal.retry_after_s.unwrap()));
+            }
+            assert_eq!(h.http.count(), 2, "the second try waits as asked");
+        }
     }
 
     #[tokio::test]

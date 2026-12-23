@@ -211,13 +211,10 @@ impl Context {
             }
             let self_revoke = operation == REMOVE
                 && params["target"].as_str() == Some(&self.secrets.keypair().public().to_hex());
-            if !self_revoke
-                && self.renewal.check(true).await != crate::rdv_renew::CheckOutcome::Usable
-            {
-                return error(
-                    "fed_target_unavailable",
-                    "device credential possession renewal did not succeed; retry later",
-                );
+            if !self_revoke {
+                if let Err(refusal) = self.renewal.ensure_unexpired().await {
+                    return renewal_refused(&refusal);
+                }
             }
         }
         let self_revoke = operation == REMOVE
@@ -348,6 +345,44 @@ fn error(code: &str, message: &str) -> HandlerOutcome {
     }
 }
 
+/// The answer when this computer's sign-in has expired and couldn't be renewed: in words for the
+/// person, with the time to wait if there is one.
+fn renewal_refused(
+    refusal: &cortexkit_fed_client::renewal::ApprovalRenewalRefusal,
+) -> HandlerOutcome {
+    let message = match refusal.retry_after_s {
+        Some(seconds) => {
+            let service = match refusal.status {
+                Some(429) => "asks to wait",
+                _ => "can't be reached or can't answer now",
+            };
+            let again = match seconds {
+                0..=1 => "in a second".into(),
+                2..=90 => format!("in {seconds} seconds"),
+                _ => format!("in {} minutes", seconds.div_ceil(60)),
+            };
+            format!(
+                "nothing was changed: this computer must renew its sign-in first, and the account \
+                 service {service}. Try again {again}"
+            )
+        }
+        None => format!(
+            "nothing was changed: this computer couldn't renew its sign-in ({}). ck health \
+             callosum says what's wrong",
+            refusal.code
+        ),
+    };
+    HandlerOutcome::ErrorWithDetail {
+        code: "fed_target_unavailable".into(),
+        message,
+        detail: json!({
+            "cloud_code": refusal.code,
+            "http_status": refusal.status,
+            "retry_after_s": refusal.retry_after_s,
+        }),
+    }
+}
+
 fn authorize_operation(operation: &str, caller: Option<&Principal>) -> Result<(), HandlerOutcome> {
     crate::device_approvals::authorize(caller).map_err(|refusal| match refusal {
         HandlerOutcome::Error { code, .. } if operation == crate::RENAME_OPERATION => {
@@ -451,6 +486,51 @@ mod login_tests {
         assert_eq!(current.account_signing_key, original.account_signing_key);
         assert_eq!(current.tombstones, original.tombstones);
         assert_eq!(std::fs::read(&h.path).unwrap(), original_file);
+    }
+
+    #[test]
+    fn a_failed_renewal_says_in_words_what_to_do() {
+        use cortexkit_fed_client::renewal::ApprovalRenewalRefusal;
+        for (code, status, retry_after_s, expected) in [
+            (
+                "rate_limited",
+                Some(429),
+                Some(418),
+                "the account service asks to wait. Try again in 7 minutes",
+            ),
+            (
+                "renewal_unavailable",
+                None,
+                Some(30),
+                "the account service can't be reached or can't answer now. Try again in 30 seconds",
+            ),
+            (
+                "device_removed",
+                Some(401),
+                None,
+                "couldn't renew its sign-in (device_removed). ck health callosum says what's wrong",
+            ),
+        ] {
+            let HandlerOutcome::ErrorWithDetail {
+                code: refused,
+                message,
+                detail,
+            } = renewal_refused(&ApprovalRenewalRefusal {
+                code,
+                status,
+                retry_after_s,
+            })
+            else {
+                panic!("expected a refusal with details");
+            };
+            assert_eq!(refused, "fed_target_unavailable");
+            assert!(message.starts_with("nothing was changed: "), "{message}");
+            assert!(message.ends_with(expected), "{message}");
+            assert_eq!(
+                detail,
+                json!({"cloud_code": code, "http_status": status, "retry_after_s": retry_after_s})
+            );
+        }
     }
 
     #[tokio::test]

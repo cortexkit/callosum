@@ -160,7 +160,7 @@ async fn a_missing_pairing_is_named_only_if_the_store_says_so() {
 
     let rig = Rig::new(&[("home", Site::Computer)]);
     let computer = rig.computer.public();
-    rig.store.state.lock().unwrap().tombstones.insert(computer);
+    rig.store.state.lock().unwrap().remove_for_good(computer);
     assert_eq!(first_reason(&rig).await, AwayReason::NotPaired);
 
     // An app would offer to pair again, so an unreadable store must not look

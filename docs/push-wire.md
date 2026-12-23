@@ -1317,8 +1317,11 @@ at a time, because enrollment, login and withdrawal share staged state.
   and `rotate_token` members. The request is checked against the store before any
   cloud call, and invalid parameters or a refused check return
   `fed_bad_request`. Except when this computer removes itself, callosum first
-  renews possession of its device credential and refuses with
-  `fed_target_unavailable` if renewal does not succeed.
+  looks whether its device token is still valid by its own clock. Only if it
+  isn't, callosum renews it, and refuses with `fed_target_unavailable` if that
+  fails. The refusal has the same `detail` as a refused device approval:
+  `cloud_code`, `http_status` and `retry_after_s`, the last two null if there is
+  none. Its message says why in words, and when to try again.
 
 A failure reported by the cloud or the enrollment client returns
 `fed_operation_failed` with its message. A local failure to complete the

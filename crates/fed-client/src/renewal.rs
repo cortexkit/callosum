@@ -25,6 +25,8 @@ use crate::{work::Work, CredentialStore};
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 const RENEW_WINDOW_MS: u64 = 30 * DAY_MS;
+/// The time that a bearer must still be valid to last through one request of a person.
+const REQUEST_MARGIN_MS: u64 = 5 * 60 * 1000;
 const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 const INITIAL_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_BACKOFF: Duration = Duration::from_secs(60 * 60);
@@ -986,6 +988,25 @@ impl Renewal {
         let mut state = self.state.lock().await;
         self.check_locked(true, rejected, &mut state, Some(control_work))
             .await
+    }
+
+    /// Make sure that the bearer is still valid by this device's clock, and renew it only if it
+    /// isn't. The service renews the bearer of a device at most once an hour, so a renewal that
+    /// nobody needs can refuse a request that would have worked.
+    pub async fn ensure_unexpired(&self) -> Result<(), ApprovalRenewalRefusal> {
+        {
+            let mut state = self.state.lock().await;
+            if let Ok(token) = self.current_token(&mut state, None).await {
+                let expiry = claims(&token)
+                    .ok()
+                    .and_then(|claims| claims.expires_at_ms.parse_u64().ok());
+                let valid = expiry.is_some_and(|at| at > self.clock.now_ms() + REQUEST_MARGIN_MS);
+                if valid && self.terminal.borrow().is_none() {
+                    return Ok(());
+                }
+            }
+        }
+        self.check_for_approval().await
     }
 
     /// Force a check and translate a failure into a service-facing refusal.

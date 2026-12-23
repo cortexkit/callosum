@@ -759,10 +759,11 @@ and what's sent stays the full key. `--store` (or the normal daemon store
 resolution) selects the local registry copy. `ck callosum withdraw` cancels
 this computer's own enrollment.
 
-CLI active-device operations reuse possession renewal before the HTTP facade;
-self-revoke remains bearer-free and does not require that renewal. The local
-`callosum.device_approvals_read` and `callosum.device_approval_answer`
-operations instead use the current device token as it is. These routes need a
+A computer uses its current device token for these operations. Before a removal
+it renews a token that has expired by its own clock; the approval operations
+below renew one only when the service refuses it as expired. It never renews a
+valid token for them, because the service renews a device's token at most once an
+hour. Self-revoke uses no device token. These routes need a
 valid, unexpired, active, installed rendezvous device bearer, not a newly
 renewed token. Mutations also need their own fresh enrollment approve or cancel
 (A) or removal (D) challenge proof.
