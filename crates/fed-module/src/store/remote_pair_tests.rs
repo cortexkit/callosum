@@ -162,6 +162,88 @@ async fn pairing_without_permission_groups_remote_grants_app() {
     .await;
 }
 
+/// Remote pairing never refused a device that is still saved here, so a rejoined
+/// one gets through. Its new pairing must not keep the old device's settings.
+#[test]
+fn remote_pairing_after_a_rejoin_keeps_nothing_of_the_old_device() {
+    for rejoined in [true, false] {
+        let (fixture, confirmer, generation) = setup();
+        enable(&fixture, confirmer, generation);
+        let raw = rusqlite::Connection::open(&fixture.path).unwrap();
+        fixture
+            .store
+            .edit_device_configuration(|state| {
+                state.groups.entry("mobile".into()).or_default();
+                state
+                    .remote_pair_groups
+                    .insert("phone".into(), "mobile".into());
+                Ok(())
+            })
+            .unwrap();
+        let grant = |sequence: u8| {
+            let row = fixture
+                .store
+                .remote_pair_open(RemotePairOpen {
+                    own: fixture.local.public(),
+                    confirmer,
+                    confirmer_generation: generation,
+                    session_id: "test-session",
+                    device: fixture.phone,
+                    class: Class::Phone,
+                    profile: fixture.store.remote_pair_profile(Class::Phone).unwrap(),
+                    id: [sequence; 16],
+                })
+                .unwrap()
+                .ok()
+                .unwrap();
+            let transcript = [7; 32];
+            assert!(fixture.store.remote_pair_claim(row.wire, "owner").unwrap());
+            assert!(fixture
+                .store
+                .remote_pair_consume(row.wire, "owner")
+                .unwrap());
+            assert!(fixture
+                .store
+                .remote_pair_record_transcript(
+                    wire::Attempt {
+                        window: row.wire,
+                        transcript_hash: transcript,
+                    },
+                    "owner",
+                )
+                .unwrap());
+            assert_eq!(grant_app(&fixture, &row, &transcript), Ok(()));
+        };
+        grant(1);
+        raw.execute(
+            "UPDATE paired_devices SET name = 'Renamed', bind_session = 'old-session'",
+            [],
+        )
+        .unwrap();
+        if rejoined {
+            let mut pending = RosterEntry::local(LocalTrust::Pending, 0);
+            pending.reenrollment_enrollment_id = Some("enrollment-new".into());
+            fixture.store.roster_commit(fixture.phone, pending).unwrap();
+            fixture
+                .store
+                .rdv_record_supersession(fixture.phone, 5, "enrollment-new", 10)
+                .unwrap();
+        }
+        grant(2);
+        let device = fixture.store.device_configuration().unwrap().devices;
+        let expected = if rejoined {
+            ("App", "fed-peer-App")
+        } else {
+            // An ordinary re-pair keeps what the person chose.
+            ("Renamed", "old-session")
+        };
+        assert_eq!(
+            (device[0].name.as_str(), device[0].bind_session.as_str()),
+            expected
+        );
+    }
+}
+
 #[test]
 fn remote_pair_unassigned_window_cannot_grant_after_assignment_appears() {
     let (fixture, row, transcript) = unassigned_app_attempt(None);

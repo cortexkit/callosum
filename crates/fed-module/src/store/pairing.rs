@@ -843,7 +843,9 @@ pub(crate) fn qr_cli_confirm_managed(
             tx.commit()?;
             return Ok(None);
         }
+        let ended = own.is_some() && super::cpair::device_pairing_ended_by_rejoin(&tx, peer)?;
         if own.is_some()
+            && !ended
             && tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM paired_devices WHERE public_key_hex = ?1)",
                 [peer.to_hex()],
@@ -878,6 +880,9 @@ pub(crate) fn qr_cli_confirm_managed(
                 });
             super::roster::roster_set_attestation_conn(&tx, peer, key.as_ref())?;
             if let Some(own) = own {
+                if ended {
+                    super::paired_devices::forget_ended_device(&tx, peer)?;
+                }
                 super::paired_devices::record_paired_device(
                     &tx,
                     own,

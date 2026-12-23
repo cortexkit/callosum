@@ -772,6 +772,7 @@ impl FedStore {
             if device.class != Some(window.class) || profile != window.profile.as_ref() {
                 return Ok((Err(RefusalCode::ClassNotAllowed), false));
             }
+            let ended = super::cpair::device_pairing_ended_by_rejoin(tx, device.key)?;
             let granted = roster_cli_compare_and_grant_tx(
                 tx,
                 &peer_hex,
@@ -791,6 +792,9 @@ impl FedStore {
                 super::roster::roster_set_attestation_conn(tx, device.key, grant.attestation)?;
             }
             if let Some((own, name)) = grant.stored_device {
+                if ended {
+                    super::paired_devices::forget_ended_device(tx, device.key)?;
+                }
                 super::paired_devices::record_paired_device(
                     tx,
                     own,

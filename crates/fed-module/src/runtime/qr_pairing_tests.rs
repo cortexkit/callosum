@@ -262,7 +262,14 @@ pub(crate) struct Phone {
 }
 impl Phone {
     pub(crate) async fn dial(fixture: &Fixture, addr: SocketAddr) -> Self {
-        let (mut state, msg) = first(fixture);
+        Self::dial_computer(fixture.local.public(), &fixture.secret, addr).await
+    }
+    pub(crate) async fn dial_computer(
+        computer: PublicKey,
+        secret: &[u8; 32],
+        addr: SocketAddr,
+    ) -> Self {
+        let (mut state, msg) = first_to(computer, secret);
         let mut stream = TcpStream::connect(addr).await.unwrap();
         send_record(&mut stream, &msg).await;
         let msg2 = tokio::time::timeout(Duration::from_secs(30), record(&mut stream))
@@ -312,14 +319,18 @@ impl Phone {
 }
 
 fn first(fixture: &Fixture) -> (snow::HandshakeState, Vec<u8>) {
+    first_to(fixture.local.public(), &fixture.secret)
+}
+
+fn first_to(computer: PublicKey, secret: &[u8; 32]) -> (snow::HandshakeState, Vec<u8>) {
     let private: [u8; 32] = std::array::from_fn(|i| i as u8);
-    let psk = derive_psk(fixture.local.public(), &fixture.secret);
+    let psk = derive_psk(computer, secret);
     let mut state = snow::Builder::new(PAIRING_PATTERN.parse().unwrap())
         .prologue(b"subc-fed/1")
         .unwrap()
         .local_private_key(&private)
         .unwrap()
-        .remote_public_key(fixture.local.public().as_bytes())
+        .remote_public_key(computer.as_bytes())
         .unwrap()
         .psk(1, &psk)
         .unwrap()
