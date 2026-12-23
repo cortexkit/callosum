@@ -752,6 +752,17 @@ behavior are specified by
 [`device-approval-pair/pair-flow.json`](../test-vectors/device-approval-pair/pair-flow.json)
 and the transcript vectors in that directory.
 
+A pair registration whose reply was lost doesn't lock the computer out. An exact
+repeat of `POST /v1/device/pair` gets the current reply for 24 hours from the moment
+the service stored it, even when the challenge or the sign-in has expired since. So
+within that time, a 401 `auth_failed` proves that the request never counted. Later,
+or when the computer kept nothing of the request, the person signs in again: a new
+challenge and registration with the same three keys and platform answers with the
+computer's own request, if that one still waits or is active, with fresh tokens for
+both halves and without a second approval. `enroll_conflict` remains when one of the
+three keys differs, when an account key was used up by a removal, or when the
+Connected Devices half has renewed its token since.
+
 A pair view has `roster: "pair"`, the Connected Devices X25519 public key as
 `device_id`, both Connected Devices public keys, and
 `machine: {key_id, ed25519_pubkey_hex}` for the account machine key. Pair
