@@ -1014,6 +1014,145 @@ fn a_late_account_removal_leaves_the_key_of_a_device_paired_again() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A device that was removed from the account and enrolled again loses its
+/// pairing. This computer can learn of the two in either order, because it may
+/// have been away. The key must end with the pairing either way, and a removal
+/// that comes after a new pairing must not end anything.
+#[test]
+fn a_reenrolled_devices_key_ends_with_its_pairing_in_every_order() {
+    type Commit = fn(&FedStore, PublicKey, RosterEntry);
+    let commits: [(&str, Commit); 2] = [
+        ("alone", |store, peer, entry| {
+            store.roster_commit(peer, entry).unwrap();
+        }),
+        ("with exposure", |store, peer, entry| {
+            store.roster_commit_with_exposure(peer, entry).unwrap();
+        }),
+    ];
+    let mut wrong = Vec::new();
+    for class in ["phone", "app"] {
+        for (commit_name, commit) in commits {
+            for order in ["removal first", "enrollment first", "paired before removal"] {
+                let dir = temp_dir("consent-key-reenrolled");
+                drop(FedStore::open(&descriptor(&dir)).unwrap());
+                let path = dir.join("store.db");
+                let [device, voucher] =
+                    std::array::from_fn(|_| DeviceKeypair::generate().unwrap().public());
+                pair_as(&path, device, class);
+                pair_as(&path, voucher, "computer");
+                let store = FedStore::open(&descriptor(&dir)).unwrap();
+                allow_vouching(&store, voucher);
+                let register = |store: &FedStore| {
+                    if class == "phone" {
+                        let counter = current_counter(store, device);
+                        store
+                            .consent_key_register(device, counter, &key(1), now_unix_ms)
+                            .unwrap()
+                            .unwrap();
+                    } else {
+                        let key = crate::approval_public_key::ApprovalKey::parse(&key(1));
+                        store
+                            .approval_key_vouch(
+                                voucher,
+                                current_counter(store, voucher),
+                                [1; 16],
+                                *device.as_bytes(),
+                                key.as_ref(),
+                                || true,
+                            )
+                            .unwrap()
+                            .unwrap();
+                    }
+                };
+                let counts = |store: &FedStore| {
+                    store
+                        .fleet_device_keys()
+                        .unwrap()
+                        .get(&key_fingerprint(1))
+                        .map(|key| key.registered_at_ms > key.removed_after.unwrap_or(0))
+                };
+                let remove = |store: &FedStore| {
+                    store
+                        .rdv_append_tombstone(&supersession_tombstone(device, 1, Some(3), "old"))
+                        .unwrap();
+                };
+                let enroll_again = |store: &FedStore| {
+                    let version = store.roster_entry(device).unwrap().unwrap().roster_version;
+                    let mut pending = RosterEntry::local(LocalTrust::Pending, version);
+                    pending.reenrollment_enrollment_id = Some("new".into());
+                    commit(store, device, pending);
+                    assert!(store.rdv_record_supersession(device, 5, "new", 10).unwrap());
+                };
+                register(&store);
+                assert_eq!(counts(&store), Some(true));
+
+                if order == "removal first" {
+                    remove(&store);
+                }
+                enroll_again(&store);
+                if order == "enrollment first" {
+                    remove(&store);
+                }
+                let case = |what| format!("{class}, {commit_name}, {order}: {what}");
+                // `None` is a key that is neither valid nor known as removed.
+                if counts(&store) != Some(false) {
+                    wrong.push(case("the key didn't end with the pairing"));
+                }
+                if !store.consent_key_owners().unwrap().is_empty() {
+                    wrong.push(case("the registration is still there"));
+                }
+                drop(store);
+
+                pair_as(&path, device, class);
+                let store = FedStore::open(&descriptor(&dir)).unwrap();
+                register(&store);
+                let recorded = removals(&store);
+                if !recorded.get(&key_fingerprint(1)).is_some_and(|row| row.1) {
+                    wrong.push(case("the removal was recorded without the key"));
+                }
+                if order == "paired before removal" {
+                    remove(&store);
+                }
+                assert!(!store.rdv_is_tombstoned(device).unwrap());
+                if counts(&store) != Some(true) || removals(&store) != recorded {
+                    wrong.push(case("the new pairing's key was touched"));
+                }
+                drop(store);
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A suspended membership can come back without a new pairing.
+#[test]
+fn a_suspended_organization_device_keeps_its_key() {
+    let dir = temp_dir("consent-key-suspended");
+    drop(FedStore::open(&descriptor(&dir)).unwrap());
+    let phone = DeviceKeypair::generate().unwrap().public();
+    pair_phone(&dir.join("store.db"), phone);
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    store
+        .consent_key_register(phone, current_counter(&store, phone), &key(1), now_unix_ms)
+        .unwrap()
+        .unwrap();
+    for membership in [
+        OrgMembership::Member,
+        OrgMembership::Suspended,
+        OrgMembership::Member,
+    ] {
+        let mut entry = store.roster_entry(phone).unwrap().unwrap();
+        entry.provenance = Provenance::OrgGrant(membership);
+        store.roster_commit_with_exposure(phone, entry).unwrap();
+        assert_eq!(store.consent_key_owners().unwrap().len(), 1);
+    }
+    assert!(removals(&store).is_empty());
+    assert!(store.fleet_device_keys().unwrap()[&key_fingerprint(1)].registered_at_ms > 0);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A removed computer takes back what it vouched for. If a key belongs to that
 /// computer itself, both parts of the bookkeeping run in one transaction.
 #[test]
