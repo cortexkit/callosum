@@ -159,37 +159,58 @@ async fn both<T>(
         .expect("the pairing or its script hangs")
 }
 
-fn offline() -> RelayControlError {
+fn refused(code: &str) -> RelayControlError {
     RelayControlError::Refused {
-        code: "target_offline".into(),
-        message: "the computer isn't online".into(),
+        code: code.into(),
+        message: "a text from the service".into(),
         retry_after_ms: None,
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn qr_relay_joins_after_one_second_or_when_no_address_is_left() {
-    use QrPairingResult::{NoAnswer, NoNetworkPath};
     let dead = [("a", Site::Dead), ("b", Site::Dead), ("c", Site::Dead)];
-    let refused = [("a", Site::Refused), ("b", Site::Refused)];
-    for (sites, expected, result) in [
-        (&dead[..], 1000..1050, NoNetworkPath),
-        (&[("a", Site::Silent)], 1000..1050, NoAnswer),
-        (&refused, 0..50, NoNetworkPath),
-        (&[], 0..50, NoNetworkPath),
+    let unused = [("a", Site::Refused), ("b", Site::Refused)];
+    for (sites, expected) in [
+        (&dead[..], 1000..1050),
+        (&[("a", Site::Silent)], 1000..1050),
+        (&unused, 0..50),
+        (&[], 0..50),
     ] {
         let (caller, mut far) = scene(sites).await;
         let start = Instant::now();
-        let (ended, took) = both(caller.pair(), async {
+        let (_, took) = both(caller.pair(), async {
             let grant = far.asked().await;
             let took = start.elapsed().as_millis();
-            assert!(grant.send(Err(offline())).is_ok());
+            assert!(grant.send(Err(RelayControlError::Unavailable)).is_ok());
             took
         })
         .await;
         assert!(expected.contains(&took), "{sites:?}: asked after {took} ms");
-        assert_eq!(ended, result, "{sites:?}");
         assert_eq!(caller.net.opened.lock().unwrap().len(), sites.len());
+    }
+}
+
+/// The sites make the relay fail before the addresses do, and after them.
+#[tokio::test(start_paused = true)]
+async fn qr_pairing_says_that_the_computer_is_offline_unless_something_answered() {
+    use QrPairingResult::{ComputerOffline, NoAnswer, NoNetworkPath};
+    for (site, code, expected) in [
+        (Site::Dead, "target_offline", ComputerOffline),
+        (Site::Refused, "target_offline", ComputerOffline),
+        (Site::Silent, "target_offline", NoAnswer),
+        (Site::Closes, "target_offline", NoAnswer),
+        (Site::Dead, "rate_limited", NoNetworkPath),
+        (Site::Refused, "rate_limited", NoNetworkPath),
+    ] {
+        // Two addresses, so that the dead ones outlast the relay's refusal.
+        let (caller, mut far) = scene(&[("a", site), ("b", site)]).await;
+        let (ended, ()) = both(caller.pair(), async {
+            let grant = far.asked().await;
+            assert!(grant.send(Err(refused(code))).is_ok());
+        })
+        .await;
+        assert_eq!(ended, expected, "{site:?}, {code}");
     }
 }
 

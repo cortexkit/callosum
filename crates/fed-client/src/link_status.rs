@@ -38,7 +38,7 @@ pub enum LinkStatus {
     /// There is no connection, for this reason. The library keeps trying.
     Away(AwayReason),
     /// The link has ended for good. The value is the same as in
-    /// [`CoordinatorError::Terminal`].
+    /// [`CoordinatorError::Terminal`](crate::CoordinatorError::Terminal).
     Ended(TerminalReason),
     /// The app stopped the library.
     Stopped,

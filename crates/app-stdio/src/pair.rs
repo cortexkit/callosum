@@ -143,6 +143,10 @@ fn ending(result: &QrPairingResult) -> Fault {
             "no_answer",
             "the computer was reached but didn't answer; most often it doesn't have this device in its account's device list yet",
         ),
+        QrPairingResult::ComputerOffline => (
+            "computer_offline",
+            "the computer isn't connected to the account right now, and none of its addresses could be reached",
+        ),
         QrPairingResult::NoNetworkPath => (
             "no_network_path",
             "the computer couldn't be reached, neither at its addresses nor over the account's relay",

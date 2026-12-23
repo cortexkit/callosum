@@ -223,23 +223,30 @@ async fn other_texts_and_newer_codes_have_their_own_errors() {
 
 #[tokio::test]
 async fn a_joined_device_asks_for_the_relay_when_no_address_answers() {
-    let computer = ShownCode::new().await;
-    let peer = computer.key.public();
-    let device = joined(&[peer]);
-    let (relay, mut requests) = relay_control_channel();
-    device.routes.lend_relay(relay);
-    let request = computer.request();
-    drop(computer);
-    let mut app = App::start(device);
-    app.send(request).await;
-    let asked = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
-    assert_eq!(asked.peer, peer);
-    assert!(asked
-        .response
-        .send(Err(RelayControlError::Unavailable))
-        .is_ok());
-    let answer = app.next().await;
-    assert_eq!(answer["error"]["code"], "no_network_path", "{answer}");
+    let offline = RelayControlError::Refused {
+        code: "target_offline".into(),
+        message: String::new(),
+        retry_after_ms: None,
+    };
+    for (refusal, code) in [
+        (RelayControlError::Unavailable, "no_network_path"),
+        (offline, "computer_offline"),
+    ] {
+        let computer = ShownCode::new().await;
+        let peer = computer.key.public();
+        let device = joined(&[peer]);
+        let (relay, mut requests) = relay_control_channel();
+        device.routes.lend_relay(relay);
+        let request = computer.request();
+        drop(computer);
+        let mut app = App::start(device);
+        app.send(request).await;
+        let asked = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        assert_eq!(asked.peer, peer);
+        assert!(asked.response.send(Err(refusal)).is_ok());
+        let answer = app.next().await;
+        assert_eq!(answer["error"]["code"], code, "{answer}");
+    }
 }
 
 #[test]

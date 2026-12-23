@@ -26,9 +26,10 @@ use tokio::{
 };
 
 use crate::{
-    control::{RegistryStore, RelayControlHandle},
+    control::{RegistryStore, RelayControlError, RelayControlHandle},
     dial::{
-        connect_through, request_leaf_relay_grant, DirectConnector, DirectStream, TcpConnector,
+        connect_through, request_leaf_relay_grant, DialError, DirectConnector, DirectStream,
+        TcpConnector,
     },
     proof::{make_pairing_proof, AppProof, PairingProofOutcome, ProofSettlement},
     relay_pipe::open_relay_pipe,
@@ -140,6 +141,10 @@ pub enum QrPairingResult {
     /// came of it. A wrong or used code, a phone that isn't in the computer's
     /// account, and a lost connection look the same on purpose.
     NoAnswer,
+    /// The computer isn't connected to the account right now, and nothing
+    /// answered at any of the addresses. It may be off or asleep, or have no
+    /// internet.
+    ComputerOffline,
     /// No connection could be opened: neither to any of the addresses, nor over
     /// the relay. The relay needs [`QrPairing::relay`], a computer that is
     /// connected to the account and shows a code, and a key of this device that
@@ -363,14 +368,12 @@ impl<S> Dialer<'_, S> {
                 connected => return connected,
             },
         };
-        other.map_err(|other| match (ended, other) {
-            // The app's own key is something to repair, so it isn't hidden
-            // behind what the network did.
-            (failed @ QrPairingResult::Failed(_), _) | (_, failed @ QrPairingResult::Failed(_)) => {
-                failed
+        other.map_err(|other| {
+            if says_more(&other) > says_more(&ended) {
+                other
+            } else {
+                ended
             }
-            (QrPairingResult::NoNetworkPath, other) => other,
-            (reached, _) => reached,
         })
     }
 
@@ -412,7 +415,17 @@ impl<S> Dialer<'_, S> {
         }
         let ticket = request_leaf_relay_grant(control, computer, || ready(true))
             .await
-            .map_err(|error| failed(&error))?;
+            .map_err(|error| {
+                let result = failed(&error);
+                match error {
+                    DialError::Grant(RelayControlError::Refused { code, .. })
+                        if code == "target_offline" =>
+                    {
+                        QrPairingResult::ComputerOffline
+                    }
+                    _ => result,
+                }
+            })?;
         if ticket.grant().side != PipeSide::A {
             return Err(failed(&"the grant is for the other side of the pipe"));
         }
@@ -465,6 +478,18 @@ impl<S> Dialer<'_, S> {
                 Err(QrPairingResult::NoAnswer)
             }
         }
+    }
+}
+
+/// Which of two failed ways to report: the one with the higher number.
+fn says_more(failure: &QrPairingResult) -> u8 {
+    match failure {
+        QrPairingResult::NoNetworkPath => 0,
+        QrPairingResult::ComputerOffline => 1,
+        QrPairingResult::NoAnswer => 2,
+        // The app's own key is something to repair, so it isn't hidden behind
+        // what the network did.
+        _ => 3,
     }
 }
 

@@ -84,7 +84,8 @@ networks that this machine isn't in.
 | `not_ready` | The account's device list hasn't arrived yet, usually for about a second after `join`. The code wasn't used: send `pair` again with the same one. |
 | `not_in_account` | The account's device list has no such computer. Nothing was dialed. |
 | `no_answer` | The computer was reached but didn't answer. The likeliest reason: this device isn't in the device list that the computer has. A wrong or used code looks the same. |
-| `no_network_path` | None of the addresses could be reached. |
+| `computer_offline` | The computer isn't connected to the account right now, and none of its addresses could be reached. |
+| `no_network_path` | The computer couldn't be reached, neither at its addresses nor over the account's relay. |
 | `declined` | Somebody declined on the computer, or typed other words. |
 | `expired` | The code is too old, a newer one replaced it, or nobody typed the words in time. |
 | `not_confirmed` | `pair_confirm` said no. |
