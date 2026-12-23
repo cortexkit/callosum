@@ -1,7 +1,9 @@
 //! Local batch management and the separately authenticated device operations.
 use crate::{
     forwarder::{CallSurfaceKind, DispatchOutcome},
+    kept_yes::{self, AppRoute, Step},
     remote_pair_runtime::{
+        approval_key::CONFIRMED_BY_PAIRING,
         batch::{Batch, Caller},
         RemotePairHub,
     },
@@ -152,9 +154,10 @@ pub async fn handle(
     };
     match op {
         BATCH_OPEN => {
+            let route = ctx.route_handle();
             open(
                 hub,
-                app_route,
+                app_route.map(|ended| AppRoute::new((route.channel, route.epoch), ended)),
                 read!(),
                 LOCAL_APP_ENABLED,
                 |summary| async move {
@@ -225,9 +228,19 @@ pub async fn handle(
     }
 }
 
+/// `window_id` names a computer that isn't connected, so there is nothing to
+/// pair yet. The kept confirmation still counts, so the caller can try again.
+fn not_connected() -> HandlerOutcome {
+    HandlerOutcome::ErrorWithDetail {
+        code: "fed_peer_unreachable".into(),
+        message: "the computer of this pairing isn't connected yet".into(),
+        detail: serde_json::json!({"retryable": true}),
+    }
+}
+
 pub(crate) async fn open<F, Fut>(
     hub: &Arc<RemotePairHub>,
-    app_route: Option<CancellationToken>,
+    app_route: Option<AppRoute>,
     params: BatchOpenParams,
     enabled: bool,
     prompt: F,
@@ -238,9 +251,25 @@ where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<(), OperatorConfirmError>>,
 {
-    let (app_route, typed) = match &params {
-        BatchOpenParams::LocalApp(_) => match stamped(enabled, app_route) {
-            Ok(route) => (Some(route), None),
+    let route_ended = app_route.as_ref().map(|route| route.ended().clone());
+    let mut kept = None;
+    let (route_ended, typed) = match &params {
+        BatchOpenParams::LocalApp(app) => match stamped(enabled, route_ended) {
+            Ok(ended) => {
+                if let Some((window_id, route)) = app.window_id.zip(app_route) {
+                    let request = kept_yes::Request {
+                        window_id,
+                        app: app.device_key.0,
+                        route,
+                        step: Step::AddApp,
+                    };
+                    let Some(covered) = kept_yes::covered(&hub.store, &request).await else {
+                        return trust_confirmation::stale();
+                    };
+                    kept = Some((request, covered.computer));
+                }
+                (Some(ended), None)
+            }
             Err(code) => return error(code),
         },
         BatchOpenParams::PairedDevice(params) => {
@@ -255,7 +284,8 @@ where
             (None, typed)
         }
     };
-    let selection = match hub.select_batch(&params, app_route).await {
+    let only = kept.as_ref().map(|(_, computer)| *computer);
+    let selection = match hub.select_batch(&params, route_ended, only).await {
         Ok(selection) => selection,
         Err(_) if typed.is_some() => return trust_confirmation::stale(),
         Err(code) => return error(code),
@@ -270,7 +300,10 @@ where
         return trust_confirmation::stale();
     }
     tokio::pin!(ended);
-    let review = if summary.chars().count() > MAX_PROMPT_CHARS {
+    let review = if kept.is_some() {
+        // Nobody is asked, so no text has to fit.
+        None
+    } else if summary.chars().count() > MAX_PROMPT_CHARS {
         let too_long = || crate::sharing::error("fed_prompt_too_long", PROMPT_TOO_LONG_MESSAGE);
         let Some((handle, route)) =
             reviewer.filter(|(handle, _)| handle.supports_operator_review())
@@ -288,9 +321,27 @@ where
     } else {
         None
     };
-    let batch = match hub.begin_batch(selection, typed.is_none() || review.is_some()) {
+    let kept = match kept {
+        None => None,
+        Some((request, _)) => {
+            let Some((computer, generation)) = selection.first_target() else {
+                return not_connected();
+            };
+            if !hub.store.kept_yeses.claim(&request, generation) {
+                return trust_confirmation::stale();
+            }
+            Some((request, computer, tokio::time::Instant::now()))
+        }
+    };
+    let asks = typed.is_none() && kept.is_none();
+    let batch = match hub.begin_batch(selection, asks || review.is_some()) {
         Ok(batch) => batch,
-        Err(code) => return error(code),
+        Err(code) => {
+            if let Some((request, ..)) = &kept {
+                hub.store.kept_yeses.give_back(request);
+            }
+            return error(code);
+        }
     };
     if let Some((handle, route, review)) = review {
         let answer = tokio::select! { biased;
@@ -303,7 +354,7 @@ where
     let answer = tokio::select! { biased;
         () = ended => Err(None),
         () = batch.prompt_ended.cancelled() => Err(None),
-        answer = async { if typed.is_some() { Ok(()) } else { prompt(summary.clone()).await } } => answer.map_err(Some),
+        answer = async { if asks { prompt(summary.clone()).await } else { Ok(()) } } => answer.map_err(Some),
     };
     if let (Err(Some(refusal)), Some(binding)) = (&answer, binding) {
         if crate::cpair_runtime::presence_unavailable_is_platform_absence(refusal) {
@@ -315,6 +366,23 @@ where
                 Err(challenge) => challenge,
                 Ok(()) => unreachable!("platform absence requests typed approval"),
             };
+        }
+    }
+    if let Some((request, computer, started)) = kept {
+        if answer.is_ok() {
+            hub.audit_confirmation(
+                BATCH_OPEN,
+                computer,
+                ("allowed", "confirmed"),
+                started,
+                serde_json::json!({
+                    "device_fingerprint": hex::encode(batch.device_fingerprint().0),
+                    "confirmed_with": CONFIRMED_BY_PAIRING,
+                }),
+            )
+            .await;
+        } else {
+            hub.store.kept_yeses.give_back(&request);
         }
     }
     finish_prompt(hub, &batch, answer).await

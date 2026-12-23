@@ -176,6 +176,7 @@ impl FedStore {
             management_signals: crate::management_watch::Signals::default(),
             remote_vault_fence: std::sync::Mutex::new(()),
             first_apps: Default::default(),
+            kept_yeses: Default::default(),
             #[cfg(test)]
             remote_pair_grant_busy: std::sync::Mutex::default(),
             read_summaries: std::sync::OnceLock::new(),

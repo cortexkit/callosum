@@ -415,7 +415,7 @@ impl CpairHub {
         }
     }
 
-    fn own_key(&self) -> Option<PublicKey> {
+    pub(crate) fn own_key(&self) -> Option<PublicKey> {
         self.config.get().map(|config| config.keypair.public())
     }
 
@@ -708,14 +708,39 @@ impl CpairHub {
         receiver
     }
 
+    fn shown_code(live: &LiveWindow) -> Result<String, AnswerSlotError> {
+        match &*live.status.borrow() {
+            WatchState::Code { code, .. } | WatchState::PeerConfirmed { code, .. } => {
+                Ok(code.clone())
+            }
+            _ => Err(AnswerSlotError::NotPending),
+        }
+    }
+
+    /// The window and its code while it waits for an answer. The window still
+    /// waits afterwards.
+    pub(crate) fn waiting_for_answer(
+        &self,
+        id: i64,
+    ) -> Result<(CpairWindow, String), AnswerSlotError> {
+        let live = self.live_window(id).ok_or(AnswerSlotError::NotFound)?;
+        let code = Self::shown_code(&live)?;
+        if live
+            .answer
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_none()
+        {
+            return Err(AnswerSlotError::NotPending);
+        }
+        Ok((live.window.clone(), code))
+    }
+
     /// Take the window's answer slot for `callosum.pairing_computer_confirm`.
     /// Only one caller gets it, and only while the code is shown.
     pub fn take_answer_slot(&self, id: i64) -> Result<AnswerSlot, AnswerSlotError> {
         let live = self.live_window(id).ok_or(AnswerSlotError::NotFound)?;
-        let code = match &*live.status.borrow() {
-            WatchState::Code { code, .. } | WatchState::PeerConfirmed { code, .. } => code.clone(),
-            _ => return Err(AnswerSlotError::NotPending),
-        };
+        let code = Self::shown_code(&live)?;
         let sender = live
             .answer
             .lock()

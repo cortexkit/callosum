@@ -2776,6 +2776,7 @@ source_files!(
         "fleet_carrier/settings_samples_tests.rs",
         "runtime/remote_pair/tests.rs",
         "runtime/remote_pair/approval_key_tests.rs",
+        "runtime/remote_pair/kept_yes_tests.rs",
         "runtime/remote_pair/desktop_approver_revouch_tests.rs",
         "runtime/remote_pair/batch_tests.rs",
         "runtime/away_tests.rs",

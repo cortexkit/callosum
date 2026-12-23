@@ -909,6 +909,7 @@ async fn confirm_outcome(
         Some(hub),
         Some(caller),
         request,
+        None,
         |_| async { Ok(()) },
         std::future::pending(),
     )
@@ -939,6 +940,7 @@ async fn pairing_prompt_lifetime_computer_ends_with_the_answer_slot_or_window() 
                     Some(&hub),
                     Some(&direct()),
                     &confirm_request(id, true),
+                    None,
                     |_| async move {
                         entered.send(()).unwrap();
                         std::future::pending::<()>().await;
@@ -1852,6 +1854,7 @@ async fn confirm_outcome_for(
         Some(hub),
         caller,
         request,
+        None,
         |_| async { Ok(()) },
         std::future::pending(),
     )
@@ -1891,6 +1894,7 @@ async fn pairing_prompt_fits_the_daemon_limit_for_computer_pairing() {
             Some(&direct()),
             &json!({"method": PAIRING_COMPUTER_CONFIRM_OPERATION,
                 "params": {"window_id": id, "match": true, "allow_remote_pairing": true}}),
+            None,
             |summary: String| {
                 let fits = summary.chars().count() <= 200;
                 *shown.lock().unwrap() = Some(summary);
@@ -1978,10 +1982,10 @@ async fn pairing_computer_open_reads_only_the_selected_computer() {
 fn the_question_names_what_a_yes_allows_and_ends_with_the_digits() {
     let fingerprint = "0123456789abcdef";
     assert_eq!(
-        question("Ada's laptop", fingerprint, "482 913", false),
+        question("Ada's laptop", fingerprint, "482 913", false, None),
         "Pair this computer with \"Ada's laptop\" (key 0123 4567)? Only if both computers show the code 482 913."
     );
-    let allowing = |name: &str| question(name, fingerprint, "482 913", true);
+    let allowing = |name: &str| question(name, fingerprint, "482 913", true, None);
     assert_eq!(
         allowing("Ada's laptop"),
         "Pair this computer with \"Ada's laptop\" (key 0123 4567)? It may then add your phones, and Alfonso with sign-ins and keys. Only if both computers show the code 482 913."

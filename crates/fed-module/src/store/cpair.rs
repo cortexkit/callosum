@@ -908,10 +908,10 @@ impl FedStore {
                 )?;
                 super::consent_key::voucher_after(tx, &hex, before)?;
             }
-            // Only the daemon's question names the sign-ins and keys. Where the
-            // system has no question, the person typed an answer without
-            // reading that, so the hold applies.
-            let first_app = if allow_remote_pairing && confirmed_with == "prompt" {
+            // Only the daemon's question names the sign-ins and keys, or
+            // Alfonso. Where the system has no question, the person typed an
+            // answer without reading that, so the pairing allows neither.
+            let confirmed = if confirmed_with == "prompt" {
                 Some(tx.query_row(
                     "SELECT ceremony_counter FROM roster WHERE peer_pubkey_hex = ?1",
                     [&hex],
@@ -942,7 +942,7 @@ impl FedStore {
                 ],
             )?;
             cpair_audit(tx, &row, "granted", Some(confirmed_with), now)?;
-            Ok(Ok(first_app))
+            Ok(Ok(confirmed))
         });
         let granted = match granted {
             Ok(granted) => granted,
@@ -955,8 +955,10 @@ impl FedStore {
         };
         match granted {
             Err(reason) => Ok(CpairGrantOutcome::Refused(reason)),
-            Ok(first_app) => {
-                self.first_apps.paired(peer, first_app);
+            Ok(confirmed) => {
+                self.first_apps
+                    .paired(peer, confirmed.filter(|_| allow_remote_pairing));
+                self.kept_yeses.paired(id, peer, confirmed);
                 self.management_signals.diagnostics_changed();
                 if device.is_some() {
                     self.management_signals.notify_device_configuration();

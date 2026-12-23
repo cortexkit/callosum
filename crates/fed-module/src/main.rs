@@ -940,6 +940,10 @@ async fn run_module(
     // holding an async worker for their duration.
     let store =
         open_boot_store_off_worker(descriptor.clone(), handle.machine_id().cloned()).await?;
+    store.install_safety_levels(Arc::new(fed_module::kept_yes::DaemonSafetyLevels {
+        handle: handle.clone(),
+        connection_file: connection_file.clone(),
+    }));
     *handler_state
         .store
         .lock()
@@ -2422,6 +2426,9 @@ impl ModuleHandler for FedModuleHandler {
                     self.state.cpair.get(),
                     caller.as_ref(),
                     &request.value,
+                    app_route.map(|ended| {
+                        fed_module::kept_yes::AppRoute::new((route.channel, route.epoch), ended)
+                    }),
                     |summary| async move { handle.confirm_enrollment(&summary, &route).await },
                     ctx.cancelled(),
                 )
