@@ -1331,6 +1331,10 @@ async fn remote_pair_op_confirm_uses_typed_decision_only_on_unsupported_platform
             OperatorConfirmError::OperationInvalid,
             Some("fed_operator_confirmation_refused"),
         ),
+        (
+            OperatorConfirmError::PresenceSetupRequired,
+            Some("fed_operator_confirmation_refused"),
+        ),
         (OperatorConfirmError::PresenceUnsupportedPlatform, None),
     ]
     .into_iter()
@@ -1378,10 +1382,16 @@ async fn remote_pair_op_confirm_uses_typed_decision_only_on_unsupported_platform
         .await;
         match code {
             Some(expected) => assert!(
-                matches!(result, HandlerOutcome::Error { ref code, .. } if code == expected),
+                matches!(result, HandlerOutcome::ErrorWithDetail { ref code, ref detail, .. } if code == expected && detail.get("retry_after_ms").is_none()),
                 "{result:?}"
             ),
             None => assert!(matches!(result, HandlerOutcome::Response(_))),
+        }
+        if error == OperatorConfirmError::PresenceSetupRequired {
+            crate::trust_confirmation::test_support::assert_setup_required(
+                &result,
+                "This pairing attempt ended.",
+            );
         }
         assert!(
             matches!(link.next().await, FedHeader::RemotePairConfirm { decision, .. } if decision == if code.is_none() { Decision::Confirm } else { Decision::Decline })

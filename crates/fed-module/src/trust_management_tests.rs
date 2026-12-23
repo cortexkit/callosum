@@ -143,6 +143,12 @@ async fn trust_management_grants_require_approval_and_leave_state_unchanged_on_f
             assert_eq!(code(result), "fed_operator_confirmation_refused");
             assert_eq!(snapshot(&f), before);
         }
+        let result = call(&f, &request, |_| {
+            ready(Err(OperatorConfirmError::PresenceSetupRequired))
+        })
+        .await;
+        confirmation::test_support::assert_setup_required(&result, "No change was made.");
+        assert_eq!(snapshot(&f), before);
         let result = call(&f, &request, |summary| {
             assert_eq!(summary, text);
             ready(Ok(()))

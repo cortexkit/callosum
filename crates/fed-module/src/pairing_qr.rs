@@ -111,26 +111,12 @@ fn response(value: Value) -> HandlerOutcome {
     HandlerOutcome::Response(serde_json::to_vec(&value).expect("JSON response"))
 }
 
+/// The window stays pending until its own deadline whatever the prompt said.
 fn operator_refusal(refusal: OperatorConfirmError) -> HandlerOutcome {
-    match refusal {
-        OperatorConfirmError::Backoff { retry_after_ms } => {
-            let code = "fed_operator_confirmation_backoff";
-            let message = "operator confirmation is backed off; QR window remains pending";
-            match retry_after_ms {
-                Some(ms) => HandlerOutcome::ErrorWithDetail {
-                    code: code.into(),
-                    message: message.into(),
-                    detail: json!({"retry_after_ms": ms}),
-                },
-                None => error(code, message),
-            }
-        }
-        OperatorConfirmError::PresenceAppOnly => crate::sharing::app_only(),
-        _ => error(
-            "fed_operator_confirmation_refused",
-            "operator confirmation declined or unavailable; QR window remains pending",
-        ),
-    }
+    confirmation::refused(
+        &refusal,
+        "The code stays valid for two minutes after the scan, so you don't have to scan it again.",
+    )
 }
 
 pub fn authorize(caller: Option<&Principal>) -> Result<(), HandlerOutcome> {
@@ -1774,17 +1760,20 @@ mod tests {
         for refusal in [
             OperatorConfirmError::Declined,
             OperatorConfirmError::PresenceUnavailable,
+            OperatorConfirmError::PresenceSetupRequired,
         ] {
-            assert_eq!(
-                code(
-                    service
-                        .confirm_with(Some(&Principal::Direct), &request, |_| async {
-                            Err(refusal)
-                        })
-                        .await
-                ),
-                "fed_operator_confirmation_refused"
-            );
+            let outcome = service
+                .confirm_with(Some(&Principal::Direct), &request, |_| async {
+                    Err(refusal)
+                })
+                .await;
+            if refusal == OperatorConfirmError::PresenceSetupRequired {
+                confirmation::test_support::assert_setup_required(
+                    &outcome,
+                    "The code stays valid for two minutes after the scan, so you don't have to scan it again.",
+                );
+            }
+            assert_eq!(code(outcome), "fed_operator_confirmation_refused");
             assert_eq!(f.row(id).state, "pending");
             assert!(f.store.roster_entry(f.phone).unwrap().is_none());
         }
@@ -1973,10 +1962,11 @@ mod tests {
             match (retry_after_ms, outcome) {
                 (Some(ms), HandlerOutcome::ErrorWithDetail { code, detail, .. }) => {
                     assert_eq!(code, "fed_operator_confirmation_backoff");
-                    assert_eq!(detail, json!({"retry_after_ms":ms}));
+                    assert_eq!(detail, json!({"reason":"declined","retry_after_ms":ms}));
                 }
-                (None, HandlerOutcome::Error { code, .. }) => {
+                (None, HandlerOutcome::ErrorWithDetail { code, detail, .. }) => {
                     assert_eq!(code, "fed_operator_confirmation_backoff");
+                    assert_eq!(detail, json!({"reason":"declined"}));
                 }
                 (_, other) => {
                     panic!("expected distinct backoff with optional detail, got {other:?}")

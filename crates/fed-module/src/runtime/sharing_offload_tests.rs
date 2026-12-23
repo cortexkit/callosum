@@ -210,8 +210,9 @@ async fn sharing_target_lookup_keeps_registry_waits_off_the_async_worker() {
             |_| async { Err(subc_client_rs::OperatorConfirmError::OperationInvalid) },
         )
         .await;
-        assert!(
-            matches!(outcome, subc_client_rs::HandlerOutcome::Error { code, .. } if code == "fed_operator_confirmation_refused")
+        assert_eq!(
+            crate::trust_confirmation::test_support::refusal_code(&outcome),
+            "fed_operator_confirmation_refused"
         );
     });
     assert!(

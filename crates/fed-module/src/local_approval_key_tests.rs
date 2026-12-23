@@ -52,8 +52,9 @@ async fn call(
 }
 
 fn assert_error(result: HandlerOutcome, expected: &str) {
-    assert!(
-        matches!(result, HandlerOutcome::Error{ref code,..} if code == expected),
+    assert_eq!(
+        crate::trust_confirmation::test_support::refusal_code(&result),
+        expected,
         "{result:?}"
     );
 }
@@ -474,15 +475,38 @@ async fn local_approval_key_confirmation_vectors_match_production() {
         || 1200,
     )
     .await;
-    let subc_client_rs::HandlerOutcome::Error { code, message } = declined else {
+    let subc_client_rs::HandlerOutcome::ErrorWithDetail {
+        code,
+        message,
+        detail,
+    } = declined
+    else {
         panic!("declined unexpected")
     };
     assert_eq!(code, "fed_operator_confirmation_refused");
-    assert_eq!(
-        message,
-        "operator confirmation declined or unavailable; no change made"
+    assert_eq!(message, "You declined. No change was made.");
+    assert_eq!(detail, json!({"reason": "declined"}));
+    cases.push(json!({"name":"declined","caller":"trusted desktop route","request":replace,"prompt":"Replace the approval key Alfonso Desktop uses to approve requests from this computer?","reply":{"code":code,"message":message,"detail":detail}}));
+    // Not a published sample: the sentence for a missing setup will change.
+    let not_set_up = serve(
+        std::sync::Arc::clone(&fixture.store),
+        None,
+        Some(tokio_util::sync::CancellationToken::new()),
+        (11, 5),
+        tokio_util::sync::CancellationToken::new(),
+        &replace,
+        |_| {
+            std::future::ready(Err(
+                subc_client_rs::OperatorConfirmError::PresenceSetupRequired,
+            ))
+        },
+        || 1200,
+    )
+    .await;
+    crate::trust_confirmation::test_support::assert_setup_required(
+        &not_set_up,
+        "No change was made.",
     );
-    cases.push(json!({"name":"declined","caller":"trusted desktop route","request":replace,"prompt":"Replace the approval key Alfonso Desktop uses to approve requests from this computer?","reply":{"code":code,"message":message}}));
     let row = fixture.store.local_approval_key().unwrap().unwrap();
     assert_eq!(row.registered_ms, 1000);
     let app = tokio_util::sync::CancellationToken::new();
@@ -541,9 +565,12 @@ async fn local_approval_key_confirmation_vectors_match_production() {
     assert_eq!(code, "fed_operator_confirmation_backoff");
     assert_eq!(
         message,
-        "operator confirmation is backed off; no change made"
+        "You declined a moment ago, so this computer didn't ask again. Try again in 30 seconds. No change was made."
     );
-    assert_eq!(detail, json!({"retry_after_ms": 30000}));
+    assert_eq!(
+        detail,
+        json!({"reason": "declined", "retry_after_ms": 30000})
+    );
     cases.push(json!({"name":"backoff","caller":"trusted desktop route","request":replace,"prompt":"Replace the approval key Alfonso Desktop uses to approve requests from this computer?","reply":{"code":code,"message":message,"detail":detail}}));
     assert_eq!(
         fixture
@@ -556,11 +583,11 @@ async fn local_approval_key_confirmation_vectors_match_production() {
     );
     let generated = format!(
         "{}\n",
-        serde_json::to_string_pretty(&json!({"version": 1.1, "cases": cases})).unwrap()
+        serde_json::to_string_pretty(&json!({"version": 1.3, "cases": cases})).unwrap()
     );
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../test-vectors/local-approval-key-v1.1/cases.json");
-    if let Some(output) = std::env::var_os("WRITE_LOCAL_APPROVAL_KEY_V11_VECTORS") {
+        .join("../../test-vectors/local-approval-key-v1.3/cases.json");
+    if let Some(output) = std::env::var_os("WRITE_LOCAL_APPROVAL_KEY_V13_VECTORS") {
         std::fs::write(output, generated).unwrap();
     } else {
         assert_eq!(std::fs::read(path).unwrap(), generated.as_bytes());

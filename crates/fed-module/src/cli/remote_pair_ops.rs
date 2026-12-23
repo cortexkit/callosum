@@ -286,7 +286,7 @@ fn run_command(
 }
 
 fn ops_error(body: ErrorBody) -> CliError {
-    CliError::new(EXIT_FAILURE, format!("{} ({})", body.message, body.code))
+    CliError::new(EXIT_FAILURE, refusal_text(&body.code, &body.message))
 }
 
 fn output_error(error: io::Error) -> CliError {
@@ -748,7 +748,11 @@ impl Selection {
             },
             _ => fallback.into(),
         };
-        format!("({code}) {text}")
+        if crate::trust_confirmation::speaks_to_person(code) {
+            text
+        } else {
+            format!("({code}) {text}")
+        }
     }
 }
 

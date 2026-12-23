@@ -3722,7 +3722,17 @@ mod join_flow {
                 accept(&h, json!({}), Err(OperatorConfirmError::Declined)).await;
             assert!(asked);
             assert!(
-                matches!(declined, subc_client_rs::HandlerOutcome::Error { ref code, .. } if code == "fed_operator_confirmation_refused")
+                matches!(declined, subc_client_rs::HandlerOutcome::ErrorWithDetail { ref code, ref detail, .. } if code == "fed_operator_confirmation_refused" && detail["reason"] == "declined")
+            );
+            let (not_set_up, _) = accept(
+                &h,
+                json!({}),
+                Err(OperatorConfirmError::PresenceSetupRequired),
+            )
+            .await;
+            crate::trust_confirmation::test_support::assert_setup_required(
+                &not_set_up,
+                "No change was made.",
             );
             // Declining changed nothing: the key is still checked, and the join still waits.
             refused_for_key(call(&h, STATUS, json!({})).await);

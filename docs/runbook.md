@@ -132,7 +132,16 @@ QR pairing and attestation, `roster set-class`, `peer set-profile`, and
 longer accept `--store`: remove it from old scripts and use the daemon that
 owns the store you mean to edit. Where an edit needs approval, verify it's you
 when the daemon asks: Touch ID or password on macOS, Windows Hello on Windows,
-and polkit or a typed confirmation in the terminal on Linux.
+and polkit on Linux.
+
+On Linux, run `ck setup operator-prompt` once so that the daemon can ask. The
+rule it installs accepts an answer only at the computer's own screen and
+keyboard. **Over SSH the question never appears, even after that command**, so on
+a Linux computer without a screen an edit that needs approval isn't possible
+yet. The daemon accepts a typed confirmation only where it reports that the
+operating system has no prompt at all (`unsupported_platform`), which it doesn't
+on Linux. A refused edit names the reason in `detail.reason`
+(`docs/push-wire.md`, "Why a confirmation is missing").
 
 Sharing (`share-v1`) currently refuses peers with `OrgGrant` roster provenance
 or a required organization transport gate. The share hello is refused with
@@ -182,7 +191,9 @@ The command needs a terminal. It prints a QR code that expires after five
 minutes. Scan it on the device, or copy the `ckpair:` text and use **Paste** on
 the device (including on a simulator without a camera). When the device
 connects, type the four words it shows and approve the pairing with the daemon.
-A blank answer declines. Without a group, a phone or app can use the operations
+A blank answer declines. If the daemon can't ask or the question is declined, the
+command prints why and asks for the words again. The window stays pending until
+two minutes after the scan, so no second scan is needed. Without a group, a phone or app can use the operations
 that modules declare for it, and a simulator can use none. `--group` names an
 existing permission group, which adds to them.
 QR pairing needs an enrolled account and a LAN IPv4 listener that the device

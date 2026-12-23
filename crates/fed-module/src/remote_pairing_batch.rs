@@ -294,30 +294,22 @@ where
     };
     if let Some((handle, route, review)) = review {
         let answer = tokio::select! { biased;
-            () = &mut ended => ReviewAnswer::Declined,
-            () = batch.prompt_ended.cancelled() => ReviewAnswer::Declined,
-            answer = confirm_review(handle, &route, review) => answer,
+            () = &mut ended => Err(None),
+            () = batch.prompt_ended.cancelled() => Err(None),
+            answer = confirm_review(handle, &route, review) => answer.map_err(Some),
         };
-        hub.answer_batch(&batch, answer == ReviewAnswer::Approved)
-            .await;
-        return if answer == ReviewAnswer::AppOnly {
-            crate::sharing::app_only()
-        } else {
-            reply(Ok(batch.reply()))
-        };
+        return finish_prompt(hub, &batch, answer).await;
     }
     let answer = tokio::select! { biased;
-        () = ended => Err(OperatorConfirmError::OperationInvalid),
-        () = batch.prompt_ended.cancelled() => Err(OperatorConfirmError::OperationInvalid),
-        answer = async { if typed.is_some() { Ok(()) } else { prompt(summary.clone()).await } } => answer,
+        () = ended => Err(None),
+        () = batch.prompt_ended.cancelled() => Err(None),
+        answer = async { if typed.is_some() { Ok(()) } else { prompt(summary.clone()).await } } => answer.map_err(Some),
     };
-    if let (Err(refusal), Some(binding)) = (&answer, binding) {
+    if let (Err(Some(refusal)), Some(binding)) = (&answer, binding) {
         if crate::cpair_runtime::presence_unavailable_is_platform_absence(refusal) {
             hub.answer_batch(&batch, false).await;
-            return match trust_confirmation::authorize(answer, &summary, binding, None) {
-                Err(HandlerOutcome::Error { code, .. })
-                    if code == "fed_operator_confirmation_backoff" =>
-                {
+            return match trust_confirmation::authorize(Err(*refusal), &summary, binding, None) {
+                Err(HandlerOutcome::Error { code, .. }) if code == trust_confirmation::BACKOFF => {
                     error("fed_pairing_busy")
                 }
                 Err(challenge) => challenge,
@@ -325,49 +317,55 @@ where
             };
         }
     }
-    if matches!(answer, Err(OperatorConfirmError::PresenceAppOnly)) {
-        // Locked safety level: the daemon showed no prompt because only the
-        // Alfonso app may approve. End the batch as declined and report where
-        // to approve, instead of a generic pairing decline.
-        hub.answer_batch(&batch, false).await;
-        return crate::sharing::app_only();
-    }
-    hub.answer_batch(&batch, answer.is_ok()).await;
-    reply(Ok(batch.reply()))
+    finish_prompt(hub, &batch, answer).await
 }
 
-#[derive(PartialEq, Eq)]
-enum ReviewAnswer {
-    Approved,
-    Declined,
-    /// The Locked safety level allows this change only from the Alfonso app.
-    AppOnly,
+/// Start or end the batch as the prompt or review was answered, and reply.
+/// `Err(None)` means that the batch or the calling route ended first.
+///
+/// Whatever the reason, an unconfirmed batch ends as declined. The caller
+/// gets the batch reply only if the person declined or no longer waits for
+/// an answer: "declined" is wrong for a person who wasn't asked, so every
+/// other failure is a refusal that says what happened.
+async fn finish_prompt(
+    hub: &Arc<RemotePairHub>,
+    batch: &Batch,
+    answer: Result<(), Option<OperatorConfirmError>>,
+) -> HandlerOutcome {
+    hub.answer_batch(batch, answer.is_ok()).await;
+    match answer {
+        Ok(()) | Err(None | Some(OperatorConfirmError::Declined)) => reply(Ok(batch.reply())),
+        Err(Some(refusal)) => trust_confirmation::refused(&refusal, "No pairing was started."),
+    }
 }
 
 async fn confirm_review(
     handle: &ModuleHandle,
     route: &RouteHandle,
     review: OperatorReview,
-) -> ReviewAnswer {
+) -> Result<(), OperatorConfirmError> {
     // No operation name: the daemon then applies the rules it has for pairing.
     // It always asks the person, and at the Locked safety level it refuses a
     // request that didn't come from the Alfonso app.
     match handle.confirm_operator_review(review, route, None).await {
-        Ok(_) => ReviewAnswer::Approved,
+        Ok(_) => Ok(()),
         Err(OperatorReviewError::Refused { code, .. }) => {
             tracing::debug!(code, "batch operator review refused");
-            // The daemon's code for this rule on a review. For a plain prompt
-            // it sends the reason `app_only` instead.
-            if code == "dangerous_from_terminal" {
-                ReviewAnswer::AppOnly
-            } else {
-                ReviewAnswer::Declined
-            }
+            // The SDK keeps only the daemon's code for a refused review, not
+            // its reason, so a missing setup or a timeout reads as unavailable.
+            Err(match code.as_str() {
+                // The Locked safety level allows this change only from the
+                // Alfonso app. A plain prompt has the reason `app_only` instead.
+                "dangerous_from_terminal" => OperatorConfirmError::PresenceAppOnly,
+                "operator_declined" => OperatorConfirmError::Declined,
+                _ => OperatorConfirmError::PresenceUnavailable,
+            })
         }
-        Err(_) => {
-            tracing::debug!("batch operator review did not return a confirmation");
-            ReviewAnswer::Declined
+        Err(OperatorReviewError::NotConfirmed(refusal)) => {
+            tracing::debug!(%refusal, "batch operator review did not return a confirmation");
+            Err(refusal)
         }
+        Err(_) => Err(OperatorConfirmError::PresenceUnavailable),
     }
 }
 

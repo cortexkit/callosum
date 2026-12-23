@@ -255,6 +255,7 @@ async fn expired_answer_preflight_renews_then_checks_the_code() {
 async fn approval_counts_only_platform_absence_as_the_operator_act() {
     for (error, sent) in [
         (OperatorConfirmError::PresenceUnavailable, false),
+        (OperatorConfirmError::PresenceSetupRequired, false),
         (OperatorConfirmError::PresenceUnsupportedPlatform, true),
     ] {
         let backend = Fixture::default();
@@ -274,6 +275,12 @@ async fn approval_counts_only_platform_absence_as_the_operator_act() {
         .await;
         assert_eq!(matches!(reply, HandlerOutcome::Response(_)), sent);
         assert_eq!(backend.writes.lock().unwrap().len(), usize::from(sent));
+        if error == OperatorConfirmError::PresenceSetupRequired {
+            crate::trust_confirmation::test_support::assert_setup_required(
+                &reply,
+                "Nothing was sent.",
+            );
+        }
     }
 }
 
@@ -626,7 +633,7 @@ async fn vectors() -> Value {
         answer["params"]["revision"] = revision;
         cases.push(vector_case(id, &direct, answer, false, vec![pair.clone()]).await);
     }
-    json!({"version":"device-approval-ops-v1.5","clock_ms":NOW,"cases":cases})
+    json!({"version":"device-approval-ops-v1.6","clock_ms":NOW,"cases":cases})
 }
 
 async fn vector_case(
@@ -659,7 +666,7 @@ async fn vector_case(
                 assert!(!summary.contains('\u{200b}'));
                 async move {
                     if refusal {
-                        Err(OperatorConfirmError::PresenceUnavailable)
+                        Err(OperatorConfirmError::Declined)
                     } else {
                         Ok(())
                     }
@@ -686,7 +693,7 @@ async fn vectors_match_production() {
     expected.push('\n');
     if std::env::var_os("UPDATE_DEVICE_APPROVAL_VECTORS").is_some() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/device-approval-ops-v1.5");
+            .join("../../test-vectors/device-approval-ops-v1.6");
         std::fs::write(root.join("cases.json"), &expected).unwrap();
         let mut sums = String::new();
         for name in ["README.md", "cases.json"] {
@@ -698,7 +705,7 @@ async fn vectors_match_production() {
     }
     assert_eq!(
         expected,
-        include_str!("../../../test-vectors/device-approval-ops-v1.5/cases.json")
+        include_str!("../../../test-vectors/device-approval-ops-v1.6/cases.json")
     );
     let cases = vectors().await;
     let cases = cases["cases"].as_array().unwrap();
@@ -788,6 +795,7 @@ fn vector_checksums() {
         "device-approval-ops-v1",
         "device-approval-ops-v1.4",
         "device-approval-ops-v1.5",
+        "device-approval-ops-v1.6",
     ] {
         assert_vector_checksums(&root.join(version));
     }

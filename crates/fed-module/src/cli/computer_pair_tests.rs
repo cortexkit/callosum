@@ -70,6 +70,85 @@ impl PairOps for FakeOps {
     }
 }
 
+/// Refuses `method` as a computer that isn't set up to ask the person does,
+/// and answers everything else like [`FakeOps`].
+struct NotSetUp {
+    ops: FakeOps,
+    method: &'static str,
+}
+
+const NOT_SET_UP: &str = "This computer can't ask whether it's you. No change was made.";
+
+impl PairOps for NotSetUp {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, (String, String)> {
+        if method == self.method {
+            return Err((
+                "fed_operator_confirmation_refused".into(),
+                NOT_SET_UP.into(),
+            ));
+        }
+        self.ops.call(method, params).await
+    }
+
+    async fn watch(
+        &self,
+        window_id: i64,
+    ) -> Result<tokio::sync::mpsc::Receiver<Value>, (String, String)> {
+        self.ops.watch(window_id).await
+    }
+}
+
+/// A person reads the daemon's sentence, not its code.
+#[tokio::test]
+async fn a_failed_confirmation_is_shown_without_a_code() {
+    let device = serde_json::json!([{
+        "name": "build", "fingerprint": "11".repeat(16), "device_class": "computer",
+        "trust": "verified", "platform": "linux", "state": "available",
+        "shares": [{"module": "claustrum", "share": "vault", "enabled": false}],
+    }]);
+    let ops = |method, events| NotSetUp {
+        ops: FakeOps::new(events).with_devices(device.clone()),
+        method,
+    };
+    let shared = set_share(
+        &ops("callosum.sharing_set", vec![]),
+        "build",
+        "claustrum/vault",
+        true,
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(shared.message, NOT_SET_UP);
+    let hub = hub_command(&ops("callosum.hub_set", vec![]), "clear", None)
+        .await
+        .unwrap_err();
+    assert_eq!(hub.message, NOT_SET_UP);
+
+    let (typed, mut answers) = tokio::sync::mpsc::channel(1);
+    typed.send("y\n".into()).await.unwrap();
+    let mut output = Vec::new();
+    let paired = pair_computer(
+        &ops(
+            "callosum.pairing_computer_confirm",
+            vec![
+                serde_json::json!({"state": "code", "code": "082 917"}),
+                serde_json::json!({"state": "failed", "reason": "confirm_failed"}),
+            ],
+        ),
+        "build",
+        &mut answers,
+        &mut output,
+    )
+    .await
+    .unwrap();
+    assert!(!paired);
+    let output = String::from_utf8(output).unwrap();
+    assert!(output.contains(NOT_SET_UP), "{output}");
+    assert!(output.contains("Pairing failed. If the other"), "{output}");
+    assert!(!output.contains("(confirm_failed)"), "{output}");
+}
+
 #[tokio::test]
 async fn hub_cli_uses_direct_inventory_and_resolves_fingerprints_before_names() {
     let ops = FakeOps::new(vec![]).with_devices(serde_json::json!([

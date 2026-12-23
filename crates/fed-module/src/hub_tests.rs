@@ -97,6 +97,24 @@ async fn hub_set_reports_app_only_without_prompting() {
     assert_eq!(code(outcome), "fed_operator_confirmation_refused");
 }
 
+#[tokio::test]
+async fn hub_set_says_when_this_computer_is_not_set_up_to_ask() {
+    let f = crate::sharing::tests::setup(peer());
+    let before = f.shared.store.hub_read().unwrap();
+    let outcome = set_with(
+        Some(f.runtime.clone()),
+        Some(&Principal::Direct),
+        &json!({"params": {"clear": true}}),
+        |_| async { Err(OperatorConfirmError::PresenceSetupRequired) },
+    )
+    .await;
+    crate::trust_confirmation::test_support::assert_setup_required(
+        &outcome,
+        "The hub is unchanged.",
+    );
+    assert_eq!(f.shared.store.hub_read().unwrap(), before);
+}
+
 fn joined(f: &InventoryFixture, peer: PublicKey) -> bool {
     rusqlite::Connection::open(f.store_root.as_ref().unwrap().join("store.db"))
         .unwrap()
@@ -2067,10 +2085,12 @@ async fn hub_set_vectors_production_matches_published_samples() {
     }
 
     for (name, error) in [
+        ("confirmation_declined", OperatorConfirmError::Declined),
         (
-            "confirmation_refused",
-            OperatorConfirmError::OperationInvalid,
+            "confirmation_timed_out",
+            OperatorConfirmError::PresenceTimedOut,
         ),
+        ("confirmation_busy", OperatorConfirmError::PresenceBusy),
         (
             "confirmation_backoff_with_retry_after",
             OperatorConfirmError::Backoff {
@@ -2114,7 +2134,7 @@ async fn hub_set_vectors_production_matches_published_samples() {
     assert_eq!(f.shared.store.hub_read().unwrap(), before);
 
     let vectors =
-        json!({"version": "hub-set-v1", "operation": crate::HUB_SET_OPERATION, "cases": cases});
+        json!({"version": "hub-set-v2", "operation": crate::HUB_SET_OPERATION, "cases": cases});
     let bytes = format!("{}\n", serde_json::to_string_pretty(&vectors).unwrap());
     if let Some(output) = std::env::var_os("HUB_SET_VECTOR_OUTPUT") {
         let output = std::path::PathBuf::from(output);
@@ -2122,7 +2142,7 @@ async fn hub_set_vectors_production_matches_published_samples() {
         std::fs::write(output.join("cases.json"), &bytes).unwrap();
     } else {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test-vectors/hub-set-v1/cases.json");
+            .join("../../test-vectors/hub-set-v2/cases.json");
         assert_eq!(std::fs::read(path).unwrap(), bytes.as_bytes());
     }
 }

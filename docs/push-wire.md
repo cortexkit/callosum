@@ -1425,7 +1425,8 @@ another sign-in over the join.
   person to verify that it's them. Where the computer has no prompt for that, it
   refuses with `fed_operator_typed_confirmation_required`, and the call is
   repeated with the `confirm` token from `detail` after a typed yes. A declined
-  confirmation is `fed_operator_confirmation_refused` (exit status 3) and changes
+  or failed confirmation is `fed_operator_confirmation_refused` (exit status 3)
+  with the [reason](#why-a-confirmation-is-missing) in `detail`, and changes
   nothing. Callosum then forgets only the key it kept for that account, runs one
   status round of the saved join and answers as `join_status` does. With no join
   saved it replies `{"state":"none"}`, and the person runs `ck account login`. It
@@ -1524,7 +1525,7 @@ where one is required, a mistyped code, and a code given on a join cancel that
 does not match are all `fed_bad_request`; nothing is sent. A code that doesn't
 match carries `detail.reason: "code_mismatch"`; a missing or malformed code
 carries no reason. Apps decide on `detail.reason`, never on the message
-(`device-approval-ops-v1.5`). Approval then calls
+(`device-approval-ops-v1.6`). Approval then calls
 the daemon's `operator.confirm` with kind `enrollment` on the original route, with the summary `Let "<name>" (<platform>) join your
 account?` for a join and `Remove "<name>" (<platform>) from your account?` for a
 removal; name and platform pass through `display_safe`. On a platform where the
@@ -1543,8 +1544,9 @@ Missing configuration is `fed_not_ready`. Network, invalid cloud data and local
 credential failures are `fed_target_unavailable`, never a successful empty list.
 Cloud refusals use `fed_device_approval_refused` with detail `cloud_code`,
 `http_status`, and `retry_after_s`. Operator failures use
-`fed_operator_confirmation_refused` or `fed_operator_confirmation_backoff`
-(with `retry_after_ms` detail). At the Locked safety level the daemon refuses
+`fed_operator_confirmation_refused` or `fed_operator_confirmation_backoff`,
+with `detail` as in [Why a confirmation is
+missing](#why-a-confirmation-is-missing). At the Locked safety level the daemon refuses
 without prompting (`operator_presence_unavailable` with reason `app_only`);
 that refusal is `fed_operator_app_only`:
 `This computer's safety level allows this change only from the Alfonso app.` Invalid kinds, unknown/non-pending ids, malformed
@@ -1562,7 +1564,8 @@ prompts `Retype the 12-digit code to remove "<name>": `. Initiating another
 device's removal uses a fresh human sign-in token file (see
 `callosum.device_remove` above). Published samples are in `test-vectors/device-approval-ops-v1/`;
 `device-approval-ops-v1.4` adds the card `revision`, and `device-approval-ops-v1.5`
-adds the refusal reasons.
+adds the refusal reasons of `fed_bad_request`. `device-approval-ops-v1.6` adds
+those of a missing confirmation.
 
 The regular `devices_read` and `devices_watch` remain local-only snapshots with
 no network I/O. They carry no `self.pending_approvals` member: approval notices
@@ -1793,8 +1796,8 @@ that it has no operator prompt (`operator_presence_unavailable` with reason
 act, as for computer pairing; any other unavailability refuses. Refusal changes
 nothing and returns
 `fed_operator_confirmation_refused`; backoff returns
-`fed_operator_confirmation_backoff`, with `retry_after_ms` detail when supplied
-by the daemon. At the Locked safety level the daemon refuses without
+`fed_operator_confirmation_backoff`. Both carry `detail.reason` as in [Why a
+confirmation is missing](#why-a-confirmation-is-missing). At the Locked safety level the daemon refuses without
 prompting (`operator_presence_unavailable` with reason `app_only`); that
 refusal is `fed_operator_app_only`:
 `This computer's safety level allows this change only from the Alfonso app.`
@@ -2250,7 +2253,8 @@ more operations (used by <devices>)?`. Removing operations, changing groups
 without adding access, and configuring a group for an unpaired device do not
 ask. Approval uses `operator.confirm` with kind `enrollment`. Callosum rechecks
 the change at commit; a refusal or a change to the approved snapshot leaves
-the store unchanged. At the Locked safety level the daemon refuses without
+the store unchanged. A missing confirmation is refused as in [Why a confirmation
+is missing](#why-a-confirmation-is-missing). At the Locked safety level the daemon refuses without
 prompting (`operator_presence_unavailable` with reason `app_only`); that
 refusal is `fed_operator_app_only`:
 `This computer's safety level allows this change only from the Alfonso app.`
@@ -2267,6 +2271,35 @@ requested change and the store revision. An expired token or changed snapshot
 returns `fed_operator_confirmation_stale`; discard the token and start over.
 The second request still checks operator presence. A timeout, decline, or other
 prompt error is not permission to use typed confirmation.
+
+### Why a confirmation is missing
+
+Every local operation that asks the person to verify it's them refuses the same
+way when the confirmation is missing. The code is
+`fed_operator_confirmation_refused`, or `fed_operator_confirmation_backoff` while
+the daemon holds new questions back after a recent decline. `detail.reason` says
+why. It is a closed list:
+
+| `detail.reason` | Meaning |
+|---|---|
+| `declined` | The person declined, now or (with the backoff code) a moment ago. |
+| `setup_required` | The daemon can't ask yet: `ck setup operator-prompt` hasn't been run for this user on Linux. Once it has, only a person at the computer's own screen can answer, never one over SSH. |
+| `timed_out` | The question was shown, but nobody answered it in time. |
+| `busy` | Another question is open or waiting on this computer. |
+| `unavailable` | The question couldn't be asked. The cause isn't known, or it is none of the others. |
+| `connection_lost` | The daemon gave no usable answer. |
+
+With the backoff code, `detail.retry_after_ms` is the remaining wait if the
+daemon supplied it; otherwise the member is absent. `message` is a sentence for
+the person that ends with what stays true, such as "No change was made." Apps go
+by `code` and `detail.reason`, never by `message`, and ignore members of `detail`
+that they don't know. A call that was cancelled, or whose route closed, can have
+the refused code without `detail`.
+
+None of these reasons permits a typed confirmation. Only the daemon's
+`unsupported_platform` does (above), and it is never reported as a refusal of
+these operations. At the Locked safety level the code is `fed_operator_app_only`,
+without `detail`.
 
 ## Local QR pairing: `callosum.pairing_qr_open`, `pairing_qr_watch`, `pairing_qr_confirm`, `pairing_qr_cancel`
 
@@ -2409,8 +2442,9 @@ timeout of at least 300 seconds for this operation (the SDK's operator-confirm
 deadline is 290 seconds).
 
 Decline, unavailable presence, unsupported confirmation and other confirmation
-errors return `fed_operator_confirmation_refused` without consuming the window
-or granting trust. At the Locked safety level the daemon refuses without
+errors return `fed_operator_confirmation_refused` with the
+[reason](#why-a-confirmation-is-missing) without consuming the window
+or granting trust, so the same window can be confirmed again. At the Locked safety level the daemon refuses without
 prompting (`operator_presence_unavailable` with reason `app_only`); that
 refusal is `fed_operator_app_only`:
 `This computer's safety level allows this change only from the Alfonso app.` Its existing expiry still applies. Cancellation before approval
@@ -2448,12 +2482,11 @@ When the SDK supplies a remaining duration, the error detail contains that exact
 unsigned `retry_after_ms` value, including zero:
 
 ```json
-{"code":"fed_operator_confirmation_backoff","message":"operator confirmation is backed off; QR window remains pending","detail":{"retry_after_ms":29000}}
+{"code":"fed_operator_confirmation_backoff","message":"You declined a moment ago, so this computer didn't ask again. Try again in 29 seconds. The code stays valid for two minutes after the scan, so you don't have to scan it again.","detail":{"reason":"declined","retry_after_ms":29000}}
 ```
 
 Older daemons may supply the backoff reason without a duration. In that case
-`retry_after_ms` is absent, not null or an invented default; the refusal has no
-detail. All other operator declines and unavailable confirmation still use
+`retry_after_ms` is absent, not null or an invented default. All other operator declines and unavailable confirmation still use
 `fed_operator_confirmation_refused`. `ck` can distinguish a policy backoff
 from another refusal and use the supplied remaining duration before retrying.
 
@@ -2570,7 +2603,7 @@ without `SUBC_MODULE_ID` or a launch nonce: the test process is a direct client.
 These operations require the daemon-stamped `Principal::Direct`; module,
 unverified and absent principals receive `fed_not_authorized`. They are never
 federated (`fed_not_exposed`), even when explicitly exposed. Request and reply
-bytes are pinned in `test-vectors/computer-pairing-ops-v8/`.
+bytes are pinned in `test-vectors/computer-pairing-ops-v9/`.
 
 `callosum.pairing_candidates_read` (query) takes `{}` and replies
 `{"registry":"synced"|"waiting","devices":[{"fingerprint","name","platform","state"}],"automatic_shares":[{"module","share","label","description"?}]}`.
@@ -2687,7 +2720,8 @@ answer that this platform has no prompt (`operator_presence_unavailable` with
 operator act, `confirmed_with: "typed"`. Every other outcome, including a
 decline, a backoff, an unavailable prompt, a timeout or a cancelled request,
 fails the attempt (`failed {reason: "confirm_failed"}`) and replies
-`fed_operator_confirmation_refused`. At the Locked safety level the daemon
+`fed_operator_confirmation_refused`, with the
+[reason](#why-a-confirmation-is-missing) unless the request was cancelled. At the Locked safety level the daemon
 refuses without prompting (`operator_presence_unavailable` with reason
 `app_only`); the attempt fails the same way but the reply is
 `fed_operator_app_only`:
@@ -2745,7 +2779,10 @@ new device's side of the ceremony.
   whole. Typed confirmation
   uses the explicit `decision: "confirm"` only when the daemon reports that
   the platform does not support the prompt. Cancellation, timeout or
-  loss of the prompt declines. An obsolete attempt id gives
+  loss of the prompt declines the attempt and replies
+  `fed_operator_confirmation_refused` with the
+  [reason](#why-a-confirmation-is-missing), also for a backoff, because the
+  attempt has ended. An obsolete attempt id gives
   `fed_pairing_expired`. An accepted answer replies `{}`. At the Locked
   safety level the daemon refuses without prompting
   (`operator_presence_unavailable` with reason `app_only`); that refusal is
@@ -2756,6 +2793,8 @@ new device's side of the ceremony.
 - `callosum.remote_pairing_permission_set {fingerprint, phone, app}` sets T's
   permission for the paired computer. Both switches are booleans. Enabling
   either requires local enrollment confirmation; disabling alone does not. A
+  missing confirmation, here and for `callosum.vault_hold_clear`, is refused as in
+  [Why a confirmation is missing](#why-a-confirmation-is-missing). A
   Locked-level refusal (`operator_presence_unavailable` with reason `app_only`)
   is `fed_operator_app_only`:
   `This computer's safety level allows this change only from the Alfonso app.`
@@ -2809,7 +2848,8 @@ approval-key session did not negotiate `approval-key-rsa-v1`. It returns
 desktop tells the person to update Connected Devices on B. The system summary
 names B, falling back to its short fingerprint
 when the name is empty, over 64 characters, or contains a quote or control
-character. A decline returns `fed_operator_confirmation_refused`.
+character. A missing confirmation is refused as in [Why a confirmation is
+missing](#why-a-confirmation-is-missing).
 
 If the platform requires typed confirmation, A returns
 `fed_operator_typed_confirmation_required` with `detail.summary` and
@@ -2826,7 +2866,7 @@ SEC1 or DER bytes, as 64 lowercase hex. `fed_approval_key_refused` relays B's
 `detail.reason` (`not_allowed`, `not_paired` or `bad_key`). If no result arrives
 within 30 seconds, A returns `fed_outcome_unknown`; read
 `callosum.consent_key_status` on B before retrying. See the production samples
-in `test-vectors/desktop-approver-v1/` (P-256) and
+in `test-vectors/desktop-approver-v1.1/` (P-256) and
 `test-vectors/desktop-approver-v2/` (RSA).
 
 ### This computer's desktop approval key
@@ -2838,8 +2878,9 @@ receives `fed_operator_app_only`.
 - `callosum.local_approval_key_register {public_key_b64url}` accepts the same
   65-byte uncompressed P-256 or 294-byte canonical RSA-2048 form as the desktop
   vouch, encoded here as unpadded base64url. A first key or replacement uses the
-  computer's `operator.confirm` with kind `enrollment`. Decline or cancellation
-  leaves the key unchanged. An identical key returns success without prompting
+  computer's `operator.confirm` with kind `enrollment`. A missing confirmation is
+  refused as in [Why a confirmation is missing](#why-a-confirmation-is-missing);
+  that or cancellation leaves the key unchanged. An identical key returns success without prompting
   or changing the registration time. Replacing the key records a removal for
   the old fingerprint. Success is the registered status below, without `computer`.
 - `callosum.local_approval_key_status {}` returns
@@ -2859,7 +2900,7 @@ and getting their approval, retry with the same `public_key_b64url` and
 `detail.confirm` as the `confirm` parameter. The token is single use and expires
 after two minutes. It binds the stamped route, the requested key and the
 registration being changed. A stale confirmation does not change the key.
-See `test-vectors/local-approval-key-v1/` for samples, `local-approval-key-v1.1/`
+See `test-vectors/local-approval-key-v1/` for samples, `local-approval-key-v1.3/`
 for the confirmation outcomes, and `local-approval-key-v1.2/` for the status.
 
 ### Local batch management on C
@@ -2900,7 +2941,10 @@ not admit a caller as D.
     or quoted names as the prompt, with a short key beside every name.
     Once requested, a review refusal, expiry or lost reply ends the batch as
     declined. If the batch or the calling route ends first, C withdraws the review.
-    The reply follows the prompt or review answer, including a decline. It has
+    The reply follows the prompt or review answer, including the person's own
+    decline. If the person wasn't asked or didn't answer, the batch ends as declined
+    too, but the call refuses with the reason (see the table below), and a new
+    call can start another batch. The reply has
   `{batch_id, device, targets}`; `device` is `{fingerprint, name, class}`
    and each frozen target is `{target_key, name, short_fp}`. The stamped
    shape's reply additionally has `request_id` (echoed), `capability` and
@@ -2935,6 +2979,8 @@ with `fed_pairing_not_found`. Open additionally refuses with exactly these codes
 | `fed_pairing_busy` | D already has a single or batch attempt in progress, D's batch prompt cap is full, or the confirming computer holds 32 live or retained batches. |
 | `fed_operator_typed_confirmation_required` | This platform needs the direct caller to obtain typed approval. |
 | `fed_operator_app_only` | The Locked safety level allows approval only from the Alfonso app (`This computer's safety level allows this change only from the Alfonso app.`); the batch ends declined. |
+| `fed_operator_confirmation_refused` | The confirmation is missing for another reason than the person's own decline. `detail.reason` is `setup_required`, `timed_out`, `busy`, `unavailable` or `connection_lost` ([Why a confirmation is missing](#why-a-confirmation-is-missing)); a failed full review has only the last two. The batch ends declined. |
+| `fed_operator_confirmation_backoff` | The daemon didn't ask because of a recent decline (`detail.reason` `declined`, `retry_after_ms` if known). The batch ends declined. |
 | `fed_operator_confirmation_stale` | The typed confirmation expired, was already used, or no longer matches the frozen selection. |
 | `fed_prompt_too_long` | The text naming every target exceeds the 200 Unicode scalar prompt limit, and the daemon does not support full review or reports no viewer ready. No prompt or offer was sent. Open Alfonso on this computer or a paired device and try again, or pair one at a time. |
 
@@ -3655,7 +3701,8 @@ Otherwise, if any choice or computer record exists, it returns
 `fed_hub_confirmation_required` without writing. `only_if_lone` is valid
 only as `true` with exactly `self: true`; all other uses return `fed_bad_request`.
 
-A refusal leaves the choice unchanged. At the Locked safety level the daemon
+A refusal leaves the choice unchanged. A missing confirmation is refused as in
+[Why a confirmation is missing](#why-a-confirmation-is-missing). At the Locked safety level the daemon
 refuses without prompting (`operator_presence_unavailable` with reason
 `app_only`); that refusal is `fed_operator_app_only`:
 `This computer's safety level allows this change only from the Alfonso app.`
@@ -4149,3 +4196,4 @@ the test-vector set that publishes them.
 | `computers-read-v1.3`, `computer-pairing-ops-v8` | Added Engram-only pairing and account facts to `callosum.computers_read` and the computer-only automatic `engram/backup-join` share. Existing computer lookup callers keep the same replies. |
 | `devices-local-network-v1` | Added the optional `self.local_network` member of `callosum.devices_read` and `callosum.devices_watch`, which says that macOS refuses `ck-callosum` the local network. |
 | `push-fcm-v1`, `push-submit-vectors-v3.4` | Added Android phones over Firebase Cloud Messaging: the issuer `fcm`, `DELETE /v1/push/route`, the data message and Google's answers (§3.1, §3.2, §4.1a, §4.3b). Readers of routes accept any well-formed issuer name. |
+| `hub-set-v2`, `computer-pairing-ops-v9`, `device-approval-ops-v1.6`, `local-approval-key-v1.3`, `desktop-approver-v1.1` | A missing confirmation says why in `detail.reason` (Why a confirmation is missing), with a sentence for the person as its message; the codes are unchanged. **`callosum.remote_pairing_batch_open` has two new refusals:** `fed_operator_confirmation_refused` and `fed_operator_confirmation_backoff`. Before, it answered every failed confirmation with a batch that ended as declined; now only the person's own decline does. |
