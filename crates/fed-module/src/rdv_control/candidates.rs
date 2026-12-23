@@ -64,6 +64,208 @@ impl Ipv4Subnet {
     }
 }
 
+/// An IPv6 address of an interface. `prefix_len` is `None` when the system
+/// lists the address without the size of its subnet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Ipv6Network {
+    address: Ipv6Addr,
+    prefix_len: Option<u8>,
+}
+
+/// A network interface and its addresses, as the system lists them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NetworkInterface {
+    /// The device name on macOS and Linux, the adapter GUID on Windows.
+    name: String,
+    /// Zero when the system has no index for the interface.
+    index: u32,
+    ipv4: Vec<Ipv4Subnet>,
+    ipv6: Vec<Ipv6Network>,
+}
+
+/// One row of the system's address list, which repeats the interface for each
+/// of its addresses.
+struct ListedAddress {
+    interface: String,
+    index: u32,
+    network: ListedNetwork,
+}
+
+enum ListedNetwork {
+    V4(Ipv4Subnet),
+    V6(Ipv6Network),
+}
+
+/// Lists every interface that has an address, whatever its type and whether
+/// it is up.
+fn network_interfaces() -> Result<Vec<NetworkInterface>, CandidateEnumerationError> {
+    let listed = if_addrs::get_if_addrs().map_err(|error| {
+        CandidateEnumerationError::Other(format!("list the network interfaces: {error}"))
+    })?;
+    let interfaces = group_by_interface(listed.into_iter().map(listed_address));
+    #[cfg(windows)]
+    let interfaces = with_deprecated_ipv6(interfaces);
+    Ok(interfaces)
+}
+
+fn listed_address(entry: if_addrs::Interface) -> ListedAddress {
+    // The IPv6 flags and the default route name a Windows adapter by its GUID.
+    // The other name is the one people see, and they can change it.
+    #[cfg(windows)]
+    let interface = entry.adapter_name;
+    #[cfg(target_os = "linux")]
+    let interface = without_alias_label(&entry.name).to_owned();
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let interface = entry.name;
+    let network = match entry.addr {
+        if_addrs::IfAddr::V4(address) => ListedNetwork::V4(Ipv4Subnet {
+            address: address.ip,
+            // On Windows `if-addrs` takes the mask from the first entry of the
+            // adapter's prefix list that contains the address. That list also
+            // has host routes, so only the prefix length is reliable.
+            netmask: if cfg!(windows) {
+                ipv4_netmask(address.prefixlen)
+            } else {
+                address.netmask
+            },
+        }),
+        if_addrs::IfAddr::V6(address) => ListedNetwork::V6(Ipv6Network {
+            address: address.ip,
+            prefix_len: Some(if cfg!(windows) {
+                address.prefixlen
+            } else {
+                ipv6_prefix_len(address.netmask)
+            }),
+        }),
+    };
+    ListedAddress {
+        interface,
+        index: entry.index.unwrap_or(0),
+        network,
+    }
+}
+
+/// Linux lists an alias address under its label, for example `eth0:1`. The
+/// device is `eth0`: IPv6 flags, routes and socket binding know only that name.
+/// A device name can't contain a colon.
+#[cfg(any(target_os = "linux", test))]
+fn without_alias_label(name: &str) -> &str {
+    name.split_once(':').map_or(name, |(device, _)| device)
+}
+
+/// Zero for a length that no IPv4 address can have; Windows uses 255 for an
+/// unknown one.
+fn ipv4_netmask(prefix_len: u8) -> Ipv4Addr {
+    32_u32
+        .checked_sub(prefix_len.into())
+        .and_then(|host_bits| u32::MAX.checked_shl(host_bits))
+        .unwrap_or(0)
+        .into()
+}
+
+/// Zero for a mask with gaps, which describes no subnet.
+fn ipv6_prefix_len(netmask: Ipv6Addr) -> u8 {
+    let mask = u128::from(netmask);
+    if mask.count_ones() == mask.leading_ones() {
+        mask.leading_ones() as u8
+    } else {
+        0
+    }
+}
+
+/// Collects the rows of each interface, in the order the system listed them.
+fn group_by_interface(rows: impl IntoIterator<Item = ListedAddress>) -> Vec<NetworkInterface> {
+    let mut interfaces: Vec<NetworkInterface> = Vec::new();
+    for row in rows {
+        let position = interfaces
+            .iter()
+            .position(|interface| interface.name == row.interface)
+            .unwrap_or_else(|| {
+                interfaces.push(NetworkInterface {
+                    name: row.interface,
+                    index: 0,
+                    ipv4: Vec::new(),
+                    ipv6: Vec::new(),
+                });
+                interfaces.len() - 1
+            });
+        let interface = &mut interfaces[position];
+        // Windows can give an adapter a different index for each family. The
+        // IPv4 one wins, because it is what an IPv4 socket is bound to.
+        if row.index != 0
+            && (interface.index == 0
+                || (interface.ipv4.is_empty() && matches!(row.network, ListedNetwork::V4(_))))
+        {
+            interface.index = row.index;
+        }
+        match row.network {
+            ListedNetwork::V4(network) => interface.ipv4.push(network),
+            ListedNetwork::V6(network) => interface.ipv6.push(network),
+        }
+    }
+    interfaces
+}
+
+/// On Windows `if-addrs` leaves out deprecated addresses. They still accept
+/// connections, so they are published after the others, as on macOS and Linux.
+#[cfg(windows)]
+fn with_deprecated_ipv6(mut interfaces: Vec<NetworkInterface>) -> Vec<NetworkInterface> {
+    // Reading the IPv6 flags uses the same table, and reports a failure.
+    if let Ok(snapshot) = winnet::ipv6_snapshot(interfaces.iter().map(|i| i.index)) {
+        add_deprecated_ipv6(&mut interfaces, &snapshot);
+    }
+    interfaces
+}
+
+#[cfg(windows)]
+fn add_deprecated_ipv6(interfaces: &mut [NetworkInterface], snapshot: &winnet::Ipv6Snapshot) {
+    for interface in interfaces {
+        let Some(luid) = snapshot.interface_luids.get(&interface.index) else {
+            continue;
+        };
+        for row in &snapshot.addresses {
+            if row.interface_luid == *luid
+                && row.dad_state == winnet::DadState::Deprecated
+                && !interface.ipv6.iter().any(|n| n.address == row.address)
+            {
+                interface.ipv6.push(Ipv6Network {
+                    address: row.address,
+                    prefix_len: None,
+                });
+            }
+        }
+    }
+}
+
+/// The local address the system would use towards the internet, or `None`
+/// without a route there. Connecting a UDP socket picks the address and sends
+/// nothing.
+fn internet_source_address() -> Option<IpAddr> {
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::new(1, 1, 1, 1), 80)).ok()?;
+    Some(socket.local_addr().ok()?.ip())
+}
+
+/// The table's default interface is the one that holds `internet_source`. It is
+/// only a hint for the order of the candidates, so it may be missing.
+fn interface_table(
+    interfaces: Vec<InterfaceRecord>,
+    internet_source: Option<IpAddr>,
+) -> InterfaceTable {
+    let default_interface = internet_source
+        .and_then(|source| {
+            interfaces
+                .iter()
+                .find(|interface| interface.addresses.contains(&source))
+        })
+        .map(|interface| interface.name.clone())
+        .unwrap_or_default();
+    InterfaceTable {
+        default_interface,
+        interfaces,
+    }
+}
+
 /// Candidate vectors include the full local inventory, but equality is the
 /// ordered, capped advertisement the rendezvous service will receive.
 #[derive(Debug, Clone)]
@@ -770,7 +972,12 @@ async fn refresh_local_candidates_with_mapping<M, C, E, R>(
     let interfaces = Arc::clone(interfaces);
     let base = enumerate_local_candidates_with(move || {
         let mut cache = crate::lock_poison::lock(&interfaces);
-        local_candidate_advertisement(listen_addr.as_deref(), listener_families, &mut cache)
+        local_candidate_advertisement(
+            listen_addr.as_deref(),
+            listener_families,
+            network_interfaces(),
+            &mut cache,
+        )
     })
     .await
     .map(|(candidates, interfaces)| {
@@ -1272,11 +1479,12 @@ fn linux_inventory_route_refreshes_with_unchanged_address_records() {
 fn local_candidate_advertisement(
     listen_addr: Option<&str>,
     listener_families: ListenerFamilies,
+    interfaces: Result<Vec<NetworkInterface>, CandidateEnumerationError>,
     cache: &mut InterfaceCache,
 ) -> Result<(CandidateSet, InterfaceTable), CandidateEnumerationError> {
     // Outbound LAN policy needs every interface even when the listener is
     // concrete or disabled. Publishing prefixes never advertises extra endpoints.
-    let interfaces = default_net::get_interfaces();
+    let interfaces = interfaces?;
     // macOS obtains per-address IPv6 flags from ifconfig. On the other
     // platforms the native read is cheap and keeps flag-only changes visible.
     #[cfg(target_os = "macos")]
@@ -1304,12 +1512,7 @@ fn local_candidate_advertisement(
         let default_interface = None;
         #[cfg(not(target_os = "linux"))]
         let default_interface = default_route::interface_name(&records);
-        let table = InterfaceTable {
-            default_interface: default_net::get_default_interface()
-                .map(|i| i.name)
-                .unwrap_or_default(),
-            interfaces: records,
-        };
+        let table = interface_table(records, internet_source_address());
         (table, default_interface, flags_readable)
     };
     #[cfg(target_os = "linux")]
@@ -1596,11 +1799,12 @@ fn enumerate_interface_table() -> Result<InterfaceTable, CandidateEnumerationErr
         !INTERFACE_ENUMERATION_FORBIDDEN.get(),
         "device inventory must not enumerate interfaces on the request thread"
     );
-    let interfaces = default_net::get_interfaces();
-    interface_table_with_optional_default(
-        interfaces,
-        default_net::get_default_interface().map(|i| i.name),
-    )
+    let interfaces = network_interfaces()?;
+    let flags = ipv6_address_flags_by_interface(&interfaces);
+    Ok(interface_table(
+        interface_records(interfaces, flags),
+        internet_source_address(),
+    ))
 }
 
 #[cfg(test)]
@@ -1643,23 +1847,10 @@ fn prioritize_default_route_addresses(
     preferred
 }
 
-fn interface_table_with_optional_default(
-    interfaces: Vec<default_net::Interface>,
-    default_interface: Result<String, String>,
-) -> Result<InterfaceTable, CandidateEnumerationError> {
-    // A route to an unrelated public IPv4 address is only a ranking hint.
-    // LAN-only hosts and gateway subnet matching still need the full table.
-    let flags = ipv6_address_flags_by_interface(&interfaces);
-    Ok(InterfaceTable {
-        default_interface: default_interface.unwrap_or_default(),
-        interfaces: interface_records(interfaces, flags),
-    })
-}
-
 /// Unknown per-address flags are not evidence of stability. Withhold IPv6
 /// when the flag source is unavailable, leaving IPv4 and relay usable.
 fn interface_records(
-    interfaces: Vec<default_net::Interface>,
+    interfaces: Vec<NetworkInterface>,
     address_flags: Result<Ipv6AddressFlagsByInterface, String>,
 ) -> Vec<InterfaceRecord> {
     let (address_flags, flags_unreadable) = match address_flags {
@@ -1674,30 +1865,22 @@ fn interface_records(
         .map(|interface| {
             let name = interface.name;
             let index = interface.index;
-            let ipv4_subnets = interface
-                .ipv4
-                .iter()
-                .map(|network| Ipv4Subnet {
-                    address: network.addr,
-                    netmask: network.netmask,
-                })
-                .collect();
             let ipv6_addresses: Vec<IpAddr> = interface
                 .ipv6
                 .iter()
-                .map(|network| IpAddr::V6(network.addr))
+                .map(|network| IpAddr::V6(network.address))
                 .collect();
             let ipv6_subnets = interface
                 .ipv6
                 .iter()
                 .filter_map(|network| {
-                    PrivateSubnet::new(IpAddr::V6(network.addr), network.prefix_len).ok()
+                    PrivateSubnet::new(IpAddr::V6(network.address), network.prefix_len?).ok()
                 })
                 .collect();
             let addresses = interface
                 .ipv4
-                .into_iter()
-                .map(|network| IpAddr::V4(network.addr))
+                .iter()
+                .map(|network| IpAddr::V4(network.address))
                 .chain(ipv6_addresses.iter().copied())
                 .collect();
             let mut temporary_addresses = if flags_unreadable {
@@ -1713,7 +1896,7 @@ fn interface_records(
                 // The interface and flag snapshots can race an address change.
                 // An address missing from the flag snapshot has unknown status.
                 temporary_addresses.extend(interface.ipv6.iter().filter_map(|network| {
-                    let ip = IpAddr::V6(network.addr);
+                    let ip = IpAddr::V6(network.address);
                     (!observed
                         .get(&name)
                         .is_some_and(|addresses| addresses.contains(&ip)))
@@ -1733,7 +1916,7 @@ fn interface_records(
                 name,
                 index,
                 addresses,
-                ipv4_subnets,
+                ipv4_subnets: interface.ipv4,
                 ipv6_subnets,
             }
         })
@@ -1775,7 +1958,7 @@ pub(crate) fn system_tool_command(absolute_path: &str) -> std::process::Command 
 
 #[cfg(target_os = "macos")]
 fn ipv6_address_flags_by_interface(
-    _interfaces: &[default_net::Interface],
+    _interfaces: &[NetworkInterface],
 ) -> Result<Ipv6AddressFlagsByInterface, String> {
     let output = system_tool_command("/sbin/ifconfig")
         .arg("-a")
@@ -1838,7 +2021,7 @@ fn parse_ipv6_address_flags_by_interface(output: &str) -> Ipv6AddressFlagsByInte
 
 #[cfg(windows)]
 fn ipv6_address_flags_by_interface(
-    interfaces: &[default_net::Interface],
+    interfaces: &[NetworkInterface],
 ) -> Result<Ipv6AddressFlagsByInterface, String> {
     let snapshot = winnet::ipv6_snapshot(interfaces.iter().map(|interface| interface.index))
         .map_err(|error| format!("read Windows unicast address table: {error}"))?;
@@ -1848,24 +2031,25 @@ fn ipv6_address_flags_by_interface(
     }
     let mut adapter_counts = HashMap::new();
     for network in interfaces.iter().flat_map(|interface| &interface.ipv6) {
-        *adapter_counts.entry(network.addr).or_insert(0_u32) += 1;
+        *adapter_counts.entry(network.address).or_insert(0_u32) += 1;
     }
 
     let mut observed = HashMap::<_, HashSet<_>>::new();
     let mut flags = Ipv6AddressFlagsByInterface::default();
     for interface in interfaces {
-        // default-net exposes the Windows IPv4 index, which need not equal
-        // the IPv6 index. LUID identifies the adapter in both families.
+        // The index can be the adapter's IPv4 index, which need not equal its
+        // IPv6 index. The LUID, a locally unique identifier that Windows gives
+        // each adapter, is the same in both families.
         let luid = snapshot.interface_luids.get(&interface.index);
         for network in &interface.ipv6 {
-            let Some(rows) = by_address.get(&network.addr) else {
+            let Some(rows) = by_address.get(&network.address) else {
                 continue;
             };
             let mut matching = rows.iter().filter(|row| match luid {
                 Some(luid) => *luid == row.interface_luid,
-                // An IPv6-only adapter can lack an IPv4 index. Only use an
-                // address match if it identifies one adapter in both snapshots.
-                None => adapter_counts[&network.addr] == 1,
+                // Without an index there is no LUID. Only use an address match
+                // if it identifies one adapter in both snapshots.
+                None => adapter_counts[&network.address] == 1,
             });
             let Some(row) = matching.next().filter(|_| matching.next().is_none()) else {
                 continue;
@@ -1873,7 +2057,7 @@ fn ipv6_address_flags_by_interface(
             let Some((temporary, deprecated)) = classify_windows_ipv6_flags(row) else {
                 continue;
             };
-            let address = IpAddr::V6(network.addr);
+            let address = IpAddr::V6(network.address);
             observed
                 .entry(interface.name.clone())
                 .or_default()
@@ -1933,14 +2117,14 @@ fn classify_linux_ipv6_flags(flags: u32, preferred_lifetime: Option<u32>) -> (bo
 
 #[cfg(target_os = "linux")]
 fn ipv6_address_flags_by_interface(
-    interfaces: &[default_net::Interface],
+    interfaces: &[NetworkInterface],
 ) -> Result<Ipv6AddressFlagsByInterface, String> {
     read_linux_ipv6_flags(interfaces).map_err(|error| format!("read rtnetlink IPv6 flags: {error}"))
 }
 
 #[cfg(target_os = "linux")]
 fn read_linux_ipv6_flags(
-    interfaces: &[default_net::Interface],
+    interfaces: &[NetworkInterface],
 ) -> Result<Ipv6AddressFlagsByInterface, String> {
     use netlink_packet_core::{
         NetlinkMessage, NetlinkPayload, NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_REQUEST,
@@ -2111,7 +2295,7 @@ fn linux_ipv6_netlink_excludes_tentative_and_dad_failed_rows() {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn ipv6_address_flags_by_interface(
-    _interfaces: &[default_net::Interface],
+    _interfaces: &[NetworkInterface],
 ) -> Result<Ipv6AddressFlagsByInterface, String> {
     Err("IPv6 address flags are unsupported on this operating system".into())
 }

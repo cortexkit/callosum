@@ -4859,19 +4859,15 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_mapping_binds_an_ipv4_socket_to_the_loopback_interface() {
-        let loopback = default_net::get_interfaces()
+        let loopback = if_addrs::get_if_addrs()
+            .unwrap()
             .into_iter()
-            .find(|interface| {
-                interface
-                    .ipv4
-                    .iter()
-                    .any(|network| network.addr.is_loopback())
-            })
+            .find(|entry| entry.ip() == Ipv4Addr::LOCALHOST)
             .expect("Windows loopback interface is required for the native bind test");
         let socket = Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
         let mut bind = interface();
-        bind.name = loopback.name;
-        bind.index = loopback.index;
+        bind.name = loopback.adapter_name;
+        bind.index = loopback.index.expect("loopback has an IPv4 index");
         NativeSocketDeviceBinder.bind(&socket, &bind).unwrap();
     }
 
