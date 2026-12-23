@@ -125,8 +125,9 @@ async fn a_failed_confirmation_is_shown_without_a_code() {
         .unwrap_err();
     assert_eq!(hub.message, NOT_SET_UP);
 
-    let (typed, answers) = tokio::sync::mpsc::channel(1);
+    let (typed, answers) = tokio::sync::mpsc::channel(2);
     typed.send("y\n".into()).await.unwrap();
+    typed.send("n\n".into()).await.unwrap();
     let mut output = Vec::new();
     let paired = pair_computer(
         &ops(
@@ -137,6 +138,7 @@ async fn a_failed_confirmation_is_shown_without_a_code() {
             ],
         ),
         "build",
+        None,
         &mut TypedLines::Channel(answers),
         &mut output,
     )
@@ -311,10 +313,12 @@ async fn pair_computer_prints_the_code_takes_a_typed_answer_and_reports_the_outc
     ]);
     let (sender, answers) = tokio::sync::mpsc::channel(4);
     sender.send("y\n".to_string()).await.unwrap();
+    sender.send("y\n".to_string()).await.unwrap();
     let mut output = Vec::new();
     let paired = pair_computer(
         &ops,
         "Build box",
+        None,
         &mut TypedLines::Channel(answers),
         &mut output,
     )
@@ -339,7 +343,7 @@ async fn pair_computer_prints_the_code_takes_a_typed_answer_and_reports_the_outc
         calls[2],
         (
             "callosum.pairing_computer_confirm".to_string(),
-            serde_json::json!({"window_id": 4294967297_i64, "match": true})
+            serde_json::json!({"window_id": 4294967297_i64, "match": true, "allow_remote_pairing": true})
         )
     );
 }
@@ -351,6 +355,7 @@ async fn pair_computer_refuses_a_paired_computer_before_opening_a_window() {
     let error = pair_computer(
         &ops,
         "Office Mac",
+        None,
         &mut TypedLines::Channel(answers),
         &mut Vec::new(),
     )
@@ -377,6 +382,7 @@ async fn pair_computer_names_unpair_only_for_a_paired_computer() {
         let error = pair_computer(
             &ops,
             "Off\u{200b}ice",
+            None,
             &mut TypedLines::Channel(answers),
             &mut Vec::new(),
         )
@@ -581,6 +587,7 @@ async fn pair_computer_with_closed_input_waits_for_the_outcome_without_reprompti
     let paired = pair_computer(
         &ops,
         "Build box",
+        None,
         &mut TypedLines::Channel(answers),
         &mut output,
     )
@@ -632,10 +639,12 @@ async fn pair_computer_reports_only_the_local_grant_and_the_working_recovery() {
         ]);
         let (sender, answers) = tokio::sync::mpsc::channel(4);
         sender.send("y\n".to_string()).await.unwrap();
+        sender.send("y\n".to_string()).await.unwrap();
         let mut output = Vec::new();
         pair_computer(
             &ops,
             "Build box",
+            None,
             &mut TypedLines::Channel(answers),
             &mut output,
         )
@@ -677,10 +686,12 @@ async fn pair_computer_success_lists_the_automatic_shares() {
         ops.automatic_shares = shares;
         let (sender, answers) = tokio::sync::mpsc::channel(4);
         sender.send("y\n".to_string()).await.unwrap();
+        sender.send("y\n".to_string()).await.unwrap();
         let mut output = Vec::new();
         assert!(pair_computer(
             &ops,
             "Build box",
+            None,
             &mut TypedLines::Channel(answers),
             &mut output
         )
@@ -773,4 +784,147 @@ async fn the_terminal_is_read_only_while_a_line_is_waited_for() {
     assert!(futures_util::poll!(next.as_mut()).is_pending());
     type_line("");
     assert_eq!(next.await, None, "the input was closed");
+}
+
+const ADD_DEVICES: &str = "Let \"Build box\" also add your phones and Alfonso to this computer?\nYou need this to use this computer from Alfonso there. [y/n]: ";
+
+/// Run the ceremony with these typed lines, after which the input is closed.
+/// Returns the confirmations sent and the output.
+async fn answer(
+    allow: Option<bool>,
+    typed: &[&str],
+    events: Vec<Value>,
+) -> (bool, Vec<Value>, String) {
+    let ops = FakeOps::new(events);
+    let (sender, answers) = tokio::sync::mpsc::channel(8);
+    for line in typed {
+        sender.send(format!("{line}\n")).await.unwrap();
+    }
+    drop(sender);
+    let mut output = Vec::new();
+    let paired = pair_computer(
+        &ops,
+        "Build box",
+        allow,
+        &mut TypedLines::Channel(answers),
+        &mut output,
+    )
+    .await
+    .unwrap();
+    let calls = ops.calls.into_inner().unwrap();
+    let confirmations = calls
+        .into_iter()
+        .filter(|(method, _)| method == "callosum.pairing_computer_confirm")
+        .map(|(_, params)| params)
+        .collect();
+    (paired, confirmations, String::from_utf8(output).unwrap())
+}
+
+/// The person answers both questions before anything is sent, and both answers
+/// go in one request, so the system asks once and can name what they allow.
+#[tokio::test(start_paused = true)]
+async fn pair_computer_sends_both_answers_in_one_request() {
+    let window = 4294967297_i64;
+    let matched = |allow: bool| {
+        serde_json::json!({
+            "window_id": window, "match": true, "allow_remote_pairing": allow
+        })
+    };
+    for (allow, typed, asked, sent) in [
+        (None, &["y", "y"][..], true, matched(true)),
+        (None, &["y", "n"], true, matched(false)),
+        (None, &["y", "maybe", "yes"], true, matched(true)),
+        // Closed input is a no to the second question only.
+        (None, &["y"], true, matched(false)),
+        (
+            None,
+            &["n", "y"],
+            false,
+            serde_json::json!({"window_id": window, "match": false}),
+        ),
+        (Some(true), &["y"], false, matched(true)),
+        (Some(false), &["y"], false, matched(false)),
+        (
+            Some(true),
+            &["n"],
+            false,
+            serde_json::json!({"window_id": window, "match": false}),
+        ),
+    ] {
+        let case = format!("{allow:?} {typed:?}");
+        let (paired, confirmations, output) = answer(
+            allow,
+            typed,
+            vec![
+                serde_json::json!({"state": "code", "code": "082 917"}),
+                serde_json::json!({"state": "paired", "name": "Build box"}),
+            ],
+        )
+        .await;
+        assert!(paired, "{case}");
+        assert_eq!(confirmations, [sent], "{case}");
+        assert_eq!(
+            output.matches(ADD_DEVICES).count(),
+            usize::from(asked),
+            "{case}: {output}"
+        );
+        assert_eq!(
+            output.contains("Type y or n: "),
+            typed.contains(&"maybe"),
+            "{case}: {output}"
+        );
+    }
+}
+
+/// The other person's answer can arrive while the second question is open. Its
+/// line would leave the terminal without a question, so it's shown again.
+#[tokio::test(start_paused = true)]
+async fn pair_computer_repeats_the_open_question_after_the_other_computers_answer() {
+    let ops = FakeOps::new(vec![
+        serde_json::json!({"state": "code", "code": "082 917"}),
+        serde_json::json!({"state": "peer_confirmed", "code": "082 917"}),
+        serde_json::json!({"state": "expired"}),
+    ]);
+    let (sender, answers) = tokio::sync::mpsc::channel(1);
+    sender.send("y\n".to_string()).await.unwrap();
+    let mut output = Vec::new();
+    let paired = pair_computer(
+        &ops,
+        "Build box",
+        None,
+        &mut TypedLines::Channel(answers),
+        &mut output,
+    )
+    .await
+    .unwrap();
+    assert!(!paired);
+    let output = String::from_utf8(output).unwrap();
+    assert!(
+        output.contains("The other computer says they match.\nLet \"Build box\" also add your phones and Alfonso to this computer? [y/n]: "),
+        "{output}"
+    );
+}
+
+#[test]
+fn pair_computer_flags_answer_the_second_question() {
+    let parse = |line: &str| parse(&line.split(' ').map(OsString::from).collect::<Vec<_>>());
+    for (line, allow) in [
+        ("--computer studio", None),
+        ("--computer studio --allow", Some(true)),
+        ("--no-allow --computer studio", Some(false)),
+    ] {
+        assert_eq!(parse(line).unwrap(), ("studio".to_owned(), allow), "{line}");
+    }
+    for (line, message) in [
+        (
+            "--computer studio --allow --no-allow",
+            "--allow and --no-allow can't be combined",
+        ),
+        ("--computer --allow", "unexpected argument"),
+        ("--computer studio other", "unexpected argument"),
+        ("--computer studio --qr", "unexpected argument"),
+    ] {
+        let error = parse(line).unwrap_err();
+        assert!(error.message.contains(message), "{line}: {error}");
+    }
 }

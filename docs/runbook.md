@@ -168,7 +168,7 @@ implemented yet.
 ### Pair two computers
 
 ```sh
-ck callosum pair --computer <name or fingerprint>
+ck callosum pair --computer <name or fingerprint> [--allow | --no-allow]
 ```
 
 This command works through the local subc daemon, which must have synced the
@@ -178,7 +178,30 @@ list; an ambiguous name lists the matches with fingerprint and platform. The
 command opens a pairing window for that computer and waits for the other
 computer to take part. It then shows a comparison code and asks
 `Do they match? [y/n]:`. Answer `y` only if the code matches the one on the
-other computer. After a successful pairing, the new computer can use nothing
+other computer.
+
+After a `y`, the command asks whether the other computer may also add phones and
+Alfonso to this one. `--allow` and `--no-allow` answer this in advance. An unclear
+answer is asked again, and a closed input counts as a no to this question only. A
+no to the code skips the question. The command then sends both answers in one
+request, and the daemon asks once, naming everything that a yes allows.
+
+After a yes to both, the first desktop app that the other computer adds within ten
+minutes starts without the vault hold. The log line `added a desktop app without a
+vault hold` and the audit row of the grant (`"vault_hold":
+"none_first_app_allowed_by_pairing"`) record it. If an app has the hold although it
+should not, Callosum was probably restarted after the pairing, the ten minutes had
+passed, or it wasn't the first app: run `ck callosum vault-hold clear <device>` on
+this computer.
+
+At the safety level Locked, the daemon refuses to ask in a terminal. The command
+then says so after the codes were compared. If no paired phone or app could confirm
+instead, it also says to choose another level with `ck safety`, pair, and go back to
+Locked. If the CortexKit service protects its settings with approvals (`ck safety`
+says whether it does), leaving Locked can itself need the desktop app or a trusted
+phone.
+
+After a successful pairing, the new computer can use nothing
 here until a sharing switch is on (see "Enable a sharing switch").
 
 ### Unpair a device
@@ -247,9 +270,10 @@ to allow: `ck callosum remote-pair set-profile --class phone --profile <group>`
    only if they match, and verify it's you if the daemon asks.
    Wait for the CLI to report whether the pairing was granted. Ctrl-C asks
    the daemon to cancel the attempt.
-3. For a **phone**, vault access stays on hold until you approve it on the
-   **target**. When ready, run `ck callosum vault-hold clear <phone>` there
-   and verify it's you if the daemon asks. This step does not apply to apps.
+3. Vault access stays on hold until you approve it on the **target**. When
+   ready, run `ck callosum vault-hold clear <device>` there and verify it's you if
+   the daemon asks. The first app after a pairing that allowed it needs no
+   approval (see "Pair two computers").
 
 Each name must identify one device. If a name is ambiguous, use the full
 32-hex-digit fingerprint printed in the error. A short fingerprint is only a

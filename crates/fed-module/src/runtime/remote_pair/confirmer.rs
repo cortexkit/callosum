@@ -277,8 +277,11 @@ impl Confirmer {
                 "Its vault actions wait for confirmation on",
             ),
             Class::App => (
+                // The target may have allowed its sign-ins and keys for this
+                // app when the two computers paired. It doesn't tell this
+                // computer, so the text must be true in both cases.
                 "standard desktop app access",
-                "Its vault actions wait for confirmation on",
+                "Its vault actions may wait for confirmation on",
             ),
         };
         // The names are shortened if the prompt would exceed the daemon's
