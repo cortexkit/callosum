@@ -656,7 +656,8 @@ impl FedStore {
                 }
                 validate_not_dispatched_row(conn, peer_fp, effect)?;
                 if !not_dispatched {
-                    tracing::error!(target: "store", "module outcome conflicts with non-dispatch proof for {peer_fp} {}:{}", effect.incarnation, effect.seq);
+                    tracing::error!(target: "store", peer_id = %peer_fp, effect_id = %effect,
+                        "module outcome conflicts with non-dispatch proof");
                     state_error = Some(LedgerRecordError::Conflict);
                     return Err(rusqlite::Error::InvalidQuery);
                 }
@@ -830,9 +831,8 @@ impl FedStore {
         // queue entry, and the next ledger transaction releases an already
         // released row as a no-op, so a poisoned queue is logged, not raised.
         if let Err(error) = self.acknowledge_releases(&release_keys) {
-            tracing::error!(target: "store",
-                "orphan release acknowledgement refused for {peer_fp}: {error}"
-            );
+            tracing::error!(target: "store", peer_id = %peer_fp, %error,
+                "orphan release acknowledgement refused");
         }
         if !audit.is_empty() && !repeated_proof {
             self.notify_audit_append(audit.len() as u64);
@@ -1529,9 +1529,8 @@ impl FedStore {
             // Already durable: a refused acknowledgement is logged, and the
             // duplicate release the next pass attempts is a no-op.
             if let Err(error) = self.acknowledge_releases(&release_keys) {
-                tracing::error!(target: "store",
-                    "orphan release acknowledgement refused for {peer_fp}: {error}"
-                );
+                tracing::error!(target: "store", peer_id = %peer_fp, %error,
+                    "orphan release acknowledgement refused");
             }
         }
         Ok(result)
@@ -1621,9 +1620,8 @@ impl FedStore {
         if result.is_ok() {
             // Already durable: same as above, logged rather than raised.
             if let Err(error) = self.acknowledge_releases(&release_keys) {
-                tracing::error!(target: "store",
-                    "orphan release acknowledgement refused for {peer_fp}: {error}"
-                );
+                tracing::error!(target: "store", peer_id = %peer_fp, %error,
+                    "orphan release acknowledgement refused");
             }
         }
         result

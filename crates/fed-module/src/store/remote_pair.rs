@@ -451,7 +451,7 @@ impl FedStore {
             let changed = reap_dead(tx, fed_core::time::now_ms(), false)?;
             Ok(((), changed))
         }) {
-            tracing::warn!(target: "store", "remote pairing expired-row reap failed: {error}");
+            tracing::warn!(target: "store", %error, "remote pairing expired-row reap failed");
         }
         with_write_transaction(self, |tx| {
             let now = fed_core::time::now_ms();
@@ -847,7 +847,8 @@ impl FedStore {
                 &peer_hex,
                 fed_core::time::now_ms(),
             ) {
-                tracing::warn!(target: "store", "remote pairing committed; roster retirement journal repair failed: {error}");
+                tracing::warn!(target: "store", %error,
+                    "remote pairing committed; roster retirement journal repair failed");
             }
             self.management_signals.pairing_changed();
             if grant.stored_device.is_some() {

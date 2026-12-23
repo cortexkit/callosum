@@ -3,7 +3,7 @@
 // pairing paths.
 
 use super::*;
-use std::sync::Mutex as StdMutex;
+use crate::rdv_control::test_log::CapturedLog;
 
 fn store_at(tag: &str) -> (std::path::PathBuf, FedStore) {
     let dir = temp_dir(tag);
@@ -348,20 +348,6 @@ fn candidate_keys_use_the_wire_spelling_of_the_kind() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-#[derive(Clone)]
-struct LogBuffer(Arc<StdMutex<Vec<u8>>>);
-
-impl std::io::Write for LogBuffer {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 #[test]
 fn a_corrupt_tombstone_summary_maximum_is_reported() {
     let (dir, store) = store_at("tombstone-corrupt-maximum");
@@ -387,19 +373,10 @@ fn a_corrupt_tombstone_summary_maximum_is_reported() {
             )
         })
         .unwrap();
-    let output = LogBuffer(Arc::new(StdMutex::new(Vec::new())));
-    let writer = output.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::WARN)
-        .with_writer(move || writer.clone())
-        .finish();
-    let tombstoned = tracing::subscriber::with_default(subscriber, || {
-        store.rdv_is_tombstoned(peer).unwrap()
-    });
+    let output = CapturedLog::up_to(tracing::Level::WARN);
+    let tombstoned = output.during(|| store.rdv_is_tombstoned(peer).unwrap());
     assert!(tombstoned, "a corrupt summary must still fail closed");
-    let logs = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+    let logs = output.text();
     assert!(
         logs.contains("invalid maximum generation"),
         "a corrupt tombstone summary maximum must be logged: {logs:?}"
