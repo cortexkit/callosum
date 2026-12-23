@@ -415,12 +415,18 @@ impl LedgerRetention {
     }
 }
 
-/// Told when a ledgered admission is refused with `fed_ledger_full` because the
-/// peer's byte quota would be exceeded (reserved plus settled bytes plus the
-/// call's own reservation), rather than only its row cap. The runtime uses it
-/// to flag a quota too small to sustain the local execution target.
+/// Told when a ledgered admission is refused with `fed_ledger_full`, and when
+/// the next change of the same peer is admitted again.
 pub trait LedgerQuotaObserver: Send + Sync + 'static {
+    /// The peer's byte quota would be exceeded (reserved plus settled bytes
+    /// plus the call's own reservation), rather than only its row cap. The
+    /// runtime uses it to flag a quota too small to sustain the local execution
+    /// target.
     fn observe_reservation_driven_full(&self);
+    /// Every further change is refused until the peer confirms earlier ones or
+    /// the limits are raised: waiting for the changes under way doesn't help.
+    fn observe_lasting_full(&self);
+    fn observe_admitted(&self);
 }
 
 /// Effects-v1 serving admission: durable dedup for mutating calls, the legacy
@@ -544,18 +550,28 @@ impl LedgerAdmission {
                 )
             })?;
 
-        let decision = match result.decision {
-            LedgerAdmitDecision::LedgerFull { reservation_driven } => {
-                if reservation_driven {
-                    if let Some(observer) = &self.quota_observer {
+        if let Some(observer) = &self.quota_observer {
+            match result.decision {
+                LedgerAdmitDecision::Admit => observer.observe_admitted(),
+                LedgerAdmitDecision::LedgerFull {
+                    reservation_driven,
+                    lasting,
+                } => {
+                    if reservation_driven {
                         observer.observe_reservation_driven_full();
                     }
+                    if lasting {
+                        observer.observe_lasting_full();
+                    }
                 }
-                AdmissionDecision::Refuse {
-                    code: "fed_ledger_full",
-                    message: "serving ledger quota is exhausted for this peer".to_string(),
-                }
+                _ => {}
             }
+        }
+        let decision = match result.decision {
+            LedgerAdmitDecision::LedgerFull { .. } => AdmissionDecision::Refuse {
+                code: "fed_ledger_full",
+                message: "serving ledger quota is exhausted for this peer".to_string(),
+            },
             LedgerAdmitDecision::Busy => AdmissionDecision::Refuse {
                 code: "fed_busy",
                 message: "max_in_flight reached".to_string(),
@@ -1075,6 +1091,53 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// What the last admission told health: whether later changes are refused.
+    #[derive(Default)]
+    struct Observed(StdMutex<Option<bool>>);
+
+    impl LedgerQuotaObserver for Observed {
+        fn observe_reservation_driven_full(&self) {}
+
+        fn observe_lasting_full(&self) {
+            *self.0.lock().unwrap() = Some(true);
+        }
+
+        fn observe_admitted(&self) {
+            *self.0.lock().unwrap() = Some(false);
+        }
+    }
+
+    #[test]
+    fn health_learns_of_a_full_row_limit_and_of_the_next_admitted_change() {
+        let (store, dir) = temp_store("row-limit-observed");
+        let peer = "peer";
+        let observed = Arc::new(Observed::default());
+        let admission =
+            LedgerAdmission::new(Arc::clone(&store), 2, u64::MAX, EffectRegistry::new())
+                .with_quota_observer(observed.clone());
+        let admit = |seq, confirmed: Option<u64>| {
+            let call = CallMeta {
+                effect: effect(INCARNATION, seq),
+                on_behalf_of: None,
+                mutating: Some(true),
+                confirmed_watermark: confirmed.map(|seq| effect(INCARNATION, seq)),
+            };
+            admission
+                .admit_ledgered(peer, &call, 10, &mut || true)
+                .unwrap();
+            *observed.0.lock().unwrap()
+        };
+        for seq in 1..=2 {
+            assert_eq!(admit(seq, None), Some(false));
+            store
+                .ledger_record(peer, &effect(INCARNATION, seq), "response", b"", false, 0)
+                .unwrap();
+        }
+        assert_eq!(admit(3, None), Some(true));
+        assert_eq!(admit(3, Some(1)), Some(false));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     fn exposed_profile() -> Profile {
         let own = fed_core::identity::DeviceKeypair::generate()
             .unwrap()
@@ -1319,6 +1382,7 @@ mod tests {
                     Ok(crate::store::LedgerAdmitResult {
                         decision: LedgerAdmitDecision::LedgerFull {
                             reservation_driven: true,
+                            lasting: true,
                         },
                         committed: false,
                     })

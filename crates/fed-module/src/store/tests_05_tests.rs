@@ -536,8 +536,8 @@
     }
     #[cfg(test)]
     #[test]
-    fn incarnation_generation_mapping_is_first_admission_wins() {
-        let dir = temp_dir("t4-first-generation");
+    fn incarnation_generation_mapping_follows_the_latest_use() {
+        let dir = temp_dir("t4-latest-generation");
         let store = FedStore::open(&descriptor(&dir)).unwrap();
         let peer = "peer-t4-first";
         let incarnation = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -547,12 +547,16 @@
         store
             .ledger_note_incarnation_generation(peer, incarnation, 9)
             .unwrap();
+        // A lower one is an old account record, not a newer use.
+        store
+            .ledger_note_incarnation_generation(peer, incarnation, 8)
+            .unwrap();
 
         let mappings = store
             .store
             .with_conn(|conn| ledger_incarnation_generations(conn, peer))
             .unwrap();
-        assert_eq!(mappings, vec![(incarnation.to_string(), 4)]);
+        assert_eq!(mappings, vec![(incarnation.to_string(), 9)]);
 
         drop(store);
         std::fs::remove_dir_all(dir).ok();

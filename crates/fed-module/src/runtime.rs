@@ -636,12 +636,18 @@ pub enum CandidatePublicationHealth {
 
 #[derive(Clone, serde::Serialize)]
 pub struct LedgerCapacityHealth {
+    pub quota_rows: u64,
     pub quota_bytes: u64,
     pub reservation_bytes: u64,
     pub capacity_ratio: f64,
     pub guaranteed_concurrent_admissions: u64,
     pub local_execution_target: u64,
     pub reservation_full_observed: bool,
+    /// The peer's last change was refused, and the next ones will be, too: its
+    /// ledger is at one of the two quotas with changes that the peer hasn't
+    /// confirmed, so none can be deleted. Unlike the other fields, this
+    /// degrades health. A new session starts without it.
+    pub refuses_changes: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -691,7 +697,8 @@ pub struct PeerHealthEntry {
     pub poisoned_ledger_epoch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog_refusal_reason: Option<String>,
-    /// Informational reservation capacity; warnings never close the serving gate.
+    /// The peer's ledger quotas. Warnings are informational and never close the
+    /// serving gate.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ledger_capacity: Option<LedgerCapacityHealth>,
     /// Subscriptions currently open for this peer, across all of its

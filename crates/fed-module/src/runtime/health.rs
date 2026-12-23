@@ -229,9 +229,9 @@ impl BusPublishHealth {
 }
 
 #[derive(Default)]
-struct HealthIssues {
+pub(super) struct HealthIssues {
     failing: Option<&'static str>,
-    degraded: [Option<Cow<'static, str>>; 12],
+    pub(super) degraded: [Option<Cow<'static, str>>; 13],
 }
 
 /// The health reason while audit rows go unrecorded. One plain line, well
@@ -426,7 +426,7 @@ impl HealthState {
     }
 
     #[cfg(test)]
-    fn test_peer_key_from_name(peer_name: &str) -> PublicKey {
+    pub(super) fn test_peer_key_from_name(peer_name: &str) -> PublicKey {
         use std::hash::{Hash, Hasher};
 
         let mut bytes = [0; 32];
@@ -790,7 +790,7 @@ impl HealthState {
         &self,
         peer_key: PublicKey,
         peer_name: &str,
-        quota_bytes: u64,
+        (quota_rows, quota_bytes): (u64, u64),
         reservation_bytes: u64,
         local_execution_target: u64,
     ) {
@@ -810,12 +810,14 @@ impl HealthState {
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = peers.get_mut(&peer_key) {
             entry.ledger_capacity = Some(LedgerCapacityHealth {
+                quota_rows,
                 quota_bytes,
                 reservation_bytes,
                 capacity_ratio: ratio,
                 guaranteed_concurrent_admissions: guaranteed,
                 local_execution_target,
                 reservation_full_observed: false,
+                refuses_changes: false,
                 warnings,
             });
         }
@@ -832,7 +834,10 @@ impl HealthState {
         self.set_ledger_capacity_for_peer(
             Self::test_peer_key_from_name(peer_name),
             peer_name,
-            quota_bytes,
+            (
+                fed_core::profile::DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                quota_bytes,
+            ),
             reservation_bytes,
             local_execution_target,
         );
@@ -873,6 +878,29 @@ impl HealthState {
             Self::test_peer_key_from_name(peer_name),
             peer_name,
         );
+    }
+
+    fn set_ledger_refuses_changes(&self, peer_key: PublicKey, peer_name: &str, refuses: bool) {
+        let mut peers = crate::lock_poison::lock(&self.peers);
+        let Some(capacity) = peers
+            .get_mut(&peer_key)
+            .and_then(|entry| entry.ledger_capacity.as_mut())
+        else {
+            return;
+        };
+        if std::mem::replace(&mut capacity.refuses_changes, refuses) == refuses {
+            return;
+        }
+        let (row_limit, byte_limit) = (capacity.quota_rows, capacity.quota_bytes);
+        drop(peers);
+        let peer_id = peer_key.fingerprint();
+        if refuses {
+            tracing::warn!(target: "runtime", %peer_id, name = peer_name, row_limit, byte_limit,
+                "refusing the changes of a device: it has too many earlier ones that it hasn't confirmed");
+        } else {
+            tracing::info!(target: "runtime", %peer_id, name = peer_name,
+                "accepting the changes of a device again");
+        }
     }
 
     pub(super) fn ledger_quota_observer(
@@ -1477,14 +1505,15 @@ impl HealthState {
     /// device is unavailable, there are no devices and rendezvous is refused,
     /// or the account key does not match the saved key. The second also
     /// includes an unavailable device beside a connected one, a session that
-    /// ended in a fault with no good session since, a refused catalog, and
+    /// ended in a fault with no good session since, a refused catalog, a device
+    /// whose changes are refused because its ledger is full, and
     /// rendezvous, publication, profile, mapping, identity and audit problems.
     pub fn status(&self) -> (bool, bool) {
         let issues = self.issues();
         (issues.failing.is_some(), issues.is_degraded())
     }
 
-    fn issues(&self) -> HealthIssues {
+    pub(super) fn issues(&self) -> HealthIssues {
         let policy_down = self
             .device_policy_report()
             .is_some_and(|report| report.status != StoredPolicyStatus::Current);
@@ -1513,6 +1542,7 @@ impl HealthState {
         let mut paired_down = 0;
         let mut transport_fault = false;
         let mut catalog_refused = false;
+        let mut changes_refused = false;
         for peer in peers.values() {
             let standing = peer.tunnel.standing();
             if standing == Standing::Removed {
@@ -1536,6 +1566,10 @@ impl HealthState {
             }
             transport_fault |= peer.transport_fault.is_some();
             catalog_refused |= peer.catalog_refusal_reason.is_some();
+            changes_refused |= peer
+                .ledger_capacity
+                .as_ref()
+                .is_some_and(|capacity| capacity.refuses_changes);
         }
         drop(peers);
         // The first echo above what this machine can open is enough: it is
@@ -1601,6 +1635,9 @@ impl HealthState {
                 wan_port_mapping_down.then_some(Cow::Borrowed(
                     "the network route for incoming device connections was lost",
                 )),
+                changes_refused.then_some(Cow::Borrowed(
+                    "a paired device can't change anything here; its change record is full",
+                )),
                 transport_fault.then_some(Cow::Borrowed("a connection to a paired device failed")),
                 catalog_refused.then_some(Cow::Borrowed(
                     "could not exchange shared feature lists with a paired device",
@@ -1611,6 +1648,16 @@ impl HealthState {
 }
 
 impl LedgerQuotaObserver for HealthLedgerQuotaObserver {
+    fn observe_lasting_full(&self) {
+        self.health
+            .set_ledger_refuses_changes(self.peer_key, &self.peer_name, true);
+    }
+
+    fn observe_admitted(&self) {
+        self.health
+            .set_ledger_refuses_changes(self.peer_key, &self.peer_name, false);
+    }
+
     fn observe_reservation_driven_full(&self) {
         self.health
             .observe_reservation_driven_ledger_full_for_peer(self.peer_key, &self.peer_name);

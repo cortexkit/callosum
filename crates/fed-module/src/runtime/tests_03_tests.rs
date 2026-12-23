@@ -346,7 +346,10 @@
         session.shared.health.set_ledger_capacity_for_peer(
             peer.public_key,
             &peer.name,
-            peer.max_ledger_bytes_per_peer,
+            (
+                peer.max_ledger_rows_per_peer,
+                peer.max_ledger_bytes_per_peer,
+            ),
             session.negotiated.peer_max_body_bytes,
             peer.max_in_flight,
         );
