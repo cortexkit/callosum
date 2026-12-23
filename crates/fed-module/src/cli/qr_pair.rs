@@ -321,7 +321,7 @@ where
                 return match (reply["result"].as_str(), proof) {
                     (Some("granted"), proof) => Ok(proof),
                     // The words were right: the phone's proof was refused.
-                    (Some("mismatch"), Some(proof)) => Err(failure(proof)),
+                    (Some("mismatch"), Some(proof)) => Err(CliError::new(EXIT_FAILURE, proof)),
                     (Some("mismatch"), None) => Err(failure(
                         "words did not match or pairing was declined; no change made",
                     )),

@@ -136,10 +136,10 @@ async fn hub_default_holds_added_operations_until_confirmed_reapproval() {
         |_| async { Err(subc_client_rs::OperatorConfirmError::OperationInvalid) },
     )
     .await;
-    assert!(matches!(
-        refused,
-        subc_client_rs::HandlerOutcome::Error { .. }
-    ));
+    assert_eq!(
+        crate::trust_confirmation::test_support::refusal_code(&refused),
+        "fed_operator_confirmation_refused"
+    );
     assert_eq!(row()["needs_review"], true);
     assert!(!allowed(extra));
     let prompted = std::sync::atomic::AtomicBool::new(false);
