@@ -175,3 +175,141 @@ async fn an_app_sees_no_restart_if_the_computer_stops_for_another_reason() {
         [RESTARTING, LinkStatus::Connected]
     );
 }
+
+// Throwaway tests of an audit before the release.
+
+/// Stands for the network between an app and this computer. `lose` cuts every
+/// connection that is open, without either end hearing of it, as when a phone
+/// leaves its Wi-Fi. New connections work.
+struct Network {
+    address: SocketAddr,
+    lost: Arc<watch::Sender<u64>>,
+    connections: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Network {
+    async fn to(computer: SocketAddr) -> Self {
+        use tokio::io::AsyncWriteExt as _;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let lost = Arc::new(watch::channel(0).0);
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (losing, counting) = (Arc::clone(&lost), Arc::clone(&connections));
+        tokio::spawn(async move {
+            loop {
+                let (mut near, _) = listener.accept().await.unwrap();
+                counting.fetch_add(1, Ordering::SeqCst);
+                let mut losing = losing.subscribe();
+                tokio::spawn(async move {
+                    let mut far = TcpStream::connect(computer).await.unwrap();
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut near, &mut far) => {
+                            let _ = (near.shutdown().await, far.shutdown().await);
+                        }
+                        // Both sockets stay open, and nothing passes any more.
+                        _ = losing.changed() => std::future::pending::<()>().await,
+                    }
+                });
+            }
+        });
+        Self {
+            address,
+            lost,
+            connections,
+        }
+    }
+
+    fn lose(&self) {
+        self.lost.send_modify(|count| *count += 1);
+    }
+}
+
+/// How long an app is without a connection after its network changed, and how
+/// many connections it opened meanwhile.
+async fn time_to_reconnect_after_a_network_change() -> (Duration, usize) {
+    let root = temp_dir("audit-network-change");
+    let store = Arc::new(FedStore::open(&descriptor(&root)).unwrap());
+    let computer = Arc::new(DeviceKeypair::generate().unwrap());
+    let app = Arc::new(DeviceKeypair::generate().unwrap());
+    let mut paired = RosterEntry::local(LocalTrust::Verified, 1);
+    paired.device_class = Some(DeviceClass::App);
+    store.roster_upsert(app.public(), paired).unwrap();
+    let any_port = SocketAddr::from(([127, 0, 0, 1], 0));
+    let running = Instance::start(&computer, &store, &root, app.public(), any_port).await;
+    let network = Network::to(running.address).await;
+
+    let app_store = Arc::new(MemoryStore::new());
+    app_store.pin_peer(computer.public()).unwrap();
+    let mut config = LeafDialConfig::new(app.clone(), "app".into(), computer.public());
+    config.direct = vec![network.address.to_string()].into();
+    let library = Arc::new(ClientCoordinator::new(Arc::clone(&app_store)));
+    let link = library.reconnect_leaf(config).unwrap();
+    let session = link.session().await.unwrap();
+    running.session_is_open(app.public()).await;
+    // A change was on its way when the network changed.
+    let effect = EffectRef {
+        incarnation: app_store.local_identity().unwrap().incarnation,
+        seq: app_store.next_sequence().unwrap(),
+    };
+    app_store
+        .record_intent(session.peer_epoch(), &effect, "module", "change")
+        .unwrap();
+
+    network.lose();
+    let before = network.connections.load(Ordering::SeqCst);
+    let start = tokio::time::Instant::now();
+    assert_eq!(
+        link.check_now().await,
+        cortexkit_fed_client::LinkCheck::Dialing
+    );
+    loop {
+        let status = link.status();
+        // It counts only if the connection stays.
+        if status == LinkStatus::Connected
+            && timeout(
+                Duration::from_millis(500),
+                link.wait_for_status_change(&status),
+            )
+            .await
+            .is_err()
+        {
+            break;
+        }
+        if status != LinkStatus::Connected {
+            let _ = timeout(
+                Duration::from_secs(120),
+                link.wait_for_status_change(&status),
+            )
+            .await
+            .expect("the link comes back");
+        }
+    }
+    let took = start.elapsed();
+    let dials = network.connections.load(Ordering::SeqCst) - before;
+    link.shutdown().await;
+    running.stop(&[]).await;
+    drop(store);
+    let _ = std::fs::remove_dir_all(root);
+    (took, dials)
+}
+
+/// A phone that leaves its Wi-Fi reaches the computer at once over another
+/// path. The computer still holds the old connection, which it can't know to be
+/// dead yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn audit_an_app_is_back_soon_after_its_network_changed() {
+    let mut runs = tokio::task::JoinSet::new();
+    for _ in 0..12 {
+        runs.spawn(time_to_reconnect_after_a_network_change());
+    }
+    let mut results = runs.join_all().await;
+    results.sort();
+    let slow = results
+        .iter()
+        .filter(|(took, _)| *took > Duration::from_secs(5))
+        .count();
+    assert_eq!(
+        slow, 0,
+        "seconds without a connection, and dials: {results:?}"
+    );
+}
