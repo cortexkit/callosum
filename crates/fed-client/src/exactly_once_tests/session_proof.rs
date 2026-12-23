@@ -143,17 +143,21 @@ async fn session_proof_is_the_first_frame_after_hello_and_before_the_catalog() {
 /// drops the Android form, and the session installs either way.
 #[tokio::test]
 async fn session_with_a_proof_installs_like_one_without() {
-    for (proof, surfaced) in [(app_attest(), true), (android(), false)] {
-        let (_, client) = client(Reply::Proof(proof));
+    for proof in [app_attest(), android()] {
+        let (_, client) = client(Reply::Proof(proof.clone()));
         let (opening, mut computer) = LeafPeer::connect(&client).await;
-        if surfaced {
-            let event = timeout(GUARD, computer.events.recv()).await.unwrap();
-            assert!(
-                matches!(&event, Some(SessionEvent::SessionAssertion { assertion })
-                    if *assertion == [0xa2, 1, 2, 3]),
-                "{event:?}"
-            );
-        }
+        let event = timeout(GUARD, computer.events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let received = match event {
+            SessionEvent::SessionAssertion { assertion } => SessionProof::AppAttest { assertion },
+            SessionEvent::AndroidSessionSignature { signature } => {
+                SessionProof::AndroidKey { signature }
+            }
+            event => panic!("expected the proof first, got {event:?}"),
+        };
+        assert_eq!(received, proof);
         computer.empty_catalog().await;
         timeout(GUARD, opening).await.unwrap().unwrap().unwrap();
     }
