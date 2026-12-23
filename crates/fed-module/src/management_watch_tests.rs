@@ -949,7 +949,6 @@ async fn approvals_ignore_address_churn_and_replays_but_follow_registry_card_fac
         2,
         "replayed snapshot sends no cloud request"
     );
-    let mut address_watches = f.store.management_signals.subscribe_addresses();
     let mut candidates = f.store.management_signals.candidates.subscribe();
     let addresses = [Candidate {
         kind: CandidateKind::Public,
@@ -971,11 +970,6 @@ async fn approvals_ignore_address_churn_and_replays_but_follow_registry_card_fac
         )
         .unwrap();
     settle().await;
-    assert!(
-        address_watches.has_changed().unwrap(),
-        "address commits still wake the watches that show addresses"
-    );
-    address_watches.borrow_and_update();
     assert!(
         !candidates.has_changed().unwrap(),
         "address commits do not wake the pairing watches, which show no addresses"

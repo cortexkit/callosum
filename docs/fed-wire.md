@@ -367,7 +367,7 @@ A session that never exchanged `hello` has no ordinary close codes, so a `bye` w
 
 This section applies only between computers whose ordinary session negotiated `leaf-bridge-v1` (§6).
 
-A leaf bridge is a short-lived second session between two paired computers. It carries the bytes of a NATS leaf link from one computer's ck-bus to the hub computer's NATS server when that server's leaf port cannot be reached directly. The hub's TLS runs end to end inside the bridge and ck-bus pins its public key, so callosum never sees plaintext. Like a share session (§3.7) it is never arbitrated against the ordinary session, and it carries no catalog, call, ledger state or subscription.
+A leaf bridge is a short-lived second session between two paired computers. It carries the bytes of a NATS leaf link from one computer's ck-bus to the hub computer's NATS server, which listens only on its own computer. The hub's TLS runs end to end inside the bridge and ck-bus pins its public key, so callosum never sees plaintext. Like a share session (§3.7) it is never arbitrated against the ordinary session, and it carries no catalog, call, ledger state or subscription.
 
 Two roles take part, and they are separate from the Noise roles. The **bridging computer** is the one whose ck-bus asked for the bridge. The **hub computer** is the one the account's current hub choice names (§6 `hub`); it connects the bridge to its own leaf port. Either computer may be the Noise initiator. Bridge byte counts and close causes are recorded locally, never sent.
 

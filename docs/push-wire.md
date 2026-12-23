@@ -3761,17 +3761,19 @@ The watch emits a complete body on open and whenever the projection changes:
 
 ```json
 {"hub":null}
-{"hub":{"source":"peer","fingerprint":"0123456789abcdef0123456789abcdef","spki_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","generation":"3","candidates":[{"host":"192.168.1.46","port":7422,"kind":"lan"}]}}
+{"hub":{"source":"peer","fingerprint":"0123456789abcdef0123456789abcdef","spki_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","generation":"3","candidates":[]}}
 ```
 
 The hub is null if no choice or a cleared choice is held, the chosen computer is
 unpaired here or removed from the account by an account-signed tombstone, or
 another computer was chosen and its pin is not known. When this computer is the
-hub, `source` is `self` and `candidates` is empty, and the choice shows even
+hub, `source` is `self`, and the choice shows even
 before its pin is known, with `spki_sha256` omitted: ckbus sets up the hub only
-after it reads that choice, and the pin exists only after that setup. For a peer, current candidate
-addresses are best first and use the announced leaf port. Addresses are advisory;
-the hub's TLS public-key pin (the SHA-256 of its SubjectPublicKeyInfo) is the
+after it reads that choice, and the pin exists only after that setup. `candidates`
+is always empty: a hub listens only on its own computer, and ckbus reaches another
+computer's hub through a [leaf bridge](#leaf-bridges-callosumleaf_bridge_open).
+Earlier versions listed the hub computer's addresses there; a reader ignores them.
+The hub's TLS public-key pin (the SHA-256 of its SubjectPublicKeyInfo) is the
 authority. These ckbus-only operations report the usable hub, not conflicts or
 unpaired choices. Direct callers find the same `hub` plus the optional
 `hub_conflict` and `unpaired_hub` information in `devices_read` and
@@ -3847,8 +3849,7 @@ local-only; other callers receive `fed_not_authorized` before params are parsed.
 
 ### Leaf bridges: `callosum.leaf_bridge_open`
 
-When ck-bus cannot reach the hub computer's NATS leaf port directly,
-`reserved:ckbus` calls `callosum.leaf_bridge_open {"fingerprint":"<32 hex>"}`.
+To reach the hub on another computer, `reserved:ckbus` calls `callosum.leaf_bridge_open {"fingerprint":"<32 hex>"}`.
 Callosum opens a leaf bridge to that computer (fed-wire §3.9) and answers
 
 ```json

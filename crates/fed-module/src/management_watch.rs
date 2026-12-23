@@ -39,9 +39,6 @@ pub struct Signals {
     external_revision: Mutex<std::sync::Weak<ExternalRevision>>,
     diagnostics_maintenance: tokio::sync::Notify,
     device_configuration: watch::Sender<u64>,
-    /// Peer addresses changed: rendezvous candidates or live hub offers.
-    /// Presence traffic, so only the watches that show addresses follow it.
-    addresses: watch::Sender<u64>,
     /// A QR pairing window changed in this process. Writes from another
     /// process send nothing, so readers keep a slow backstop.
     qr: watch::Sender<u64>,
@@ -223,26 +220,17 @@ impl Signals {
         (*self.remote_pairing.borrow(), *self.durable_roster.borrow())
     }
     /// A registry write committed. `pairing_changed` is false when it changed
-    /// only timestamps or addresses, which the pairing watches do not show.
-    /// Addresses are always announced: a registry write can carry candidates.
+    /// only timestamps or addresses, which no watch shows.
     pub(crate) fn registry_changed(&self, cards_changed: bool, pairing_changed: bool) {
         if pairing_changed {
             self.pairing_changed();
         }
-        self.addresses_changed();
         if cards_changed {
             self.approvals_changed();
         }
     }
     pub(crate) fn has_pairing_listener(&self) -> bool {
         self.candidates.receiver_count() != 0
-    }
-    pub(crate) fn addresses_changed(&self) {
-        self.addresses
-            .send_modify(|revision| *revision = revision.wrapping_add(1));
-    }
-    pub(crate) fn subscribe_addresses(&self) -> watch::Receiver<u64> {
-        self.addresses.subscribe()
     }
     pub(crate) fn approvals_changed(&self) {
         self.approvals

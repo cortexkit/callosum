@@ -2914,8 +2914,6 @@ impl RendezvousRuntime {
         let Ok((persisted, withdrawals, lifecycle, standing_changed)) = publication else {
             return false;
         };
-        // Withdrawn peers lost their live hub offers above.
-        self.shared.store.management_signals.addresses_changed();
         // Deliver withdrawals after releasing the lifecycle lock, and never wait
         // for room in a peer's control queue: the rendezvous control session
         // awaits this inline, so one busy peer would stall control traffic for
@@ -2958,7 +2956,6 @@ impl RendezvousRuntime {
             #[cfg(test)]
             self.live_candidate_applications
                 .fetch_add(1, Ordering::SeqCst);
-            self.shared.store.management_signals.addresses_changed();
             control.send(PeerControl::LiveCandidates(candidates)).await;
         }
     }

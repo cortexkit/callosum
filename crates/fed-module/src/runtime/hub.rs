@@ -251,14 +251,14 @@ impl RendezvousRuntime {
             if !self.router.transiently_tombstoned(own)
                 && !self.shared.store.rdv_is_tombstoned(own)?
             {
-                return Ok(crate::hub::read_body(hub, true, Vec::new()));
+                return Ok(crate::hub::read_body(hub, true));
             }
             return Ok(json!({"hub": null}));
         }
         if hub.pin.is_none() && !include_unpaired {
             return Ok(json!({"hub": null}));
         }
-        let Some(key) = self.paired_hub_key(fingerprint)? else {
+        if !self.is_paired_computer(fingerprint)? {
             if include_unpaired {
                 let name = self
                     .hub_account_display_name(fingerprint)?
@@ -268,18 +268,11 @@ impl RendezvousRuntime {
                 );
             }
             return Ok(json!({"hub": null}));
-        };
-        let Some(pin) = &hub.pin else {
-            return Ok(json!({"hub": null}));
-        };
-        Ok(crate::hub::read_body(
-            hub,
-            false,
-            self.hub_candidates(key, pin.leaf_port)?,
-        ))
+        }
+        Ok(crate::hub::read_body(hub, false))
     }
 
-    fn paired_hub_key(&self, fingerprint: &str) -> Result<Option<PublicKey>, StoreError> {
+    fn is_paired_computer(&self, fingerprint: &str) -> Result<bool, StoreError> {
         let verified_computer = |entry: &RosterEntry| {
             entry.effective_verified() && entry.device_class == Some(DeviceClass::Computer)
         };
@@ -290,64 +283,21 @@ impl RendezvousRuntime {
             .into_iter()
             .find(|(key, entry)| key.fingerprint() == fingerprint && verified_computer(entry))
         else {
-            return Ok(None);
+            return Ok(false);
         };
-        if self.router.transiently_tombstoned(key)
-            || self.shared.store.rdv_is_tombstoned(key)?
-            || !self
+        Ok(!self.router.transiently_tombstoned(key)
+            && !self.shared.store.rdv_is_tombstoned(key)?
+            && self
                 .shared
                 .store
                 .roster_entry(key)?
                 .as_ref()
-                .is_some_and(verified_computer)
-        {
-            return Ok(None);
-        }
-        Ok(Some(key))
+                .is_some_and(verified_computer))
     }
 
-    fn hub_candidates(&self, key: PublicKey, port: u16) -> Result<Vec<Value>, StoreError> {
-        let candidates = self.peer_direct_candidates(key)?;
-        let mut seen = BTreeSet::new();
-        Ok(candidates
-            .into_iter()
-            .filter_map(|candidate| {
-                let addr = candidate.addr?;
-                let (host, _) = addr.rsplit_once(':')?;
-                let host = host.trim_start_matches('[').trim_end_matches(']');
-                if !seen.insert(host.to_string()) {
-                    return None;
-                }
-                let kind = if tailnet_host(host) {
-                    "tailnet"
-                } else {
-                    match candidate.kind {
-                        DirectCandidateKind::Rendezvous(CandidateKind::Lan) => "lan",
-                        DirectCandidateKind::Rendezvous(CandidateKind::Public) => "public",
-                        _ if host.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
-                            std::net::IpAddr::V4(ip) => {
-                                ip.is_private() || ip.is_loopback() || ip.is_link_local()
-                            }
-                            std::net::IpAddr::V6(ip) => {
-                                ip.is_unique_local()
-                                    || ip.is_loopback()
-                                    || ip.is_unicast_link_local()
-                            }
-                        }) =>
-                        {
-                            "lan"
-                        }
-                        _ => "public",
-                    }
-                };
-                Some(json!({"host": host, "port": port, "kind": kind}))
-            })
-            .collect())
-    }
-
-    /// The peer's dialable candidates, best first: its profile address, then
-    /// fresh stored and live rendezvous candidates. Shared by the hub
-    /// projection and the leaf bridge's direct dial.
+    /// The peer's dialable candidates for the leaf bridge's direct dial, best
+    /// first: its profile address, then fresh stored and live rendezvous
+    /// candidates.
     pub(super) fn peer_direct_candidates(
         &self,
         key: PublicKey,
@@ -539,15 +489,5 @@ impl RendezvousRuntime {
         outcome.unwrap_or_else(|_| {
             crate::sharing::error("fed_target_unavailable", "could not save hub choice")
         })
-    }
-}
-
-fn tailnet_host(host: &str) -> bool {
-    match host.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(ip)) => {
-            ip.octets()[0] == 100 && (64..=127).contains(&ip.octets()[1])
-        }
-        Ok(std::net::IpAddr::V6(ip)) => ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
-        _ => false,
     }
 }

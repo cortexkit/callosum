@@ -18,13 +18,17 @@ pub(crate) enum UnconfirmedSelfChoice {
 /// exists only after that setup. So a self choice without a pin omits
 /// `spki_sha256`. Another computer's choice stays hidden until it has a pin,
 /// because a leaf can't verify a hub it has no pin for.
-pub fn read_body(hub: &HubAnnouncement, is_self: bool, candidates: Vec<Value>) -> Value {
+///
+/// `candidates` is always empty. A hub listens only on its own computer, so
+/// ck-bus reaches another computer's hub only through a leaf bridge. The member
+/// stays because readers of the published reply may expect it.
+pub fn read_body(hub: &HubAnnouncement, is_self: bool) -> Value {
     match (&hub.choice.fingerprint, &hub.pin) {
         (Some(fingerprint), pin) if hub.choice.kind == "computer" && (pin.is_some() || is_self) => {
             let mut body = json!({
                 "source": if is_self { "self" } else { "peer" }, "fingerprint": fingerprint,
                 "generation": hub.choice.generation.to_string(),
-                "candidates": if is_self { Vec::new() } else { candidates },
+                "candidates": [],
             });
             if let Some(pin) = pin {
                 body["spki_sha256"] = json!(pin.spki_sha256);
@@ -111,10 +115,9 @@ pub async fn watch(
 }
 
 /// Serve `callosum.hub_watch`. The hub body changes when the hub choice or
-/// pin changes, when roster, tombstone or registry state changes, or when
-/// the hub computer's addresses change, and each of those raises a signal
-/// the watch follows; `backstop` covers writes from another process and
-/// addresses that expire with time.
+/// pin changes, or when roster, tombstone or registry state changes, and each
+/// of those raises a signal the watch follows; `backstop` covers writes from
+/// another process.
 pub(crate) async fn serve<E, EF>(
     runtime: Option<Arc<RendezvousRuntime>>,
     caller: Option<&Principal>,
@@ -136,7 +139,6 @@ where
             crate::devices_watch::ChangeSignals::default()
                 .with(signals.subscribe_hub())
                 .with(signals.subscribe_pairing())
-                .with(signals.subscribe_addresses())
         }
         None => crate::devices_watch::ChangeSignals::default(),
     };
