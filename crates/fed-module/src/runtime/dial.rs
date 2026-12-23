@@ -3301,7 +3301,7 @@ impl ConnectionManager {
         reason: &str,
     ) -> CloseReason {
         self.link.admission.close_session_admission(reason);
-        let _ = active.handle.bye(code).await;
+        say_goodbye(&active.handle, code, &self.runtime.shared.health).await;
         let closed = active
             .task
             .await

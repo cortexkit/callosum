@@ -225,7 +225,11 @@ pub(super) fn ticket(listener: &TcpListener, peer: PublicKey) -> RelayGrantTicke
     ticket_for(listener, peer, PipeSide::B)
 }
 
-fn ticket_for(listener: &TcpListener, peer: PublicKey, side: PipeSide) -> RelayGrantTicket {
+pub(super) fn ticket_for(
+    listener: &TcpListener,
+    peer: PublicKey,
+    side: PipeSide,
+) -> RelayGrantTicket {
     let address = listener.local_addr().unwrap();
     RelayGrantTicket::received_now(
         "test-account".into(),
@@ -470,7 +474,7 @@ async fn leaf_dial_tries_next_carrier_after_recovery_response_timeout() {
     ));
 }
 
-async fn seed_leaf_recovery(client: &Client, peer: PublicKey) -> EffectRef {
+pub(super) async fn seed_leaf_recovery(client: &Client, peer: PublicKey) -> EffectRef {
     client
         .store_call(move |store| {
             store.pin_peer(peer)?;

@@ -18,6 +18,7 @@ pub mod enrollment;
 mod leaf_dialer;
 mod leaf_session;
 mod link_check;
+mod link_status;
 mod origin;
 pub mod proof;
 pub mod qr_pairing;
@@ -38,6 +39,7 @@ pub use fed_core::catalog::{WireExecutionMode as ToolExecutionMode, WireOpKind a
 pub use leaf_dialer::{LeafDialConfig, ReconnectingSession, TargetRelayPairing};
 pub use leaf_session::LeafSessionError;
 pub use link_check::LinkCheck;
+pub use link_status::{AwayReason, LinkStatus};
 pub use origin::{
     classify_call, AppliedCatalog, AppliedModule, AppliedOperation, AppliedTool, CallMutability,
     OperationDelivery, OriginCallError, OriginRequest,

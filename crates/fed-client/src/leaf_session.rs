@@ -30,6 +30,7 @@ use crate::{
     coordinator::{CatalogHistory, QUEUE_TIMEOUT},
     dial::{exchange_admitted_hello, AdmittedHelloError, DialError},
     link_check::Liveness,
+    link_status::Observer,
     origin::Snapshot,
     pending_status_queries,
     proof::{make_session_proof, ProofChallenge},
@@ -110,8 +111,6 @@ pub(crate) struct LeafHello {
     pub(crate) max_body_bytes: u64,
 }
 
-pub(crate) type ObserveEpoch<'a> = Option<&'a (dyn Fn(&str, bool) + Sync)>;
-
 impl<S: ClientStore> ClientCoordinator<S> {
     /// Open an ordinary origin-only session over an authenticated Noise transport.
     /// The coordinator checks the peer's pin and tombstone before and after hello.
@@ -171,7 +170,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         noise: NoiseSession,
         hello: LeafHello,
         attempt_id: Option<String>,
-        observe_epoch: ObserveEpoch<'_>,
+        round: Observer<'_>,
     ) -> Result<(OriginSession, JoinHandle<LeafExit>), LeafSessionError>
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -183,7 +182,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 tokio::select! {
                     biased;
                     () = self.work.stopping() => Err(CoordinatorError::Stopped.into()),
-                    session = Box::pin(self.open_leaf(stream, noise, hello, attempt_id, observe_epoch, |_| {})) => session,
+                    session = Box::pin(self.open_leaf(stream, noise, hello, attempt_id, round, |_| {})) => session,
                 }
             })
             .await?
@@ -195,7 +194,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         mut noise: NoiseSession,
         hello: LeafHello,
         attempt_id: Option<String>,
-        observe_epoch: ObserveEpoch<'_>,
+        round: Observer<'_>,
         on_driver: impl FnOnce(&SessionDriver<T>) + Send,
     ) -> Result<(OriginSession, JoinHandle<LeafExit>), LeafSessionError>
     where
@@ -251,8 +250,8 @@ impl<S: ClientStore> ClientCoordinator<S> {
         let poisoned = self
             .leaf_epoch_poisoned(fingerprint.clone(), negotiated.peer_ledger_epoch.clone())
             .await?;
-        if let Some(observe) = observe_epoch {
-            observe(&negotiated.peer_ledger_epoch, poisoned);
+        if let Some(round) = round {
+            round.epoch(&negotiated.peer_ledger_epoch, poisoned);
         }
         if poisoned {
             return Err(CoordinatorError::PoisonedEpoch.into());
@@ -280,6 +279,13 @@ impl<S: ClientStore> ClientCoordinator<S> {
             early_catalog: None,
             installed: None,
         };
+        let peer_handle = handle.clone();
+        // A computer can announce its restart before this session is installed.
+        let note_restart = || {
+            if let Some(round) = round.filter(|_| peer_handle.peer_restarting()) {
+                round.restarting();
+            }
+        };
         self.start_driver(driver)?;
         timeout(
             QUEUE_TIMEOUT,
@@ -290,7 +296,10 @@ impl<S: ClientStore> ClientCoordinator<S> {
         )
         .await
         .map_err(|_| CoordinatorError::WriteTimedOut)?
-        .map_err(CoordinatorError::Send)?;
+        .map_err(|error| {
+            note_restart();
+            CoordinatorError::Send(error)
+        })?;
 
         let install = self.install_session(
             fingerprint.clone(),
@@ -303,9 +312,14 @@ impl<S: ClientStore> ClientCoordinator<S> {
             tokio::select! {
                 biased;
                 result = &mut install => break result,
-                event = events.recv() => router.route(event, &mut events).await?,
+                event = events.recv() => {
+                    router.route(event, &mut events).await.inspect_err(|_| note_restart())?;
+                }
             }
         };
+        if result.is_err() {
+            note_restart();
+        }
         if matches!(result, Err(CoordinatorError::FeatureDowngrade)) {
             // Installation queued a farewell. Fencing immediately could stop
             // the driver before it writes the refusal.
@@ -327,8 +341,8 @@ impl<S: ClientStore> ClientCoordinator<S> {
             .leaf_epoch_poisoned(fingerprint, negotiated.peer_ledger_epoch.clone())
             .await?
         {
-            if let Some(observe) = observe_epoch {
-                observe(&negotiated.peer_ledger_epoch, true);
+            if let Some(round) = round {
+                round.epoch(&negotiated.peer_ledger_epoch, true);
             }
             return Err(CoordinatorError::PoisonedEpoch.into());
         }
@@ -439,7 +453,12 @@ impl<S: ClientStore> ClientCoordinator<S> {
         let store = Arc::clone(&self.store);
         let history = Arc::clone(&self.catalog_history);
         let route_task = self.work.spawn(async move {
-            let exit = routing.await;
+            let exit = match routing.await {
+                // The account is gone, whatever the computer said.
+                LeafExit::AccountDeleted => LeafExit::AccountDeleted,
+                _ if peer_handle.peer_restarting() => LeafExit::Restarting,
+                exit => exit,
+            };
             // The host can withdraw a peer while this link is up. Recheck the
             // pin in a separate task so a store read cannot delay the redial.
             let cleanup_work = Arc::clone(&work);
@@ -487,6 +506,8 @@ pub(crate) enum LeafExit {
     Closed,
     Rotation,
     AccountDeleted,
+    /// The computer said goodbye because it restarts.
+    Restarting,
 }
 
 struct LeafRouter {

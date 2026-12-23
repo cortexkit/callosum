@@ -1083,6 +1083,27 @@ mod share {
     }
 
     #[tokio::test]
+    async fn a_restarting_bye_means_nothing_on_a_share_session() {
+        for (share, expected) in [(true, false), (false, true)] {
+            let ((stream, noise, negotiated), _peer) = establish_pair(CarrierKind::Tcp).await;
+            let (mut driver, handle, _events) =
+                SessionDriver::new(stream, noise, negotiated, params("server", INC_A));
+            if share {
+                driver = driver.serving_shares();
+            }
+            let bye = FedFrame {
+                header: parse_header(&restarting_bye_header()).unwrap(),
+                body: Vec::new(),
+            };
+            assert!(matches!(
+                driver.dispatch(bye, None),
+                Dispatch::Close(CloseReason::PeerBye { code }) if code == "fed_shutdown"
+            ));
+            assert_eq!(handle.peer_restarting(), expected);
+        }
+    }
+
+    #[tokio::test]
     async fn serving_share_driver_requires_ready_and_one_outstanding_and_closed_vocabulary() {
         let ((stream, noise, negotiated), _peer) = establish_pair(CarrierKind::Tcp).await;
         let (driver, _handle, _events) =

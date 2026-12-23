@@ -321,6 +321,11 @@ impl RelayControlHandle {
         self.check.check().await
     }
 
+    /// Whether the account connection is up now.
+    pub(crate) fn is_connected(&self) -> bool {
+        self.check.is_connected()
+    }
+
     async fn request(
         &self,
         peer: PublicKey,
@@ -341,6 +346,12 @@ impl RelayControlHandle {
 impl RelayControlReceiver {
     pub(super) async fn recv_request(&mut self) -> Option<QueuedRelayOpen> {
         self.rx.recv().await
+    }
+
+    /// Stand in for an engine whose account connection is up.
+    #[cfg(test)]
+    pub(crate) fn mark_connected(&self) {
+        self.check.connected();
     }
 
     #[cfg(any(test, feature = "test-probes"))]

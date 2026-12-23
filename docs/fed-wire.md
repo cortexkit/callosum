@@ -865,7 +865,7 @@ Protocol-defined integer fields in fed headers/bodies MUST be non-negative integ
 | type | direction | body | purpose |
 |---|---|---|---|
 | `hello` | both, first message | none | version/feature/limit negotiation (§6) |
-| `bye` | both | none | graceful close / typed close reason |
+| `bye` | both | none | graceful close / typed close reason; may carry `restarting` (§9) |
 | `keepalive` | both | none | liveness (§9); may carry `confirmed_watermark` and `confirmed_effects` (§8.8), and `echo` and `echoed` (§9; require `echo-v1`) |
 | `catalog` | both | JSON | exposed-catalog snapshot (§7) |
 | `call` | origin → serving | opaque | tool-call forward (§8); may carry `confirmed_watermark` and `confirmed_effects` (§8.8), and `framed` (§8.1; requires `framed-calls-v1`) |
@@ -2141,6 +2141,13 @@ and claim scopes share the same limits, eviction, and carrier rules (§8.11).
   3. **Serving duties:** for non-ledgered in-flight inbound effects, send loopback CANCEL, close the peer's loopback consumer routes, and drop the (effect↔corr) state. **Session loss does not cancel ledgered dispatches.** Session teardown detaches wire delivery only: a live ledgered dispatch keeps running to its module terminal or its `ledger_dispatch_max` bound, its outcome row is persisted as normal (a later `effect_status` serves the truth), and it keeps its §8.7 execution permit until then. The (effect↔corr) mapping for those dispatches survives the session.
   4. If this side is the dialer, begin redial backoff (§2.1). On reconnect, hello and full catalog snapshots re-establish everything; unsettled ledgered effects resolve through §8.8 recovery reconciliation.
 - `bye` (`{"type":"bye","code":…,"message":…}`) is the graceful variant: receiver stops sending new calls, in-flight effects settle or fail with `fed_shutdown`, then teardown as above without the staleness wait. **Exception:** `fed_rekey` and `fed_rekey_needed` follow §3.5 rotation instead: they do not fail in-flight effects with `fed_shutdown`, run the teardown above, close loopback provider connections, or emit route GOODBYE. A pure serving dispatch still running at rotation close is not cancelled and sends no loopback CANCEL on session end; without a wire to write to, it holds its §8.7 permit until its own terminal or `deadline_ms`.
+- **Restart announcement.** A `bye` with the code `fed_shutdown` on an ordinary session MAY carry the member `"restarting": true`: the sender stops now and expects to be back within a minute. Only the value `true` counts. A receiver MUST ignore every other value, and the member on a `bye` with another code or on another kind of session, like an unknown member. A sender that doesn't announce a restart MUST leave the member out and MUST NOT send `false`. The member changes nothing about how the session ends. A receiver that dials MAY show the computer as restarting, for 60 s at most and only until a session is up again, and MAY retry every 2 s in that time instead of backing off.
+
+  ```json
+  {"type":"bye","code":"fed_shutdown","message":"","restarting":true}
+  ```
+
+  Callosum sends it to devices of every class when the core service's first drain notice to it gave the reason `restart` or `reload`. After any other reason, or without a notice, nobody knows when the computer is back, so the member is absent. A computer that receives it does nothing with it.
 - Terminal revocation codes identify their subject and MUST NOT be conflated:
   - `fed_tombstoned` means the **recipient** peer was revoked/tombstoned. The sender emits it when that remote peer's tombstone becomes authoritative, after synchronously closing new origin and serving admission.
   - `fed_local_membership_fenced` means the **sender's** own organization membership was hard-fenced (for example, because it was compromised). The recipient is healthy; the sender emits this code after synchronously closing new origin and serving admission.
@@ -2513,3 +2520,4 @@ Numbered revisions are listed in order. Later amendments were named by the hello
 | Android proof form | Added the Android forms of `pairing_attestation` (§3.6, §3.10) and `session_assertion` (§3.6.1), as proofs that earn no mark until computers can check them. In QR pairing and in sessions, computers without this change ignore them. In remote pairing, such a computer ends the ceremony when it gets the form. Also asked the phone to send its proof before it shows the words of a QR pairing (§3.6). |
 | Checks before a phone saves a computer | Required the phone to look up a scanned key in its account's device list before it dials, and to ask the person after `granted` before it saves the computer (§3.6, §14d). No message changes. |
 | `android-proof-v1` | Made the Android form of `pairing_attestation` (§3.6, §3.10) and of `session_assertion` (§3.6.1) count, with the states accepted, waiting, refused and withdrawn. App Attest frames and their results are unchanged. A computer without this change drops both Android forms outside remote pairing and gives no mark. |
+| Restart announcement | Added the optional member `restarting` to the `fed_shutdown` goodbye of an ordinary session (§5.1, §9), so that a device can say that its computer restarts. Receivers without this change ignore it, and every other `bye` keeps its bytes. |

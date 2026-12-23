@@ -23,6 +23,22 @@ This makes cloud and relay connections prefer the X25519MLKEM768 hybrid key
 exchange while still offering X25519 for older servers. The library does not
 install or replace the application's process default.
 
+## Showing whether the computer is there
+
+`ReconnectingSession::status` says whether the link is connected, and if not,
+why. `wait_for_status_change` waits for the next status:
+
+```rust
+let mut status = link.status();
+while status != LinkStatus::Stopped {
+    show(&status);
+    status = link.wait_for_status_change(&status).await;
+}
+```
+
+The library has no texts for people, so give each `AwayReason` your own words.
+New reasons can come in later versions, so keep a general text for them.
+
 ## Pairing by QR code, and the proof of the genuine app
 
 `qr_pairing::pair_by_qr` pairs with a computer whose code was scanned. A code

@@ -1603,13 +1603,20 @@ async fn share_close_path_settles_admitted_call(path: ShareClosePath, expected: 
                 .apply_control(PeerControl::SnapshotWithdrawn, &mut active, &mut dormant)
                 .await;
         }
-        ShareClosePath::Shutdown => manager.close_active_for_shutdown(active, dormant).await,
+        ShareClosePath::Shutdown => {
+            // A restart is announced on ordinary sessions only.
+            shared
+                .health
+                .serving_drain()
+                .begin_draining_for(&subc_client_rs::RouteCloseReason::Restart);
+            manager.close_active_for_shutdown(active, dormant).await
+        }
         ShareClosePath::MembershipToken => context.admission.membership_token().cancel(),
         ShareClosePath::TombstoneToken => context.admission.tombstone_token().cancel(),
     }
     assert!(
-        matches!(phone.next().await.header,FedHeader::Bye {code,..} if code==expected),
-        "share close must carry its specific lifecycle reason"
+        matches!(phone.next().await.header,FedHeader::Bye {code,restarting:false,..} if code==expected),
+        "share close must carry its specific lifecycle reason, without a restart announcement"
     );
     gate.add_permits(1);
     recorded_share(&root, &id).await;

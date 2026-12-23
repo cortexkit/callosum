@@ -8,7 +8,8 @@ use std::{
 
 use cortexkit_fed_client::{
     control::{account_binding_for_pin, RelayControlHandle},
-    ClientCoordinator, CoordinatorError, CredentialStore, LeafDialConfig, ReconnectingSession,
+    AwayReason, ClientCoordinator, CoordinatorError, CredentialStore, LeafDialConfig, LinkStatus,
+    ReconnectingSession,
 };
 use fed_core::{
     identity::{DeviceKeypair, PublicKey},
@@ -77,6 +78,15 @@ impl Routes {
 
     pub(crate) fn computer(&self) -> watch::Receiver<Computer> {
         self.computer.subscribe()
+    }
+
+    /// Why there is no connection to the computer now, as the lines name it.
+    pub(crate) fn away_reason(&self) -> Option<&'static str> {
+        match &*self.computer.borrow() {
+            Computer::Linked(link) => reason_name(&link.status()),
+            Computer::Changing => Some("connecting"),
+            Computer::NotPaired | Computer::Removed => None,
+        }
     }
 
     pub(crate) fn name_device(&self, name: String) {
@@ -184,6 +194,25 @@ impl Routes {
                 && lower_pubkey_initiates(self.identity.public(), peer),
         })
     }
+}
+
+/// The `reason` of an error line. Callers compare these texts, so they stay the
+/// same if the library renames something.
+fn reason_name(status: &LinkStatus) -> Option<&'static str> {
+    Some(match status {
+        LinkStatus::Connecting => "connecting",
+        LinkStatus::Away(reason) => match reason {
+            AwayReason::Restarting => "restarting",
+            AwayReason::NoNetwork => "no_network",
+            AwayReason::NotAnswering => "not_answering",
+            AwayReason::ClosedWithoutAnswer => "closed_without_answer",
+            AwayReason::NotPaired => "not_paired",
+            AwayReason::RecordMismatch => "record_mismatch",
+            AwayReason::Failed => "failed",
+            _ => "other",
+        },
+        _ => return None,
+    })
 }
 
 /// The direct addresses and the relay a row offers, or `None` for a device

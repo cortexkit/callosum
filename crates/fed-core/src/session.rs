@@ -610,6 +610,9 @@ pub enum SessionCommand {
     Bye {
         code: String,
     },
+    /// Close as [`Self::Bye`] with `fed_shutdown` does, and tell the peer that
+    /// this side expects to be back within a minute.
+    ByeRestarting,
     /// Close for a protocol violation detected after frame decoding.
     ProtocolViolation {
         what: String,
@@ -621,6 +624,8 @@ struct SessionFence {
     fenced: AtomicBool,
     /// The owner found the peer silent, so the close reports staleness.
     stale: AtomicBool,
+    /// The peer's `bye` said that it is restarting.
+    peer_restarting: AtomicBool,
     changed: Notify,
 }
 
@@ -629,6 +634,7 @@ impl SessionFence {
         Self {
             fenced: AtomicBool::new(false),
             stale: AtomicBool::new(false),
+            peer_restarting: AtomicBool::new(false),
             changed: Notify::new(),
         }
     }
@@ -802,6 +808,20 @@ impl SessionHandle {
             code: code.to_string(),
         })
         .await
+    }
+
+    /// Close as [`Self::bye`] with `fed_shutdown` does, and add that this side
+    /// is restarting: it expects to be back within a minute (fed-wire §9).
+    pub async fn bye_restarting(&self) -> Result<(), SessionClosed> {
+        self.enqueue(SessionCommand::ByeRestarting).await
+    }
+
+    /// Whether the peer closed this session with a `bye` that said it is
+    /// restarting. Settled once [`SessionEvent::Closed`] has arrived. The close
+    /// reason is the same as without the announcement, because the session
+    /// itself ends in the same way.
+    pub fn peer_restarting(&self) -> bool {
+        self.fence.peer_restarting.load(Ordering::Acquire)
     }
 
     /// Request the driver's protocol-violation bye and close.
@@ -2046,6 +2066,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
         let mut flushing = false;
         let mut write_deadline: Option<Instant> = None;
         let mut closing: Option<CloseReason> = None;
+        // Whether our own bye says that this side is restarting.
+        let mut restarting = false;
         // Set once our own bye has been written and flushed, which is when
         // the close lingers before releasing the stream.
         let mut bye_written = false;
@@ -2089,6 +2111,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     staged_events.retain(|event| !matches!(event, SessionEvent::RekeyDue { .. }));
                     if closing.is_none() {
                         let bye = match &reason {
+                            CloseReason::LocalBye { .. } if restarting => restarting_bye_header(),
                             CloseReason::LocalBye { code } => bye_header(code, ""),
                             CloseReason::Violation { what } => {
                                 bye_header("fed_protocol_violation", what)
@@ -2652,6 +2675,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                         Some(SessionCommand::SetWatermark(watermark)) => self.confirmed_watermark = Some(watermark),
                         Some(SessionCommand::SetPriorWatermarks(watermarks)) => self.prior_watermarks = watermarks.into(),
                         Some(SessionCommand::Bye { code }) => close!(CloseReason::LocalBye { code }),
+                        Some(SessionCommand::ByeRestarting) => {
+                            restarting = true;
+                            close!(CloseReason::LocalBye { code: "fed_shutdown".into() });
+                        }
                         Some(SessionCommand::ProtocolViolation { what }) => close!(CloseReason::Violation { what }),
                         None => close!(CloseReason::LocalBye { code: "fed_shutdown".into() }),
                     }
@@ -2909,7 +2936,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     Dispatch::Continue
                 }
             }
-            FedHeader::Bye { code, .. } => {
+            FedHeader::Bye {
+                code, restarting, ..
+            } => {
+                if *restarting {
+                    self.fence.peer_restarting.store(true, Ordering::Release);
+                }
                 Dispatch::Close(CloseReason::PeerBye { code: code.clone() })
             }
             FedHeader::ShareReady | FedHeader::ShareCall { .. } | FedHeader::ShareResult { .. } => {
@@ -3312,12 +3344,25 @@ async fn noise_recv<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(plaintext.len())
 }
 
-/// Build the header used by every production `bye` emission.
+/// Build the header used by every production `bye` emission but one: a side
+/// that is restarting sends [`restarting_bye_header`].
 pub fn bye_header(code: &str, message: &str) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "type": "bye",
         "code": code,
         "message": message,
+    }))
+    .expect("bye header serialization cannot fail")
+}
+
+/// The `bye` of a side that stops now and expects to be back within a minute
+/// (fed-wire §9).
+fn restarting_bye_header() -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "type": "bye",
+        "code": "fed_shutdown",
+        "message": "",
+        "restarting": true,
     }))
     .expect("bye header serialization cannot fail")
 }

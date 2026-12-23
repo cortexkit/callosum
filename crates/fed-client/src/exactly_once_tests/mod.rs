@@ -52,6 +52,8 @@ mod remote_pairing_device;
 mod scripted_cloud;
 #[path = "session_proof.rs"]
 mod session_proof;
+#[path = "dial/status.rs"]
+mod status;
 
 const PEER: &str = "peer";
 const ORIGIN_INCARNATION: &str = "9d3a2f6e-9a1d-4b42-8c56-cf6c6d3d4a9e";

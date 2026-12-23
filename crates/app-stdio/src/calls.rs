@@ -244,11 +244,12 @@ impl Device {
         }
     }
 
-    /// A failure of the computer's connection, which also says how the
-    /// account connection is doing.
+    /// A failure of the computer's connection, which also says why there is
+    /// none and how the account connection is doing.
     fn unreachable(&self, what: &str) -> Fault {
         let account = *self.account_state.borrow();
         Fault::new("computer_unreachable", format!("{what}; {account}"))
+            .with_reason(self.routes.away_reason())
     }
 
     fn link_fault(&self, error: &CoordinatorError) -> Fault {

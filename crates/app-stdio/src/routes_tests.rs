@@ -107,3 +107,22 @@ fn only_the_lower_key_uses_the_relay() {
         seen[usize::from(lower)] = true;
     }
 }
+
+#[test]
+fn every_status_without_a_connection_has_a_name() {
+    use AwayReason::*;
+    let named = [
+        (Restarting, "restarting"),
+        (NoNetwork, "no_network"),
+        (NotAnswering, "not_answering"),
+        (ClosedWithoutAnswer, "closed_without_answer"),
+        (NotPaired, "not_paired"),
+        (RecordMismatch, "record_mismatch"),
+        (Failed, "failed"),
+    ];
+    for (reason, name) in named {
+        assert_eq!(reason_name(&LinkStatus::Away(reason)), Some(name));
+    }
+    assert_eq!(reason_name(&LinkStatus::Connecting), Some("connecting"));
+    assert_eq!(reason_name(&LinkStatus::Connected), None);
+}

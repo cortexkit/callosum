@@ -64,7 +64,10 @@ pub(crate) enum Ran {
 pub(crate) struct Fault {
     code: String,
     message: String,
-    detail: Option<Value>,
+    /// Why there is no connection to the computer.
+    reason: Option<&'static str>,
+    /// Boxed to keep results with this error small.
+    detail: Option<Box<Value>>,
     ran: Option<Ran>,
 }
 
@@ -73,13 +76,19 @@ impl Fault {
         Self {
             code: code.into(),
             message: message.into(),
+            reason: None,
             detail: None,
             ran: None,
         }
     }
 
+    pub(crate) fn with_reason(mut self, reason: Option<&'static str>) -> Self {
+        self.reason = reason;
+        self
+    }
+
     pub(crate) fn with_detail(mut self, detail: Option<Value>) -> Self {
-        self.detail = detail;
+        self.detail = detail.map(Box::new);
         self
     }
 
@@ -90,8 +99,11 @@ impl Fault {
 
     fn into_json(self) -> Value {
         let mut error = json!({"code": self.code, "message": self.message});
+        if let Some(reason) = self.reason {
+            error["reason"] = reason.into();
+        }
         if let Some(detail) = self.detail {
-            error["detail"] = detail;
+            error["detail"] = *detail;
         }
         if let Some(ran) = self.ran {
             error["ran"] = match ran {

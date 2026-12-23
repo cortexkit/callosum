@@ -204,6 +204,10 @@ pub enum FedHeader {
     Bye {
         code: String,
         message: Option<String>,
+        /// The sender stops now and expects to be back within a minute
+        /// (fed-wire §9). Only `true` beside `fed_shutdown` counts; every
+        /// other value, and the member beside another code, reads as absent.
+        restarting: bool,
     },
     Keepalive {
         confirmed_watermark: Option<EffectRef>,
@@ -1324,10 +1328,15 @@ pub fn parse_header_for_session(bytes: &[u8], share_v2: bool) -> Result<FedHeade
                 _ => FedHeader::Unsubscribe { id },
             }
         }
-        "bye" => FedHeader::Bye {
-            code: require_str(obj, "code")?.to_string(),
-            message: optional_str(obj, "message")?.map(str::to_string),
-        },
+        "bye" => {
+            let code = require_str(obj, "code")?;
+            FedHeader::Bye {
+                code: code.to_string(),
+                message: optional_str(obj, "message")?.map(str::to_string),
+                restarting: code == "fed_shutdown"
+                    && obj.get("restarting") == Some(&Value::Bool(true)),
+            }
+        }
         "keepalive" => FedHeader::Keepalive {
             confirmed_watermark: optional_effect(obj, "confirmed_watermark")?,
             confirmed_effects: optional_confirmed_effects(obj)?,

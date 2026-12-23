@@ -110,7 +110,7 @@ pub enum QrPairingResult {
     /// used code, a phone that isn't in the computer's account, and a lost
     /// connection look the same on purpose.
     NoAnswer,
-    /// None of the addresses could be reached from this network.
+    /// No connection could be opened to any of the addresses.
     NoNetworkPath,
     /// The scanned text isn't one of our pairing codes.
     NotAPairingCode,

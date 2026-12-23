@@ -263,6 +263,17 @@ pub(super) fn mint_connection_attempt_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
+/// End an ordinary session with the bye `code`. A shutdown for a restart also
+/// tells the peer that this computer will be back soon. The session and its
+/// manager both see the shutdown, and either can be first to say goodbye.
+pub(super) async fn say_goodbye(handle: &SessionHandle, code: &str, health: &HealthState) {
+    let _ = if code == SHUTDOWN_BYE && health.serving_drain().is_restarting() {
+        handle.bye_restarting().await
+    } else {
+        handle.bye(code).await
+    };
+}
+
 /// Whether the connection failed under the session. A goodbye from the peer or
 /// any close this side decided is not a loss: the peer knows, or is still there.
 pub(super) fn connection_lost(reason: &CloseReason) -> bool {
@@ -2344,7 +2355,7 @@ impl PeerSession {
 
     async fn close_with_bye(&self, code: &str) {
         self.retire_remote_pairing();
-        let _ = self.handle.bye(code).await;
+        say_goodbye(&self.handle, code, &self.shared.health).await;
     }
 
     fn retire_remote_pairing(&self) {
