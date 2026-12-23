@@ -535,3 +535,308 @@ async fn qr_pairing_that_is_dropped_leaves_no_connection_and_no_task() {
         drop(clock);
     }
 }
+
+mod vectors {
+    use super::*;
+    use crate::control::{
+        state::SessionState, test_send_relay_open, TestGrantRoute, TestPendingRelayGrants,
+    };
+    use fed_core::{
+        rdv::{ClientMessage, RelayGrant, RelayOpen, ServerMessage},
+        transport::WsCarrier,
+    };
+    use futures_util::SinkExt as _;
+    use serde_json::Value;
+    use tokio::sync::Notify;
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    type Step<'a> = (&'a str, &'a str, &'a str, Option<&'a str>);
+    const PROOF_DELAY: Duration = Duration::from_secs(1);
+
+    fn step_text<'a>(case: &'a Value, kind: &str, to: &str) -> &'a str {
+        case["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step| step["kind"] == kind && step["to"] == to)
+            .unwrap_or_else(|| panic!("{} has no {kind} to {to}", case["id"]))["text"]
+            .as_str()
+            .unwrap()
+    }
+
+    fn key(device: &Value) -> DeviceKeypair {
+        let mut vault = vec![1];
+        for field in ["x25519_private_hex", "ed25519_seed_hex"] {
+            vault.extend(hex::decode(device[field].as_str().unwrap()).unwrap());
+        }
+        DeviceKeypair::from_secret_bytes(&vault).unwrap()
+    }
+
+    fn grant(case: &Value, to: &str) -> RelayGrant {
+        let ServerMessage::RelayGrant(grant) =
+            serde_json::from_str(step_text(case, "relay_grant", to)).unwrap()
+        else {
+            panic!("expected a grant to {to}");
+        };
+        grant
+    }
+
+    fn ticket(far: &Far, account: &str, mut grant: RelayGrant) -> RelayGrantTicket {
+        // Keep the fixture's test token and pipe id, but connect to the stand-in relay.
+        let origin = format!("ws://{}", far.relay.local_addr().unwrap());
+        grant.relay_url = format!("{origin}/v1/pipe/{}", grant.pipe_id);
+        RelayGrantTicket::received_now(account.into(), origin, true, grant)
+    }
+
+    async fn relay_open(
+        far: &mut Far,
+        case: &Value,
+        timeline: &mut Vec<Step<'static>>,
+    ) -> TestPendingRelayGrants {
+        let request = far.requests.recv().await.unwrap();
+        let mut state = SessionState::new();
+        // The account session has already sent two messages before these transcripts start.
+        state.next_seq().unwrap();
+        state.next_seq().unwrap();
+        let mut pending = TestPendingRelayGrants::new();
+        let mut sent: Vec<Message> = Vec::new();
+        {
+            let mut sink = futures_util::sink::unfold(&mut sent, |sent, message| {
+                sent.push(message);
+                std::future::ready(Ok::<_, std::convert::Infallible>(sent))
+            });
+            test_send_relay_open(&mut sink, &mut state, &mut pending, request)
+                .await
+                .unwrap();
+        }
+        let [message] = sent.as_slice() else {
+            panic!("expected one account message");
+        };
+        let parse = |text| match serde_json::from_str::<ClientMessage>(text).unwrap() {
+            ClientMessage::RelayOpen(open) => open,
+            other => panic!("expected relay_open, got {other:?}"),
+        };
+        let actual = parse(message.to_text().unwrap());
+        let expected = parse(step_text(case, "relay_open", "service"));
+        assert_eq!(hex::decode(&actual.nonce).unwrap().len(), 16);
+        assert_eq!(
+            actual,
+            RelayOpen {
+                nonce: actual.nonce.clone(),
+                ..expected
+            }
+        );
+        timeline.push(("phone", "account", "relay_open", Some("service")));
+        pending
+    }
+
+    async fn run_case(vectors: &Value, case: &Value) -> (QrPairingResult, Vec<Step<'static>>) {
+        let scan = case["qr"].as_str().unwrap();
+        let qr = QrPayload::parse(scan, vectors["now_unix"].as_u64().unwrap()).unwrap();
+        let sites: Vec<_> = qr.hints.iter().map(|hint| hint.to_string()).collect();
+        let sites: Vec<_> = sites
+            .iter()
+            .map(|hint| (hint.as_str(), Site::Computer))
+            .collect();
+        let (mut caller, mut far) =
+            scene_of(&sites, key(&vectors["phone"]), key(&vectors["computer"])).await;
+        let id = case["id"].as_str().unwrap();
+        let proof = id == "app_attest";
+        let offline = id == "target_offline";
+        if proof {
+            let app_attest = PairingProof::AppAttest {
+                key_id: [0x52; 32],
+                attestation: vec![0xa1, 0x61, 0x78, 0x01],
+            };
+            caller.phone.hook = Some(Hook::new(
+                &caller.phone.store,
+                Reply::After(PROOF_DELAY, app_attest),
+            ));
+        }
+        let words = Notify::new();
+        let request = caller.phone.request(scan.into(), vec![]);
+        let pairing = pair_through(
+            &*caller.net,
+            request,
+            |step| {
+                let shown = matches!(step, QrPairingProgress::Words(_));
+                caller.phone.seen.lock().unwrap().push(step);
+                if shown {
+                    words.notify_one();
+                }
+            },
+            |computer| caller.phone.ask(computer),
+        );
+
+        let mut timeline = Vec::new();
+        let (ended, ()) = both(pairing, async {
+            let direct = if sites.is_empty() {
+                None
+            } else {
+                let mut stream = far.direct().await;
+                let message = read_handshake_record::<96>(&mut stream).await.unwrap();
+                timeline.push(("phone", "direct", "message_1", None));
+                Some((stream, message))
+            };
+            let mut pending = relay_open(&mut far, case, &mut timeline).await;
+            if offline {
+                let ServerMessage::Refusal(refusal) =
+                    serde_json::from_str(step_text(case, "refusal", "phone")).unwrap()
+                else {
+                    panic!("expected a refusal");
+                };
+                assert!(pending.refusal(&refusal));
+                timeline.push(("service", "account", "refusal", Some("phone")));
+                return;
+            }
+            let _clock = hold_clock();
+            let account = vectors["account_id"].as_str().unwrap();
+            let a = grant(case, "phone");
+            let b = grant(case, "computer");
+            assert_eq!(a.pipe_id, b.pipe_id);
+            assert_eq!(b.side, PipeSide::B);
+            assert_eq!(b.peer, caller.phone.key.public().to_hex());
+            let a_seq = a.of_seq.clone();
+            let TestGrantRoute::Waiter(waiter) =
+                pending.route(ticket(&far, account, a), a_seq.as_deref())
+            else {
+                panic!("the phone's grant must answer its open");
+            };
+            waiter.deliver();
+            timeline.push(("service", "account", "relay_grant", Some("phone")));
+            let b_seq = b.of_seq.clone();
+            assert!(matches!(
+                pending.route(ticket(&far, account, b), b_seq.as_deref()),
+                TestGrantRoute::Unsolicited(_)
+            ));
+            timeline.push(("service", "account", "relay_grant", Some("computer")));
+
+            let (tcp, _) = far.relay.accept().await.unwrap();
+            let mut ws = accept_async(tcp).await.unwrap();
+            ws.send(Message::Text(
+                step_text(case, "relay_challenge", "phone").into(),
+            ))
+            .await
+            .unwrap();
+            timeline.push(("service", "pipe", "relay_challenge", Some("phone")));
+            let hello = ws.next().await.unwrap().unwrap();
+            assert_eq!(
+                hello.to_text().unwrap(),
+                step_text(case, "relay_hello", "service")
+            );
+            timeline.push(("phone", "pipe", "relay_hello", Some("service")));
+            let_all_run().await;
+            assert!(
+                ws.next().now_or_never().is_none(),
+                "sent data before relay_ready"
+            );
+            ws.send(Message::Text(
+                step_text(case, "relay_ready", "phone").into(),
+            ))
+            .await
+            .unwrap();
+            timeline.push(("service", "pipe", "relay_ready", Some("phone")));
+
+            let mut pipe = WsCarrier::new(ws);
+            let direct_message = if let Some((stream, message)) = direct {
+                assert_nothing_comes(
+                    &mut pipe,
+                    "the relay handshake started before the direct attempt ended",
+                )
+                .await;
+                drop(stream);
+                timeline.push(("phone", "direct", "eof", None));
+                Some(message)
+            } else {
+                None
+            };
+            let message = read_handshake_record::<96>(&mut pipe).await.unwrap();
+            timeline.push(("phone", "pipe", "message_1", None));
+            if let Some(direct) = direct_message {
+                assert_ne!(
+                    direct[..32],
+                    message[..32],
+                    "the pipe reused the direct ephemeral"
+                );
+            }
+            let mut noise = answer_to(&message, &mut pipe, &far.key).await.unwrap();
+            timeline.push(("computer", "pipe", "message_2", None));
+            if proof {
+                let expected = case["steps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|step| step["kind"] == "pairing_attestation")
+                    .unwrap();
+                let expected =
+                    hex::decode(expected["plaintext_frame_hex"].as_str().unwrap()).unwrap();
+                assert_nothing_comes(&mut pipe, "the phone is still making the proof").await;
+                assert!(
+                    caller.phone.words().is_none(),
+                    "showed words before making the proof"
+                );
+                advance(PROOF_DELAY + Duration::from_millis(5)).await;
+                expect_frame(&mut pipe, &mut noise, &expected).await;
+                timeline.push(("phone", "pipe", "pairing_attestation", None));
+            }
+            words.notified().await;
+            assert_eq!(
+                caller.phone.words(),
+                Some(confirmation_words(&noise.handshake_hash()))
+            );
+            timeline.push(("phone", "pipe", "words", None));
+            let (kind, frame) = if id == "declined" {
+                ("bye", declined_frame())
+            } else {
+                ("pairing_result", granted_frame())
+            };
+            noise.send_all(&mut pipe, &frame).await.unwrap();
+            timeline.push(("computer", "pipe", kind, None));
+            assert_eq!(
+                next_byte(&mut pipe).await,
+                None,
+                "unexpected data after the verdict"
+            );
+        })
+        .await;
+
+        assert_eq!(
+            caller.phone.pins().contains(&caller.computer),
+            case["outcome"] == "granted"
+        );
+        (ended, timeline)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pairing_relay_vector_order_matches_real_phone() {
+        let vectors: Value = serde_json::from_str(include_str!(
+            "../../../../test-vectors/fed-pairing-relay-v1/transcripts.json"
+        ))
+        .unwrap();
+        for case in vectors["cases"].as_array().unwrap() {
+            let (ended, actual) = run_case(&vectors, case).await;
+            let expected: Vec<Step<'_>> = case["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|step| {
+                    (
+                        step["from"].as_str().unwrap(),
+                        step["connection"].as_str().unwrap(),
+                        step["kind"].as_str().unwrap(),
+                        step["to"].as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(actual, expected, "{}", case["id"]);
+            match case["outcome"].as_str().unwrap() {
+                "granted" => assert!(
+                    matches!(ended, QrPairingResult::Paired(computer) if computer.address == RELAY_ADDRESS)
+                ),
+                "declined" => assert_eq!(ended, QrPairingResult::Declined),
+                "target_offline" => assert_eq!(ended, QrPairingResult::ComputerOffline),
+                other => panic!("unexpected outcome {other}"),
+            }
+        }
+    }
+}

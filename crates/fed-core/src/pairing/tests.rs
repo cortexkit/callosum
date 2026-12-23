@@ -5,6 +5,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use snow::{Builder, HandshakeState};
 
+#[path = "relay_vectors_tests.rs"]
+mod relay_vectors;
+
 const QR: &str = include_str!("../../../../test-vectors/fed-pairing-v1/qr.json");
 const HANDSHAKES: &str = include_str!("../../../../test-vectors/fed-pairing-v1/handshakes.json");
 const RESPONDER: &str = include_str!("../../../../test-vectors/fed-pairing-v1/responder.json");

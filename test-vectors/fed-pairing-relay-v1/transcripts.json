@@ -1,0 +1,388 @@
+{
+  "account_id": "test-account",
+  "cases": [
+    {
+      "computer_pipe_ephemeral_private_hex": "4141414141414141414141414141414141414141414141414141414141414141",
+      "id": "relay_only",
+      "outcome": "granted",
+      "phone_direct_ephemeral_private_hex": null,
+      "phone_pipe_ephemeral_private_hex": "3131313131313131313131313131313131313131313131313131313131313131",
+      "qr": "ckpair:1/AXtOkJu-f_5ExGWiIAN9YI7jWJfTHvly8H90iSyw9z8TWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlr_____CGNvbXB1dGVyAA",
+      "steps": [
+        {
+          "connection": "account",
+          "from": "phone",
+          "kind": "relay_open",
+          "text": "{\"nonce\":\"a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3\",\"seq\":\"3\",\"to\":\"7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13\",\"type\":\"relay_open\"}",
+          "to": "service"
+        },
+        {
+          "connection": "account",
+          "from": "service",
+          "kind": "relay_grant",
+          "text": "{\"expires_at_ms\":\"2000000060000\",\"issued_at_ms\":\"2000000000000\",\"of_seq\":\"3\",\"peer\":\"7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13\",\"pipe_id\":\"01JTESTREAYZPJPE0000000000\",\"pipe_token\":\"ATAxSlRFU1RSRUFZWlBKUEUwMDAwMDAwMDAwAA-qaE7SiGe5f0pqLe5d-M6XTna3AY4_IqHEzyZ4Vw8gAAAAAAAAAAEAAAHRqUsKYKGhoaGhoaGhoaGhoaGhoaGpa6IWTlaZHRQh59MDSP7i7Lv2ktsPYwL7szSzwrOR0A\",\"relay_url\":\"wss://relay.example.test/v1/pipe/01JTESTREAYZPJPE0000000000\",\"server_seq\":\"2\",\"side\":\"a\",\"type\":\"relay_grant\"}",
+          "to": "phone"
+        },
+        {
+          "connection": "account",
+          "from": "service",
+          "kind": "relay_grant",
+          "text": "{\"expires_at_ms\":\"2000000060000\",\"issued_at_ms\":\"2000000000000\",\"peer\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"pipe_id\":\"01JTESTREAYZPJPE0000000000\",\"pipe_token\":\"ATAxSlRFU1RSRUFZWlBKUEUwMDAwMDAwMDAwAXtOkJu-f_5ExGWiIAN9YI7jWJfTHvly8H90iSyw9z8TAAAAAAAAAAEAAAHRqUsKYLGxsbGxsbGxsbGxsbGxsbHC2W1gYxdJgjILPtXNOxn_jvzgt7TyDg9Cewvv5TqYJw\",\"relay_url\":\"wss://relay.example.test/v1/pipe/01JTESTREAYZPJPE0000000000\",\"server_seq\":\"4\",\"side\":\"b\",\"type\":\"relay_grant\"}",
+          "to": "computer"
+        },
+        {
+          "connection": "pipe",
+          "from": "service",
+          "kind": "relay_challenge",
+          "text": "{\"challenge_id\":\"01J4K9M3T2D0RZ1P1A9P7D6V5Q\",\"expires_at_ms\":\"2000000005000\",\"nonce\":\"a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2\",\"server_eph_x25519_pubkey\":\"79fcf7f4c04d3277b425449f0d32209342908b4bc3772dfabe315f82034f6e64\",\"type\":\"relay_challenge\"}",
+          "to": "phone"
+        },
+        {
+          "connection": "pipe",
+          "from": "phone",
+          "kind": "relay_hello",
+          "text": "{\"challenge_id\":\"01J4K9M3T2D0RZ1P1A9P7D6V5Q\",\"ed25519_sig_hex\":\"499851a6705e65aedb8ac40b069fb7466c4a2837cb207f958e6fa18029107231a88294c0e21e35d7a8d1076892b7f9d328e24f4a9821526826fa64dcaecc4f06\",\"type\":\"relay_hello\",\"x25519_proof_hex\":\"1d5e3480a727c6b881e95d951e6571f4c35e56efecc71ced71af1e70fcd6d90b\"}",
+          "to": "service"
+        },
+        {
+          "connection": "pipe",
+          "from": "service",
+          "kind": "relay_ready",
+          "text": "{\"type\":\"relay_ready\"}",
+          "to": "phone"
+        },
+        {
+          "connection": "pipe",
+          "from": "phone",
+          "kind": "message_1",
+          "wire_hex": "6000000004f5f29162c31a8defa18e6e742224ee806fc1718a278be859ba5620402b8f3a8b2e2a19cbd0a89091fb54d0c9123b7d97fe5b8ede64bf78c0b21c3daafedcc973c03dfe7e12674802fc466b4520ea4137863accc2635fa6d3b83ac8d98c6a1a"
+        },
+        {
+          "connection": "pipe",
+          "from": "computer",
+          "kind": "message_2",
+          "wire_hex": "300000007a1a4e709bf085ac494aba0469b9b1eda0ab1f78b16aabb79ffeda90623e8522018823389426fbae162305fdd3fb3cf0"
+        },
+        {
+          "connection": "pipe",
+          "from": "phone",
+          "kind": "words",
+          "words": [
+            "toss",
+            "tail",
+            "recycle",
+            "join"
+          ]
+        },
+        {
+          "connection": "pipe",
+          "from": "computer",
+          "kind": "pairing_result",
+          "plaintext_frame_hex": "2d0000007b226f7574636f6d65223a226772616e746564222c2274797065223a2270616972696e675f726573756c74227d00000000",
+          "wire_hex": "45000000fed2cb1519b5cdff767c36c18451014765c86e18708faf0e04f4173636d39120967230db097ad3c7326a5920aa3fd87ea5f654b0bdb1535f49a099f451c46f70bb75b90a91"
+        }
+      ]
+    },
+    {
+      "computer_pipe_ephemeral_private_hex": "4242424242424242424242424242424242424242424242424242424242424242",
+      "id": "direct_fallback",
+      "outcome": "granted",
+      "phone_direct_ephemeral_private_hex": "2121212121212121212121212121212121212121212121212121212121212121",
+      "phone_pipe_ephemeral_private_hex": "3232323232323232323232323232323232323232323232323232323232323232",
+      "qr": "ckpair:1/AXtOkJu-f_5ExGWiIAN9YI7jWJfTHvly8H90iSyw9z8TWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlr_____CGNvbXB1dGVyAcAAAgEQLQ",
+      "steps": [
+        {
+          "connection": "direct",
+          "from": "phone",
+          "kind": "message_1",
+          "wire_hex": "600000007d34a4815fa6b982535e60af3bd9b49556816080f1641ff81d2b7c8ae8268a4476ca0cf534342ae75bab06af41ee2b70c1b7c73fbdaf2e9651ee26c383c75010015341b3f844f0fc0dca04a17ba37863f9f15a0819c34de52b77ec8ab9590c9c"
+        },
+        {
+          "connection": "account",
+          "from": "phone",
+          "kind": "relay_open",
+          "text": "{\"nonce\":\"a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3\",\"seq\":\"3\",\"to\":\"7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13\",\"type\":\"relay_open\"}",
+          "to": "service"
+        },
+        {
+          "connection": "account",
+          "from": "service",
+          "kind": "relay_grant",
+          "text": "{\"expires_at_ms\":\"2000000060000\",\"issued_at_ms\":\"2000000000000\",\"of_seq\":\"3\",\"peer\":\"7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13\",\"pipe_id\":\"01JTESTREAYZPJPE0000000000\",\"pipe_token\":\"ATAxSlRFU1RSRUFZWlBKUEUwMDAwMDAwMDAwAA-qaE7SiGe5f0pqLe5d-M6XTna3AY4_IqHEzyZ4Vw8gAAAAAAAAAAEAAAHRqUsKYKGhoaGhoaGhoaGhoaGhoaGpa6IWTlaZHRQh59MDSP7i7Lv2ktsPYwL7szSzwrOR0A\",\"relay_url\":\"wss://relay.example.test/v1/pipe/01JTESTREAYZPJPE0000000000\",\"server_seq\":\"2\",\"side\":\"a\",\"type\":\"relay_grant\"}",
+          "to": "phone"
+        },
+        {
+          "connection": "account",
+          "from": "service",
+          "kind": "relay_grant",
+          "text": "{\"expires_at_ms\":\"2000000060000\",\"issued_at_ms\":\"2000000000000\",\"peer\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"pipe_id\":\"01JTESTREAYZPJPE0000000000\",\"pipe_token\":\"ATAxSlRFU1RSRUFZWlBKUEUwMDAwMDAwMDAwAXtOkJu-f_5ExGWiIAN9YI7jWJfTHvly8H90iSyw9z8TAAAAAAAAAAEAAAHRqUsKYLGxsbGxsbGxsbGxsbGxsbHC2W1gYxdJgjILPtXNOxn_jvzgt7TyDg9Cewvv5TqYJw\",\"relay_url\":\"wss://relay.example.test/v1/pipe/01JTESTREAYZPJPE0000000000\",\"server_seq\":\"4\",\"side\":\"b\",\"type\":\"relay_grant\"}",
+          "to": "computer"
+        },
+        {
+          "connection": "pipe",
+          "from": "service",
+          "kind": "relay_challenge",
+          "text": "{\"challenge_id\":\"01J4K9M3T2D0RZ1P1A9P7D6V5Q\",\"expires_at_ms\":\"2000000005000\",\"nonce\":\"a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2\",\"server_eph_x25519_pubkey\":\"79fcf7f4c04d3277b425449f0d32209342908b4bc3772dfabe315f82034f6e64\",\"type\":\"relay_challenge\"}",
+          "to": "phone"
+        },
+        {
+          "connection": "pipe",
+          "from": "phone",
+          "kind": "relay_hello",
+          "text": "{\"challenge_id\":\"01J4K9M3T2D0RZ1P1A9P7D6V5Q\",\"ed25519_sig_hex\":\"499851a6705e65aedb8ac40b069fb7466c4a2837cb207f958e6fa18029107231a88294c0e21e35d7a8d1076892b7f9d328e24f4a9821526826fa64dcaecc4f06\",\"type\":\"relay_hello\",\"x25519_proof_hex\":\"1d5e3480a727c6b881e95d951e6571f4c35e56efecc71ced71af1e70fcd6d90b\"}",
+          "to": "service"
+        },
+        {
+          "connection": "pipe",
+          "from": "service",
+          "kind": "relay_ready",
+          "text": "{\"type\":\"relay_ready\"}",
+          "to": "phone"
+        },
+        {
+          "connection": "direct",
+          "from": "phone",
+          "kind": "eof"
+        },
+        {
+          "connection": "pipe",
+          "from": "phone",
+          "kind": "message_1",
+          "wire_hex": "6000000059d9225473451efffe6b36dbcaefdbf7b1895de62084509a7f5b58bf01d06418b7ab6d12a5047966990cf1bc69f12787fbb9f9d02ec325feb19539464d1e05f479a5c4539dcbd9c7b324f4692cd49b626da0aaa204eff52cbe4c1f24eb07952c"
+        },
+        {
+          "connection": "pipe",
+          "from": "computer",
+          "kind": "message_2",
+          "wire_hex": "30000000132c442be010fbd57e72603328aa76e71fccc1503aae219327d14d9c9993f472c9854ffbae5387b04dccdb7ad9ba7593"
+        },
+        {
+          "connection": "pipe",
+          "from": "phone",
+          "kind": "words",
+          "words": [
+            "thank",
+            "verb",
+            "parrot",
+            "bench"
+          ]
+        },
+        {
+          "connection": "pipe",
+          "from": "computer",
+          "kind": "pairing_result",
+          "plaintext_frame_hex": "2d0000007b226f7574636f6d65223a226772616e746564222c2274797065223a2270616972696e675f726573756c74227d00000000",
+          "wire_hex": "4500000088bf200f3647012a0bada272fc3a2dbac62c04d861d61c708a1e361c3e71d0fa346f17086586884def6c23dc0301254695352a0cd8c70663052307630e9a658988a03a0eab"
+        }
+      ]
+    },
+    {
+      "computer_pipe_ephemeral_private_hex": "4343434343434343434343434343434343434343434343434343434343434343",
+      "id": "app_attest",
+      "outcome": "granted",
+      "phone_direct_ephemeral_private_hex": null,
+      "phone_pipe_ephemeral_private_hex": "3333333333333333333333333333333333333333333333333333333333333333",
+      "qr": "ckpair:1/AXtOkJu-f_5ExGWiIAN9YI7jWJfTHvly8H90iSyw9z8TWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlr_____CGNvbXB1dGVyAA",
+      "steps": [
+        {
+          "connection": "account",
+          "from": "phone",
+          "kind": "relay_open",
+          "text": "{\"nonce\":\"a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3\",\"seq\":\"3\",\"to\":\"7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13\",\"type\":\"relay_open\"}",
+          "to": "service"
+        },
+        {
+          "connection": "account",
+          "from": "service",
+          "kind": "relay_grant",
+          "text": "{\"expires_at_ms\":\"2000000060000\",\"issued_at_ms\":\"2000000000000\",\"of_seq\":\"3\",\"peer\":\"7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13\",\"pipe_id\":\"01JTESTREAYZPJPE0000000000\",\"pipe_token\":\"ATAxSlRFU1RSRUFZWlBKUEUwMDAwMDAwMDAwAA-qaE7SiGe5f0pqLe5d-M6XTna3AY4_IqHEzyZ4Vw8gAAAAAAAAAAEAAAHRqUsKYKGhoaGhoaGhoaGhoaGhoaGpa6IWTlaZHRQh59MDSP7i7Lv2ktsPYwL7szSzwrOR0A\",\"relay_url\":\"wss://relay.example.test/v1/pipe/01JTESTREAYZPJPE0000000000\",\"server_seq\":\"2\",\"side\":\"a\",\"type\":\"relay_grant\"}",
+          "to": "phone"
+        },
+        {
+          "connection": "account",
+          "from": "service",
+          "kind": "relay_grant",
+          "text": "{\"expires_at_ms\":\"2000000060000\",\"issued_at_ms\":\"2000000000000\",\"peer\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"pipe_id\":\"01JTESTREAYZPJPE0000000000\",\"pipe_token\":\"ATAxSlRFU1RSRUFZWlBKUEUwMDAwMDAwMDAwAXtOkJu-f_5ExGWiIAN9YI7jWJfTHvly8H90iSyw9z8TAAAAAAAAAAEAAAHRqUsKYLGxsbGxsbGxsbGxsbGxsbHC2W1gYxdJgjILPtXNOxn_jvzgt7TyDg9Cewvv5TqYJw\",\"relay_url\":\"wss://relay.example.test/v1/pipe/01JTESTREAYZPJPE0000000000\",\"server_seq\":\"4\",\"side\":\"b\",\"type\":\"relay_grant\"}",
+          "to": "computer"
+        },
+        {
+          "connection": "pipe",
+          "from": "service",
+          "kind": "relay_challenge",
+          "text": "{\"challenge_id\":\"01J4K9M3T2D0RZ1P1A9P7D6V5Q\",\"expires_at_ms\":\"2000000005000\",\"nonce\":\"a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2\",\"server_eph_x25519_pubkey\":\"79fcf7f4c04d3277b425449f0d32209342908b4bc3772dfabe315f82034f6e64\",\"type\":\"relay_challenge\"}",
+          "to": "phone"
+        },
+        {
+          "connection": "pipe",
+          "from": "phone",
+          "kind": "relay_hello",
+          "text": "{\"challenge_id\":\"01J4K9M3T2D0RZ1P1A9P7D6V5Q\",\"ed25519_sig_hex\":\"499851a6705e65aedb8ac40b069fb7466c4a2837cb207f958e6fa18029107231a88294c0e21e35d7a8d1076892b7f9d328e24f4a9821526826fa64dcaecc4f06\",\"type\":\"relay_hello\",\"x25519_proof_hex\":\"1d5e3480a727c6b881e95d951e6571f4c35e56efecc71ced71af1e70fcd6d90b\"}",
+          "to": "service"
+        },
+        {
+          "connection": "pipe",
+          "from": "service",
+          "kind": "relay_ready",
+          "text": "{\"type\":\"relay_ready\"}",
+          "to": "phone"
+        },
+        {
+          "connection": "pipe",
+          "from": "phone",
+          "kind": "message_1",
+          "wire_hex": "600000007b0d47d93427f8311160781c7c733fd89f88970aef490d8aa0ee19a4cb8a1b1413172cf8623293e2c28d37f34106c6b61f0e2a1f0e66b22042d64b11e669b3cdae84db1ebeb4d0b2db8e018482dfeef408c0c4a5a4f523e3994f19261cc80b52"
+        },
+        {
+          "connection": "pipe",
+          "from": "computer",
+          "kind": "message_2",
+          "wire_hex": "30000000cdefd8783a91b446640e2e1f95599db35e484a0071bd2182b3b60d0812c10c705a81ba8d24ab49f9b3f49644cf2b4bc9"
+        },
+        {
+          "connection": "pipe",
+          "from": "phone",
+          "kind": "pairing_attestation",
+          "plaintext_frame_hex": "6c0000007b2274797065223a2270616972696e675f6174746573746174696f6e222c226b65795f6964223a22556c4a53556c4a53556c4a53556c4a53556c4a53556c4a53556c4a53556c4a53556c4a53556c4a53556c49222c226174746573746174696f6e223a226f5746344151227d00000000",
+          "wire_hex": "840000002cf66557f9bd069ac5e2d6333da9f3b2f9f8901c3e8f5c9072c8f04d3af33542efd0c17528021cb30ac04ae8cfddb50b04b48ed809af193347b5512344553118f0dd548549a32a315de0a836d37a62fc482638758f30e0653d928fb455ef9995d6bb9f7cf9cf029672a1bcf8b042d6ff212a46343e7701604c2552f8fbd166d716737f98"
+        },
+        {
+          "connection": "pipe",
+          "from": "phone",
+          "kind": "words",
+          "words": [
+            "waste",
+            "crucial",
+            "mango",
+            "discover"
+          ]
+        },
+        {
+          "connection": "pipe",
+          "from": "computer",
+          "kind": "pairing_result",
+          "plaintext_frame_hex": "2d0000007b226f7574636f6d65223a226772616e746564222c2274797065223a2270616972696e675f726573756c74227d00000000",
+          "wire_hex": "450000002c07c39be00cab8250f99e1c5f7a767315c9778a405a9c1a432061d168d7b1d70c19e42000cf5a7e7834ec4c728fd4bc6b8ebc1743ab5f4426fc2e375d525ed64c29a1acc5"
+        }
+      ]
+    },
+    {
+      "computer_pipe_ephemeral_private_hex": "4444444444444444444444444444444444444444444444444444444444444444",
+      "id": "declined",
+      "outcome": "declined",
+      "phone_direct_ephemeral_private_hex": null,
+      "phone_pipe_ephemeral_private_hex": "3434343434343434343434343434343434343434343434343434343434343434",
+      "qr": "ckpair:1/AXtOkJu-f_5ExGWiIAN9YI7jWJfTHvly8H90iSyw9z8TWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlr_____CGNvbXB1dGVyAA",
+      "steps": [
+        {
+          "connection": "account",
+          "from": "phone",
+          "kind": "relay_open",
+          "text": "{\"nonce\":\"a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3\",\"seq\":\"3\",\"to\":\"7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13\",\"type\":\"relay_open\"}",
+          "to": "service"
+        },
+        {
+          "connection": "account",
+          "from": "service",
+          "kind": "relay_grant",
+          "text": "{\"expires_at_ms\":\"2000000060000\",\"issued_at_ms\":\"2000000000000\",\"of_seq\":\"3\",\"peer\":\"7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13\",\"pipe_id\":\"01JTESTREAYZPJPE0000000000\",\"pipe_token\":\"ATAxSlRFU1RSRUFZWlBKUEUwMDAwMDAwMDAwAA-qaE7SiGe5f0pqLe5d-M6XTna3AY4_IqHEzyZ4Vw8gAAAAAAAAAAEAAAHRqUsKYKGhoaGhoaGhoaGhoaGhoaGpa6IWTlaZHRQh59MDSP7i7Lv2ktsPYwL7szSzwrOR0A\",\"relay_url\":\"wss://relay.example.test/v1/pipe/01JTESTREAYZPJPE0000000000\",\"server_seq\":\"2\",\"side\":\"a\",\"type\":\"relay_grant\"}",
+          "to": "phone"
+        },
+        {
+          "connection": "account",
+          "from": "service",
+          "kind": "relay_grant",
+          "text": "{\"expires_at_ms\":\"2000000060000\",\"issued_at_ms\":\"2000000000000\",\"peer\":\"0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20\",\"pipe_id\":\"01JTESTREAYZPJPE0000000000\",\"pipe_token\":\"ATAxSlRFU1RSRUFZWlBKUEUwMDAwMDAwMDAwAXtOkJu-f_5ExGWiIAN9YI7jWJfTHvly8H90iSyw9z8TAAAAAAAAAAEAAAHRqUsKYLGxsbGxsbGxsbGxsbGxsbHC2W1gYxdJgjILPtXNOxn_jvzgt7TyDg9Cewvv5TqYJw\",\"relay_url\":\"wss://relay.example.test/v1/pipe/01JTESTREAYZPJPE0000000000\",\"server_seq\":\"4\",\"side\":\"b\",\"type\":\"relay_grant\"}",
+          "to": "computer"
+        },
+        {
+          "connection": "pipe",
+          "from": "service",
+          "kind": "relay_challenge",
+          "text": "{\"challenge_id\":\"01J4K9M3T2D0RZ1P1A9P7D6V5Q\",\"expires_at_ms\":\"2000000005000\",\"nonce\":\"a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2\",\"server_eph_x25519_pubkey\":\"79fcf7f4c04d3277b425449f0d32209342908b4bc3772dfabe315f82034f6e64\",\"type\":\"relay_challenge\"}",
+          "to": "phone"
+        },
+        {
+          "connection": "pipe",
+          "from": "phone",
+          "kind": "relay_hello",
+          "text": "{\"challenge_id\":\"01J4K9M3T2D0RZ1P1A9P7D6V5Q\",\"ed25519_sig_hex\":\"499851a6705e65aedb8ac40b069fb7466c4a2837cb207f958e6fa18029107231a88294c0e21e35d7a8d1076892b7f9d328e24f4a9821526826fa64dcaecc4f06\",\"type\":\"relay_hello\",\"x25519_proof_hex\":\"1d5e3480a727c6b881e95d951e6571f4c35e56efecc71ced71af1e70fcd6d90b\"}",
+          "to": "service"
+        },
+        {
+          "connection": "pipe",
+          "from": "service",
+          "kind": "relay_ready",
+          "text": "{\"type\":\"relay_ready\"}",
+          "to": "phone"
+        },
+        {
+          "connection": "pipe",
+          "from": "phone",
+          "kind": "message_1",
+          "wire_hex": "60000000ffc951aa6f2fa03096d1d1b579735b2f6f84019fe2f617aa65ff3d68705f2527a2601cc3516a16f3a94e3b2074c232c259d20c4868c1bf349b98c955e040bb0fe6223828f83a6ad1312fa143eb4f3550c699302c58788691095a1e40dc0d2253"
+        },
+        {
+          "connection": "pipe",
+          "from": "computer",
+          "kind": "message_2",
+          "wire_hex": "30000000ff2ee45601ec1b67310c7790404585ae697331eee1c1f8cf2419731c1fff3e6b6809a9f54cc9f24a13b38490ae3d3844"
+        },
+        {
+          "connection": "pipe",
+          "from": "phone",
+          "kind": "words",
+          "words": [
+            "turkey",
+            "winner",
+            "inspire",
+            "clerk"
+          ]
+        },
+        {
+          "connection": "pipe",
+          "from": "computer",
+          "kind": "bye",
+          "plaintext_frame_hex": "2c0000007b22636f6465223a226665645f70616972696e675f6465636c696e6564222c2274797065223a22627965227d00000000",
+          "wire_hex": "44000000bec7c455e5a69e2efa1f2f2c451ce02668d0cca3cc98ad93b3709fe2335d6b8a04a7f75154bbfeff60f2c857456788486a451f4b786e693b2633de611bb9e81ca8e3bdc3"
+        }
+      ]
+    },
+    {
+      "id": "target_offline",
+      "outcome": "target_offline",
+      "qr": "ckpair:1/AXtOkJu-f_5ExGWiIAN9YI7jWJfTHvly8H90iSyw9z8TWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlr_____CGNvbXB1dGVyAA",
+      "steps": [
+        {
+          "connection": "account",
+          "from": "phone",
+          "kind": "relay_open",
+          "text": "{\"nonce\":\"a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3\",\"seq\":\"3\",\"to\":\"7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13\",\"type\":\"relay_open\"}",
+          "to": "service"
+        },
+        {
+          "connection": "account",
+          "from": "service",
+          "kind": "refusal",
+          "text": "{\"code\":\"target_offline\",\"message\":\"computer is offline\",\"of_seq\":\"3\",\"of_type\":\"relay_open\",\"server_seq\":\"2\",\"type\":\"refusal\"}",
+          "to": "phone"
+        }
+      ]
+    }
+  ],
+  "computer": {
+    "ed25519_public_hex": "204040e364c10f2bec9c1fe500a1cd4c247c89d650a01ed7e82caba867877c21",
+    "ed25519_seed_hex": "1212121212121212121212121212121212121212121212121212121212121212",
+    "x25519_private_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+    "x25519_public_hex": "7b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f13"
+  },
+  "now_unix": 2000000000,
+  "phone": {
+    "ed25519_public_hex": "74f85cda34d1c27c4621484731e91579c3d9c6cfc0d94b281aa11e9162058aa9",
+    "ed25519_seed_hex": "2323232323232323232323232323232323232323232323232323232323232323",
+    "x25519_private_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+    "x25519_public_hex": "0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20"
+  },
+  "relay_mac_key_hex": "9191919191919191919191919191919191919191919191919191919191919191",
+  "service_ephemeral_private_hex": "9292929292929292929292929292929292929292929292929292929292929292",
+  "test_values_only": true
+}
