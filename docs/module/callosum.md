@@ -826,7 +826,7 @@ You can also run each command as `ck-callosum <command>`, for example when
   or full public key from `ck callosum devices list`; a name two devices share
   is refused.
 - `ck callosum devices remove --removal <id>`: confirms a pending removal by
-  its id.
+  its id, after you retype its 12-digit code and verify it's you.
 - `ck callosum devices removal-cancel <id>`: cancels a pending removal.
 - `ck callosum roster list`: lists the device keys this
   computer trusts.

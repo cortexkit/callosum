@@ -1314,10 +1314,12 @@ at a time, because enrollment, login and withdrawal share staged state.
   `{"state":"active"}`. An empty device token is refused.
 - `callosum.withdraw` takes `{}`, withdraws a pending enrollment of this
   computer, and replies `{"state":"withdrawn"}`.
-- `callosum.device_remove` starts, approves or performs a device removal, and
-  `callosum.device_removal_cancel` cancels a pending one. Both take a required
-  `code` with optional `target`, `confirmed`, `removal_id`, `account_token`
-  and `rotate_token` members. The request is checked against the store before any
+- `callosum.device_remove` starts the removal of another device or removes this
+  computer, and `callosum.device_removal_cancel` cancels a pending removal. Both
+  take a required `code`; the first also takes `target`, `confirmed`,
+  `account_token` and `rotate_token`, the second `removal_id`. Confirming a
+  pending removal asks the person, so only `callosum.device_approval_answer` does
+  it; `callosum.device_remove` with a `removal_id` is refused. The request is checked against the store before any
   cloud call, and invalid parameters or a refused check return
   `fed_bad_request`. Except when this computer removes itself, callosum first
   looks whether its device token is still valid by its own clock. Only if it

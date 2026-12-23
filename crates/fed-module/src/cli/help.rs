@@ -316,7 +316,8 @@ by two devices is refused with both fingerprints; pass a fingerprint instead.
   --rotate-token         Replace the target device's sign-in token instead of removing it.
   --account-file <file>  Read the account token from an owner-only file when removing another device.
   --store <store-path>   Use this store instead of the default for a new removal.
-  --removal <removal>    Continue a removal using its reference from devices list."),
+  --removal <removal>    Confirm a removal using its reference from devices list.
+                         Verify it's you when this computer asks."),
         ("devices", "removal-cancel") => ("devices removal-cancel", " <removal> [--store <store-path>]
 
 Cancel a pending removal using its reference from devices list.

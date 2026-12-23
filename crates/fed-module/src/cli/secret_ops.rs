@@ -346,6 +346,17 @@ async fn removal(
         }
         id.parse::<fed_core::rdv::device_approval::Ulid>()
             .map_err(|_| CliError::usage("invalid removal reference; see devices list"))?;
+        if command == "remove" {
+            // The same confirmation as `devices approve`, which asks the person.
+            return super::device_approval_ops::execute(
+                ops,
+                &["approve".into(), "removal".into(), id.into()],
+                false,
+                input,
+                output,
+            )
+            .await;
+        }
         let reply = ops
             .call(crate::device_approvals::READ, json!({}))
             .await
@@ -639,19 +650,23 @@ mod tests {
     #[tokio::test]
     async fn pending_remove_and_removal_cancel_use_separate_daemon_mutations_after_retype() {
         const ID: &str = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
-        for (command, args, operation) in [
+        for (command, args, operation, id_member) in [
             (
                 "remove",
                 vec!["--removal".into(), ID.into()],
-                crate::secret_ops::REMOVE,
+                crate::device_approvals::ANSWER,
+                "id",
             ),
             (
                 "removal-cancel",
                 vec![ID.into()],
                 crate::secret_ops::REMOVAL_CANCEL,
+                "removal_id",
             ),
         ] {
-            let card = json!({"approvals":[{"kind":"removal","id":ID,"code":"123456789012"}]});
+            let card = json!({"approvals":[
+                {"kind":"removal","id":ID,"revision":"5","code":"123456789012"}
+            ]});
             let ops = Ops::new(vec![card.clone(), json!({"ok":true})]);
             execute(&ops, command, &args, &b"123456789012\n"[..], Vec::new())
                 .await
@@ -661,7 +676,7 @@ mod tests {
                 assert_eq!(calls.len(), 2);
                 assert_eq!(calls[0], (crate::device_approvals::READ.into(), json!({})));
                 assert_eq!(calls[1].0, operation);
-                assert_eq!(calls[1].1["removal_id"], ID);
+                assert_eq!(calls[1].1[id_member], ID);
                 assert_eq!(calls[1].1["code"], "123456789012");
             }
 

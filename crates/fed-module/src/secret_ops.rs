@@ -488,6 +488,37 @@ mod login_tests {
         assert_eq!(std::fs::read(&h.path).unwrap(), original_file);
     }
 
+    /// Confirming a removal takes the person, and only the approval answer asks.
+    #[tokio::test]
+    async fn a_removal_can_be_cancelled_here_but_not_confirmed() {
+        let h = crate::rdv_renew::tests::Harness::new(1);
+        let context = Arc::new(
+            Context::new(
+                h.secrets.clone(),
+                h.path.with_extension("identity"),
+                "https://rdv.example/",
+                false,
+                h.path.with_extension("store"),
+                h.renewal.clone(),
+            )
+            .unwrap(),
+        );
+        let params = json!({"params": {
+            "removal_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+            "code": "123456789012",
+        }});
+        let removal: RemovalParams = serde_json::from_value(params["params"].clone()).unwrap();
+        assert!(
+            crate::cli::device_approval::validate_daemon_removal(&context, &removal, true).is_ok()
+        );
+        let refused = handle(Some(context), REMOVE, Some(&Principal::Direct), params).await;
+        assert!(
+            matches!(&refused, HandlerOutcome::Error { code, message }
+                if code == "fed_bad_request" && message.contains("device_approval_answer")),
+            "{refused:?}"
+        );
+    }
+
     #[test]
     fn a_failed_renewal_says_in_words_what_to_do() {
         use cortexkit_fed_client::renewal::ApprovalRenewalRefusal;

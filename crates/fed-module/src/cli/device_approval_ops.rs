@@ -164,7 +164,7 @@ fn write_account_devices_text(
     Ok(())
 }
 
-async fn execute(
+pub(super) async fn execute(
     ops: &impl PairOps,
     args: &[OsString],
     json: bool,

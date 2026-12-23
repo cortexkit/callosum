@@ -52,6 +52,7 @@ fn may_ask(args: &[OsString]) -> bool {
         | ("devices", "approve")
         | ("join", "accept-new-key") => true,
         ("remote-pair", "allow") => word(3) != "--off",
+        ("devices", "remove") => args.iter().any(|arg| arg == "--removal"),
         ("share", _) => word(3) == "on",
         _ => false,
     }

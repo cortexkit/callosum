@@ -127,6 +127,10 @@ const CONFIRMING: &[(&str, &str)] = &[
         crate::PAIRING_COMPUTER_CONFIRM_OPERATION,
     ),
     (
+        "devices remove --removal 01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        crate::device_approvals::ANSWER,
+    ),
+    (
         "remote-pair add studio phone",
         crate::REMOTE_PAIRING_CONFIRM_OPERATION,
     ),
@@ -197,6 +201,7 @@ fn a_command_that_only_reads_or_takes_access_away_starts_nothing() {
         "join material",
         "login --token a",
         "peer access studio",
+        "devices remove this-computer",
         "remote-pair devices",
         "remote-pair allow studio --off",
         "remote-pair set-profile --class phone --clear",
