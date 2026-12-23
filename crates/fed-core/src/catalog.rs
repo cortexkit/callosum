@@ -401,7 +401,7 @@ pub fn translate_snapshot(
 
     'module: for entry in modules_raw {
         let Value::Object(mut obj) = entry else {
-            log::warn!("catalog: dropping module entry: not an object");
+            tracing::warn!("catalog: dropping a module entry that is not an object");
             continue; // non-object module entry: drop module
         };
         let Some(module_id) = obj
@@ -410,11 +410,12 @@ pub fn translate_snapshot(
             .filter(|id| valid_identifier(id))
             .map(str::to_owned)
         else {
-            log::warn!("catalog: dropping module entry: invalid module_id");
+            tracing::warn!("catalog: dropping a module entry with an invalid module_id");
             continue;
         };
         if duplicate_module_ids.contains(&module_id) {
-            log::warn!("catalog: dropping module {module_id}: duplicate module_id");
+            tracing::warn!(module_name = %module_id,
+                "catalog: dropping a module with a duplicate module_id");
             continue;
         }
 
@@ -440,11 +441,13 @@ pub fn translate_snapshot(
                 .and_then(Value::as_str)
                 .and_then(WireConcurrency::from_str)
             else {
-                log::warn!("catalog: dropping module {module_id}: missing or unknown concurrency");
+                tracing::warn!(module_name = %module_id,
+                    "catalog: dropping a module with missing or unknown concurrency");
                 continue; // concurrency is required with the tool surface
             };
             let Some(Value::Array(tools_raw)) = obj.remove("tools") else {
-                log::warn!("catalog: dropping module {module_id}: tools is not an array");
+                tracing::warn!(module_name = %module_id,
+                    "catalog: dropping a module whose tools are not an array");
                 continue;
             };
             let mut seen_tool_names: HashSet<String> = HashSet::new();
@@ -461,7 +464,8 @@ pub fn translate_snapshot(
                 }
                 let name = name.to_owned();
                 if !seen_tool_names.insert(name.clone()) {
-                    log::warn!("catalog: dropping module {module_id}: duplicate tool name {name}");
+                    tracing::warn!(module_name = %module_id, tool_name = %name,
+                        "catalog: dropping a module with a duplicate tool name");
                     continue 'module;
                 }
                 let Some(execution_mode) = tool_obj
@@ -512,7 +516,8 @@ pub fn translate_snapshot(
                             continue;
                         }
                         if !seen_operations.insert(name.to_string()) {
-                            log::warn!("catalog: dropping module {module_id}: duplicate operation name {name}");
+                            tracing::warn!(module_name = %module_id, operation = %name,
+                                "catalog: dropping a module with a duplicate operation name");
                             continue 'module;
                         }
                         let watch = match operation_obj.get("delivery") {
@@ -558,9 +563,8 @@ pub fn translate_snapshot(
                         }
                     }
                     if operations.len() > CLASS_A_OPERATIONS_PER_MODULE {
-                        log::warn!(
-                            "catalog: dropping module {module_id}: more than 256 operations"
-                        );
+                        tracing::warn!(module_name = %module_id,
+                            "catalog: dropping a module with more than 256 operations");
                         continue 'module;
                     }
                     if operations.is_empty() {
@@ -584,7 +588,8 @@ pub fn translate_snapshot(
         };
 
         if tools.is_empty() && management.is_none() {
-            log::warn!("catalog: dropping module {module_id}: no usable surface");
+            tracing::warn!(module_name = %module_id,
+                "catalog: dropping a module without a usable surface");
             continue;
         }
 

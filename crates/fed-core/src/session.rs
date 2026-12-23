@@ -1960,7 +1960,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
     fn notify_retiring(&mut self) {
         if let Some(observer) = self.on_retiring.take() {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(observer)).is_err() {
-                log::error!("session retirement observer panicked");
+                tracing::error!("session retirement observer panicked");
             }
         }
     }
@@ -2154,7 +2154,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                 }
                 if let Some(active) = &episode {
                     if now >= active.grace_at {
-                        active.log("grace expired", stale_at);
+                        active.log("grace_expired", stale_at);
                         break 'pump CloseReason::Stale;
                     }
                 } else if now >= stale_at {
@@ -2163,7 +2163,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                         || input_offset.is_some()
                         || credit_needed.is_some()
                     {
-                        log::debug!("session stale adjudication: inbound slot unavailable or closing; overdue_ms={}", now.saturating_duration_since(stale_at).as_millis());
+                        tracing::debug!(
+                            overdue_ms = now.saturating_duration_since(stale_at).as_millis(),
+                            "session stale adjudication: inbound slot unavailable or closing"
+                        );
                         break 'pump CloseReason::Stale;
                     }
                     episode = Some(Adjudication::new(now));
@@ -2359,7 +2362,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                                 // `outbound`, so this is a local bug, not the
                                 // peer's doing: drop the frame and close with our
                                 // own shutdown bye instead of blaming the peer.
-                                log::error!("outbound frame failed its wire-length check: {error}");
+                                tracing::error!(%error,
+                                    "outbound frame failed its wire-length check");
                                 outbound = queued_frame.take();
                                 if outbound.is_none() {
                                     if let Some(reason) = closing.take() {
@@ -2645,7 +2649,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                                 // `SessionHandle` checks every frame before queueing
                                 // it, so this is a local bug, never the peer's:
                                 // close with our own shutdown bye, not a violation.
-                                log::error!("outbound frame bypassed size admission");
+                                log_unchecked_frame();
                                 close!(CloseReason::LocalBye { code: "fed_shutdown".into() });
                             }
                         },
@@ -2669,7 +2673,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     },
                     PumpTurn::Read(result) => {
                     if let Err(error) = result {
-                        if let Some(active) = episode.take() { active.log("read rejected", stale_at); break 'pump CloseReason::Stale; }
+                        if let Some(active) = episode.take() { active.log("read_rejected", stale_at); break 'pump CloseReason::Stale; }
                         if let TransportError::OversizeRecord { .. } = error {
                             // fed-wire §2 and §12: an authenticated peer declaring an
                             // outer record over the cap commits a protocol violation,
@@ -2682,7 +2686,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     let plaintext_len = match self.noise.decrypt_message_into(self.record_reader.ciphertext(), &mut self.plaintext_scratch) {
                         Ok(len) => len,
                         Err(error) => {
-                            if let Some(active) = episode.take() { active.log("authentication rejected", stale_at); break 'pump CloseReason::Stale; }
+                            if let Some(active) = episode.take() { active.log("authentication_rejected", stale_at); break 'pump CloseReason::Stale; }
                             break 'pump close_reason_from_transport(error);
                         }
                     };
@@ -2690,12 +2694,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                     self.record_reader.finish_record();
                     if let Some(mut active) = episode.take() {
                         if authenticated_at >= active.grace_at {
-                            active.log("authentication completed after grace", stale_at);
+                            active.log("authenticated_after_grace", stale_at);
                             break 'pump CloseReason::Stale;
                         }
                         active.records -= 1;
                         if plaintext_len == 0 {
-                            if active.records == 0 { active.log("empty record rejected", stale_at); break 'pump CloseReason::Stale; }
+                            if active.records == 0 { active.log("empty_record_rejected", stale_at); break 'pump CloseReason::Stale; }
                             episode = Some(active);
                             continue;
                         }
@@ -3007,6 +3011,10 @@ const _: () = {
     assert!(ADJUDICATION_RECORDS == 1);
 };
 
+fn log_unchecked_frame() {
+    tracing::error!("outbound frame bypassed size admission");
+}
+
 struct Adjudication {
     grace_at: Instant,
     bytes: usize,
@@ -3024,12 +3032,13 @@ impl Adjudication {
         }
     }
 
-    fn log(&self, outcome: &str, stale_at: Instant) {
-        log::debug!(
-            "session stale adjudication: {outcome}; overdue_ms={}",
-            Instant::now()
+    fn log(&self, outcome: &'static str, stale_at: Instant) {
+        tracing::debug!(
+            outcome,
+            overdue_ms = Instant::now()
                 .saturating_duration_since(stale_at)
-                .as_millis()
+                .as_millis(),
+            "session stale adjudication ended"
         );
     }
 }
