@@ -484,7 +484,7 @@ fn re_pairing_unpairing_and_roster_deletion_drop_the_key() {
     let store = FedStore::open(&descriptor(&dir)).unwrap();
     let first = current_pairing(&store, phone);
     store
-        .consent_key_register(phone, current_counter(&store, phone), &key(1), || 1)
+        .consent_key_register(phone, current_counter(&store, phone), &key(1), now_unix_ms)
         .unwrap();
     drop(store);
 
@@ -500,17 +500,29 @@ fn re_pairing_unpairing_and_roster_deletion_drop_the_key() {
         .unwrap()
         .is_some());
 
+    let registered_ms = now_unix_ms();
     assert_eq!(
         store
-            .consent_key_register(phone, current_counter(&store, phone), &key(1), || 2)
+            .consent_key_register(phone, current_counter(&store, phone), &key(1), || {
+                registered_ms
+            })
             .unwrap(),
         Some((ConsentKeyRegistration::Registered, second.clone()))
     );
-    assert_eq!(registrations(&store, phone), vec![(second, 2)]);
+    assert_eq!(
+        registrations(&store, phone),
+        vec![(second, i64::try_from(registered_ms).unwrap())]
+    );
+    let book = store.fleet_device_keys().unwrap();
+    let again = &book[&key_fingerprint(1)];
+    assert!(
+        again.registered_at_ms > again.removed_after.unwrap(),
+        "the key counts again for shared permissions"
+    );
 
     // Unpair retires the roster row through this path.
     store
-        .consent_key_register(phone, current_counter(&store, phone), &key(2), || 3)
+        .consent_key_register(phone, current_counter(&store, phone), &key(2), now_unix_ms)
         .unwrap();
     assert_eq!(
         store
@@ -536,7 +548,7 @@ fn re_pairing_unpairing_and_roster_deletion_drop_the_key() {
     pair_phone(&path, phone);
     let store = FedStore::open(&descriptor(&dir)).unwrap();
     store
-        .consent_key_register(phone, current_counter(&store, phone), &key(3), || 1)
+        .consent_key_register(phone, current_counter(&store, phone), &key(3), now_unix_ms)
         .unwrap();
     store.roster_delete(phone).unwrap();
     assert!(store.consent_key_owners().unwrap().is_empty());

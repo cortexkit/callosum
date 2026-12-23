@@ -351,13 +351,23 @@ fn write_key(
             )?;
         }
     }
+    // A device keeps its key, so the same one comes back after a new pairing.
+    let fleet_since_ms = fleet_restart_ms(tx, public_key, now_ms)?;
     tx.execute(
         "INSERT INTO consent_keys (peer_pubkey_hex, pairing_id, public_key, registered_ms, source, vouched_by, fleet_since_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?4) ON CONFLICT(peer_pubkey_hex, pairing_id) DO UPDATE
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(peer_pubkey_hex, pairing_id) DO UPDATE
          SET public_key = excluded.public_key, registered_ms = excluded.registered_ms,
              source = excluded.source, vouched_by = excluded.vouched_by,
              fleet_since_ms = excluded.fleet_since_ms",
-        rusqlite::params![peer_hex, pairing, public_key, now_ms, source, vouched_by],
+        rusqlite::params![
+            peer_hex,
+            pairing,
+            public_key,
+            now_ms,
+            source,
+            vouched_by,
+            fleet_since_ms
+        ],
     )?;
     Ok(if existing.is_some() {
         ConsentKeyRegistration::Replaced
