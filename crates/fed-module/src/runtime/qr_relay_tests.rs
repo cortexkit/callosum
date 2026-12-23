@@ -1,0 +1,595 @@
+// QR pairing over the account's relay (fed-wire §3.6): a computer's real
+// runtime and store, a stand-in relay, and a scripted phone that opens the
+// pipes, because its key is the lower one.
+use super::*;
+use crate::{
+    pairing_qr::PairingQr,
+    qr_pairing::attestation_tests::production_key,
+    runtime::{
+        qr_pairing_tests::Fixture,
+        stand_in_relay::{relay_ticket, signing, stand_in_relay},
+    },
+    store::{PermissionGroup, QrWindow},
+};
+use fed_core::{
+    identity::DeviceKeypair,
+    pairing::{confirmation_words, granted_frame, QrPayload},
+    rdv::PipeSide,
+    session::{exchange_hello, SessionDriver},
+    transport::{initiate, initiate_qr_pairing, NoiseSession, RecordReader, TransportError},
+};
+use serde_json::{json, Value};
+
+const WAIT: Duration = Duration::from_secs(30);
+
+struct Computer {
+    fixture: Fixture,
+    shared: Arc<Shared>,
+    runtime: Arc<RendezvousRuntime>,
+    router: AcceptRouter,
+    pairing: Arc<PairingQr>,
+    configuration: tokio::task::JoinHandle<()>,
+}
+
+/// A pairing connection of the phone after message 2.
+struct Attempt {
+    pipe: crate::rdv_relay::RelayCarrier,
+    noise: NoiseSession,
+}
+
+impl Attempt {
+    fn words(&self) -> String {
+        confirmation_words(&self.noise.handshake_hash()).join(" ")
+    }
+
+    /// The one frame that the computer sends, and then the end of the pipe.
+    async fn result(mut self) -> Vec<u8> {
+        timeout(WAIT, async {
+            let mut reader = RecordReader::new();
+            let mut frame = Vec::new();
+            reader
+                .recv_chunk(&mut self.noise, &mut self.pipe, &mut frame)
+                .await
+                .expect("the result comes before the pipe ends");
+            let mut more = Vec::new();
+            assert!(reader
+                .recv_chunk(&mut self.noise, &mut self.pipe, &mut more)
+                .await
+                .is_err());
+            assert!(more.is_empty());
+            frame
+        })
+        .await
+        .expect("the computer answers and ends the pipe")
+    }
+}
+
+fn phone() -> Arc<DeviceKeypair> {
+    Arc::new(DeviceKeypair::generate_for_app().unwrap())
+}
+
+impl Computer {
+    /// A computer without a listener, connected to the account service, with
+    /// `phones` in its account's device list and none of them paired.
+    async fn with(phones: &[&Arc<DeviceKeypair>]) -> Self {
+        let fixture = Fixture::new();
+        let keys: Vec<_> = phones.iter().map(|phone| phone.public()).collect();
+        fixture.seed(&keys);
+        let own = signing(&fixture.local);
+        let store = Arc::clone(&fixture.store);
+        let shared = Arc::new(Shared::for_test(
+            own.clone(),
+            Profile::parse("{}", own.public()).unwrap(),
+            Arc::clone(&store),
+            &fixture.dir,
+        ));
+        shared.health.set_rendezvous(RendezvousHealth::Connected);
+        shared.dispatch.enable_scripted_target_pins();
+        let (_, router, runtime) = build_runtimes_with_control(Arc::clone(&shared));
+        router
+            .remote_pairing()
+            .configure(crate::cpair_runtime::CpairConfig {
+                keypair: own.clone(),
+                relay_control: None,
+                shutdown: shared.shutdown.clone(),
+            });
+        store
+            .edit_device_configuration(|state| {
+                state
+                    .groups
+                    .insert("mobile".into(), PermissionGroup::default());
+                Ok(())
+            })
+            .unwrap();
+        let configuration = runtime
+            .spawn_device_configuration_changes(store.device_configuration_revision().unwrap());
+        super::super::catalog::publish_catalog_if_changed(
+            &shared,
+            sender_local_catalog(1, Vec::new()),
+        )
+        .await
+        .unwrap();
+        let pairing = PairingQr::from_store(
+            fixture.path.clone(),
+            store,
+            None,
+            Arc::clone(&shared.health),
+        );
+        Self {
+            fixture,
+            shared,
+            runtime,
+            router,
+            pairing,
+            configuration,
+        }
+    }
+
+    fn hub(&self) -> Arc<crate::remote_pair_runtime::RemotePairHub> {
+        self.router.remote_pairing()
+    }
+
+    /// What `ck callosum pair --qr` does: the window and the code.
+    async fn show_code(&self, params: Value) -> (i64, QrPayload) {
+        let request = json!({ "params": params });
+        let opened = self
+            .pairing
+            .open(Some(&subc_protocol::Principal::Direct), &request)
+            .await;
+        let subc_client_rs::HandlerOutcome::Response(body) = opened else {
+            panic!("no code: {opened:?}");
+        };
+        let opened: Value = serde_json::from_slice(&body).unwrap();
+        let code = QrPayload::parse(opened["qr_payload"].as_str().unwrap(), 0).unwrap();
+        assert!(code.hints.is_empty(), "this computer has no address");
+        (opened["window_id"].as_i64().unwrap(), code)
+    }
+
+    async fn new_phone_code(&self) -> (i64, QrPayload) {
+        self.show_code(json!({"class": "phone", "expose_profile": "mobile"}))
+            .await
+    }
+
+    /// `opener` opens a relay pipe, and the computer gets the grant for it.
+    async fn pipe(&self, opener: &DeviceKeypair) -> crate::rdv_relay::RelayCarrier {
+        let own = self.fixture.local.public();
+        let (relay, _relay) = stand_in_relay().await;
+        self.runtime
+            .apply_relay_grant(relay_ticket(relay, PipeSide::B, opener.public()))
+            .await;
+        timeout(
+            WAIT,
+            cortexkit_fed_client::open_relay_pipe(
+                opener,
+                opener,
+                own,
+                &relay_ticket(relay, PipeSide::A, own),
+                |_| {},
+            ),
+        )
+        .await
+        .expect("the computer takes its end of the pipe")
+        .unwrap()
+    }
+
+    /// Pair with `secret` as `initiator` on a pipe that `opener` opened.
+    async fn attempt(
+        &self,
+        opener: &DeviceKeypair,
+        initiator: &Arc<DeviceKeypair>,
+        secret: &[u8; 32],
+    ) -> Result<Attempt, TransportError> {
+        let pipe = self.pipe(opener).await;
+        self.handshake(pipe, initiator, secret).await
+    }
+
+    async fn handshake(
+        &self,
+        mut pipe: crate::rdv_relay::RelayCarrier,
+        initiator: &Arc<DeviceKeypair>,
+        secret: &[u8; 32],
+    ) -> Result<Attempt, TransportError> {
+        let own = self.fixture.local.public();
+        let noise = timeout(
+            WAIT,
+            initiate_qr_pairing(&mut pipe, initiator.clone(), own, secret),
+        )
+        .await
+        .expect("message 2 or the end of the pipe")?;
+        Ok(Attempt { pipe, noise })
+    }
+
+    /// Wait until `done` accepts the window.
+    async fn window(&self, id: i64, done: impl Fn(&QrWindow) -> bool) -> QrWindow {
+        timeout(WAIT, async {
+            loop {
+                let row = self.fixture.row(id);
+                if done(&row) {
+                    return row;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the window stays {}", self.fixture.row(id).state))
+    }
+
+    /// The person types the phone's words, and the computer accepts them.
+    async fn confirm(&self, id: i64, words: &str) {
+        self.window(id, |row| row.state == "pending").await;
+        let (row, approval) = crate::store::qr_pending_approval(&self.fixture.path, id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            crate::pairing_qr::confirm_managed(&self.fixture.path, &row, words, &approval).unwrap(),
+            Some(true)
+        );
+        self.fixture.store.management_signals.qr_changed();
+    }
+
+    async fn pair(&self, phone: &Arc<DeviceKeypair>) {
+        let (id, code) = self.new_phone_code().await;
+        let attempt = self.attempt(phone, phone, &code.secret).await.unwrap();
+        self.confirm(id, &attempt.words()).await;
+        assert_eq!(attempt.result().await, granted_frame());
+    }
+
+    /// Open an ordinary session over a new pipe and make a call in it.
+    async fn call(&self, phone: &Arc<DeviceKeypair>) -> Value {
+        let mut pipe = self.pipe(phone).await;
+        let own = self.fixture.local.public();
+        let hello = params(
+            "Example phone",
+            &uuid::Uuid::new_v4().to_string(),
+            &[FEATURE_MGMT_V1, FEATURE_EFFECTS_V1],
+            60_000,
+        );
+        let incarnation = hello.incarnation.clone();
+        timeout(WAIT, async {
+            let mut noise = initiate(&mut pipe, phone.clone(), own).await.unwrap();
+            let negotiated = exchange_hello(&mut pipe, &mut noise, &hello).await.unwrap();
+            let (driver, handle, mut events) = SessionDriver::new(pipe, noise, negotiated, hello);
+            tokio::spawn(driver.run());
+            let header = json!({"type": "call", "module": "callosum", "surface": "management",
+                "effect": {"incarnation": incarnation, "seq": 1}, "mutating": false,
+                "deadline_ms": 30_000});
+            let body = json!({"method": own_proof::READ, "params": {}});
+            handle
+                .send(OutboundFrame {
+                    header_json: serde_json::to_vec(&header).unwrap(),
+                    body: serde_json::to_vec(&body).unwrap(),
+                })
+                .await
+                .unwrap();
+            loop {
+                let event = events.recv().await.expect("the session goes on");
+                let SessionEvent::Frame(frame) = event else {
+                    assert!(!matches!(event, SessionEvent::Closed(_)), "{event:?}");
+                    continue;
+                };
+                if let FedHeader::CallFrame { kind, .. } = frame.header {
+                    if kind.is_terminal() {
+                        assert_eq!(kind, CallFrameKind::Response);
+                        return serde_json::from_slice(&frame.body).unwrap();
+                    }
+                }
+            }
+        })
+        .await
+        .expect("an ordinary call over the relay")
+    }
+
+    async fn close(self) {
+        self.shared.shutdown.cancel();
+        timeout(WAIT, self.configuration).await.unwrap().unwrap();
+    }
+}
+
+/// The whole way of a person with only a rented server: the code has no
+/// address, the phone isn't paired, and everything runs through the account.
+/// The second round has a connection manager for the phone already, because the
+/// computer's device list named it.
+#[tokio::test]
+async fn a_phone_pairs_over_the_relay_and_then_calls_over_a_new_pipe() {
+    for listed in [false, true] {
+        let log_mark = crate::rdv_control::install_test_logger();
+        let phone = phone();
+        let computer = Computer::with(&[&phone]).await;
+        let store = &computer.fixture.store;
+        if listed {
+            let row = snapshot_registry_row(phone.public());
+            assert!(
+                computer
+                    .runtime
+                    .apply_registry_snapshot(std::slice::from_ref(&row), 1)
+                    .await
+            );
+            computer.runtime.notify_registry_row(&row).await;
+            computer.fixture.seed(&[phone.public()]);
+            assert_eq!(
+                computer.runtime.effective_verified(phone.public()),
+                Some(false)
+            );
+        }
+        let (id, code) = computer.new_phone_code().await;
+        assert_eq!(code.computer_key, computer.fixture.local.public());
+        let attempt = computer
+            .attempt(&phone, &phone, &code.secret)
+            .await
+            .unwrap();
+        let words = attempt.words();
+        assert_eq!(words.split(' ').count(), 4);
+        let pending = computer.window(id, |row| row.state == "pending").await;
+        assert_eq!(pending.peer, Some(phone.public()));
+        assert_eq!(pending.source.as_deref(), Some("relay"));
+        assert!(store.roster_entry(phone.public()).unwrap().is_none());
+        computer.confirm(id, &words).await;
+        assert_eq!(attempt.result().await, granted_frame());
+
+        assert_eq!(computer.call(&phone).await["state"], "none");
+
+        let entry = store.roster_entry(phone.public()).unwrap().unwrap();
+        assert!(entry.effective_verified());
+        assert_eq!(entry.device_class, Some(DeviceClass::Phone));
+        let detail: String = rusqlite::Connection::open(&computer.fixture.path)
+            .unwrap()
+            .query_row(
+                "SELECT detail FROM fed_audit WHERE tool = 'pair_qr' AND decision = 'granted'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let detail: Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(detail["source"], "relay");
+        let claimed = format!("peer_id={}", phone.public().fingerprint());
+        assert!(crate::rdv_control::test_records_since(log_mark)
+            .iter()
+            .any(|record| record
+                .message
+                .starts_with("a device claimed a QR pairing window; ")
+                && record.message.contains(&claimed)
+                && record.message.contains("address=relay")));
+        computer.close().await;
+    }
+}
+
+#[tokio::test]
+async fn only_an_open_window_lets_an_unpaired_phones_grant_in() {
+    let (phone, other) = (phone(), phone());
+    let computer = Computer::with(&[&phone, &other]).await;
+    computer.pair(&other).await;
+    let hub = computer.hub();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay = listener.local_addr().unwrap();
+    let ticket = |side, key: &DeviceKeypair| relay_ticket(relay, side, key.public());
+    let taken = |ticket| {
+        let (hub, listener) = (&hub, &listener);
+        let (runtime, key) = (&computer.runtime, phone.public());
+        async move {
+            let redeemed = hub.redeem(&ticket, key).await;
+            runtime.apply_relay_grant(ticket).await;
+            // An absence needs only a short look: a grant is refused before
+            // `apply_relay_grant` returns.
+            let limit = if redeemed {
+                WAIT
+            } else {
+                Duration::from_millis(200)
+            };
+            let opened = timeout(limit, listener.accept()).await.is_ok();
+            assert_eq!(opened, redeemed);
+            opened
+        }
+    };
+    assert!(!taken(ticket(PipeSide::B, &phone)).await, "no window");
+
+    let fingerprint = other.public().fingerprint();
+    computer.show_code(json!({ "attest": fingerprint })).await;
+    assert!(
+        !taken(ticket(PipeSide::B, &phone)).await,
+        "the window names another phone"
+    );
+
+    let (id, _) = computer.new_phone_code().await;
+    assert!(
+        !taken(ticket(PipeSide::A, &phone)).await,
+        "the phone opens the pipe, never the computer"
+    );
+    // One pipe per device, whatever it is for.
+    let slot = hub.relay_slot(phone.public()).expect("no pipe yet");
+    assert!(hub.relay_slot(phone.public()).is_none());
+    assert!(hub.relay_slot(other.public()).is_some());
+    drop(slot);
+    assert!(taken(ticket(PipeSide::B, &phone)).await, "an open window");
+
+    let store = &computer.fixture.store;
+    assert!(store
+        .qr_claim(id, phone.public(), "relay", unix_now_ms())
+        .unwrap());
+    assert!(
+        !taken(ticket(PipeSide::B, &phone)).await,
+        "a claimed window takes nobody else"
+    );
+    computer.close().await;
+}
+
+/// Somebody who has the code and may open pipes could otherwise spend the
+/// window under another device's key. Both devices are in the account, so only
+/// the comparison with the grant can refuse this.
+#[tokio::test]
+async fn a_key_other_than_the_pipes_opener_leaves_the_window_open() {
+    let (opener, other) = (phone(), phone());
+    let computer = Computer::with(&[&opener, &other]).await;
+    let (id, code) = computer.new_phone_code().await;
+    assert!(computer
+        .attempt(&opener, &other, &code.secret)
+        .await
+        .is_err());
+    let row = computer.window(id, |row| row.failed_trials > 0).await;
+    assert_eq!((row.state.as_str(), row.failed_trials), ("open", 1));
+    assert!(row.peer.is_none());
+
+    // The window still works for its phone.
+    let attempt = computer
+        .attempt(&other, &other, &code.secret)
+        .await
+        .unwrap();
+    computer.confirm(id, &attempt.words()).await;
+    assert_eq!(attempt.result().await, granted_frame());
+    computer.close().await;
+}
+
+/// Six failures use up what one device may try in a minute, and only its own.
+#[tokio::test]
+async fn failed_trials_over_the_relay_count_against_the_device_and_the_window() {
+    let (guesser, honest) = (phone(), phone());
+    let computer = Computer::with(&[&guesser, &honest]).await;
+    let (id, code) = computer.new_phone_code().await;
+    // An unpaired phone that asks for an ordinary session guesses nothing.
+    for _ in 0..7 {
+        let mut pipe = computer.pipe(&honest).await;
+        let own = computer.fixture.local.public();
+        assert!(timeout(WAIT, initiate(&mut pipe, honest.clone(), own))
+            .await
+            .unwrap()
+            .is_err());
+    }
+    assert_eq!(computer.fixture.row(id).failed_trials, 0);
+
+    for _ in 0..6 {
+        assert!(computer
+            .attempt(&guesser, &guesser, &[7; 32])
+            .await
+            .is_err());
+    }
+    let row = computer.window(id, |row| row.failed_trials >= 6).await;
+    assert_eq!((row.state.as_str(), row.failed_trials), ("open", 6));
+    let trials = &computer.hub().qr_trials;
+    assert_eq!(trials.window_trials_for_test(id), Some(6));
+    assert!(
+        computer
+            .attempt(&guesser, &guesser, &code.secret)
+            .await
+            .is_err(),
+        "the seventh try of one device in a minute is refused even with the secret"
+    );
+    assert_eq!(
+        trials.window_trials_for_test(id),
+        Some(6),
+        "a refused device spends nothing of the window"
+    );
+
+    let attempt = computer
+        .attempt(&honest, &honest, &code.secret)
+        .await
+        .unwrap();
+    computer.confirm(id, &attempt.words()).await;
+    assert_eq!(attempt.result().await, granted_frame());
+    computer.close().await;
+}
+
+/// The window is for a phone that this computer already trusts, so its grants
+/// go to the ordinary path.
+#[tokio::test]
+async fn an_attest_only_window_over_the_relay_records_only_the_proof() {
+    let phone = phone();
+    let computer = Computer::with(&[&phone]).await;
+    let store = Arc::clone(&computer.fixture.store);
+    computer.pair(&phone).await;
+    let trusted = || {
+        let entry = store.roster_entry(phone.public()).unwrap().unwrap();
+        let group: Option<String> = rusqlite::Connection::open(&computer.fixture.path)
+            .unwrap()
+            .query_row(
+                "SELECT permission_group FROM paired_devices WHERE public_key_hex = ?1",
+                [phone.public().to_hex()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (entry.effective_verified(), entry.device_class, group)
+    };
+    let before = trusted();
+    assert_eq!(
+        before,
+        (true, Some(DeviceClass::Phone), Some("mobile".into()))
+    );
+
+    // A window for a new phone isn't one for a paired phone, which would only
+    // use it up.
+    let (id, code) = computer.new_phone_code().await;
+    assert!(computer
+        .attempt(&phone, &phone, &code.secret)
+        .await
+        .is_err());
+    assert_eq!(computer.fixture.row(id).state, "open");
+
+    let fingerprint = phone.public().fingerprint();
+    let (id, code) = computer.show_code(json!({ "attest": fingerprint })).await;
+    assert_eq!(computer.call(&phone).await["state"], "none");
+    let row = computer.fixture.row(id);
+    assert_eq!((row.state.as_str(), row.failed_trials), ("open", 0));
+
+    let attempt = computer
+        .attempt(&phone, &phone, &code.secret)
+        .await
+        .unwrap();
+    computer.window(id, |row| row.state == "pending").await;
+    assert!(store
+        .qr_record_attestation(id, Some(&production_key()), unix_now_ms())
+        .unwrap());
+    computer.confirm(id, &attempt.words()).await;
+    assert_eq!(attempt.result().await, granted_frame());
+    let proof = store.roster_attestation(phone.public()).unwrap().unwrap();
+    assert_eq!(proof.public_key, Some(production_key().public_key));
+    assert_eq!(trusted(), before);
+    computer.call(&phone).await;
+    computer.close().await;
+}
+
+#[tokio::test]
+async fn a_lost_relay_pipe_ends_the_pending_attempt() {
+    let phone = phone();
+    let computer = Computer::with(&[&phone]).await;
+    let (id, code) = computer.new_phone_code().await;
+    let attempt = computer
+        .attempt(&phone, &phone, &code.secret)
+        .await
+        .unwrap();
+    computer.window(id, |row| row.state == "pending").await;
+    drop(attempt);
+    let row = computer.window(id, |row| row.state != "pending").await;
+    assert_eq!(row.state, "expired");
+    computer.close().await;
+}
+
+/// The phone does one handshake at a time, so its pipe can be ready while a
+/// direct address takes 10 s to not answer. Both ways that a computer takes a
+/// pipe must bear that: for a new phone and for one that proves its build.
+#[tokio::test]
+async fn a_first_message_after_eleven_seconds_still_pairs() {
+    let late = |paired: bool| async move {
+        let phone = phone();
+        let computer = Computer::with(&[&phone]).await;
+        let hub = computer.hub();
+        let ordinary = tokio::time::Instant::now() + Duration::from_secs(10);
+        let first_by = || hub.first_message_deadline(phone.public(), paired, ordinary);
+        assert_eq!(first_by().await, ordinary, "no code is shown");
+        let (id, code) = if paired {
+            computer.pair(&phone).await;
+            let fingerprint = phone.public().fingerprint();
+            computer.show_code(json!({ "attest": fingerprint })).await
+        } else {
+            computer.new_phone_code().await
+        };
+        assert!(first_by().await > ordinary);
+        let pipe = computer.pipe(&phone).await;
+        tokio::time::sleep(Duration::from_secs(11)).await;
+        let _attempt = computer
+            .handshake(pipe, &phone, &code.secret)
+            .await
+            .expect("message 2 after a late message 1");
+        let row = computer.window(id, |row| row.state == "pending").await;
+        assert_eq!(row.peer, Some(phone.public()));
+        computer.close().await;
+    };
+    tokio::join!(late(false), late(true));
+}

@@ -519,6 +519,21 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated pairing-qr-ops-v2 vectors)",
         "source_path": "test-vectors/pairing-qr-ops-v2/ops.json",
     },
+    "test-vectors/pairing-qr-watch-v2/README.md": {
+        "sha256": "e436e4e14ab047c3997bcf32f3c69a0fb379f5209963969f5c0168117c5907ec",
+        "source_repo": "callosum (production-generated pairing-qr-watch-v2 vectors)",
+        "source_path": "test-vectors/pairing-qr-watch-v2/README.md",
+    },
+    "test-vectors/pairing-qr-watch-v2/SHA256SUMS": {
+        "sha256": "761d72b2555e3d5f1c333af053182d30674509b05423503721ea0e35e49cd551",
+        "source_repo": "callosum (production-generated pairing-qr-watch-v2 vectors)",
+        "source_path": "test-vectors/pairing-qr-watch-v2/SHA256SUMS",
+    },
+    "test-vectors/pairing-qr-watch-v2/events.json": {
+        "sha256": "5f3f0817ff0ced73d3eaa47b6014a7368c730946d18e736246a11703c34556fc",
+        "source_repo": "callosum (production-generated pairing-qr-watch-v2 vectors)",
+        "source_path": "test-vectors/pairing-qr-watch-v2/events.json",
+    },
     "test-vectors/remote-pairing-ops-v1/README.md": {
         "sha256": "661483549c221f23ccfb0f9f367d9ee4e8013b8802c66fe3f93188b90e1a7314",
         "source_repo": "callosum (production-generated remote-pairing-ops-v1 vectors)",

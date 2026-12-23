@@ -28,6 +28,21 @@ fn ipv6_addresses_in_one_64_share_a_failed_trial_count() {
     );
 }
 
+/// Every device behind a relay would share the relay's address.
+#[test]
+fn devices_behind_the_relay_have_their_own_counts() {
+    let limits = TrialLimits::default();
+    let [one, two] = [7, 8].map(|byte| PublicKey::try_from_bytes([byte; 32]).unwrap());
+    for _ in 0..SOURCE_FAILED_TRIALS {
+        assert!(limits.allowed(Source::Relay(one), true));
+    }
+    assert!(!limits.allowed(Source::Relay(one), false));
+    assert!(limits.allowed(Source::Relay(two), false));
+    // The count of everybody together takes them in.
+    let global = limits.failures.lock().unwrap().global.unwrap().1;
+    assert_eq!(global, SOURCE_FAILED_TRIALS);
+}
+
 #[test]
 fn checks_before_a_trial_create_no_source_entries() {
     let limits = TrialLimits::default();

@@ -235,8 +235,13 @@ command prints why and asks for the words again. The window stays pending until
 two minutes after the scan, so no second scan is needed. Without a group, a phone or app can use the operations
 that modules declare for it, and a simulator can use none. `--group` names an
 existing permission group, which adds to them.
-QR pairing needs an enrolled account and a LAN IPv4 listener that the device
-can reach.
+QR pairing needs an enrolled account. The device connects directly if it can reach
+an address in the code, and otherwise over a relay pipe of the account, for which
+both must be online there. The command shows a code if the computer has a LAN IPv4
+address that accepts connections or is connected to the account service, and
+refuses if it has neither. The log line `a device claimed a QR pairing window` and
+the audit row say `relay` instead of an address for a device that came over the
+account.
 
 `ck callosum pair --qr --attest <fingerprint>` takes the full fingerprint of an
 already paired, verified phone and cannot be combined with `--class` or

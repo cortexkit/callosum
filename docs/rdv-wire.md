@@ -1732,7 +1732,8 @@ but are never the authority.
 
 An unverified peer cannot open a regular rendezvous session. The retired
 per-peer manual pairing windows cannot be created by supported clients. Phone
-QR and computer pairing use the separate handshakes in fed-wire §3.6 and §3.8.
+QR and computer pairing use the separate handshakes in fed-wire §3.6 and §3.8,
+directly or over a relay pipe (§6.6).
 
 ### 6.3 Accept validation (anti-poisoning)
 
@@ -1867,6 +1868,10 @@ with exactly one opener. Safety when both sides dial directly at the same time
 comes from single-session arbitration at handshake time, never from either
 side holding back at dial time. When neither side publishes direct candidates
 (double NAT), the lower-key side initiates the relay path.
+
+The same holds for a phone that pairs by QR code over the relay (fed-wire §3.6):
+it opens the pipe, and only if its key is the lower one. §6.5.2 makes that so for
+every phone. The two devices need not be paired, only live in one account.
 
 ### 6.5.1 Candidate hygiene (normative address rules)
 
@@ -2015,6 +2020,16 @@ each side:
 ```
 
 The target's copy omits `of_seq`, because it is unsolicited.
+
+**Who redeems.** The service doesn't check whether the two devices are paired, and
+the grant doesn't say what the pipe is for. The target decides. It redeems the
+grant of a device it trusts for an ordinary session, and the grant of any other
+device only while a pairing that may admit that device is waiting for it: a
+computer pairing (fed-wire §3.8), a remote pairing or its status (fed-wire §3.10),
+or a QR pairing, for which a window must be open and unclaimed (fed-wire §3.6).
+Otherwise it refuses: it never connects to the pipe and tells nobody. So an opener
+that pairs MUST limit how long it waits for `relay_ready`; for a QR pairing that is
+at most 15 s from the grant.
 
 **Target redemption while connected.** A target redeems unsolicited grants
 regardless of its own session health: the opener may already have lost or
@@ -2564,4 +2579,4 @@ escapes.
 | r4 | Added the account-signed `hub_descriptor` that ck-bus reads (§6.4.2). |
 | r5 | Added account deletion: its two control notices and receipt behind the `account-deletion-v1` capability (§5.8), the `account_deleted` refusal on the control upgrade and renewal with the client's account-deleted state (§3.3), and close `4011` (§9). |
 | r6 | A dial-only device creates its X25519 key with byte 0 `00`, and a computer never does, so that a phone or app is always the side that may open a relay (§6.5.2). No message changed. |
-| r6, later amendments | A notice of §5.7 or §5.8 that a device can't read costs only that notice, not the session (§5.7). The body of the HTTP 426 on the control upgrade, and HTTP 426 `client_too_old` for retired HTTP endpoints ("Versioning"). |
+| r6, later amendments | A notice of §5.7 or §5.8 that a device can't read costs only that notice, not the session (§5.7). The body of the HTTP 426 on the control upgrade, and HTTP 426 `client_too_old` for retired HTTP endpoints ("Versioning"). Who redeems the grant of a device that isn't paired, now also for a QR pairing (§6.5, §6.6). |

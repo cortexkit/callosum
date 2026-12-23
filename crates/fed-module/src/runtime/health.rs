@@ -993,6 +993,12 @@ impl HealthState {
         (status, summary, metrics)
     }
 
+    /// Whether this computer is connected to the account service now, so that
+    /// the service can hand it relay pipes.
+    pub(crate) fn account_connected(&self) -> bool {
+        *crate::lock_poison::lock(&self.rendezvous) == RendezvousHealth::Connected
+    }
+
     pub fn set_rendezvous(&self, status: RendezvousHealth) {
         let mut current = crate::lock_poison::lock(&self.rendezvous);
         // Not being signed in is what every sign-out looks like; keep the reason.

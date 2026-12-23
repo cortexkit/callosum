@@ -5,6 +5,10 @@ use subc_control::operator_prompt::OperatorPrompt;
 
 const CONSUMED: &str = "A device used this code but wasn't added. If your phone couldn't connect, someone may have photographed the code.";
 
+/// How the phone gets here once it has the code. A person whose phone can't
+/// connect needs this most, so it stands beside the code.
+const REACH: &str = "The phone connects directly if it can reach this computer, and otherwise through your account. For that, this computer must be online in your account.";
+
 /// What the window is for: pairing a new phone, simulator or app under a class
 /// and optional group, or recording a release-build proof for a paired phone.
 enum Purpose {
@@ -219,13 +223,7 @@ async fn run_daemon(purpose: Purpose) -> Result<(), CliError> {
                 Some("open") => {}
                 Some("foreign_attempt") => eprintln!("{}", CONSUMED),
                 Some("claimed") => {
-                    println!(
-                        "Device: {} at {}",
-                        notice["device_name"]
-                            .as_str()
-                            .unwrap_or("(no name from the registry)"),
-                        notice["source_addr"].as_str().unwrap_or("unknown address")
-                    );
+                    println!("{}", claimed_line(&notice));
                     return answer_claim(
                         watch.events(),
                         read_operator_line,
@@ -290,6 +288,19 @@ async fn run_daemon(purpose: Purpose) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Which device scanned the code, and how it reached this computer.
+fn claimed_line(notice: &Value) -> String {
+    let name = notice["device_name"]
+        .as_str()
+        .unwrap_or("(no name from the registry)");
+    match notice["source_addr"].as_str() {
+        Some(crate::qr_pairing::RELAY_SOURCE) => {
+            format!("Device: {name}, connected through your account")
+        }
+        address => format!("Device: {name} at {}", address.unwrap_or("unknown address")),
+    }
+}
+
 /// Open the window and show its code, unless the confirmation at the end can't
 /// be asked of anyone. `prompt` and `another_device` are what
 /// [`verify_you::check`] needs to know.
@@ -309,7 +320,7 @@ where
     let text = &opened.qr_payload;
     let qr = qrcode::QrCode::new(text.as_bytes()).map_err(failure)?;
     let picture = render_qr(&qr);
-    writeln!(output, "Scan on your phone, or paste the text below on that device. This code expires in five minutes.\n{picture}\n{text}")
+    writeln!(output, "Scan on your phone, or paste the text below on that device. This code expires in five minutes.\n{picture}\n{text}\n{REACH}")
         .map_err(failure)?;
     Ok(opened)
 }
@@ -493,7 +504,30 @@ mod tests {
         assert_eq!(result.unwrap().window_id, 7);
         assert_eq!(opened, 1);
         assert!(output.starts_with("Scan on your phone"), "{output}");
-        assert!(output.ends_with("the-code\n"), "{output}");
+        assert!(
+            output.ends_with(&format!("the-code\n{REACH}\n")),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn the_claimed_device_is_shown_with_its_address_or_the_account() {
+        let notice = |name, source| serde_json::json!({"device_name": name, "source_addr": source});
+        for (name, source, line) in [
+            (Some("Phone"), "192.0.2.8", "Device: Phone at 192.0.2.8"),
+            (
+                Some("Phone"),
+                "relay",
+                "Device: Phone, connected through your account",
+            ),
+            (
+                None,
+                "relay",
+                "Device: (no name from the registry), connected through your account",
+            ),
+        ] {
+            assert_eq!(claimed_line(&notice(name, source)), line);
+        }
     }
 
     /// Runs the terminal's side of a claimed window against scripted replies.

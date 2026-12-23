@@ -5,7 +5,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::{future::Future, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
-use crate::store::{FedStore, RelayAttemptOutcome, RelayAttemptStage};
+use crate::{
+    remote_pair_runtime::RelayPurpose,
+    store::{FedStore, RelayAttemptOutcome, RelayAttemptStage},
+};
 pub(crate) use cortexkit_fed_client::RelayCarrier;
 pub use cortexkit_fed_client::RelayDialError;
 use cortexkit_fed_client::{
@@ -119,21 +122,42 @@ pub(crate) async fn connect_relay_granted(
                 if let Some(hub) = remote_pairing.filter(|hub| hub.ready()) {
                     use fed_core::transport::{read_handshake_record, HANDSHAKE_TIMEOUT};
                     let accepted = tokio::time::Instant::now();
-                    let verified = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-                        let msg1 = read_handshake_record::<96>(&mut carrier)
-                            .await
-                            .map_err(map_noise_error)?;
+                    let timed_out = |_| RelayDialError::Noise("handshake timed out".into());
+                    let ordinary = accepted + HANDSHAKE_TIMEOUT;
+                    let first_by = hub.first_message_deadline(peer_key, true, ordinary).await;
+                    let read = read_handshake_record::<96>(&mut carrier);
+                    let msg1 = tokio::time::timeout_at(first_by, read)
+                        .await
+                        .map_err(timed_out)?
+                        .map_err(map_noise_error)?;
+                    let answer_by = if first_by > ordinary {
+                        tokio::time::Instant::now() + HANDSHAKE_TIMEOUT
+                    } else {
+                        ordinary
+                    };
+                    let verified = tokio::time::timeout_at(answer_by, async {
                         let trial =
                             relay_responder_trial(&msg1, keypair.clone(), peer_key, async {
-                                hub.try_remote_accept(
-                                    &mut carrier,
-                                    &msg1,
-                                    keypair,
-                                    fed_core::remote_pair::Mode::DeviceRelay,
-                                    accepted,
-                                    Some(peer_key),
-                                )
-                                .await
+                                let remote = hub
+                                    .try_remote_accept(
+                                        &mut carrier,
+                                        &msg1,
+                                        keypair,
+                                        fed_core::remote_pair::Mode::DeviceRelay,
+                                        accepted,
+                                        Some(peer_key),
+                                    )
+                                    .await;
+                                if let Some((noise, slot)) = remote {
+                                    return Some((noise, RelayPurpose::Remote(slot)));
+                                }
+                                // A paired phone's pipe comes here, and an
+                                // attest-only window is for a paired phone.
+                                let _slot = hub.relay_slot(peer_key)?;
+                                let (noise, pending) = hub
+                                    .try_qr_accept(&mut carrier, &msg1, keypair, peer_key, true)
+                                    .await?;
+                                Some((noise, RelayPurpose::Qr(pending)))
                             })
                             .await?;
                         match trial {
@@ -147,19 +171,25 @@ pub(crate) async fn connect_relay_granted(
                                     None,
                                 ))
                             }
-                            RelayTrial::Remote((noise, slot)) => Ok((noise, Some(slot))),
+                            RelayTrial::Other((noise, purpose)) => Ok((noise, Some(purpose))),
                         }
                     })
                     .await
-                    .map_err(|_| RelayDialError::Noise("handshake timed out".into()))??;
-                    if let Some(slot) = verified.1 {
-                        let worker = Arc::clone(hub);
-                        hub.spawn_tracked(async move {
-                            worker.run_accepted(carrier, verified.0, slot).await;
-                        });
-                        return Ok(None);
+                    .map_err(timed_out)??;
+                    match verified.1 {
+                        Some(RelayPurpose::Remote(slot)) => {
+                            let worker = Arc::clone(hub);
+                            hub.spawn_tracked(async move {
+                                worker.run_accepted(carrier, verified.0, slot).await;
+                            });
+                            return Ok(None);
+                        }
+                        Some(RelayPurpose::Qr(pending)) => {
+                            hub.spawn_qr_quarantine(carrier, verified.0, pending);
+                            return Ok(None);
+                        }
+                        None => verified.0,
                     }
-                    verified.0
                 } else {
                     respond(&mut carrier, keypair.clone(), &[peer_key])
                         .await
@@ -382,22 +412,22 @@ impl Drop for RelayDiagnostics {
 #[allow(clippy::large_enum_variant)]
 enum RelayTrial<T> {
     Plain(ResponderHandshake),
-    Remote(T),
+    Other(T),
 }
 
 async fn relay_responder_trial<T>(
     msg1: &[u8; 96],
     identity: Arc<dyn IdentityProvider>,
     peer: PublicKey,
-    remote: impl Future<Output = Option<T>>,
+    other: impl Future<Output = Option<T>>,
 ) -> Result<RelayTrial<T>, RelayDialError> {
     // Only a peer's failed authentication may try another prologue. An
-    // unknown pin or a local provider failure cannot enter remote pairing.
+    // unknown pin or a local provider failure cannot enter a pairing.
     match plain_ik_trial(msg1, identity, &[peer]).map_err(map_noise_error)? {
         PlainIkTrial::Pinned(handshake) => Ok(RelayTrial::Plain(handshake)),
-        PlainIkTrial::Failed => remote
+        PlainIkTrial::Failed => other
             .await
-            .map(RelayTrial::Remote)
+            .map(RelayTrial::Other)
             .ok_or_else(refused_first_message),
         PlainIkTrial::Unknown(_) => Err(refused_first_message()),
     }
@@ -452,7 +482,7 @@ mod tests {
         let mut invalid = msg1;
         invalid[95] ^= 1;
         let result = relay_responder_trial(&invalid, local, peer.public(), fallback()).await;
-        assert!(matches!(result, Ok(RelayTrial::Remote(()))));
+        assert!(matches!(result, Ok(RelayTrial::Other(()))));
         assert!(fallback_called.get());
     }
 

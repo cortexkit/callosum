@@ -32,8 +32,10 @@ use tokio::sync::Mutex;
 
 pub struct PairingQr {
     store: PathBuf,
-    listen_addr: SocketAddr,
-    listener: Arc<crate::rdv_control::DirectListener>,
+    /// `None` if this computer holds no address for direct connections.
+    direct: Option<Direct>,
+    /// Says whether the account service is connected, and with it the relay.
+    health: Arc<crate::runtime::HealthState>,
     confirms: Arc<Mutex<()>>,
     /// Windows with a confirmation in progress, held from before its prompt
     /// until its commit ends, so one window never has two prompts open.
@@ -42,6 +44,12 @@ pub struct PairingQr {
     /// Store reads the window watches have made, for tests of their cost.
     #[cfg(test)]
     watch_polls: std::sync::atomic::AtomicUsize,
+}
+
+/// The listener, and the address that the addresses in a code come from.
+struct Direct {
+    listen_addr: SocketAddr,
+    listener: Arc<crate::rdv_control::DirectListener>,
 }
 
 /// One window's place in [`PairingQr::confirming`], released on drop.
@@ -102,10 +110,10 @@ fn error(code: &str, message: &str) -> HandlerOutcome {
     }
 }
 
-/// The answer while this computer accepts no direct connections, which a
-/// phone needs in order to pair with a QR code.
-pub fn not_listening() -> HandlerOutcome {
-    error("fed_not_ready", "QR pairing listener is not ready")
+/// The answer while this computer still starts. A code made now would leave out
+/// the addresses that it has a moment later.
+pub fn not_ready() -> HandlerOutcome {
+    error("fed_not_ready", "QR pairing isn't ready yet")
 }
 
 fn response(value: Value) -> HandlerOutcome {
@@ -152,7 +160,8 @@ fn open_managed(
     class: &str,
     group: Option<&str>,
     attest: Option<&str>,
-    listen_addr: &str,
+    listen_addr: Option<SocketAddr>,
+    relay_ready: bool,
 ) -> Result<OpenedWindow, CliError> {
     let own = load_own_public_key(Some(store.to_path_buf()))?;
     if let Some(group) = group {
@@ -162,10 +171,13 @@ fn open_managed(
         }
         validate_declared_exposure(&profile, Some(group), class)?;
     }
-    let hints = crate::rdv_control::qr_lan_hints(Some(listen_addr)).map_err(failure)?;
-    if hints.is_empty() {
+    let listen_addr = listen_addr.map(|address| address.to_string());
+    let hints = crate::rdv_control::qr_lan_hints(listen_addr.as_deref()).map_err(failure)?;
+    // A code is worth showing if there is at least one way to use it: an
+    // address in it, or a relay pipe that the phone opens through the account.
+    if hints.is_empty() && !relay_ready {
         return Err(failure(
-            "no LAN IPv4 listener address is available; check the listener",
+            "a phone can't reach this computer now: it has no local address that accepts connections, and it isn't connected to your account",
         ));
     }
     let secret: [u8; 32] = rand::random();
@@ -281,23 +293,27 @@ impl PairingQr {
     pub fn from_store(
         store: PathBuf,
         managed_store: Arc<crate::store::FedStore>,
-        listener: Arc<crate::rdv_control::DirectListener>,
+        listener: Option<Arc<crate::rdv_control::DirectListener>>,
+        health: Arc<crate::runtime::HealthState>,
     ) -> Arc<Self> {
-        Self::with_listen_addr(store, managed_store, listener.local_addr(), listener)
+        let direct = listener.map(|listener| Direct {
+            listen_addr: listener.local_addr(),
+            listener,
+        });
+        Self::with_direct(store, managed_store, direct, health)
     }
 
-    /// `listen_addr` is what the QR code's addresses come from. Tests give a
-    /// LAN address here with a listener on loopback.
-    fn with_listen_addr(
+    /// Tests give a LAN address here with a listener on loopback.
+    fn with_direct(
         store: PathBuf,
         managed_store: Arc<crate::store::FedStore>,
-        listen_addr: SocketAddr,
-        listener: Arc<crate::rdv_control::DirectListener>,
+        direct: Option<Direct>,
+        health: Arc<crate::runtime::HealthState>,
     ) -> Arc<Self> {
         Arc::new(Self {
             store,
-            listen_addr,
-            listener,
+            direct,
+            health,
             confirms: Arc::default(),
             confirming: Arc::default(),
             managed_store,
@@ -340,39 +356,52 @@ impl PairingQr {
                     "supply a class with an optional permission group, or the fingerprint of a phone to attest",
                 ),
             };
-        if self.listener.failed() {
-            return not_listening();
-        }
-        let this = self.clone();
-        match crate::blocking::run_blocking("QR window open", move || {
+        let open = Arc::new(move |this: &Self, listen_addr| {
             open_managed(
                 &this.store,
                 &class,
                 group.as_deref(),
                 attest.as_deref(),
-                &this.listen_addr.to_string(),
+                listen_addr,
+                this.health.account_connected(),
             )
-        })
-        .await
-        {
-            Ok(Ok(opened)) => {
-                // Opening replaced any older window.
-                self.managed_store.management_signals.qr_changed();
-                // The phone may connect as soon as it sees the code.
-                if !self.listener.listen() {
-                    self.cancel_unreachable(opened.window_id).await;
-                    return not_listening();
+        });
+        loop {
+            // A listener that failed once stays that way until a restart.
+            let direct = self
+                .direct
+                .as_ref()
+                .filter(|direct| !direct.listener.failed());
+            let listen_addr = direct.map(|direct| direct.listen_addr);
+            let (this, open) = (Arc::clone(self), Arc::clone(&open));
+            return match crate::blocking::run_blocking("QR window open", move || {
+                open(&this, listen_addr)
+            })
+            .await
+            {
+                Ok(Ok(opened)) => {
+                    // Opening replaced any older window.
+                    self.managed_store.management_signals.qr_changed();
+                    // The phone may connect as soon as it sees the code.
+                    if direct.is_some_and(|direct| !direct.listener.listen()) {
+                        // The code can name addresses that nobody answers at.
+                        // Try once more for one without them.
+                        self.cancel_unreachable(opened.window_id).await;
+                        continue;
+                    }
+                    response(serde_json::to_value(opened).expect("QR window reply"))
                 }
-                response(serde_json::to_value(opened).expect("QR window reply"))
-            }
-            Ok(Err(e)) if e.is_invalid_expose_profile() => error("fed_bad_request", &e.to_string()),
-            Ok(Err(e)) => error("fed_target_unavailable", &e.to_string()),
-            Err(_) => error("fed_target_unavailable", "could not open QR window"),
+                Ok(Err(e)) if e.is_invalid_expose_profile() => {
+                    error("fed_bad_request", &e.to_string())
+                }
+                Ok(Err(e)) => error("fed_target_unavailable", &e.to_string()),
+                Err(_) => error("fed_target_unavailable", "could not open QR window"),
+            };
         }
     }
 
-    /// Ends a window whose code was never shown, because no phone could
-    /// connect. If the write fails, the window runs out by itself.
+    /// Ends a window whose code was never shown, because its addresses don't
+    /// work. If the write fails, the window runs out by itself.
     async fn cancel_unreachable(&self, id: i64) {
         let store = Arc::clone(&self.managed_store);
         let cancelled = crate::blocking::run_blocking("QR window cancel", move || {
@@ -834,7 +863,12 @@ impl Notice {
     }
 }
 
-fn source_ip(source: &str) -> Option<String> {
+/// The IP address of a stored source without its port, or
+/// [`RELAY_SOURCE`](crate::qr_pairing::RELAY_SOURCE).
+fn source_addr(source: &str) -> Option<String> {
+    if source == crate::qr_pairing::RELAY_SOURCE {
+        return Some(source.into());
+    }
     source
         .parse::<SocketAddr>()
         .map(|address| address.ip())
@@ -869,8 +903,8 @@ impl Notices {
         }
         let mut notices = Vec::new();
         for source in sources {
-            let Some(source_addr) = source_ip(&source) else {
-                return self.inconsistent(row, "foreign attempt has no valid source IP");
+            let Some(source_addr) = source_addr(&source) else {
+                return self.inconsistent(row, "foreign attempt has no valid source");
             };
             if self.foreign.insert(source_addr.clone()) {
                 notices.push(Notice::ForeignAttempt { source_addr });
@@ -883,8 +917,8 @@ impl Notices {
                 let Some(key) = row.peer else {
                     return self.inconsistent(row, "pending claim has no peer key");
                 };
-                let Some(source_addr) = row.source.as_deref().and_then(source_ip) else {
-                    return self.inconsistent(row, "pending claim has no valid source IP");
+                let Some(source_addr) = row.source.as_deref().and_then(source_addr) else {
+                    return self.inconsistent(row, "pending claim has no valid source");
                 };
                 Notice::Claimed {
                     device_name: row.name.as_deref().map(display_safe),
@@ -939,12 +973,84 @@ mod tests {
     /// Codes name a LAN address; the listener is a loopback one, held but not
     /// accepting connections.
     fn service(f: &Fixture) -> Arc<PairingQr> {
-        PairingQr::with_listen_addr(
-            f.path.clone(),
-            f.store.clone(),
-            "192.168.1.20:43123".parse().unwrap(),
-            crate::rdv_control::DirectListener::for_test(Default::default()),
-        )
+        service_at(f, Some("192.168.1.20:43123"), Default::default())
+    }
+
+    /// Codes take their addresses from `address`; without one, this computer
+    /// holds none.
+    fn service_at(
+        f: &Fixture,
+        address: Option<&str>,
+        health: Arc<crate::runtime::HealthState>,
+    ) -> Arc<PairingQr> {
+        let direct = address.map(|address| Direct {
+            listen_addr: address.parse().unwrap(),
+            listener: crate::rdv_control::DirectListener::for_test(Arc::clone(&health)),
+        });
+        PairingQr::with_direct(f.path.clone(), f.store.clone(), direct, health)
+    }
+
+    fn connected() -> Arc<crate::runtime::HealthState> {
+        let health = Arc::new(crate::runtime::HealthState::default());
+        health.set_rendezvous(crate::runtime::RendezvousHealth::Connected);
+        health
+    }
+
+    async fn open_phone(service: &Arc<PairingQr>) -> HandlerOutcome {
+        let request = json!({"params":{"class":"phone"}});
+        service.open(Some(&Principal::Direct), &request).await
+    }
+
+    /// The addresses in the code of an opened window, which must be open.
+    fn code_hints(f: &Fixture, opened: HandlerOutcome) -> Vec<String> {
+        let opened = reply(opened);
+        assert_eq!(f.row(opened["window_id"].as_i64().unwrap()).state, "open");
+        let code = QrPayload::parse(opened["qr_payload"].as_str().unwrap(), 0).unwrap();
+        code.hints.iter().map(ToString::to_string).collect()
+    }
+
+    /// A code is shown if a phone has a way to use it: an address in the code,
+    /// or the account's relay. A rented server often has no local address, and
+    /// a computer without a listener has none to offer.
+    #[tokio::test]
+    async fn a_code_needs_a_local_address_or_the_account() {
+        const LAN: &str = "192.168.1.20:43123";
+        const PUBLIC: &str = "203.0.113.7:43123";
+        for (address, account, hints) in [
+            (Some(LAN), false, Some(vec![LAN.to_owned()])),
+            (Some(LAN), true, Some(vec![LAN.to_owned()])),
+            // A public address stays out of the code.
+            (Some(PUBLIC), true, Some(vec![])),
+            (None, true, Some(vec![])),
+            (Some(PUBLIC), false, None),
+            (None, false, None),
+        ] {
+            let f = Fixture::new();
+            let health = if account {
+                connected()
+            } else {
+                Default::default()
+            };
+            let opened = open_phone(&service_at(&f, address, health)).await;
+            let Some(hints) = hints else {
+                let HandlerOutcome::Error { code, message } = opened else {
+                    panic!("{address:?}: a code that nobody can use");
+                };
+                assert_eq!(code, "fed_target_unavailable");
+                assert!(message.contains("no local address"), "{message}");
+                assert!(
+                    message.contains("isn't connected to your account"),
+                    "{message}"
+                );
+                assert!(f.store.qr_trial_window(now_ms()).unwrap().is_none());
+                continue;
+            };
+            assert_eq!(
+                code_hints(&f, opened),
+                hints,
+                "{address:?}, account {account}"
+            );
+        }
     }
 
     /// The phone can connect as soon as the reply is there, and an open
@@ -961,7 +1067,7 @@ mod tests {
             )
             .unwrap()
         };
-        let address = service.listener.local_addr();
+        let address = service.direct.as_ref().unwrap().listener.local_addr();
         assert!(!need().listen());
         assert!(tokio::net::TcpStream::connect(address).await.is_err());
 
@@ -1001,28 +1107,29 @@ mod tests {
     /// port stays ours.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn a_qr_window_that_cannot_listen_is_refused_and_closed() {
-        let f = Fixture::new();
-        let health = Arc::new(crate::runtime::HealthState::default());
-        let listener = crate::rdv_control::DirectListener::for_test(Arc::clone(&health));
-        let _other = crate::rdv_control::take_held_port(&listener);
-        let service = PairingQr::with_listen_addr(
-            f.path.clone(),
-            f.store.clone(),
-            "192.168.1.20:43123".parse().unwrap(),
-            listener,
-        );
-        for _ in 0..2 {
-            let outcome = service
-                .open(
-                    Some(&Principal::Direct),
-                    &json!({"params":{"class":"phone"}}),
-                )
-                .await;
-            assert_eq!(code(outcome), "fed_not_ready");
-            assert!(f.store.qr_trial_window(now_ms()).unwrap().is_none());
+    async fn a_qr_window_that_cannot_listen_needs_the_account() {
+        for account in [false, true] {
+            let f = Fixture::new();
+            let health = if account {
+                connected()
+            } else {
+                Default::default()
+            };
+            let service = service_at(&f, Some("192.168.1.20:43123"), Arc::clone(&health));
+            let _other =
+                crate::rdv_control::take_held_port(&service.direct.as_ref().unwrap().listener);
+            for _ in 0..2 {
+                let outcome = open_phone(&service).await;
+                if account {
+                    // Nobody accepts at the address, so the code leaves it out.
+                    assert!(code_hints(&f, outcome).is_empty());
+                } else {
+                    assert_eq!(code(outcome), "fed_target_unavailable");
+                    assert!(f.store.qr_trial_window(now_ms()).unwrap().is_none());
+                }
+            }
+            assert!(health.listen_failed() && health.status().1);
         }
-        assert!(health.listen_failed() && health.status().1);
     }
 
     fn reply(outcome: HandlerOutcome) -> Value {
@@ -1802,7 +1909,8 @@ mod tests {
             "phone",
             Some("mobile"),
             None,
-            "192.168.1.20:43123"
+            Some("192.168.1.20:43123".parse().unwrap()),
+            true
         )
         .is_err());
         assert!(!missing.exists(), "QR open must not create its own store");

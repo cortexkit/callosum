@@ -1347,21 +1347,23 @@ async fn run_module(
     // window is open; until then the address is held, and nobody is asked
     // whether Callosum may use the local network.
     let local_network = LocalNetwork::watch(&shared, bound_listener).await;
+    if let cortexkit_store_types::StorageBackend::Sqlite { path } = &descriptor.backend {
+        // Also without a listener: a phone can pair through the account.
+        let _ = handler_state
+            .pairing_qr
+            .set(fed_module::pairing_qr::PairingQr::from_store(
+                PathBuf::from(path),
+                Arc::clone(&store),
+                listener.clone(),
+                Arc::clone(&shared.health),
+            ));
+    }
     let listener_task = if let Some(listener) = listener {
         listener.listen_if_needed(&local_network);
         // Report the socket's address, not the profile's: port zero asks the OS
         // to choose a port, which is only known after the bind.
         let listen_addr = listener.local_addr();
         let _ = handler_state.listen_addr.set(listen_addr);
-        if let cortexkit_store_types::StorageBackend::Sqlite { path } = &descriptor.backend {
-            let _ = handler_state
-                .pairing_qr
-                .set(fed_module::pairing_qr::PairingQr::from_store(
-                    PathBuf::from(path),
-                    Arc::clone(&store),
-                    Arc::clone(&listener),
-                ));
-        }
         let network = local_network.clone();
         let keypair = Arc::clone(&keypair);
         let pinned = shared.profile.peers.iter().map(|p| p.public_key).collect();
@@ -2250,7 +2252,7 @@ impl ModuleHandler for FedModuleHandler {
                     finish!(operation.clone(), fed_module::settings::app_only_refusal());
                 }
                 let Some(pairing) = self.state.pairing_qr.get() else {
-                    finish!(operation.clone(), fed_module::pairing_qr::not_listening());
+                    finish!(operation.clone(), fed_module::pairing_qr::not_ready());
                 };
                 match request.method.as_str() {
                     PAIRING_QR_OPEN_OPERATION => {
@@ -2283,7 +2285,7 @@ impl ModuleHandler for FedModuleHandler {
                 // confirm it needs neither a system prompt nor permission to
                 // widen access (`allow_widening` is not checked).
                 let Some(pairing) = self.state.pairing_qr.get() else {
-                    finish!(operation.clone(), fed_module::pairing_qr::not_listening());
+                    finish!(operation.clone(), fed_module::pairing_qr::not_ready());
                 };
                 pairing.cancel(caller.as_ref(), &request.value).await
             }
@@ -4223,7 +4225,8 @@ mod tests {
         let pairing = fed_module::pairing_qr::PairingQr::from_store(
             db_path.clone(),
             Arc::clone(&store),
-            listener,
+            Some(listener),
+            health,
         );
         let handler = test_handler();
         *handler.state.store.lock().unwrap() = Some(Arc::clone(&store));
