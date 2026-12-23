@@ -351,13 +351,11 @@ async fn confirm_review(
         Ok(_) => Ok(()),
         Err(OperatorReviewError::Refused { code, .. }) => {
             tracing::debug!(code, "batch operator review refused");
-            // The SDK keeps only the daemon's code for a refused review, not
-            // its reason, so a missing setup or a timeout reads as unavailable.
+            // Only codes that a plain prompt doesn't have arrive here.
             Err(match code.as_str() {
                 // The Locked safety level allows this change only from the
                 // Alfonso app. A plain prompt has the reason `app_only` instead.
                 "dangerous_from_terminal" => OperatorConfirmError::PresenceAppOnly,
-                "operator_declined" => OperatorConfirmError::Declined,
                 _ => OperatorConfirmError::PresenceUnavailable,
             })
         }

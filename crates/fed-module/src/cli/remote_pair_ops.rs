@@ -273,6 +273,7 @@ fn run_command(
         else {
             return execute(&ops, command, &mut output).await;
         };
+        verify_you::before_a_code(&ops, EXIT_UNVERIFIED, &mut output).await?;
         add(
             &ops,
             target,

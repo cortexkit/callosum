@@ -1844,6 +1844,23 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_path": "vectors/presence-request-v1/verified.json",
     },
     **{
+        f"crates/fed-module/tests/fixtures/server-describe-operator-prompt-v1/{name}": {
+            "sha256": digest,
+            "source_repo": "subconscious@53e8ba1af (server-describe-operator-prompt-v1)",
+            "source_path": f"vectors/server-describe-operator-prompt-v1/{name}",
+        }
+        for name, digest in {
+            "SHA256SUMS": "64a6280db005789abd1b953a70928de3ded435a498d42cb1d1930be295b1dcd5",
+            "legacy.json": "59c4f9aedad465b7ecef342240db9deec620fc59480ee6073c6f66567597a87c",
+            "not-possible-no-polkit.json": "d75e15b935205aa261dabf8d36d956411e15a2ba851aa68bba9942fa619be715",
+            "not-possible-root.json": "3752bef346c7d35ea4329daf1ba8a526479b550d31577e811126b982650c977e",
+            "password-missing.json": "06073f0c7eec9d1e9e3d82a5f47b38ae88a783cac356aa6bf9e5808f0ff094d6",
+            "ready.json": "498bf6c210b835ee2722ea9dcec9dac8f1047e4e6ffc8f4229be3f284c681b64",
+            "setup-required-old-rule.json": "fad29f19d8b607b512975fa6332b711502f7c891687a9010a87fe2aed1769865",
+            "setup-required.json": "8e6a94bcde238a7f366a2ead0545620279e25226631556d6b685ff9147d5a737",
+        }.items()
+    },
+    **{
         f"crates/fed-module/tests/fixtures/claustrum-fleet-revoke-v1/{name}": {
             "sha256": digest,
             "source_repo": "claustrum@d5ac28ea (fleet-revoke-v1)",

@@ -290,11 +290,14 @@ impl DaemonOps {
             timeout: Duration::from_secs(300),
             ..subc_client_rs::CallOptions::default()
         };
+        let waiting = verify_you::until_answered(method);
         let reply = self
             .consumer
             .call(Self::target(), Self::identity(), body, options)
             .await
-            .map_err(call_error)?;
+            .map_err(call_error);
+        drop(waiting);
+        let reply = reply?;
         serde_json::from_slice(&reply).map_err(|error| {
             subc_protocol::ErrorBody::new(
                 "fed_target_unavailable",
@@ -387,8 +390,10 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
         let ops = DaemonOps {
             consumer: consumer.into(),
         };
+        let mut output = io::stdout().lock();
+        verify_you::before_a_code(&ops, EXIT_UNVERIFIED, &mut output).await?;
         let mut answers = TypedLines::terminal();
-        let paired = pair_computer(&ops, &wanted, &mut answers, &mut io::stdout().lock()).await?;
+        let paired = pair_computer(&ops, &wanted, &mut answers, &mut output).await?;
         if paired {
             Ok(())
         } else {

@@ -105,7 +105,8 @@ ck callosum pair --qr --class phone
    pairing when your computer asks you to confirm. A blank answer declines.
    If your computer couldn't ask, or you declined by mistake, the command says
    why. You can then type the words again without a second scan, within two
-   minutes of the first one.
+   minutes of the first one. On a server without a screen, the question comes up
+   in the same terminal: type your account's password there.
 4. On the phone, answer **Yes, it accepted them**.
 
 If an Android phone can't prove that it runs the genuine app on an intact system,
@@ -389,11 +390,14 @@ Connected Devices runs on Windows, Linux and macOS. These parts differ:
   Touch ID or your account password. On Windows, it's Windows Hello, or your
   account credentials when Windows Hello isn't set up. On Linux, it's the
   system authentication prompt (polkit). Set it up once with
-  `ck setup operator-prompt`. Then you can answer only at the computer's own
-  screen and keyboard: over SSH the question never appears. On a Linux computer
-  without a screen, this step isn't possible yet. Typing a confirmation in the
-  terminal counts only where the CortexKit service says that the operating system has no
-  such question at all. That is not the case on Linux.
+  `ck setup operator-prompt`. At the computer's own screen, the question comes
+  up in a window. Over SSH, and on a server without a screen, it comes up in the
+  terminal of the command that you ran, and you type your account's password
+  there. The password doesn't show while you type, and only the operating system
+  checks it. Your account needs a password for this, also if you sign in with an
+  SSH key. Typing `yes` in the terminal counts only where the CortexKit service
+  says that the operating system has no such question at all. That is not the
+  case on Linux.
 - **Sign-in files.** On Linux and macOS, `enroll`, `login` and `devices remove`
   refuse a sign-in or token file that other users can read. Windows has no
   such check, so keep those files private yourself.
@@ -903,11 +907,17 @@ account doesn't count at all.
 
 ### This computer can't ask whether it's you
 
-- On a Linux computer with a screen, run `ck setup operator-prompt` once, then
-  try again at that computer. Over SSH, the question doesn't appear.
-- On a Linux computer without a screen, such as a server, verifying it's you
-  isn't possible yet, and `ck setup operator-prompt` doesn't change that. Actions
-  that need it can't be approved there.
+- On Linux, with or without a screen, do what the message says. It names one of
+  these: run `ck setup operator-prompt` once, which needs an administrator
+  password; set a password for your account; install polkit; or run CortexKit
+  with your own account and not as root.
+- On a server without a screen, type the command yourself in a terminal, for
+  example over SSH. The question comes up in that terminal. A script or a
+  scheduled job can't be asked.
+- `pair` and `remote-pair add` say this before they show a code. If no paired
+  device could approve either, they end there. If a paired phone or the Alfonso
+  app on another computer could, they go on, and you can approve there.
+- If you don't answer in time, the command ends or says so. Run it again.
 - If another question is open on this computer, answer that one first.
 - If you declined, wait 30 seconds. Until then, this computer doesn't ask again.
 

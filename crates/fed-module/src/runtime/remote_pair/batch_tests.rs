@@ -1489,8 +1489,10 @@ mod review_requests {
 
     #[tokio::test]
     async fn remote_pair_batch_review_refusal_or_unbound_response_starts_nothing() {
-        // Without a reason the person declined and gets the batch reply.
-        for (ty, response, reason) in [
+        // Without a refusal the person declined and gets the batch reply.
+        const REFUSED: &str = "fed_operator_confirmation_refused";
+        const BACKOFF: &str = "fed_operator_confirmation_backoff";
+        for (ty, response, refused) in [
             (
                 FrameType::Error,
                 json!({"code":"operator_declined", "message":"declined", "detail":{"reason":"person"}}),
@@ -1499,22 +1501,22 @@ mod review_requests {
             (
                 FrameType::Error,
                 json!({"code":"operator_declined", "message":"declined", "detail":{"reason":"backoff", "retry_after_ms":1000}}),
-                None,
+                Some((BACKOFF, "declined")),
             ),
             (
                 FrameType::Error,
                 json!({"code":"operator_presence_unavailable", "message":"unavailable", "detail":{"reason":"timeout"}}),
-                Some("unavailable"),
+                Some((REFUSED, "timed_out")),
             ),
             (
                 FrameType::Error,
                 json!({"code":"operator_presence_unavailable", "message":"unavailable", "detail":{"reason":"review_unsupported"}}),
-                Some("unavailable"),
+                Some((REFUSED, "unavailable")),
             ),
             (
                 FrameType::Response,
                 json!({"op":"operator.confirm", "outcome":"confirmed", "request_id":"a".repeat(32)}),
-                Some("connection_lost"),
+                Some((REFUSED, "connection_lost")),
             ),
         ] {
             let rig = Rig::new();
@@ -1529,14 +1531,14 @@ mod review_requests {
             let (corr, confirm) = daemon.confirm().await;
             assert!(confirm.review.is_some());
             daemon.send(ty, 0, 0, corr, response).await;
-            if let Some(reason) = reason {
+            if let Some((code, reason)) = refused {
                 let refusal = daemon.next().await;
                 assert_eq!(
                     (refusal.header.ty, refusal.header.corr),
                     (FrameType::Error, OPEN_CORR)
                 );
                 let body: subc_protocol::ErrorBody = serde_json::from_slice(&refusal.body).unwrap();
-                assert_eq!(body.code, "fed_operator_confirmation_refused");
+                assert_eq!(body.code, code);
                 assert_eq!(body.detail.unwrap()["reason"], reason);
             } else {
                 let reply = daemon.batch_reply().await;

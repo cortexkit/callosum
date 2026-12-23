@@ -280,6 +280,25 @@ fn presence_candidates_conn(
     Ok(candidates)
 }
 
+/// Whether a paired device could approve what this computer asks, for a command
+/// that runs beside the service. This is the query that picks the devices for a
+/// real request. Whether one of them is connected right now isn't stored.
+pub(crate) fn presence_cli_device_can_approve(path: &Path) -> Result<bool, StoreError> {
+    let mut conn = open_daemon_migrated_store_read_only(path)?;
+    let read = |conn: &mut rusqlite::Connection| {
+        let snapshot = conn.transaction()?;
+        let incarnation: String = snapshot.query_row(
+            "SELECT incarnation FROM fed_identity WHERE id = 0",
+            [],
+            |row| row.get(0),
+        )?;
+        presence_candidates_conn(&snapshot, &incarnation, None)
+    };
+    let candidates = read(&mut conn)
+        .map_err(|error| StoreError::Backend(format!("read devices that can approve: {error}")))?;
+    Ok(candidates.iter().any(|candidate| candidate.opted_in))
+}
+
 pub(super) fn decode_key(stored: Option<Vec<u8>>) -> Result<Option<ApprovalKey>, StoreError> {
     stored
         .map(|bytes| {
