@@ -483,10 +483,18 @@ impl FedStore {
                     } else {
                         None
                     };
+                    let attested_by = if include_approvals
+                        && device.entry.device_class == Some(crate::roster::DeviceClass::Phone)
+                    {
+                        Some(attested_by_conn(&tx, device.key)?)
+                    } else {
+                        None
+                    };
                     Ok(PairedDeviceAccountState {
                         device,
                         approvals,
                         approval_key,
+                        attested_by,
                     })
                 })
                 .collect::<rusqlite::Result<_>>()?;
@@ -1532,6 +1540,23 @@ pub(super) fn migrate_profile_verified_conn(
         rusqlite::params![MARKER, sql_seq(now_unix_ms(), "now_unix_ms")?],
     )?;
     Ok(true)
+}
+
+/// The kind comes from the check that was stored, never from the phone. Only a
+/// row with a build class has a proof that counts.
+fn attested_by_conn(conn: &rusqlite::Connection, peer: PublicKey) -> rusqlite::Result<AttestedBy> {
+    let (production, format): (bool, Option<String>) = conn
+        .prepare_cached(
+            "SELECT build_class IS 'production', attest_format FROM roster
+             WHERE peer_pubkey_hex = ?1",
+        )?
+        .query_row([peer.to_hex()], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    match (production, format.as_deref()) {
+        (false, _) => Ok(AttestedBy::None),
+        (true, None) => Ok(AttestedBy::AppAttest),
+        (true, Some(fed_core::pairing::ANDROID_PROOF_FORMAT)) => Ok(AttestedBy::AndroidKey),
+        (true, Some(_)) => Err(rusqlite::Error::InvalidQuery),
+    }
 }
 
 /// Record an App Attest key, or no proof. Either way an Android proof that the

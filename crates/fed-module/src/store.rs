@@ -1690,6 +1690,19 @@ pub(crate) struct PairedDeviceAccountState {
     pub device: PairedDeviceState,
     pub approvals: SharingApprovals,
     pub approval_key: Option<ApprovalKeyIdentity>,
+    /// Only for phones.
+    pub attested_by: Option<AttestedBy>,
+}
+
+/// Which accepted proof of the genuine app counts for a phone now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AttestedBy {
+    AppAttest,
+    AndroidKey,
+    /// Never sent, waiting for Google's list, refused or withdrawn, or from a
+    /// development build of the iPhone app.
+    None,
 }
 
 /// In-memory face of a block-reserved counter.

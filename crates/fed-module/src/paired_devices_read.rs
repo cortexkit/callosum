@@ -1,11 +1,13 @@
 use crate::{
-    approval_public_key::ApprovalKey, runtime::RendezvousRuntime, store::FedStore,
+    approval_public_key::ApprovalKey,
+    runtime::RendezvousRuntime,
+    store::{AttestedBy, FedStore},
     PAIRED_DEVICES_READ_OPERATION, PAIRED_DEVICES_WATCH_OPERATION,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use cortexkit_store::StoreError;
 use fed_core::identity::{DeviceKeypair, PublicKey};
-use serde::Serialize;
+use serde::{Deserialize as _, Serialize};
 use serde_json::Value;
 use std::{collections::HashSet, future::Future, sync::Arc, time::Duration};
 use subc_client_rs::{HandlerOutcome, RequestCtx};
@@ -17,6 +19,8 @@ pub(crate) struct PairedDevice {
     class: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pairing_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attested_by: Option<AttestedBy>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     approval_key: Option<PairedApprovalKey>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -305,6 +309,14 @@ fn validate_reply(reply: &Value, module_id: &str) -> Result<(), &'static str> {
         {
             return Err("device_pairing_id");
         }
+        // Without the member, the vault takes the phone for one that an older
+        // version reports, and accepts a key which the phone registers itself.
+        let attested_by = device
+            .get("attested_by")
+            .map(|kind| AttestedBy::deserialize(kind).is_ok());
+        if attested_by != (class == Some("phone")).then_some(true) {
+            return Err("device_attested_by");
+        }
         match (
             device.get("approval_key_fingerprint"),
             device.get("approval_key_source"),
@@ -452,6 +464,7 @@ pub(crate) fn read_devices(
             class,
             pairing_id: include_sharing
                 .then(|| format!("{}:{}", store.incarnation(), state.ceremony_counter)),
+            attested_by: row.attested_by,
             approval_key: row
                 .approval_key
                 .map(|key| PairedApprovalKey::new(key, true)),

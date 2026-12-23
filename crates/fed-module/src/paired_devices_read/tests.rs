@@ -598,6 +598,46 @@ fn contract_reply() -> Value {
     })
 }
 
+/// A phone's row always says which proof counts, and no other row does.
+fn set_class(device: &mut Value, class: &str) {
+    device["class"] = json!(class);
+    if class == "phone" {
+        device["attested_by"] = json!("none");
+    }
+}
+
+#[test]
+fn every_phone_row_and_no_other_says_which_proof_counts() {
+    for (class, attested_by, valid) in [
+        ("phone", Some(json!("app_attest")), true),
+        ("phone", Some(json!("android_key")), true),
+        ("phone", Some(json!("none")), true),
+        ("phone", None, false),
+        ("phone", Some(Value::Null), false),
+        ("phone", Some(json!("production")), false),
+        ("sim", Some(json!("none")), false),
+        ("app", Some(json!("none")), false),
+        ("computer", Some(json!("none")), false),
+        ("unknown", Some(json!("none")), false),
+    ] {
+        let mut reply = contract_reply();
+        reply["devices"][0]["class"] = json!(class);
+        if let Some(kind) = &attested_by {
+            reply["devices"][0]["attested_by"] = kind.clone();
+        }
+        let expected = if valid {
+            Ok(())
+        } else {
+            Err("device_attested_by")
+        };
+        assert_eq!(
+            validate_reply(&reply, "claustrum"),
+            expected,
+            "{class} {attested_by:?}"
+        );
+    }
+}
+
 #[test]
 fn phone_approval_key_contract_requires_all_six_members_and_self_source() {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -609,6 +649,7 @@ fn phone_approval_key_contract_requires_all_six_members_and_self_source() {
     let encoded = URL_SAFE_NO_PAD.encode(public_key);
     row.extend([
         ("class".into(), json!("phone")),
+        ("attested_by".into(), json!("app_attest")),
         (
             "approval_key_fingerprint".into(),
             json!(hex::encode(Sha256::digest(public_key))),
@@ -626,8 +667,19 @@ fn phone_approval_key_contract_requires_all_six_members_and_self_source() {
         bad["devices"][0][member] = value;
         assert!(validate_reply(&bad, "claustrum").is_err(), "{bad}");
     };
-    set("class", json!("computer"));
-    set("class", json!("sim"));
+    for class in ["computer", "sim"] {
+        let mut bad = reply.clone();
+        bad["devices"][0]["class"] = json!(class);
+        bad["devices"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("attested_by");
+        assert_eq!(
+            validate_reply(&bad, "claustrum"),
+            Err("device_approval_key"),
+            "{class}"
+        );
+    }
     set("approval_key_source", json!("vouched"));
     set("fleet_records", json!(false));
     set("fleet_since_ms", Value::Null);
@@ -732,7 +784,7 @@ fn approval_key_contract_refuses_members_in_isolation_and_on_ineligible_classes(
     for class in ["phone", "app", "computer", "sim", "unknown"] {
         for member in APPROVAL_MEMBERS {
             let mut reply = contract_reply();
-            reply["devices"][0]["class"] = json!(class);
+            set_class(&mut reply["devices"][0], class);
             reply["devices"][0][member] = key[member].clone();
             if validate_reply(&reply, "claustrum").is_ok() {
                 unexpectedly_accepted.push((class, member));
@@ -776,8 +828,11 @@ fn approval_key_contract_requires_the_declared_form_to_match_strictly_parsed_byt
     }
     let mut phone_with_rsa =
         contract_with_app_key(&contract_approval_key(rsa, "rsa2048_spki"), false);
-    phone_with_rsa["devices"][0]["class"] = json!("phone");
-    assert!(validate_reply(&phone_with_rsa, "claustrum").is_err());
+    set_class(&mut phone_with_rsa["devices"][0], "phone");
+    assert_eq!(
+        validate_reply(&phone_with_rsa, "claustrum"),
+        Err("device_approval_key")
+    );
 }
 
 #[test]
@@ -844,9 +899,10 @@ fn every_roster_device_class_passes_the_reply_contract() {
         .chain(["unknown"])
     {
         let mut reply = contract_reply();
-        reply["devices"][0]["class"] = json!(class);
+        set_class(&mut reply["devices"][0], class);
         assert_eq!(validate_reply(&reply, "claustrum"), Ok(()), "{class}");
         let device = reply["devices"][0].as_object_mut().unwrap();
+        device.remove("attested_by");
         device.remove("pairing_id");
         device.remove("shares");
         assert_eq!(validate_reply(&reply, "ckbus"), Ok(()), "{class}");
@@ -1315,6 +1371,97 @@ async fn phone_approval_key_cases() -> [Value; 2] {
     [
         json!({"name":"phone_approval_key_read", "request":request(), "reply":read}),
         json!({"name":"phone_approval_key_watch", "request":watch_request(), "notices":[initial, registered, replaced, removed]}),
+    ]
+}
+
+#[tokio::test]
+async fn vault_sees_which_proof_counts_and_when_it_is_withdrawn() {
+    phone_proof_cases().await;
+}
+
+/// Four phones: an iPhone and an Android phone, each with its proof and an
+/// approval key, an Android phone without a key, and a phone without a proof.
+/// Then Google withdraws the key of the second Android phone.
+async fn phone_proof_cases() -> [Value; 2] {
+    use crate::android_proof::{
+        tests::{list_json, passed},
+        CheckedProof, ProofState,
+    };
+    use fed_core::app_attest::{AttestedKey, Environment};
+
+    let fixture = Fixture::with_incarnation(Some("11111111-2222-4333-8444-555555555555"));
+    let [iphone, android, no_key, no_proof] = [1, 2, 3, 4].map(key);
+    for peer in [iphone, android, no_key, no_proof] {
+        fixture.pair(peer, Some(DeviceClass::Phone));
+    }
+    let app_attest = |environment| AttestedKey {
+        public_key: [0x44; 65],
+        counter: 3,
+        environment,
+    };
+    for (peer, environment) in [
+        (iphone, Environment::Production),
+        // A development build has a valid proof that doesn't count.
+        (no_proof, Environment::Development),
+    ] {
+        assert!(fixture
+            .store
+            .roster_set_attestation(peer, Some(&app_attest(environment)))
+            .unwrap());
+    }
+    let now = fed_core::time::now_ms();
+    fixture.store.android_put_list_for_test(now, &["ff"]);
+    for (peer, serial) in [(android, "a1"), (no_key, "b2")] {
+        let proof = CheckedProof {
+            serials: vec![serial.to_owned()],
+            ..passed(now)
+        };
+        assert_eq!(
+            fixture.store.android_record_for_test(peer, &proof),
+            ProofState::Accepted
+        );
+    }
+    for (peer, secret) in [(iphone, 42), (android, 43)] {
+        fixture
+            .store
+            .consent_key_register(
+                peer,
+                fixture.counter(peer),
+                &phone_approval_key(secret),
+                || 100,
+            )
+            .unwrap()
+            .unwrap();
+    }
+
+    let (mut received, ended, task) = watch_approval_keys(&fixture);
+    let initial = key_notice(&mut received, "starting the watch").await;
+    let kinds = |snapshot: &Value| {
+        [iphone, android, no_key, no_proof]
+            .map(|peer| device_row(snapshot, peer)["attested_by"].clone())
+    };
+    assert_eq!(
+        kinds(&initial),
+        ["app_attest", "android_key", "android_key", "none"].map(|kind| json!(kind))
+    );
+    assert_no_approval_key(device_row(&initial, no_key));
+    assert_eq!(fixture.read().await, initial);
+
+    let changes = fixture
+        .store
+        .android_install_list(&list_json(&["b2"]), now)
+        .unwrap();
+    assert_eq!(changes.len(), 1);
+    let withdrawn = key_notice(&mut received, "the withdrawal").await;
+    assert_eq!(
+        kinds(&withdrawn),
+        ["app_attest", "android_key", "none", "none"].map(|kind| json!(kind))
+    );
+    ended.cancel();
+    assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
+    [
+        json!({"name":"phone_proofs_read", "request":request(), "reply":initial}),
+        json!({"name":"phone_proofs_watch", "request":watch_request(), "notices":[initial, withdrawn]}),
     ]
 }
 
@@ -2227,15 +2374,13 @@ async fn vectors_match_production() {
             .iter()
             .find(|case| case["name"] == name)
             .unwrap()["reply"];
-        let HandlerOutcome::Response(bytes) = &outcome else {
-            panic!("claustrum reply failed: {outcome:?}");
-        };
+        let reply = response(outcome);
         assert_eq!(
-            bytes,
-            &serde_json::to_vec(expected).unwrap(),
+            serde_json::to_vec(&without_attested_by(reply.clone())).unwrap(),
+            serde_json::to_vec(expected).unwrap(),
             "claustrum reply bytes changed: {name}"
         );
-        response(outcome)
+        reply
     }
     let fixture = Fixture::with_incarnation(Some("11111111-2222-4333-8444-555555555555"));
     let runtime = fixture.runtime_with_sharing(vault_registry(&fixture));
@@ -2355,7 +2500,7 @@ async fn vectors_match_production() {
                 .find(|case| case["name"] == old["name"])
                 .unwrap();
             assert_eq!(
-                serde_json::to_vec(&current["reply"]).unwrap(),
+                serde_json::to_vec(&without_attested_by(current["reply"].clone())).unwrap(),
                 serde_json::to_vec(&old["reply"]).unwrap(),
                 "claustrum success bytes must remain unchanged: {}",
                 old["name"]
@@ -2373,9 +2518,9 @@ async fn vectors_match_production() {
     );
     let generated = format!(
         "{}\n",
-        serde_json::to_string_pretty(
-            &json!({"version":3, "caller":"reserved:claustrum", "cases":cases})
-        )
+        serde_json::to_string_pretty(&without_attested_by(
+            json!({"version":3, "caller":"reserved:claustrum", "cases":cases})
+        ))
         .unwrap()
     );
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2422,7 +2567,29 @@ async fn vectors_match_production() {
     }
 
     cases.push(app_approval_key_watch_case().await);
-    check_approval_key_vectors(&cases, 6);
+    if check_approval_key_vectors(&cases, 6) {
+        return;
+    }
+
+    cases.extend(phone_proof_cases().await);
+    check_approval_key_vectors(&cases, 7);
+}
+
+/// The published `test-vectors/paired-devices` sets before version 7 don't have
+/// the member `attested_by`.
+fn without_attested_by(mut value: Value) -> Value {
+    fn strip(value: &mut Value) {
+        match value {
+            Value::Array(values) => values.iter_mut().for_each(strip),
+            Value::Object(object) => {
+                object.remove("attested_by");
+                object.values_mut().for_each(strip);
+            }
+            _ => {}
+        }
+    }
+    strip(&mut value);
+    value
 }
 
 fn strip_public_key_for_legacy_vector(value: &mut Value) {
@@ -2448,6 +2615,9 @@ fn strip_public_key_for_legacy_vector(value: &mut Value) {
 // Stop at the requested version when recording; otherwise compare every version.
 fn check_approval_key_vectors(cases: &[Value], version: u8) -> bool {
     let mut vectors = json!({"version":version, "caller":"reserved:claustrum", "cases":cases});
+    if version < 7 {
+        vectors = without_attested_by(vectors);
+    }
     if version < 6 {
         strip_public_key_for_legacy_vector(&mut vectors);
     }

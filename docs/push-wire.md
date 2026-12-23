@@ -3899,6 +3899,24 @@ the device's class, records a fresh ceremony counter in the pairing transaction.
 Re-pairing, even after forgetting the peer, changes the id; a daemon restart
 preserves it.
 
+Every `phone` row of the vault's view carries `attested_by`: which accepted proof
+of the genuine app counts for this phone now. No other row and no row of the
+ck-bus view has it.
+
+| `attested_by` | meaning |
+|---|---|
+| `"app_attest"` | an iPhone's App Attest key from a release build |
+| `"android_key"` | an Android phone's attested key |
+| `"none"` | no proof counts: none was sent, or it waits for Google's list of withdrawn keys, was refused, was withdrawn later, or comes from a development build of the iPhone app |
+
+The value comes from the check that this computer made and stored, never from
+what the phone says about itself, and is read from the same snapshot as
+`pairing_id` and the approval key. With `"none"` the kind of the phone is not
+known. The member is always written, so a phone row without it comes from an
+older version. An Android phone has one approval key, so for `"android_key"` the
+vault accepts only the key on this row; an iPhone registers a second key with
+the vault itself. For `"none"` the vault accepts neither a new nor a replaced key.
+
 A `reserved:claustrum` `phone` or `app` row with a registered approval key
 carries six members together: `approval_key_fingerprint`, `approval_key_source`,
 `fleet_records`, `fleet_since_ms`, `approval_key_form`, and
@@ -3944,9 +3962,10 @@ a recorded ceremony stamp likewise use their store incarnation with counter
 `0`. Consumers compare a recorded `pairing_id` with the device's current id by
 equality. **Any change**—a re-pair or a trust restore—means a new
 pairing identity. Generated request, response and refusal vectors live
-in `test-vectors/paired-devices-v6/cases.json`, including the ck-bus view and
+in `test-vectors/paired-devices-v7/cases.json`, including the ck-bus view,
 approval key registration, vouch, replacement and removal notices for desktops
-and a paired phone. Earlier versions remain unchanged.
+and a paired phone, and phones with each kind of proof. Earlier versions remain
+unchanged.
 
 ### Watching pairing identities: `callosum.paired_devices_watch`
 
