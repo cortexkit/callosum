@@ -62,7 +62,7 @@ mod remote_pair;
 #[cfg(test)]
 pub(crate) use remote_pair::RemotePairProfile;
 pub(crate) use remote_pair::{
-    RemotePairGrant, RemotePairOpen, RemotePairPermission, RemotePairWindow,
+    RemotePairDevice, RemotePairGrant, RemotePairOpen, RemotePairPermission, RemotePairWindow,
 };
 
 #[path = "store/sharing.rs"]
@@ -1617,10 +1617,19 @@ mod read_summary;
 pub use audit::AuditWriteHealth;
 pub use read_summary::ReadSummaryHealth;
 
+impl FedStore {
+    /// Install what reads this computer's safety level. Until then no
+    /// confirmation of a pairing is kept for later steps.
+    pub fn install_safety_levels(&self, levels: std::sync::Arc<dyn crate::kept_yes::SafetyLevels>) {
+        self.kept_yeses.install_levels(levels);
+    }
+}
+
 /// The fed-module's lease-guarded, migrated store.
 pub struct FedStore {
     pub(crate) remote_vault_fence: std::sync::Mutex<()>,
     first_apps: remote_pair::FirstApps,
+    pub(crate) kept_yeses: crate::kept_yes::KeptYeses,
     #[cfg(test)]
     pub(crate) remote_pair_grant_busy: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     store: SqliteStore,

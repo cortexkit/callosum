@@ -218,6 +218,8 @@ wire_object!(Verdict, "Verdict" {
 wire_object!(LocalAppOpenParams, "LocalAppOpenParams" {
     device_key: Key,
     request_id: RequestId,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    window_id: Option<i64>,
 });
 
 wire_object!(PairedDeviceOpenParams, "PairedDeviceOpenParams" {

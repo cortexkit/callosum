@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 use super::{prompt_name, Control, RemotePairHub};
 use crate::approval_public_key::{fingerprint, key_fingerprint, ApprovalKey, RSA_SPKI_LEN};
 use crate::blocking::run_blocking;
+use crate::kept_yes::{self, AppRoute, Step};
 use crate::roster::{DeviceClass, LocalTrust, Provenance};
 use crate::sharing::error;
 use crate::store::{AuditEvent, FedStore};
@@ -25,6 +26,8 @@ use crate::{trust_confirmation, APPROVAL_KEY_CONFIRM_OPERATION};
 const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 const P256_ENCODED_LEN: usize = 88;
 const RSA_ENCODED_LEN: usize = RSA_SPKI_LEN.div_ceil(3) * 4;
+/// How the audit names a step that ran on the yes to the pairing's question.
+pub(crate) const CONFIRMED_BY_PAIRING: &str = "pairing_question";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,6 +36,7 @@ struct Params {
     device_key: String,
     approval_key: String,
     confirm: Option<String>,
+    window_id: Option<i64>,
 }
 
 fn decode_key(encoded: &str) -> Option<ApprovalKey> {
@@ -44,6 +48,31 @@ fn decode_key(encoded: &str) -> Option<ApprovalKey> {
 
 fn bad_request() -> HandlerOutcome {
     error("fed_bad_request", "expected a computer fingerprint, an app static key, and an uncompressed P-256 approval key")
+}
+
+/// The approval key that Alfonso sent, if it's one that a computer accepts.
+pub(super) fn parse_key(encoded: &str) -> Result<ApprovalKey, HandlerOutcome> {
+    decode_key(encoded).ok_or_else(|| {
+        if encoded.len() == P256_ENCODED_LEN {
+            return bad_request();
+        }
+        error(
+            "fed_bad_request",
+            "expected an uncompressed P-256 or canonical RSA-2048 approval key",
+        )
+    })
+}
+
+/// Whether `device` is an app of this account that may vouch for a key.
+pub(super) fn enrolled(
+    store: &FedStore,
+    device: PublicKey,
+) -> Result<Result<(), HandlerOutcome>, StoreError> {
+    Ok(if store.remote_pair_account_app(device)? {
+        Ok(())
+    } else {
+        Err(not_enrolled())
+    })
 }
 
 fn unsupported_key_type() -> HandlerOutcome {
@@ -109,7 +138,7 @@ pub async fn handle_approval_key_confirm(
     .await
 }
 
-pub(super) async fn confirm<F, Fut>(
+pub(crate) async fn confirm<F, Fut>(
     hub: Option<&Arc<RemotePairHub>>,
     app_route: Option<CancellationToken>,
     params: &serde_json::Value,
@@ -125,9 +154,13 @@ where
         Ok(route) => route,
         Err(refusal) => return refusal,
     };
+    // The person's yes comes either from a typed confirmation or from a
+    // pairing, so `confirm` and `window_id` exclude each other. Neither may be
+    // null.
     if params
         .get("confirm")
-        .is_some_and(|ticket| !ticket.is_string())
+        .is_some_and(|ticket| !ticket.is_string() || params.get("window_id").is_some())
+        || params.get("window_id").is_some_and(|id| !id.is_i64())
     {
         return bad_request();
     }
@@ -141,16 +174,29 @@ where
     let Ok(device) = PublicKey::from_hex(&params.device_key) else {
         return bad_request();
     };
-    let Some(key) = decode_key(&params.approval_key) else {
-        if params.approval_key.len() == P256_ENCODED_LEN {
-            return bad_request();
-        }
-        return error(
-            "fed_bad_request",
-            "expected an uncompressed P-256 or canonical RSA-2048 approval key",
-        );
+    let key = match parse_key(&params.approval_key) {
+        Ok(key) => key,
+        Err(refusal) => return refusal,
     };
     let Some(hub) = hub else { return not_paired() };
+    let kept = match params.window_id {
+        None => None,
+        Some(window_id) => {
+            let request = kept_yes::Request {
+                window_id,
+                app: *device.as_bytes(),
+                route: AppRoute::new(route, app_route.clone()),
+                step: Step::SendKey {
+                    computer: params.computer.clone(),
+                    key: key.as_bytes().to_vec(),
+                },
+            };
+            if kept_yes::covered(&hub.store, &request).await.is_none() {
+                return trust_confirmation::stale();
+            }
+            Some(request)
+        }
+    };
     let (control, name) = match hub.approval_target(device, params.computer).await {
         Ok(target) => target,
         Err(outcome) => return outcome,
@@ -158,7 +204,15 @@ where
     if key.is_rsa() && !control.rsa_approval_key {
         return unsupported_key_type();
     }
+    if let Some(request) = &kept {
+        if !hub.store.kept_yeses.claim(request, control.generation) {
+            return trust_confirmation::stale();
+        }
+    }
     let Some(_lease) = hub.approval_keys.device(device) else {
+        if let Some(request) = &kept {
+            hub.store.kept_yeses.give_back(request);
+        }
         return error(
             "fed_busy",
             "an approval-key confirmation for this app is already open",
@@ -196,7 +250,7 @@ where
         let answer = tokio::select! { biased;
             () = control.ended.cancelled() => return Err(unreachable()),
             answer = async {
-                if typed.is_some() { Ok(()) } else { prompt(summary.clone()).await }
+                if typed.is_some() || kept.is_some() { Ok(()) } else { prompt(summary.clone()).await }
             } => answer,
         };
         trust_confirmation::authorize(answer, &summary, binding, typed.as_ref())?;
@@ -223,7 +277,12 @@ where
         Ok(result) => result,
         Err(message) => Err(cancelled(queued, message)),
     };
-    hub.audit_approval(&control, device, &result, started).await;
+    // Without a queued key the other computer wasn't asked for anything.
+    if let Some(request) = kept.as_ref().filter(|_| !queued) {
+        hub.store.kept_yeses.give_back(request);
+    }
+    hub.audit_approval(&control, device, &result, started, kept.is_some())
+        .await;
     match result {
         Ok(Outcome::Stored {
             state,
@@ -294,8 +353,8 @@ impl RemotePairHub {
     ) -> Result<(Control, String), HandlerOutcome> {
         let store = Arc::clone(&self.store);
         let target = run_blocking("approval-key confirmation target", move || {
-            if !store.remote_pair_account_app(device)? {
-                return Ok(Err(not_enrolled()));
+            if let Err(refusal) = enrolled(&store, device)? {
+                return Ok(Err(refusal));
             }
             let Some(row) = store.paired_devices_snapshot()?.into_iter().find(|row| {
                 row.entry.device_class == Some(DeviceClass::Computer)
@@ -490,6 +549,7 @@ impl RemotePairHub {
         device: PublicKey,
         result: &Result<Outcome, HandlerOutcome>,
         started: Instant,
+        by_pairing: bool,
     ) {
         let (decision, outcome, reply_state) = match result {
             Ok(Outcome::Stored { state, .. }) => ("allowed", "confirmed", Some(json!(state))),
@@ -506,29 +566,48 @@ impl RemotePairHub {
             }
             Err(_) => unreachable!("confirmation errors are typed"),
         };
+        let mut detail =
+            json!({"device_fingerprint": device.fingerprint(), "reply_state": reply_state});
+        if by_pairing {
+            detail["confirmed_with"] = json!(CONFIRMED_BY_PAIRING);
+        }
+        self.audit_confirmation(
+            APPROVAL_KEY_CONFIRM_OPERATION,
+            control.key,
+            (decision, outcome),
+            started,
+            detail,
+        )
+        .await;
+    }
+
+    /// Record how a confirmed step of Alfonso's with `computer` ended.
+    pub(crate) async fn audit_confirmation(
+        &self,
+        operation: &'static str,
+        computer: PublicKey,
+        (decision, outcome): (&str, &str),
+        started: Instant,
+        detail: serde_json::Value,
+    ) {
         let event = AuditEvent {
             ts_unix_ms: fed_core::time::now_ms(),
-            peer_fingerprint: control.key.fingerprint(),
+            peer_fingerprint: computer.fingerprint(),
             incarnation: String::new(),
             seq: 0,
             module: "callosum".into(),
-            tool: APPROVAL_KEY_CONFIRM_OPERATION.into(),
+            tool: operation.into(),
             decision: decision.into(),
             outcome: Some(outcome.into()),
             duration_ms: Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)),
-            detail: Some(
-                json!({"device_fingerprint": device.fingerprint(), "reply_state": reply_state})
-                    .to_string(),
-            ),
+            detail: Some(detail.to_string()),
         };
         let store = Arc::clone(&self.store);
         if !matches!(
-            run_blocking("approval-key confirmation audit", move || store
-                .append_audit(&event))
-            .await,
+            run_blocking("confirmation audit", move || store.append_audit(&event)).await,
             Ok(Ok(()))
         ) {
-            tracing::warn!(target: "runtime", "could not append the approval-key confirmation audit row");
+            tracing::warn!(target: "runtime", tool = operation, "could not append the audit row of a confirmation");
         }
     }
 }

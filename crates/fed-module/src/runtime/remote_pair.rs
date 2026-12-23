@@ -1,6 +1,7 @@
 //! Computer roles for the standalone remote pairing ceremony.
 
 use crate::{
+    approval_public_key::ApprovalKey,
     blocking::run_blocking,
     cpair_runtime::CpairConfig,
     store::{FedStore, RemotePairOpen, RemotePairWindow},
@@ -16,6 +17,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
+use subc_client_rs::HandlerOutcome;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -24,7 +26,7 @@ use tokio_util::task::TaskTracker;
 mod ceremony;
 pub(crate) use ceremony::Accepted;
 #[path = "remote_pair/approval_key.rs"]
-mod approval_key;
+pub(crate) mod approval_key;
 #[path = "remote_pair/arbiter.rs"]
 mod arbiter;
 pub use approval_key::handle_approval_key_confirm;
@@ -37,6 +39,46 @@ pub(crate) mod confirmer;
 mod tests;
 #[cfg(test)]
 pub(crate) use tests::append_remote_pairing_ops_cases;
+
+/// Check Alfonso as `callosum.remote_pairing_batch_open` checks its app, and as
+/// `callosum.approval_key_confirm` checks its app and key. Both also need a
+/// connection to the other computer; this is what they check without one.
+pub(crate) async fn check_app(
+    store: &Arc<FedStore>,
+    own: PublicKey,
+    app: fed_core::remote_pair_batch::Key,
+    approval_key: Option<&str>,
+) -> Result<(PublicKey, Option<ApprovalKey>), HandlerOutcome> {
+    let approval_key = approval_key.map(approval_key::parse_key).transpose()?;
+    let has_key = approval_key.is_some();
+    let store = Arc::clone(store);
+    let checked = run_blocking("Alfonso's account device", move || {
+        let registry = store.remote_pair_devices(own)?;
+        let app = match batch::local_app(&registry, app) {
+            Ok(row) => row.key,
+            Err(code) => {
+                return Ok(Err(crate::sharing::error(
+                    code,
+                    "this app can't be added to the other computer",
+                )))
+            }
+        };
+        if has_key {
+            if let Err(refusal) = approval_key::enrolled(&store, app)? {
+                return Ok(Err(refusal));
+            }
+        }
+        Ok::<_, cortexkit_store::StoreError>(Ok(app))
+    })
+    .await;
+    match checked {
+        Ok(Ok(app)) => Ok((app?, approval_key)),
+        _ => Err(crate::sharing::error(
+            "fed_target_unavailable",
+            "could not read this account's devices",
+        )),
+    }
+}
 
 /// The pause between attempts to queue a window's terminal frames when the
 /// control queue stayed full through a send's own deadline.

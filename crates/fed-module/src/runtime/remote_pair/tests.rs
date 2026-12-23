@@ -19,6 +19,8 @@ use tokio::{io::DuplexStream, sync::mpsc, task::JoinHandle, time::timeout};
 
 #[path = "batch_tests.rs"]
 mod batch_tests;
+#[path = "kept_yes_tests.rs"]
+mod kept_yes_tests;
 
 const WAIT: Duration = Duration::from_secs(30);
 

@@ -31,6 +31,8 @@ Callosum terminates federation sessions with paired peers and forwards admitted 
 | Name | Value | Definition | Bounds | On limit |
 |---|---|---|---|---|
 | `MAX_BATCHES` | 32 batches | `crates/fed-module/src/runtime/remote_pair/batch.rs` `MAX_BATCHES`, `RemotePairHub::begin_batch_with_id` | All live batches and ended batches still retained by the confirming computer, across all devices and owner routes. | `callosum.remote_pairing_batch_open` refuses with `fed_pairing_busy` before prompting. No batch is evicted; ended batches expire on their normal schedule. |
+| `LIFETIME` (a pairing's yes that also covers Alfonso) | 2 min after the pairing was saved | `crates/fed-module/src/kept_yes.rs` `LIFETIME`, `KeptYeses::paired` | How long `callosum.remote_pairing_batch_open` and `callosum.approval_key_confirm` may run on that yes with `window_id`, once each. | `fed_operator_confirmation_stale`; nothing is asked or sent. |
+| `LEVEL_TIMEOUT` | 3 s | `crates/fed-module/src/kept_yes.rs` `LEVEL_TIMEOUT`, `KeptYeses::read_level` | One read of this computer's safety level, connecting to the daemon included: before the question and before each of the two steps. | The yes isn't kept, or doesn't count for this call. |
 
 ## Subscriptions (`subscribe-v1`, fed-wire §8.9)
 

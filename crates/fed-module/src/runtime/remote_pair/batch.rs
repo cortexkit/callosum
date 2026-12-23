@@ -86,6 +86,11 @@ impl Selection {
         (kind, name, self.key.fingerprint()[..8].to_owned())
     }
 
+    /// The first selected computer's pairing with this one.
+    pub(crate) fn first_target(&self) -> Option<(PublicKey, u64)> {
+        self.targets.first().map(|t| (t.key, t.generation))
+    }
+
     /// What stays held back on the computers. A computer may have allowed its
     /// sign-ins and keys for the first app when it paired with this one. It
     /// doesn't say so here, so an app's text must be true in both cases.
@@ -330,6 +335,10 @@ fn fingerprint(key: PublicKey) -> Fingerprint {
 }
 
 impl Batch {
+    pub(crate) fn device_fingerprint(&self) -> Fingerprint {
+        self.device.fingerprint
+    }
+
     pub(crate) fn reply(&self) -> BatchOpenReply {
         self.reply.clone()
     }
@@ -422,6 +431,21 @@ fn device_class(class: Option<DeviceClass>) -> Option<wire::Class> {
     }
 }
 
+/// The app that Alfonso names as itself, if this account has it.
+pub(super) fn local_app(
+    registry: &[crate::store::RemotePairDevice],
+    key: Key,
+) -> Result<&crate::store::RemotePairDevice, &'static str> {
+    let row = registry
+        .iter()
+        .find(|row| *row.key.as_bytes() == key.0)
+        .ok_or("fed_not_account_device")?;
+    if row.class != Some(wire::Class::App) {
+        return Err("fed_class_not_allowed");
+    }
+    Ok(row)
+}
+
 fn approved(row: &crate::store::PairedDeviceState) -> bool {
     !row.tombstoned
         && !row.entry.resync_required
@@ -440,10 +464,13 @@ fn system_name(platform: &str) -> &'static str {
 }
 
 impl RemotePairHub {
+    /// The device and the connected computers that may add it. With `only`, no
+    /// other computer than that one is selected.
     pub(crate) async fn select_batch(
         &self,
         params: &BatchOpenParams,
         app_route: Option<CancellationToken>,
+        only: Option<PublicKey>,
     ) -> Result<Selection, &'static str> {
         let config = self.config().ok_or("fed_not_paired")?;
         let own = config.keypair.public();
@@ -502,13 +529,7 @@ impl RemotePairHub {
                 let ended = app_route
                     .filter(|token| !token.is_cancelled())
                     .ok_or("fed_not_authorized")?;
-                let row = registry
-                    .iter()
-                    .find(|row| *row.key.as_bytes() == params.device_key.0)
-                    .ok_or("fed_not_account_device")?;
-                if row.class != Some(wire::Class::App) {
-                    return Err("fed_class_not_allowed");
-                }
+                let row = local_app(&registry, params.device_key)?;
                 let mut secret = [0; 32];
                 rand::rngs::OsRng
                     .try_fill_bytes(&mut secret)
@@ -526,6 +547,7 @@ impl RemotePairHub {
             .into_iter()
             .filter(|c| {
                 c.key != key
+                    && only.is_none_or(|only| c.key == only)
                     && c.remote_pair
                     && c.batch_device.is_none()
                     && rows.iter().any(|row| {

@@ -978,6 +978,7 @@ async fn confirm(computer: &Computer, id: i64, matched: bool) -> subc_client_rs:
         Some(&direct()),
         &serde_json::json!({"method": "callosum.pairing_computer_confirm",
             "params": {"window_id": id, "match": matched}}),
+        None,
         |_| async { Ok(()) },
         std::future::pending(),
     )
@@ -1907,6 +1908,7 @@ async fn a_missing_prompt_setup_fails_the_attempt_and_is_named() {
         Some(&direct()),
         &serde_json::json!({"method": "callosum.pairing_computer_confirm",
             "params": {"window_id": id_a, "match": true}}),
+        None,
         |_| async { Err(subc_client_rs::OperatorConfirmError::PresenceSetupRequired) },
         std::future::pending(),
     )
@@ -1961,6 +1963,7 @@ async fn confirm_with(
         Some(&direct()),
         &serde_json::json!({"method": "callosum.pairing_computer_confirm",
             "params": {"window_id": id, "match": true}}),
+        None,
         move |_| async move { outcome },
         std::future::pending(),
     )

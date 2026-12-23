@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     forwarder::DispatchOutcome,
+    kept_yes::AppRoute,
     remote_pairing_batch::{PeerOffers, OFFER_ACCEPT, OFFER_REPORT, OFFER_WATCH},
 };
 use fed_core::remote_pair_batch as b;
@@ -67,7 +68,7 @@ async fn remote_pair_batch_prompt_adds_keys_only_to_names_used_twice() {
     }
     let summary = rig
         .hub
-        .select_batch(&params(&d), None)
+        .select_batch(&params(&d), None, None)
         .await
         .unwrap()
         .summary();
@@ -106,7 +107,7 @@ async fn remote_pair_audit_quoted_names_cannot_add_entries_to_either_prompt() {
     let mut t = t_peer(&rig, &rig.confirmer, deceptive).await;
     let batch = rig
         .hub
-        .select_batch(&params(&d), None)
+        .select_batch(&params(&d), None, None)
         .await
         .unwrap()
         .summary();
@@ -140,9 +141,10 @@ async fn remote_pair_audit_request_id_is_retained_only_with_its_batch() {
     let params = b::BatchOpenParams::LocalApp(b::LocalAppOpenParams {
         device_key: b::LowerHex(*rig.device.public().as_bytes()),
         request_id: b::LowerHex([8; 16]),
+        window_id: None,
     });
     let route = CancellationToken::new();
-    let select = || rig.hub.select_batch(&params, Some(route.clone()));
+    let select = || rig.hub.select_batch(&params, Some(route.clone()), None);
     let first = rig.hub.begin_batch(select().await.unwrap(), true).unwrap();
     let b::BatchOpenReply::LocalApp(reply) = first.reply() else {
         panic!("expected a stamped app batch");
@@ -172,7 +174,7 @@ async fn remote_pair_audit_total_capacity_includes_live_and_retained_batches() {
     let other = d_peer(&rig, &DeviceKeypair::generate().unwrap(), true).await;
     let mut retained = Vec::new();
     for _ in 0..31 {
-        let selection = rig.hub.select_batch(&params(&d), None).await.unwrap();
+        let selection = rig.hub.select_batch(&params(&d), None, None).await.unwrap();
         let batch = rig.hub.begin_batch(selection, false).unwrap();
         rig.hub.answer_batch(&batch, false).await;
         retained.push(open_reply(&batch).batch_id);
@@ -324,7 +326,7 @@ fn ok(outcome: DispatchOutcome) {
 }
 
 async fn start(rig: &Rig, d: &Link, approved: bool) -> Arc<batch::Batch> {
-    let picked = rig.hub.select_batch(&params(d), None).await.unwrap();
+    let picked = rig.hub.select_batch(&params(d), None, None).await.unwrap();
     let batch = rig.hub.begin_batch(picked, true).unwrap();
     rig.hub.answer_batch(&batch, approved).await;
     batch
@@ -361,7 +363,7 @@ async fn code(rig: &Rig, t: &Link, proof: wire::Attempt) {
         .await;
 }
 
-async fn no_frame(t: &mut Link) {
+pub(super) async fn no_frame(t: &mut Link) {
     assert!(timeout(Duration::from_millis(40), t.next()).await.is_err());
 }
 
@@ -877,7 +879,7 @@ async fn remote_pair_batch_caps_and_subscribe_negotiation() {
     let rig = Rig::new();
     let d = d_peer(&rig, &rig.device, false).await;
     assert_eq!(
-        rig.hub.select_batch(&params(&d), None).await.err(),
+        rig.hub.select_batch(&params(&d), None, None).await.err(),
         Some("fed_limits_unsupported")
     );
     drop(d);
@@ -889,14 +891,14 @@ async fn remote_pair_batch_caps_and_subscribe_negotiation() {
     for _ in 0..3 {
         let batch = start(&rig, &d, true).await;
         assert_eq!(open_reply(&batch).targets.len(), 16);
-        let selection = rig.hub.select_batch(&params(&d), None).await.unwrap();
+        let selection = rig.hub.select_batch(&params(&d), None, None).await.unwrap();
         assert_eq!(
             rig.hub.begin_batch(selection, true).err(),
             Some("fed_pairing_busy")
         );
         rig.hub.cancel_batch(&batch).await;
     }
-    let selection = rig.hub.select_batch(&params(&d), None).await.unwrap();
+    let selection = rig.hub.select_batch(&params(&d), None, None).await.unwrap();
     assert_eq!(
         rig.hub.begin_batch(selection, true).err(),
         Some("fed_pairing_busy")
@@ -908,7 +910,7 @@ async fn remote_pair_batch_typed_approval_and_app_gate_pin_the_prompt() {
     let rig = Rig::new();
     let d = d_peer(&rig, &rig.device, true).await;
     let _t = t_peer(&rig, &rig.confirmer, "Test computer").await;
-    let select = rig.hub.select_batch(&params(&d), None).await.unwrap();
+    let select = rig.hub.select_batch(&params(&d), None, None).await.unwrap();
     let phone_summary = format!("Give phone \"Example phone\" (key {}) standard access to: \"Test computer\"? Each still confirms its vault actions.", &d.control.key.fingerprint()[..8]);
     assert_eq!(select.summary(), phone_summary);
     let (typed_code, detail) = match crate::remote_pairing_batch::open(
@@ -968,8 +970,9 @@ async fn remote_pair_batch_typed_approval_and_app_gate_pin_the_prompt() {
     let params = b::BatchOpenParams::LocalApp(b::LocalAppOpenParams {
         device_key: b::LowerHex(*d.control.key.as_bytes()),
         request_id: b::LowerHex([9; 16]),
+        window_id: None,
     });
-    let route = CancellationToken::new();
+    let route = AppRoute::new((7, 3), CancellationToken::new());
     for (enabled, stamp) in [(false, Some(route.clone())), (true, None)] {
         assert!(
             matches!(crate::remote_pairing_batch::open(&rig.hub, stamp, params.clone(), enabled,
@@ -1012,7 +1015,7 @@ async fn remote_pair_batch_prompt_boundary_with_no_review_viewer() {
     let first = t_peer(&rig, &rig.confirmer, "T").await;
     let sample = rig
         .hub
-        .select_batch(&params(&d), None)
+        .select_batch(&params(&d), None, None)
         .await
         .unwrap()
         .summary();
@@ -1039,7 +1042,7 @@ async fn remote_pair_batch_prompt_boundary_with_no_review_viewer() {
     let mut too_long = t_peer(&rig, &rig.confirmer, &"é".repeat(room_for_name + 1)).await;
     assert_eq!(
         rig.hub
-            .select_batch(&params(&d), None)
+            .select_batch(&params(&d), None, None)
             .await
             .unwrap()
             .summary()
@@ -1091,10 +1094,11 @@ async fn remote_pair_batch_largest_review_passes_protocol_validation() {
     let params = b::BatchOpenParams::LocalApp(b::LocalAppOpenParams {
         device_key: b::LowerHex(*device_key.as_bytes()),
         request_id: b::LowerHex([9; 16]),
+        window_id: None,
     });
     let selection = rig
         .hub
-        .select_batch(&params, Some(CancellationToken::new()))
+        .select_batch(&params, Some(CancellationToken::new()), None)
         .await
         .unwrap();
     assert!(selection.summary().chars().count() > 200);
@@ -1841,7 +1845,7 @@ async fn remote_pair_batch_cancel_during_parked_open_ends_the_batch() {
     assert_eq!(state.outcome, Some(b::BatchOutcome::Cancelled));
     assert_eq!(state.targets[0].state, b::TargetState::Skipped);
     assert_eq!(state.targets[0].code, Some(b::TargetCode::Expired));
-    let selection = rig.hub.select_batch(&params(&d), None).await.unwrap();
+    let selection = rig.hub.select_batch(&params(&d), None, None).await.unwrap();
     assert!(
         rig.hub.begin_batch(selection, false).is_ok(),
         "the ended batch must release the device"

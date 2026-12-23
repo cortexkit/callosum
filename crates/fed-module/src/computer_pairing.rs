@@ -11,6 +11,7 @@ use crate::{
         presence_unavailable_is_platform_absence, AnswerSlotError, CpairHub, CpairOpenError,
         OperatorAnswer, WatchState,
     },
+    kept_yes::{Answered, AppRoute},
     store::{
         rdv_cli_pairing_candidates, CpairOpenRefusal, PairingCandidateState, PairingCandidates,
     },
@@ -276,6 +277,24 @@ struct ConfirmParams {
     matched: bool,
     #[serde(default)]
     allow_remote_pairing: bool,
+    #[serde(default, deserialize_with = "present")]
+    app: Option<AppParams>,
+}
+
+/// How Alfonso names itself, so that the same question can cover it too.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppParams {
+    device_key: fed_core::remote_pair_batch::Key,
+    #[serde(default, deserialize_with = "present")]
+    approval_key: Option<String>,
+}
+
+/// A member that may be missing but not `null`.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 fn params<T: serde::de::DeserializeOwned>(value: &Value, usage: &str) -> Result<T, HandlerOutcome> {
@@ -458,38 +477,129 @@ where
     }
 }
 
+/// What a yes allows besides the pairing. One question has room for only one of
+/// these.
+#[derive(Clone, Copy)]
+enum AlsoAllows {
+    Nothing,
+    /// The other computer may add devices to this one.
+    AddingDevices,
+    /// Alfonso on this computer can use the other one.
+    Alfonso {
+        answers_confirmations: bool,
+    },
+}
+
 /// The question that the daemon asks before this computer pairs. A yes allows
 /// exactly what it says, so it names everything that `allow_remote_pairing`
 /// lets the other computer do. That includes confirming things here: the other
 /// computer can vouch for the approval key of an app that it added, and this
-/// computer doesn't ask again. The condition with the digits stands last, where
-/// a person reads it just before answering.
-fn question(name: &str, fingerprint: &str, code: &str, allow_remote_pairing: bool) -> String {
+/// computer doesn't ask again. It also names what Alfonso can do there. The
+/// condition with the digits stands last, where a person reads it just before
+/// answering.
+fn question(name: &str, fingerprint: &str, code: &str, also: AlsoAllows) -> String {
     // Only the name is shortened if the text would exceed the daemon's limit.
     crate::trust_confirmation::fit_prompt(&[name], |names| {
-        let pair = format!(
-            "Pair this computer with \"{}\" (key {} {})?",
+        let with = format!(
+            "with \"{}\" (key {} {})?",
             names[0],
             &fingerprint[..4],
             &fingerprint[4..8],
         );
-        if allow_remote_pairing {
-            format!("{pair} It may then add your phones and Alfonso, to use sign-ins and keys and confirm things here. Only if both show {code}.")
-        } else {
-            format!("{pair} Only if both computers show the code {code}.")
+        let digits = format!("Only if both computers show the code {code}.");
+        match also {
+            AlsoAllows::Nothing => format!("Pair this computer {with} {digits}"),
+            AlsoAllows::AddingDevices => format!("Pair this computer {with} It may then add your phones and Alfonso, to use sign-ins and keys and confirm things here. Only if both show {code}."),
+            AlsoAllows::Alfonso { answers_confirmations } => {
+                let and_answer = if answers_confirmations {
+                    " and answer its confirmations"
+                } else {
+                    ""
+                };
+                format!("Pair this computer and Alfonso {with} Alfonso can then use it{and_answer}. {digits}")
+            }
         }
     })
 }
 
-/// `callosum.pairing_computer_confirm {window_id, match, allow_remote_pairing}`
-/// → `{}`. Valid only while the window shows its code. "They match" goes
+fn no_answer_slot(refusal: AnswerSlotError) -> HandlerOutcome {
+    match refusal {
+        AnswerSlotError::NotFound => {
+            error("fed_pairing_not_found", "computer pairing window not found")
+        }
+        AnswerSlotError::NotPending => error(
+            "fed_pairing_not_pending",
+            "the computer pairing window isn't waiting for an answer",
+        ),
+    }
+}
+
+/// What a request said about Alfonso, after [`check_alfonso`] accepted it.
+struct Alfonso {
+    key: PublicKey,
+    approval_key: Option<Vec<u8>>,
+    route: AppRoute,
+}
+
+/// Check the `app` of a confirmation. Nothing here answers the window, so
+/// after a refusal the pairing can still be confirmed without `app`.
+async fn check_alfonso(
+    hub: &Arc<CpairHub>,
+    params: &ConfirmParams,
+    app: &AppParams,
+    app_route: Option<AppRoute>,
+) -> Result<Alfonso, HandlerOutcome> {
+    if !params.matched {
+        return Err(error(
+            "fed_bad_request",
+            "app can only be sent with \"match\": true",
+        ));
+    }
+    let Some(route) = app_route.filter(AppRoute::live) else {
+        return Err(error(
+            "fed_not_authorized",
+            "app is accepted only from the installed Alfonso",
+        ));
+    };
+    if params.allow_remote_pairing {
+        return Err(error(
+            "fed_bad_request",
+            "one question can't name everything in this request; leave out app or allow_remote_pairing",
+        ));
+    }
+    hub.waiting_for_answer(params.window_id)
+        .map_err(no_answer_slot)?;
+    let Some(own) = hub.own_key() else {
+        return Err(error("fed_not_ready", "computer pairing is not ready yet"));
+    };
+    let (key, approval_key) = crate::remote_pair_runtime::check_app(
+        hub.store(),
+        own,
+        app.device_key,
+        app.approval_key.as_deref(),
+    )
+    .await?;
+    Ok(Alfonso {
+        key,
+        approval_key: approval_key.map(|key| key.as_bytes().to_vec()),
+        route,
+    })
+}
+
+/// `callosum.pairing_computer_confirm {window_id, match, allow_remote_pairing,
+/// app}` → `{}`. Valid only while the window shows its code. "They match" goes
 /// through the daemon's operator confirmation (kind `enrollment`) before it
 /// reaches the session; a refused, broken or timed-out confirmation fails the
 /// attempt.
+///
+/// `app` lets the question name Alfonso too. A yes to it is kept for the two
+/// steps that Alfonso takes next (see `kept_yes`). `app_route` is the calling
+/// route if the daemon says that the installed Alfonso opened it.
 pub async fn confirm<F, Fut>(
     hub: Option<&Arc<CpairHub>>,
     caller: Option<&Principal>,
     value: &Value,
+    app_route: Option<AppRoute>,
     operator: F,
     cancelled: impl Future<Output = ()>,
 ) -> HandlerOutcome
@@ -502,7 +612,7 @@ where
     }
     let params: ConfirmParams = match params(
         value,
-        "callosum.pairing_computer_confirm requires params {\"window_id\": <integer>, \"match\": <boolean>, \"allow_remote_pairing\": <optional boolean>}",
+        "callosum.pairing_computer_confirm requires params {\"window_id\": <integer>, \"match\": <boolean>, \"allow_remote_pairing\": <optional boolean>, \"app\": <optional {\"device_key\": <64 lowercase hex>, \"approval_key\": <optional base64>}>}",
     ) {
         Ok(params) => params,
         Err(refusal) => return refusal,
@@ -510,17 +620,27 @@ where
     let Some(hub) = hub else {
         return error("fed_not_ready", "computer pairing is not ready yet");
     };
+    let mut alfonso = None;
+    let mut level = None;
+    if let Some(app) = &params.app {
+        alfonso = match check_alfonso(hub, &params, app, app_route).await {
+            Ok(alfonso) => Some(alfonso),
+            Err(refusal) => return refusal,
+        };
+        // Read before the window's answer is taken, so that the other computer
+        // sees no attempt that hangs. Without it the pairing still names
+        // Alfonso, but the yes isn't kept for the next steps.
+        level = hub.store().kept_yeses.read_level().await;
+        if alfonso
+            .as_ref()
+            .is_some_and(|alfonso| !alfonso.route.live())
+        {
+            return error("fed_not_authorized", "the calling route ended");
+        }
+    }
     let mut slot = match hub.take_answer_slot(params.window_id) {
         Ok(slot) => slot,
-        Err(AnswerSlotError::NotFound) => {
-            return error("fed_pairing_not_found", "computer pairing window not found")
-        }
-        Err(AnswerSlotError::NotPending) => {
-            return error(
-                "fed_pairing_not_pending",
-                "the computer pairing window isn't waiting for an answer",
-            )
-        }
+        Err(refusal) => return no_answer_slot(refusal),
     };
     if !params.matched {
         // "They don't match" only narrows access: no prompt.
@@ -534,7 +654,13 @@ where
         &crate::cpair_runtime::display_name(&slot.window),
         &slot.window.target.fingerprint(),
         &slot.code,
-        params.allow_remote_pairing,
+        match &alfonso {
+            Some(alfonso) => AlsoAllows::Alfonso {
+                answers_confirmations: alfonso.approval_key.is_some(),
+            },
+            None if params.allow_remote_pairing => AlsoAllows::AddingDevices,
+            None => AlsoAllows::Nothing,
+        },
     );
     tokio::pin!(cancelled);
     // The prompt names this attempt, so it must not outlive it: when the
@@ -546,10 +672,26 @@ where
         result = operator(summary) => result.map_err(Some),
     };
     let answer = match approval {
-        Ok(()) => OperatorAnswer::Match {
-            confirmed_with: "prompt",
-            allow_remote_pairing: params.allow_remote_pairing,
-        },
+        Ok(()) => {
+            // Kept before the session gets the answer, because the session may
+            // save the pairing at once.
+            if let Some((alfonso, level)) = alfonso.zip(level) {
+                hub.store().kept_yeses.answered(
+                    params.window_id,
+                    Answered {
+                        computer: slot.window.target,
+                        app: alfonso.key,
+                        approval_key: alfonso.approval_key,
+                        route: alfonso.route,
+                        level: Arc::new(level),
+                    },
+                );
+            }
+            OperatorAnswer::Match {
+                confirmed_with: "prompt",
+                allow_remote_pairing: params.allow_remote_pairing,
+            }
+        }
         Err(Some(refusal)) if presence_unavailable_is_platform_absence(&refusal) => {
             OperatorAnswer::Match {
                 confirmed_with: "typed",
@@ -584,6 +726,7 @@ where
     if slot.answer(answer) {
         response(json!({}))
     } else {
+        hub.store().kept_yeses.forget(params.window_id);
         not_pending()
     }
 }

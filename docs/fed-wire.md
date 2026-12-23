@@ -650,6 +650,11 @@ Once requested, only a confirmed review approves the batch; a refusal (including
 a viewer becoming unavailable), expiry or lost reply declines it. If the batch
 or calling route ends before an answer, C withdraws the pending review.
 
+In (a), the person may have approved already: with the yes to a computer pairing
+(§3.8) whose question on C also named this app (push-wire.md, "One question for a
+computer and Alfonso"). C then asks nothing, and the list is exactly the one
+computer of that pairing.
+
 After approval, C offers the frozen list. In (a), the app MUST accept only the
 batch tied to the fresh one-use `request_id` from the user's press; `batch_open`
 echoes that id. In (b), D shows an accept card listing the computers and waits

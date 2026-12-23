@@ -201,6 +201,7 @@ fn operations() -> Value {
     let local_open = val(BatchOpenParams::LocalApp(LocalAppOpenParams {
         device_key: DEVICE_KEY,
         request_id: REQUEST,
+        window_id: None,
     }));
     let paired_open = BatchOpenParams::PairedDevice(PairedDeviceOpenParams {
         device: fingerprint(DEVICE_KEY),
