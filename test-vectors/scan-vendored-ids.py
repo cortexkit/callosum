@@ -2652,6 +2652,11 @@ VENDORED_FILES: dict[str, dict[str, str]] = {
         "source_repo": "callosum (production-generated computer-pairing operation vectors)",
         "source_path": "crates/fed-module/src/computer_pairing_tests.rs",
     },
+    "test-vectors/computer-pairing-ops-v10/cases.json": {
+        "sha256": "c25ad84b5f01d8abff0b2f6bfc163e2547242bc97229e7dcefc9a6f7806551e4",
+        "source_repo": "callosum (production-generated computer-pairing operation vectors)",
+        "source_path": "crates/fed-module/src/computer_pairing_tests.rs",
+    },
 }
 
 # Paths that were vendored before the worker moved out. Kept so a re-added

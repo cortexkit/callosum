@@ -138,7 +138,7 @@ pub async fn handle_approval_key_confirm(
     .await
 }
 
-pub(super) async fn confirm<F, Fut>(
+pub(crate) async fn confirm<F, Fut>(
     hub: Option<&Arc<RemotePairHub>>,
     app_route: Option<CancellationToken>,
     params: &serde_json::Value,
@@ -154,8 +154,9 @@ where
         Ok(route) => route,
         Err(refusal) => return refusal,
     };
-    // A yes comes either from a typed confirmation or from a pairing, and a
-    // member that is there must say which.
+    // The person's yes comes either from a typed confirmation or from a
+    // pairing, so `confirm` and `window_id` exclude each other. Neither may be
+    // null.
     if params
         .get("confirm")
         .is_some_and(|ticket| !ticket.is_string() || params.get("window_id").is_some())

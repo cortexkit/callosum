@@ -2671,7 +2671,7 @@ without `SUBC_MODULE_ID` or a launch nonce: the test process is a direct client.
 These operations require the daemon-stamped `Principal::Direct`; module,
 unverified and absent principals receive `fed_not_authorized`. They are never
 federated (`fed_not_exposed`), even when explicitly exposed. Request and reply
-bytes are pinned in `test-vectors/computer-pairing-ops-v9/`.
+bytes are pinned in `test-vectors/computer-pairing-ops-v10/`.
 
 `callosum.pairing_candidates_read` (query) takes `{}` and replies
 `{"registry":"synced"|"waiting","devices":[{"fingerprint","name","platform","state"}],"automatic_shares":[{"module","share","label","description"?}]}`.
@@ -2778,8 +2778,10 @@ was unpaired, removed from the account or retired before its admission took effe
 other computer is sent `fed_pairing_failed`).
 
 `callosum.pairing_computer_confirm` (mutate) takes `{"window_id": <integer>,
-"match": <boolean>, "allow_remote_pairing": <optional boolean>}` and replies
-`{}`. `allow_remote_pairing` defaults to `false`; with `match: false` it has no
+"match": <boolean>, "allow_remote_pairing": <optional boolean>, "app": <optional object>}` and replies
+`{}`. With `app`, the installed Alfonso asks for the pairing and for itself with
+one question: see [One question for a computer and Alfonso](#one-question-for-a-computer-and-alfonso).
+`allow_remote_pairing` defaults to `false`; with `match: false` it has no
 effect. It is valid only while the window shows
 its code (`code` or `peer_confirmed`), once; otherwise `fed_pairing_not_pending`
 (or `fed_pairing_not_found` for an unknown id). `match: false` needs no
@@ -2831,6 +2833,90 @@ applies. It also applies where the system has no prompt (`confirmed_with:
 "typed"`), because the person wasn't shown the question. The audit row of the
 app's grant carries `"vault_hold": "none_first_app_allowed_by_pairing"` in its
 detail.
+
+#### One question for a computer and Alfonso
+
+Before Alfonso on this computer can work with another computer, three things are
+confirmed: that the two computers pair, that the other computer adds Alfonso
+(`callosum.remote_pairing_batch_open`), and that Alfonso may answer the other
+computer's confirmations (`callosum.approval_key_confirm`). With `app`, the
+question of the pairing names all three, and the other two steps run on the same
+yes.
+
+`callosum.pairing_computer_confirm` accepts
+
+```json
+{"window_id": 4294967301, "match": true,
+ "app": {"device_key": "<64 lowercase hex>", "approval_key": "<base64>"}}
+```
+
+`device_key` is Alfonso's static key. `approval_key` has the same form as in
+[Confirming a desktop approval key](#confirming-a-desktop-approval-key); leave it
+out if Alfonso isn't to answer the other computer's confirmations.
+
+The question with an approval key is
+`Pair this computer and Alfonso with "<name>" (key <4 hex> <4 hex>)? Alfonso can then use it and answer its confirmations. Only if both computers show the code <NNN NNN>.`
+and without one
+`Pair this computer and Alfonso with "<name>" (key <4 hex> <4 hex>)? Alfonso can then use it. Only if both computers show the code <NNN NNN>.`
+With `allow_remote_pairing: true`, its sentence stands before `Only if`,
+unchanged. Only the name is shortened to stay within 200 Unicode scalars. The
+sentences of `allow_remote_pairing` and of an approval key don't fit into one
+question, so that combination is always refused with `fed_bad_request`.
+
+Callosum checks `app` before it asks. A refusal doesn't use the window's answer
+up: the pairing can still be confirmed, for example without `app`.
+
+- `fed_not_authorized`: the request didn't come on a live route that the daemon
+  stamped `operator_app: alfonso-desktop`. On Linux the daemon never stamps a
+  route, so `app` is always refused there.
+- `fed_bad_request`: `match` is `false`, a member is malformed, the approval key
+  isn't one of the accepted forms, or the question would be too long.
+- `fed_not_account_device`, `fed_class_not_allowed`: as for
+  `callosum.remote_pairing_batch_open`. `fed_not_enrolled`: as for
+  `callosum.approval_key_confirm`.
+- `fed_target_unavailable`: this account's devices couldn't be read.
+
+Whether the other computer is connected, and whether it accepts this kind of
+approval key, is known only after the pairing. The two steps check it then.
+
+**The two steps.** After the watch reports `paired`, Alfonso sends
+`callosum.remote_pairing_batch_open` (its `{device_key, request_id}` form) and
+`callosum.approval_key_confirm`, each with the `window_id` of the pairing. They
+then run without a question if the person's yes covers exactly the request:
+
+- the same window, and still the pairing that this window created;
+- the same `device_key`, on the same stamped route as the confirmation;
+- for the approval key, also the same key bytes and the same computer.
+
+The yes counts once for each of the two steps, for two minutes after the pairing
+was saved. The time ends by the monotonic clock or by the system clock,
+whichever is first. It ends early when Alfonso's route ends, when the two
+computers are unpaired, paired again or one is removed, when Callosum restarts,
+and when this computer's safety level changes. To notice that, Callosum reads
+`config.safety_levels` just before the question and again for each step. If the
+two replies differ in any way, or one can't be read within three seconds, the
+yes doesn't count. If the first read fails, the question still names Alfonso and
+the pairing goes ahead, but the two steps have to ask.
+
+Only a yes in the system's own question is kept (`confirmed_with: "prompt"`),
+and only in memory. An answer on a platform without a prompt (`"typed"`) covers
+the pairing alone.
+
+If the yes doesn't cover the request, the step refuses with
+`fed_operator_confirmation_stale`. Nothing was asked, granted or sent. Repeat the
+call without `window_id`, and the person is asked as usual; a step never asks by
+itself when `window_id` is there. This is checked right after the route and the
+form of the request. If the yes does cover it, every other refusal of the two
+operations stays as it is. The yes is used up when the batch starts, or when the
+approval key goes out to the other computer; a refusal by this computer before
+that doesn't use it up. So send the approval key only after the other computer
+added Alfonso: if that computer refuses the key, the yes is spent. In particular,
+`fed_peer_unreachable` with `detail.retryable: true` means that the other computer
+isn't connected yet: try again with the same `window_id`. After the two minutes
+such a retry ends as `fed_operator_confirmation_stale`.
+
+The audit rows of both steps carry `"confirmed_with": "pairing_question"` in
+their detail.
 
 `callosum.pairing_cancel` (mutate) takes `{"window_id": <integer>}` and replies
 `{}` for a QR window or a computer window. An active window ends as expired:
@@ -2937,7 +3023,12 @@ key or the canonical RSA-2048 SPKI DER key Windows Hello uses). The RSA form
 uses `rsaEncryption` with explicit NULL parameters, a 2048-bit modulus with
 its top bit set and public exponent 65537 (fed-wire.md §3.10). Only desktop
 apps can register RSA keys; `consent_key_register` for phones stays P-256 only.
-The optional `confirm` member is for retrying with typed confirmation.
+The optional `confirm` member is for retrying with typed confirmation. The
+optional `window_id` runs the operation without a question on the person's yes to
+the pairing with B in that window, or refuses with
+`fed_operator_confirmation_stale`: see
+[One question for a computer and Alfonso](#one-question-for-a-computer-and-alfonso).
+Both together are `fed_bad_request`.
 
 Before prompting, A refuses an unstamped route (`fed_operator_app_only`), D
 not being a live approved account device (`fed_not_enrolled`), B not being a
@@ -3028,6 +3119,11 @@ not admit a caller as D.
    expires after two minutes, and binds the exact device, class and frozen
    targets. An expired, reused or changed binding refuses with
    `fed_operator_confirmation_stale`. The stamped shape cannot use a token.
+   The stamped shape accepts an optional `window_id`, the window of a computer
+   pairing that this app was part of. The batch then has that one computer as
+   its only target, whatever else is connected, and starts without a question on
+   the person's yes to that pairing: see
+   [One question for a computer and Alfonso](#one-question-for-a-computer-and-alfonso).
    Neither shape takes a class, target list or prompt text.
    C builds the system prompt and typed `summary` from its own records, with
    display-safe names:
@@ -3089,7 +3185,8 @@ with `fed_pairing_not_found`. Open additionally refuses with exactly these codes
 | `fed_operator_app_only` | The Locked safety level allows approval only from the Alfonso app (`This computer's safety level allows this change only from the Alfonso app.`); the batch ends declined. |
 | `fed_operator_confirmation_refused` | The confirmation is missing for another reason than the person's own decline. `detail.reason` is `setup_required`, `timed_out`, `busy`, `unavailable` or `connection_lost` ([Why a confirmation is missing](#why-a-confirmation-is-missing)); a failed full review has only the last two. The batch ends declined. |
 | `fed_operator_confirmation_backoff` | The daemon didn't ask because of a recent decline (`detail.reason` `declined`, `retry_after_ms` if known). The batch ends declined. |
-| `fed_operator_confirmation_stale` | The typed confirmation expired, was already used, or no longer matches the frozen selection. |
+| `fed_operator_confirmation_stale` | The typed confirmation expired, was already used, or no longer matches the frozen selection; or, with `window_id`, the person's yes to that pairing doesn't cover this request. |
+| `fed_peer_unreachable` | Only with `window_id`: the computer of that pairing isn't connected yet. `detail.retryable` is `true`, and the yes still counts. |
 | `fed_prompt_too_long` | The text naming every target exceeds the 200 Unicode scalar prompt limit, and the daemon does not support full review or reports no viewer ready. No prompt or offer was sent. Open Alfonso on this computer or a paired device and try again, or pair one at a time. |
 
 ## Local target discovery: `callosum.push_targets_read`
@@ -3213,9 +3310,9 @@ it.
 | `callosum.unpair` | Direct caller (`ck` terminal app, desktop app) | Never federated |
 | `callosum.pairing_computer_open` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
 | `callosum.pairing_computer_watch` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
-| `callosum.pairing_computer_confirm` | Direct caller (`ck` terminal app, desktop app, `ck` commands) | Never federated |
+| `callosum.pairing_computer_confirm` | Direct caller (`ck` terminal app, desktop app, `ck` commands); `app` only on a stamped trusted-app route | Never federated |
 | `callosum.remote_pairing_open` | Direct caller | Never federated |
-| `callosum.remote_pairing_batch_open` | Direct caller or stamped trusted app; stamped trusted app only for `{device_key, request_id}` | Never federated |
+| `callosum.remote_pairing_batch_open` | Direct caller or stamped trusted app; stamped trusted app only for `{device_key, request_id, window_id?}` | Never federated |
 | `callosum.remote_pairing_batch_watch` | Direct caller or stamped trusted app | Never federated |
 | `callosum.remote_pairing_batch_cancel` | Direct caller or stamped trusted app | Never federated |
 | `callosum.remote_pairing_offer_watch` | Stamped trusted app with a batch capability | Owned phone/app peer session only; see fed-wire §3.10 |
@@ -4330,3 +4427,4 @@ the test-vector set that publishes them.
 | `hub-set-v2`, `computer-pairing-ops-v9`, `device-approval-ops-v1.6`, `local-approval-key-v1.3`, `desktop-approver-v1.1` | A missing confirmation says why in `detail.reason` (Why a confirmation is missing), with a sentence for the person as its message; the codes are unchanged. **`callosum.remote_pairing_batch_open` has two new refusals:** `fed_operator_confirmation_refused` and `fed_operator_confirmation_backoff`. Before, it answered every failed confirmation with a batch that ended as declined; now only the person's own decline does. |
 | `android-proof-v1.1` | Added `session_proven` to the reply of `callosum.own_proof_read`: whether the session that asks is proven. The other samples of `android-proof-v1` are unchanged. |
 | Full account | Named what `cloud_code` `activation_pending` means when a join is approved. No message changes. |
+| `computer-pairing-ops-v10` | Added the optional `app` of `callosum.pairing_computer_confirm`, and the optional `window_id` of `callosum.remote_pairing_batch_open` and `callosum.approval_key_confirm`, so that Alfonso needs one question instead of three for a new computer. Without these members nothing changes. |

@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v9";
+const VECTOR_DIR: &str = "../../test-vectors/computer-pairing-ops-v10";
 const UPDATE_ENV: &str = "UPDATE_COMPUTER_PAIRING_VECTORS";
 
 /// A fixed, valid X25519 public key whose 32 bytes all equal `byte`.
@@ -438,13 +438,19 @@ fn grant_with_remote_permission(
     peer: PublicKey,
     allow_remote_pairing: bool,
 ) -> crate::store::CpairWindow {
-    use fed_core::cpair::Role;
-    let now = SAMPLE_NOW_MS;
     let window = f
         .store
-        .cpair_open(f.local.public(), peer, now)
+        .cpair_open(f.local.public(), peer, SAMPLE_NOW_MS)
         .unwrap()
         .unwrap();
+    grant_window(f, &window, allow_remote_pairing);
+    window
+}
+
+/// Save the pairing of an open window, as its session does.
+fn grant_window(f: &Fixture, window: &crate::store::CpairWindow, allow_remote_pairing: bool) {
+    use fed_core::cpair::Role;
+    let (now, peer) = (SAMPLE_NOW_MS, window.target);
     let hold = if window.role == Role::Acceptor {
         f.store
             .cpair_hold(f.local.public(), peer, "hold", now, 10_000)
@@ -478,7 +484,6 @@ fn grant_with_remote_permission(
             .unwrap(),
         crate::store::CpairGrantOutcome::Granted
     );
-    window
 }
 
 #[test]
@@ -1207,6 +1212,218 @@ async fn ceremony_cases() -> Vec<Case> {
     cases
 }
 
+/// A safety level that never changes.
+struct SameLevel;
+
+#[async_trait::async_trait]
+impl crate::kept_yes::SafetyLevels for SameLevel {
+    async fn read(&self) -> Result<subc_client_rs::ConfigSafetyLevelsResponse, String> {
+        Ok(subc_client_rs::ConfigSafetyLevelsResponse::new(
+            Vec::new(),
+            true,
+            Some(subc_client_rs::SafetyLevel::Balanced),
+            None,
+            Vec::new(),
+        ))
+    }
+}
+
+/// The confirmation that names Alfonso, and the refusals of the two steps that
+/// can run on its yes.
+async fn alfonso_cases() -> Vec<Case> {
+    use crate::remote_pair_runtime::{approval_key, RemotePairHub};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    let f = Fixture::new();
+    synced_registry(&f);
+    let app = key(0x99);
+    let binding = f.store.qr_account_binding().unwrap().unwrap();
+    let row = |key| (key, &[][..], None, None, false);
+    f.store
+        .rdv_apply_authoritative_registry_snapshot_bound(
+            &[
+                row(f.local.public()),
+                row(f.phone),
+                row(available()),
+                row(app),
+            ],
+            3,
+            &[(f.phone, "ios"), (available(), "linux"), (app, "macos")],
+            &[(available(), "Build box"), (app, "Alfonso")],
+            Some(&binding),
+            &[],
+        )
+        .unwrap();
+    f.store.install_safety_levels(Arc::new(SameLevel));
+    rusqlite::Connection::open(&f.path)
+        .unwrap()
+        .execute(
+            "UPDATE rdv_registry_platform SET enrollment_id = 'enrollment',
+                 supersession_generation = '0', capabilities = '[]'
+             WHERE peer_pubkey_hex IN (?1, ?2)",
+            [app.to_hex(), f.phone.to_hex()],
+        )
+        .unwrap();
+    let hub = ceremony_hub(&f);
+    let window = hub.open(available()).unwrap();
+    let id = window.id;
+    let answer = hub.test_offer_answer(id);
+    hub.test_publish(
+        id,
+        WatchState::Code {
+            code: "082 917".into(),
+            confirm_by_ms: SAMPLE_NOW_MS + 120_000,
+        },
+    );
+
+    let ended = tokio_util::sync::CancellationToken::new();
+    let route = || AppRoute::new((7, 3), ended.clone());
+    let approval_key = |seed: u8| {
+        let key = p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap();
+        STANDARD.encode(key.verifying_key().to_encoded_point(false).as_bytes())
+    };
+    let named = |key: PublicKey, approval_key: String| json!({"device_key": key.to_hex(), "approval_key": approval_key});
+    let with_app = |app: Value| {
+        let mut request = confirm_request(id, true);
+        request["params"]["app"] = app;
+        request
+    };
+    let mut cases = Vec::new();
+    let mut add = |id, caller, request, outcome| {
+        let mut case = outcome_case(id, &direct(), request, outcome);
+        case.caller = caller;
+        cases.push(case);
+    };
+    const STAMPED: &str = "operator_app:alfonso-desktop";
+
+    let good = with_app(named(app, approval_key(5)));
+    let mut no_match = good.clone();
+    no_match["params"]["match"] = json!(false);
+    let mut too_long = good.clone();
+    too_long["params"]["allow_remote_pairing"] = json!(true);
+    // The refusals come first: the window can still be confirmed after them.
+    for (case, caller, request) in [
+        (
+            "computer_confirm_app_not_from_alfonso",
+            "direct",
+            good.clone(),
+        ),
+        ("computer_confirm_app_without_match", STAMPED, no_match),
+        (
+            "computer_confirm_app_bad_approval_key",
+            STAMPED,
+            with_app(named(app, STANDARD.encode([4; 65]))),
+        ),
+        (
+            "computer_confirm_app_not_in_account",
+            STAMPED,
+            with_app(named(key(0x98), approval_key(5))),
+        ),
+        (
+            "computer_confirm_app_is_a_phone",
+            STAMPED,
+            with_app(named(f.phone, approval_key(5))),
+        ),
+        ("computer_confirm_app_question_too_long", STAMPED, too_long),
+        ("computer_confirm_app_success", STAMPED, good),
+    ] {
+        let outcome = confirm(
+            Some(&hub),
+            Some(&direct()),
+            &request,
+            (caller == STAMPED).then(route),
+            |_| async { Ok(()) },
+            std::future::pending(),
+        )
+        .await;
+        add(case, caller, request, outcome);
+    }
+    assert!(matches!(
+        answer.await.unwrap(),
+        OperatorAnswer::Match {
+            confirmed_with: "prompt",
+            ..
+        }
+    ));
+    grant_window(&f, &window, false);
+
+    let remote = RemotePairHub::new(Arc::clone(&f.store));
+    remote.configure(crate::cpair_runtime::CpairConfig {
+        keypair: Arc::clone(&f.local),
+        relay_control: None,
+        shutdown: tokio_util::sync::CancellationToken::new(),
+    });
+    // The other computer isn't connected yet, and then a window without a yes.
+    for (window_id, add_case, key_case) in [
+        (
+            id,
+            "batch_open_window_not_connected",
+            "approval_key_window_not_connected",
+        ),
+        (
+            id + 1,
+            "batch_open_window_stale",
+            "approval_key_window_stale",
+        ),
+    ] {
+        let params = json!({"device_key": app.to_hex(), "request_id": "23".repeat(16), "window_id": window_id});
+        let outcome = crate::remote_pairing_batch::open(
+            &remote,
+            Some(route()),
+            serde_json::from_value(params.clone()).unwrap(),
+            true,
+            |_| -> std::future::Ready<_> { panic!("a call with window_id must not ask") },
+            None,
+            std::future::pending(),
+        )
+        .await;
+        add(
+            add_case,
+            STAMPED,
+            json!({"method": crate::remote_pairing_batch::BATCH_OPEN, "params": params}),
+            outcome,
+        );
+        let params = json!({"computer": available().fingerprint(), "device_key": app.to_hex(),
+            "approval_key": approval_key(5), "window_id": window_id});
+        let outcome = approval_key::confirm(
+            Some(&remote),
+            Some(ended.clone()),
+            &params,
+            (7, 3),
+            |_| -> std::future::Ready<_> { panic!("a call with window_id must not ask") },
+            std::future::pending(),
+        )
+        .await;
+        add(
+            key_case,
+            STAMPED,
+            json!({"method": crate::APPROVAL_KEY_CONFIRM_OPERATION, "params": params}),
+            outcome,
+        );
+    }
+    let codes: Vec<_> = cases
+        .iter()
+        .map(|case| case.error.as_ref().map(|error| error.code.as_str()))
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            Some("fed_not_authorized"),
+            Some("fed_bad_request"),
+            Some("fed_bad_request"),
+            Some("fed_not_account_device"),
+            Some("fed_class_not_allowed"),
+            Some("fed_bad_request"),
+            None,
+            Some("fed_peer_unreachable"),
+            Some("fed_peer_unreachable"),
+            Some("fed_operator_confirmation_stale"),
+            Some("fed_operator_confirmation_stale"),
+        ]
+    );
+    cases
+}
+
 async fn sharing_cases() -> Vec<Case> {
     use crate::sharing::{
         self,
@@ -1512,11 +1729,12 @@ async fn generated_cases() -> String {
         )
         .await,
     );
+    cases.extend(alfonso_cases().await);
 
     format!(
         "{}\n",
         serde_json::to_string_pretty(&Document {
-            version: "computer-pairing-ops-v9",
+            version: "computer-pairing-ops-v10",
             cases,
         })
         .unwrap()
@@ -1592,7 +1810,22 @@ async fn vectors_match_production() {
     )
     .unwrap();
     let v5 = v5["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), v5.len() + 2);
+    let v9: Value = serde_json::from_slice(
+        &std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../test-vectors/computer-pairing-ops-v9/cases.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let v9 = v9["cases"].as_array().unwrap();
+    assert_eq!(v9.len(), v5.len() + 2);
+    assert_eq!(cases.len(), v9.len() + 11);
+    assert_eq!(
+        cases[..v9.len()],
+        v9[..],
+        "v10 only adds cases to the end of v9"
+    );
     for (now, before) in cases.iter().zip(v5) {
         let mut previous_shape = now.clone();
         if matches!(
@@ -1985,6 +2218,30 @@ fn the_question_names_what_a_yes_allows_and_ends_with_the_digits() {
         question("Ada's laptop", fingerprint, "482 913", false, None),
         "Pair this computer with \"Ada's laptop\" (key 0123 4567)? Only if both computers show the code 482 913."
     );
+    // The questions that name Alfonso. What the other computer may do stands
+    // after what Alfonso can do.
+    let with_key = "Pair this computer and Alfonso with \"NAME\" (key 0123 4567)? Alfonso can then use it and answer its confirmations. Only if both computers show the code 482 913.";
+    let without_key = "Pair this computer and Alfonso with \"NAME\" (key 0123 4567)? Alfonso can then use it. Only if both computers show the code 482 913.";
+    let and_remote = "Pair this computer and Alfonso with \"NAME\" (key 0123 4567)? Alfonso can then use it. It may then add your phones, and Alfonso with sign-ins and keys. Only if both computers show the code 482 913.";
+    for (alfonso, remote, text) in [
+        (AlfonsoGets::UseAndAnswer, false, with_key),
+        (AlfonsoGets::Use, false, without_key),
+        (AlfonsoGets::Use, true, and_remote),
+    ] {
+        let ask = |name: &str| question(name, fingerprint, "482 913", remote, Some(alfonso));
+        assert_eq!(ask("Ada"), text.replace("NAME", "Ada"));
+        let room = 200 - text.chars().count() + "NAME".len();
+        let fits = "ä".repeat(room);
+        assert_eq!(ask(&fits), text.replace("NAME", &fits));
+        assert_eq!(ask(&fits).chars().count(), 200);
+        for longer in [room + 1, 10_000] {
+            let shown = format!("{}…", "ä".repeat(room - 1));
+            let asked = ask(&"ä".repeat(longer));
+            assert_eq!(asked, text.replace("NAME", &shown));
+            assert_eq!(asked.chars().count(), 200);
+        }
+    }
+
     let allowing = |name: &str| question(name, fingerprint, "482 913", true, None);
     assert_eq!(
         allowing("Ada's laptop"),

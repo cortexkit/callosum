@@ -281,7 +281,7 @@ struct ConfirmParams {
     app: Option<AppParams>,
 }
 
-/// Alfonso, for the confirmation that covers it as well.
+/// How Alfonso names itself, so that the same question can cover it too.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AppParams {
@@ -533,7 +533,7 @@ fn no_answer_slot(refusal: AnswerSlotError) -> HandlerOutcome {
     }
 }
 
-/// Alfonso as a confirmation names it, checked before the person is asked.
+/// What a request said about Alfonso, after [`check_alfonso`] accepted it.
 struct Alfonso {
     key: PublicKey,
     approval_key: Option<Vec<u8>>,
