@@ -469,3 +469,58 @@ async fn audit_a_new_change_after_a_restored_backup_gets_no_old_answer() {
         "nobody ran this change, but the app was told {result:?}"
     );
 }
+
+/// A phone sends photos and files in pieces, and each piece is a change. All of
+/// them have run, and the phone has confirmed all of them. Then the person
+/// sends a message.
+#[test]
+fn audit_confirmed_changes_leave_room_for_the_next_one() {
+    use crate::store::LedgerAdmitDecision;
+    use fed_core::profile::{
+        DEFAULT_LEDGER_RETENTION_GRACE_MS, DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+        DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+    };
+    let root = temp_dir("audit-many-changes");
+    let store = FedStore::open(&descriptor(&root)).unwrap();
+    let change = |seq| EffectRef {
+        incarnation: "6f0a1c5e-4a3b-4f0e-9d1c-2b7a8c9d0e1f".into(),
+        seq,
+    };
+    let admit = |seq| {
+        store
+            .ledger_admit_typed(
+                "phone",
+                &change(seq),
+                1024,
+                DEFAULT_MAX_LEDGER_ROWS_PER_PEER,
+                DEFAULT_MAX_LEDGER_BYTES_PER_PEER,
+                0,
+                Some(&change(seq - 1)),
+                &mut || true,
+            )
+            .unwrap()
+            .decision
+    };
+    let pieces = DEFAULT_MAX_LEDGER_ROWS_PER_PEER;
+    for seq in 1..=pieces {
+        assert!(matches!(admit(seq), LedgerAdmitDecision::Admit));
+        store
+            .ledger_record("phone", &change(seq), "response", b"{}", false, 0)
+            .unwrap();
+    }
+    store
+        .ledger_note_confirmed_watermark("phone", &change(pieces))
+        .unwrap();
+    // The phone was connected for 23 more hours, which can take weeks.
+    let hour = 3_600_000;
+    store
+        .ledger_prune_due("phone", 23 * hour, DEFAULT_LEDGER_RETENTION_GRACE_MS)
+        .unwrap();
+    let message = admit(pieces + 1);
+    drop(store);
+    let _ = std::fs::remove_dir_all(root);
+    assert!(
+        matches!(message, LedgerAdmitDecision::Admit),
+        "the message was refused: {message:?}"
+    );
+}

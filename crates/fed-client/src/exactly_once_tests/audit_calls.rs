@@ -171,3 +171,34 @@ async fn a_question_of_a_lost_connection_does_not_hold_up_the_next_one() {
         "the next connection waited {waited:?} before it could ask"
     );
 }
+
+/// The same after a reconnect, long before the deadline of the first change.
+/// The computer keeps running a change whose connection is gone.
+#[tokio::test(start_paused = true)]
+async fn a_change_in_turn_does_not_overtake_one_that_still_runs_after_a_reconnect() {
+    let client = Arc::new(Client::new(MemoryStore::new()));
+    let keys = Keys::new();
+    let (session, mut computer) = SlowComputer::ready(&client, &keys).await;
+    let first = spawn_change(&client, &session, "volume", LONG_MS);
+    let effect = computer.call().await;
+    sleep(secs(5)).await;
+    computer.hang_up();
+    let (opening, mut computer) = SlowComputer::connect(&client, &keys).await;
+    computer.asked_about(&effect).await;
+    sleep(secs(3)).await;
+    computer.send(&status_unknown(&effect), b"").await;
+    let session = computer.opened(opening, 2).await;
+    let second = spawn_change(&client, &session, "volume", LONG_MS);
+    let overtook = loop {
+        match timeout(secs(10), computer.next()).await {
+            Ok(FedHeader::Call { effect, .. }) => break Some(effect),
+            Ok(_) => {}
+            Err(_) => break None,
+        }
+    };
+    assert!(
+        overtook.is_none(),
+        "{overtook:?} went out while {effect:?} still runs"
+    );
+    drop((first, second));
+}
