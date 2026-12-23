@@ -6,11 +6,16 @@
 //! key and the pairing id (`<store incarnation>:<ceremony counter>`), and the
 //! unpair, re-pair and roster-retirement transactions delete it together with
 //! the pairing. The table is never part of a trust export, and a trust import
-//! clears it, so a restored store starts with no keys. The local desktop's
+//! clears it, so a restored store starts with no keys. An Android phone has a
+//! key only while its proof of the genuine app is accepted: every transaction
+//! that takes the proof away takes the key, too. So whoever reads a phone's key
+//! need not look at the proof. The local desktop's
 //! approval key lives here too, but is not associated with a pairing.
 //! Explicit removals survive a restore separately from the active keys.
 
 use super::*;
+use crate::android_attest::SecurityLevel;
+use crate::android_proof::ProofState;
 use crate::approval_public_key::{fingerprint, ApprovalKey};
 use crate::roster::DeviceClass;
 use fed_core::approval_key::{Outcome, Refusal, State};
@@ -105,6 +110,68 @@ impl From<ConsentKeyRegistration> for State {
             ConsentKeyRegistration::Replaced => Self::Replaced,
         }
     }
+}
+
+/// What is kept of the certificates of an Android phone's approval key after
+/// their check. The serial numbers are what Google's later lists are compared
+/// with; nothing brings them back once the certificates are gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KeyCertificates {
+    pub(crate) serials: Vec<String>,
+    pub(crate) security_level: SecurityLevel,
+}
+
+impl KeyCertificates {
+    fn level_name(&self) -> rusqlite::Result<&'static str> {
+        match self.security_level {
+            SecurityLevel::TrustedEnvironment => Ok("trusted_environment"),
+            SecurityLevel::StrongBox => Ok("strong_box"),
+            // The check refuses such a key.
+            SecurityLevel::Software => Err(rusqlite::Error::InvalidQuery),
+        }
+    }
+}
+
+/// How the registration of a phone's own key ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PhoneKeyRegistration {
+    /// What it changed, and the pairing that the key belongs to.
+    Stored(ConsentKeyRegistration, String),
+    /// The session's pairing isn't the current one, or not a phone's.
+    NotPaired,
+    /// A key without certificates, from a phone with an Android proof.
+    CertificatesMissing,
+    /// A key with certificates, from a phone without an accepted Android proof.
+    ProofNotAccepted,
+    /// No usable copy of Google's list to compare the certificates with.
+    NoKeyList,
+    Revoked,
+}
+
+/// Why an Android phone lost its approval key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyLoss {
+    /// Its proof of the genuine app isn't accepted any more, or was replaced.
+    Proof,
+    /// One of the key's own certificates is on Google's list.
+    Revoked,
+}
+
+impl KeyLoss {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Proof => "proof_not_accepted",
+            Self::Revoked => "revoked",
+        }
+    }
+}
+
+/// An approval key that a transaction took from an Android phone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LostApprovalKey {
+    pub(crate) peer: PublicKey,
+    pub(crate) pairing_id: String,
+    pub(crate) reason: KeyLoss,
 }
 
 /// The pairing id of a roster row, in the form federated scopes and signed
@@ -525,6 +592,137 @@ fn remove_key(
     }
 }
 
+/// Write what belongs to a key that was just stored. A key without certificates
+/// clears what an earlier one left.
+fn keep_certificates(
+    tx: &rusqlite::Transaction<'_>,
+    peer_hex: &str,
+    pairing: &str,
+    certificates: Option<&KeyCertificates>,
+) -> rusqlite::Result<()> {
+    let serials = certificates
+        .map(|kept| serde_json::to_string(&kept.serials))
+        .transpose()
+        .map_err(|_| rusqlite::Error::InvalidQuery)?;
+    let level = certificates.map(KeyCertificates::level_name).transpose()?;
+    tx.execute(
+        "UPDATE consent_keys SET android_serials = ?3, android_security_level = ?4
+         WHERE peer_pubkey_hex = ?1 AND pairing_id = ?2",
+        rusqlite::params![peer_hex, pairing, serials, level],
+    )?;
+    Ok(())
+}
+
+/// The pairing whose approval key carries certificates, if the phone has one.
+pub(super) fn android_key_pairing_conn(
+    conn: &rusqlite::Connection,
+    peer_hex: &str,
+) -> rusqlite::Result<Option<String>> {
+    conn.prepare_cached(
+        "SELECT pairing_id FROM consent_keys
+         WHERE peer_pubkey_hex = ?1 AND android_serials IS NOT NULL",
+    )?
+    .query_row([peer_hex], |row| row.get(0))
+    .optional()
+}
+
+/// Call after every change of a phone's Android proof, in the same transaction.
+/// It removes a key with certificates if no accepted proof stands behind it any
+/// more. It also removes a key without them if the phone has an Android proof
+/// now: nothing showed that this key asks for the person.
+pub(super) fn drop_unproven_key(
+    tx: &rusqlite::Transaction<'_>,
+    peer: PublicKey,
+    now_ms: i64,
+) -> rusqlite::Result<Option<LostApprovalKey>> {
+    let pairing_id: Option<String> = tx
+        .prepare_cached(
+            "SELECT k.pairing_id FROM consent_keys k
+             LEFT JOIN android_proofs p ON p.peer_pubkey_hex = k.peer_pubkey_hex
+             WHERE k.peer_pubkey_hex = ?1
+               AND CASE WHEN k.android_serials IS NULL THEN p.state IS NOT NULL
+                        ELSE p.state IS NOT 'accepted' END",
+        )?
+        .query_row([peer.to_hex()], |row| row.get(0))
+        .optional()?;
+    let Some(pairing_id) = pairing_id else {
+        return Ok(None);
+    };
+    remove_key(tx, &peer.to_hex(), &pairing_id, now_ms)?;
+    Ok(Some(LostApprovalKey {
+        peer,
+        pairing_id,
+        reason: KeyLoss::Proof,
+    }))
+}
+
+/// Run a write that may delete a phone's Android proof without a call to this
+/// file, and take the approval key from the phone if it did. A trigger deletes
+/// the proof when the account removes the phone.
+pub(super) fn deleting_android_proof<T>(
+    tx: &rusqlite::Transaction<'_>,
+    peer_hex: &str,
+    now_ms: u64,
+    write: impl FnOnce() -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    if android_key_pairing_conn(tx, peer_hex)?.is_none() {
+        return write();
+    }
+    // Read before the write: a removed phone's key doesn't count any more, and
+    // the record of the removal must say that it did.
+    let eligible = eligible_keys_before_removal(tx, peer_hex)?;
+    let result = write()?;
+    if super::android_proof::stored_proof_conn(tx, peer_hex)?.is_none() {
+        let now_ms = sql_integer(now_ms)?;
+        delete_peer_keys_with_eligibility(tx, peer_hex, None, now_ms, &eligible)?;
+    }
+    Ok(result)
+}
+
+/// The phones whose approval key has a certificate on `list`.
+pub(super) fn listed_android_keys_conn(
+    conn: &rusqlite::Connection,
+    list: &crate::android_proof::KeyList,
+) -> rusqlite::Result<Vec<PublicKey>> {
+    let rows = conn
+        .prepare_cached(
+            "SELECT peer_pubkey_hex, android_serials FROM consent_keys
+             WHERE android_serials IS NOT NULL ORDER BY peer_pubkey_hex",
+        )?
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut listed = Vec::new();
+    for (peer_hex, serials) in rows {
+        let serials: Vec<String> =
+            serde_json::from_str(&serials).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        if list.names_any(&serials) {
+            listed.push(PublicKey::from_hex(&peer_hex).map_err(|_| rusqlite::Error::InvalidQuery)?);
+        }
+    }
+    Ok(listed)
+}
+
+/// Remove the key of a phone from [`listed_android_keys_conn`], unless the
+/// transaction removed it already.
+pub(super) fn drop_listed_key(
+    tx: &rusqlite::Transaction<'_>,
+    peer: PublicKey,
+    now_ms: i64,
+) -> rusqlite::Result<Option<LostApprovalKey>> {
+    let peer_hex = peer.to_hex();
+    let Some(pairing_id) = android_key_pairing_conn(tx, &peer_hex)? else {
+        return Ok(None);
+    };
+    remove_key(tx, &peer_hex, &pairing_id, now_ms)?;
+    Ok(Some(LostApprovalKey {
+        peer,
+        pairing_id,
+        reason: KeyLoss::Revoked,
+    }))
+}
+
 /// Retire the peer's keys, or just those outside the pairing being kept.
 /// A CLI can re-pair or retire peers in stores predating the removal table.
 pub(super) fn delete_peer_keys(
@@ -730,13 +928,18 @@ impl FedStore {
     /// Register the validated public key for the pairing that admitted the
     /// session. The write transaction rechecks the counter and phone eligibility
     /// so old session work cannot recreate a key after a new pairing cleared it.
-    pub(crate) fn consent_key_register(
+    ///
+    /// `certificates` are those of an Android phone's key, checked but for
+    /// Google's list. The proof and the list are read here and not before,
+    /// so that nothing can change between them and the write.
+    pub(crate) fn phone_key_register(
         &self,
         peer: PublicKey,
         expected_counter: u64,
         public_key: &[u8; 65],
+        certificates: Option<&KeyCertificates>,
         now_ms: impl FnOnce() -> u64,
-    ) -> Result<Option<(ConsentKeyRegistration, String)>, StoreError> {
+    ) -> Result<PhoneKeyRegistration, StoreError> {
         let peer_hex = peer.to_hex();
         let incarnation = self.incarnation().to_string();
         let registered = self.store.with_conn(|conn| {
@@ -746,7 +949,25 @@ impl FedStore {
                 class == DeviceClass::Phone
             })? != Some(expected_counter)
             {
-                return Ok(None);
+                return Ok(PhoneKeyRegistration::NotPaired);
+            }
+            let now = now_ms();
+            let proof = super::android_proof::stored_proof_conn(&transaction, &peer_hex)?;
+            match (certificates, proof) {
+                (None, None) => {}
+                (None, Some(_)) => return Ok(PhoneKeyRegistration::CertificatesMissing),
+                (Some(kept), Some(proof))
+                    if proof.state == ProofState::Accepted && proof.public_key.is_some() =>
+                {
+                    let list = super::android_proof::key_list_conn(&transaction)?;
+                    let Some(list) = list.filter(|list| list.usable(now)) else {
+                        return Ok(PhoneKeyRegistration::NoKeyList);
+                    };
+                    if list.names_any(&kept.serials) {
+                        return Ok(PhoneKeyRegistration::Revoked);
+                    }
+                }
+                (Some(_), _) => return Ok(PhoneKeyRegistration::ProofNotAccepted),
             }
             let pairing = pairing_id(&incarnation, expected_counter);
             let outcome = write_key(
@@ -755,21 +976,50 @@ impl FedStore {
                 &pairing,
                 public_key,
                 None,
-                sql_integer(now_ms())?,
+                sql_integer(now)?,
             )?;
+            if outcome != ConsentKeyRegistration::AlreadyRegistered {
+                keep_certificates(&transaction, &peer_hex, &pairing, certificates)?;
+            }
             transaction.commit()?;
-            Ok(Some((outcome, pairing)))
+            Ok(PhoneKeyRegistration::Stored(outcome, pairing))
         })?;
         if matches!(
             registered,
-            Some((
+            PhoneKeyRegistration::Stored(
                 ConsentKeyRegistration::Registered | ConsentKeyRegistration::Replaced,
                 _
-            ))
+            )
         ) {
             self.management_signals.pairing_changed();
         }
         Ok(registered)
+    }
+
+    /// Register a key as an iPhone does. `None` if nothing was stored.
+    #[cfg(test)]
+    pub(crate) fn consent_key_register(
+        &self,
+        peer: PublicKey,
+        expected_counter: u64,
+        public_key: &[u8; 65],
+        now_ms: impl FnOnce() -> u64,
+    ) -> Result<Option<(ConsentKeyRegistration, String)>, StoreError> {
+        let registered =
+            self.phone_key_register(peer, expected_counter, public_key, None, now_ms)?;
+        Ok(match registered {
+            PhoneKeyRegistration::Stored(outcome, pairing) => Some((outcome, pairing)),
+            _ => None,
+        })
+    }
+
+    /// The pairing under which an Android phone has an approval key now.
+    pub(crate) fn android_key_pairing(
+        &self,
+        peer: PublicKey,
+    ) -> Result<Option<String>, StoreError> {
+        self.store
+            .with_conn(|conn| android_key_pairing_conn(conn, &peer.to_hex()))
     }
 
     /// A vouch may only write against the same snapshot that grants permission

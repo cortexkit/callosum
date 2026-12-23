@@ -193,6 +193,15 @@ impl Refusal {
 }
 
 impl AndroidAttestError {
+    /// The reason for an approval key. Beside those of a release proof it may
+    /// fail to ask the person before every single use.
+    pub(crate) fn approval_refusal(self) -> &'static str {
+        match self {
+            Self::AuthNotRequired | Self::AuthTimeout | Self::UserAuthType => "person_check",
+            _ => self.refusal().as_str(),
+        }
+    }
+
     pub(crate) fn refusal(self) -> Refusal {
         match self {
             Self::DeviceUnlocked | Self::BootNotVerified => Refusal::Unlocked,

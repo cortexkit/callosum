@@ -80,7 +80,8 @@ mod hub;
 mod consent_key;
 pub(crate) use consent_key::{
     pairing_id, presence_cli_device_can_approve, ApprovalKeyFleet, ApprovalKeyIdentity,
-    ConsentKeyRegistration, LocalApprovalKey, PresenceCandidate, PresenceDevice,
+    ConsentKeyRegistration, KeyCertificates, KeyLoss, LocalApprovalKey, LostApprovalKey,
+    PhoneKeyRegistration, PresenceCandidate, PresenceDevice,
 };
 
 #[path = "store/android_proof.rs"]
@@ -124,6 +125,7 @@ const APPROVAL_KEY_REMOVALS_SCHEMA: u32 = 96;
 const FLEET_CARRIER_SCHEMA: u32 = 97;
 const FLEET_RECORD_KEYS_SEEN_SCHEMA: u32 = 102;
 const ANDROID_PROOF_SCHEMA: u32 = 103;
+const ANDROID_APPROVAL_KEY_SCHEMA: u32 = 104;
 const APPROVAL_KEY_VOUCHER_BACKFILL: &str = "consent_keys_voucher_from_audit";
 
 const RDV_TOMBSTONE_SUMMARY_BACKFILL_MARKER: &str = "rdv_tombstone_summary_v21";

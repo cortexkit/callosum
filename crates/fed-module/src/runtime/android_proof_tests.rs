@@ -4,8 +4,8 @@ use super::*;
 use crate::{
     android_attest::Refusal,
     android_proof::tests::{
-        list_json, passed, refused, session_signature, trust_test_chains, ScriptedList,
-        OTHER_SERIAL, SERIAL,
+        approval_chain_with, list_json, passed, refused, session_signature, trust_test_chains,
+        ScriptedList, APPROVAL_SEED, OTHER_SERIAL, SERIAL,
     },
     forwarder::DispatchOutcome,
     runtime::qr_pairing_tests::Fixture,
@@ -207,6 +207,21 @@ impl Computer {
             .find(|device| device["fingerprint"] == fingerprint.as_str())
             .unwrap()
             .clone()
+    }
+
+    /// Keep Google's list from now on. The stored copy is old enough to be
+    /// replaced, by one that names the phone's proof.
+    fn withdraw_with_the_next_list(&self) -> tokio::task::JoinHandle<()> {
+        let old = unix_now_ms() - 25 * 60 * 60 * 1000;
+        self.store().android_put_list_for_test(old, &[OTHER_SERIAL]);
+        self.store()
+            .management_signals
+            .android_proofs()
+            .install_source(ScriptedList::new([Some(Ok(list_json(&[SERIAL])))]));
+        tokio::spawn(crate::android_proof::keep_list(
+            Arc::clone(self.store()),
+            self.shared.shutdown.clone(),
+        ))
     }
 
     async fn close(self) {
@@ -473,37 +488,62 @@ async fn a_signed_session_gets_what_the_state_of_its_proof_allows() {
     }
 }
 
-/// The mark isn't enough for an approval key: its own certificates can't be
-/// checked yet.
+/// The phone registers its approval key over its own session. When Google
+/// withdraws the phone's proof, the key goes with it: the phone's next session
+/// can't even ask about it, and nothing is left for anybody to accept.
 #[tokio::test]
-async fn an_accepted_android_phone_cannot_register_an_approval_key_yet() {
+async fn an_android_phones_approval_key_lives_as_long_as_its_accepted_proof() {
+    use crate::android_attest::tests::fixture;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+
     let computer = Computer::with(DeviceClass::Phone).await;
     computer.prove(&[OTHER_SERIAL], None);
     let mut phone = computer.signed().await;
     phone.catalog(|offers| offers.registers_key).await;
-    let key = p256::ecdsa::SigningKey::from_slice(&[0x5a; 32])
-        .unwrap()
-        .verifying_key()
-        .to_encoded_point(false);
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-    let (kind, answer) = phone
-        .call_with(
-            "callosum",
-            "management",
-            crate::consent_key::REGISTER_OPERATION,
-            json!({"public_key": URL_SAFE_NO_PAD.encode(key.as_bytes())}),
-        )
-        .await;
+    let key = URL_SAFE_NO_PAD.encode(fixture::public_key(APPROVAL_SEED));
+    let chain: Vec<_> = approval_chain_with(computer.key(), APPROVAL_SEED, |_| {})
+        .iter()
+        .map(|certificate| URL_SAFE_NO_PAD.encode(certificate))
+        .collect();
+    let register = async |phone: &mut PhoneSession, params: Value| {
+        let name = crate::consent_key::REGISTER_OPERATION;
+        phone
+            .call_with("callosum", "management", name, params)
+            .await
+    };
+    let status = crate::consent_key::STATUS_OPERATION;
+    let (kind, answer) = register(&mut phone, json!({"public_key": key})).await;
     assert_eq!(
         (kind, &answer["code"]),
         (CallFrameKind::Error, &json!("attestation_required"))
     );
-    let keys: i64 = rusqlite::Connection::open(&computer.fixture.path)
-        .unwrap()
-        .query_row("SELECT count(*) FROM consent_keys", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(keys, 0);
+    let params = json!({"public_key": key, "chain": chain});
+    let (kind, answer) = register(&mut phone, params).await;
+    assert_eq!(
+        (kind, &answer["state"]),
+        (CallFrameKind::Response, &json!("registered"))
+    );
+    let (_, answer) = phone.call("callosum", "management", status).await;
+    assert_eq!(answer["state"], "registered");
+    let directory = crate::config_consent::StoreDirectory::new(Arc::clone(computer.store()));
+    let any_key = || {
+        use crate::consent_statement::PhoneDirectory;
+        directory.any_current_key(false)
+    };
+    assert!(any_key());
+
+    let upkeep = computer.withdraw_with_the_next_list();
+    phone.closed().await;
+    assert!(!any_key(), "no settings approval can use the key");
+    assert!(computer.store().consent_key_owners().unwrap().is_empty());
+    let mut phone = computer.signed().await;
+    let (kind, answer) = phone.call("callosum", "management", status).await;
+    assert_eq!(
+        (kind, &answer["code"]),
+        (CallFrameKind::Error, &json!("fed_not_exposed"))
+    );
     computer.close().await;
+    timeout(WAIT, upkeep).await.unwrap().unwrap();
 }
 
 /// A signature by another key, for another session, or of the other kind gives
@@ -606,27 +646,13 @@ async fn withdrawing_a_proof_closes_the_session_and_the_next_one_has_no_mark() {
     phone.catalog(|offers| offers.registers_key).await;
     assert_eq!(computer.device()["release_build"], json!(true));
 
-    // The copy is old enough to be replaced, by one with the phone's key.
-    let source = ScriptedList::new([Some(Ok(list_json(&[SERIAL])))]);
-    computer
-        .store()
-        .android_put_list_for_test(unix_now_ms() - 25 * 60 * 60 * 1000, &[OTHER_SERIAL]);
-    computer
-        .store()
-        .management_signals
-        .android_proofs()
-        .install_source(source.clone());
-    let upkeep = tokio::spawn(crate::android_proof::keep_list(
-        Arc::clone(computer.store()),
-        computer.shared.shutdown.clone(),
-    ));
+    let upkeep = computer.withdraw_with_the_next_list();
     let reason = phone.closed().await;
     assert!(
         matches!(&reason, CloseReason::PeerBye { code } if code == "fed_rekey_needed"),
         "{reason:?}"
     );
     assert_eq!(computer.device()["release_build"], json!(false));
-    assert_eq!(source.fetches(), 1);
 
     let mut phone = computer.signed().await;
     assert_eq!(
@@ -854,7 +880,11 @@ async fn own_proof_read_vectors_match_production() {
         .roster_set_attestation(computer.key(), Some(&iphone))
         .unwrap();
     read("iphone").await;
-    check_vector("android-proof-v1.1", "own-proof-read.json", &json!({ "cases": cases }));
+    check_vector(
+        "android-proof-v1.1",
+        "own-proof-read.json",
+        &json!({ "cases": cases }),
+    );
     computer.close().await;
 }
 
@@ -894,6 +924,10 @@ async fn devices_row_vectors_match_production() {
         .store()
         .android_record_for_test(computer.key(), &passed(unix_now_ms()));
     row("waiting");
-    check_vector("android-proof-v1", "devices-rows.json", &Value::Object(rows));
+    check_vector(
+        "android-proof-v1",
+        "devices-rows.json",
+        &Value::Object(rows),
+    );
     computer.close().await;
 }

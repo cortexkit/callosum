@@ -332,7 +332,12 @@ impl FedStore {
             let mut refusals = Vec::new();
             for (record, json, supersession) in &prepared {
                 let ((outcome, added_outbox), inserted) =
-                    self.insert_tombstone_tx(tx, record, json, *supersession, created_ms)?;
+                    super::consent_key::deleting_android_proof(
+                        tx,
+                        &record.x25519_pubkey_hex,
+                        created_ms,
+                        || self.insert_tombstone_tx(tx, record, json, *supersession, created_ms),
+                    )?;
                 outbox |= added_outbox;
                 appended |= inserted;
                 if let TombstoneAppend::Refused(refusal) = outcome {

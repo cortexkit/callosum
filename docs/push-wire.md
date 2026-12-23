@@ -3463,7 +3463,7 @@ caller. A local call answers `fed_bad_request`, as an unknown method does.
 
 | Operation | Local callers | Federation |
 | --- | --- | --- |
-| `callosum.consent_key_register` | None | Peers only: a roster phone whose current session has the release-build mark (fed-wire.md §3.6.1), without an exposure entry (§8.3). A phone with an Android proof gets `attestation_required`, because its key's own certificates can't be checked yet |
+| `callosum.consent_key_register` | None | Peers only: a roster phone whose current session has the release-build mark (fed-wire.md §3.6.1), without an exposure entry (§8.3). A phone with an Android proof also sends the key's certificates in `chain`; no other phone may |
 | `callosum.consent_key_status` | None | Peers only: a current app pairing, or a phone that may call `callosum.consent_key_register` |
 | `callosum.consent_key_remove` | None | Peers only: the same caller rule as `callosum.consent_key_status`, over the device's own session; never forwarded or re-exported |
 | `callosum.presence_watch` | None | Peers only: the same caller rule as `callosum.consent_key_status`, over `subscribe` |
@@ -3485,6 +3485,33 @@ P-256 or DER for RSA. The three identity fields are present in both states. Re-p
 drops the key, so status returns `none` with a new `pairing_id` and the phone
 registers again. Production-handler samples live in
 `test-vectors/config-consent-v3/key-operations.json`.
+
+A phone with an Android proof registers with
+`{"public_key": "<base64url>", "chain": ["<base64url>", ...]}` (fed-wire.md §8.3).
+Its registration has three more refusals, and none of them changes the key that
+the phone has:
+
+| `code` | Meaning |
+|---|---|
+| `attestation_required` | `chain` is missing. A Callosum from before `android-approval-key-v1` gives this answer to every Android phone. |
+| `attestation_refused` | The certificates fail a check. `detail.reason` says which. A key that was refused once stays refused, so the phone needs a new one. |
+| `attestation_unavailable` | The computer has no copy of Google's list of withdrawn keys from the last 7 days and couldn't load one. The phone tries again at the next approval or its next start. |
+
+| `detail.reason` | Meaning |
+|---|---|
+| `unlocked` | The bootloader was unlocked, or the system not verified, when the key was made. |
+| `not_hardware` | The key isn't in secure hardware that Google vouches for. |
+| `revoked` | A certificate of the chain is on Google's list. |
+| `other_app` | The key belongs to an app that isn't ours. |
+| `person_check` | The key doesn't ask the person before every single use, or the hardware doesn't vouch for that. |
+| `invalid` | Another check failed, for example the certificates are for another key or another phone. |
+
+An Android phone's key also goes without a call from the phone: when its proof
+of the genuine app stops being `accepted` (`callosum.own_proof_read`), and when
+Google withdraws one of the key's own certificates. Everything then happens as
+after `callosum.consent_key_remove`: open confirmation requests end, status
+returns `none`, and the members leave the phone's row. Production samples are in
+[`android-approval-key-v1`](../test-vectors/android-approval-key-v1).
 
 `callosum.consent_key_remove {}` is a mutation on the device's own paired
 session to this computer. It takes exactly empty object params; there is no
@@ -4493,5 +4520,6 @@ the test-vector set that publishes them.
 | `android-proof-v1` | Added `callosum.own_proof_read` for phones, and the member `proof` for phones with an Android proof in the rows of `callosum.devices_read` and `callosum.devices_watch` and in the reply of `callosum.pairing_qr_confirm`. Rows and replies for every other device keep their bytes. |
 | `hub-set-v2`, `computer-pairing-ops-v9`, `device-approval-ops-v1.6`, `local-approval-key-v1.3`, `desktop-approver-v1.1` | A missing confirmation says why in `detail.reason` (Why a confirmation is missing), with a sentence for the person as its message; the codes are unchanged. **`callosum.remote_pairing_batch_open` has two new refusals:** `fed_operator_confirmation_refused` and `fed_operator_confirmation_backoff`. Before, it answered every failed confirmation with a batch that ended as declined; now only the person's own decline does. |
 | `android-proof-v1.1` | Added `session_proven` to the reply of `callosum.own_proof_read`: whether the session that asks is proven. The other samples of `android-proof-v1` are unchanged. |
+| `android-approval-key-v1` | Added `chain` to `callosum.consent_key_register` for phones with an Android proof, with the refusals `attestation_refused` and `attestation_unavailable`. Such a phone loses its approval key with its accepted proof. Nothing changes for iPhones and desktop apps. |
 | Full account | Named what `cloud_code` `activation_pending` means when a join is approved. No message changes. |
 | `computer-pairing-ops-v10` | Added the optional `app` of `callosum.pairing_computer_confirm`, and the optional `window_id` of `callosum.remote_pairing_batch_open` and `callosum.approval_key_confirm`, so that Alfonso needs one question instead of three for a new computer. Without these members nothing changes. |

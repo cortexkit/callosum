@@ -1,8 +1,9 @@
 //! How Callosum uses the check of an Android phone's proof (`android_attest`):
 //! what it means for a phone, Google's list of withdrawn keys, and closing the
-//! sessions of a phone whose state changes.
+//! sessions of a phone whose state changes. The certificates of an Android
+//! phone's approval key are checked here, too.
 //!
-//! The list is fetched when an Android proof arrives and once a day while a
+//! The list is fetched when either of them arrives and once a day while a
 //! paired phone's state depends on it. A computer without such a phone never
 //! contacts Google. The request says nothing about the person, the phone or
 //! the computer.
@@ -26,8 +27,9 @@ use crate::{
     },
     blocking::run_blocking,
     lock_poison::lock,
+    presence::PresenceRegistry,
     runtime::ReleaseProof,
-    store::{FedStore, ProofChange},
+    store::{FedStore, KeyCertificates, KeyLoss, LostApprovalKey, ProofChange},
 };
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
@@ -230,7 +232,7 @@ impl KeyList {
         Ok(Self { fetched_ms, list })
     }
 
-    fn names_any(&self, serials: &[String]) -> bool {
+    pub(crate) fn names_any(&self, serials: &[String]) -> bool {
         serials.iter().any(|serial| self.list.contains(serial))
     }
 
@@ -240,7 +242,7 @@ impl KeyList {
         now.checked_sub(self.fetched_ms)
     }
 
-    fn usable(&self, now: u64) -> bool {
+    pub(crate) fn usable(&self, now: u64) -> bool {
         self.age(now).is_some_and(|age| age <= LIST_USABLE_MS)
     }
 
@@ -322,6 +324,8 @@ pub(crate) struct AndroidProofs {
     fetching: tokio::sync::Mutex<()>,
     retry: Mutex<Option<Retry>>,
     sessions: Mutex<Vec<LiveSession>>,
+    /// Holds what waits for answers signed with approval keys.
+    presence: Mutex<Weak<PresenceRegistry>>,
     #[cfg(test)]
     trusted: OnceLock<TestApp>,
 }
@@ -390,6 +394,55 @@ impl AndroidProofs {
         }
     }
 
+    pub(crate) fn connect_presence(&self, presence: Weak<PresenceRegistry>) {
+        *lock(&self.presence) = presence;
+    }
+
+    fn presence(&self) -> Option<Arc<PresenceRegistry>> {
+        lock(&self.presence).upgrade()
+    }
+
+    /// Run a write that may take approval keys from phones, in order with their
+    /// answers: none is accepted with a key that the write already removed.
+    /// Blocking; it must not run on a thread that drives async tasks.
+    fn in_order_with_answers<T>(&self, write: impl FnOnce() -> T) -> T {
+        let presence = self.presence();
+        let _guard = presence.as_ref().map(|presence| presence.block_answers());
+        write()
+    }
+
+    /// The commit took this key from its phone: nothing that was sent to the
+    /// phone can be answered any more.
+    pub(crate) fn key_lost(&self, key: &LostApprovalKey) {
+        tracing::info!(target: "consent", peer_id = %key.peer.fingerprint(),
+            reason = key.reason.as_str(),
+            "removed the approval key of a phone, because it isn't proven any more");
+        if let Some(presence) = self.presence() {
+            presence.key_lost(key.peer, key.pairing_id.clone());
+        }
+    }
+
+    /// Run a write that may replace or delete the phone's proof, and its
+    /// approval key with it.
+    pub(crate) fn noticing_a_lost_key<T>(
+        &self,
+        store: &FedStore,
+        peer: PublicKey,
+        write: impl FnOnce() -> T,
+    ) -> T {
+        let pairing = || store.android_key_pairing(peer).ok().flatten();
+        let before = pairing();
+        let result = write();
+        if let Some(pairing_id) = before.filter(|before| pairing().as_ref() != Some(before)) {
+            self.key_lost(&LostApprovalKey {
+                peer,
+                pairing_id,
+                reason: KeyLoss::Proof,
+            });
+        }
+        result
+    }
+
     /// Run a write that may replace the phone's proof, and close its sessions
     /// if it did. Blocking.
     pub(crate) fn closing_sessions<T>(
@@ -400,7 +453,7 @@ impl AndroidProofs {
     ) -> T {
         // A failed read counts as a difference: closing a session costs little.
         let before = store.android_proof(peer);
-        let result = write();
+        let result = self.in_order_with_answers(|| self.noticing_a_lost_key(store, peer, write));
         let unchanged = match (before, store.android_proof(peer)) {
             (Ok(before), Ok(after)) => before == after,
             _ => false,
@@ -418,6 +471,7 @@ impl AndroidProofs {
         challenge: &ProofChallenge,
         chain: &[Vec<u8>],
         received_ms: u64,
+        profile: KeyProfile,
     ) -> Result<android_attest::VerifiedKey, AndroidAttestError> {
         let nothing_listed = StatusList::default();
         let google;
@@ -452,7 +506,7 @@ impl AndroidProofs {
             roots,
             now: received_ms / 1000,
             status: &nothing_listed,
-            profile: KeyProfile::ReleaseProof,
+            profile,
         })
     }
 
@@ -489,7 +543,7 @@ pub(crate) async fn check(
     let received_ms = now_ms();
     let verifier = Arc::clone(store);
     let verified = run_blocking("Android proof", move || {
-        proofs(&verifier).verify(&challenge, &chain, received_ms)
+        proofs(&verifier).verify(&challenge, &chain, received_ms, KeyProfile::ReleaseProof)
     })
     .await;
     let refused = |refusal| CheckedProof {
@@ -534,7 +588,58 @@ pub(crate) async fn check(
     proof
 }
 
-/// Get a fresh copy for a proof that just arrived, for [`CHECK_WAIT`] at most.
+/// Check the certificates that an Android phone sent with its approval key:
+/// they must be those of `key`, made for this phone, and show that the key asks
+/// the person before every use. Whether Google's list names one of them is
+/// decided when the key is stored; the list is fetched here if it's too old.
+/// The error is the reason for the phone.
+pub(crate) async fn check_approval_key(
+    store: &Arc<FedStore>,
+    phone: PublicKey,
+    key: [u8; 65],
+    chain: Vec<Vec<u8>>,
+) -> Result<KeyCertificates, &'static str> {
+    let verifier = Arc::clone(store);
+    let verified = run_blocking("Android approval key", move || {
+        proofs(&verifier).verify(
+            &ProofChallenge::approval_key(&phone),
+            &chain,
+            now_ms(),
+            KeyProfile::Approval,
+        )
+    })
+    .await;
+    let verified = match verified {
+        Ok(Ok(verified)) => verified,
+        Ok(Err(error)) => {
+            tracing::info!(target: "consent", peer_id = %phone.fingerprint(), %error,
+                "refused the approval key of an Android phone because a check failed");
+            return Err(error.approval_refusal());
+        }
+        Err(_) => {
+            tracing::info!(target: "consent", peer_id = %phone.fingerprint(),
+                "refused the approval key of an Android phone because its check did not finish");
+            return Err(Refusal::Invalid.as_str());
+        }
+    };
+    if verified.public_key != key {
+        tracing::info!(target: "consent", peer_id = %phone.fingerprint(),
+            "refused the approval key of an Android phone because its certificates are for another key");
+        return Err(Refusal::Invalid.as_str());
+    }
+    tracing::info!(target: "consent", peer_id = %phone.fingerprint(),
+        security_level = ?verified.security_level, provisioning = ?verified.provisioning,
+        os_version = verified.os_version, os_patch_level = verified.os_patch_level,
+        is_loosely_encoded = verified.written_loosely,
+        "checked the certificates of an approval key");
+    refresh_for_check(store).await;
+    Ok(KeyCertificates {
+        serials: verified.serials,
+        security_level: verified.security_level,
+    })
+}
+
+/// Get a fresh copy for a chain that just arrived, for [`CHECK_WAIT`] at most.
 /// A slower fetch goes on, and its result decides later.
 async fn refresh_for_check(store: &Arc<FedStore>) {
     if proofs(store).source.get().is_none() || list_fresh_for(store).await > Duration::ZERO {
@@ -544,7 +649,7 @@ async fn refresh_for_check(store: &Arc<FedStore>) {
     let fetch = tokio::spawn(async move { refresh(&fetch, false).await });
     if tokio::time::timeout(CHECK_WAIT, fetch).await.is_err() {
         tracing::info!(target: "runtime",
-            "Google's list of withdrawn keys is slow; the pairing goes on without it");
+            "Google's list of withdrawn keys is slow; going on without a newer copy");
     }
 }
 
@@ -578,7 +683,10 @@ async fn refresh(store: &Arc<FedStore>, waits_after_failure: bool) {
         Ok(json) => {
             let store = Arc::clone(store);
             run_blocking("store Google's key list", move || {
-                let changes = store.android_install_list(&json, now_ms())?;
+                let changes = store
+                    .management_signals
+                    .android_proofs()
+                    .in_order_with_answers(|| store.android_install_list(&json, now_ms()))?;
                 close_changed(&store, &changes);
                 Ok::<_, cortexkit_store::StoreError>(())
             })
@@ -626,8 +734,8 @@ pub(crate) async fn keep_list(store: Arc<FedStore>, shutdown: CancellationToken)
         pairings.borrow_and_update();
         let judged = Arc::clone(&store);
         let upkeep = run_blocking("Android proof upkeep", move || {
-            judged
-                .android_upkeep(now_ms())
+            proofs(&judged)
+                .in_order_with_answers(|| judged.android_upkeep(now_ms()))
                 .inspect(|done| close_changed(&judged, &done.changes))
         })
         .await

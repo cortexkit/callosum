@@ -3746,3 +3746,59 @@ async fn presence_alert_follows_a_lost_connection_during_a_review() {
     let (ended, _, _) = calls.next("push.confirmation_ended").await;
     assert_alert_ended(&waiting, &ended);
 }
+
+/// An Android phone loses its approval key without a call of its own when its
+/// proof is replaced or Google withdraws a certificate. What waits for its
+/// answer ends as if the phone had removed the key, and an answer that the
+/// phone signs with the old key comes too late.
+#[tokio::test]
+async fn a_key_that_an_android_phone_loses_ends_what_waits_for_its_answer() {
+    use crate::android_proof::tests::{
+        kept_certificates, list_json, passed, APPROVAL_SERIAL, OTHER_SERIAL,
+    };
+
+    type Lose = fn(&FedStore, PublicKey);
+    let listed: Lose = |store, _| {
+        store
+            .android_install_list(&list_json(&[APPROVAL_SERIAL]), fed_core::time::now_ms())
+            .unwrap();
+    };
+    let replaced: Lose = |store, phone| {
+        store.android_put_list_for_test(1, &[OTHER_SERIAL]);
+        let proofs = store.management_signals.android_proofs();
+        proofs.closing_sessions(store, phone, || {
+            store.android_record_for_test(phone, &passed(fed_core::time::now_ms()))
+        });
+    };
+    for (name, lose) in [("listed", listed), ("replaced", replaced)] {
+        let f = Fixture::new();
+        let store = Arc::clone(&f.registry.store);
+        let now = fed_core::time::now_ms();
+        store.android_put_list_for_test(now, &[OTHER_SERIAL]);
+        store.android_record_for_test(f.phone, &passed(now));
+        let point = f.key.verifying_key().to_encoded_point(false);
+        store
+            .phone_key_register(
+                f.phone,
+                1,
+                point.as_bytes().try_into().unwrap(),
+                Some(&kept_certificates(APPROVAL_SERIAL)),
+                || now,
+            )
+            .unwrap();
+        let mut watch = f.watch().await;
+        let task = f.start(f.req(1), CancellationToken::new());
+        let shown = notice(&mut *watch).await;
+
+        let phone = f.phone;
+        tokio::task::spawn_blocking(move || lose(&store, phone))
+            .await
+            .unwrap();
+        assert_eq!(reply(task).await, unavailable("no_key"), "{name}");
+        assert_eq!(notice(&mut *watch).await["ended"], "withdrawn", "{name}");
+        let late = f.answer(signed(&shown, Answer::Approve, &f.key)).await;
+        assert_eq!(late["code"], UNKNOWN, "{name}: {late}");
+        let next = f.start(f.req(2), CancellationToken::new());
+        assert_eq!(reply(next).await, unavailable("no_key"), "{name}");
+    }
+}

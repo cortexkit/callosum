@@ -1421,18 +1421,32 @@ async fn phone_proof_cases() -> [Value; 2] {
             ProofState::Accepted
         );
     }
-    for (peer, secret) in [(iphone, 42), (android, 43)] {
-        fixture
+    let certificates = crate::android_proof::tests::kept_certificates("a1");
+    for (peer, secret, certificates) in [(iphone, 42, None), (android, 43, Some(&certificates))] {
+        let registered = fixture
             .store
-            .consent_key_register(
+            .phone_key_register(
                 peer,
                 fixture.counter(peer),
                 &phone_approval_key(secret),
-                || 100,
+                certificates,
+                // Google's list was fetched at the real time.
+                || if certificates.is_some() { now } else { 100 },
             )
-            .unwrap()
             .unwrap();
+        assert!(matches!(
+            registered,
+            crate::store::PhoneKeyRegistration::Stored(..)
+        ));
     }
+    // The recorded examples have fixed times.
+    rusqlite::Connection::open(fixture.root.join("store.db"))
+        .unwrap()
+        .execute(
+            "UPDATE consent_keys SET registered_ms = 100, fleet_since_ms = 100",
+            [],
+        )
+        .unwrap();
 
     let (mut received, ended, task) = watch_approval_keys(&fixture);
     let initial = key_notice(&mut received, "starting the watch").await;
@@ -1463,6 +1477,54 @@ async fn phone_proof_cases() -> [Value; 2] {
         json!({"name":"phone_proofs_read", "request":request(), "reply":initial}),
         json!({"name":"phone_proofs_watch", "request":watch_request(), "notices":[initial, withdrawn]}),
     ]
+}
+
+/// The vault takes an Android phone's approval key from this row alone. The row
+/// loses it with the phone's proof, and also when Google's list names one of
+/// the key's own certificates.
+#[tokio::test]
+async fn vault_loses_an_android_phones_approval_key_with_its_proof_or_its_certificates() {
+    use crate::android_proof::tests::{
+        kept_certificates, list_json, passed, APPROVAL_SERIAL, OTHER_SERIAL, SERIAL,
+    };
+
+    for (listed, attested_by) in [(SERIAL, "none"), (APPROVAL_SERIAL, "android_key")] {
+        let fixture = Fixture::new();
+        let phone = key(1);
+        fixture.pair(phone, Some(DeviceClass::Phone));
+        let now = fed_core::time::now_ms();
+        fixture
+            .store
+            .android_put_list_for_test(now, &[OTHER_SERIAL]);
+        fixture.store.android_record_for_test(phone, &passed(now));
+        fixture
+            .store
+            .phone_key_register(
+                phone,
+                fixture.counter(phone),
+                &phone_approval_key(43),
+                Some(&kept_certificates(APPROVAL_SERIAL)),
+                || now,
+            )
+            .unwrap();
+        let (mut received, ended, task) = watch_approval_keys(&fixture);
+        let before = key_notice(&mut received, "starting the watch").await;
+        let row = device_row(&before, phone);
+        assert_approval_public_key(row, &phone_approval_key(43), "p256_sec1");
+        assert_eq!(row["attested_by"], "android_key");
+
+        fixture
+            .store
+            .android_install_list(&list_json(&[listed]), now)
+            .unwrap();
+        let after = key_notice(&mut received, listed).await;
+        let row = device_row(&after, phone);
+        assert_no_approval_key(row);
+        assert_eq!(row["attested_by"], attested_by);
+        assert_eq!(fixture.read().await, after);
+        ended.cancel();
+        assert_eq!(task.await.unwrap(), HandlerOutcome::Streamed);
+    }
 }
 
 #[tokio::test]

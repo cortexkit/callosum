@@ -49,17 +49,37 @@ pub(crate) struct ListUpkeep {
     pub(crate) needed: bool,
     /// How long the stored copy is fresh; zero without one.
     pub(crate) fresh_for: std::time::Duration,
+    /// Phones whose approval key has a certificate of its own on the list.
+    pub(crate) listed_keys: Vec<PublicKey>,
+}
+
+impl ListUpkeep {
+    fn writes_nothing(&self) -> bool {
+        self.changes.is_empty() && self.listed_keys.is_empty()
+    }
 }
 
 fn invalid<E>(_: E) -> rusqlite::Error {
     rusqlite::Error::InvalidQuery
 }
 
-/// Make `proof` the phone's only one. Runs inside the transaction that grants
+/// Make `proof` the phone's only one, and take the approval key from a phone
+/// that has no accepted proof with it. Runs inside the transaction that grants
 /// trust or closes the attest-only window. Returns the Android proof's state,
 /// judged against the list that is stored now: a newer copy may have come
 /// between the check and the person's confirmation. `None` means no such row.
 pub(super) fn record_proof_conn(
+    tx: &rusqlite::Transaction<'_>,
+    peer: PublicKey,
+    proof: PhoneProof<'_>,
+    now: u64,
+) -> rusqlite::Result<Option<Option<ProofState>>> {
+    let recorded = replace_proof_conn(tx, peer, proof, now)?;
+    super::consent_key::drop_unproven_key(tx, peer, sql_integer(now)?)?;
+    Ok(recorded)
+}
+
+fn replace_proof_conn(
     conn: &rusqlite::Connection,
     peer: PublicKey,
     proof: PhoneProof<'_>,
@@ -170,8 +190,9 @@ pub(super) fn key_list_conn(conn: &rusqlite::Connection) -> rusqlite::Result<Opt
     Ok(stored.and_then(|(fetched_ms, json)| KeyList::parse(fetched_ms, &json).ok()))
 }
 
-/// Judge every undecided or accepted row again. A row that the list doesn't
-/// concern any more is never touched, so nothing comes back by itself.
+/// Judge every undecided or accepted row and every approval key with
+/// certificates again. A row that the list doesn't concern any more is never
+/// touched, so nothing comes back by itself.
 fn judge_all_conn(
     conn: &rusqlite::Connection,
     list: Option<&KeyList>,
@@ -206,22 +227,33 @@ fn judge_all_conn(
             });
         }
     }
+    if let Some(list) = list {
+        upkeep.listed_keys = super::consent_key::listed_android_keys_conn(conn, list)?;
+    }
     Ok(upkeep)
 }
 
+/// Returns the approval keys that went with the changes.
 fn write_changes_conn(
-    conn: &rusqlite::Connection,
-    changes: &[ProofChange],
-) -> rusqlite::Result<()> {
-    for change in changes {
+    tx: &rusqlite::Transaction<'_>,
+    upkeep: &ListUpkeep,
+    now: u64,
+) -> rusqlite::Result<Vec<LostApprovalKey>> {
+    let now = sql_integer(now)?;
+    let mut lost = Vec::new();
+    for change in &upkeep.changes {
         let peer_hex = change.peer.to_hex();
-        conn.execute(
+        tx.execute(
             "UPDATE android_proofs SET state = ?2, reason = ?3 WHERE peer_pubkey_hex = ?1",
             rusqlite::params![peer_hex, change.state.name(), change.state.reason()],
         )?;
-        publish_state_conn(conn, &peer_hex, change.state)?;
+        publish_state_conn(tx, &peer_hex, change.state)?;
+        lost.extend(super::consent_key::drop_unproven_key(tx, change.peer, now)?);
     }
-    Ok(())
+    for peer in &upkeep.listed_keys {
+        lost.extend(super::consent_key::drop_listed_key(tx, *peer, now)?);
+    }
+    Ok(lost)
 }
 
 impl FedStore {
@@ -266,7 +298,7 @@ impl FedStore {
     ) -> Result<Vec<ProofChange>, StoreError> {
         let list = KeyList::parse(now, json)
             .map_err(|error| StoreError::Backend(format!("Google's key list: {error}")))?;
-        let changes = with_write_transaction(self, |tx| {
+        let (changes, lost) = with_write_transaction(self, |tx| {
             tx.execute(
                 "INSERT INTO android_key_list (singleton, fetched_ms, list) VALUES (1, ?1, ?2)
                  ON CONFLICT(singleton) DO UPDATE SET
@@ -274,10 +306,10 @@ impl FedStore {
                 rusqlite::params![sql_integer(now)?, json],
             )?;
             let upkeep = judge_all_conn(tx, Some(&list), now)?;
-            write_changes_conn(tx, &upkeep.changes)?;
-            Ok(upkeep.changes)
+            let lost = write_changes_conn(tx, &upkeep, now)?;
+            Ok((upkeep.changes, lost))
         })?;
-        self.android_states_changed(&changes);
+        self.android_states_changed(&changes, &lost);
         Ok(changes)
     }
 
@@ -297,21 +329,24 @@ impl FedStore {
             judge_all_conn(conn, key_list_conn(conn)?.as_ref(), now)
         };
         let upkeep = self.store.with_conn(|conn| read(conn))?;
-        if upkeep.changes.is_empty() {
+        if upkeep.writes_nothing() {
             return Ok(upkeep);
         }
         // Read again under the write lock: a pairing may have come between.
-        let upkeep = with_write_transaction(self, |tx| {
+        let (upkeep, lost) = with_write_transaction(self, |tx| {
             let upkeep = read(tx)?;
-            write_changes_conn(tx, &upkeep.changes)?;
-            Ok(upkeep)
+            let lost = write_changes_conn(tx, &upkeep, now)?;
+            Ok((upkeep, lost))
         })?;
-        self.android_states_changed(&upkeep.changes);
+        self.android_states_changed(&upkeep.changes, &lost);
         Ok(upkeep)
     }
 
-    fn android_states_changed(&self, changes: &[ProofChange]) {
-        if !changes.is_empty() {
+    fn android_states_changed(&self, changes: &[ProofChange], lost: &[LostApprovalKey]) {
+        for key in lost {
+            self.management_signals.android_proofs().key_lost(key);
+        }
+        if !changes.is_empty() || !lost.is_empty() {
             self.management_signals.pairing_changed();
         }
     }

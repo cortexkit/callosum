@@ -53,6 +53,35 @@ pub(crate) fn unlocked(case: &mut Case) {
     fixture::put(&mut case.key().hardware, 704, fixture::root_of_trust(0, 2));
 }
 
+/// The seed of an approval key, which is another key than the release proof's.
+pub(crate) const APPROVAL_SEED: u8 = 0x5a;
+/// The first serial number of [`approval_chain`]. No other chain here has it.
+pub(crate) const APPROVAL_SERIAL: &str = "a11";
+
+/// The certificates that `phone` sends with the approval key of `seed`, after
+/// `change`. They aren't valid at the time of the test: the phone shows this
+/// chain to computers that it meets months later.
+pub(crate) fn approval_chain_with(
+    phone: PublicKey,
+    seed: u8,
+    change: impl FnOnce(&mut Case),
+) -> Vec<Vec<u8>> {
+    let mut case = Case::approval();
+    case.key().challenge = ProofChallenge::approval_key(&phone).as_bytes().to_vec();
+    case.chain[0].key = seed;
+    case.chain[0].serial = vec![0x0a, 0x11];
+    change(&mut case);
+    case.encode()
+}
+
+/// The key's own serial number and one that the release proof has, too.
+pub(crate) fn kept_certificates(own: &str) -> KeyCertificates {
+    KeyCertificates {
+        serials: vec![own.to_owned(), "388".to_owned()],
+        security_level: android_attest::SecurityLevel::TrustedEnvironment,
+    }
+}
+
 /// The signature that the key of [`chain`] makes for a session.
 pub(crate) fn session_signature(handshake_hash: &[u8; 32]) -> SessionProof {
     SessionProof::AndroidKey {

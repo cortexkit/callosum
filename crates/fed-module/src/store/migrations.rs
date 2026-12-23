@@ -2149,4 +2149,18 @@ pub(super) const MIGRATIONS: &[Migration] = &[
             END;
         ",
     },
+    // What Callosum keeps of the certificates of an Android phone's approval
+    // key, for Google's later lists. NULL for every other key. In the key's own
+    // row, so that they come and go with it, whichever writer ran.
+    Migration {
+        version: ANDROID_APPROVAL_KEY_SCHEMA,
+        statements: "
+            ALTER TABLE consent_keys ADD COLUMN android_serials TEXT
+                CHECK (android_serials IS NULL OR json_valid(android_serials));
+            ALTER TABLE consent_keys ADD COLUMN android_security_level TEXT
+                CHECK ((android_security_level IS NULL) = (android_serials IS NULL)
+                    AND (android_security_level IS NULL OR android_security_level IN
+                        ('trusted_environment', 'strong_box')));
+        ",
+    },
 ];
