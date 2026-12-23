@@ -351,14 +351,14 @@ pub use local_network::{bind_startup_listener, DirectListener, LocalNetwork, Sta
 
 use candidates::{CandidatePublicationState, InterfaceCache, InterfaceRecord};
 
-#[cfg(all(test, windows))]
-use candidates::add_deprecated_ipv6;
 #[cfg(all(test, any(target_os = "linux", windows)))]
 use candidates::ipv6_address_flags_by_interface;
 #[cfg(all(test, target_os = "linux"))]
 use candidates::record_linux_ipv6_row;
 #[cfg(test)]
 use candidates::INTERFACE_ENUMERATION_FORBIDDEN;
+#[cfg(all(test, windows))]
+use candidates::{add_deprecated_ipv6, classify_windows_ipv6_flags};
 #[cfg(test)]
 use candidates::{
     advertiser_refresh, cache_inventory_lan_addrs, candidate_advertisement_from_listen_addr,
