@@ -1,11 +1,11 @@
 # Connected Devices
 
-Connected Devices (module id `callosum`) links your computers, phones and the
-CortexKit desktop app. It pairs each device with the others you own and
-connects them over end-to-end encrypted links. Your agents, approvals,
-Credential Vault and notifications then work across all of them. You run it
-on every computer under the CortexKit daemon, and you manage it with
-`ck callosum` commands, the desktop app and the phone app.
+Connected Devices links your computers, your phones and the Alfonso app. It
+pairs each device with the others you own and connects them over end-to-end
+encrypted links. Your agents, approvals, Credential Vault and notifications then
+work across all of them. You run it on every computer under the CortexKit
+daemon, and you manage it with `ck callosum` commands (`callosum` is its module
+id), the desktop app and the phone app.
 
 ## What it does
 

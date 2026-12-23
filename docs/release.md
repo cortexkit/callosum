@@ -9,7 +9,11 @@
    require that commit to be on `origin/master` with these test results before
    they build release assets. A rehearsal uploads workflow artifacts but does
    not create a GitHub release.
-3. Tag that commit `v<version>`, matching the `fed-module` crate version (for
+3. For every version after 0.1.0, write what changed for the people who use
+   Callosum in `.cortexkit/release-notes/v<version>.md`, as a few Markdown lines.
+   It has to be part of the release commit. The release's title and first
+   sentence come from `docs/module/callosum.md`, whose public address must answer.
+4. Tag that commit `v<version>`, matching the `fed-module` crate version (for
    example, `v0.1.0`), and push the tag. If a draft is left after verification
    fails, investigate the failure before rerunning; do not publish it by hand.
 
