@@ -1563,6 +1563,47 @@ async fn poll_preserves_pending_on_json_server_error() {
     assert_pending_preserved_on_transient_refusal(false).await;
 }
 
+/// The service adds a text to an unexpected fault (rdv-wire §3.6), and what stands in front of it
+/// answers with a page. Neither says anything about the request, so the device goes on waiting.
+#[tokio::test]
+async fn poll_keeps_waiting_whatever_a_passing_fault_says() {
+    timeout(Duration::from_secs(30), async {
+        let page = format!("<html>{}</html>", "bad gateway ".repeat(10_000));
+        for (status, body, errors) in [
+            (
+                "500 Internal Server Error",
+                r#"{"error":"internal","message":"internal"}"#,
+                1,
+            ),
+            ("502 Bad Gateway", "<html>bad gateway</html>", 1),
+            ("502 Bad Gateway", page.as_str(), 1),
+            ("504 Gateway Timeout", "", 1),
+            // The service is there and names the pause itself.
+            ("429 Too Many Requests", "error code: 1015", 0),
+            ("503 Service Unavailable", r#"{"error":7}"#, 0),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (client, store, _) = pending_poll_fixture(&listener);
+            let saved = store.read_pending().unwrap();
+            let reply = body.as_bytes().to_vec();
+            let peer = tokio::spawn(async move {
+                let get = format!("GET /v1/device/enrollments/{ENROLLMENT} HTTP/1.1");
+                exchange_bytes(&listener, &get, "staged", status, &reply).await;
+            });
+            let result = client.poll(None, 0).await;
+            peer.await.unwrap();
+            assert!(
+                matches!(&result, Ok(Some(EnrollmentOutcome::Pending { poll_errors, .. })) if *poll_errors == errors),
+                "{status}: {:?}",
+                result.err()
+            );
+            assert_eq!(store.read_pending().unwrap(), saved, "{status}");
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn poll_preserves_pending_after_two_stale_collect_challenges() {
     assert_pending_preserved_on_transient_refusal(true).await;
@@ -2129,47 +2170,4 @@ fn credential_pin_digest_uses_documented_length_prefixes() {
         cortexkit_fed_client::credential_pin_digest("account", &pin),
         "543c0852602d3d53ba36eaa0805ab1f49ca9e604aab658377783c695941a5b3d"
     );
-}
-
-/// The service answers an unexpected fault with a text beside the code (rdv-wire §3.6), and what
-/// stands in front of it answers with a page. Neither ends the wait for an approval.
-#[tokio::test]
-async fn poll_keeps_waiting_after_a_fault_as_the_service_reports_it() {
-    for (status, body) in [
-        (
-            "500 Internal Server Error",
-            r#"{"error":"internal","message":"internal"}"#,
-        ),
-        ("502 Bad Gateway", "<html>bad gateway</html>"),
-    ] {
-        timeout(Duration::from_secs(30), async {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}", listener.local_addr().unwrap());
-            let device = Arc::new(DeviceKeypair::generate().unwrap());
-            let saved = serde_json::to_vec(&PendingEnrollment {
-                enrollment: view(&device, false),
-                enrollment_token: "staged".into(),
-                enrollment_token_issued_at_ms: None,
-                control_url: url,
-                push_seal_pubkey_hex: None,
-            })
-            .unwrap();
-            let peer = tokio::spawn(async move {
-                let get = format!("GET /v1/device/enrollments/{ENROLLMENT} HTTP/1.1");
-                exchange_bytes(&listener, &get, "staged", status, body.as_bytes()).await;
-            });
-            let store = Arc::new(Memory::default());
-            store.0.lock().unwrap().pending = Some(saved);
-            let client = client(Arc::clone(&store), device, false).with_insecure_http(true);
-            let result = client.poll(None, 0).await;
-            peer.await.unwrap();
-            assert!(
-                matches!(&result, Ok(Some(EnrollmentOutcome::Pending { .. }))),
-                "{status}: {:?}",
-                result.err()
-            );
-        })
-        .await
-        .unwrap();
-    }
 }

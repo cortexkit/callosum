@@ -83,15 +83,25 @@ impl Http {
             .and_then(|h| h.to_str().ok())
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0);
+        // What stands in front of the service answers with a page of its own when the service is
+        // away. That passes, so it counts like no answer.
+        let unreadable = |error: String| {
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+                Failure::Transport
+            } else {
+                invalid(error)
+            }
+        };
         let mut raw = Vec::new();
         response
             .take(1024 * 1024 + 1)
             .read_to_end(&mut raw)
             .map_err(|_| Failure::Transport)?;
         if raw.len() > 1024 * 1024 {
-            return Err(invalid("response exceeds 1 MiB"));
+            return Err(unreadable("response exceeds 1 MiB".into()));
         }
-        let value = fed_core::strict_json::parse(&raw).map_err(invalid)?;
+        let value =
+            fed_core::strict_json::parse(&raw).map_err(|error| unreadable(error.to_string()))?;
         if !status.is_success() {
             // The service adds a text for people to some refusals. It is not
             // used, and it must not hide which refusal this is.
@@ -100,7 +110,8 @@ impl Http {
                 error: String,
                 retry_after_s: Option<u64>,
             }
-            let refusal: Refusal = serde_json::from_value(value).map_err(invalid)?;
+            let refusal: Refusal =
+                serde_json::from_value(value).map_err(|error| unreadable(error.to_string()))?;
             return Err(Failure::Refusal {
                 code: refusal.error,
                 status: status.as_u16(),

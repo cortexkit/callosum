@@ -171,12 +171,13 @@ impl Http {
         } else {
             RefusedKeyCleanup::Never
         };
-        let bytes = read_body(response, limit)
-            .await
-            .map_err(|error| StartFailure {
+        let bytes = match read_body(response, limit).await {
+            Err(EnrollmentError::Invalid(_)) if passes(status) => Vec::new(),
+            other => other.map_err(|error| StartFailure {
                 cleanup: early_cleanup,
                 ..error.into()
-            })?;
+            })?,
+        };
         if !status.is_success() {
             let body = fed_core::strict_json::parse(&bytes).ok();
             let fields = body.as_ref().and_then(Value::as_object);
@@ -245,21 +246,32 @@ impl Http {
         } else {
             MAX_REPLY_BODY
         };
-        let raw = read_body(response, limit).await?;
-        let value =
-            fed_core::strict_json::parse(&raw).map_err(|error| invalid(unreadable(error)))?;
+        let raw = match read_body(response, limit).await {
+            Err(EnrollmentError::Invalid(_)) if passes(status) => Vec::new(),
+            other => other?,
+        };
+        let value = fed_core::strict_json::parse(&raw).map_err(|error| invalid(unreadable(error)));
         if !status.is_success() {
-            if let Some(error) = classify_deletion_refusal(status.as_u16(), &value, false) {
-                return Err(error);
-            }
+            // The text beside the code and members that this version doesn't know change
+            // nothing about which refusal it is.
             #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
             struct Refusal {
                 error: String,
                 retry_after_s: Option<u64>,
             }
-            let refusal: Refusal =
-                serde_json::from_value(value).map_err(|error| invalid(unreadable(error)))?;
+            let refusal = value.and_then(|value| {
+                if let Some(error) = classify_deletion_refusal(status.as_u16(), &value, false) {
+                    return Err(error);
+                }
+                serde_json::from_value(value).map_err(|error| invalid(unreadable(error)))
+            });
+            let refusal = match refusal {
+                Err(EnrollmentError::Invalid(_)) if passes(status) => Refusal {
+                    error: String::new(),
+                    retry_after_s: None,
+                },
+                other => other?,
+            };
             return Err(EnrollmentError::Refusal {
                 code: if is_error_code(&refusal.error) {
                     refusal.error
@@ -270,6 +282,7 @@ impl Http {
                 retry: retry.max(refusal.retry_after_s.unwrap_or(0)),
             });
         }
+        let value = value?;
         Ok(Reply {
             value: serde_json::from_value(value).map_err(|error| invalid(unreadable(error)))?,
             retry,
@@ -296,6 +309,12 @@ pub(crate) fn classify_deletion_refusal(
         reason,
         message: message.into(),
     })
+}
+
+/// Whether trying again later can help. The status alone decides this: what stands in front of
+/// the service answers with a page of its own when the service is away.
+fn passes(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
 }
 
 async fn read_body(mut response: Response, limit: usize) -> Result<Vec<u8>, EnrollmentError> {
@@ -499,8 +518,8 @@ mod tests {
             ),
             (
                 "409 Conflict",
-                r#"{"error":"x","test-bearer":1}"#,
-                cannot_read.clone(),
+                r#"{"error":"x","message":"no test-bearer","test-bearer":1}"#,
+                refused("x"),
             ),
             (
                 "200 OK",

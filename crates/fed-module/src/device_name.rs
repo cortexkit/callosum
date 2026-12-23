@@ -141,10 +141,10 @@ async fn name_reply(
     let refusal = body
         .await
         .and_then(|body| serde_json::from_slice::<CloudRefusal>(&body).ok());
-    let (message, cloud_error) = refusal.map_or_else(
-        || (format!("{fallback} (HTTP {status})"), None),
-        |refusal| (refusal.message, Some(refusal.error)),
-    );
+    let (message, cloud_error) = refusal
+        .map(|refusal| (refusal.message, Some(refusal.error)))
+        .unwrap_or_default();
+    let message = message.unwrap_or_else(|| format!("{fallback} (HTTP {status})"));
     let mut error = if code == REFUSED {
         refused("cloud_refused", message)
     } else {
@@ -159,7 +159,8 @@ async fn name_reply(
 #[derive(Deserialize)]
 struct CloudRefusal {
     error: String,
-    message: String,
+    /// Not every refusal has a text for people.
+    message: Option<String>,
 }
 
 async fn read_refusal_body(mut response: Response) -> Option<Vec<u8>> {
@@ -321,6 +322,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_without_a_text_keeps_its_code() {
+        let body = br#"{"error":"rate_limited","retry_after_s":60}"#.to_vec();
+        let error = name_reply(
+            StatusCode::TOO_MANY_REQUESTS,
+            std::future::ready(Some(body)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, UNAVAILABLE);
+        assert_eq!(error.detail, Some(json!({"cloud_error": "rate_limited"})));
+        assert!(error.message.contains("429"), "{}", error.message);
     }
 
     #[test]

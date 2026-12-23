@@ -1190,6 +1190,28 @@ fn a_text_beside_a_refusal_keeps_its_code() {
     assert_eq!(server.finish(), 1);
 }
 
+/// What stands in front of the service answers with a page of its own when the service is away.
+/// That is no refusal, and trying again helps.
+#[test]
+fn a_page_instead_of_a_server_fault_counts_like_no_answer() {
+    for (status, transport) in [(502, true), (429, true), (404, false)] {
+        let mut step = Step::get("/v1/device/approvals", json!("not an error object"));
+        step.status = status;
+        let server = Server::new(vec![step]);
+        let reply = Http::new(&server.url).unwrap().request::<Value>(
+            "v1/device/approvals",
+            Some("enrollment-secret"),
+            None,
+        );
+        assert_eq!(
+            matches!(reply, Err(Failure::Transport)),
+            transport,
+            "HTTP {status}"
+        );
+        assert_eq!(server.finish(), 1);
+    }
+}
+
 #[test]
 fn mistyped_code_refuses_without_any_http_request() {
     let actor = DeviceKeypair::generate().unwrap();
