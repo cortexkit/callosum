@@ -298,3 +298,70 @@ fn keybook_keeps_an_earlier_pairings_key_for_removals_only() {
     assert!(book.results().computer(OTHER).is_empty());
     assert_eq!(book.records().computer(OTHER), vec![old, new]);
 }
+
+/// A phone's removal of a permission also stays on the hub for good. It must
+/// still verify in whatever way the phone leaves: unpaired on this computer,
+/// removed from the account, or both.
+#[test]
+fn fleet_carrier_departed_phones_removal_is_delivered_however_the_phone_left() {
+    use crate::store::{
+        rdv_cli_begin_pairing_ceremony_for_machine, rdv_cli_confirm_pairing_ceremony_for_device,
+        RdvPairingConfirmationOutcome,
+    };
+    use fed_core::rdv::{DecimalString, LocalTombstoneRecord};
+
+    let mut lost = Vec::new();
+    for (left, from_account, unpaired) in [
+        ("still paired", false, false),
+        ("unpaired here", false, true),
+        ("removed from the account", true, false),
+        ("removed from the account, then unpaired here", true, true),
+    ] {
+        let fixture = Fixture::new();
+        let store = &fixture.carrier.store;
+        let path = fixture._dir.join("store.db");
+        let phone = PublicKey::try_from_bytes([PAIRED_PEER; 32]).unwrap();
+        rdv_cli_begin_pairing_ceremony_for_machine(&path, phone, i64::MAX as u64, None).unwrap();
+        assert_eq!(
+            rdv_cli_confirm_pairing_ceremony_for_device(&path, phone, None, "phone").unwrap(),
+            RdvPairingConfirmationOutcome::Granted
+        );
+        let (entry, _, _) = record_vector("revoke_device");
+        let container: Value = serde_json::from_slice(entry.bytes.as_ref().unwrap()).unwrap();
+        let signer = container["signer"]["fingerprint"].as_str().unwrap();
+        let key = vector_book(&vectors(), &json!({})).devices[signer]
+            .public_key
+            .clone()
+            .try_into()
+            .unwrap();
+        let counter = store.roster_ceremony_counter(phone).unwrap().unwrap();
+        store
+            .consent_key_register(phone, counter as u64, &key, || 500_000)
+            .unwrap()
+            .unwrap();
+        if from_account {
+            store
+                .rdv_append_tombstone(&LocalTombstoneRecord {
+                    x25519_pubkey_hex: phone.to_hex(),
+                    enrollment_id: "enrollment".into(),
+                    generation: DecimalString::from(1),
+                    supersession_generation: None,
+                    issued_at_ms: DecimalString::from(1_000),
+                })
+                .unwrap();
+        }
+        if unpaired {
+            store.roster_delete(phone).unwrap();
+        }
+        let guards = fixture.guards.borrow().clone();
+        let lease = fixture.carrier.active().unwrap();
+        let sweep = fixture
+            .carrier
+            .scan(&lease, &guards, &[entry], &[])
+            .unwrap();
+        if sweep.deliveries.is_empty() {
+            lost.push(left);
+        }
+    }
+    assert!(lost.is_empty(), "the removal never arrives: {lost:?}");
+}

@@ -750,6 +750,46 @@ fn consent_key_fleet_book_allows_unpaired_phones_revokes_but_not_earlier_grants(
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// The clock can be ahead when a phone is paired again, which records the old
+/// registration's removal, and be corrected before the phone registers. The
+/// phone keeps one approval key, so it sends the same one. Records are refused
+/// for a key whose removal is not older than its registration.
+#[test]
+fn consent_key_registered_again_after_a_clock_correction_counts_for_shared_permissions() {
+    let dir = temp_dir("consent-key-clock-correction");
+    drop(FedStore::open(&descriptor(&dir)).unwrap());
+    let path = dir.join("store.db");
+    let phone = DeviceKeypair::generate().unwrap().public();
+    pair_phone(&path, phone);
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    store
+        .consent_key_register(phone, current_counter(&store, phone), &key(1), || 1)
+        .unwrap();
+    drop(store);
+
+    pair_phone(&path, phone);
+    let store = FedStore::open(&descriptor(&dir)).unwrap();
+    let removed = store
+        .approval_key_removed_after(&key_fingerprint(1))
+        .unwrap()
+        .unwrap();
+    let corrected = removed - 2_000;
+    store
+        .consent_key_register(phone, current_counter(&store, phone), &key(1), || corrected)
+        .unwrap();
+
+    let book = store.fleet_device_keys().unwrap();
+    let registered = &book[&key_fingerprint(1)];
+    assert_eq!(registered.removed_after, Some(removed));
+    assert!(
+        registered.registered_at_ms > removed,
+        "registered at {}, removed at {removed}: every new permission is refused",
+        registered.registered_at_ms
+    );
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn consent_key_fleet_book_does_not_retain_a_never_counted_vouch() {
     let dir = temp_dir("fleet-never-counted");
