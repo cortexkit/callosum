@@ -40,8 +40,6 @@ use tokio::{
 mod approvals;
 #[path = "arriving_answers.rs"]
 mod arriving_answers;
-#[path = "audit_calls.rs"]
-mod audit_calls;
 #[path = "dial/check_now.rs"]
 mod check_now;
 #[path = "dial/contradiction.rs"]
@@ -66,6 +64,8 @@ mod session_proof;
 mod several_changes;
 #[path = "dial/status.rs"]
 mod status;
+#[path = "still_running.rs"]
+mod still_running;
 #[path = "store_rules/mod.rs"]
 mod store_rules;
 #[path = "verdicts.rs"]
@@ -541,7 +541,7 @@ impl Wire {
                                 k,
                                 body_omitted,
                                 ledger_complete,
-                                running: _,
+                                running,
                                 ledger_epoch,
                             },
                         body,
@@ -551,6 +551,7 @@ impl Wire {
                             k,
                             body_omitted,
                             ledger_complete,
+                            running,
                             ledger_epoch,
                             body,
                         )
@@ -920,28 +921,24 @@ async fn recovery_barrier_blocks_changes_on_every_session_until_it_is_through() 
     let mut successor = Wire::connect(&client, true).await;
     let install = successor.spawn_install(Arc::clone(&client));
     successor.expect_status(&effect).await;
-    let mut old_mutation = tokio::spawn({
-        let (client, session) = (Arc::clone(&client), session.clone());
-        async move {
-            client
-                .begin_mutation(&session, "remote".into(), "run".into())
-                .await
-        }
-    });
-    assert!(timeout(ABSENCE, &mut old_mutation).await.is_err());
+    let old_mutation = || client.begin_mutation(&session, "remote".into(), "run".into());
+    assert!(matches!(
+        timeout(ABSENCE, old_mutation()).await.unwrap(),
+        Err(CoordinatorError::RecoveryRequired)
+    ));
     assert!(timeout(ABSENCE, successor.at_peer.recv()).await.is_err());
 
     successor
         .status(&effect, EffectStatusKind::Recorded, true)
         .await;
-    let session = timeout(GUARD, install).await.unwrap().unwrap().unwrap();
+    let successor_session = timeout(GUARD, install).await.unwrap().unwrap().unwrap();
     assert!(matches!(
-        timeout(GUARD, old_mutation).await.unwrap().unwrap(),
+        timeout(GUARD, old_mutation()).await.unwrap(),
         Err(CoordinatorError::SessionReplaced)
     ));
     assert!(matches!(row_state(&client, effect.clone()).await,
         SendLogState::Recorded { body: Some(body), binary: true, .. } if body == vec![0xff, 0x00]));
-    let (next, next_mutation) = start_mutation(&client, &session, &mut successor).await;
+    let (next, next_mutation) = start_mutation(&client, &successor_session, &mut successor).await;
     assert!(next.seq > effect.seq);
     drop(next_mutation);
     client.shutdown().await;

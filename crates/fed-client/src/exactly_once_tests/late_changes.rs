@@ -184,9 +184,9 @@ async fn the_computers_own_late_deadline_leads_to_the_question_at_once() {
     unanswered.computer.asked_about(&unanswered.effect).await;
     assert_took(unanswered.start.elapsed(), PATIENCE + secs(1));
 
-    // The change still runs, so nobody knows its outcome.
-    let running = not_found(&unanswered.effect, false);
-    unanswered.computer.send(&running, b"").await;
+    // The computer isn't working on the change and has no outcome of it.
+    let lost = not_found(&unanswered.effect, false);
+    unanswered.computer.send(&lost, b"").await;
     assert!(matches!(
         settled(&unanswered.client, &unanswered.effect).await,
         SendLogState::Ambiguous

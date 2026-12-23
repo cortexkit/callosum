@@ -11,17 +11,17 @@ use super::{
 use tokio::time::{advance, sleep, Instant};
 
 /// Long enough that no change gives up unless a test wants it to.
-const LONG_MS: u64 = 600_000;
-const SHORT_MS: u64 = 5_000;
+pub(super) const LONG_MS: u64 = 600_000;
+pub(super) const SHORT_MS: u64 = 5_000;
 /// A question follows this long after the deadline of a change.
-const LATE_ANSWER: Duration = Duration::from_secs(2);
+pub(super) const LATE_ANSWER: Duration = Duration::from_secs(2);
 const ROOM: usize = 1 << 20;
 
-fn named(name: &str) -> ChangeOrder {
+pub(super) fn named(name: &str) -> ChangeOrder {
     ChangeOrder::InTurn(name.to_owned())
 }
 
-fn not_found(effect: &EffectRef, complete: bool) -> Vec<u8> {
+pub(super) fn not_found(effect: &EffectRef, complete: bool) -> Vec<u8> {
     effect_status_result_header(
         &effect.incarnation,
         effect.seq,
@@ -43,23 +43,23 @@ fn put(length: usize) -> OriginRequest {
 }
 
 /// An app and the computer it is connected to.
-struct Pair {
-    client: Arc<Client>,
-    keys: Keys,
-    session: OriginSession,
-    computer: SlowComputer,
-    catalogs: u64,
+pub(super) struct Pair {
+    pub(super) client: Arc<Client>,
+    pub(super) keys: Keys,
+    pub(super) session: OriginSession,
+    pub(super) computer: SlowComputer,
+    pub(super) catalogs: u64,
     /// The changes that reached the computer, on any connection, with the
     /// length of their text.
-    ran: Vec<(EffectRef, usize)>,
+    pub(super) ran: Vec<(EffectRef, usize)>,
 }
 
 impl Pair {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         Self::with_hello(serving_hello(), ROOM).await
     }
 
-    async fn with_hello(hello: HelloParams, room: usize) -> Self {
+    pub(super) async fn with_hello(hello: HelloParams, room: usize) -> Self {
         let client = Arc::new(Client::new(MemoryStore::new()));
         let keys = Keys::new();
         let (opening, mut computer) = SlowComputer::connect_as(&client, &keys, hello, room).await;
@@ -74,11 +74,16 @@ impl Pair {
         }
     }
 
-    fn change(&self, order: ChangeOrder) -> Change {
+    pub(super) fn change(&self, order: ChangeOrder) -> Change {
         self.change_with(order, 0, LONG_MS)
     }
 
-    fn change_with(&self, order: ChangeOrder, length: usize, deadline_ms: u64) -> Change {
+    pub(super) fn change_with(
+        &self,
+        order: ChangeOrder,
+        length: usize,
+        deadline_ms: u64,
+    ) -> Change {
         let (client, session) = (Arc::clone(&self.client), self.session.clone());
         tokio::spawn(async move {
             client
@@ -88,7 +93,7 @@ impl Pair {
     }
 
     /// The computer gets the next change.
-    async fn arrives(&mut self) -> EffectRef {
+    pub(super) async fn arrives(&mut self) -> EffectRef {
         let frame = self.computer.next_frame().await;
         let FedHeader::Call { effect, .. } = frame.header else {
             panic!("expected a change, got {:?}", frame.header);
@@ -100,25 +105,25 @@ impl Pair {
     }
 
     /// Send a change that the computer gets at once.
-    async fn out(&mut self, order: ChangeOrder) -> (Change, EffectRef) {
+    pub(super) async fn out(&mut self, order: ChangeOrder) -> (Change, EffectRef) {
         let change = self.change(order);
         let effect = self.arrives().await;
         (change, effect)
     }
 
     /// The app sends nothing in the next 20 seconds but a keepalive.
-    async fn nothing_arrives(&mut self) {
+    pub(super) async fn nothing_arrives(&mut self) {
         let frame = timeout(secs(20), self.computer.next_frame()).await;
         assert!(frame.is_err(), "the computer got {frame:?}");
     }
 
     /// The computer answers, and the caller hears it.
-    async fn answered(&mut self, change: Change, effect: &EffectRef) {
+    pub(super) async fn answered(&mut self, change: Change, effect: &EffectRef) {
         self.computer.send(&reply(effect), b"done").await;
         told_that_it_ran(change).await;
     }
 
-    async fn is_unsettled(&self, effect: &EffectRef) -> bool {
+    pub(super) async fn is_unsettled(&self, effect: &EffectRef) -> bool {
         matches!(
             row_state(&self.client, effect.clone()).await,
             SendLogState::Unsettled
@@ -126,7 +131,7 @@ impl Pair {
     }
 
     /// The connection breaks, and the app connects again.
-    async fn reconnect(&mut self) -> Opening {
+    pub(super) async fn reconnect(&mut self) -> Opening {
         self.computer.hang_up();
         let (opening, computer) = SlowComputer::connect(&self.client, &self.keys).await;
         self.computer = computer;
@@ -135,7 +140,7 @@ impl Pair {
 
     /// The new connection opens, its first change has the number `next` and is
     /// answered, and no change ever reached the computer twice.
-    async fn goes_on(&mut self, opening: Opening, next: u64) {
+    pub(super) async fn goes_on(&mut self, opening: Opening, next: u64) {
         self.catalogs += 1;
         self.session = self.computer.opened(opening, self.catalogs).await;
         let (change, effect) = self.out(named("next")).await;
@@ -146,12 +151,15 @@ impl Pair {
     }
 }
 
-async fn told_that_it_ran(change: Change) {
+pub(super) async fn told_that_it_ran(change: Change) {
     let (_, verdict) = change.await.unwrap().unwrap();
     assert_eq!(verdict, MutationVerdict::Ran);
 }
 
-async fn told_that_it_failed(change: Change, expected: MutationVerdict) -> OriginCallError {
+pub(super) async fn told_that_it_failed(
+    change: Change,
+    expected: MutationVerdict,
+) -> OriginCallError {
     let error = change.await.unwrap().unwrap_err();
     assert_eq!(error.verdict(), expected, "{error:?}");
     error
@@ -159,7 +167,7 @@ async fn told_that_it_failed(change: Change, expected: MutationVerdict) -> Origi
 
 /// The changes that the next questions are about, in the order of their
 /// numbers.
-async fn questions(computer: &mut SlowComputer, count: usize) -> Vec<EffectRef> {
+pub(super) async fn questions(computer: &mut SlowComputer, count: usize) -> Vec<EffectRef> {
     let mut asked = Vec::new();
     for _ in 0..count {
         match computer.next().await {
@@ -307,6 +315,7 @@ async fn a_connection_that_breaks_in_a_frame_leaves_each_of_four_changes_its_own
     computer.send(&not_found(&fourth_effect, true), b"").await;
     let error = told_that_it_failed(fourth, MutationVerdict::DidNotRun).await;
     assert!(matches!(error, OriginCallError::NotSent), "{error:?}");
+    // The computer was started again and isn't working on this one any more.
     computer.send(&not_found(&third_effect, false), b"").await;
     let error = told_that_it_failed(third, MutationVerdict::Unknown).await;
     assert_eq!(unknown_cause(&error), UnknownCause::NobodyKnows);

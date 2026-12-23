@@ -447,8 +447,8 @@ impl<S: ClientStore> ClientCoordinator<S> {
         let route_task = self.work.spawn(async move {
             let ended = routing.await;
             // Every answer that arrived has been routed, and nothing new can be
-            // asked on this session. Whoever still waits for an answer holds a
-            // place that the next session needs.
+            // asked on this session. End the waits for the other answers: the
+            // next session can't ask about its changes before they are over.
             unanswered.lock().await.clear();
             let exit = match ended {
                 // The account is gone, whatever the computer said.

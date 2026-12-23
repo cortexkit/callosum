@@ -714,7 +714,7 @@ mod tests {
                             k,
                             body_omitted,
                             ledger_complete,
-                            running: _,
+                            running,
                             ledger_epoch,
                         } = frame.header
                         {
@@ -723,6 +723,7 @@ mod tests {
                                 k,
                                 body_omitted,
                                 ledger_complete,
+                                running,
                                 ledger_epoch,
                                 frame.body,
                             ) {
@@ -824,6 +825,7 @@ mod tests {
                 Some(CallFrameKind::Response),
                 false,
                 true,
+                false,
                 "peer-ledger-epoch".to_string(),
                 b"ok".to_vec(),
             ),
@@ -833,6 +835,7 @@ mod tests {
             StatusQueryAnswer::from_wire(
                 EffectStatusKind::NotFound,
                 None,
+                false,
                 false,
                 false,
                 "peer-ledger-epoch".to_string(),
@@ -849,6 +852,7 @@ mod tests {
                 None,
                 false,
                 true,
+                false,
                 "peer-ledger-epoch".to_string(),
                 vec![],
             ),
@@ -860,6 +864,7 @@ mod tests {
                 None,
                 false,
                 true,
+                false,
                 "peer-ledger-epoch".to_string(),
                 vec![],
             ),
@@ -870,6 +875,7 @@ mod tests {
             None,
             false,
             true,
+            false,
             "peer-ledger-epoch".to_string(),
             vec![]
         )
@@ -1463,6 +1469,38 @@ mod tests {
             .expect("recovery should finish")
             .unwrap();
 
+        assert_eq!(
+            harness.store.send_log_get(&effect).unwrap().unwrap().state,
+            "ambiguous"
+        );
+        harness.cleanup();
+    }
+
+    /// A host that doesn't ask again must not leave the row open for good.
+    #[tokio::test]
+    async fn a_host_that_keeps_nothing_open_settles_a_running_call_as_ambiguous() {
+        let mut harness = Harness::new().await;
+        let effect = harness.insert_unsettled(1);
+        let task = harness.spawn_recovery();
+
+        assert_eq!(harness.next_status_query().await, effect);
+        let header = fed_core::session::effect_status_running_header(
+            &effect.incarnation,
+            effect.seq,
+            "peer-ledger-epoch",
+        );
+        let frame = encode_frame(&header, &[]).unwrap();
+        harness
+            .peer_noise
+            .send_all(&mut harness.peer_stream, &frame)
+            .await
+            .unwrap();
+        let result = timeout(Duration::from_secs(30), task)
+            .await
+            .expect("recovery should finish")
+            .unwrap();
+
+        assert_eq!(result, ReconcileResult::Complete);
         assert_eq!(
             harness.store.send_log_get(&effect).unwrap().unwrap().state,
             "ambiguous"

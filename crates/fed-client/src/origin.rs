@@ -29,7 +29,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    coordinator::{CatalogLease, OriginMutation, QUEUE_TIMEOUT, SHUTDOWN_BYE},
+    coordinator::{Asked, CatalogLease, OriginMutation, QUEUE_TIMEOUT, SHUTDOWN_BYE},
     work::Work,
     ClientCoordinator, ClientStore, CoordinatorError, MutationVerdict, OperationKind,
     OriginSession, PendingStatusQueries, RecoverySettlement, RecoveryWaiters, Terminal,
@@ -160,11 +160,18 @@ pub enum OriginRequest {
 /// the same computer.
 ///
 /// Up to 4 changes to a computer are out at once, fewer if the computer allows
-/// fewer. A change is out until its outcome is known and saved.
+/// fewer. A change is out until its outcome is known and saved, also if its
+/// connection is lost meanwhile and it runs on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChangeOrder {
     /// After the outcome of every earlier change with the same name is saved.
     /// Changes with different names don't wait for each other.
+    ///
+    /// An earlier change can run on after its call has returned
+    /// [`OriginCallError::OutcomeUnknown`]. This one then still waits for it, on
+    /// this connection or a later one, until its own deadline. Only a restart of
+    /// the app ends that: the names aren't saved, so a change that still runs
+    /// from before isn't waited for.
     ///
     /// The name is this app's own and is never sent. The name of the module is
     /// a good choice if the app needs no order across modules. With one name
@@ -211,9 +218,12 @@ pub enum OriginCallError {
     /// The session closed before a call could be enqueued.
     SessionClosed,
     /// A call was enqueued, but its outcome could not be established in time.
-    /// A change may still have run, or run later. The library finds out by
-    /// itself and records the outcome in the store; it never sends the change
-    /// again. An outcome that comes after this error isn't reported.
+    /// A change may still have run, or run later. Unless the cause is
+    /// [`UnknownCause::NobodyKnows`], the library goes on asking the computer,
+    /// also after a reconnect or a restart of the app, for as long as the
+    /// computer works on the change. It records in the store what it learns,
+    /// which can also be that nobody knows. It never sends the change again. An
+    /// outcome that comes after this error isn't reported.
     OutcomeUnknown {
         /// The original effect ID; allocating a fresh ID may repeat an effect.
         effect: EffectRef,
@@ -237,14 +247,19 @@ pub enum OriginCallError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum UnknownCause {
-    /// The computer didn't answer before the deadline. The connection was still
-    /// there.
+    /// The computer didn't answer before the deadline, although it was
+    /// connected. A change may still be running there. If the connection was
+    /// lost in between, the computer has said since that it still is.
     DeadlinePassed,
     /// The connection ended before the answer came. For a change, the next
-    /// connection didn't bring the outcome before the deadline either.
+    /// connection didn't bring the outcome before the deadline either. The
+    /// change may still be running.
     ConnectionEnded,
-    /// The computer can't say whether the change ran. Nobody will find out any
-    /// more, so only a look at the change's effect helps.
+    /// The computer has no outcome of the change and isn't working on it either,
+    /// for example because it was started again in between. The change may have
+    /// run in full, in part or not at all. Nobody will find out any more, so
+    /// only a look at the change's effect helps. Computers with an older version
+    /// also give this answer for a change that is still running.
     NobodyKnows,
     /// The app has stopped the coordinator.
     Stopped,
@@ -548,6 +563,19 @@ impl OriginWire {
     pub(crate) fn fence(&self) {
         self.handle.fence();
     }
+
+    /// Hand the outcome of a change of an earlier session to its caller, if one
+    /// still waits. The outcome is saved.
+    pub(crate) fn deliver_recovered(&self, effect: &EffectRef, settlement: RecoverySettlement) {
+        let waiter = self
+            .recovered
+            .lock()
+            .ok()
+            .and_then(|mut registry| registry.remove(effect));
+        if let Some(waiter) = waiter {
+            let _ = waiter.send(settlement);
+        }
+    }
 }
 
 impl OriginSession {
@@ -762,7 +790,7 @@ impl OriginSession {
     }
 
     /// Wait until [`Self::close`] was called.
-    async fn closed(&self) {
+    pub(crate) async fn closed(&self) {
         loop {
             // Register before checking, so the end cannot be missed.
             let changed = self.origin.catalog_changed.notified();
@@ -837,14 +865,23 @@ impl<T> Drop for ReplyRegistration<T> {
 pub(crate) struct SessionWaiters<O> {
     peer: String,
     recovered: Arc<RecoveryReplies>,
+    /// Collects the changes that the computer is still working on. The
+    /// coordinator asks about them again once the session is open.
+    still_running: Arc<Mutex<Vec<EffectRef>>>,
     host: Option<O>,
 }
 
 impl<O> SessionWaiters<O> {
-    pub(crate) fn new(peer: String, recovered: Arc<RecoveryReplies>, host: Option<O>) -> Self {
+    pub(crate) fn new(
+        peer: String,
+        recovered: Arc<RecoveryReplies>,
+        still_running: Arc<Mutex<Vec<EffectRef>>>,
+        host: Option<O>,
+    ) -> Self {
         Self {
             peer,
             recovered,
+            still_running,
             host,
         }
     }
@@ -890,6 +927,13 @@ impl<O: RecoveryWaiters> RecoveryWaiters for SessionWaiters<O> {
 
     fn opens_poisoned_epochs(&self) -> bool {
         true
+    }
+
+    fn keep_open(&self, effect: &EffectRef) -> bool {
+        self.still_running.lock().is_ok_and(|mut running| {
+            running.push(effect.clone());
+            true
+        })
     }
 
     async fn deliver(&self, effect: &EffectRef, settlement: RecoverySettlement) {
@@ -1194,11 +1238,12 @@ impl<S: ClientStore> ClientCoordinator<S> {
     /// Once the request is queued, a deadline that passes gives
     /// [`OriginCallError::OutcomeUnknown`]. The library then goes on by itself,
     /// also if you drop this future: it waits up to 2 more seconds for the
-    /// computer's answer and then asks for the outcome. The session stays, with
+    /// computer's answer and then asks for the outcome, again and again while the
+    /// computer says that it still works on the change. The session stays, with
     /// its other calls and watches. A change that has to wait for this one is
     /// sent only when this one is settled, and its own deadline runs meanwhile.
-    /// If the computer doesn't answer the question either, the session closes,
-    /// and the next connection settles the change.
+    /// If the computer doesn't answer a question, the session closes, and the
+    /// next connection goes on asking.
     pub async fn call_mutating(
         &self,
         session: &OriginSession,
@@ -1615,9 +1660,9 @@ impl Caller {
 }
 
 impl<S: ClientStore> QueuedMutation<S> {
-    /// Settle the change, and hold its place in the peer's lane until then.
-    /// Only if this session can't settle it, the session ends and the recovery
-    /// of the next one does.
+    /// Settle the change, and hold its place in the peer's lane until then,
+    /// however long it runs. Only if this session can't settle it, the session
+    /// ends and the recovery of the next one does.
     async fn finish(self, report: oneshot::Sender<ChangeResult>) {
         let Self {
             session,
@@ -1634,7 +1679,7 @@ impl<S: ClientStore> QueuedMutation<S> {
             effect: effect.clone(),
             answer_by: answer_by.clone(),
         };
-        let (_live_registration, mut live) = live;
+        let (live_registration, mut live) = live;
         let (_recovery_registration, recovered) = recovered;
         let mut received = {
             let reply = wait_reply(&work, answer_by.clone(), &mut live);
@@ -1711,7 +1756,8 @@ impl<S: ClientStore> QueuedMutation<S> {
             }
         };
         if ask {
-            let settling = mutation.reconcile_live(&session.origin.pending);
+            let asked = Asked::NotYet(live_registration);
+            let settling = mutation.reconcile_live(&session.origin.pending, asked);
             match caller.follow_up(&session, &work, settling).await {
                 Some(Ok(settlement)) => return caller.settled(settlement),
                 Some(Err(unsettled)) => mutation = *unsettled,
@@ -1744,7 +1790,12 @@ impl<S: ClientStore> QueuedMutation<S> {
         match wait_recovered(&session, &work, answer_by, recovered).await {
             Ok(settlement) => caller.settled(settlement),
             Err(error @ OriginCallError::Deadline) => {
-                caller.unknown_because(UnknownCause::ConnectionEnded, &error);
+                let cause = if session.has_open_successor() {
+                    UnknownCause::DeadlinePassed
+                } else {
+                    UnknownCause::ConnectionEnded
+                };
+                caller.unknown_because(cause, &error);
             }
             Err(error) => caller.unknown(&error),
         }

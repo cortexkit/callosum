@@ -8,10 +8,12 @@
 //!
 //! Each row settles when its answer is there, whatever became of the others:
 //! the settled prefix that the peer may forget comes from the send log. Rows
-//! with no answer remain unsettled and are never replayed as calls.
+//! with no answer remain unsettled and are never replayed as calls. If the peer
+//! says that it still works on a call, a host can leave the row open and ask
+//! again later ([`RecoveryWaiters::keep_open`]).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex as StdMutex,
@@ -82,7 +84,7 @@ pub async fn route_status_reply(
             k,
             body_omitted,
             ledger_complete,
-            running: _,
+            running,
             ledger_epoch,
         } => {
             if let Some(answer) = StatusQueryAnswer::from_wire(
@@ -90,6 +92,7 @@ pub async fn route_status_reply(
                 k,
                 body_omitted,
                 ledger_complete,
+                running,
                 ledger_epoch,
                 frame.body,
             ) {
@@ -125,6 +128,12 @@ pub enum StatusQueryAnswer {
         /// The serving ledger vouches for this miss within its epoch.
         ledger_complete: bool,
     },
+    /// The destination has no outcome yet, because it is still working on the
+    /// effect.
+    Running {
+        /// The answering store's epoch.
+        ledger_epoch: String,
+    },
     /// The effect is below the destination's retention floor.
     Expired {
         /// The answering store's epoch.
@@ -147,6 +156,7 @@ impl StatusQueryAnswer {
         match self {
             Self::Recorded { ledger_epoch, .. }
             | Self::NotFound { ledger_epoch, .. }
+            | Self::Running { ledger_epoch }
             | Self::Expired { ledger_epoch }
             | Self::Confirmed { ledger_epoch }
             | Self::Busy { ledger_epoch } => ledger_epoch,
@@ -159,6 +169,7 @@ impl StatusQueryAnswer {
         k: Option<CallFrameKind>,
         body_omitted: bool,
         ledger_complete: bool,
+        running: bool,
         ledger_epoch: String,
         body: Vec<u8>,
     ) -> Option<Self> {
@@ -169,6 +180,7 @@ impl StatusQueryAnswer {
                 body,
                 body_omitted,
             },
+            EffectStatusKind::NotFound if running => Self::Running { ledger_epoch },
             EffectStatusKind::NotFound => Self::NotFound {
                 ledger_epoch,
                 ledger_complete,
@@ -183,9 +195,10 @@ impl StatusQueryAnswer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// Whether recovery established enough durable state to admit mutations.
 pub enum ReconcileResult {
-    /// All obligations are settled and the epoch is not poisoned.
+    /// All obligations are settled, or the host keeps them open
+    /// ([`RecoveryWaiters::keep_open`]), and the epoch is not poisoned.
     Complete,
-    /// All obligations are settled, but the epoch is poisoned: the peer's ledger
+    /// As [`Self::Complete`], but the epoch is poisoned: the peer's ledger
     /// contradicts a recorded outcome. The host decides whether to open a
     /// session there. Later misses at this epoch stay ambiguous.
     CompletePoisoned,
@@ -329,6 +342,13 @@ pub trait RecoveryWaiters: Send + Sync {
     /// poisoned epoch again: the poison stays whatever the peer answers, and an
     /// answer that is missing or unclear must not refuse the session.
     fn opens_poisoned_epochs(&self) -> bool {
+        false
+    }
+    /// The peer says that it is still working on this effect. `true` leaves the
+    /// row unsettled without failing the recovery; the host then has to ask
+    /// about it again after the recovery. `false` settles the row as ambiguous,
+    /// as if the peer had lost the effect.
+    fn keep_open(&self, _effect: &EffectRef) -> bool {
         false
     }
     /// Deliver a durably acknowledged settlement to its waiter, if still owned.
@@ -514,6 +534,7 @@ pub async fn reconcile_peer<S: ClientStore, A: RecoveryAccounting, O: RecoveryWa
                 ledger_complete: false,
                 ..
             }
+            | StatusQueryAnswer::Running { .. }
             | StatusQueryAnswer::Busy { .. } => return ReconcileResult::Incomplete,
             StatusQueryAnswer::NotFound {
                 ledger_complete: true,
@@ -561,6 +582,7 @@ pub async fn reconcile_peer<S: ClientStore, A: RecoveryAccounting, O: RecoveryWa
     #[cfg(feature = "test-probes")]
     let (mut completions, mut begun) = (0, 0);
     let mut settled_rows = 0;
+    let mut kept_open = HashSet::new();
     let mut failure = None;
     let mut unreachable = false;
 
@@ -608,6 +630,21 @@ pub async fn reconcile_peer<S: ClientStore, A: RecoveryAccounting, O: RecoveryWa
             probe
                 .held_bytes
                 .fetch_max(held, std::sync::atomic::Ordering::Relaxed);
+        }
+        batch.retain(|(_, effect, answer)| {
+            let keep = matches!(answer, Ok(StatusQueryAnswer::Running { ledger_epoch })
+                if *ledger_epoch == peer_ledger_epoch)
+                && context
+                    .owner
+                    .as_ref()
+                    .is_some_and(|owner| owner.keep_open(effect));
+            if keep {
+                kept_open.insert(effect.clone());
+            }
+            !keep
+        });
+        if batch.is_empty() {
+            continue;
         }
         let settlements = {
             let admission = Arc::clone(&context.admission);
@@ -659,17 +696,23 @@ pub async fn reconcile_peer<S: ClientStore, A: RecoveryAccounting, O: RecoveryWa
     if let Some(result) = failure {
         return permit.stopped(result);
     }
+    let owes_nothing_else = context
+        .owner
+        .as_ref()
+        .is_none_or(|owner| owner.effects().iter().all(|e| kept_open.contains(e)));
     let has_unsettled = {
         let peer_fp = peer_fp.clone();
-        store_unit(&store, permit, move |store| store.has_unsettled(&peer_fp)).await
+        store_unit(&store, permit, move |store| {
+            if kept_open.is_empty() {
+                return store.has_unsettled(&peer_fp);
+            }
+            let rows = store.unsettled(&peer_fp)?;
+            Ok(rows.iter().any(|row| !kept_open.contains(&effect_of(row))))
+        })
+        .await
     };
     match has_unsettled {
-        Some(Ok(false))
-            if context
-                .owner
-                .as_ref()
-                .is_none_or(|owner| owner.effects().is_empty()) =>
-        {
+        Some(Ok(false)) if owes_nothing_else => {
             if poisoned {
                 ReconcileResult::CompletePoisoned
             } else {
@@ -826,6 +869,13 @@ fn settle_answers<S: ClientStore, A: RecoveryAccounting>(
         .collect()
 }
 
+fn effect_of(row: &SendLogRow) -> EffectRef {
+    EffectRef {
+        incarnation: row.incarnation.clone(),
+        seq: row.seq,
+    }
+}
+
 async fn query_recovery_row(
     handle: &SessionHandle,
     pending: &PendingStatusQueries,
@@ -833,10 +883,7 @@ async fn query_recovery_row(
     row: SendLogRow,
     expected_ledger_epoch: &str,
 ) -> AnsweredRow {
-    let effect = EffectRef {
-        incarnation: row.incarnation.clone(),
-        seq: row.seq,
-    };
+    let effect = effect_of(&row);
     let answer = query_with_retries(handle, pending, permit, &effect, expected_ledger_epoch).await;
     (row, effect, answer)
 }
@@ -877,7 +924,9 @@ fn apply_recovery_answer<S: ClientStore, A: RecoveryAccounting>(
                 body_omitted: true, ..
             }
             | StatusQueryAnswer::Busy { .. } => return Err(RecoveryStop::Incomplete),
-            StatusQueryAnswer::Expired { .. } | StatusQueryAnswer::Confirmed { .. } => (
+            StatusQueryAnswer::Expired { .. }
+            | StatusQueryAnswer::Confirmed { .. }
+            | StatusQueryAnswer::Running { .. } => (
                 settle_state(store, admission, effect, Ambiguous),
                 RecoverySettlement::Ambiguous,
             ),
@@ -961,8 +1010,10 @@ pub async fn reconcile_live_effect<S: ClientStore, A: RecoveryAccounting>(
         admission,
         effect,
         permit,
+        false,
     )
-    .await;
+    .await
+    .unwrap_or(LiveReconcile::Fallback(ReconcileResult::Incomplete));
     if matches!(outcome, LiveReconcile::Settled(_)) {
         advance_watermark(&store, &peer_fp, &peer_ledger_epoch, handle, permit).await;
     }
@@ -971,6 +1022,10 @@ pub async fn reconcile_live_effect<S: ClientStore, A: RecoveryAccounting>(
 
 /// [`reconcile_live_effect`] without the publication of the watermark, for a
 /// host that lets go of its permit before that.
+///
+/// With `keep_open`, a row whose effect the peer is still working on stays
+/// unsettled, and the result is `None`: ask again later. Without it, such a row
+/// settles as ambiguous, and there always is a result.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn settle_live_effect<S: ClientStore, A: RecoveryAccounting>(
     store: &Arc<S>,
@@ -981,10 +1036,16 @@ pub(crate) async fn settle_live_effect<S: ClientStore, A: RecoveryAccounting>(
     admission: Arc<A>,
     effect: EffectRef,
     permit: &RecoveryPermit,
-) -> LiveReconcile {
+    keep_open: bool,
+) -> Option<LiveReconcile> {
     let failure = match query_with_retries(handle, pending, permit, &effect, peer_ledger_epoch)
         .await
     {
+        Ok(StatusQueryAnswer::Running { ledger_epoch })
+            if keep_open && ledger_epoch == peer_ledger_epoch =>
+        {
+            return None;
+        }
         Ok(answer) => {
             let (row_peer, row_epoch, row_effect) = (
                 peer_fp.to_owned(),
@@ -1011,7 +1072,7 @@ pub(crate) async fn settle_live_effect<S: ClientStore, A: RecoveryAccounting>(
             })
             .await;
             match applied {
-                Some(Ok(Some(settlement))) => return LiveReconcile::Settled(settlement),
+                Some(Ok(Some(settlement))) => return Some(LiveReconcile::Settled(settlement)),
                 Some(Ok(None)) | None => ReconcileResult::Incomplete,
                 Some(Err(error)) => {
                     tracing::error!(target: "recovery", incarnation = %effect.incarnation, seq = effect.seq, %error, "live settlement could not read its send-log row");
@@ -1022,19 +1083,21 @@ pub(crate) async fn settle_live_effect<S: ClientStore, A: RecoveryAccounting>(
         Err(stop) => stop.result(),
     };
     let read = effect.clone();
-    match store_unit(store, permit, move |store| store.effect(&read)).await {
-        Some(Ok(row @ Some(_))) => match owned_row_action(&effect, row) {
-            OwnedRowAction::Deliver(settlement) => LiveReconcile::Settled(settlement),
-            // Settled, but its stored outcome cannot be handed back. The row
-            // is left as it is; the caller learns only that the outcome is
-            // not available here.
-            OwnedRowAction::Stop => LiveReconcile::Settled(RecoverySettlement::Ambiguous),
-            OwnedRowAction::Vacuous | OwnedRowAction::LeaveForWire => {
-                LiveReconcile::Fallback(failure)
-            }
+    Some(
+        match store_unit(store, permit, move |store| store.effect(&read)).await {
+            Some(Ok(row @ Some(_))) => match owned_row_action(&effect, row) {
+                OwnedRowAction::Deliver(settlement) => LiveReconcile::Settled(settlement),
+                // Settled, but its stored outcome cannot be handed back. The row
+                // is left as it is; the caller learns only that the outcome is
+                // not available here.
+                OwnedRowAction::Stop => LiveReconcile::Settled(RecoverySettlement::Ambiguous),
+                OwnedRowAction::Vacuous | OwnedRowAction::LeaveForWire => {
+                    LiveReconcile::Fallback(failure)
+                }
+            },
+            Some(Ok(None)) | Some(Err(_)) | None => LiveReconcile::Fallback(failure),
         },
-        Some(Ok(None)) | Some(Err(_)) | None => LiveReconcile::Fallback(failure),
-    }
+    )
 }
 
 async fn query_with_retries(

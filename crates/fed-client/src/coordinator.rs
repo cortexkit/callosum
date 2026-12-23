@@ -5,8 +5,8 @@ use std::{
     error::Error,
     fmt,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock, Weak,
     },
     time::Duration,
 };
@@ -27,7 +27,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::{watch, Mutex as AsyncMutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore},
     task::{JoinError, JoinHandle},
-    time::timeout,
+    time::{sleep, timeout},
 };
 
 use crate::{
@@ -47,6 +47,11 @@ use crate::{
 
 pub(crate) const QUEUE_TIMEOUT: Duration = Duration::from_secs(10);
 const CATALOG_BODY_BUDGET: usize = 8 * 1024 * 1024;
+/// The pauses before the library asks again about a change that the computer is
+/// still working on. The computer holds each answer for up to 3 seconds by
+/// itself.
+const FIRST_PAUSE: Duration = Duration::from_secs(1);
+const LONGEST_PAUSE: Duration = Duration::from_secs(15);
 /// The bye a session gets when the coordinator shuts down.
 pub(crate) const SHUTDOWN_BYE: &str = "fed_shutdown";
 
@@ -275,8 +280,11 @@ const MAX_CHANGES: u32 = 4;
 /// The permits of [`PeerLane::places`] and of [`PeerLane::ordinary`]. Each
 /// change takes an equal share of them, and an installation takes all. The
 /// number divides by every count up to [`MAX_CHANGES`], so that the shares of a
-/// computer that allows fewer changes come out even.
-const ALL_PERMITS: u32 = 12;
+/// computer that allows fewer changes come out even. It is large, so that each
+/// change that is still running after a restart of the app gets at least one,
+/// however many there are. With more of them than places, their shares are
+/// smaller, and the next change goes out as soon as they leave it its own.
+const ALL_PERMITS: u32 = 12_000;
 
 /// How many permits one of `count` changes takes.
 fn share(count: u32) -> u32 {
@@ -304,11 +312,12 @@ struct PeerLane {
     /// frame is queued. The computer refuses a number below one that it has
     /// seen, so the frames have to go out in the order of their numbers.
     send: Arc<AsyncMutex<()>>,
-    /// A change let go of its place without a settled row. Only recovery can
-    /// tell what became of it, so no change goes out before the next finished
-    /// installation.
-    needs_recovery: AtomicBool,
-    generation: AtomicU64,
+    /// The turn and the share of `ordinary` of each change that let go of its
+    /// place without a settled row. The next finished installation frees them,
+    /// or hands them on if the computer still works on the change. If this can't
+    /// be read any more, a turn may be lost, and no session opens on this lane.
+    unsettled: Mutex<HashMap<EffectRef, ChangeTurn>>,
+    gate: watch::Sender<Gate>,
     /// The newest session. It isn't kept alive from here.
     newest: Mutex<Weak<OriginWire>>,
     replies: Arc<RecoveryReplies>,
@@ -319,6 +328,25 @@ struct PeerLane {
     pacer: Arc<EffectStatusQueryPacer>,
 }
 
+/// Which session of a peer may send changes.
+#[derive(Clone, Copy, Default)]
+struct Gate {
+    /// The number of the newest session whose installation finished.
+    generation: u64,
+    /// A change let go of its place without a settled row. Only recovery can
+    /// tell what became of it, so no change goes out before the next finished
+    /// installation.
+    needs_recovery: bool,
+    /// How many installations wait for the places.
+    installing: usize,
+}
+
+/// What a change keeps even while it has no session, until its row is settled.
+struct ChangeTurn {
+    _turn: Option<OwnedMutexGuard<()>>,
+    _ordinary: Option<OwnedSemaphorePermit>,
+}
+
 impl Default for PeerLane {
     fn default() -> Self {
         let permits = || Arc::new(Semaphore::new(ALL_PERMITS as usize));
@@ -327,8 +355,8 @@ impl Default for PeerLane {
             ordinary: permits(),
             turns: Mutex::default(),
             send: Arc::default(),
-            needs_recovery: AtomicBool::new(false),
-            generation: AtomicU64::new(0),
+            unsettled: Mutex::default(),
+            gate: watch::Sender::default(),
             newest: Mutex::default(),
             replies: Arc::default(),
             receiving: watch::Sender::default(),
@@ -361,12 +389,45 @@ impl PeerLane {
             .await
             .map_err(|_| CoordinatorError::LaneUnavailable)
     }
+
+    /// Whether the lane is needed although nobody holds it. One whose turns
+    /// can't be read stays, too: a fresh lane in its place would let changes
+    /// overtake each other.
+    fn keeps_turns(&self) -> bool {
+        self.unsettled
+            .lock()
+            .map_or(true, |turns| !turns.is_empty())
+    }
 }
 
-/// All places of a lane, held by an installation and by its store work.
+/// Tells the changes that are only followed up that a new session wants their
+/// places.
+struct Installing(Arc<PeerLane>);
+
+impl Installing {
+    fn new(lane: &Arc<PeerLane>) -> Self {
+        lane.gate.send_modify(|gate| gate.installing += 1);
+        Self(Arc::clone(lane))
+    }
+}
+
+impl Drop for Installing {
+    fn drop(&mut self) {
+        self.0.gate.send_modify(|gate| gate.installing -= 1);
+    }
+}
+
+/// All places of a lane, held by an installation and by its store work. At its
+/// end, the installation gives some to the changes that are still running.
 struct Installation {
-    _places: OwnedSemaphorePermit,
+    places: Mutex<OwnedSemaphorePermit>,
     _lane: Arc<PeerLane>,
+}
+
+impl Installation {
+    fn split(&self, count: u32) -> Option<OwnedSemaphorePermit> {
+        self.places.lock().ok()?.split(count as usize)
+    }
 }
 
 /// A change's place in its peer's lane, with everything the change waited for
@@ -374,16 +435,16 @@ struct Installation {
 /// so does each store job, because both can outlive the caller.
 struct ChangePlace {
     session: OriginSession,
-    /// The store may have a row of this change that isn't settled.
-    unsettled: AtomicBool,
-    _turn: Option<OwnedMutexGuard<()>>,
-    _ordinary: Option<OwnedSemaphorePermit>,
+    /// This change, once the store may have a row of it.
+    effect: OnceLock<EffectRef>,
+    settled: AtomicBool,
+    turn: Option<ChangeTurn>,
     _place: OwnedSemaphorePermit,
 }
 
 impl ChangePlace {
     fn settled(&self) {
-        self.unsettled.store(false, Ordering::Release);
+        self.settled.store(true, Ordering::Release);
     }
 }
 
@@ -392,14 +453,19 @@ impl ChangePlace {
 /// and for a store that saved the row and still reported an error.
 impl Drop for ChangePlace {
     fn drop(&mut self) {
-        if !*self.unsettled.get_mut() {
+        if *self.settled.get_mut() {
             return;
         }
-        // The place itself is freed after this, so the next change sees it.
-        self.session
-            .lane
-            .needs_recovery
-            .store(true, Ordering::Release);
+        let Some(effect) = self.effect.take() else {
+            return;
+        };
+        // The place itself is freed after this, so the next change and the next
+        // installation see both.
+        let lane = &self.session.lane;
+        if let (Some(turn), Ok(mut turns)) = (self.turn.take(), lane.unsettled.lock()) {
+            turns.insert(effect, turn);
+        }
+        lane.gate.send_modify(|gate| gate.needs_recovery = true);
         // During shutdown the driver still has to write its goodbye. A session
         // that rotates takes no new change any more, and other calls still wait
         // for their answers on it. Its successor takes all places and stops the
@@ -464,16 +530,34 @@ impl OriginSession {
 
     /// Check that a change may go out on this session now.
     pub(crate) fn check_takes_changes(&self) -> Result<(), CoordinatorError> {
-        if self.generation != self.lane.generation.load(Ordering::Acquire) {
+        let gate = *self.lane.gate.borrow();
+        if self.generation != gate.generation {
             return Err(CoordinatorError::SessionReplaced);
         }
-        if self.lane.needs_recovery.load(Ordering::Acquire) {
+        if gate.needs_recovery {
             return Err(CoordinatorError::RecoveryRequired);
         }
         if !self.accepting_calls() {
             return Err(CoordinatorError::Recovery(ReconcileResult::SessionClosed));
         }
         Ok(())
+    }
+
+    /// Wait until no change can go out on this session any more, because its
+    /// changes were left to recovery or another session took over.
+    async fn takes_no_more_changes(&self) {
+        let mut gate = self.lane.gate.subscribe();
+        // The lane, and with it the sender, lives as long as this session.
+        let _ = gate
+            .wait_for(|gate| gate.needs_recovery || gate.generation != self.generation)
+            .await;
+    }
+
+    /// Whether a later session is open and has asked about the changes of this
+    /// one. A change that still has no outcome then is still running.
+    pub(crate) fn has_open_successor(&self) -> bool {
+        let gate = self.lane.gate.borrow();
+        gate.generation != self.generation && !gate.needs_recovery
     }
 }
 
@@ -622,24 +706,29 @@ impl<S: ClientStore> ClientCoordinator<S> {
             .catalog_history
             .lease(&peer, &negotiated.peer_incarnation)?;
         let lane = self.peer_lane(&peer)?;
-        let places = tokio::select! {
-            biased;
-            () = self.work.stopping() => return Err(CoordinatorError::Stopped),
-            places = PeerLane::take(&lane.places, ALL_PERMITS) => places?,
+        let places = {
+            let _installing = Installing::new(&lane);
+            tokio::select! {
+                biased;
+                () = self.work.stopping() => return Err(CoordinatorError::Stopped),
+                places = PeerLane::take(&lane.places, ALL_PERMITS) => places?,
+            }
         };
+        let installation = Arc::new(Installation {
+            places: Mutex::new(places),
+            _lane: Arc::clone(&lane),
+        });
         lane.receiving
             .send_replace(Some(handle.receive_clock().clone()));
         let generation = lane
+            .gate
+            .borrow()
             .generation
-            .load(Ordering::Acquire)
             .checked_add(1)
             .ok_or(CoordinatorError::LaneUnavailable)?;
         let supported = negotiated.peer_supports_effects();
         let permit = RecoveryPermit::with_hold(
-            Arc::new(Installation {
-                _places: places,
-                _lane: Arc::clone(&lane),
-            }),
+            Arc::clone(&installation) as _,
             Arc::clone(&self.work),
             Arc::clone(&lane.pacer),
         );
@@ -676,11 +765,13 @@ impl<S: ClientStore> ClientCoordinator<S> {
             incarnation: negotiated.peer_incarnation.clone(),
             ledger_epoch: negotiated.peer_ledger_epoch.clone(),
         };
+        let still_running = Arc::default();
         if supported {
             let context = RecoveryContext {
                 owner: Some(SessionWaiters::new(
                     peer.fingerprint.clone(),
                     Arc::clone(&lane.replies),
+                    Arc::clone(&still_running),
                     context.owner,
                 )),
                 admission: context.admission,
@@ -729,9 +820,23 @@ impl<S: ClientStore> ClientCoordinator<S> {
             .newest
             .lock()
             .map_err(|_| CoordinatorError::LaneUnavailable)? = Arc::downgrade(&origin);
-        lane.generation.store(generation, Ordering::Release);
-        lane.needs_recovery.store(false, Ordering::Release);
-        Ok(OriginSession {
+        // The turns come last, because an error after this would lose them.
+        let still_running = std::mem::take(
+            &mut *still_running
+                .lock()
+                .map_err(|_| CoordinatorError::LaneUnavailable)?,
+        );
+        let turns = std::mem::take(
+            &mut *lane
+                .unsettled
+                .lock()
+                .map_err(|_| CoordinatorError::LaneUnavailable)?,
+        );
+        lane.gate.send_modify(|gate| {
+            gate.generation = generation;
+            gate.needs_recovery = false;
+        });
+        let session = OriginSession {
             handle,
             leaf_peer: None,
             liveness: None,
@@ -745,7 +850,69 @@ impl<S: ClientStore> ClientCoordinator<S> {
             origin,
             watches,
             terminal: Arc::default(),
-        })
+        };
+        self.follow_up(&session, &installation, still_running, turns);
+        Ok(session)
+    }
+
+    /// Go on asking about the changes that the computer is still working on, in
+    /// the background. Each gets its place among the changes that are out, so
+    /// the next installation waits until nobody here asks any more. `turns` that
+    /// are left over belong to changes that recovery has settled, and end here.
+    fn follow_up(
+        &self,
+        session: &OriginSession,
+        installation: &Installation,
+        still_running: Vec<EffectRef>,
+        mut turns: HashMap<EffectRef, ChangeTurn>,
+    ) {
+        let lane = &session.lane;
+        let count = u32::try_from(still_running.len()).unwrap_or(ALL_PERMITS);
+        let count = share(session.max_changes).min(share(count));
+        for effect in still_running {
+            let turn = turns.remove(&effect).unwrap_or_else(|| ChangeTurn {
+                // Sent before the app was started again. Its order isn't known
+                // any more, so it counts like a change in turn.
+                _turn: None,
+                _ordinary: Arc::clone(&lane.ordinary)
+                    .try_acquire_many_owned(share(session.max_changes.saturating_sub(1)))
+                    .ok(),
+            });
+            let Some(place) = installation.split(count) else {
+                // Impossible with fewer changes than permits. The next session
+                // asks about this one.
+                if let Ok(mut turns) = lane.unsettled.lock() {
+                    turns.insert(effect, turn);
+                }
+                session.handle.fence();
+                continue;
+            };
+            let mutation = OriginMutation {
+                store: Arc::clone(&self.store),
+                work: Arc::clone(&self.work),
+                place: Arc::new(ChangePlace {
+                    session: session.clone(),
+                    effect: effect.clone().into(),
+                    settled: AtomicBool::new(false),
+                    turn: Some(turn),
+                    _place: place,
+                }),
+                effect: effect.clone(),
+                peer: session.peer.clone(),
+                handle: session.handle.clone(),
+                phase: MutationPhase::Queued,
+            };
+            let session = session.clone();
+            // If this session can't settle the change, or the coordinator stops,
+            // the place leaves it to the next session.
+            let _ = self.work.spawn(async move {
+                let pending = &session.origin.pending;
+                if let Ok(settlement) = mutation.reconcile_live(pending, Asked::<()>::JustNow).await
+                {
+                    session.origin.deliver_recovered(&effect, settlement);
+                }
+            });
+        }
     }
 
     /// Take a slot and record one intent before any write. The slot is free
@@ -790,9 +957,12 @@ impl<S: ClientStore> ClientCoordinator<S> {
             Ok::<_, CoordinatorError>(MutationSlot {
                 place: Arc::new(ChangePlace {
                     session: session.clone(),
-                    unsettled: AtomicBool::new(false),
-                    _turn: turn,
-                    _ordinary: ordinary,
+                    effect: OnceLock::new(),
+                    settled: AtomicBool::new(false),
+                    turn: Some(ChangeTurn {
+                        _turn: turn,
+                        _ordinary: ordinary,
+                    }),
                     _place: place,
                 }),
                 _send: Arc::new(send),
@@ -801,10 +971,13 @@ impl<S: ClientStore> ClientCoordinator<S> {
         let slot = tokio::select! {
             biased;
             () = self.work.stopping() => return Err(CoordinatorError::Stopped),
-            slot = slot => slot?,
+            slot = slot => Some(slot?),
+            // A change ahead of this one can keep its turn for much longer than
+            // this session lives.
+            () = session.takes_no_more_changes() => None,
         };
         session.check_takes_changes()?;
-        Ok(slot)
+        slot.ok_or(CoordinatorError::SessionReplaced)
     }
 
     /// Queue an origin frame that carries no mutation, independently of the
@@ -872,7 +1045,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
             } else {
                 // Store work can outlive its session. It holds the lane, too, so
                 // a peer never has two of them.
-                lanes.retain(|_, lane| Arc::strong_count(lane) > 1);
+                lanes.retain(|_, lane| Arc::strong_count(lane) > 1 || lane.keeps_turns());
                 let lane = Arc::new(PeerLane::default());
                 lanes.insert(peer.to_owned(), Arc::clone(&lane));
                 lane
@@ -886,6 +1059,16 @@ impl<S> Drop for ClientCoordinator<S> {
     fn drop(&mut self) {
         self.work.stop();
     }
+}
+
+/// Whether the computer was already asked about a change on this session.
+pub(crate) enum Asked<C = ()> {
+    /// Not yet. The call still counts as out on its session, for which this
+    /// holds its registration. It ends when the computer says that the change is
+    /// still running, because a session that rotates waits for all its calls.
+    NotYet(#[allow(dead_code)] C),
+    /// Yes, and the change was still running.
+    JustNow,
 }
 
 #[derive(PartialEq)]
@@ -933,7 +1116,8 @@ impl<S: ClientStore> OriginMutation<S> {
                     seq: intent_store.next_sequence()?,
                 };
                 // The store may report an error, or panic, after the commit.
-                held.place.unsettled.store(true, Ordering::Release);
+                // A place is for one change, so this is still empty.
+                let _ = held.place.effect.set(effect.clone());
                 intent_store.record_intent(&intent_peer, &effect, &module, &name)?;
                 Ok::<_, StoreError>(effect)
             })
@@ -1046,12 +1230,15 @@ impl<S: ClientStore> OriginMutation<S> {
     /// outcome uncertain (see [`crate::settles_on_live_session`]), with the
     /// `effect_status` request and settlement rules reconnect recovery uses
     /// ([`settle_live_effect`]). This mutation keeps its place meanwhile, which
-    /// keeps the recovery of another session out. The mutation is handed back
-    /// when the live session cannot settle it; the caller then closes the
-    /// session so reconnect recovery settles the row.
+    /// keeps the recovery of another session out. As long as the computer says
+    /// that it is still working on the change, this asks again.
+    ///
+    /// The mutation is handed back when the live session cannot settle it; the
+    /// caller then closes the session so reconnect recovery settles the row.
     pub(crate) async fn reconcile_live(
         self,
         pending: &PendingStatusQueries,
+        mut asked: Asked<impl Send>,
     ) -> Result<RecoverySettlement, Box<Self>> {
         if self.phase != MutationPhase::Queued {
             return Err(Box::new(self));
@@ -1061,29 +1248,61 @@ impl<S: ClientStore> OriginMutation<S> {
             Arc::clone(&self.work),
             Arc::clone(&self.place.session.lane.pacer),
         );
-        match settle_live_effect(
-            &self.store,
-            &self.peer.fingerprint,
-            &self.peer.ledger_epoch,
-            &self.handle,
-            pending,
-            Arc::new(()),
-            self.effect.clone(),
-            &permit,
-        )
-        .await
-        {
-            LiveReconcile::Settled(settlement) => {
-                self.place.settled();
-                publish_watermark(self.store, &self.work, self.peer, self.handle);
-                Ok(settlement)
+        let mut pause = FIRST_PAUSE;
+        let result = loop {
+            if matches!(asked, Asked::JustNow) {
+                if !self.may_ask_again(pause).await {
+                    break ReconcileResult::SessionClosed;
+                }
+                pause = (pause * 2).min(LONGEST_PAUSE);
             }
-            LiveReconcile::Fallback(result) => {
-                tracing::warn!(target: "fed_client", incarnation = %self.effect.incarnation,
-                    seq = self.effect.seq, ?result,
-                    "could not settle the mutation on the live session; closing it for reconnect recovery");
-                Err(Box::new(self))
+            match settle_live_effect(
+                &self.store,
+                &self.peer.fingerprint,
+                &self.peer.ledger_epoch,
+                &self.handle,
+                pending,
+                Arc::new(()),
+                self.effect.clone(),
+                &permit,
+                true,
+            )
+            .await
+            {
+                None => asked = Asked::JustNow,
+                Some(LiveReconcile::Settled(settlement)) => {
+                    self.place.settled();
+                    publish_watermark(self.store, &self.work, self.peer, self.handle);
+                    return Ok(settlement);
+                }
+                Some(LiveReconcile::Fallback(result)) => break result,
             }
+        };
+        if !matches!(result, ReconcileResult::SessionClosed) {
+            tracing::warn!(target: "fed_client", incarnation = %self.effect.incarnation,
+                seq = self.effect.seq, ?result,
+                "could not settle the mutation on the live session; closing it for reconnect recovery");
+        }
+        Err(Box::new(self))
+    }
+
+    /// Wait before the next question about a change that is still running.
+    /// `false` leaves the change to the next session.
+    async fn may_ask_again(&self, pause: Duration) -> bool {
+        let session = &self.place.session;
+        let mut gate = session.lane.gate.subscribe();
+        tokio::select! {
+            biased;
+            () = self.work.stopping() => false,
+            () = session.closed() => false,
+            () = async { let _ = gate.wait_for(|gate| gate.installing > 0).await; } => false,
+            () = async {
+                sleep(pause).await;
+                // A session that rotates sends nothing new. It ends soon.
+                if session.is_rotating() {
+                    std::future::pending::<()>().await;
+                }
+            } => true,
         }
     }
 
