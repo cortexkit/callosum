@@ -320,3 +320,128 @@ async fn roster_point_refresh_reads_and_publishes_in_one_blocking_pass() {
     drop((runtime, registry));
     finish(root, shared);
 }
+
+/// A registry row as the account service sends it: its counters start at 1 in every account.
+fn account_row(peer: PublicKey, enrollment: &str, generation: u64, addr: &str) -> RegistryRow {
+    let mut row = snapshot_registry_row(peer);
+    row.supersession_generation = Some(DecimalString::from(generation));
+    row.enrollment_id = enrollment.into();
+    let now_ms = unix_now_ms();
+    row.candidates = vec![Candidate {
+        kind: CandidateKind::Public,
+        provenance: CandidateProvenance::SelfReported,
+        addr: Some(addr.into()),
+        generation: DecimalString::from(generation),
+        observed_at_ms: DecimalString::from(now_ms),
+        expires_at_ms: DecimalString::from(now_ms + 600_000),
+    }];
+    row
+}
+
+fn sign_in(shared: &Shared, account: &str, key_seed: u8) -> Option<String> {
+    let pin = fed_core::rdv::AccountSigningKeyPair::from_seed(account, [key_seed; 32]).pin();
+    shared
+        .store
+        .set_sign_in_fields(&[
+            ("account_signing_key", serde_json::json!(pin)),
+            ("account_id", serde_json::json!(account)),
+        ])
+        .unwrap();
+    shared.store.qr_account_binding().unwrap()
+}
+
+/// Two devices leave one account and join another one. The other device's counters start again
+/// there, so what this computer kept from the old account must not outrank them.
+#[tokio::test]
+async fn a_device_met_again_in_another_account_brings_its_new_addresses() {
+    let (root, shared, registry) = test_registry("other-account-addresses");
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let addresses = || {
+        let rows = shared.store.rdv_candidates(peer).unwrap();
+        rows.into_iter()
+            .filter_map(|it| it.addr)
+            .collect::<Vec<_>>()
+    };
+    let first = sign_in(&shared, "01K00000000000000000000F01", 1);
+    let row = account_row(peer, "in-the-first", 40, "8.8.8.1:7841");
+    assert!(
+        registry
+            .apply_registry_snapshot_bound(&[row], 1, first)
+            .await
+    );
+    assert_eq!(addresses(), ["8.8.8.1:7841"]);
+
+    let second = sign_in(&shared, "01K00000000000000000000F02", 2);
+    let row = account_row(peer, "in-the-second", 2, "8.8.8.2:7841");
+    assert!(
+        registry
+            .apply_registry_snapshot_bound(&[row], 1, second)
+            .await
+    );
+    assert_eq!(addresses(), ["8.8.8.2:7841"]);
+    drop(registry);
+    finish(root, shared);
+}
+
+/// The counters can also meet: a phone's stays where joining put it.
+#[tokio::test]
+async fn equal_counters_in_two_accounts_do_not_keep_a_computer_off_the_second() {
+    let (root, shared, registry) = test_registry("other-account-same-counter");
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let first = sign_in(&shared, "01K00000000000000000000F01", 1);
+    let row = account_row(peer, "in-the-first", 2, "8.8.8.1:7841");
+    assert!(
+        registry
+            .apply_registry_snapshot_bound(&[row], 1, first)
+            .await
+    );
+
+    let second = sign_in(&shared, "01K00000000000000000000F02", 2);
+    let row = account_row(peer, "in-the-second", 2, "8.8.8.2:7841");
+    for session in 1..=3 {
+        assert!(
+            registry
+                .apply_registry_snapshot_bound(std::slice::from_ref(&row), 1, second.clone())
+                .await,
+            "session {session}: the device list of the new account was refused"
+        );
+    }
+    drop(registry);
+    finish(root, shared);
+}
+
+/// A device that was taken off the old account is a member of the new one.
+#[tokio::test]
+async fn a_removal_in_the_old_account_does_not_ban_a_member_of_the_new_one() {
+    let (root, shared, registry) = test_registry("other-account-removal");
+    let peer = DeviceKeypair::generate().unwrap().public();
+    let first = sign_in(&shared, "01K00000000000000000000F01", 1);
+    let row = account_row(peer, "in-the-first", 40, "8.8.8.1:7841");
+    assert!(
+        registry
+            .apply_registry_snapshot_bound(&[row], 1, first)
+            .await
+    );
+    assert!(
+        registry
+            .apply_tombstone(&LocalTombstoneRecord {
+                x25519_pubkey_hex: peer.to_hex(),
+                enrollment_id: "in-the-first".into(),
+                generation: DecimalString::from(1),
+                supersession_generation: Some(DecimalString::from(41)),
+                issued_at_ms: DecimalString::from(1),
+            })
+            .await
+    );
+
+    let second = sign_in(&shared, "01K00000000000000000000F02", 2);
+    let row = account_row(peer, "in-the-second", 2, "8.8.8.2:7841");
+    assert!(
+        registry
+            .apply_registry_snapshot_bound(&[row], 1, second)
+            .await
+    );
+    assert!(!shared.store.rdv_is_tombstoned(peer).unwrap());
+    drop(registry);
+    finish(root, shared);
+}

@@ -878,6 +878,39 @@ async fn an_enrollment_whose_answer_was_lost_is_sent_again_unchanged() {
     .unwrap();
 }
 
+/// The repeat of a lost request can be refused although the first one counted, for example because
+/// the sign-in ran out in between. The service gives the enrollment back only to the same key.
+#[tokio::test]
+async fn a_refused_repeat_keeps_the_key_of_the_lost_request() {
+    timeout(Duration::from_secs(30), async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let device = Arc::new(DeviceKeypair::generate().unwrap());
+        let store = Arc::new(Memory::default());
+        let push = Arc::new(LimitedPush::new(1));
+        let client = staged_enrollment_client(store.clone(), device, push.clone());
+        let peer = tokio::spawn(async move {
+            let key = reply_to_start_challenge(&listener).await;
+            let line = "POST /v1/device/enroll HTTP/1.1";
+            let (socket, ..) = read_request(&listener, line, "human").await;
+            drop(socket);
+            let refusal = json!({"error":"auth_failed","message":"expired"});
+            exchange_status(&listener, line, "human", "401 Unauthorized", refusal).await;
+            key
+        });
+        assert!(client.start(start_params(base, ACCOUNT)).await.is_err());
+        let key = peer.await.unwrap();
+        assert_eq!(
+            *push.keys.lock().unwrap(),
+            [key],
+            "the first request may have counted, so its key must stay"
+        );
+        assert_eq!(store.uncertain_enrollment_keys().unwrap(), [key.to_hex()]);
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn a_start_without_a_connection_says_so() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1994,4 +2027,47 @@ fn credential_pin_digest_uses_documented_length_prefixes() {
         cortexkit_fed_client::credential_pin_digest("account", &pin),
         "543c0852602d3d53ba36eaa0805ab1f49ca9e604aab658377783c695941a5b3d"
     );
+}
+
+/// The service answers an unexpected fault with a text beside the code (rdv-wire §3.6), and what
+/// stands in front of it answers with a page. Neither ends the wait for an approval.
+#[tokio::test]
+async fn poll_keeps_waiting_after_a_fault_as_the_service_reports_it() {
+    for (status, body) in [
+        (
+            "500 Internal Server Error",
+            r#"{"error":"internal","message":"internal"}"#,
+        ),
+        ("502 Bad Gateway", "<html>bad gateway</html>"),
+    ] {
+        timeout(Duration::from_secs(30), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let device = Arc::new(DeviceKeypair::generate().unwrap());
+            let saved = serde_json::to_vec(&PendingEnrollment {
+                enrollment: view(&device, false),
+                enrollment_token: "staged".into(),
+                enrollment_token_issued_at_ms: None,
+                control_url: url,
+                push_seal_pubkey_hex: None,
+            })
+            .unwrap();
+            let peer = tokio::spawn(async move {
+                let get = format!("GET /v1/device/enrollments/{ENROLLMENT} HTTP/1.1");
+                exchange_bytes(&listener, &get, "staged", status, body.as_bytes()).await;
+            });
+            let store = Arc::new(Memory::default());
+            store.0.lock().unwrap().pending = Some(saved);
+            let client = client(Arc::clone(&store), device, false).with_insecure_http(true);
+            let result = client.poll(None, 0).await;
+            peer.await.unwrap();
+            assert!(
+                matches!(&result, Ok(Some(EnrollmentOutcome::Pending { .. }))),
+                "{status}: {:?}",
+                result.err()
+            );
+        })
+        .await
+        .unwrap();
+    }
 }
