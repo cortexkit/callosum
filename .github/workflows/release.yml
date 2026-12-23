@@ -2,7 +2,9 @@ name: Release
 
 on:
   push:
-    tags: ['v*']
+    # Only version tags: the sample sets have tags of their own, and some of
+    # those names start with a v, too.
+    tags: ['v[0-9]*']
   # Rehearse build, signing and assembly without writing to GitHub Releases.
   workflow_dispatch:
 
