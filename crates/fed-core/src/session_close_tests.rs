@@ -1175,3 +1175,90 @@ async fn rotation_deadline_during_a_close_raises_no_rekey() {
     );
     task.abort();
 }
+
+/// The JSON header of the only frame that a driver writes after `close`.
+async fn only_header_after<F>(close: impl FnOnce(SessionHandle) -> F) -> serde_json::Value
+where
+    F: std::future::Future<Output = Result<(), SessionClosed>>,
+{
+    let (driver, handle, _events, mut peer, mut noise, _script) = scripted_driver().await;
+    close(handle.clone()).await.unwrap();
+    driver.run().await;
+    let record = read_outer_record(&mut peer).await.unwrap();
+    let frame = noise.decrypt_message(&record).unwrap();
+    assert!(
+        read_outer_record(&mut peer).await.is_err(),
+        "one frame only"
+    );
+    let header_len = u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
+    serde_json::from_slice(&frame[4..4 + header_len]).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_restarting_bye_carries_the_member() {
+    let restarting = only_header_after(|handle| async move { handle.bye_restarting().await }).await;
+    assert_eq!(
+        restarting,
+        serde_json::json!({
+            "type": "bye", "code": "fed_shutdown", "message": "", "restarting": true
+        })
+    );
+    // Absent everywhere else, not `false`.
+    for code in ["fed_shutdown", "fed_rekey"] {
+        let plain = only_header_after(|handle| async move { handle.bye(code).await }).await;
+        assert_eq!(
+            plain,
+            serde_json::json!({ "type": "bye", "code": code, "message": "" })
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peers_restarting_bye_closes_like_any_other_and_sets_the_flag() {
+    for (header, expected) in [
+        (
+            r#"{"type":"bye","code":"fed_shutdown","restarting":true}"#,
+            true,
+        ),
+        (r#"{"type":"bye","code":"fed_shutdown"}"#, false),
+        (
+            r#"{"type":"bye","code":"fed_shutdown","restarting":false}"#,
+            false,
+        ),
+        (
+            r#"{"type":"bye","code":"fed_shutdown","restarting":null}"#,
+            false,
+        ),
+        (
+            r#"{"type":"bye","code":"fed_shutdown","restarting":"true"}"#,
+            false,
+        ),
+        (
+            r#"{"type":"bye","code":"fed_shutdown","restarting":1}"#,
+            false,
+        ),
+        (
+            r#"{"type":"bye","code":"fed_rekey","restarting":true}"#,
+            false,
+        ),
+    ] {
+        let (driver, handle, mut events, _peer, mut noise, script) = scripted_driver().await;
+        script_record(
+            &script,
+            &mut noise,
+            &encode_frame(header.as_bytes(), &[]).unwrap(),
+        );
+        assert!(!handle.peer_restarting());
+        driver.run().await;
+        let code = if header.contains("fed_rekey") {
+            "fed_rekey"
+        } else {
+            "fed_shutdown"
+        };
+        assert!(
+            matches!(events.try_recv(), Ok(SessionEvent::Closed(CloseReason::PeerBye { code: said })) if said == code),
+            "{header}"
+        );
+        assert_eq!(handle.peer_restarting(), expected, "{header}");
+    }
+}
