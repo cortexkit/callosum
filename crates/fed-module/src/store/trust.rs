@@ -1694,7 +1694,7 @@ fn check_trust_document_machine(
     Err(trust_error(format!(
         "document was exported on machine {recorded} but {found}; if this machine is \
          the restore of {recorded}, run `ck machine adopt {recorded}`, re-run the \
-         import, then start the daemon"
+         import, then start Connected Devices"
     )))
 }
 

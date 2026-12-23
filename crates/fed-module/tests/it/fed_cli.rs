@@ -495,7 +495,7 @@ fn devices_list_help_explains_account_devices_and_json_option() {
         "{list_text}"
     );
     assert!(
-        !list_text.contains("synced copy") && !list_text.contains("let the daemon sync"),
+        !list_text.contains("synced copy") && !list_text.contains("let Connected Devices read"),
         "{list_text}"
     );
 
@@ -518,7 +518,7 @@ fn devices_list_help_explains_account_devices_and_json_option() {
         "{remove_text}"
     );
     assert!(
-        !remove_text.contains("synced copy") && !remove_text.contains("let the daemon sync"),
+        !remove_text.contains("synced copy") && !remove_text.contains("let Connected Devices read"),
         "{remove_text}"
     );
 }

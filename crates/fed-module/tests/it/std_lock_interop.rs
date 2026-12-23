@@ -164,7 +164,7 @@ fn a_std_exclusive_lock_blocks_both_daemon_lease_kinds() {
 }
 
 /// Callosum's own probe, not just the std primitive: a trust export next to a
-/// lease a daemon holds must refuse with the "held by a daemon" message rather
+/// lease a daemon holds must refuse with the "held by a running Connected Devices" message rather
 /// than a generic lock error, and must no longer refuse because of that lease
 /// once it is released.
 #[test]
@@ -184,7 +184,9 @@ fn trust_export_reports_a_daemon_lease_as_held() {
         Err(error) => error.to_string(),
     };
     assert!(
-        refused.contains(&format!("lease '{lease_name}' is held by a daemon")),
+        refused.contains(&format!(
+            "lease '{lease_name}' is held by a running Connected Devices"
+        )),
         "export did not report the daemon lease as held: {refused}"
     );
     drop(held);
@@ -193,7 +195,7 @@ fn trust_export_reports_a_daemon_lease_as_held() {
     if let Err(error) = fed_module::store::export_trust_document(&store_path) {
         let after = error.to_string();
         assert!(
-            !after.contains("held by a daemon") && !after.contains("acquire shared lease"),
+            !after.contains("held by a running") && !after.contains("acquire shared lease"),
             "export still refused on the released lease: {after}"
         );
     }
