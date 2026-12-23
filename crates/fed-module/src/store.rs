@@ -1991,6 +1991,9 @@ pub enum FaultPoint {
     AfterLedgerPruneRowsBeforeCounter,
     AfterLedgerAbandonRowsBeforeCounter,
     BeforeLedgerCommit,
+    /// On the thread that admits a call, before it takes any lock of the store.
+    #[cfg(test)]
+    BeforeLedgerAdmission,
     #[cfg(test)]
     BeforeLedgerClaimLookup,
     #[cfg(test)]

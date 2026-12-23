@@ -10,7 +10,7 @@ use fed_core::{
 use futures_util::{Stream, StreamExt};
 use serde::Serialize;
 
-use crate::{ClientCoordinator, ClientStore, OriginRequest, OriginSession};
+use crate::{ChangeOrder, ClientCoordinator, ClientStore, OriginRequest, OriginSession};
 
 const MODULE: &str = "callosum";
 const WATCH: &str = "callosum.remote_pairing_offer_watch";
@@ -93,9 +93,10 @@ impl<S: ClientStore> PairedChannel<S> {
             surface: CallSurface::Management,
             body,
         };
+        let order = ChangeOrder::InTurn(MODULE.to_owned());
         let terminal = self
             .engine
-            .call_mutating(&self.session, MODULE, request, CALL_DEADLINE_MS)
+            .call_mutating(&self.session, MODULE, request, order, CALL_DEADLINE_MS)
             .await
             .map_err(|_| BatchChannelError::Closed)?;
         if terminal.kind != CallFrameKind::Response {

@@ -13,7 +13,7 @@ const AFTER_LAST_BYTE: Duration = Duration::from_secs(1);
 const RECORD_GAP: Duration = Duration::from_secs(5);
 
 pub(super) type Change = JoinHandle<Result<(Terminal, MutationVerdict), OriginCallError>>;
-type Opening = JoinHandle<Result<OriginSession, LeafSessionError>>;
+pub(super) type Opening = JoinHandle<Result<OriginSession, LeafSessionError>>;
 
 pub(super) fn secs(count: u64) -> Duration {
     Duration::from_secs(count)
@@ -39,12 +39,25 @@ pub(super) struct SlowComputer {
     noise: NoiseSession,
     assembler: FrameAssembler,
     frames: VecDeque<FedFrame>,
+    /// The settled prefixes that the phone has confirmed.
+    pub(super) confirmed: Vec<EffectRef>,
 }
 
 impl SlowComputer {
     pub(super) async fn connect(client: &Arc<Client>, keys: &Keys) -> (Opening, Self) {
+        Self::connect_as(client, keys, serving_hello(), 1 << 20).await
+    }
+
+    /// Connect with this hello of the computer. The phone can write `room`
+    /// bytes ahead of what the computer reads.
+    pub(super) async fn connect_as(
+        client: &Arc<Client>,
+        keys: &Keys,
+        hello: HelloParams,
+        room: usize,
+    ) -> (Opening, Self) {
         let ((local, leaf_noise), (mut stream, mut noise)) =
-            leaf_transport_with_keys(keys.phone.clone(), keys.computer.clone()).await;
+            leaf_transport_with_room(keys.phone.clone(), keys.computer.clone(), room).await;
         let computer = keys.computer.public();
         client
             .store_call(move |store| store.pin_peer(computer))
@@ -58,7 +71,7 @@ impl SlowComputer {
                     .await
             }
         });
-        exchange_hello(&mut stream, &mut noise, &serving_hello())
+        exchange_hello(&mut stream, &mut noise, &hello)
             .await
             .unwrap();
         let computer = Self {
@@ -66,6 +79,7 @@ impl SlowComputer {
             noise,
             assembler: FrameAssembler::new(1 << 20),
             frames: VecDeque::new(),
+            confirmed: Vec::new(),
         };
         (opening, computer)
     }
@@ -73,10 +87,21 @@ impl SlowComputer {
     /// Connect and make the catalog known. Nothing waits for recovery.
     pub(super) async fn ready(client: &Arc<Client>, keys: &Keys) -> (OriginSession, Self) {
         let (opening, mut computer) = Self::connect(client, keys).await;
-        let session = opening.await.unwrap().unwrap();
-        computer.send(&catalog_header(1), &catalog(0)).await;
-        session.wait_for_catalog_change(None).await.unwrap();
+        let session = computer.opened(opening, 1).await;
         (session, computer)
+    }
+
+    /// Wait for the end of the installation and make the catalog known.
+    pub(super) async fn opened(&mut self, opening: Opening, catalogs: u64) -> OriginSession {
+        let session = opening.await.unwrap().unwrap();
+        self.send(&catalog_header(catalogs), &catalog(0)).await;
+        session.wait_for_catalog_change(None).await.unwrap();
+        session
+    }
+
+    /// Drop the connection without a goodbye.
+    pub(super) fn hang_up(&mut self) {
+        self.stream = tokio::io::duplex(1).0;
     }
 
     pub(super) async fn send(&mut self, header: &[u8], body: &[u8]) {
@@ -102,22 +127,43 @@ impl SlowComputer {
 
     /// The next frame that isn't about the connection itself.
     pub(super) async fn next(&mut self) -> FedHeader {
+        self.next_frame().await.header
+    }
+
+    pub(super) async fn next_frame(&mut self) -> FedFrame {
         loop {
-            while let Some(frame) = self.frames.pop_front() {
-                if !matches!(
-                    frame.header,
-                    FedHeader::Catalog { .. } | FedHeader::Keepalive { .. }
-                ) {
-                    return frame.header;
-                }
+            if let Some(frame) = self.take_frame() {
+                return frame;
             }
-            let mut bytes = Vec::new();
-            timeout(GUARD, self.noise.recv_chunk(&mut self.stream, &mut bytes))
+            timeout(GUARD, self.read_record())
                 .await
-                .expect("the phone sends a frame")
-                .unwrap();
-            self.frames.extend(self.assembler.feed(&bytes).unwrap());
+                .expect("the phone sends a frame");
         }
+    }
+
+    /// Like [`Self::next_frame`], but only from what was read already.
+    pub(super) fn take_frame(&mut self) -> Option<FedFrame> {
+        while let Some(frame) = self.frames.pop_front() {
+            match frame.header {
+                FedHeader::Catalog { .. } => {}
+                FedHeader::Keepalive {
+                    confirmed_watermark,
+                    ..
+                } => self.confirmed.extend(confirmed_watermark),
+                _ => return Some(frame),
+            }
+        }
+        None
+    }
+
+    pub(super) fn has_frame(&self) -> bool {
+        !self.frames.is_empty()
+    }
+
+    pub(super) async fn read_record(&mut self) {
+        let mut bytes = Vec::new();
+        self.receive(&mut bytes).await;
+        self.frames.extend(self.assembler.feed(&bytes).unwrap());
     }
 
     pub(super) async fn receive(&mut self, bytes: &mut Vec<u8>) {
@@ -155,6 +201,18 @@ fn catalog(padding: usize) -> Vec<u8> {
     .unwrap()
 }
 
+/// An answer whose body didn't fit into the session.
+pub(super) fn reply_without_body(effect: &EffectRef) -> Vec<u8> {
+    call_frame_header(
+        &effect.incarnation,
+        effect.seq,
+        "response",
+        true,
+        true,
+        true,
+    )
+}
+
 pub(super) fn reply(effect: &EffectRef) -> Vec<u8> {
     call_frame_header(
         &effect.incarnation,
@@ -179,7 +237,7 @@ pub(super) fn recorded(effect: &EffectRef) -> Vec<u8> {
 }
 
 /// A call that also reports how long it took.
-fn read(
+pub(super) fn read(
     client: &Arc<Client>,
     session: &OriginSession,
 ) -> JoinHandle<(Result<Terminal, OriginCallError>, Duration)> {
@@ -208,7 +266,7 @@ pub(super) fn change(client: &Arc<Client>, session: &OriginSession) -> Change {
             body: br#"{"method":"put","params":{}}"#.to_vec(),
         };
         client
-            .call_mutating_with_verdict(&session, "remote", request, PATIENCE_MS)
+            .call_mutating_with_verdict(&session, "remote", request, in_turn(), PATIENCE_MS)
             .await
     })
 }
@@ -227,6 +285,10 @@ pub(super) fn assert_given_up<T: std::fmt::Debug>(
     assert!(
         matches!(&result, Err(OriginCallError::OutcomeUnknown { effect, .. }) if effect == call),
         "{result:?}"
+    );
+    assert_eq!(
+        unknown_cause(&result.unwrap_err()),
+        UnknownCause::DeadlinePassed
     );
 }
 

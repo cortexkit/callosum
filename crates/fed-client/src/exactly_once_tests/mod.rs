@@ -6,11 +6,11 @@ use std::{
 
 use cortexkit_fed_client::{
     pending_status_queries, AppliedCatalog, AppliedModule, AppliedOperation, AppliedTool,
-    ClientCoordinator, ClientStore, CoordinatorError, LeafSessionError, MutationVerdict,
-    OperationDelivery, OperationKind, OriginCallError, OriginRequest, OriginSession, PeerEpoch,
-    PendingStatusQueries, ReconcileResult, SendLogRow, SendLogState, SettlementTransition,
-    StatusQueryAnswer, StoreError, StoreIdentity, Terminal, ToolExecutionMode,
-    UnrecordedSettlement, WatchError,
+    ChangeOrder, ClientCoordinator, ClientStore, CoordinatorError, LeafSessionError,
+    MutationVerdict, OperationDelivery, OperationKind, OriginCallError, OriginRequest,
+    OriginSession, PeerEpoch, PendingStatusQueries, ReconcileResult, SendLogRow, SendLogState,
+    SettlementTransition, StatusQueryAnswer, StoreError, StoreIdentity, Terminal,
+    ToolExecutionMode, UnknownCause, UnrecordedSettlement, WatchError,
 };
 use fed_core::{
     cpair::MachineId,
@@ -60,6 +60,8 @@ mod routed;
 mod scripted_cloud;
 #[path = "session_proof.rs"]
 mod session_proof;
+#[path = "several_changes.rs"]
+mod several_changes;
 #[path = "dial/status.rs"]
 mod status;
 #[path = "store_rules/mod.rs"]
@@ -95,6 +97,21 @@ struct State {
     reenrolled: HashMap<PublicKey, u64>,
     tombstone_lookup_failed: bool,
     pairing: HashMap<PublicKey, cortexkit_fed_client::remote_pairing::PairingRecord>,
+    /// Each number that was given out and each change that was saved.
+    journal: Vec<(Step, u64)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    Number,
+    Save,
+}
+
+/// What a store does right after it has saved a change.
+#[derive(Clone, Copy, Debug)]
+enum AfterSave {
+    ReportsAnError,
+    Panics,
 }
 
 impl State {
@@ -124,6 +141,7 @@ struct MemoryStore<const MACHINE_IDS: bool = true> {
     next_pair_consume_pause: Mutex<Option<CommitPause>>,
     next_pair_match_pause: Mutex<Option<CommitPause>>,
     next_pair_commit_pause: Mutex<Option<CommitPause>>,
+    next_intent_fault: Mutex<Option<AfterSave>>,
     /// Makes the next pin write fail with a backend error.
     fail_next_pair_commit: std::sync::atomic::AtomicBool,
 }
@@ -158,6 +176,7 @@ impl<const MACHINE_IDS: bool> MemoryStore<MACHINE_IDS> {
             next_pair_consume_pause: Mutex::default(),
             next_pair_match_pause: Mutex::default(),
             next_pair_commit_pause: Mutex::default(),
+            next_intent_fault: Mutex::default(),
             fail_next_pair_commit: Default::default(),
         })
     }
@@ -200,7 +219,9 @@ impl<const MACHINE_IDS: bool> ClientStore for MemoryStore<MACHINE_IDS> {
         }
         let mut log = self.state.lock().unwrap();
         log.sequence += 1;
-        Ok(log.sequence)
+        let number = log.sequence;
+        log.journal.push((Step::Number, number));
+        Ok(number)
     }
 
     fn next_catalog_generation(&self) -> Result<u64, StoreError> {
@@ -221,7 +242,9 @@ impl<const MACHINE_IDS: bool> ClientStore for MemoryStore<MACHINE_IDS> {
             entered.send(()).unwrap();
             self.runtime.block_on(resume).unwrap();
         }
-        let old = self.state.lock().unwrap().rows.insert(
+        let mut log = self.state.lock().unwrap();
+        log.journal.push((Step::Save, effect.seq));
+        let old = log.rows.insert(
             effect.seq,
             (
                 peer.fingerprint.clone(),
@@ -234,8 +257,16 @@ impl<const MACHINE_IDS: bool> ClientStore for MemoryStore<MACHINE_IDS> {
                 },
             ),
         );
+        drop(log);
         assert!(old.is_none());
-        Ok(())
+        let fault = self.next_intent_fault.lock().unwrap().take();
+        match fault {
+            Some(AfterSave::ReportsAnError) => Err(StoreError::Backend(
+                "injected error after the commit".into(),
+            )),
+            Some(AfterSave::Panics) => panic!("injected panic after the commit"),
+            None => Ok(()),
+        }
     }
 
     fn effect(&self, effect: &EffectRef) -> Result<Option<SendLogRow>, StoreError> {
@@ -385,6 +416,13 @@ impl<const MACHINE_IDS: bool> ClientStore for MemoryStore<MACHINE_IDS> {
         }
         self.state.lock().unwrap().pins.insert(peer);
         Ok(())
+    }
+}
+
+fn effect_with(effect: &EffectRef, seq: u64) -> EffectRef {
+    EffectRef {
+        seq,
+        ..effect.clone()
     }
 }
 
@@ -867,7 +905,7 @@ async fn omitted_live_terminal_leaves_effect_for_recovery() {
 }
 
 #[tokio::test]
-async fn recovery_barrier_blocks_every_mutating_session_but_not_pure_calls() {
+async fn recovery_barrier_blocks_changes_on_every_session_until_it_is_through() {
     let client = Arc::new(Client::new(MemoryStore::new()));
     let mut incumbent = Wire::connect(&client, true).await;
     let session = incumbent.install(&client).await;
@@ -887,17 +925,7 @@ async fn recovery_barrier_blocks_every_mutating_session_but_not_pure_calls() {
     });
     assert!(timeout(ABSENCE, &mut old_mutation).await.is_err());
     assert!(timeout(ABSENCE, successor.at_peer.recv()).await.is_err());
-    assert!(timeout(ABSENCE, incumbent.at_peer.recv()).await.is_err());
 
-    let pure = EffectRef {
-        incarnation: ORIGIN_INCARNATION.into(),
-        seq: 40,
-    };
-    client
-        .send_pure(&session, call(&pure, false))
-        .await
-        .unwrap();
-    incumbent.expect_call(&pure, false).await;
     successor
         .status(&effect, EffectStatusKind::Recorded, true)
         .await;
@@ -915,7 +943,7 @@ async fn recovery_barrier_blocks_every_mutating_session_but_not_pure_calls() {
 }
 
 #[tokio::test]
-async fn failed_successor_install_preserves_incumbent_mutation_lane() {
+async fn an_installation_ends_the_previous_session_before_its_first_question() {
     let client = Arc::new(Client::new(MemoryStore::new()));
     let mut wire = Wire::connect(&client, true).await;
     let incumbent = wire.install(&client).await;
@@ -935,18 +963,30 @@ async fn failed_successor_install_preserves_incumbent_mutation_lane() {
     let mut successor = Wire::connect(&client, true).await;
     let install = successor.spawn_install(Arc::clone(&client));
     successor.expect_status(&effect).await;
+    // Whatever the previous session still sent could make the answer untrue.
+    let late = call(&effect_with(&effect, 40), false);
+    assert!(matches!(
+        client.send_pure(&incumbent, late).await,
+        Err(CoordinatorError::Send(_))
+    ));
     successor.peer.fence();
     assert!(timeout(GUARD, install).await.unwrap().unwrap().is_err());
 
-    let next = timeout(
-        GUARD,
-        client.begin_mutation(&incumbent, "remote".into(), "run".into()),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(next.effect().seq, effect.seq + 1);
-    next.settle_never_written().await.unwrap();
+    // The failed installation doesn't bring it back, and the next one works.
+    assert!(matches!(
+        client
+            .begin_mutation(&incumbent, "remote".into(), "run".into())
+            .await,
+        Err(CoordinatorError::Recovery(ReconcileResult::SessionClosed))
+    ));
+    let mut next = Wire::connect(&client, true).await;
+    let install = next.spawn_install(Arc::clone(&client));
+    next.expect_status(&effect).await;
+    next.status(&effect, EffectStatusKind::Recorded, true).await;
+    let session = timeout(GUARD, install).await.unwrap().unwrap().unwrap();
+    let (later, mutation) = start_mutation(&client, &session, &mut next).await;
+    assert_eq!(later.seq, effect.seq + 1);
+    drop(mutation);
 }
 
 #[tokio::test]
@@ -1227,6 +1267,18 @@ async fn unary_chunk(
         .await
 }
 
+fn unknown_cause(error: &OriginCallError) -> UnknownCause {
+    match error {
+        OriginCallError::OutcomeUnknown { cause, .. } => *cause,
+        other => panic!("the outcome is known: {other:?}"),
+    }
+}
+
+/// One change after the other.
+fn in_turn() -> ChangeOrder {
+    ChangeOrder::InTurn(String::new())
+}
+
 fn framed_chunk() -> OriginRequest {
     OriginRequest::Framed {
         head: CHUNK_HEAD.to_vec(),
@@ -1300,6 +1352,7 @@ async fn origin_call_classification_refuses_mutating_pure_paths_and_sends_unlist
                         surface: CallSurface::Management,
                         body: unlisted.to_vec(),
                     },
+                    in_turn(),
                     ORIGIN_DEADLINE_MS,
                 )
                 .await
@@ -1389,7 +1442,13 @@ async fn origin_call_framed_mutation_waits_for_intent_and_settlement_acknowledgm
         let client = Arc::clone(&client);
         async move {
             client
-                .call_mutating_with_verdict(&session, "remote", framed_chunk(), ORIGIN_DEADLINE_MS)
+                .call_mutating_with_verdict(
+                    &session,
+                    "remote",
+                    framed_chunk(),
+                    in_turn(),
+                    ORIGIN_DEADLINE_MS,
+                )
                 .await
         }
     });
@@ -1455,7 +1514,13 @@ async fn assert_cancelled_before_enqueue(full_writer: bool) {
         let session = session.clone();
         tokio::spawn(async move {
             client
-                .call_mutating(&session, "remote", framed_chunk(), ORIGIN_DEADLINE_MS)
+                .call_mutating(
+                    &session,
+                    "remote",
+                    framed_chunk(),
+                    in_turn(),
+                    ORIGIN_DEADLINE_MS,
+                )
                 .await
         })
     };
@@ -1467,7 +1532,7 @@ async fn assert_cancelled_before_enqueue(full_writer: bool) {
         }
         None => {
             timeout(GUARD, async {
-                while !session.origin.has_recovery_waiter() {
+                while !session.a_change_is_sending() {
                     tokio::task::yield_now().await;
                 }
             })
@@ -1492,15 +1557,15 @@ async fn assert_cancelled_before_enqueue(full_writer: bool) {
     })
     .await
     .unwrap();
-    assert_eq!(effect.seq, 2, "only the second mutation may reach the peer");
-    let first_effect = EffectRef {
-        seq: 1,
-        ..effect.clone()
-    };
-    assert!(matches!(
-        row_state(&client, first_effect).await,
-        SendLogState::NotSent
-    ));
+    if full_writer {
+        assert_eq!(effect.seq, 1, "waiting for room uses up no number");
+    } else {
+        assert_eq!(effect.seq, 2, "only the second mutation may reach the peer");
+        assert!(matches!(
+            row_state(&client, effect_with(&effect, 1)).await,
+            SendLogState::NotSent
+        ));
+    }
     wire.write_terminal(&effect, &busy()).await;
     assert_eq!(
         timeout(GUARD, second).await.unwrap().unwrap().unwrap(),
@@ -1520,7 +1585,13 @@ async fn origin_call_rechecks_catalog_after_intent_before_enqueueing() {
         let client = Arc::clone(&client);
         async move {
             client
-                .call_mutating(&session, "remote", framed_chunk(), ORIGIN_DEADLINE_MS)
+                .call_mutating(
+                    &session,
+                    "remote",
+                    framed_chunk(),
+                    in_turn(),
+                    ORIGIN_DEADLINE_MS,
+                )
                 .await
         }
     });
@@ -1588,6 +1659,7 @@ async fn lost_written_pure_call_carries_effect_tag() {
     let sent = timeout(GUARD, call).await.unwrap().unwrap().unwrap_err();
     let unsent = unary_chunk(&client, &session).await.unwrap_err();
     assert!(matches!(unsent, OriginCallError::SessionClosed));
+    assert_eq!(unknown_cause(&sent), UnknownCause::ConnectionEnded);
     assert!(
         sent.to_string()
             .ends_with(&format!("[effect:{}:{}]", effect.incarnation, effect.seq)),
@@ -1661,7 +1733,7 @@ async fn assert_dropped_mutation_lifecycle(late_terminal: bool) {
                 1000
             };
             client
-                .call_mutating(&session, "remote", framed_chunk(), deadline)
+                .call_mutating(&session, "remote", framed_chunk(), in_turn(), deadline)
                 .await
         }
     });
@@ -1769,7 +1841,13 @@ fn spawn_short_mutation(
     let client = Arc::clone(client);
     tokio::spawn(async move {
         client
-            .call_mutating_with_verdict(&session, "remote", framed_chunk(), SHORT_CALL_MS)
+            .call_mutating_with_verdict(
+                &session,
+                "remote",
+                framed_chunk(),
+                in_turn(),
+                SHORT_CALL_MS,
+            )
             .await
     })
 }
@@ -1904,7 +1982,7 @@ async fn assert_uncertain_mutation_retires_transport(reply: bool) {
         let client = Arc::clone(&client);
         async move {
             client
-                .call_mutating(&session, "remote", framed_chunk(), deadline_ms)
+                .call_mutating(&session, "remote", framed_chunk(), in_turn(), deadline_ms)
                 .await
         }
     });
@@ -1990,7 +2068,13 @@ async fn start_mutation_with_advisory(
         let session = session.clone();
         async move {
             client
-                .call_mutating_with_verdict(&session, "remote", framed_chunk(), ORIGIN_DEADLINE_MS)
+                .call_mutating_with_verdict(
+                    &session,
+                    "remote",
+                    framed_chunk(),
+                    in_turn(),
+                    ORIGIN_DEADLINE_MS,
+                )
                 .await
         }
     });
@@ -2069,7 +2153,13 @@ async fn origin_mutation_advisory_releases_lane_for_next_write() {
         let session = session.clone();
         async move {
             client
-                .call_mutating(&session, "remote", framed_chunk(), ORIGIN_DEADLINE_MS)
+                .call_mutating(
+                    &session,
+                    "remote",
+                    framed_chunk(),
+                    in_turn(),
+                    ORIGIN_DEADLINE_MS,
+                )
                 .await
         }
     });
@@ -2112,7 +2202,13 @@ async fn failed_live_settlement_identifies_effect_and_retires_for_recovery() {
         let client = Arc::clone(&client);
         tokio::spawn(async move {
             client
-                .call_mutating(&session, "remote", framed_chunk(), ORIGIN_DEADLINE_MS)
+                .call_mutating(
+                    &session,
+                    "remote",
+                    framed_chunk(),
+                    in_turn(),
+                    ORIGIN_DEADLINE_MS,
+                )
                 .await
         })
     };
@@ -2175,7 +2271,13 @@ async fn origin_call_recovers_an_opaque_response_without_resending() {
         let session = session.clone();
         async move {
             client
-                .call_mutating(&session, "remote", framed_chunk(), ORIGIN_DEADLINE_MS)
+                .call_mutating(
+                    &session,
+                    "remote",
+                    framed_chunk(),
+                    in_turn(),
+                    ORIGIN_DEADLINE_MS,
+                )
                 .await
         }
     });
@@ -2230,7 +2332,13 @@ async fn origin_call_mutating_verdict_recorded_error_recovery() {
         let client = Arc::clone(&client);
         async move {
             client
-                .call_mutating_with_verdict(&session, "remote", framed_chunk(), ORIGIN_DEADLINE_MS)
+                .call_mutating_with_verdict(
+                    &session,
+                    "remote",
+                    framed_chunk(),
+                    in_turn(),
+                    ORIGIN_DEADLINE_MS,
+                )
                 .await
         }
     });
@@ -2376,7 +2484,13 @@ async fn assert_live_mutation_verdict(terminal: Terminal, expected_verdict: Muta
         let client = Arc::clone(&client);
         async move {
             client
-                .call_mutating_with_verdict(&session, "remote", framed_chunk(), ORIGIN_DEADLINE_MS)
+                .call_mutating_with_verdict(
+                    &session,
+                    "remote",
+                    framed_chunk(),
+                    in_turn(),
+                    ORIGIN_DEADLINE_MS,
+                )
                 .await
         }
     });
@@ -2409,7 +2523,16 @@ async fn leaf_transport_with_keys(
     leaf_key: Arc<DeviceKeypair>,
     server_key: Arc<DeviceKeypair>,
 ) -> ((DuplexStream, NoiseSession), (DuplexStream, NoiseSession)) {
-    let (mut local, mut remote) = tokio::io::duplex(1 << 20);
+    leaf_transport_with_room(leaf_key, server_key, 1 << 20).await
+}
+
+/// `room` is how many bytes a side can write before the other one reads.
+async fn leaf_transport_with_room(
+    leaf_key: Arc<DeviceKeypair>,
+    server_key: Arc<DeviceKeypair>,
+    room: usize,
+) -> ((DuplexStream, NoiseSession), (DuplexStream, NoiseSession)) {
+    let (mut local, mut remote) = tokio::io::duplex(room);
     let pins = [leaf_key.public()];
     let (leaf_noise, server_noise) = timeout(GUARD, async {
         tokio::join!(
@@ -2656,10 +2779,12 @@ async fn leaf_applied_catalog_projects_translated_entries_and_notifies_until_clo
 #[tokio::test]
 async fn leaf_catalog_history_retains_only_current_and_live_incarnations() {
     let client = Arc::new(Client::new(MemoryStore::new()));
+    // An installation ends the session before it. Its owner can notice that
+    // later, and until then the session counts.
     let first = Wire::connect_origin(&client, true, true).await;
-    let first = first.install_origin(&client).await;
+    let first = first.install(&client).await;
     let overlap = Wire::connect_origin(&client, true, true).await;
-    let overlap = overlap.install_origin(&client).await;
+    let overlap = overlap.install(&client).await;
     let empty = br#"{"modules":[]}"#;
     assert!(first.apply_catalog(10, empty).unwrap());
     assert!(!overlap.apply_catalog(10, empty).unwrap());
@@ -3082,6 +3207,7 @@ async fn assert_leaf_startup_recovery(v2: bool) {
                         surface: CallSurface::Management,
                         body: br#"{"method":"write","params":{}}"#.to_vec(),
                     },
+                    in_turn(),
                     ORIGIN_DEADLINE_MS,
                 )
                 .await
@@ -3637,6 +3763,7 @@ async fn leaf_shutdown_with_pending_mutation_preserves_bye_and_unsettled_row() {
                         surface: CallSurface::Management,
                         body: br#"{"method":"put","params":{}}"#.to_vec(),
                     },
+                    in_turn(),
                     ORIGIN_DEADLINE_MS,
                 )
                 .await

@@ -11,7 +11,7 @@ use cortexkit_fed_client::{
         BatchHandle, BatchHooks, PairingDetails, PairingHooks, PairingRecord, PairingState,
         PairingTarget, RemotePairing, RemotePairingStore,
     },
-    ClientCoordinator, ClientStore, LeafDialConfig, LeafSessionError, OriginCallError,
+    ChangeOrder, ClientCoordinator, ClientStore, LeafDialConfig, LeafSessionError, OriginCallError,
     OriginRequest, OriginSession, ReconnectingSession, SendLogState, Terminal, Watch, WatchError,
 };
 use fed_app_stdio::MemoryStore;
@@ -374,6 +374,10 @@ fn assert_response(terminal: &Terminal, binary: bool, body: &[u8]) {
     assert_eq!(terminal.body, body);
 }
 
+fn in_turn() -> ChangeOrder {
+    ChangeOrder::InTurn(String::new())
+}
+
 fn mutation() -> OriginRequest {
     OriginRequest::Unary {
         surface: CallSurface::Tool,
@@ -524,7 +528,7 @@ async fn reference_app_pairs_calls_watches_and_recovers() {
     let mut watches = drop_watch_holds_slot_until_target_end(&session, &carrier, &probe).await;
     let watch_opens = probe.opened();
     carrier.pass_downstream(false);
-    let focal = leaf.call_mutating(&session, "modeflip", mutation(), CALL_MS);
+    let focal = leaf.call_mutating(&session, "modeflip", mutation(), in_turn(), CALL_MS);
     let drive_loss = async {
         mutating.journal.wait_entered(WAIT).await;
         assert_eq!(mutating.journal.counts(), (1, 0));
@@ -569,7 +573,7 @@ async fn reference_app_pairs_calls_watches_and_recovers() {
             loop {
                 let successor = link.session().await.unwrap();
                 match leaf
-                    .call_mutating(&successor, "modeflip", mutation(), CALL_MS)
+                    .call_mutating(&successor, "modeflip", mutation(), in_turn(), CALL_MS)
                     .await
                 {
                     Ok(terminal) => break terminal,

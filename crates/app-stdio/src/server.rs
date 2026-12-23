@@ -227,7 +227,11 @@ impl Request {
             }
             Op::PairConfirm { pair, accepted } => self.pair_confirm(&pair, accepted),
             Op::Catalog => self.device.catalog(&self.end).await,
-            Op::Call { target, timeout } => self.device.call(target, timeout, &self.end).await,
+            Op::Call {
+                target,
+                order,
+                timeout,
+            } => self.device.call(target, order, timeout, &self.end).await,
             Op::Watch(target) => self.device.watch(target, &self.end, &self.replies).await,
             Op::Unwatch { watch } => self.unwatch(&watch),
         }

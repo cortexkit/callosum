@@ -2760,6 +2760,8 @@ impl<D: LocalDispatch> Forwarder<D> {
         // dispatched before another copy can find the effect free.
         let blocking_hold = Arc::clone(&hold);
         let passes_drain = answers_presence(&call.module, surface_kind, &canonical.name);
+        #[cfg(test)]
+        let hooks = Arc::clone(&self.store);
         // From here until promotion, a release means the call never reached
         // its dispatch task: a committed row it leaves is recorded as never
         // dispatched, here or by the admission thread below.
@@ -2767,6 +2769,8 @@ impl<D: LocalDispatch> Forwarder<D> {
         let mut admission_task = crate::blocking::start_blocking("ledger admission", move || {
             let _hold = blocking_hold;
             let mut failure_guard = PrecommitFailureGuard::new(Arc::clone(&blocking_precommit));
+            #[cfg(test)]
+            hooks.fault_hooks().check(FaultPoint::BeforeLedgerAdmission);
             // After the daemon's drain notice no new call may start, so
             // no execution slot is granted. The check sits in the slot
             // step, not before the ledger transaction, because the ledger

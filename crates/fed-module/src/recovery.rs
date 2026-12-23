@@ -376,6 +376,26 @@ mod tests {
             peak_outstanding
         }
 
+        fn state(&self, effect: &EffectRef) -> String {
+            self.store.send_log_get(effect).unwrap().unwrap().state
+        }
+
+        fn watermark(&self) -> Option<EffectRef> {
+            self.store
+                .send_log_settled_watermark(&self.peer_fp)
+                .unwrap()
+        }
+
+        async fn wait_for_state(&self, effect: &EffectRef, state: &str) {
+            timeout(Duration::from_secs(30), async {
+                while self.state(effect) != state {
+                    sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{effect:?} is {} and not {state}", self.state(effect)));
+        }
+
         async fn wait_until_answer_consumed(&self, effect: &EffectRef) {
             timeout(Duration::from_secs(30), async {
                 while self.pending.lock().await.contains_key(effect) {
@@ -917,7 +937,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pipelined_reconciliation_settles_in_row_order_after_scrambled_replies() {
+    async fn pipelined_reconciliation_settles_each_row_with_its_own_answer_after_scrambled_replies()
+    {
         let mut harness = Harness::new().await;
         let effects = (1..=3)
             .map(|seq| harness.insert_unsettled(seq))
@@ -940,68 +961,34 @@ mod tests {
                 b"third".to_vec(),
             )
             .await;
-        harness.wait_until_answer_consumed(&effects[2]).await;
-        assert_eq!(
-            harness
-                .store
-                .send_log_get(&effects[2])
-                .unwrap()
-                .unwrap()
-                .state,
-            "intent",
-            "the third row must not settle before the first two"
-        );
+        harness.wait_for_state(&effects[2], "recorded").await;
+        for effect in &effects[..2] {
+            assert_eq!(harness.state(effect), "intent");
+        }
 
         harness
             .send_status(&effects[1], EffectStatusKind::Expired, None, true, vec![])
             .await;
-        harness.wait_until_answer_consumed(&effects[1]).await;
+        harness.wait_for_state(&effects[1], "ambiguous").await;
+        assert_eq!(harness.state(&effects[0]), "intent");
         assert_eq!(
-            harness
-                .store
-                .send_log_get(&effects[1])
-                .unwrap()
-                .unwrap()
-                .state,
-            "intent",
-            "the second row must not settle before the first"
+            harness.watermark(),
+            None,
+            "the settled prefix must not pass the open first row"
         );
-        assert_eq!(
-            harness
-                .store
-                .send_log_get(&effects[2])
-                .unwrap()
-                .unwrap()
-                .state,
-            "intent"
-        );
+        assert!(!recovery.is_finished());
 
         harness
             .send_status(&effects[0], EffectStatusKind::NotFound, None, true, vec![])
             .await;
         assert_eq!(recovery.await.unwrap(), ReconcileResult::Complete);
 
-        assert_eq!(
-            harness
-                .store
-                .send_log_get(&effects[0])
-                .unwrap()
-                .unwrap()
-                .state,
-            "not_sent"
-        );
-        assert_eq!(
-            harness
-                .store
-                .send_log_get(&effects[1])
-                .unwrap()
-                .unwrap()
-                .state,
-            "ambiguous"
-        );
+        assert_eq!(harness.state(&effects[0]), "not_sent");
+        assert_eq!(harness.state(&effects[1]), "ambiguous");
         let recorded = harness.store.send_log_get(&effects[2]).unwrap().unwrap();
         assert_eq!(recorded.state, "recorded");
         assert_eq!(recorded.outcome_body.as_deref(), Some(&b"third"[..]));
+        assert_eq!(harness.watermark(), Some(effects[2].clone()));
         harness.cleanup();
     }
 
@@ -1015,6 +1002,7 @@ mod tests {
                 progress,
                 watermarks: std::sync::atomic::AtomicUsize::new(0),
                 settle_units: std::sync::atomic::AtomicUsize::new(0),
+                held_bytes: std::sync::atomic::AtomicUsize::new(0),
             }),
             receiver,
         )
@@ -1027,15 +1015,33 @@ mod tests {
         let effects = (1..=(2 * limit) as u64)
             .map(|seq| harness.insert_unsettled(seq))
             .collect::<Vec<_>>();
+        const BODY: usize = 10_000;
         let (probe, mut progress) = recovery_probe();
-        let recovery = harness.spawn_recovery_with_probe(Some(probe));
+        let recovery = harness.spawn_recovery_with_probe(Some(Arc::clone(&probe)));
         for effect in effects.iter().take(limit) {
             assert_eq!(harness.next_status_query().await, *effect);
         }
         for effect in effects.iter().take(limit).skip(1) {
             harness
-                .send_status(effect, EffectStatusKind::NotFound, None, true, vec![])
+                .send_status(
+                    effect,
+                    EffectStatusKind::Recorded,
+                    Some(CallFrameKind::Response),
+                    true,
+                    vec![7; BODY],
+                )
                 .await;
+        }
+        for effect in effects.iter().take(limit).skip(1) {
+            harness.wait_for_state(effect, "recorded").await;
+        }
+        assert_eq!(harness.state(&effects[0]), "intent");
+        assert_eq!(harness.watermark(), None);
+
+        // Each answer made room for one more question. The silent first one
+        // still counts, so the last row has to wait.
+        for effect in &effects[limit..2 * limit - 1] {
+            assert_eq!(harness.next_status_query().await, *effect);
         }
         timeout(Duration::from_secs(30), async {
             while progress.borrow().0 < limit - 1 {
@@ -1044,23 +1050,19 @@ mod tests {
         })
         .await
         .expect("recovery answers must be consumed");
-        assert_eq!(
-            progress.borrow().1,
-            limit,
-            "a blocked first answer must stop issuance at the answer-window bound"
+        assert!(
+            timeout(Duration::from_millis(100), harness.next_status_query())
+                .await
+                .is_err(),
+            "no seventeenth question may be open at once"
         );
-        for effect in &effects {
-            assert_eq!(
-                harness.store.send_log_get(effect).unwrap().unwrap().state,
-                "intent",
-                "out-of-order answers must not settle past the first row"
-            );
+        for effect in &effects[limit..2 * limit - 1] {
+            harness
+                .send_status(effect, EffectStatusKind::NotFound, None, true, vec![])
+                .await;
         }
-        harness
-            .send_status(&effects[0], EffectStatusKind::NotFound, None, true, vec![])
-            .await;
-        for effect in effects.iter().skip(limit) {
-            assert_eq!(harness.next_status_query().await, *effect);
+        assert_eq!(harness.next_status_query().await, effects[2 * limit - 1]);
+        for effect in [&effects[2 * limit - 1], &effects[0]] {
             harness
                 .send_status(effect, EffectStatusKind::NotFound, None, true, vec![])
                 .await;
@@ -1071,6 +1073,12 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             ReconcileResult::Complete
+        );
+        assert_eq!(harness.watermark(), effects.last().cloned());
+        let held = probe.held_bytes.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            (BODY..=limit * BODY).contains(&held),
+            "{held} bytes of outcomes waited for their settlement at once"
         );
         harness.cleanup();
     }
@@ -1168,7 +1176,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pipelined_reconciliation_stops_at_body_omission() {
+    async fn pipelined_reconciliation_leaves_only_the_row_with_the_omitted_body() {
         let mut harness = Harness::new().await;
         let effects = (1..=4)
             .map(|seq| harness.insert_unsettled(seq))
@@ -1200,23 +1208,15 @@ mod tests {
             .await;
 
         assert_eq!(recovery.await.unwrap(), ReconcileResult::Incomplete);
-        assert_eq!(
-            harness
-                .store
-                .send_log_get(&effects[0])
-                .unwrap()
-                .unwrap()
-                .state,
-            "not_sent",
-            "rows before the omitted body still settle"
-        );
-        for effect in &effects[1..] {
+        assert_eq!(harness.state(&effects[1]), "intent");
+        for effect in [&effects[0], &effects[2], &effects[3]] {
             assert_eq!(
-                harness.store.send_log_get(effect).unwrap().unwrap().state,
-                "intent",
-                "the omitted body and every later row must remain unsettled"
+                harness.state(effect),
+                "not_sent",
+                "every other row has its answer"
             );
         }
+        assert_eq!(harness.watermark(), Some(effects[0].clone()));
         harness.cleanup();
     }
 

@@ -7,7 +7,7 @@ use std::{
 };
 
 use cortexkit_fed_client::{
-    classify_call, AppliedCatalog, CallMutability, CoordinatorError, MutationVerdict,
+    classify_call, AppliedCatalog, CallMutability, ChangeOrder, CoordinatorError, MutationVerdict,
     OperationDelivery, OperationKind, OriginCallError, OriginRequest, OriginSession, Terminal,
     ToolExecutionMode, WatchEnd, WatchError,
 };
@@ -75,10 +75,12 @@ impl Device {
     pub(crate) async fn call(
         &self,
         target: Target,
+        order: Option<ChangeOrder>,
         timeout: Duration,
         stopping: &CancellationToken,
     ) -> Result<Value, Fault> {
         let until = Instant::now() + timeout;
+        let order = order.unwrap_or_else(|| ChangeOrder::InTurn(target.module.clone()));
         loop {
             // Until the catalog is there, nobody knows whether this is a
             // change, so an error up to here also says that nothing ran.
@@ -111,6 +113,7 @@ impl Device {
                         &session,
                         &target.module,
                         OriginRequest::Unary { surface, body },
+                        order.clone(),
                         deadline_ms,
                     )
                     .await
@@ -260,7 +263,12 @@ impl Device {
             OriginCallError::Deadline => "timeout",
             OriginCallError::OutcomeUnknown { .. } => "no_answer",
             OriginCallError::NotSent => "not_sent",
-            OriginCallError::SessionClosed => return self.unreachable(&error.to_string()),
+            // The connection has ended, or it ends now because the outcome of
+            // an earlier change is unknown. The program connects again.
+            OriginCallError::SessionClosed
+            | OriginCallError::Coordinator(CoordinatorError::RecoveryRequired) => {
+                return self.unreachable(&error.to_string())
+            }
             OriginCallError::BodyTooLarge => "params_too_large",
             OriginCallError::Coordinator(CoordinatorError::Stopped) => return stopped(),
             _ => "call_failed",

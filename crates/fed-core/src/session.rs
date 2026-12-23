@@ -607,6 +607,11 @@ pub enum CloseReason {
 #[derive(Debug)]
 pub enum SessionCommand {
     Send(OutboundFrame),
+    /// Send a frame and report when its last byte has been written.
+    SendTracked {
+        frame: OutboundFrame,
+        written: Option<oneshot::Sender<()>>,
+    },
     SetWatermark(EffectRef),
     SetPriorWatermarks(Vec<EffectRef>),
     /// Graceful close: send `bye {code}` before shutdown unless the peer's
@@ -733,6 +738,27 @@ impl SessionHandle {
             .map_err(|_| SessionSendError::Closed)
     }
 
+    /// Queue a frame as [`send`](Self::send) does. The receiver resolves when
+    /// the whole frame has been written, and fails if the session ends before.
+    ///
+    /// A frame can wait a long time behind others in the queue. A caller that
+    /// limits its wait for an answer uses this to start counting only when the
+    /// peer can have read the question.
+    pub async fn send_tracked(
+        &self,
+        frame: OutboundFrame,
+    ) -> Result<oneshot::Receiver<()>, SessionSendError> {
+        self.check_frame(&frame)?;
+        let (written, receipt) = oneshot::channel();
+        self.enqueue(SessionCommand::SendTracked {
+            frame,
+            written: Some(written),
+        })
+        .await
+        .map_err(|_| SessionSendError::Closed)?;
+        Ok(receipt)
+    }
+
     /// Reserve one command-queue slot for a frame the caller keeps until the
     /// slot is free.
     ///
@@ -793,6 +819,9 @@ impl SessionHandle {
             .map_err(|_| SessionClosed)
     }
 
+    /// Set the settled prefix that keepalives confirm. Within one incarnation
+    /// the driver keeps the highest one, because two settlements can publish
+    /// theirs in the wrong order.
     pub async fn set_watermark(&self, watermark: EffectRef) -> Result<(), SessionClosed> {
         self.enqueue(SessionCommand::SetWatermark(watermark)).await
     }
@@ -2720,11 +2749,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                         Err(error) => break 'pump closing.take().map_or_else(|| close_reason_from_transport(TransportError::Io(error)), bye_not_sent),
                     }
                     },
-                    PumpTurn::Command(cmd) => {
+                    PumpTurn::Command(mut cmd) => {
+                    let written = match &mut cmd {
+                        Some(SessionCommand::SendTracked { written, .. }) => written.take(),
+                        _ => None,
+                    };
                     match cmd {
-                        Some(SessionCommand::Send(frame)) => {
+                        Some(SessionCommand::Send(frame) | SessionCommand::SendTracked { frame, .. }) => {
                             if frame.body.len() as u64 <= self.negotiated.peer_max_body_bytes && checked_frame_lengths(frame.header_json.len(), frame.body.len()).is_ok() {
-                                let frame = PendingOutboundFrame::from_parts(frame.header_json, frame.body);
+                                let mut frame = PendingOutboundFrame::from_parts(frame.header_json, frame.body);
+                                frame.written = written;
                                 if outbound.is_none() { outbound = Some(frame); } else { queued_frame = Some(frame); }
                             } else {
                                 // `SessionHandle` checks every frame before queueing
@@ -2734,7 +2768,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionDriver<S> {
                                 close!(CloseReason::LocalBye { code: "fed_shutdown".into() });
                             }
                         },
-                        Some(SessionCommand::SetWatermark(watermark)) => self.confirmed_watermark = Some(watermark),
+                        Some(SessionCommand::SetWatermark(watermark)) => {
+                            let behind = self.confirmed_watermark.as_ref().is_some_and(|current| {
+                                current.incarnation == watermark.incarnation && current.seq > watermark.seq
+                            });
+                            if !behind {
+                                self.confirmed_watermark = Some(watermark);
+                            }
+                        }
                         Some(SessionCommand::SetPriorWatermarks(watermarks)) => self.prior_watermarks = watermarks.into(),
                         Some(SessionCommand::Bye { code }) => close!(CloseReason::LocalBye { code }),
                         Some(SessionCommand::ByeRestarting) => {
@@ -6907,6 +6948,69 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lower_watermark_that_comes_later_changes_nothing() {
+        let ((sa, na, ra), (sb, nb, rb)) = establish_pair(CarrierKind::Tcp).await;
+        let (driver, handle, _events) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
+        let (peer, _peer_handle, mut peer_events) =
+            SessionDriver::new(sb, nb, rb, params("bob", INC_B));
+        tokio::spawn(driver.run());
+        tokio::spawn(peer.run());
+        let mark = |incarnation: &str, seq| EffectRef {
+            incarnation: incarnation.into(),
+            seq,
+        };
+        for (sent, expected) in [
+            (mark(INC_A, 4), mark(INC_A, 4)),
+            (mark(INC_A, 2), mark(INC_A, 4)),
+            (mark(INC_A, 5), mark(INC_A, 5)),
+            // Numbers of different incarnations can't be compared.
+            (mark(INC_B, 1), mark(INC_B, 1)),
+        ] {
+            handle.set_watermark(sent).await.unwrap();
+            let event = tokio::time::timeout(Duration::from_secs(2), peer_events.recv())
+                .await
+                .expect("watermark keepalive should arrive");
+            assert!(
+                matches!(&event, Some(SessionEvent::Keepalive { confirmed_watermark: Some(mark), .. }) if *mark == expected),
+                "{event:?} instead of {expected:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tracked_frame_is_reported_when_it_is_written_and_not_when_it_is_queued() {
+        // The stream takes one record at a time, and nobody reads yet.
+        let ((sa, na, ra), (mut sb, mut nb, _rb)) = establish_pair_with_capacity(
+            CarrierKind::Tcp,
+            params("alice", INC_A),
+            params("bob", INC_B),
+            1024,
+        )
+        .await;
+        let (driver, handle, _events) = SessionDriver::new(sa, na, ra, params("alice", INC_A));
+        let running = tokio::spawn(driver.run());
+        let frame = |body: usize| OutboundFrame {
+            header_json: effect_status_header(INC_A, 1),
+            body: vec![7; body],
+        };
+        handle.send(frame(8 * 1024)).await.unwrap();
+        let mut written = handle.send_tracked(frame(0)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(written.try_recv().is_err(), "the long frame is still ahead");
+        let mut plaintext = Vec::new();
+        while written.try_recv().is_err() {
+            noise_recv(&mut sb, &mut nb, &mut plaintext).await.unwrap();
+        }
+
+        // If the session ends first, the receiver fails.
+        handle.send(frame(8 * 1024)).await.unwrap();
+        let unwritten = handle.send_tracked(frame(0)).await.unwrap();
+        handle.fence();
+        running.await.unwrap();
+        assert!(unwritten.await.is_err());
     }
 
     #[tokio::test(start_paused = true)]

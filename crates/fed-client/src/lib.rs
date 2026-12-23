@@ -53,7 +53,7 @@ pub use link_check::LinkCheck;
 pub use link_status::{AwayReason, LinkStatus};
 pub use origin::{
     classify_call, AppliedCatalog, AppliedModule, AppliedOperation, AppliedTool, CallMutability,
-    OperationDelivery, OriginCallError, OriginRequest,
+    ChangeOrder, OperationDelivery, OriginCallError, OriginRequest, UnknownCause,
 };
 #[cfg(feature = "own-networks")]
 pub use own_networks::own_networks;
