@@ -1535,7 +1535,7 @@
         // test's own version number.
         const VERSION: u64 = 7_441_903;
         let mark = crate::rdv_control::install_test_logger();
-        let first_start = "read this machine's msgsig_ed25519 key from the vault";
+        let first_start = "read this machine's signing key from the vault";
         let recovery = "readable from the vault again";
 
         let source = VaultOwnKeyRecord::default();
@@ -1548,7 +1548,7 @@
         source.refresh(&vault).await;
         source.refresh(&vault).await;
 
-        let tag = format!("(version Some({VERSION}))");
+        let tag = format!("version={VERSION}");
         let ours: Vec<String> = crate::rdv_control::test_records_since(mark)
             .into_iter()
             .map(|record| record.message)

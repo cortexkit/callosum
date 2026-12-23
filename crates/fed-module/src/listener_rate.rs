@@ -121,14 +121,11 @@ impl DropSummary {
     /// The one INFO line per minute, on target `runtime`. It carries only
     /// numbers: never an address, a /64, or anything identifying a source.
     fn log(self) {
-        tracing::info!(target: "runtime",
-            "inbound handshakes dropped in the last minute: {} (msg1 rate {}, source half-open {}, global half-open {}) from {} {}",
-            self.counts.total(),
-            self.counts.msg1_rate,
-            self.counts.source_half_open,
-            self.counts.global_half_open,
-            self.sources,
-            if self.sources == 1 { "source" } else { "sources" });
+        tracing::info!(target: "runtime", count = self.counts.total(),
+            msg1_rate_count = self.counts.msg1_rate,
+            source_half_open_count = self.counts.source_half_open,
+            global_half_open_count = self.counts.global_half_open, source_count = self.sources,
+            "dropped inbound handshakes in the last minute");
     }
 }
 
@@ -1235,8 +1232,8 @@ mod tests {
         let _flushed = limits
             .try_open(flushed, Instant::now())
             .expect("a fresh source is admitted");
-        let expected = "inbound handshakes dropped in the last minute: 7 \
-            (msg1 rate 5, source half-open 2, global half-open 0) from 2 sources";
+        let expected = "dropped inbound handshakes in the last minute count=7 msg1_rate_count=5 \
+            source_half_open_count=2 global_half_open_count=0 source_count=2";
         assert_eq!(summary_lines_since(mark, expected).len(), 1);
 
         // Another drop in the same minute is counted but not logged again.
@@ -1292,8 +1289,8 @@ mod tests {
         let _flushed = limits
             .try_open(v4(203, 0, 113, 98), Instant::now())
             .expect("a fresh source is admitted");
-        let expected = "inbound handshakes dropped in the last minute: 4 \
-            (msg1 rate 3, source half-open 1, global half-open 0) from 2 sources";
+        let expected = "dropped inbound handshakes in the last minute count=4 msg1_rate_count=3 \
+            source_half_open_count=1 global_half_open_count=0 source_count=2";
         let lines = summary_lines_since(mark, expected);
         assert_eq!(lines.len(), 1);
         let line = &lines[0];
@@ -1330,8 +1327,8 @@ mod tests {
         let _flushed = limits
             .try_open(v4(198, 51, 100, 99), Instant::now())
             .expect("a fresh source is admitted");
-        let expected = "inbound handshakes dropped in the last minute: 100 \
-            (msg1 rate 0, source half-open 100, global half-open 0) from 64 sources";
+        let expected = "dropped inbound handshakes in the last minute count=100 msg1_rate_count=0 \
+            source_half_open_count=100 global_half_open_count=0 source_count=64";
         assert_eq!(summary_lines_since(mark, expected).len(), 1);
         let totals = limits.inbound_drop_totals();
         assert_eq!(totals.source_half_open, 100);

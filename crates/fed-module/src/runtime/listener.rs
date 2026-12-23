@@ -91,7 +91,8 @@ pub(crate) async fn inspect_listener_stream<S: AsyncRead + AsyncWrite + Unpin>(
                         "QR failed trial counter",
                         move || {
                             if let Err(error) = store.qr_failed_trial(id, failed_trials) {
-                                tracing::debug!(target: "runtime", "QR refusal counter write failed: {error}");
+                                tracing::debug!(target: "runtime", %error,
+                                    "QR refusal counter write failed");
                             }
                         },
                     ));
@@ -157,7 +158,8 @@ where
                 if last_log
                     .is_none_or(|previous| now.duration_since(previous) >= Duration::from_secs(30))
                 {
-                    tracing::warn!(target: "runtime", "listener accept failed; retrying with backoff: {error}");
+                    tracing::warn!(target: "runtime", %error,
+                        "listener accept failed; retrying with backoff");
                     last_log = Some(now);
                 }
                 tokio::select! {
@@ -325,31 +327,33 @@ pub(super) async fn run_listener_with_pairing_limits(
                     });
                 }
                 Ok(Ok(None)) => {
-                    tracing::debug!(target: "runtime", "accepted attributed WAN reachability probe from {addr}");
+                    tracing::debug!(target: "runtime", address = %addr,
+                        "accepted attributed WAN reachability probe");
                 }
                 Ok(Err(ListenerHandshakeError::Transport(
                     fed_core::transport::TransportError::UnknownInitiator { key },
                 ))) => {
-                    tracing::warn!(target: "runtime",
-                        "refused inbound connection from unrostered device (fp {}, {}); if this device is yours, roster it: ck callosum pair",
-                        key.fingerprint(),
-                        addr
-                    );
+                    tracing::warn!(target: "runtime", peer_id = %key.fingerprint(), address = %addr,
+                        "refused inbound connection from unrostered device; if this device is yours, roster it: ck callosum pair");
                 }
                 Ok(Err(ListenerHandshakeError::Transport(error))) => {
-                    tracing::debug!(target: "runtime", "inbound handshake failed from {addr}: {error}");
+                    tracing::debug!(target: "runtime", address = %addr, %error,
+                        "inbound handshake failed");
                 }
                 Ok(Err(ListenerHandshakeError::Preface(error))) => {
-                    tracing::debug!(target: "runtime", "inbound handshake failed from {addr}: {error}");
+                    tracing::debug!(target: "runtime", address = %addr, %error,
+                        "inbound handshake failed");
                 }
                 Ok(Err(ListenerHandshakeError::Pairing(error))) => {
-                    tracing::debug!(target: "runtime", "inbound handshake failed from {addr}: pairing: {error}");
+                    tracing::debug!(target: "runtime", address = %addr, %error,
+                        "inbound handshake for a pairing failed");
                 }
                 // Silent like the half-open caps: a line per refusal would let
                 // a flooding source write to the log at its own rate.
                 Ok(Err(ListenerHandshakeError::RateLimited)) => {}
                 Err(_) => {
-                    tracing::debug!(target: "runtime", "inbound handshake timed out from {addr}");
+                    tracing::debug!(target: "runtime", address = %addr,
+                        "inbound handshake timed out");
                 }
             }
         });

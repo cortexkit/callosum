@@ -13,10 +13,8 @@ pub(crate) fn capture_relay_attempt_receipt(store: &FedStore, ticket: &mut Relay
         ticket.receipt().local_received_at_ms,
     ) {
         Ok(row_id) => ticket.set_relay_attempt_row_id(row_id),
-        Err(error) => tracing::warn!(target: "runtime",
-            "dropping relay-attempt receipt stamp for pipe {}: {error}",
-            ticket.grant().pipe_id
-        ),
+        Err(error) => tracing::warn!(target: "runtime", pipe_id = %ticket.grant().pipe_id, %error,
+            "dropping the receipt stamp of a relay attempt"),
     }
 }
 
@@ -76,10 +74,8 @@ pub(super) fn serve_peer_keys_with(
         Ok(Some(facts)) => facts,
         Ok(None) => return None,
         Err(error) => {
-            tracing::warn!(target: "runtime",
-                "reading the learned facts of {} failed; serving none: {error}",
-                peer.fingerprint()
-            );
+            tracing::warn!(target: "runtime", peer_id = %peer.fingerprint(), %error,
+                "reading the learned facts of a peer failed; serving none");
             return None;
         }
     };
@@ -95,10 +91,8 @@ pub(super) fn serve_peer_keys_with(
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .decide(now);
             if let Some(suppressed) = should_log {
-                tracing::warn!(target: "runtime",
-                    "reading cloud-reported registry platform failed; omitting hint \
-                     ({suppressed} more failures since the last warning): {error}"
-                );
+                tracing::warn!(target: "runtime", suppressed_count = suppressed, %error,
+                    "reading cloud-reported registry platform failed; omitting hint");
             }
             None
         }
@@ -107,6 +101,11 @@ pub(super) fn serve_peer_keys_with(
         return None;
     }
     project_peer_keys(peer, facts, registry_platform)
+}
+
+fn log_unfinished_withdrawal(peer: PublicKey, waited: Duration) {
+    tracing::warn!(target: "runtime", peer_id = %peer.fingerprint(), elapsed_ms = waited.as_millis(),
+        "peer still withdrawing; applying its registry row without waiting for retirement");
 }
 
 fn project_peer_keys(
@@ -163,7 +162,7 @@ impl PeerControlHandle {
         // its next turn, and a full queue already guarantees that turn, so a
         // dropped one costs nothing and is not worth a warning.
         if let Err(error) = self.tx.try_send(command) {
-            tracing::debug!(target: "runtime", "peer control wake not queued: {error}");
+            tracing::debug!(target: "runtime", %error, "peer control wake not queued");
         }
     }
 
@@ -769,15 +768,9 @@ impl AcceptRouter {
             accept_drop_log_decision(&mut states, peer_static, tokio::time::Instant::now())
         };
         if let Some(suppressed) = decision {
-            let earlier = if suppressed == 0 {
-                String::new()
-            } else {
-                format!("; {suppressed} earlier drop(s) for this peer were not logged")
-            };
-            tracing::warn!(target: "runtime",
-                "closed an authenticated connection from peer {}: {reason}{earlier}",
-                peer_static.fingerprint()
-            );
+            tracing::warn!(target: "runtime", peer_id = %peer_static.fingerprint(), detail = reason,
+                suppressed_count = suppressed,
+                "closed an authenticated connection from a peer");
         }
     }
 
@@ -829,10 +822,8 @@ impl AcceptRouter {
             Ok(true) => return,
             Ok(false) => {}
             Err(e) => {
-                tracing::error!(target: "runtime",
-                    "tombstone lookup for accepted peer {} failed: {e}",
-                    peer_static.fingerprint()
-                );
+                tracing::error!(target: "runtime", peer_id = %peer_static.fingerprint(), error = %e,
+                    "tombstone lookup for an accepted peer failed");
                 // Fail closed: a lookup error must never admit a possibly-revoked peer.
                 return;
             }
@@ -850,17 +841,13 @@ impl AcceptRouter {
             }
             Ok(Some(_)) => {}
             Ok(None) => {
-                tracing::warn!(target: "runtime",
-                    "accepted peer {} has no roster authority; refusing connection",
-                    peer_static.fingerprint()
-                );
+                tracing::warn!(target: "runtime", peer_id = %peer_static.fingerprint(),
+                    "accepted peer has no roster authority; refusing connection");
                 return;
             }
             Err(error) => {
-                tracing::error!(target: "runtime",
-                    "roster lookup for accepted peer {} failed: {error}",
-                    peer_static.fingerprint()
-                );
+                tracing::error!(target: "runtime", peer_id = %peer_static.fingerprint(), %error,
+                    "roster lookup for an accepted peer failed");
                 return;
             }
         }
@@ -1008,7 +995,8 @@ impl RendezvousRuntime {
                 PeerAdmission::record_grant_change_locked(state, before);
             }
             notify.push(Arc::clone(admission.as_ref().unwrap()));
-            tracing::info!(target: "runtime", peer = %name, old_count, new_count = target.len(), bumped, "applied peer exposure");
+            tracing::info!(target: "runtime", %name, old_count, new_count = target.len(), bumped,
+                "applied peer exposure");
         }
         drop(states);
         for admission in notify {
@@ -1396,10 +1384,8 @@ impl RendezvousRuntime {
             Ok(Some(entry)) => Some(entry),
             Ok(None) => self.shared.roster.entry(peer.public_key),
             Err(error) => {
-                tracing::error!(target: "runtime",
-                    "roster lookup during peer creation failed for {}; refusing peer: {error}",
-                    peer.public_key.fingerprint()
-                );
+                tracing::error!(target: "runtime", peer_id = %peer.public_key.fingerprint(), %error,
+                    "roster lookup during peer creation failed; refusing peer");
                 None
             }
         };
@@ -1429,7 +1415,7 @@ impl RendezvousRuntime {
                 .sharing
                 .register(&self.shared.store, peer.public_key, &admission)
         {
-            tracing::error!(target: "runtime", "sharing approvals could not be loaded: {error}");
+            tracing::error!(target: "runtime", %error, "sharing approvals could not be loaded");
         }
         self.router.register(peer.public_key, accepted_tx);
         #[cfg(test)]
@@ -1454,10 +1440,9 @@ impl RendezvousRuntime {
             || match self.shared.store.rdv_is_tombstoned(peer.public_key) {
                 Ok(tombstoned) => tombstoned,
                 Err(error) => {
-                    tracing::error!(target: "runtime",
-                        "tombstone lookup after peer insertion failed for {}: {error}; refusing peer",
-                        peer.public_key.fingerprint()
-                    );
+                    tracing::error!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
+                        %error,
+                        "tombstone lookup after peer insertion failed; refusing peer");
                     true
                 }
             };
@@ -1575,13 +1560,9 @@ impl RendezvousRuntime {
             // nothing is the likeliest moment for this to be discovered, and it
             // is exactly the moment the old behaviour said nothing at all.
             tracing::error!(target: "runtime",
-                "LOCAL DEVICE KEY {} IS TOMBSTONED (enrollment {}): starting with federation \
-                 refused. This key can never be un-fenced. To serve again, mint a NEW key \
-                 (`ck callosum keygen`), enroll it, and repoint device_key_path -- re-enrolling \
-                 this key file will not clear the fence.",
-                self.shared.keypair.public().fingerprint(),
-                record.enrollment_id
-            );
+                device_id = %self.shared.keypair.public().fingerprint(),
+                enrollment_id = %record.enrollment_id,
+                "LOCAL DEVICE KEY IS TOMBSTONED: starting with federation refused. This key can never be un-fenced. To serve again, mint a NEW key (`ck callosum keygen`), enroll it, and repoint device_key_path -- re-enrolling this key file will not clear the fence.");
         }
     }
 
@@ -1604,7 +1585,8 @@ impl RendezvousRuntime {
         {
             Ok(facts) => facts,
             Err(error) => {
-                tracing::warn!(target: "runtime", "reading the peer key inventory failed; serving none: {error}");
+                tracing::warn!(target: "runtime", %error,
+                    "reading the peer key inventory failed; serving none");
                 return Vec::new();
             }
         };
@@ -1657,22 +1639,16 @@ impl RendezvousRuntime {
                 .into_iter()
                 .map(|(key, result)| {
                     let tombstoned = result.unwrap_or_else(|error| {
-                        tracing::warn!(target: "runtime",
-                            "reading the tombstone state of {} failed; treating it as \
-                             tombstoned: {error}",
-                            key.fingerprint()
-                        );
+                        tracing::warn!(target: "runtime", peer_id = %key.fingerprint(), %error,
+                            "reading the tombstone state of a device failed; treating it as tombstoned");
                         true
                     });
                     (key, tombstoned)
                 })
                 .collect(),
             Err(error) => {
-                tracing::warn!(target: "runtime",
-                    "reading the tombstone state of {} devices failed; treating them all as \
-                     tombstoned: {error}",
-                    keys.len()
-                );
+                tracing::warn!(target: "runtime", count = keys.len(), %error,
+                    "reading the tombstone state of several devices failed; treating them all as tombstoned");
                 keys.iter().map(|key| (*key, true)).collect()
             }
         }
@@ -2038,10 +2014,9 @@ impl RendezvousRuntime {
                 true
             }
             RdvSupersessionDisposition::ValidationFailed { reason } => {
-                tracing::error!(target: "runtime",
-                    "tombstone history validation failed for {}: {reason}; refusal remains active",
-                    pubkey.fingerprint()
-                );
+                tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(),
+                    detail = %reason,
+                    "tombstone history validation failed; refusal remains active");
                 let target = self
                     .peers
                     .lock()
@@ -2078,7 +2053,8 @@ impl RendezvousRuntime {
         let current = match current {
             Ok(entry) => entry,
             Err(error) => {
-                tracing::warn!(target: "runtime", "re-enrollment roster read failed for {}; falling back to the in-memory roster: {error}", pubkey.fingerprint());
+                tracing::warn!(target: "runtime", peer_id = %pubkey.fingerprint(), %error,
+                    "re-enrollment roster read failed; falling back to the in-memory roster");
                 None
             }
         }
@@ -2244,10 +2220,9 @@ impl RendezvousRuntime {
             RdvReenrollmentResetRequirement::ValidationFailed { reason } => {
                 // The authoritative transaction retains this peer's refusal and
                 // returns a peer-local failure, so valid peers can still commit.
-                tracing::error!(target: "runtime",
-                    "tombstone history preflight failed for {}: {reason}; retaining refusal",
-                    pubkey.fingerprint()
-                );
+                tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(),
+                    detail = %reason,
+                    "tombstone history preflight failed; retaining refusal");
                 Ok(true)
             }
             RdvReenrollmentResetRequirement::Required => {
@@ -2278,10 +2253,8 @@ impl RendezvousRuntime {
         follow_name: bool,
     ) -> Result<(), StoreError> {
         let Ok(pubkey) = PublicKey::from_hex(&row.x25519_pubkey_hex) else {
-            tracing::warn!(target: "runtime",
-                "rendezvous registry row with invalid X25519 key ignored: {}",
-                row.x25519_pubkey_hex
-            );
+            tracing::warn!(target: "runtime", detail = %row.x25519_pubkey_hex,
+                "rendezvous registry row with invalid X25519 key ignored");
             return Ok(());
         };
         if pubkey == self.shared.keypair.public() {
@@ -2305,10 +2278,8 @@ impl RendezvousRuntime {
         let supersession_generation = match supersession_generation {
             Ok(generation) => generation,
             Err(error) => {
-                tracing::warn!(target: "runtime",
-                    "could not validate authoritative registry row for {}: {error}",
-                    pubkey.fingerprint()
-                );
+                tracing::warn!(target: "runtime", peer_id = %pubkey.fingerprint(), %error,
+                    "could not validate an authoritative registry row");
                 if row.reenrolled_after_tombstone {
                     return Err(StoreError::Backend(format!(
                         "sticky re-enrollment row has invalid supersession generation: {error}"
@@ -2367,10 +2338,8 @@ impl RendezvousRuntime {
 
     pub(crate) async fn notify_registry_row(&self, row: &RegistryRow) {
         let Ok(pubkey) = PublicKey::from_hex(&row.x25519_pubkey_hex) else {
-            tracing::warn!(target: "runtime",
-                "rendezvous registry row with invalid X25519 key ignored: {}",
-                row.x25519_pubkey_hex
-            );
+            tracing::warn!(target: "runtime", detail = %row.x25519_pubkey_hex,
+                "rendezvous registry row with invalid X25519 key ignored");
             return;
         };
         if pubkey == self.shared.keypair.public() {
@@ -2414,11 +2383,7 @@ impl RendezvousRuntime {
             tokio::select! {
                 () = retiring.cancelled() => {}
                 () = tokio::time::sleep(PROFILE_WITHDRAW_ACK_TIMEOUT) => {
-                    tracing::warn!(target: "runtime",
-                        "peer {} still withdrawing after {:?}; applying its registry row without waiting for retirement",
-                        pubkey.fingerprint(),
-                        waited.elapsed()
-                    );
+                    log_unfinished_withdrawal(pubkey, waited.elapsed());
                     break Arc::clone(&self.peer_lifecycle).lock_owned().await;
                 }
                 () = self.shared.shutdown.cancelled() => return,
@@ -2560,15 +2525,20 @@ impl RendezvousRuntime {
         tasks.spawn(async move {
             let run = async move {
                 #[cfg(test)]
-                if let Some(hook) = before_run { hook(); }
+                if let Some(hook) = before_run {
+                    hook();
+                }
                 runtime.run().await;
             };
             let outcome = std::panic::AssertUnwindSafe(run).catch_unwind().await;
             if let Err(panic) = outcome {
-                let detail = panic.downcast_ref::<&str>().copied()
+                let detail = panic
+                    .downcast_ref::<&str>()
+                    .copied()
                     .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
                     .unwrap_or("non-string panic");
-                tracing::error!(target: "runtime", "peer runtime {} panicked: {detail}", pubkey.fingerprint());
+                tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(), error = detail,
+                    "peer runtime panicked");
                 registry.shared.unregister_active_peer(&peer);
                 registry.retire_failed_peer(pubkey, &admission);
                 return;
@@ -2598,7 +2568,7 @@ impl RendezvousRuntime {
         if tokio::time::timeout(bound, async {
             while let Some(result) = tasks.join_next().await {
                 if let Err(error) = result {
-                    tracing::error!(target: "runtime", "peer supervisor failed: {error}");
+                    tracing::error!(target: "runtime", %error, "peer supervisor failed");
                 }
             }
         })
@@ -2739,10 +2709,8 @@ impl RendezvousRuntime {
                     // peer unreconciled, and the server replays the same snapshot
                     // on each reconnect, so the control session would never settle.
                     Err(error) => {
-                        tracing::error!(target: "runtime",
-                            "ignoring invalid supersession generation in registry snapshot row for {}: {error}",
-                            pubkey.fingerprint()
-                        );
+                        tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(), %error,
+                            "ignoring invalid supersession generation in a registry snapshot row");
                         None
                     }
                 };
@@ -2783,17 +2751,14 @@ impl RendezvousRuntime {
                         Ok(true) => {}
                         Ok(false) => {
                             reset_ready = false;
-                            tracing::warn!(target: "runtime",
-                                "authoritative re-enrollment reset for {} was not durable",
-                                pubkey.fingerprint()
-                            );
+                            tracing::warn!(target: "runtime", peer_id = %pubkey.fingerprint(),
+                                "authoritative re-enrollment reset was not durable");
                         }
                         Err(error) => {
                             reset_ready = false;
-                            tracing::warn!(target: "runtime",
-                                "could not prepare authoritative re-enrollment for {}: {error}",
-                                pubkey.fingerprint()
-                            );
+                            tracing::warn!(target: "runtime", peer_id = %pubkey.fingerprint(),
+                                %error,
+                                "could not prepare authoritative re-enrollment");
                         }
                     }
                 }
@@ -2823,7 +2788,8 @@ impl RendezvousRuntime {
                 }
             }
             Err(error) => {
-                tracing::warn!(target: "runtime", "could not validate rendezvous registry snapshot: {error}");
+                tracing::warn!(target: "runtime", %error,
+                    "could not validate rendezvous registry snapshot");
                 None
             }
         };
@@ -2851,77 +2817,100 @@ impl RendezvousRuntime {
         // rows included, whether or not the rest of it can be stored.
         self.release_restored_devices(binding.clone(), present.iter().copied().collect())
             .await;
-        let publication = self.run_registry_publication(None, "registry snapshot publication", move |store| {
-        let _lifecycle = lifecycle;
-        let mut standing_changed = false;
-        let persisted = match authoritative_rows {
-            Some(authoritative_rows) => {
-                let authoritative_rows = authoritative_rows.iter().map(|(key, candidates, generation, enrollment, sticky)| {
-                    (*key, candidates.as_slice(), *generation, enrollment.as_deref(), *sticky)
-                }).collect::<Vec<_>>();
-                let platforms = platforms.iter().map(|(key, platform)| (*key, platform.as_str())).collect::<Vec<_>>();
-                let names = names.iter().map(|(key, name)| (*key, name.as_str())).collect::<Vec<_>>();
-                let ed25519_keys = ed25519_keys.iter().map(|(key, ed)| (*key, ed.as_str())).collect::<Vec<_>>();
-                match store
-                    .rdv_apply_authoritative_registry_snapshot_with_own_name_bound(
-                        &authoritative_rows,
-                        authoritative_server_seq,
-                        &platforms,
-                        &names,
-                        binding.as_deref(),
-                        &ed25519_keys,
-                        Some(runtime.shared.keypair.public()),
-                        Some(&registry_rows),
-                    ) {
-                    Ok(applied) => {
-                        for reconciliation in applied.reconciliations {
-                            if reconciliation.pubkey != runtime.shared.keypair.public() {
-                                standing_changed |=
-                                    runtime.apply_supersession_reconciliation(reconciliation);
+        let publication = self
+            .run_registry_publication(None, "registry snapshot publication", move |store| {
+                let _lifecycle = lifecycle;
+                let mut standing_changed = false;
+                let persisted = match authoritative_rows {
+                    Some(authoritative_rows) => {
+                        let authoritative_rows = authoritative_rows
+                            .iter()
+                            .map(|(key, candidates, generation, enrollment, sticky)| {
+                                (
+                                    *key,
+                                    candidates.as_slice(),
+                                    *generation,
+                                    enrollment.as_deref(),
+                                    *sticky,
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        let platforms = platforms
+                            .iter()
+                            .map(|(key, platform)| (*key, platform.as_str()))
+                            .collect::<Vec<_>>();
+                        let names = names
+                            .iter()
+                            .map(|(key, name)| (*key, name.as_str()))
+                            .collect::<Vec<_>>();
+                        let ed25519_keys = ed25519_keys
+                            .iter()
+                            .map(|(key, ed)| (*key, ed.as_str()))
+                            .collect::<Vec<_>>();
+                        match store.rdv_apply_authoritative_registry_snapshot_with_own_name_bound(
+                            &authoritative_rows,
+                            authoritative_server_seq,
+                            &platforms,
+                            &names,
+                            binding.as_deref(),
+                            &ed25519_keys,
+                            Some(runtime.shared.keypair.public()),
+                            Some(&registry_rows),
+                        ) {
+                            Ok(applied) => {
+                                for reconciliation in applied.reconciliations {
+                                    if reconciliation.pubkey != runtime.shared.keypair.public() {
+                                        standing_changed |= runtime
+                                            .apply_supersession_reconciliation(reconciliation);
+                                    }
+                                }
+                                runtime.publish_paired_names(applied.renamed);
+                                true
+                            }
+                            Err(error) => {
+                                tracing::warn!(target: "runtime", %error,
+                            "could not persist rendezvous registry snapshot");
+                                false
                             }
                         }
-                        runtime.publish_paired_names(applied.renamed);
-                        true
                     }
-                    Err(error) => {
-                        tracing::warn!(target: "runtime", "could not persist rendezvous registry snapshot: {error}");
-                        false
-                    }
-                }
-            }
-            None => false,
-        };
+                    None => false,
+                };
 
-        let withdrawals = {
-            if !persisted {
-                return (false, Vec::new(), _lifecycle, standing_changed);
-            }
-            {
-                let mut previous = runtime.registry_rows.lock().unwrap_or_else(|p| p.into_inner());
-                for key in &retained {
-                    if let Some(row) = previous.remove(key) {
-                        registry_rows.entry(*key).or_insert(row);
+                let withdrawals = {
+                    if !persisted {
+                        return (false, Vec::new(), _lifecycle, standing_changed);
                     }
-                }
-                *previous = registry_rows;
-            }
-            let mut peers = runtime.peers.lock().unwrap_or_else(|p| p.into_inner());
-            peers
-                .iter_mut()
-                .filter(|(pubkey, entry)| !present.contains(pubkey) && !entry.withdrawing)
-                .map(|(pubkey, entry)| {
-                    entry.hub_live_candidates.clear();
-                    entry.last_notified_candidates = None;
-                    entry.last_scope_registry_facts = None;
-                    if entry.origin == PeerOrigin::RendezvousDiscovered {
-                        entry.withdrawing = true;
+                    {
+                        let mut previous = runtime
+                            .registry_rows
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        for key in &retained {
+                            if let Some(row) = previous.remove(key) {
+                                registry_rows.entry(*key).or_insert(row);
+                            }
+                        }
+                        *previous = registry_rows;
                     }
-                    (*pubkey, entry.control.clone())
-                })
-                .collect::<Vec<_>>()
-        };
-        (persisted, withdrawals, _lifecycle, standing_changed)
-        }).await;
+                    let mut peers = runtime.peers.lock().unwrap_or_else(|p| p.into_inner());
+                    peers
+                        .iter_mut()
+                        .filter(|(pubkey, entry)| !present.contains(pubkey) && !entry.withdrawing)
+                        .map(|(pubkey, entry)| {
+                            entry.hub_live_candidates.clear();
+                            entry.last_notified_candidates = None;
+                            entry.last_scope_registry_facts = None;
+                            if entry.origin == PeerOrigin::RendezvousDiscovered {
+                                entry.withdrawing = true;
+                            }
+                            (*pubkey, entry.control.clone())
+                        })
+                        .collect::<Vec<_>>()
+                };
+                (persisted, withdrawals, _lifecycle, standing_changed)
+            })
+            .await;
         let Ok((persisted, withdrawals, lifecycle, standing_changed)) = publication else {
             return false;
         };
@@ -2936,10 +2925,8 @@ impl RendezvousRuntime {
         // for the old runtime to retire.
         drop(lifecycle);
         for (pubkey, control) in withdrawals {
-            tracing::info!(target: "runtime",
-                "withdrawing rendezvous state for peer {} absent from authoritative snapshot",
-                pubkey.fingerprint()
-            );
+            tracing::info!(target: "runtime", peer_id = %pubkey.fingerprint(),
+                "withdrawing the rendezvous state of a peer absent from authoritative snapshot");
             control.send_terminal(PeerControl::SnapshotWithdrawn);
         }
         // A row that tombstoned or cleared a known peer may keep its name,
@@ -3010,7 +2997,8 @@ impl RendezvousRuntime {
         let pubkey = match PublicKey::from_hex(&ticket.grant().peer) {
             Ok(pubkey) => pubkey,
             Err(e) => {
-                tracing::warn!(target: "runtime", "relay_grant peer is not a public key: {e}");
+                tracing::warn!(target: "runtime", error = %e,
+                    "the peer of a relay grant is not a public key");
                 return;
             }
         };
@@ -3056,7 +3044,8 @@ impl RendezvousRuntime {
                             (command, "peer control queue full")
                         }
                     };
-                    tracing::warn!(target: "runtime", peer = %pubkey.fingerprint(), reason,
+                    tracing::warn!(target: "runtime", peer_id = %pubkey.fingerprint(),
+                        detail = reason,
                         "dropped a relay grant");
                     if let PeerControl::RelayGrant(ticket) = command {
                         ConnectionManager::record_relay_cancelled(
@@ -3074,7 +3063,8 @@ impl RendezvousRuntime {
                 hub.accept_relay(ticket, pubkey);
                 return;
             }
-            tracing::warn!(target: "runtime", "relay_grant for unknown peer {}", pubkey.fingerprint());
+            tracing::warn!(target: "runtime", peer_id = %pubkey.fingerprint(),
+                "relay grant for an unknown peer");
         }
     }
 
@@ -3104,7 +3094,8 @@ impl RendezvousRuntime {
             })
             .await;
         if let Err(error) = &result {
-            tracing::error!(target: "runtime", "{label} failed: {error}");
+            tracing::error!(target: "runtime", operation = label, %error,
+                "a change to the stored device registry failed");
         }
         result
     }
@@ -3196,7 +3187,8 @@ impl RendezvousRuntime {
                             self.publish_grace_refusal_latch(pubkey, &new_entry);
                         }
                     }
-                    tracing::error!(target: "runtime", "roster_version exhausted for {}; refusing transition", pubkey.fingerprint());
+                    tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(),
+                        "roster version exhausted; refusing transition");
                     return None;
                 };
                 new_entry.roster_version = next;
@@ -3260,10 +3252,8 @@ impl RendezvousRuntime {
                 true
             }
             Err(error) => {
-                tracing::error!(target: "runtime",
-                    "could not persist roster change for {}; refusal remains active: {error}",
-                    pubkey.fingerprint()
-                );
+                tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(), %error,
+                    "could not persist roster change; refusal remains active");
                 match durable_predecessor {
                     Ok(expected_predecessor) => self.spawn_roster_retry(
                         pubkey,
@@ -3271,10 +3261,11 @@ impl RendezvousRuntime {
                         expected_predecessor,
                         freshness_generation,
                     ),
-                    Err(predecessor_error) => tracing::error!(target: "runtime",
-                        "could not capture a safe roster retry predecessor for {}: {predecessor_error}",
-                        pubkey.fingerprint()
-                    ),
+                    Err(predecessor_error) => {
+                        tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(),
+                        error = %predecessor_error,
+                        "could not capture a safe roster retry predecessor")
+                    }
                 }
                 false
             }
@@ -3327,10 +3318,8 @@ impl RendezvousRuntime {
         let claims = match parse_a2_member_exposure_claims(a2, has_org_membership) {
             Ok(claims) => claims,
             Err(error) => {
-                tracing::error!(target: "runtime",
-                    "malformed federation_exposure claim for {}; retaining durable authority: {error}",
-                    pubkey.fingerprint()
-                );
+                tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(), %error,
+                    "malformed exposure claim; retaining durable authority");
                 // Parse failure is no-change regardless of the membership fact:
                 // failed authority delivery must not synthesize static fallback.
                 MemberExposureClaims::from_claim(None, true)
@@ -3422,10 +3411,9 @@ impl RendezvousRuntime {
                     match result {
                         Ok(outcome) => break outcome,
                         Err(error) => {
-                            tracing::error!(target: "runtime",
-                                "roster retry for {} failed: {error}",
-                                pubkey.fingerprint()
-                            );
+                            tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(),
+                                %error,
+                                "roster retry failed");
                             #[cfg(test)]
                             runtime.router.mark_retry_pass();
                             backoff = (backoff * 2).min(TOMBSTONE_RETRY_CAP);
@@ -3488,19 +3476,29 @@ impl RendezvousRuntime {
         fallback: Option<RosterEntry>,
     ) -> bool {
         let runtime = self.clone();
-        let published = self.run_peer_publication(pubkey, "roster resync publication", move || {
-            let entry = match runtime.shared.store.roster_clear_resync_required(pubkey, epoch) {
-                Ok(Some(entry)) => entry,
-                Ok(None) => fallback?,
-                Err(error) => {
-                    tracing::error!(target: "runtime", "could not durably clear roster resync mark for {}: {error}", pubkey.fingerprint());
-                    fallback?
-                }
-            };
-            let reconcile = runtime.reconcile_refreshed_roster_entry_blocking(pubkey, entry.clone());
-            runtime.shared.roster.mark_fresh(pubkey, freshness);
-            Some((entry, reconcile))
-        }).await.ok().flatten();
+        let published = self
+            .run_peer_publication(pubkey, "roster resync publication", move || {
+                let entry = match runtime
+                    .shared
+                    .store
+                    .roster_clear_resync_required(pubkey, epoch)
+                {
+                    Ok(Some(entry)) => entry,
+                    Ok(None) => fallback?,
+                    Err(error) => {
+                        tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(), %error,
+                        "could not durably clear roster resync mark");
+                        fallback?
+                    }
+                };
+                let reconcile =
+                    runtime.reconcile_refreshed_roster_entry_blocking(pubkey, entry.clone());
+                runtime.shared.roster.mark_fresh(pubkey, freshness);
+                Some((entry, reconcile))
+            })
+            .await
+            .ok()
+            .flatten();
         let Some((entry, reconcile)) = published else {
             return false;
         };
@@ -3522,7 +3520,8 @@ impl RendezvousRuntime {
         let current = match self.current_roster_entry(pubkey).await {
             Ok(entry) => entry,
             Err(error) => {
-                tracing::warn!(target: "runtime", "refusing epoch push for {} because the roster fallback read failed: {error}", pubkey.fingerprint());
+                tracing::warn!(target: "runtime", peer_id = %pubkey.fingerprint(), %error,
+                    "refusing epoch push because the roster fallback read failed");
                 return EpochPushDisposition::Refused;
             }
         };
@@ -3551,12 +3550,9 @@ impl RendezvousRuntime {
         if let Some(current) = &current {
             if let Some(recorded) = current.membership_epoch {
                 if claims.new_epoch < recorded {
-                    tracing::error!(target: "runtime",
-                        "refusing epoch push rollback for {}: {} < {}",
-                        pubkey.fingerprint(),
-                        claims.new_epoch,
-                        recorded
-                    );
+                    tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(),
+                        epoch = claims.new_epoch, recorded_epoch = recorded,
+                        "refusing epoch push rollback");
                     return EpochPushDisposition::Refused;
                 }
                 if claims.new_epoch == recorded {
@@ -3588,10 +3584,9 @@ impl RendezvousRuntime {
                     if !upgrade {
                         if let Some(recorded) = recorded_downgrade {
                             if recorded != pushed_membership {
-                                tracing::warn!(target: "runtime",
-                                    "equal-epoch push for {} carries {pushed_membership:?} but the recorded remediation {recorded:?} is at least as strong; keeping the stronger remediation",
-                                    pubkey.fingerprint(),
-                                );
+                                tracing::warn!(target: "runtime", peer_id = %pubkey.fingerprint(),
+                                    pushed = ?pushed_membership, ?recorded,
+                                    "an equal-epoch push carries another remediation, but the recorded one is at least as strong; keeping the stronger remediation");
                             }
                         }
                         let local = pubkey == self.shared.keypair.public();
@@ -3609,10 +3604,9 @@ impl RendezvousRuntime {
                             EpochPushDisposition::Refused
                         };
                     }
-                    tracing::warn!(target: "runtime",
-                        "equal-epoch push for {} upgrades the recorded remediation {recorded_downgrade:?} to the stronger {pushed_membership:?}; applying the stronger severity",
-                        pubkey.fingerprint(),
-                    );
+                    tracing::warn!(target: "runtime", peer_id = %pubkey.fingerprint(),
+                        pushed = ?pushed_membership, recorded = ?recorded_downgrade,
+                        "an equal-epoch push carries a stronger remediation than the recorded one; applying the stronger severity");
                     // Fall through to the write path so the stronger remediation is
                     // durably applied at the unchanged epoch. No reason mints a
                     // device tombstone here; remediation lands on the membership.
@@ -3730,7 +3724,8 @@ impl RendezvousRuntime {
         let current = match self.current_roster_entry(pubkey).await {
             Ok(entry) => entry,
             Err(error) => {
-                tracing::warn!(target: "runtime", "refusing org grant for {} because the roster fallback read failed: {error}", pubkey.fingerprint());
+                tracing::warn!(target: "runtime", peer_id = %pubkey.fingerprint(), %error,
+                    "refusing org grant because the roster fallback read failed");
                 return EpochPushDisposition::Refused;
             }
         };
@@ -3984,7 +3979,8 @@ impl RendezvousRuntime {
                 (false, winner, reconcile)
             }
             RosterCasCommit::Superseded { current: None } => {
-                tracing::error!(target: "runtime", "assertion grace CAS for {} lost to a deleted roster row; refusal remains latched", pubkey.fingerprint());
+                tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(),
+                    "assertion grace could not be stored because its roster row was deleted; refusal remains latched");
                 return (false, None);
             }
         };
@@ -4043,10 +4039,9 @@ impl RendezvousRuntime {
                     match result {
                         Ok(outcome) => break outcome,
                         Err(error) => {
-                            tracing::error!(target: "runtime",
-                                "assertion grace CAS retry for {} failed: {error}",
-                                pubkey.fingerprint()
-                            );
+                            tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(),
+                                %error,
+                                "the retry to store an assertion grace failed");
                             backoff = (backoff * 2).min(TOMBSTONE_RETRY_CAP);
                         }
                     }
@@ -4096,10 +4091,8 @@ impl RendezvousRuntime {
         suspended.provenance = Provenance::OrgGrant(OrgMembership::Suspended);
         let Some(next_version) = predecessor.roster_version.checked_add(1) else {
             self.publish_grace_refusal_latch(pubkey, &suspended);
-            tracing::error!(target: "runtime",
-                "assertion grace suspension for {} exhausted roster_version; refusal remains latched",
-                pubkey.fingerprint()
-            );
+            tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(),
+                "assertion grace suspension exhausted the roster version; refusal remains latched");
             return (false, None);
         };
         suspended.roster_version = next_version;
@@ -4115,10 +4108,8 @@ impl RendezvousRuntime {
         ) {
             Ok(outcome) => self.reconcile_grace_cas_outcome_blocking(pubkey, outcome),
             Err(error) => {
-                tracing::error!(target: "runtime",
-                    "assertion grace CAS for {} failed; refusal remains latched: {error}",
-                    pubkey.fingerprint()
-                );
+                tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(), %error,
+                    "assertion grace could not be stored; refusal remains latched");
                 self.spawn_grace_cas_retry(pubkey, suspended, predecessor);
                 (false, None)
             }
@@ -4138,10 +4129,8 @@ impl RendezvousRuntime {
         for (pubkey, admission) in targets {
             if let Err(error) = admission.recover_indeterminate_exposure().await {
                 unresolved += 1;
-                tracing::error!(target: "runtime",
-                    "durable exposure for {} remains unreadable; federation exposure stays denied: {error}",
-                    pubkey.fingerprint()
-                );
+                tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(), %error,
+                    "the durable exposure of a peer remains unreadable; federation exposure stays denied");
             } else if admission.exposure_indeterminate() {
                 unresolved += 1;
             }
@@ -4202,7 +4191,8 @@ impl RendezvousRuntime {
                 .sharing
                 .register(&self.shared.store, pubkey, admission)
             {
-                tracing::error!(target: "runtime", "sharing approvals could not be refreshed: {error}");
+                tracing::error!(target: "runtime", %error,
+                    "sharing approvals could not be refreshed");
             }
         }
         if entry.effective_verified() {
@@ -4333,10 +4323,8 @@ impl RendezvousRuntime {
                 }
             }
             Err(error) => {
-                tracing::warn!(target: "runtime",
-                    "roster refresh failed for peer {}: {error}; retaining current fail-closed authority",
-                    pubkey.fingerprint()
-                );
+                tracing::warn!(target: "runtime", peer_id = %pubkey.fingerprint(), %error,
+                    "roster refresh failed for a peer; retaining current fail-closed authority");
             }
         }
     }
@@ -4414,10 +4402,10 @@ impl RendezvousRuntime {
             Ok(Ok(released)) if released.is_empty() => {}
             Ok(Ok(_)) => self.reload_restore_holds().await,
             Ok(Err(error)) => {
-                tracing::warn!(target: "runtime", "could not release restored devices: {error}")
+                tracing::warn!(target: "runtime", %error, "could not release restored devices")
             }
             Err(error) => {
-                tracing::warn!(target: "runtime", "restored device release task failed: {error}")
+                tracing::warn!(target: "runtime", %error, "restored device release task failed")
             }
         }
     }
@@ -4512,13 +4500,9 @@ impl RendezvousRuntime {
                 // Retrying cannot change a permanent refusal, so no retry runs
                 // and the caller may acknowledge the record. The hard fence
                 // latched above stays in force for this process.
-                tracing::error!(target: "runtime",
-                    "store permanently refused the local rendezvous tombstone for {} \
-                     (generation {}): {refusal}; the in-memory refusal stays in force and the \
-                     record is not retried",
-                    pubkey.fingerprint(),
-                    record.generation.as_str()
-                );
+                tracing::error!(target: "runtime", device_id = %pubkey.fingerprint(),
+                    generation = record.generation.as_str(), detail = %refusal,
+                    "store permanently refused the local rendezvous tombstone; the in-memory refusal stays in force and the record is not retried");
                 true
             }
             Ok(crate::store::TombstoneAppend::Stored) => {
@@ -4532,23 +4516,14 @@ impl RendezvousRuntime {
                 // compromised but is not something an operator can guess from
                 // silence. Peers simply stop connecting, which reads as a network
                 // fault from both ends.
-                tracing::error!(target: "runtime",
-                    "LOCAL DEVICE KEY {} TOMBSTONED (enrollment {}): this daemon will refuse all \
-                     federation sessions from now on, including after restart. Nothing clears a \
-                     self-tombstone. Recovery is a NEW device key: `ck callosum keygen` to a fresh \
-                     path, `ck callosum enroll --key <that path>`, then point device_key_path at \
-                     it. Re-enrolling the same key file will not help -- enroll loads the existing \
-                     key rather than minting one.",
-                    pubkey.fingerprint(),
-                    record.enrollment_id
-                );
+                tracing::error!(target: "runtime", device_id = %pubkey.fingerprint(),
+                    enrollment_id = %record.enrollment_id,
+                    "LOCAL DEVICE KEY TOMBSTONED: this daemon will refuse all federation sessions from now on, including after restart. Nothing clears a self-tombstone. Recovery is a NEW device key: `ck callosum keygen` to a fresh path, `ck callosum enroll --key <that path>`, then point device_key_path at it. Re-enrolling the same key file will not help -- enroll loads the existing key rather than minting one.");
                 true
             }
             Err(error) => {
-                tracing::error!(target: "runtime",
-                    "could not persist local rendezvous tombstone for {}; refusal remains active: {error}",
-                    pubkey.fingerprint()
-                );
+                tracing::error!(target: "runtime", device_id = %pubkey.fingerprint(), %error,
+                    "could not persist local rendezvous tombstone; refusal remains active");
                 // The shared local authority remains hard-fenced while the
                 // existing durable retry worker retries the append. No remote
                 // PeerAdmission or remote transport tombstone is published.
@@ -4579,10 +4554,8 @@ fn reconcile_tombstone_inner(
     let durable_tombstoned = match store.rdv_is_tombstoned(pubkey) {
         Ok(value) => value,
         Err(error) => {
-            tracing::error!(target: "runtime",
-                "tombstone reconciliation lookup for {} failed: {error}; refusal remains active",
-                pubkey.fingerprint()
-            );
+            tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(), %error,
+                "tombstone reconciliation lookup failed; refusal remains active");
             if let Some((admission, control)) = peers
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -4601,10 +4574,8 @@ fn reconcile_tombstone_inner(
     let watermark = match store.rdv_supersession_for(pubkey) {
         Ok(state) => state.map(|state| state.superseded_through_generation),
         Err(error) => {
-            tracing::error!(target: "runtime",
-                "tombstone reconciliation watermark lookup for {} failed: {error}; refusal remains active",
-                pubkey.fingerprint()
-            );
+            tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(), %error,
+                "tombstone reconciliation watermark lookup failed; refusal remains active");
             return;
         }
     };
@@ -4619,10 +4590,8 @@ fn reconcile_tombstone_inner(
     let roster = match store.roster_entry(pubkey) {
         Ok(roster) => roster,
         Err(error) => {
-            tracing::error!(target: "runtime",
-                "tombstone reconciliation roster lookup for {} failed: {error}; refusal remains active",
-                pubkey.fingerprint()
-            );
+            tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(), %error,
+                "tombstone reconciliation roster lookup failed; refusal remains active");
             return;
         }
     };
@@ -4675,7 +4644,7 @@ pub(super) async fn apply_tombstone_inner(
         )
         .await
         .unwrap_or_else(|error| {
-            tracing::error!(target: "runtime", "peer tombstone publication failed: {error}");
+            tracing::error!(target: "runtime", %error, "peer tombstone publication failed");
             false
         })
 }
@@ -4707,10 +4676,8 @@ fn apply_tombstone_blocking(
     record: &LocalTombstoneRecord,
 ) -> bool {
     let Ok(pubkey) = PublicKey::from_hex(&record.x25519_pubkey_hex) else {
-        tracing::warn!(target: "runtime",
-            "rendezvous tombstone with invalid X25519 key ignored: {}",
-            record.x25519_pubkey_hex
-        );
+        tracing::warn!(target: "runtime", detail = %record.x25519_pubkey_hex,
+            "rendezvous tombstone with invalid X25519 key ignored");
         return false;
     };
     // Refusal is published synchronously before storage I/O. A failed append
@@ -4752,19 +4719,14 @@ fn apply_tombstone_blocking(
             // published above is never confirmed durable, so it stays in
             // force for this process; on a conflict the first stored record
             // also keeps the key refused after restart.
-            tracing::error!(target: "runtime",
-                "store permanently refused rendezvous tombstone for {} (generation {}): {refusal}; \
-                 refusal remains active and the record is not retried",
-                pubkey.fingerprint(),
-                record.generation.as_str()
-            );
+            tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(),
+                generation = record.generation.as_str(), detail = %refusal,
+                "store permanently refused a rendezvous tombstone; refusal remains active and the record is not retried");
             true
         }
         Err(error) => {
-            tracing::error!(target: "runtime",
-                "could not persist rendezvous tombstone for {}: {error}; refusal remains active and durable retry is armed",
-                pubkey.fingerprint()
-            );
+            tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(), %error,
+                "could not persist a rendezvous tombstone; refusal remains active and durable retry is armed");
             spawn_tombstone_retry(
                 Arc::clone(store),
                 Arc::clone(peers),
@@ -4796,12 +4758,9 @@ fn tombstone_supersession_generation(
     match raw.parse_u64() {
         Ok(generation) => Some(generation),
         Err(error) => {
-            tracing::error!(target: "runtime",
-                "rendezvous tombstone for {} carries an unusable supersession generation {}: \
-                 {error}; enforcing it as a permanent tombstone",
-                pubkey.fingerprint(),
-                raw.as_str()
-            );
+            tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(),
+                generation = raw.as_str(), %error,
+                "a rendezvous tombstone carries an unusable supersession generation; enforcing it as a permanent tombstone");
             None
         }
     }
@@ -4844,7 +4803,9 @@ pub(super) fn spawn_tombstone_retry(
                         if let Some(peer) = peers.lock().unwrap_or_else(|p| p.into_inner()).get(&pubkey) {
                             peer.control.send_terminal(PeerControl::Tombstone);
                         }
-                        tracing::info!(target: "runtime", "rendezvous tombstone retry persisted {} generation {}", pubkey.fingerprint(), pending.generation.as_str());
+                        tracing::info!(target: "runtime", peer_id = %pubkey.fingerprint(),
+                            generation = pending.generation.as_str(),
+                            "rendezvous tombstone retry persisted the tombstone");
                     }
                     // A record the store refuses permanently (for example
                     // because a different tombstone for the same generation
@@ -4852,7 +4813,9 @@ pub(super) fn spawn_tombstone_retry(
                     // Drop it and move on to the next queued record; its
                     // in-memory refusal stays in force.
                     crate::store::TombstoneAppend::Refused(refusal) => {
-                        tracing::error!(target: "runtime", "rendezvous tombstone retry for {} generation {} stopped: store permanently refused it: {refusal}; refusal remains active", pubkey.fingerprint(), pending.generation.as_str());
+                        tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(),
+                            generation = pending.generation.as_str(), detail = %refusal,
+                            "rendezvous tombstone retry stopped because the store permanently refused the tombstone; refusal remains active");
                     }
                 }
                 Ok::<_, StoreError>(publisher.next_tombstone_retry(pubkey, &pending))
@@ -4867,7 +4830,9 @@ pub(super) fn spawn_tombstone_retry(
                 }
                 Ok(None) => return,
                 Err(error) => {
-                    tracing::error!(target: "runtime", "rendezvous tombstone retry for {} failed: {error}; retrying in {:?}", pubkey.fingerprint(), backoff);
+                    tracing::error!(target: "runtime", peer_id = %pubkey.fingerprint(), %error,
+                        retry_ms = backoff.as_millis(),
+                        "rendezvous tombstone retry failed; will retry");
                     backoff = (backoff * 2).min(TOMBSTONE_RETRY_CAP);
                 }
             }

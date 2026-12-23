@@ -561,7 +561,7 @@ async fn failed_watch_read_clears_record_and_logs_warn_once_then_recovers() {
         .collect();
     assert_eq!(failures.len(), 1, "a repeated failure logs once");
     assert_eq!(failures[0].level, tracing::Level::WARN);
-    let tag = format!("(version Some({VERSION}))");
+    let tag = format!("version={VERSION}");
     let successes: Vec<_> = records
         .iter()
         .filter(|r| r.message.contains(&tag))

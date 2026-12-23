@@ -506,7 +506,8 @@ impl ReexportHandler {
                 }
                 // A failed task was already logged by `run_blocking`.
                 if let Ok(Err(error)) = failed {
-                    tracing::error!(target: "runtime", "seq mint failed: {error}");
+                    tracing::error!(target: "runtime", %error,
+                        "could not mint the sequence number of a call");
                 }
                 return subc_client_rs::HandlerOutcome::Error {
                     code: "fed_internal".to_string(),
@@ -537,7 +538,7 @@ impl ReexportHandler {
                     &name,
                 ) {
                     admission.guard.commit_failed();
-                    tracing::error!(target: "runtime", "send-log intent failed: {error}");
+                    tracing::error!(target: "runtime", %error, "send-log intent failed");
                     return (admission, Err(()));
                 }
                 #[cfg(any(test, feature = "fault-hooks"))]
@@ -614,7 +615,7 @@ impl ReexportHandler {
             {
                 Ok(Ok(watermark)) => watermark,
                 Ok(Err(error)) => {
-                    tracing::error!(target: "runtime", "send-log watermark read failed: {error}");
+                    tracing::error!(target: "runtime", %error, "send-log watermark read failed");
                     None
                 }
                 // Logged by `run_blocking`; the call goes out without a
@@ -1171,7 +1172,7 @@ impl ReexportHandler {
                     }
                     Err(error) => {
                         mutation.guard.handoff("durable terminal settlement failed");
-                        tracing::error!(target: "runtime", "send-log settle failed: {error}");
+                        tracing::error!(target: "runtime", %error, "send-log settle failed");
                         return Err("send-log settle failed before the terminal could be returned");
                     }
                 }
@@ -1202,7 +1203,7 @@ impl ReexportHandler {
             }
             Ok(None) => {}
             Err(error) => {
-                tracing::error!(target: "runtime", "send-log watermark advance failed: {error}")
+                tracing::error!(target: "runtime", %error, "send-log watermark advance failed")
             }
         }
         Ok(())
@@ -1251,11 +1252,8 @@ impl ReexportHandler {
             match outcome {
                 LiveReconcile::Settled(_) => mutation.guard.disarm(),
                 LiveReconcile::Fallback(result) => {
-                    tracing::warn!(target: "runtime",
-                        "could not settle {}:{} on the live session ({result:?}); ending the session for reconnect recovery",
-                        effect.incarnation,
-                        effect.seq
-                    );
+                    tracing::warn!(target: "runtime", effect_id = %effect, detail = ?result,
+                        "could not settle a call on the live session; ending the session for reconnect recovery");
                     fence_for_recovery(&health, &admission, &peer_name, &mut mutation);
                 }
             }
@@ -1405,10 +1403,8 @@ impl subc_client_rs::ModuleHandler for ReexportHandler {
 
     async fn on_bound(&self, handle: &subc_client_rs::RouteHandle) {
         if self.surface_for_channel(handle.channel).is_none() {
-            tracing::error!(target: "runtime",
-                "re-export route channel {} completed binding without a call surface",
-                handle.channel
-            );
+            tracing::error!(target: "runtime", channel = handle.channel,
+                "a re-export route channel completed binding without a call surface");
         }
     }
 

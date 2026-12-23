@@ -690,9 +690,9 @@ impl HealthState {
         let mut warnings = Vec::new();
         if reservation_bytes > quota_bytes {
             warnings.push("peer_body_cap_exceeds_ledger_byte_quota".to_string());
-            tracing::warn!(target: "runtime",
-                "peer {peer_name} body cap {reservation_bytes} exceeds ledger byte quota {quota_bytes}"
-            );
+            tracing::warn!(target: "runtime", name = peer_name, body_cap_bytes = reservation_bytes,
+                quota_bytes,
+                "the body cap of a peer exceeds its ledger byte quota");
         }
         let mut peers = self.peers.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = peers.get_mut(&peer_key) {
@@ -747,11 +747,10 @@ impl HealthState {
             capacity
                 .warnings
                 .push("observed_reservation_pressure_below_execution_target".to_string());
-            tracing::warn!(target: "runtime",
-                "peer {peer_name} observed reservation-driven fed_ledger_full with capacity {} below local execution target {}",
-                capacity.guaranteed_concurrent_admissions,
-                capacity.local_execution_target
-            );
+            tracing::warn!(target: "runtime", name = peer_name,
+                capacity_count = capacity.guaranteed_concurrent_admissions,
+                target_count = capacity.local_execution_target,
+                "the ledger refused a peer's call because its reservations allow fewer calls than the local execution target");
         }
     }
 

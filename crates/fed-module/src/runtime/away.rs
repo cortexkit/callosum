@@ -358,14 +358,16 @@ impl PeerLink {
         match restored {
             Ok(()) => Ok(AwayRestore::Settled),
             Err(RestoreError::Local(error)) => {
-                tracing::warn!(target: "runtime", "stored catalog for peer {} not restored yet: {error}", self.peer_fp);
+                tracing::warn!(target: "runtime", peer_id = %self.peer_fp, %error,
+                    "a peer's stored catalog is not restored yet");
                 self.teardown_providers().await;
                 Ok(AwayRestore::RetryLater)
             }
             Err(RestoreError::Invalid(error)) => {
                 // A previously accepted catalog can become invalid after an upgrade.
                 // Discard only that peer's cache so the next live catalog can repair it.
-                tracing::warn!(target: "runtime", "discarding stored catalog for peer {}: {error}", self.peer_fp);
+                tracing::warn!(target: "runtime", peer_id = %self.peer_fp, %error,
+                    "discarding a peer's stored catalog");
                 self.forget_catalog().await;
                 self.teardown_providers().await;
                 Ok(AwayRestore::Settled)
@@ -458,7 +460,7 @@ impl PeerLink {
             .map_err(|error| error.to_string())
             .and_then(|result| result.map_err(|error| error.to_string()));
             if let Err(error) = result {
-                tracing::error!(target: "runtime", "catalog deletion failed: {error}");
+                tracing::error!(target: "runtime", %error, "catalog deletion failed");
                 self.shared.shutdown.cancel();
             }
         }
@@ -477,7 +479,8 @@ impl PeerLink {
         })
         .await;
         if !matches!(result, Ok(Ok(()))) {
-            tracing::error!(target: "runtime", "cannot persist machine away timestamp: {result:?}");
+            tracing::error!(target: "runtime", error = ?result,
+                "cannot persist the time at which a computer went away");
             self.shared.shutdown.cancel();
         }
     }

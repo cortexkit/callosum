@@ -21,11 +21,13 @@ pub(super) async fn run_origin_compaction_pass(
     {
         Ok(Ok(epochs)) => epochs,
         Ok(Err(error)) => {
-            tracing::error!(target: "runtime", "send-log compaction epoch scan failed for {peer_fp}: {error}");
+            tracing::error!(target: "runtime", peer_id = %peer_fp, %error,
+                "send-log compaction epoch scan failed");
             return false;
         }
         Err(error) => {
-            tracing::error!(target: "runtime", "send-log compaction epoch scan task failed for {peer_fp}: {error}");
+            tracing::error!(target: "runtime", peer_id = %peer_fp, %error,
+                "send-log compaction epoch scan task failed");
             return false;
         }
     };
@@ -73,11 +75,13 @@ pub(super) async fn run_origin_compaction_pass(
             }
             Ok(OriginCompactionEpochOutcome::Compacted { .. }) => {}
             Ok(OriginCompactionEpochOutcome::Failed { error }) => {
-                tracing::error!(target: "runtime", "send-log compaction failed for {peer_fp} epoch {epoch}: {error}");
+                tracing::error!(target: "runtime", peer_id = %peer_fp, epoch = %epoch, %error,
+                    "send-log compaction failed");
                 failed = true;
             }
             Err(error) => {
-                tracing::error!(target: "runtime", "send-log compaction task failed for {peer_fp} epoch {epoch}: {error}");
+                tracing::error!(target: "runtime", peer_id = %peer_fp, epoch = %epoch, %error,
+                    "send-log compaction task failed");
                 failed = true;
             }
         }

@@ -1988,8 +1988,10 @@
         assert_eq!(matching[0].level, tracing::Level::INFO);
         assert_eq!(matching[0].target, "runtime");
         assert_eq!(matching[0].message, format!(
-            "hello with hello-offer-diagnostic ({}) settled features [mgmt-v1, effects-v1]; to 192.168.1.33:7841; attempt ours=local-attempt theirs=-; offered ours [\"mgmt-v1\", \"effects-v1\"]; theirs [\"mgmt-v1\", \"effects-v1\", \"on-behalf-v1\", \"deferred-v1\", \"future-feature\"]",
-            &peer.public_key.fingerprint()[..8],
+            "the hello with a peer settled the features of the session peer_id={} name=hello-offer-diagnostic features=\"mgmt-v1, effects-v1\" address=\"to 192.168.1.33:7841\" attempt_id=local-attempt offered_features={:?} peer_offered_features={:?}",
+            peer.public_key.fingerprint(),
+            r#"["mgmt-v1", "effects-v1"]"#,
+            r#"["mgmt-v1", "effects-v1", "on-behalf-v1", "deferred-v1", "future-feature"]"#,
         ));
 
         ours.features = [
@@ -2009,7 +2011,7 @@
             .find(|r| r.message.contains(&peer.name))
             .unwrap();
         assert!(line.message.contains(
-            "settled features [mgmt-v1, effects-v1, on-behalf-v1]"
+            r#" features="mgmt-v1, effects-v1, on-behalf-v1" "#
         ), "{}", line.message);
     }
     #[cfg(test)]

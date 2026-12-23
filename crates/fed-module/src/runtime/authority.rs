@@ -131,18 +131,16 @@ impl AuthorityDomains {
     #[cfg_attr(not(test), allow(dead_code))]
     fn fail_boot(&self, error: String) {
         let Ok(mut state) = crate::lock_poison::lock_or_refuse_write(&self.state) else {
-            tracing::error!(target: "runtime",
-                "authority domain lock is poisoned; org admission remains closed: {error}"
-            );
+            tracing::error!(target: "runtime", %error,
+                "authority domain lock is poisoned; org admission remains closed");
             return;
         };
         *state = AuthorityDomainState {
             boot_status: AuthorityBootStatus::Failed(error.clone()),
             ..AuthorityDomainState::default()
         };
-        tracing::error!(target: "runtime",
-            "durable authority reconstruction failed; org admission remains closed: {error}"
-        );
+        tracing::error!(target: "runtime", %error,
+            "durable authority reconstruction failed; org admission remains closed");
     }
 
     pub(crate) fn snapshot(

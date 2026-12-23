@@ -78,7 +78,7 @@ impl GrantPublisher {
         if published {
             GrantPublication::Published
         } else {
-            tracing::warn!(target: "runtime", device = %peer.fingerprint(),
+            tracing::warn!(target: "runtime", peer_id = %peer.fingerprint(),
                 "pairing grant committed but ordinary admission publication timed out");
             GrantPublication::TimedOut
         }

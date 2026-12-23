@@ -2077,7 +2077,7 @@
         );
         assert!(first_warnings[0]
             .message
-            .contains("closed an authenticated connection from peer"));
+            .contains("closed an authenticated connection from a peer"));
         assert!(first_warnings[0].message.contains("accept queue was full"));
 
         route_authenticated_connection_for_test(&router, &peer_key).await;

@@ -313,14 +313,10 @@ async fn serve(
     } else {
         SHARE_CALLS_MAX
     };
-    tracing::info!(target: "runtime",
-        "share hello with {} ({}) settled version {}; {}; budget {} calls",
-        fed_core::pairing::display_safe(&peer.name),
-        &peer.public_key.fingerprint()[..8],
-        if v2 { "v2" } else { "v1" },
-        remote,
-        budget_calls,
-    );
+    tracing::info!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
+        name = %fed_core::pairing::display_safe(&peer.name),
+        share_version = if v2 { 2_u64 } else { 1 }, address = %remote, call_budget = budget_calls,
+        "opened a share session with a peer");
     let started = Instant::now();
     let mut served: u64 = 0;
     let reason = serve_until_close(
@@ -335,13 +331,10 @@ async fn serve(
         &mut served,
     )
     .await;
-    tracing::info!(target: "runtime",
-        "share session with {} ({}) closed after {} ms; served {} calls: {reason}",
-        fed_core::pairing::display_safe(&peer.name),
-        &peer.public_key.fingerprint()[..8],
-        started.elapsed().as_millis(),
-        served,
-    );
+    tracing::info!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
+        name = %fed_core::pairing::display_safe(&peer.name),
+        elapsed_ms = started.elapsed().as_millis(), served_count = served, detail = %reason,
+        "share session with a peer closed");
 }
 
 /// Run a share session until it ends. Every exit returns the reason built
@@ -766,10 +759,10 @@ pub(super) async fn append_refusal_audit(
     mut event: AuditEvent,
     code: &str,
 ) {
-    tracing::info!(target: "runtime",
-        "fed share call refused peer={} name={:?} module={:?} op={:?} code={code}",
-        event.peer_fingerprint, fed_core::pairing::display_safe(&peer.name), event.module, event.tool,
-    );
+    tracing::info!(target: "runtime", peer_id = %event.peer_fingerprint,
+        name = %fed_core::pairing::display_safe(&peer.name), module_name = %event.module,
+        operation = %event.tool, code,
+        "refused a share call from a peer");
     event.detail = Some(AuditEvent::refusal_detail(code, None));
     // A refusal is answered whether or not its row was written, but a row the
     // store refused or did not write in time is a gap in the audit log, so
@@ -782,11 +775,10 @@ pub(super) async fn append_refusal_audit(
     {
         Ok(Ok(Ok(()))) | Ok(Err(_)) => {}
         Ok(Ok(Err(error))) => {
-            tracing::error!(target: "runtime", "share refusal audit append failed: {error}")
+            tracing::error!(target: "runtime", %error, "share refusal audit append failed")
         }
-        Err(_) => tracing::error!(target: "runtime",
-            "share refusal audit append did not finish within {SHARE_STORE_BOUND:?}; \
-             the refusal was answered before its audit row was written"),
+        Err(_) => tracing::error!(target: "runtime", timeout_ms = SHARE_STORE_BOUND.as_millis(),
+            "share refusal audit append did not finish in time; the refusal was answered before its audit row was written"),
     }
 }
 

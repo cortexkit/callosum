@@ -1169,11 +1169,9 @@ impl PeerLink {
                     }
                     if result.retry_registration() {
                         if current.attempts >= PROVIDER_RECONCILE_RETRY_ATTEMPTS {
-                            tracing::error!(target: "runtime",
-                                "re-export provider reconciliation for peer {} exhausted {} local retries",
-                                self.peer_fp,
-                                PROVIDER_RECONCILE_RETRY_ATTEMPTS
-                            );
+                            tracing::error!(target: "runtime", peer_id = %self.peer_fp,
+                                attempt_count = PROVIDER_RECONCILE_RETRY_ATTEMPTS,
+                                "re-export provider reconciliation exhausted its local retries");
                             state.pending = None;
                         } else {
                             current.retry_at = Some(
@@ -1331,7 +1329,8 @@ impl PeerLink {
                 .catalog_session_current(accepted.session_generation)
         }) {
             if let Err(error) = self.persist_catalog(accepted, entry.roster_version).await {
-                tracing::error!(target: "runtime", "catalog persistence after roster update failed: {error}");
+                tracing::error!(target: "runtime", %error,
+                    "catalog persistence after roster update failed");
                 self.shared.shutdown.cancel();
             }
         }
@@ -1378,7 +1377,8 @@ impl PeerLink {
                 modules,
             ),
             Err(error) => {
-                tracing::error!(target: "runtime", "could not replay accepted provider catalog: {error}")
+                tracing::error!(target: "runtime", %error,
+                    "could not replay accepted provider catalog")
             }
         }
     }

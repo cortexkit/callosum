@@ -555,9 +555,8 @@ async fn hello_failure_logging_distinguishes_crossing_connections() {
     drop(remote);
     let lone = failed_hello_log(raw).await;
     assert_eq!(lone.level, tracing::Level::WARN);
-    assert!(lone.message.starts_with(&format!(
-        "hello with {peer_name} failed: transport during hello:"
-    )));
+    assert!(lone.message.starts_with("hello with a peer failed "));
+    assert!(lone.message.contains("transport during hello:"));
 
     let (raw, mut incumbent_remote, mut incumbent_noise) = raw_connection().await;
     let remote_hello = params("hello-incumbent", INC_B, &[], 1_000);
@@ -591,7 +590,10 @@ async fn hello_failure_logging_distinguishes_crossing_connections() {
     assert_eq!(crossing.level, tracing::Level::INFO, "{}", crossing.message);
     assert_eq!(
         crossing.message,
-        format!("crossing connection with {peer_name} closed during hello; another connection is in use")
+        format!(
+            "crossing connection with a peer closed during hello; another connection is in use peer_id={} name={peer_name}",
+            manager.peer().public_key.fingerprint()
+        )
     );
 
     let (raw, mut remote, mut noise) = raw_connection().await;
@@ -605,18 +607,16 @@ async fn hello_failure_logging_distinguishes_crossing_connections() {
     .unwrap();
     let protocol = failed_hello_log(raw).await;
     assert_eq!(protocol.level, tracing::Level::WARN);
-    assert!(protocol.message.starts_with(&format!(
-        "hello with {peer_name} failed: hello protocol violation:"
-    )));
+    assert!(protocol.message.starts_with("hello with a peer failed "));
+    assert!(protocol.message.contains("hello protocol violation:"));
 
     drop(incumbent_driver);
     let (raw, remote, _) = raw_connection().await;
     drop(remote);
     let closed = failed_hello_log(raw).await;
     assert_eq!(closed.level, tracing::Level::WARN);
-    assert!(closed.message.starts_with(&format!(
-        "hello with {peer_name} failed: transport during hello:"
-    )));
+    assert!(closed.message.starts_with("hello with a peer failed "));
+    assert!(closed.message.contains("transport during hello:"));
 
     shared.shutdown.cancel();
     std::fs::remove_dir_all(root).ok();
@@ -649,10 +649,8 @@ async fn hello_failure_logging_recognizes_a_settled_uninstalled_connection() {
         .any(|record| {
             record.target == "runtime"
                 && record.level == tracing::Level::INFO
-                && record
-                    .message
-                    .starts_with(&format!("hello with {peer_name} "))
-                && record.message.contains("settled features")
+                && record.message.starts_with("the hello with a peer settled ")
+                && record.message.contains(peer_name.as_str())
         }));
     assert!(manager
         .runtime
@@ -670,7 +668,10 @@ async fn hello_failure_logging_recognizes_a_settled_uninstalled_connection() {
     assert_eq!(crossing.level, tracing::Level::INFO, "{}", crossing.message);
     assert_eq!(
         crossing.message,
-        format!("crossing connection with {peer_name} closed during hello; another connection is in use")
+        format!(
+            "crossing connection with a peer closed during hello; another connection is in use peer_id={} name={peer_name}",
+            manager.peer().public_key.fingerprint()
+        )
     );
 
     drop(winner);
@@ -678,9 +679,8 @@ async fn hello_failure_logging_recognizes_a_settled_uninstalled_connection() {
     drop(remote);
     let lone = failed_hello_log(&manager, raw).await;
     assert_eq!(lone.level, tracing::Level::WARN);
-    assert!(lone.message.starts_with(&format!(
-        "hello with {peer_name} failed: transport during hello:"
-    )));
+    assert!(lone.message.starts_with("hello with a peer failed "));
+    assert!(lone.message.contains("transport during hello:"));
 
     remote_task.abort();
     shared.shutdown.cancel();

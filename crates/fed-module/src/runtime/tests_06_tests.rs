@@ -1558,7 +1558,7 @@
             .find(|record| {
                 record.target == "runtime"
                     && record.level == tracing::Level::INFO
-                    && record.message.starts_with("hello with ")
+                    && record.message.starts_with("the hello with a peer settled ")
                     && record.message.contains(&peer_name)
             })
             .expect("completed inbound hello was not logged");
