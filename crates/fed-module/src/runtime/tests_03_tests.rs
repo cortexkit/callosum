@@ -1614,6 +1614,7 @@
             now_ms,
             None,
             clock,
+            &mut PruneLog::default(),
         )
         .await;
     }
