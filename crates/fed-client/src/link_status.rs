@@ -458,15 +458,7 @@ pub(crate) fn observed<T>(
 pub(crate) fn direct_failure(error: &LeafSessionError) -> Finding {
     Finding::Because(match error {
         LeafSessionError::NotAdmitted => AwayReason::NotPaired,
-        // `HostUnreachable` is missing on purpose. A computer that is switched
-        // off in the same local network gives it, too, and so does a system
-        // that denies the app access to the local network.
-        LeafSessionError::Dial(DialError::Connect(error))
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NetworkUnreachable | io::ErrorKind::NetworkDown
-            ) =>
-        {
+        LeafSessionError::Dial(DialError::Connect(error)) if is_no_route(error) => {
             return Finding::NoRoute;
         }
         LeafSessionError::Dial(DialError::Noise(TransportError::Io(error)))
@@ -485,6 +477,29 @@ pub(crate) fn direct_failure(error: &LeafSessionError) -> Finding {
         // whoever can't prove the computer's key isn't the computer.
         _ => AwayReason::NotAnswering,
     })
+}
+
+/// Whether an error of a connect says that this device has no way there.
+/// `HostUnreachable` is missing on purpose. A computer that is switched off in
+/// the same local network gives it, too, and so does a system that denies the
+/// app access to the local network.
+pub(crate) fn is_no_route(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NetworkUnreachable | io::ErrorKind::NetworkDown
+    )
+}
+
+/// No address in another private network led to an authenticated connection.
+/// If one closed without a word, that says nothing about the pairing: most
+/// often it is somebody else's device.
+pub(crate) fn routed_failure(error: &LeafSessionError) -> Finding {
+    match direct_failure(error) {
+        Finding::Because(AwayReason::ClosedWithoutAnswer) => {
+            Finding::Because(AwayReason::NotAnswering)
+        }
+        finding => finding,
+    }
 }
 
 /// The relay led to no authenticated connection.

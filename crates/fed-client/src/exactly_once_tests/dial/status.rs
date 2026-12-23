@@ -147,7 +147,7 @@ async fn no_network_needs_a_missing_route_and_no_account_connection() {
     let (computer, leaf) = ordered_keys();
     rig.store.pin_peer(computer.public()).unwrap();
     rig.config = LeafDialConfig::new(Arc::new(leaf.clone()), "leaf".into(), computer.public());
-    rig.config.direct = vec!["home".into()];
+    rig.config.direct = vec!["home".into()].into();
     rig.config.relay = Some((control, Arc::new(leaf)));
     assert_eq!(first_reason(&rig).await, AwayReason::NotAnswering);
 }
@@ -218,7 +218,7 @@ async fn a_session_that_ends_shows_connecting_until_a_round_fails() {
 #[tokio::test(start_paused = true)]
 async fn the_reason_stays_while_the_app_hurries_the_link() {
     let mut rig = Rig::new(&[("home", Site::Refused), ("new", Site::Far)]);
-    rig.config.direct = vec!["home".into()];
+    rig.config.direct = vec!["home".into()].into();
     let link = rig.client.reconnect_leaf(rig.config.clone()).unwrap();
     assert_eq!(next(&link, &LinkStatus::Connecting).await, NOT_ANSWERING);
 
@@ -229,7 +229,7 @@ async fn the_reason_stays_while_the_app_hurries_the_link() {
     assert_eq!(link.check_now().await, LinkCheck::Dialing);
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(link.status(), NOT_ANSWERING);
-    link.update_direct_candidates(vec!["new".into()]);
+    link.update_direct_candidates(vec!["new".into()].into());
     assert_eq!(link.status(), NOT_ANSWERING);
     let _peer = rig.accept().await;
     assert_eq!(waiting.await, LinkStatus::Connected);

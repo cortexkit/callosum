@@ -29,11 +29,13 @@ pub(crate) type Step<'a, T> =
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Path {
     Direct,
+    Routed,
     Relay,
 }
 
 struct Race<'a, C> {
     direct: VecDeque<Step<'a, C>>,
+    routed: Option<Step<'a, C>>,
     relay: Option<Step<'a, C>>,
     running: FuturesUnordered<Pin<Box<dyn Future<Output = Outcome<C>> + Send + 'a>>>,
     direct_running: usize,
@@ -47,16 +49,21 @@ struct Race<'a, C> {
 type Outcome<C> = (Path, Result<C, LeafSessionError>);
 
 /// Run `direct` in order and `relay` beside them, and hand each carrier whose
-/// handshake finishes to `open` until one becomes a session. The steps do
-/// nothing before the race starts them; dropping this future drops them all.
+/// handshake finishes to `open` until one becomes a session. `routed` tries
+/// the addresses in networks that this device isn't in. It takes the turn after
+/// the last of `direct`, and the relay never waits for it, because such an
+/// address rarely leads to the computer. The steps do nothing before the race
+/// starts them; dropping this future drops them all.
 pub(crate) async fn race<'a, C: Send + 'a, T>(
     direct: VecDeque<Step<'a, C>>,
+    routed: Option<Step<'a, C>>,
     relay: Option<Step<'a, C>>,
     mut open: impl FnMut(C) -> Step<'a, T>,
 ) -> Result<T, LeafSessionError> {
     let start = Instant::now();
     let mut race = Race {
         direct,
+        routed,
         relay,
         running: FuturesUnordered::new(),
         direct_running: 0,
@@ -109,6 +116,11 @@ impl<'a, C: Send + 'a> Race<'a, C> {
                 self.next_direct_at = now + DIRECT_STAGGER;
             }
         }
+        if self.direct.is_empty() && self.next_direct_at <= now {
+            if let Some(step) = self.routed.take() {
+                self.start(Path::Routed, step);
+            }
+        }
         let direct_over = self.direct.is_empty() && self.direct_running == 0;
         if direct_over || self.relay_at <= now {
             if let Some(step) = self.relay.take() {
@@ -117,8 +129,10 @@ impl<'a, C: Send + 'a> Race<'a, C> {
         }
         let next_direct = (!self.direct.is_empty() && self.direct_running < MAX_DIRECT_ATTEMPTS)
             .then_some(self.next_direct_at);
+        let routed =
+            (self.direct.is_empty() && self.routed.is_some()).then_some(self.next_direct_at);
         let relay = self.relay.is_some().then_some(self.relay_at);
-        next_direct.into_iter().chain(relay).min()
+        next_direct.into_iter().chain(routed).chain(relay).min()
     }
 
     fn start(&mut self, path: Path, step: Step<'a, C>) {

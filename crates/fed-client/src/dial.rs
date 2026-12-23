@@ -80,7 +80,7 @@ pub async fn connect_direct_candidate(
     Ok((stream, noise))
 }
 
-async fn authenticate_direct<S: AsyncRead + AsyncWrite + Unpin>(
+pub(crate) async fn authenticate_direct<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     identity: Arc<dyn IdentityProvider>,
     peer: PublicKey,

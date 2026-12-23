@@ -31,7 +31,7 @@ pub(super) fn ordered_keys() -> (DeviceKeypair, DeviceKeypair) {
 
 fn config(leaf: &DeviceKeypair, peer: &DeviceKeypair, direct: Vec<String>) -> LeafDialConfig {
     let mut config = LeafDialConfig::new(Arc::new(leaf.clone()), "leaf".into(), peer.public());
-    config.direct = direct;
+    config.direct = direct.into();
     config
 }
 
@@ -597,7 +597,7 @@ async fn leaf_reconnect_reports_poisoned_epoch_and_uses_maximum_backoff() {
     tokio::time::resume();
 
     let next = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    link.update_direct_candidates(vec![next.local_addr().unwrap().to_string()]);
+    link.update_direct_candidates(vec![next.local_addr().unwrap().to_string()].into());
     let mut params = serving_hello();
     params.ledger_epoch = "new-unpoisoned-epoch".into();
     let mut successor = accept_ordinary_leaf(&next, &leaf, &peer, params.clone()).await;
@@ -621,7 +621,7 @@ async fn leaf_reconnect_clears_previous_poison_while_new_epoch_recovers() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
     let link = client
-        .reconnect_leaf(config(&leaf, &peer, vec![address.clone()]))
+        .reconnect_leaf(config(&leaf, &peer, vec![address]))
         .unwrap();
     let _old = accept_ordinary_leaf(&listener, &leaf, &peer, serving_hello()).await;
     assert!(matches!(
@@ -629,7 +629,7 @@ async fn leaf_reconnect_clears_previous_poison_while_new_epoch_recovers() {
         Err(CoordinatorError::PoisonedEpoch)
     ));
 
-    link.update_direct_candidates(vec![address]);
+    link.check_now().await;
     let mut params = serving_hello();
     params.ledger_epoch = "new-unpoisoned-epoch".into();
     let mut successor = accept_ordinary_leaf(&listener, &leaf, &peer, params.clone()).await;
@@ -679,7 +679,7 @@ async fn leaf_dial_reconnects_to_updated_candidates_and_shuts_down() {
     let mut last_generation = 0;
     for index in 0..2u64 {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        link.update_direct_candidates(vec![listener.local_addr().unwrap().to_string()]);
+        link.update_direct_candidates(vec![listener.local_addr().unwrap().to_string()].into());
         let (mut tcp, _) = timeout(GUARD, listener.accept()).await.unwrap().unwrap();
         let mut noise = respond(&mut tcp, Arc::new(peer.clone()), &[leaf.public()])
             .await

@@ -10,7 +10,7 @@ use fed_core::{
     identity::{CloudSigner, IdentityProvider, PublicKey},
     pairing::remote_pairing_trial,
     profile::{DEFAULT_MAX_BODY_BYTES, MIN_MAX_BODY_BYTES},
-    rdv::{lower_pubkey_initiates, PipeSide},
+    rdv::{lower_pubkey_initiates, DirectAddresses, PipeSide},
     remote_pair::{Mode, Purpose},
     transport::{read_handshake_record, NoiseSession, HANDSHAKE_TIMEOUT},
 };
@@ -26,13 +26,14 @@ use crate::{
     leaf_session::{LeafExit, LeafHello},
     link_check::session_works,
     link_status::{
-        direct_failure, observed, opening_failure, relay_failure, AwayReason, Failure, LinkPhase,
-        LinkReport, LinkState, LinkStatus, Observer, Round,
+        direct_failure, observed, opening_failure, relay_failure, routed_failure, AwayReason,
+        Failure, LinkPhase, LinkReport, LinkState, LinkStatus, Observer, Round,
     },
     map_relay_noise_error,
     race::{race, Step},
     relay_pipe::{initiate_relay_noise, open_relay_pipe},
     renewal::TerminalReason,
+    routed::connect_routed,
     AppliedCatalog, ClientCoordinator, ClientStore, CoordinatorError, LeafSessionError, LinkCheck,
     OriginSession, RelayCarrier, RelayDialError,
 };
@@ -57,10 +58,11 @@ pub struct LeafDialConfig {
     pub device_name: String,
     /// The pinned public key expected in the Noise handshake.
     pub peer: PublicKey,
-    /// Direct TCP addresses, in preference order, such as `192.0.2.1:9444`.
-    /// [`direct_addresses`](fed_core::rdv::direct_addresses) makes this list
-    /// from the account's device list and this device's own networks.
-    pub direct: Vec<String>,
+    /// Direct TCP addresses, in preference order.
+    /// [`direct_addresses`](fed_core::rdv::direct_addresses) makes them from
+    /// the account's device list and this device's own networks. A list of
+    /// texts such as `192.0.2.1:9444` converts with `.into()`.
+    pub direct: DirectAddresses,
     /// Control handle and signer when the peer has a relay candidate. The leaf
     /// can use it only when its key sorts lower than the peer's.
     pub relay: Option<(RelayControlHandle, Arc<dyn CloudSigner>)>,
@@ -79,7 +81,7 @@ impl LeafDialConfig {
             identity,
             device_name,
             peer,
-            direct: Vec::new(),
+            direct: DirectAddresses::default(),
             relay: None,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
         }
@@ -100,7 +102,7 @@ pub struct ReconnectingSession<S> {
 
 /// What the handles of one link tell its reconnect loop.
 struct LinkControl {
-    direct: watch::Sender<Vec<String>>,
+    direct: watch::Sender<DirectAddresses>,
     /// Counts requests to dial without waiting for the backoff.
     dial_now: watch::Sender<u64>,
     stop: CancellationToken,
@@ -231,11 +233,17 @@ impl<S: ClientStore> ReconnectingSession<S> {
     /// Replace direct addresses for subsequent attempts, waking a link in backoff.
     /// An installed session and an attempt already in progress are not interrupted.
     ///
-    /// Each call starts the waiting times anew, also with the same addresses, so
-    /// call this only when they differ. To connect without a wait, use
+    /// A value equal to the last one does nothing, so an app can call this
+    /// whenever it has made one. To connect without a wait, use
     /// [`Self::check_now`].
-    pub fn update_direct_candidates(&self, candidates: Vec<String>) {
-        self.link.direct.send_replace(candidates);
+    pub fn update_direct_candidates(&self, addresses: DirectAddresses) {
+        self.link.direct.send_if_modified(|current| {
+            let differs = *current != addresses;
+            if differs {
+                *current = addresses;
+            }
+            differs
+        });
     }
 
     /// Find out now whether the connection to the computer still works, and
@@ -354,6 +362,13 @@ impl<S: ClientStore> ClientCoordinator<S> {
     /// handshake proves the computer's key wins. The relay joins after 500 ms,
     /// or as soon as no address is left; it is available only to the lower
     /// static key.
+    ///
+    /// Addresses in private networks that this device isn't in
+    /// ([`DirectAddresses::routed`]) come last. All of them get a connect at
+    /// once, but only the first that accepts gets a handshake, and the relay
+    /// doesn't wait for them. If something other than the computer answers at
+    /// one, that address is left out for 5 minutes, unless this device's own
+    /// networks change.
     pub async fn dial_leaf(
         &self,
         config: &LeafDialConfig,
@@ -366,7 +381,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
     async fn dial_leaf_attempt(
         &self,
         config: &LeafDialConfig,
-        direct: &[String],
+        direct: &DirectAddresses,
         round: Observer<'_>,
     ) -> Result<(OriginSession, JoinHandle<LeafExit>), LeafSessionError> {
         self.work
@@ -383,7 +398,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
     async fn try_leaf_carriers(
         &self,
         config: &LeafDialConfig,
-        direct: &[String],
+        direct: &DirectAddresses,
         round: Observer<'_>,
     ) -> Result<(OriginSession, JoinHandle<LeafExit>), LeafSessionError> {
         let admitted = move || self.leaf_peer_admitted(config.peer);
@@ -393,7 +408,12 @@ impl<S: ClientStore> ClientCoordinator<S> {
                 .max_body_bytes
                 .clamp(MIN_MAX_BODY_BYTES, DEFAULT_MAX_BODY_BYTES),
         };
+        let not_admitted_or_dial = |error| match error {
+            DialError::NotAdmitted => LeafSessionError::NotAdmitted,
+            error => LeafSessionError::Dial(error),
+        };
         let steps = direct
+            .near()
             .iter()
             .map(|address| -> Step<'_, LeafCarrier> {
                 Box::pin(async move {
@@ -406,14 +426,31 @@ impl<S: ClientStore> ClientCoordinator<S> {
                     )
                     .await
                     .map(|(stream, noise)| LeafCarrier::Direct(stream, noise))
-                    .map_err(|error| match error {
-                        DialError::NotAdmitted => LeafSessionError::NotAdmitted,
-                        error => LeafSessionError::Dial(error),
-                    });
+                    .map_err(not_admitted_or_dial);
                     observed(round, result, direct_failure)
                 })
             })
             .collect();
+        let routed = self.left_out.allowed(config.peer, direct);
+        let routed = (!routed.is_empty()).then(|| -> Step<'_, LeafCarrier> {
+            Box::pin(async move {
+                let result = connect_routed(
+                    self.connector.as_ref(),
+                    Arc::clone(&config.identity),
+                    config.peer,
+                    &routed,
+                    admitted(),
+                    |address| {
+                        self.left_out
+                            .leave_out(config.peer, direct.own_networks(), address);
+                    },
+                )
+                .await
+                .map(|(stream, noise)| LeafCarrier::Direct(stream, noise))
+                .map_err(not_admitted_or_dial);
+                observed(round, result, routed_failure)
+            })
+        });
         let relay = config
             .relay
             .as_ref()
@@ -426,7 +463,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
                     })
                 })
             });
-        race(steps, relay, |carrier| {
+        race(steps, routed, relay, |carrier| {
             let hello = hello.clone();
             let attempt = Some(attempt_id());
             Box::pin(async move {
@@ -525,7 +562,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
         &self,
         config: LeafDialConfig,
         report: &LinkReport,
-        mut addresses: watch::Receiver<Vec<String>>,
+        mut addresses: watch::Receiver<DirectAddresses>,
         mut dial_requests: watch::Receiver<u64>,
     ) {
         let mut backoff = DIAL_BACKOFF_INITIAL;

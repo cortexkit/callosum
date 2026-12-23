@@ -505,7 +505,7 @@ async fn d_role_direct_consumes_before_reveal_and_pins_after_durable_ack() {
         identity: Arc::new(fixture.leaf.clone()),
         device_name: "leaf".into(),
         peer: target.key,
-        direct: target.direct.clone(),
+        direct: target.direct.clone().into(),
         relay: None,
         max_body_bytes: fed_core::profile::DEFAULT_MAX_BODY_BYTES,
     };

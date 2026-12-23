@@ -14,6 +14,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::{
     device::Device,
     protocol::{Fault, Replies},
+    routes::Hints,
 };
 
 /// The question that a pairing asks after the computer has granted: whether
@@ -58,6 +59,7 @@ pub(crate) async fn pair(
             "this device must join an account before it can pair",
         ));
     };
+    let given = addresses.clone();
     let request = QrPairing {
         scan: code,
         identity: device.identity.clone(),
@@ -102,8 +104,13 @@ pub(crate) async fn pair(
         QrPairingResult::Paired(computer) | QrPairingResult::Proved(computer) => computer,
         other => return Err(ending(&other)),
     };
+    let hints = if given.contains(&computer.address) {
+        Hints::Given(vec![computer.address])
+    } else {
+        Hints::Learned(vec![computer.address])
+    };
     device
-        .connect(computer.key, vec![computer.address])
+        .dial(computer.key, hints)
         .map_err(|error| Fault::new("failed", format!("couldn't dial the computer: {error}")))?;
     Ok(json!({ "computer": computer.key.fingerprint() }))
 }

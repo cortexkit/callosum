@@ -118,7 +118,7 @@ async fn statuses_across(notices: &[RouteCloseReason]) -> Vec<LinkStatus> {
     let app_store = Arc::new(MemoryStore::new());
     app_store.pin_peer(computer.public()).unwrap();
     let mut config = LeafDialConfig::new(app.clone(), "app".into(), computer.public());
-    config.direct = vec![address.to_string()];
+    config.direct = vec![address.to_string()].into();
     let library = Arc::new(ClientCoordinator::new(app_store));
     let link = library.reconnect_leaf(config).unwrap();
     assert_eq!(

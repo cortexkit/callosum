@@ -14,7 +14,7 @@ use fed_core::session::FEATURE_ECHO_V1;
 use tokio::{io::AsyncWriteExt, time::Instant};
 
 /// What answers at an address.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Site {
     /// Packets vanish: the connect never finishes.
     Dead,
@@ -125,7 +125,8 @@ impl Rig {
         change(&mut client);
         let mut config =
             LeafDialConfig::new(Arc::new(leaf.clone()), "leaf".into(), computer.public());
-        config.direct = sites.iter().map(|(address, _)| (*address).into()).collect();
+        let addresses: Vec<String> = sites.iter().map(|(address, _)| (*address).into()).collect();
+        config.direct = addresses.into();
         Self {
             store,
             client: Arc::new(client),

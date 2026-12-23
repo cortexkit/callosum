@@ -267,6 +267,7 @@ pub struct ClientCoordinator<S> {
     pub(crate) catalog_history: Arc<CatalogHistory>,
     pub(crate) catalog_credits: CatalogCreditPool,
     pub(crate) connector: Arc<dyn DirectConnector>,
+    pub(crate) left_out: crate::routed::LeftOut,
     pub(crate) sleep_clock: Arc<dyn SleepClock>,
     pub(crate) proof: Option<Arc<dyn crate::proof::AppProof>>,
 }
@@ -322,6 +323,7 @@ impl<S: ClientStore> ClientCoordinator<S> {
             catalog_history: Arc::default(),
             catalog_credits: CatalogCreditPool::new(CATALOG_BODY_BUDGET),
             connector: Arc::new(TcpConnector),
+            left_out: Default::default(),
             sleep_clock: Arc::new(SystemSleepClock),
             proof: None,
         }
