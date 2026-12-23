@@ -447,7 +447,7 @@ impl FleetCarrier {
             {
                 Ok(_) => self.stamp_delivery(&lease, &delivery).await?,
                 Err(error) => {
-                    tracing::debug!(target: "runtime", issuer = %module, %error, "fleet record delivery awaits retry");
+                    tracing::warn!(target: "runtime", issuer = %module, %error, "a shared permission wasn't taken in; it's sent again later");
                     if matches!(error, GuardError::Unanswered(_)) {
                         answered = false;
                         break;
@@ -480,6 +480,9 @@ impl FleetCarrier {
             .caller
             .call(&guard, "fleet.records_caught_up", params)
             .await;
+        if let Err(error) = &sent {
+            tracing::warn!(target: "runtime", issuer = %guard.module, %error, "a receiver of shared permissions didn't answer that it has them all");
+        }
         Ok(Done::CaughtUp {
             module: guard.module,
             answered: sent.is_ok(),
