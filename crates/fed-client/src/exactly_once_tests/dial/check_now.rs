@@ -409,7 +409,7 @@ async fn the_account_connection_does_not_disturb_a_link_that_has_no_use_for_it()
     let (computer, leaf) = super::dial_ordinary::ordered_keys();
     rig.store.pin_peer(computer.public()).unwrap();
     rig.config = LeafDialConfig::new(Arc::new(leaf), "leaf".into(), computer.public());
-    rig.config.direct = vec!["home".into()];
+    rig.config.direct = vec!["home".to_owned()].into();
     rig.config.relay = relay;
     let _link = rig.client.reconnect_leaf(rig.config.clone()).unwrap();
     wait_out_six_rounds(&rig).await;
