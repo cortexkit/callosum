@@ -339,8 +339,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          title=$(<release-text/title.txt)
           gh release create "$GITHUB_REF_NAME" release-assets/* --draft --verify-tag \
-            --title "$(<release-text/title.txt)" --notes-file release-text/text.md
+            --title "$title" --notes-file release-text/text.md
           gh release download "$GITHUB_REF_NAME" --pattern '*' --dir draft-assets
           diff -r release-assets draft-assets
           tag_revision=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$GITHUB_REF_NAME" --jq .sha)

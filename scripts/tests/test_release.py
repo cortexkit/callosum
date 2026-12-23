@@ -622,9 +622,15 @@ printf '{"status":"%s"}\\n' "${MOCK_NOTARY_STATUS:-Accepted}"
         release = self.root / "release-assets"
         release.mkdir()
         (release / "release-manifest.json").write_text("mock manifest\n")
+        text = self.root / "release-text"
+        text.mkdir()
+        (text / "title.txt").write_text("Connected Devices (Callosum) 0.1.0\n")
+        (text / "text.md").write_text("mock text\n")
         self.tool("gh", '''case "$1 $2" in
   'release create')
-    [ "$3" = v0.1.0 ] && [ "$5 $6" = '--draft --verify-tag' ]
+    [ "$3" = v0.1.0 ] && [ "$5 $6" = '--draft --verify-tag' ] &&
+      [ "$7 $8" = '--title Connected Devices (Callosum) 0.1.0' ] &&
+      [ "$9 ${10}" = '--notes-file release-text/text.md' ] && [ -s "${10}" ]
     ;;
   'release download')
     cp -r release-assets draft-assets
