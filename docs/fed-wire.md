@@ -601,7 +601,8 @@ D MUST already have one of these authenticated channels to C:
   app's own `batch_open` reply. C draws 32 fresh capability bytes from the
   operating system's cryptographically secure random number generator and
   returns them only in `batch_open`. The stamp alone does not distinguish app
-  instances. Linux has no operator-app stamp. Do not enable case (a) until the
+  instances. On Linux the daemon stamps only an app that it trusts and started
+  itself, so an app without the stamp uses (b). Do not enable case (a) until the
   daemon tests that direct callers (including the `ck` command line) and
   untrusted builds cannot get the stamp and a body field cannot confer it.
 - **(b) A phone or desktop app already paired with C.** D uses its live pinned

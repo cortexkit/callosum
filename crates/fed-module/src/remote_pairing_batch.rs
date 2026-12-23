@@ -66,8 +66,9 @@ pub const OPERATIONS: &[(&str, &str, bool)] = &[
 /// It relies on the daemon's `operator_app` stamp, which is set only from the
 /// app's own signed identity on each connection; the daemon's tests pin that it
 /// can't be claimed by another program, by a TCP client or in a `route.open`
-/// body. Linux has no stamping path and Windows doesn't deliver the stamp by
-/// default, so there the case stays unreachable without this switch.
+/// body. On Linux the daemon stamps only an app that it trusts and started
+/// itself, and Windows doesn't deliver the stamp by default. Without the stamp
+/// the case stays unreachable, whatever this switch says.
 pub const LOCAL_APP_ENABLED: bool = true;
 // Match the daemon's limit for a summary-only confirmation.
 const MAX_PROMPT_CHARS: usize = 200;

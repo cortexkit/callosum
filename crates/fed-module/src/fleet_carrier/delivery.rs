@@ -23,7 +23,7 @@ const FLEET_REFRESH: Duration = Duration::from_secs(3600);
 const IDENTITY_RETRY: Duration = Duration::from_secs(1);
 const IDENTITY_RETRY_MAX: Duration = Duration::from_secs(60);
 const REOPEN: Duration = Duration::from_secs(5);
-/// The first pause after a guard didn't answer. It doubles up to
+/// The first pause after a guard didn't answer or refused. It doubles up to
 /// [`DELIVERY_RETRY`].
 const GUARD_RETRY: Duration = Duration::from_secs(5);
 /// How many records a guard gets before the next look at what it needs, so a
@@ -339,7 +339,7 @@ impl FleetCarrier {
                 if lane.busy {
                     continue;
                 }
-                if let Some(until) = lane.paused_until() {
+                if let Some(until) = lane.pause.until() {
                     wake = wake.min(until);
                     continue;
                 }
@@ -351,6 +351,10 @@ impl FleetCarrier {
                     lane.busy = true;
                     work.spawn(carrier.deliver_batch(lease, guard.module.clone(), batch));
                 } else if !lane.caught_up && !sweep.blocked.contains(&guard.module) {
+                    if let Some(until) = lane.caught_up_pause.until() {
+                        wake = wake.min(until);
+                        continue;
+                    }
                     lane.busy = true;
                     work.spawn(carrier.tell_caught_up(lease, guard.clone(), through));
                 }
@@ -377,10 +381,8 @@ impl FleetCarrier {
                             lane.finish(answered);
                             self.signal();
                         }
-                        Done::CaughtUp { module, answered } => {
-                            let lane = lanes.entry(module).or_default();
-                            lane.caught_up = answered;
-                            lane.finish(answered);
+                        Done::CaughtUp { module, sent } => {
+                            lanes.entry(module).or_default().finish_caught_up(&sent);
                         }
                         Done::Settings(attempt, result) => settings.finish(attempt, result),
                     }
@@ -485,7 +487,7 @@ impl FleetCarrier {
         }
         Ok(Done::CaughtUp {
             module: guard.module,
-            answered: sent.is_ok(),
+            sent: sent.map(drop),
         })
     }
 
@@ -569,7 +571,32 @@ struct GuardLane {
     /// When each record was last handed over. A guard that took a record
     /// without reporting on it gets it again after a while.
     attempts: BTreeMap<String, Instant>,
-    pause: Option<(Instant, Duration)>,
+    pause: Pause,
+    /// Holds back only the next caught-up. A guard that refuses one is there, so
+    /// a new record goes out at once.
+    caught_up_pause: Pause,
+}
+
+/// A wait that doubles with each failure in a row.
+#[derive(Default)]
+struct Pause(Option<(Instant, Duration)>);
+
+impl Pause {
+    fn until(&self) -> Option<Instant> {
+        let (until, _) = self.0?;
+        (Instant::now() < until).then_some(until)
+    }
+
+    fn end(&mut self) {
+        self.0 = None;
+    }
+
+    fn lengthen(&mut self) {
+        let delay = self
+            .0
+            .map_or(GUARD_RETRY, |(_, last)| (last * 2).min(DELIVERY_RETRY));
+        self.0 = Some((Instant::now() + delay, delay));
+    }
 }
 
 impl GuardLane {
@@ -579,19 +606,23 @@ impl GuardLane {
             .is_none_or(|last| last.elapsed() >= DELIVERY_RETRY)
     }
 
-    fn paused_until(&self) -> Option<Instant> {
-        let (until, _) = self.pause?;
-        (Instant::now() < until).then_some(until)
-    }
-
     fn finish(&mut self, answered: bool) {
         self.busy = false;
-        self.pause = (!answered).then(|| {
-            let delay = self
-                .pause
-                .map_or(GUARD_RETRY, |(_, last)| (last * 2).min(DELIVERY_RETRY));
-            (Instant::now() + delay, delay)
-        });
+        if answered {
+            self.pause.end();
+        } else {
+            self.pause.lengthen();
+        }
+    }
+
+    fn finish_caught_up(&mut self, sent: &Result<(), GuardError>) {
+        self.finish(!matches!(sent, Err(GuardError::Unanswered(_))));
+        self.caught_up = sent.is_ok();
+        if matches!(sent, Err(GuardError::Refused(_))) {
+            self.caught_up_pause.lengthen();
+        } else {
+            self.caught_up_pause.end();
+        }
     }
 }
 
@@ -635,7 +666,7 @@ enum Done {
     },
     CaughtUp {
         module: String,
-        answered: bool,
+        sent: Result<(), GuardError>,
     },
     Settings(SettingsAttempt, Result<(), DeliveryError>),
 }

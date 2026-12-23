@@ -2896,8 +2896,8 @@ Callosum checks `app` before it asks. A refusal doesn't use the window's answer
 up: the pairing can still be confirmed, for example without `app`.
 
 - `fed_not_authorized`: the request didn't come on a live route that the daemon
-  stamped `operator_app: alfonso-desktop`. On Linux the daemon never stamps a
-  route, so `app` is always refused there.
+  stamped `operator_app: alfonso-desktop`. On Linux the daemon stamps only an
+  Alfonso that it trusts and started itself; any other is refused here.
 - `fed_bad_request`: `match` is `false`, a member is malformed, the approval key
   isn't one of the accepted forms, or `allow_remote_pairing` is `true`.
 - `fed_not_account_device`, `fed_class_not_allowed`: as for

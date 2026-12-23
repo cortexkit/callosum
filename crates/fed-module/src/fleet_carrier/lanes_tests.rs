@@ -12,10 +12,12 @@ use records::Computers;
 const OTHER_GUARD: &str = "other-guard";
 
 /// Guards that log every call. A hung one never answers, so each call to it
-/// lasts until the call times out.
+/// lasts until the call times out. One in `refuses_caught_up` takes records but
+/// refuses to hear that it has them all.
 #[derive(Default)]
 struct Guarded {
     hung: BTreeSet<&'static str>,
+    refuses_caught_up: BTreeSet<&'static str>,
     held: Vec<Vec<u8>>,
     calls: Mutex<Vec<(String, String, String)>>,
 }
@@ -56,6 +58,11 @@ impl GuardCaller for Guarded {
         if self.hung.contains(guard.module.as_str()) {
             tokio::time::sleep(CALL_TIMEOUT).await;
             return Err(GuardError::Unanswered("no answer".into()));
+        }
+        if method == "fleet.records_caught_up"
+            && self.refuses_caught_up.contains(guard.module.as_str())
+        {
+            return Err(GuardError::Refused("not_found".into()));
         }
         Ok(if method == "fleet.records_held" {
             let held: Vec<_> = self
@@ -190,6 +197,39 @@ async fn fleet_carrier_hung_guard_delays_neither_other_guards_nor_hub_updates() 
     let attempts = guarded.delivered(OTHER_GUARD).len();
     assert!((3..=5).contains(&attempts), "{attempts} attempts");
     assert!(!guarded.caught_up(OTHER_GUARD));
+    stop.cancel();
+    run.await.unwrap();
+}
+
+/// A permission that a person just gave must not wait for the pause that an
+/// earlier refusal of something else started.
+#[tokio::test(start_paused = true)]
+async fn fleet_carrier_refused_caught_up_does_not_hold_back_a_new_record() {
+    let lanes = Lanes::new(Guarded {
+        refuses_caught_up: BTreeSet::from([ISSUER]),
+        ..Guarded::default()
+    });
+    let (stop, run) = lanes.run();
+    let guarded = lanes.guarded.clone();
+    tokio::time::sleep(Duration::from_secs(1800)).await;
+    let refused = guarded.calls(ISSUER, "fleet.records_caught_up").len();
+    assert!(
+        (5..=12).contains(&refused),
+        "{refused} calls with growing pauses"
+    );
+
+    let record = grant(1, &[SELF], ISSUER);
+    let started = Instant::now();
+    lanes.stage(&record);
+    until("the new record goes out", || {
+        guarded.delivered(ISSUER) == [id(&record)]
+    })
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
     stop.cancel();
     run.await.unwrap();
 }
