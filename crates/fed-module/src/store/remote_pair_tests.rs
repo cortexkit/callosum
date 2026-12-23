@@ -1061,6 +1061,20 @@ fn a_withdrawn_permission_ends_what_the_pairing_allowed() {
 }
 
 #[test]
+fn after_a_panic_the_first_app_starts_with_the_vault_hold() {
+    let rig = FirstAppRig::new();
+    rig.pair(rig.laptop, "prompt", true);
+    let store = std::sync::Arc::clone(&rig.store);
+    std::thread::spawn(move || {
+        let _held = store.first_apps.lock();
+        panic!("a thread fails while it holds the lock");
+    })
+    .join()
+    .unwrap_err();
+    assert!(rig.held_after_adding(rig.laptop, rig.apps[0]));
+}
+
+#[test]
 fn after_a_restart_the_first_app_starts_with_the_vault_hold() {
     let mut rig = FirstAppRig::new();
     rig.pair(rig.laptop, "prompt", true);
