@@ -24,6 +24,11 @@ impl ModuleHandler for Fixture {
                 serde_json::to_vec(&serde_json::json!({"sent":sent})).unwrap(),
             );
         }
+        if request["method"] != "messages.watch" {
+            return HandlerOutcome::Response(
+                serde_json::to_vec(&serde_json::json!({"done":request["method"]})).unwrap(),
+            );
+        }
         let mut interval = tokio::time::interval(Duration::from_millis(100));
         loop {
             tokio::select! {
@@ -46,21 +51,28 @@ async fn main() {
             .expect("--subc connection file")[1]
             .clone(),
     );
-    let mut manifest = ModuleManifest::builder("stub", "1.0.0")
+    // With `SHARE_FIXTURE_DECLARES`, the module takes that id and declares, like
+    // the real module does, what a phone's share sheet may call on it.
+    let declaring = std::env::var("SHARE_FIXTURE_DECLARES").ok();
+    let declared: Vec<_> = fed_core::profile::PHONE_SHARE_OPERATIONS
+        .iter()
+        .filter(|(module, _)| Some(*module) == declaring.as_deref())
+        .map(|(_, name)| *name)
+        .collect();
+    let mut manifest = ModuleManifest::builder(declaring.as_deref().unwrap_or("stub"), "1.0.0")
         .protocol_ver(subc_protocol::PROTOCOL_VERSION)
         .provides(vec![ProviderRole::ManagementSurface {
-            operations: vec![
-                ManagementOperation {
-                    name: "messages.send".into(),
+            operations: ["messages.send"]
+                .iter()
+                .chain(&declared)
+                .map(|name| (*name, ManagementOperationKind::Mutate))
+                .chain([("messages.watch", ManagementOperationKind::Query)])
+                .map(|(name, kind)| ManagementOperation {
+                    name: name.into(),
                     description: None,
-                    kind: ManagementOperationKind::Mutate,
-                },
-                ManagementOperation {
-                    name: "messages.watch".into(),
-                    description: None,
-                    kind: ManagementOperationKind::Query,
-                },
-            ],
+                    kind,
+                })
+                .collect(),
             config_schema: serde_json::json!({"type":"object"}),
             observability: vec![],
             identity_scope: vec![],
@@ -70,6 +82,21 @@ async fn main() {
     manifest
         .operation_delivery
         .insert("messages.watch".into(), OperationDelivery::Watch);
+    if !declared.is_empty() {
+        manifest.hosts_third_party_code = Some(false);
+        let operations: Vec<_> = declared
+            .iter()
+            .map(|name| {
+                serde_json::json!({"surface":"management", "name":name, "audience":["phone"]})
+            })
+            .collect();
+        manifest.provider_declarations = Some(
+            serde_json::from_value(
+                serde_json::json!({"callosum":{"version":1, "phone_operations":operations}}),
+            )
+            .unwrap(),
+        );
+    }
     let (_handle, serve) = serve_with_handle(
         &connection,
         manifest,

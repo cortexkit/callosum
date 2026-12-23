@@ -634,7 +634,7 @@ impl PeerAdmission {
             exposure_generation: state.exposure_generation,
             unavailable_modules: Arc::clone(&state.unavailable_modules),
             restart_offers: (!offers)
-                .then(|| Self::restart_offers_locked(&state))
+                .then(|| Self::restart_offers_locked(&state, level))
                 .flatten(),
             declared_grants,
             device_access_pending: Self::device_access_pending_locked(&state),
@@ -643,8 +643,9 @@ impl PeerAdmission {
         }
     }
 
-    fn restart_offers_locked(
+    pub(super) fn restart_offers_locked(
         state: &PeerAdmissionState,
+        level: ProofLevel,
     ) -> Option<declared_operations::RestartOffers> {
         if state.draining_offer_modules.is_empty()
             || state.exposure_indeterminate
@@ -661,7 +662,7 @@ impl PeerAdmission {
                     input.offered(),
                     &input.choices,
                     class,
-                    Self::proof_level_locked(state),
+                    level,
                     state
                         .org_grant_exposure
                         .as_ref()
@@ -2264,7 +2265,7 @@ impl PeerAdmission {
             || !Self::grant_unchanged_locked(&state, snapshot, &operation)
         {
             let restarting = !batch_offer
-                && Self::restart_offers_locked(&state)
+                && Self::restart_offers_locked(&state, level)
                     .is_some_and(|offers| offers.contains(peer, surface, module, name));
             return Err(if allowed_now || restarting {
                 crate::forwarder::FED_NOT_READY

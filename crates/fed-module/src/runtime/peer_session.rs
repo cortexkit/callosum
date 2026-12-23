@@ -2886,7 +2886,7 @@ impl PeerSession {
     }
 
     pub(super) async fn on_effect_status_list(&self, query_id: u64, effects: Vec<EffectRef>) {
-        self.log_status_reconcile_once(effects.len());
+        self.log_status_reconcile_once(&effects);
         let epoch = self.shared.store.ledger_epoch().to_string();
         let admission = self.effect_status_limiter.lock().await.admit(effects.len());
         match admission {
@@ -2973,7 +2973,7 @@ impl PeerSession {
     }
 
     pub(super) async fn on_effect_status(&self, effect: EffectRef) {
-        self.log_status_reconcile_once(1);
+        self.log_status_reconcile_once(std::slice::from_ref(&effect));
         match self.effect_status_limiter.lock().await.admit(1) {
             EffectStatusAdmission::Admit => {
                 let store = Arc::clone(&self.shared.store);
@@ -3071,7 +3071,7 @@ pub(super) fn effect_status_answer_for_session(
     peer_max_body: u64,
     v2: bool,
 ) -> (Vec<u8>, Vec<u8>) {
-    // The answer word is computed with the frame so the DEBUG line below can
+    // The answer word is computed with the frame so the log line below can
     // never name a different answer than the one sent.
     let (header, body, status) = match store.ledger_lookup_capped(peer_fp, effect, peer_max_body) {
         Ok(CappedLedgerAnswer::Recorded { kind, body }) => match terminal_kind_from_store(&kind) {
@@ -3296,22 +3296,30 @@ impl PeerSession {
             "checked the release build of the peer of a session");
     }
 
+    const LOGGED_NUMBERS: usize = 8;
+
     /// One INFO line per session, the first time the peer sends any status
     /// query (a single `effect_status` or an effects-v2 list), so a peer
     /// checking call outcomes is visible without debug logging. On most
     /// reconnects this is the peer's routine check of its newest recorded
     /// call, which confirms this side's ledger still holds it, not a call left
-    /// unsettled. The count is the first query's alone. Later queries on the
-    /// same session leave only the per-effect DEBUG lines.
-    fn log_status_reconcile_once(&self, count: usize) {
+    /// unsettled. The count and the call numbers (the first
+    /// [`LOGGED_NUMBERS`](Self::LOGGED_NUMBERS)) are the first query's alone.
+    /// Later queries on the same session leave only the line of each answer.
+    fn log_status_reconcile_once(&self, effects: &[EffectRef]) {
         if self
             .status_reconcile_logged
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
             let peer = self.peer();
+            let seqs: Vec<u64> = effects
+                .iter()
+                .map(|effect| effect.seq)
+                .take(Self::LOGGED_NUMBERS)
+                .collect();
             tracing::info!(target: "runtime", peer_id = %peer.public_key.fingerprint(),
-                name = %peer.name, count,
+                name = %peer.name, count = effects.len(), ?seqs,
                 "a peer is checking call outcomes in this session");
         }
     }

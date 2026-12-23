@@ -696,7 +696,7 @@ async fn device_access_switch_also_withdraws_profile_share_connection_access() {
     assert!(p
         .harness
         .admission
-        .share_authorize(peer, "remote", "usage.get", None)
+        .share_authorize(peer, "remote", "usage.get", &Default::default(), None)
         .is_ok());
 
     let revision = p.choices().revision;
@@ -708,7 +708,7 @@ async fn device_access_switch_also_withdraws_profile_share_connection_access() {
     assert_eq!(
         p.harness
             .admission
-            .share_authorize(peer, "remote", "usage.get", None)
+            .share_authorize(peer, "remote", "usage.get", &Default::default(), None)
             .unwrap_err(),
         "fed_not_exposed"
     );

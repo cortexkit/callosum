@@ -8,18 +8,26 @@ use fed_core::{
 
 use crate::store::{CappedLedgerAnswer, CappedLedgerBody};
 
-/// One DEBUG line per effect the serving side answers, so an unsettled call's
+/// One line per effect the serving side answers, so an unsettled call's
 /// reconciliation is visible without dumping the ledger. The line carries only
 /// the peer's fingerprint, the effect id and the answer word: never the
 /// outcome body.
+///
+/// A recorded outcome is the routine answer and logs at DEBUG. Any other answer
+/// is rare and says that a call may never have arrived, so it logs at INFO.
 pub(crate) fn log_effect_status_answer(
     peer_fp: &str,
     effect: &EffectRef,
     status: EffectStatusKind,
 ) {
-    tracing::debug!(target: "runtime", peer_id = peer_fp, effect_id = %effect,
-        state = status.as_str(),
-        "answered a peer's question about the outcome of a call");
+    let state = status.as_str();
+    if status == EffectStatusKind::Recorded {
+        tracing::debug!(target: "runtime", peer_id = peer_fp, effect_id = %effect, state,
+            "answered a peer's question about the outcome of a call");
+    } else {
+        tracing::info!(target: "runtime", peer_id = peer_fp, effect_id = %effect, state,
+            "answered a peer that a call has no recorded outcome here");
+    }
 }
 
 /// Pack answers in request order without reading more than one frame's worth of

@@ -280,15 +280,19 @@ Turning a switch on asks for your approval. Turning it off doesn't.
 - A phone that proves it runs a release build also gets the app operations that
   your local modules declare. Only the computer (through the desktop app or
   `ck`), never the device the switch limits, can turn optional ones off or back on.
+- That phone's share sheet works by itself, too: sending a photo or a link into a
+  chat needs no permission group. What counts is that the phone proved the
+  genuine app when you paired it.
 
 To change a permission group, edit it with
 `ck callosum expose add|remove --profile <group> --module <module> --tool <tool>`
 (or `--operation <operation>`), and assign a group to a device with
 `ck callosum peer set-profile --peer <name> --profile <group>`.
 The CortexKit service asks you before either command adds access for a paired device.
-Use `--share` with `ck callosum expose add|remove ... --operation <operation>` to
-edit the group's share-sheet list (`expose show` lists it by group); add the
-operation to regular exposure first.
+Only a phone that didn't prove the genuine app when you paired it needs a
+share-sheet list. To edit the group's list, use `--share` with
+`ck callosum expose add|remove ... --operation <operation>` (`expose show` lists
+it by group); add the operation to regular exposure first.
 
 ### Choose the message hub
 

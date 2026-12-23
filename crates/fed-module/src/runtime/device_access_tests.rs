@@ -917,6 +917,182 @@ async fn device_access_repair_fences_a_stale_desktop_revision() {
     assert_eq!(row(&f.read("new_pairing").await, "read")["state"], "on");
 }
 
+impl Fixture {
+    /// A phone that is paired and away: no session is left to ask for a proof.
+    fn away() -> Self {
+        let mut f = Self::new();
+        f.proof = Arc::default();
+        f.install(false);
+        f
+    }
+
+    fn db(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(self.inventory.store_root.as_ref().unwrap().join("store.db"))
+            .unwrap()
+    }
+
+    /// Record an iPhone's proof on a connection of its own, as the pairing
+    /// window does.
+    fn record_app_attest(&self) {
+        let changed = self
+            .db()
+            .execute(
+                "UPDATE roster SET attest_public_key = zeroblob(65), attest_counter = 0,
+                     build_class = 'production' WHERE peer_pubkey_hex = ?1",
+                [self.key.to_hex()],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    }
+
+    fn record_android(&self) {
+        let (store, now) = (&self.inventory.shared.store, unix_now_ms());
+        store.android_put_list_for_test(now, &["b2"]);
+        assert_eq!(
+            store.android_record_for_test(self.key, &crate::android_proof::tests::passed(now)),
+            crate::android_proof::ProofState::Accepted
+        );
+    }
+
+    fn withdraw_android(&self) {
+        use crate::android_proof::tests::{list_json, SERIAL};
+        let changes = self
+            .inventory
+            .shared
+            .store
+            .android_install_list(&list_json(&[SERIAL]), unix_now_ms())
+            .unwrap();
+        assert_eq!(changes.len(), 1);
+    }
+}
+
+fn assert_offered(access: &Value, offered: bool, when: &str) {
+    let publish = row(access, "publish");
+    if offered {
+        assert_eq!(publish["state"], "on", "{when}: {publish}");
+    } else {
+        assert_eq!(
+            publish["reason"], "release_build_required",
+            "{when}: {publish}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn device_access_of_a_phone_that_is_away_follows_its_pairings_proof() {
+    for android in [false, true] {
+        let mut f = Fixture::away();
+        assert_offered(&f.read("none").await, false, "no proof");
+        let record = |f: &Fixture| {
+            if android {
+                f.record_android();
+            } else {
+                f.record_app_attest();
+            }
+        };
+        record(&f);
+        assert_offered(&f.read("proven").await, true, "proven");
+
+        let preview = f
+            .preview("preview", vec![operation("publish", false)])
+            .await;
+        assert_eq!(preview["refused"], json!([]));
+        assert_eq!(preview["also_off"], json!([]));
+        let off = f.save("off", vec![operation("publish", false)]).await;
+        assert_eq!(off["refused"], json!([]));
+        assert_eq!(row(&off["access"], "publish")["state"], "off");
+        assert_eq!(row(&f.read("off").await, "publish")["state"], "off");
+        let on = f.save("on", vec![operation("publish", true)]).await;
+        assert_eq!(row(&on["access"], "publish")["state"], "on");
+        f.save("off-again", vec![operation("publish", false)]).await;
+        assert_offered(&f.reset("reset").await["access"], true, "reset");
+
+        if android {
+            f.withdraw_android();
+            assert_offered(&f.read("withdrawn").await, false, "withdrawn");
+            f.record_android();
+        }
+        let path = f.inventory.store_root.as_ref().unwrap().join("store.db");
+        Fixture::pair(&path, f.key);
+        assert_offered(
+            &f.read("earlier").await,
+            false,
+            "proof of an earlier pairing",
+        );
+        record(&f);
+        assert_offered(&f.read("again").await, true, "proven again");
+    }
+}
+
+/// What a session proved with a key that is withdrawn now stays as it is.
+#[tokio::test]
+async fn device_access_keeps_the_offers_of_a_live_session_with_a_withdrawn_proof() {
+    let mut f = Fixture::new();
+    f.install(false);
+    f.record_android();
+    f.withdraw_android();
+    assert!(f.proof.raise(ProofLevel::OffersOnly));
+    assert_offered(&f.read("live").await, true, "live session");
+    f.proof = Arc::default();
+    assert_offered(&f.read("away").await, false, "away");
+}
+
+#[tokio::test]
+async fn device_access_does_not_guess_when_the_proof_cannot_be_read() {
+    let mut f = Fixture::away();
+    f.db()
+        .execute_batch(
+            "PRAGMA ignore_check_constraints = 1;
+             UPDATE roster SET attest_public_key = x'04', build_class = 'production';",
+        )
+        .unwrap();
+    let reply = f.call("damaged", READ, json!({})).await;
+    assert_eq!(reply["error"]["code"], "fed_target_unavailable", "{reply}");
+}
+
+#[tokio::test]
+async fn device_access_watch_reports_a_recorded_and_a_withdrawn_proof() {
+    let f = Fixture::away();
+    let request = f.request(WATCH, json!({}));
+    let runtime = Arc::clone(&f.inventory.runtime);
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(8);
+    let ended = CancellationToken::new();
+    let cancel = ended.clone();
+    let session = tokio::spawn(async move {
+        let emit = move |body| {
+            let tx = tx.clone();
+            async move { tx.send(body).await.is_ok() }
+        };
+        watch(
+            Some(&runtime),
+            Some(&Principal::Direct),
+            &request,
+            emit,
+            cancel.cancelled(),
+        )
+        .await
+    });
+    let mut next = async |offered, when: &str| {
+        let body = timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("no body after: {when}"))
+            .unwrap();
+        assert_offered(&serde_json::from_slice(&body).unwrap(), offered, when);
+    };
+    next(false, "paired without a proof").await;
+    f.record_app_attest();
+    next(true, "an iPhone's proof was recorded").await;
+    let path = f.inventory.store_root.as_ref().unwrap().join("store.db");
+    Fixture::pair(&path, f.key);
+    next(false, "paired again").await;
+    f.record_android();
+    next(true, "an Android proof was recorded").await;
+    f.withdraw_android();
+    next(false, "the proof was withdrawn").await;
+    ended.cancel();
+    assert!(matches!(session.await.unwrap(), HandlerOutcome::Streamed));
+}
+
 /// Folder-browse vectors (v1.3 access, v1.4 session): the prefrontal folders-only
 /// read switch for a paired desktop app device. The declaration lives in the
 /// live catalog through the scripted daemon catalog, with no production
