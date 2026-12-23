@@ -812,6 +812,12 @@ async fn typed_confirmation(detail: Option<&Value>) -> Result<String, String> {
 }
 
 async fn read_operator_line() -> std::io::Result<String> {
+    start_reading_line()?.await.map_err(std::io::Error::other)?
+}
+
+type LineRead = tokio::sync::oneshot::Receiver<std::io::Result<String>>;
+
+fn start_reading_line() -> std::io::Result<LineRead> {
     let (send, receive) = tokio::sync::oneshot::channel();
     // Keep the daemon connection and its deadlines running while the terminal
     // waits for input. A detached reader does not hold up CLI shutdown.
@@ -822,7 +828,50 @@ async fn read_operator_line() -> std::io::Result<String> {
             let result = std::io::stdin().read_line(&mut line).map(|_| line);
             let _ = send.send(result);
         })?;
-    receive.await.map_err(std::io::Error::other)?
+    Ok(receive)
+}
+
+/// The lines that a person types, for a command that waits for them beside
+/// other events. The terminal is read only while the command waits for a line:
+/// at another moment this computer may ask for the person's password there, and
+/// a reader of ours would take it.
+pub(crate) enum TypedLines {
+    Terminal {
+        start: fn() -> std::io::Result<LineRead>,
+        /// A read that was started for an earlier wait and has no line yet.
+        reading: Option<LineRead>,
+    },
+    Channel(tokio::sync::mpsc::Receiver<String>),
+}
+
+impl TypedLines {
+    fn terminal() -> Self {
+        Self::Terminal {
+            start: start_reading_line,
+            reading: None,
+        }
+    }
+
+    /// For a command that takes no answers.
+    fn none() -> Self {
+        Self::Channel(tokio::sync::mpsc::channel(1).1)
+    }
+
+    /// The next line, or `None` if there won't be one. If the caller stops
+    /// waiting, the next call goes on with the same read, so no line is lost.
+    async fn next(&mut self) -> Option<String> {
+        match self {
+            Self::Channel(lines) => lines.recv().await,
+            Self::Terminal { start, reading } => {
+                if reading.is_none() {
+                    *reading = Some(start().ok()?);
+                }
+                let line = reading.as_mut()?.await;
+                *reading = None;
+                line.ok()?.ok().filter(|line| !line.is_empty())
+            }
+        }
+    }
 }
 
 pub(crate) fn read_device_policy(store: &Path) -> Result<Profile, CliError> {

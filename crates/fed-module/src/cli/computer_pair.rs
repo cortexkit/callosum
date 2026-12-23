@@ -87,7 +87,7 @@ fn choose(devices: &Value, wanted: &str) -> Result<String, CliError> {
 pub(crate) async fn pair_computer(
     ops: &impl PairOps,
     wanted: &str,
-    answers: &mut tokio::sync::mpsc::Receiver<String>,
+    answers: &mut TypedLines,
     output: &mut impl Write,
 ) -> Result<bool, CliError> {
     let io = |error: io::Error| CliError::new(EXIT_FAILURE, format!("output failed: {error}"));
@@ -133,7 +133,7 @@ pub(crate) async fn pair_computer(
     loop {
         let event = tokio::select! {
             event = events.recv() => event,
-            typed = answers.recv(), if asked && answer.is_none() && input_open => {
+            typed = answers.next(), if asked && answer.is_none() && input_open => {
                 let Some(typed) = typed else {
                     input_open = false;
                     writeln!(output, "\nNo answer can be read; waiting for the pairing to end.")
@@ -387,16 +387,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), CliError> {
         let ops = DaemonOps {
             consumer: consumer.into(),
         };
-        let (sender, mut answers) = tokio::sync::mpsc::channel(4);
-        std::thread::spawn(move || loop {
-            let mut line = String::new();
-            if io::stdin().read_line(&mut line).unwrap_or(0) == 0 {
-                return;
-            }
-            if sender.blocking_send(line).is_err() {
-                return;
-            }
-        });
+        let mut answers = TypedLines::terminal();
         let paired = pair_computer(&ops, &wanted, &mut answers, &mut io::stdout().lock()).await?;
         if paired {
             Ok(())

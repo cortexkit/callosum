@@ -501,24 +501,15 @@ async fn execute(
 }
 
 struct Input {
-    answers: mpsc::Receiver<String>,
+    answers: TypedLines,
     interrupts: mpsc::Receiver<io::Result<()>>,
     cancel_wait: Duration,
 }
 
 impl Input {
     fn terminal() -> Self {
-        let (sender, answers) = mpsc::channel(4);
-        std::thread::spawn(move || loop {
-            let mut line = String::new();
-            if io::stdin().read_line(&mut line).unwrap_or(0) == 0
-                || sender.blocking_send(line).is_err()
-            {
-                break;
-            }
-        });
         Self {
-            answers,
+            answers: TypedLines::terminal(),
             ..Self::interrupts_only()
         }
     }
@@ -536,7 +527,7 @@ impl Input {
             }
         });
         Self {
-            answers: mpsc::channel(1).1,
+            answers: TypedLines::none(),
             interrupts,
             cancel_wait: CANCEL_WAIT,
         }
@@ -970,7 +961,7 @@ async fn follow(
     attempt_id: &str,
     selected: &Selection,
     events: &mut Watch,
-    answers: &mut mpsc::Receiver<String>,
+    answers: &mut TypedLines,
     output: &mut impl Write,
 ) -> Result<Option<bool>, CliError> {
     let mut last = String::new();
@@ -982,7 +973,7 @@ async fn follow(
             // a typed answer. A stale answer cannot affect another attempt.
             biased;
             event = events.recv() => event,
-            line = answers.recv(), if awaiting_answer => {
+            line = answers.next(), if awaiting_answer => {
                 let Some(line) = line else {
                     writeln!(output, "Input closed before the codes were compared.").map_err(output_error)?;
                     return Ok(None);

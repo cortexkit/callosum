@@ -125,7 +125,7 @@ async fn a_failed_confirmation_is_shown_without_a_code() {
         .unwrap_err();
     assert_eq!(hub.message, NOT_SET_UP);
 
-    let (typed, mut answers) = tokio::sync::mpsc::channel(1);
+    let (typed, answers) = tokio::sync::mpsc::channel(1);
     typed.send("y\n".into()).await.unwrap();
     let mut output = Vec::new();
     let paired = pair_computer(
@@ -137,7 +137,7 @@ async fn a_failed_confirmation_is_shown_without_a_code() {
             ],
         ),
         "build",
-        &mut answers,
+        &mut TypedLines::Channel(answers),
         &mut output,
     )
     .await
@@ -309,12 +309,17 @@ async fn pair_computer_prints_the_code_takes_a_typed_answer_and_reports_the_outc
         serde_json::json!({"state": "code", "code": "082 917", "confirm_by_ms": 1}),
         serde_json::json!({"state": "paired", "name": "Build box", "confirmed_with": "prompt"}),
     ]);
-    let (sender, mut answers) = tokio::sync::mpsc::channel(4);
+    let (sender, answers) = tokio::sync::mpsc::channel(4);
     sender.send("y\n".to_string()).await.unwrap();
     let mut output = Vec::new();
-    let paired = pair_computer(&ops, "Build box", &mut answers, &mut output)
-        .await
-        .unwrap();
+    let paired = pair_computer(
+        &ops,
+        "Build box",
+        &mut TypedLines::Channel(answers),
+        &mut output,
+    )
+    .await
+    .unwrap();
     assert!(paired);
     let output = String::from_utf8(output).unwrap();
     assert!(output.contains("Code: 082 917"), "{output}");
@@ -342,10 +347,15 @@ async fn pair_computer_prints_the_code_takes_a_typed_answer_and_reports_the_outc
 #[tokio::test]
 async fn pair_computer_refuses_a_paired_computer_before_opening_a_window() {
     let ops = FakeOps::new(vec![]);
-    let (_sender, mut answers) = tokio::sync::mpsc::channel(1);
-    let error = pair_computer(&ops, "Office Mac", &mut answers, &mut Vec::new())
-        .await
-        .unwrap_err();
+    let (_sender, answers) = tokio::sync::mpsc::channel(1);
+    let error = pair_computer(
+        &ops,
+        "Office Mac",
+        &mut TypedLines::Channel(answers),
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap_err();
     assert!(error.message.contains("only an available computer"));
     assert_eq!(ops.calls.lock().unwrap().len(), 1);
 }
@@ -363,10 +373,15 @@ async fn pair_computer_names_unpair_only_for_a_paired_computer() {
         let ops = FakeOps::new(vec![]).with_devices(serde_json::json!([
             {"fingerprint": fingerprint, "name": "Off\u{200b}ice", "state": state},
         ]));
-        let (_sender, mut answers) = tokio::sync::mpsc::channel(1);
-        let error = pair_computer(&ops, "Off\u{200b}ice", &mut answers, &mut Vec::new())
-            .await
-            .unwrap_err();
+        let (_sender, answers) = tokio::sync::mpsc::channel(1);
+        let error = pair_computer(
+            &ops,
+            "Off\u{200b}ice",
+            &mut TypedLines::Channel(answers),
+            &mut Vec::new(),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(
             error.message,
             format!("Office is {state}; only an available computer can be paired.{hint}")
@@ -560,12 +575,17 @@ async fn pair_computer_with_closed_input_waits_for_the_outcome_without_reprompti
         serde_json::json!({"state": "code", "code": "082 917", "confirm_by_ms": 1}),
         serde_json::json!({"state": "expired"}),
     ]);
-    let (sender, mut answers) = tokio::sync::mpsc::channel::<String>(1);
+    let (sender, answers) = tokio::sync::mpsc::channel::<String>(1);
     drop(sender);
     let mut output = Vec::new();
-    let paired = pair_computer(&ops, "Build box", &mut answers, &mut output)
-        .await
-        .unwrap();
+    let paired = pair_computer(
+        &ops,
+        "Build box",
+        &mut TypedLines::Channel(answers),
+        &mut output,
+    )
+    .await
+    .unwrap();
     assert!(!paired);
     let output = String::from_utf8(output).unwrap();
     assert_eq!(output.matches("Type y or n").count(), 0, "{output}");
@@ -610,12 +630,17 @@ async fn pair_computer_reports_only_the_local_grant_and_the_working_recovery() {
             serde_json::json!({"state": "code", "code": "082 917", "confirm_by_ms": 1}),
             last,
         ]);
-        let (sender, mut answers) = tokio::sync::mpsc::channel(4);
+        let (sender, answers) = tokio::sync::mpsc::channel(4);
         sender.send("y\n".to_string()).await.unwrap();
         let mut output = Vec::new();
-        pair_computer(&ops, "Build box", &mut answers, &mut output)
-            .await
-            .unwrap();
+        pair_computer(
+            &ops,
+            "Build box",
+            &mut TypedLines::Channel(answers),
+            &mut output,
+        )
+        .await
+        .unwrap();
         let output = String::from_utf8(output).unwrap();
         for line in expected {
             assert!(output.contains(line), "{output}");
@@ -650,12 +675,17 @@ async fn pair_computer_success_lists_the_automatic_shares() {
             serde_json::json!({"state": "paired", "name": "Build box", "confirmed_with": "prompt"}),
         ]);
         ops.automatic_shares = shares;
-        let (sender, mut answers) = tokio::sync::mpsc::channel(4);
+        let (sender, answers) = tokio::sync::mpsc::channel(4);
         sender.send("y\n".to_string()).await.unwrap();
         let mut output = Vec::new();
-        assert!(pair_computer(&ops, "Build box", &mut answers, &mut output)
-            .await
-            .unwrap());
+        assert!(pair_computer(
+            &ops,
+            "Build box",
+            &mut TypedLines::Channel(answers),
+            &mut output
+        )
+        .await
+        .unwrap());
         let output = String::from_utf8(output).unwrap();
         assert!(output.contains(expected), "{output}");
         assert!(!output.contains(refused), "{output}");
@@ -703,4 +733,44 @@ fn lookup_device_returns_typed_outcomes_and_resolve_device_keeps_messages() {
         error.message.contains(&"11".repeat(16)) && error.message.contains(&fp2),
         "{error}"
     );
+}
+
+/// While this computer asks for the person's password in the same terminal,
+/// a read of ours would take it. So there is one read for each wait for a line,
+/// and none in between.
+#[tokio::test]
+async fn the_terminal_is_read_only_while_a_line_is_waited_for() {
+    use std::cell::RefCell;
+    type Reader = tokio::sync::oneshot::Sender<std::io::Result<String>>;
+    thread_local!(static READERS: RefCell<Vec<Reader>> = const { RefCell::new(Vec::new()) });
+    fn start() -> std::io::Result<LineRead> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        READERS.with_borrow_mut(|readers| readers.push(send));
+        Ok(receive)
+    }
+    let started = || READERS.with_borrow(Vec::len);
+    let type_line = |line: &str| {
+        let reader = READERS.with_borrow_mut(|readers| readers.pop().unwrap());
+        reader.send(Ok(line.to_owned())).unwrap();
+    };
+
+    let mut lines = TypedLines::Terminal {
+        start,
+        reading: None,
+    };
+    assert_eq!(started(), 0);
+    // Another event ends the first two waits. The third gets the line.
+    for _ in 0..2 {
+        let mut next = std::pin::pin!(lines.next());
+        assert!(futures_util::poll!(next.as_mut()).is_pending());
+        assert_eq!(started(), 1);
+    }
+    type_line("y\n");
+    assert_eq!(lines.next().await.as_deref(), Some("y\n"));
+    assert_eq!(started(), 0, "nothing is read after the answer");
+
+    let mut next = std::pin::pin!(lines.next());
+    assert!(futures_util::poll!(next.as_mut()).is_pending());
+    type_line("");
+    assert_eq!(next.await, None, "the input was closed");
 }

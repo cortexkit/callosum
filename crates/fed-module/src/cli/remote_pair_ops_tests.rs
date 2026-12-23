@@ -126,7 +126,7 @@ fn channels(wait: Duration) -> (Input, mpsc::Sender<String>, mpsc::Sender<io::Re
     let (signal, interrupts) = mpsc::channel(2);
     (
         Input {
-            answers,
+            answers: TypedLines::Channel(answers),
             interrupts,
             cancel_wait: wait,
         },
