@@ -1020,7 +1020,7 @@ impl PresenceRegistry {
         release_proven: impl Fn(PublicKey) -> bool + Send + Sync + 'static,
     ) -> Arc<Self> {
         static REQUEST_REF_KEY: OnceLock<[u8; 32]> = OnceLock::new();
-        Arc::new(Self {
+        let registry = Arc::new(Self {
             directory: StoreDirectory::new(Arc::clone(&store)),
             store,
             computer: computer.to_hex(),
@@ -1034,7 +1034,27 @@ impl PresenceRegistry {
             state: Mutex::default(),
             tasks: TaskTracker::new(),
             stopping: CancellationToken::new(),
-        })
+        });
+        registry
+            .store
+            .management_signals
+            .android_proofs()
+            .connect_presence(Arc::downgrade(&registry));
+        registry
+    }
+
+    /// Hold back every answer, watch and key change until the guard is dropped.
+    /// Blocking; it panics on a thread that drives async tasks.
+    pub(crate) fn block_answers(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.key_gate.blocking_lock()
+    }
+
+    /// A commit that this registry didn't make removed the key of this pairing.
+    pub(crate) fn key_lost(&self, peer: PublicKey, pairing_id: String) {
+        // A poisoned state refuses every answer and watch by itself.
+        if let Ok(mut state) = lock_or_refuse(&self.state) {
+            state.key_removed(&CurrentPhone { peer, pairing_id });
+        }
     }
 
     /// Finish the registry's work before the process ends: withdraw the open

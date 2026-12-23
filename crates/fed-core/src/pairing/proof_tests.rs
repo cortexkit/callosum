@@ -192,6 +192,31 @@ fn a_frame_may_fill_the_header_limit_but_not_exceed_it() {
     }
 }
 
+#[test]
+fn a_chain_is_decoded_up_to_what_the_pairing_frame_holds() {
+    let decode = |chain: &[Vec<u8>]| {
+        let text: Vec<_> = chain
+            .iter()
+            .map(|der| URL_SAFE_NO_PAD.encode(der))
+            .collect();
+        decode_android_chain(text.iter().map(String::as_str))
+    };
+    let empty =
+        r#"{"type":"pairing_attestation","format":"android-key-attestation","chain":["",""]}"#;
+    // The first certificate's text has no rest, so every further byte counts.
+    let largest = (MAX_PROOF_HEADER - empty.len() - 400) * 3 / 4;
+    for (length, fits) in [(largest, true), (largest + 1, false)] {
+        let chain = vec![vec![7; 300], vec![7; length]];
+        assert_eq!(decode(&chain), fits.then(|| chain.clone()), "{length}");
+        assert_eq!(PairingProof::AndroidKey { chain }.frame().is_ok(), fits);
+    }
+    assert!(decode(&vec![vec![7]; MAX_ANDROID_CHAIN]).is_some());
+    assert!(decode(&vec![vec![7]; MAX_ANDROID_CHAIN + 1]).is_none());
+    assert!(decode(&[]).is_none());
+    assert!(decode(&[vec![7], vec![]]).is_none());
+    assert!(decode_android_chain(["Bw=="].into_iter()).is_none());
+}
+
 /// The expected values were computed with Python's hashlib, for `h` = 32 bytes
 /// of 0x11.
 #[test]
@@ -212,6 +237,11 @@ fn challenges_use_one_hash_for_android_and_two_for_app_attest() {
             ProofChallenge::session(&h),
             "ed329cd3164385ffa65cdbffafd1eebedc6f4ba3964bfe8d7f36771008013a3a",
             "ce539485f6836e5d7b7347ee482da1b75e94738aea1c195679eb2d2e1a7fa0c2",
+        ),
+        (
+            ProofChallenge::approval_key(&crate::identity::PublicKey::try_from_bytes(h).unwrap()),
+            "92208599cfb6d6f8905a7dcc93d0d4a75b56dec1e5d329a304a4f177d0c314dd",
+            "d86975a262a2510e6365039165061ad0cc1ee45325217db62a9c30b017c5d314",
         ),
     ] {
         assert_eq!(hex::encode(challenge.as_bytes()), once);

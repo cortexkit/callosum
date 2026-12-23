@@ -6,6 +6,8 @@ use std::fmt;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use sha2::{Digest, Sha256};
 
+use crate::identity::PublicKey;
+
 /// Largest header of a `pairing_attestation` or `session_assertion` frame. A
 /// computer drops a larger one, and in remote pairing it ends the ceremony.
 pub const MAX_PROOF_HEADER: usize = 16 * 1024;
@@ -17,8 +19,9 @@ pub const ANDROID_PROOF_FORMAT: &str = "android-key-attestation";
 pub const MAX_ANDROID_CHAIN: usize = 10;
 
 /// The 32 bytes that a proof must cover: `SHA-256(label || h)`, where `h` is
-/// the handshake hash of the connection. Each use has its own label, so a proof
-/// made for one can't serve for another.
+/// the handshake hash of the connection, or for an approval key the phone's
+/// connection key. Each use has its own label, so a proof made for one can't
+/// serve for another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProofChallenge([u8; 32]);
 
@@ -38,11 +41,19 @@ impl ProofChallenge {
         Self::new(b"ck-session-assert-v1", handshake_hash)
     }
 
-    fn new(label: &[u8], handshake_hash: &[u8]) -> Self {
+    /// For the certificates of an Android phone's approval key (§8.3).
+    /// `phone_key` is the public key that the phone connects with. Android
+    /// fixes the challenge when the key is made, and one approval key serves
+    /// for every computer, so nothing of a connection or a computer is in it.
+    pub fn approval_key(phone_key: &PublicKey) -> Self {
+        Self::new(b"ckapprove-attest-v1", phone_key.as_bytes())
+    }
+
+    fn new(label: &[u8], bound_to: &[u8]) -> Self {
         Self(
             Sha256::new()
                 .chain_update(label)
-                .chain_update(handshake_hash)
+                .chain_update(bound_to)
                 .finalize()
                 .into(),
         )
@@ -143,10 +154,7 @@ impl PairingProof {
                     refuse_empty(certificate)?;
                     certificates.push(format!(r#""{}""#, URL_SAFE_NO_PAD.encode(certificate)));
                 }
-                encode(format!(
-                    r#"{{"type":"pairing_attestation","format":"{ANDROID_PROOF_FORMAT}","chain":[{}]}}"#,
-                    certificates.join(",")
-                ))
+                encode(android_pairing_header(&certificates.join(",")))
             }
         }
     }
@@ -182,12 +190,25 @@ pub(crate) fn app_attest_pairing_header(key_id: &[u8; 32], attestation: &[u8]) -
     )
 }
 
-/// The certificates of an Android proof, or `None` if there are none or too
-/// many, or if one isn't non-empty unpadded base64url.
-pub(crate) fn decode_android_chain<'a>(
-    encoded: impl ExactSizeIterator<Item = &'a str>,
+fn android_pairing_header(certificates: &str) -> String {
+    format!(
+        r#"{{"type":"pairing_attestation","format":"{ANDROID_PROOF_FORMAT}","chain":[{certificates}]}}"#
+    )
+}
+
+/// The certificates of a `chain` member, in a `pairing_attestation` frame or
+/// beside an approval key. `None` if there are none or too many, if one isn't
+/// non-empty unpadded base64url, or if they wouldn't fit into the frame
+/// ([`MAX_PROOF_HEADER`]): both places take the same chains.
+pub fn decode_android_chain<'a>(
+    encoded: impl ExactSizeIterator<Item = &'a str> + Clone,
 ) -> Option<Vec<Vec<u8>>> {
     if !(1..=MAX_ANDROID_CHAIN).contains(&encoded.len()) {
+        return None;
+    }
+    // Two quotes for each certificate, and a comma between two.
+    let members = encoded.clone().map(|text| text.len() + 2).sum::<usize>() + encoded.len() - 1;
+    if android_pairing_header("").len() + members > MAX_PROOF_HEADER {
         return None;
     }
     encoded.map(decode_nonempty).collect()

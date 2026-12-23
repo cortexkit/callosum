@@ -702,8 +702,25 @@ fn trust_export_and_import_keep_removals_but_not_active_keys() {
     std::fs::remove_dir_all(target).unwrap();
 }
 
+/// How a phone's approval key ends in the next test.
+#[derive(Clone, Copy, PartialEq)]
+enum KeyEnd {
+    Unpaired,
+    /// Google withdrew a certificate of the phone's own proof.
+    ProofWithdrawn,
+}
+
 #[test]
-fn consent_key_fleet_book_allows_unpaired_phones_revokes_but_not_earlier_grants() {
+fn consent_key_fleet_book_allows_former_phones_revokes_but_not_earlier_grants() {
+    for end in [KeyEnd::Unpaired, KeyEnd::ProofWithdrawn] {
+        fleet_book_after(end);
+    }
+}
+
+fn fleet_book_after(end: KeyEnd) {
+    use crate::android_proof::tests::{
+        kept_certificates, list_json, passed, APPROVAL_SERIAL, OTHER_SERIAL, SERIAL,
+    };
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     use cortexkit_fleet_records::{self as records, Context, DeviceKey, KeyBook, Kind, Refusal};
     struct Book(std::collections::BTreeMap<String, DeviceKey>);
@@ -727,9 +744,24 @@ fn consent_key_fleet_book_allows_unpaired_phones_revokes_but_not_earlier_grants(
         .unwrap()
         .try_into()
         .unwrap();
-    store
-        .consent_key_register(phone, current_counter(&store, phone), &key, || 1_000_000)
+    if end == KeyEnd::ProofWithdrawn {
+        let now = now_unix_ms();
+        store.android_put_list_for_test(now, &[OTHER_SERIAL]);
+        store.android_record_for_test(phone, &passed(now));
+        // The samples were signed at a fixed time, so the key registers then.
+        store.android_put_list_for_test(1_000_000, &[OTHER_SERIAL]);
+    }
+    let certificates = kept_certificates(APPROVAL_SERIAL);
+    let registered = store
+        .phone_key_register(
+            phone,
+            current_counter(&store, phone),
+            &key,
+            (end == KeyEnd::ProofWithdrawn).then_some(&certificates),
+            || 1_000_000,
+        )
         .unwrap();
+    assert!(matches!(registered, PhoneKeyRegistration::Stored(..)));
     let check = |name, book: &Book| {
         let case = vectors["wire"]
             .as_array()
@@ -753,7 +785,14 @@ fn consent_key_fleet_book_allows_unpaired_phones_revokes_but_not_earlier_grants(
         check("grant_p256", &Book(store.fleet_device_keys().unwrap())).is_ok(),
         "first registration may follow signing"
     );
-    store.roster_delete(phone).unwrap();
+    match end {
+        KeyEnd::Unpaired => assert!(store.roster_delete(phone).is_ok()),
+        KeyEnd::ProofWithdrawn => {
+            let listed = list_json(&[SERIAL]);
+            let changes = store.android_install_list(&listed, now_unix_ms()).unwrap();
+            assert_eq!(changes.len(), 1);
+        }
+    }
     let book = Book(store.fleet_device_keys().unwrap());
     assert_eq!(book.0[id].registered_at_ms, 0);
     assert_eq!(check("grant_p256", &book), Err(Refusal::SignerRemoved));

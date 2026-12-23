@@ -1507,15 +1507,31 @@ impl FedStore {
         }
 
         let created_ms = now_unix_ms();
-        let (outcome, outbox_inserted) = with_maybe_write_transaction(self, |tx| {
-            self.insert_tombstone_tx(
-                tx,
-                record,
-                &record_json,
-                supersession_generation,
-                created_ms,
-            )
-        })?;
+        let insert = || {
+            with_maybe_write_transaction(self, |tx| {
+                super::consent_key::deleting_android_proof(
+                    tx,
+                    &record.x25519_pubkey_hex,
+                    created_ms,
+                    || {
+                        self.insert_tombstone_tx(
+                            tx,
+                            record,
+                            &record_json,
+                            supersession_generation,
+                            created_ms,
+                        )
+                    },
+                )
+            })
+        };
+        let (outcome, outbox_inserted) = match PublicKey::from_hex(&record.x25519_pubkey_hex) {
+            Ok(peer) => self
+                .management_signals
+                .android_proofs()
+                .noticing_a_lost_key(self, peer, insert),
+            Err(_) => insert(),
+        }?;
         if outbox_inserted {
             self.management_signals.device_removed_changed();
         }

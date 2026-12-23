@@ -3,6 +3,8 @@
 //! Phone sessions require current-session release proof
 //! (`build_class: production`). A paired app can read or remove its key and
 //! answer presence requests, but its key must be vouched for by a computer.
+//! An Android phone sends its key's certificates along. They show that the key
+//! asks the person before every signature; an iPhone has nothing like them.
 //! None of these peer operations are forwarded to the daemon or served locally.
 
 use std::sync::Arc;
@@ -13,11 +15,12 @@ use cortexkit_store::StoreError;
 use fed_core::identity::PublicKey;
 use serde_json::{json, Value};
 
+use crate::android_attest::Refusal;
 use crate::config_consent::ModuleService;
 use crate::consent_statement::{key_fingerprint, uncompressed_p256_key};
 use crate::forwarder::{CallSurfaceKind, DispatchOutcome};
 use crate::presence::PresenceRegistry;
-use crate::store::{ConsentKeyRegistration, FedStore, SessionProofRow};
+use crate::store::{ConsentKeyRegistration, FedStore, PhoneKeyRegistration, SessionProofRow};
 
 /// The module these operations are addressed to.
 pub const MODULE: &str = "callosum";
@@ -196,8 +199,13 @@ impl ConsentKeys {
         notices: Arc<dyn ModuleService>,
         presence: Option<&Arc<PresenceRegistry>>,
     ) -> DispatchOutcome {
-        let Some(params) = params.as_object().filter(|params| params.len() == 1) else {
-            return invalid("params must be exactly {public_key}");
+        let Some(params) = params.as_object().filter(|params| {
+            params.contains_key("public_key")
+                && params
+                    .keys()
+                    .all(|name| matches!(name.as_str(), "public_key" | "chain"))
+        }) else {
+            return invalid("params must be {public_key}, for an Android phone with chain");
         };
         let Some(key) = params
             .get("public_key")
@@ -210,31 +218,51 @@ impl ConsentKeys {
             );
         };
         let kind = Arc::clone(&self.store);
-        match crate::blocking::run_blocking("proof kind read", move || kind.session_proof_row(peer))
-            .await
+        let android = match crate::blocking::run_blocking("proof kind read", move || {
+            kind.session_proof_row(peer)
+        })
+        .await
         {
-            // An Android approval key carries its own certificate chain, which
-            // Callosum can't check yet. Without that check nothing says that
-            // the key asks for the person.
-            Ok(Ok(SessionProofRow::Android(..))) => {
-                return module_error(
-                    "attestation_required",
-                    "an Android approval key must prove that it asks for the person",
-                )
-            }
-            Ok(Ok(SessionProofRow::AppAttest(..) | SessionProofRow::Absent)) => {}
+            Ok(Ok(SessionProofRow::Android(..))) => true,
+            Ok(Ok(SessionProofRow::AppAttest(..) | SessionProofRow::Absent)) => false,
             Ok(Err(_)) | Err(_) => return unavailable("the approval key could not be stored"),
-        }
+        };
+        let certificates = match (android, params.get("chain")) {
+            (false, None) => None,
+            (false, Some(_)) => {
+                return invalid("params must be exactly {public_key}, without chain")
+            }
+            (true, None) => return certificates_missing(),
+            (true, Some(chain)) => {
+                let Some(chain) = decode_chain(chain) else {
+                    return invalid(
+                        "chain must be 1 to 10 DER certificates, unpadded base64url, and fit into 16 KiB",
+                    );
+                };
+                match crate::android_proof::check_approval_key(&self.store, peer, key, chain).await
+                {
+                    Ok(kept) => Some(kept),
+                    Err(reason) => return attestation_refused(reason),
+                }
+            }
+        };
         let register = move |store: &FedStore| {
-            store.consent_key_register(peer, pairing_counter, &key, fed_core::time::now_ms)
+            store.phone_key_register(
+                peer,
+                pairing_counter,
+                &key,
+                certificates.as_ref(),
+                fed_core::time::now_ms,
+            )
         };
         let registered = match presence {
             Some(presence) => {
                 presence
-                    .write_key(peer, register, |registered| {
-                        registered
-                            .as_ref()
-                            .map(|(outcome, pairing)| ((*outcome).into(), pairing.clone()))
+                    .write_key(peer, register, |registered| match registered {
+                        PhoneKeyRegistration::Stored(outcome, pairing) => {
+                            Some(((*outcome).into(), pairing.clone()))
+                        }
+                        _ => None,
                     })
                     .await
             }
@@ -247,8 +275,26 @@ impl ConsentKeys {
             }
         };
         let (outcome, pairing) = match registered {
-            Ok(Some(registered)) => registered,
-            Ok(None) => return unavailable("this phone is not paired"),
+            Ok(PhoneKeyRegistration::Stored(outcome, pairing)) => (outcome, pairing),
+            Ok(PhoneKeyRegistration::NotPaired) => return unavailable("this phone is not paired"),
+            Ok(PhoneKeyRegistration::CertificatesMissing) => return certificates_missing(),
+            // The proof changed since this session began, which is about to end.
+            Ok(PhoneKeyRegistration::ProofNotAccepted) => {
+                return unavailable("this phone has no accepted proof any more")
+            }
+            Ok(PhoneKeyRegistration::NoKeyList) => {
+                tracing::info!(target: "consent", peer_id = %peer.fingerprint(),
+                    "could not store the approval key of an Android phone without Google's list of withdrawn keys");
+                return module_error(
+                    "attestation_unavailable",
+                    "Google's list of withdrawn keys could not be loaded; try again later",
+                );
+            }
+            Ok(PhoneKeyRegistration::Revoked) => {
+                tracing::info!(target: "consent", peer_id = %peer.fingerprint(),
+                    "refused the approval key of an Android phone because Google withdrew one of its certificates");
+                return attestation_refused(Refusal::Revoked.as_str());
+            }
             Err(error) => {
                 tracing::warn!(target: "consent", %error,
                     "could not store the approval key of a device");
@@ -325,6 +371,16 @@ impl ConsentKeys {
     }
 }
 
+/// The certificates in a `chain` member.
+fn decode_chain(chain: &Value) -> Option<Vec<Vec<u8>>> {
+    let chain = chain
+        .as_array()?
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<Vec<_>>>()?;
+    fed_core::pairing::decode_android_chain(chain.into_iter())
+}
+
 #[cfg(test)]
 pub(crate) fn strip_fleet_for_legacy_vector(row: &mut Value) {
     let row = row
@@ -390,6 +446,26 @@ fn module_error(code: &str, message: &str) -> DispatchOutcome {
     DispatchOutcome::ModuleError(
         serde_json::to_vec(&json!({"code": code, "message": message}))
             .expect("JSON values serialize"),
+    )
+}
+
+fn certificates_missing() -> DispatchOutcome {
+    module_error(
+        "attestation_required",
+        "an Android approval key must prove that it asks for the person",
+    )
+}
+
+/// The certificates don't show what an approval key needs. The key that the
+/// phone has registered stays.
+fn attestation_refused(reason: &str) -> DispatchOutcome {
+    DispatchOutcome::ModuleError(
+        serde_json::to_vec(&json!({
+            "code": "attestation_refused",
+            "message": "the certificates of this approval key were refused",
+            "detail": {"reason": reason},
+        }))
+        .expect("JSON values serialize"),
     )
 }
 

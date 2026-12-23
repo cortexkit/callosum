@@ -139,7 +139,7 @@ A computer pairs a new phone by showing a QR code. The QR carries the computer's
   - no serial number of the chain is on Google's list of withdrawn keys (`https://android.googleapis.com/attestation/status`), whatever the list says about it.
 
   A copy of that list is usable for 7 days. Without a usable copy the proof is **waiting**: the phone is paired without the mark, and the computer decides as soon as it has the list, for at most 30 days. An **accepted** proof records the attested public key, its format and `build_class: production` on the roster row, without a counter. If a serial number of an accepted chain is listed later, the proof is **withdrawn**: the row keeps the key and loses `build_class`. An entry that disappears again changes nothing. The computer keeps the serial numbers for this and not the chain. The phone reads the state and the reason with `callosum.own_proof_read` ([push-wire](push-wire.md)).
-- **Attest-only windows.** A computer MAY open a window only to record a release-build proof for a phone it has already paired, so the phone need not be unpaired to prove its build. The window names that phone's static key. At the claim, besides being a live account device, the initiator's static key MUST equal the named key; any other key is refused exactly as a device off the account is (zero bytes, the window stays open, the attempt is recorded). Pending, attestation and the words work as above. On confirmation the computer records only the proof (the attested key, counter 0 and `build_class: production`) on the phone's existing roster row, after checking in the same transaction that the row is still verified, of class `phone` and not tombstoned; class, group, keys and the pairing itself are unchanged. With no verified proof, or when that check fails, nothing is recorded and the result is `bye {code:"fed_pairing_declined"}`. An Android proof that is waiting is recorded like an accepted one and replaces what the row had. The result for a refused one is `declined`, too; the computer keeps its reason for the phone if the row has no attested key, and otherwise changes nothing, so the phone's old key still works. The QR payload and every frame are the same as for a new pairing, so the phone sees no difference and needs no change.
+- **Attest-only windows.** A computer MAY open a window only to record a release-build proof for a phone it has already paired, so the phone need not be unpaired to prove its build. The window names that phone's static key. At the claim, besides being a live account device, the initiator's static key MUST equal the named key; any other key is refused exactly as a device off the account is (zero bytes, the window stays open, the attempt is recorded). Pending, attestation and the words work as above. On confirmation the computer records only the proof (the attested key, counter 0 and `build_class: production`) on the phone's existing roster row, after checking in the same transaction that the row is still verified, of class `phone` and not tombstoned; class, group, keys and the pairing itself are unchanged. With no verified proof, or when that check fails, nothing is recorded and the result is `bye {code:"fed_pairing_declined"}`. An Android proof that is waiting is recorded like an accepted one and replaces what the row had. The result for a refused one is `declined`, too; the computer keeps its reason for the phone if the row has no attested key, and otherwise changes nothing, so the phone's old key still works. If an Android phone has no accepted proof after the window, or an iPhone's proof took the place of an Android one, the phone's approval key goes in the same step (§8.3). The QR payload and every frame are the same as for a new pairing, so the phone sees no difference and needs no change.
 - **Result.** The computer's only frame on a pairing session is the result:
   - `{"type":"pairing_result","outcome":"granted"}`, with no body, sent only after the phone is durably rostered under the window's class and group. The computer then closes the transport; the phone sends no `bye`. Later sessions are ordinary §3.1 dials.
   - `bye {code:"fed_pairing_declined"}`: the operator declined, or typed words that didn't match.
@@ -165,7 +165,7 @@ The local daemon's operator-confirmation shortcut reads `build_class`, and modul
 | Android `withdrawn` | offered | no |
 | Android `waiting` or `refused`, or none | not offered | no |
 
-Everything that approves, registers a key or uses the vault asks for `build_class`, not for the offer. When the state of a phone's Android proof changes, the computer takes the mark from that phone's open sessions at once and ends them by a rotation (§3.5), so the next session starts with the new state. A computer that predates this form ignores it.
+Everything that approves, registers a key or uses the vault asks for `build_class`, not for the offer. When the state of a phone's Android proof changes, the computer takes the mark from that phone's open sessions at once and ends them by a rotation (§3.5), so the next session starts with the new state. Its approval key goes with an accepted proof (§8.3). A computer that predates this form ignores it.
 
 ### 3.7 Share sessions
 
@@ -1321,7 +1321,8 @@ sign the same settings-change statement (`ck-config-consent/v3`; see
 
 - `callosum.consent_key_register {"public_key": "<base64url>"}`: `public_key` is
   the uncompressed SEC1 P-256 public key (65 bytes, `0x04` prefix), unpadded
-  base64url; `params` has no other member. The reply is
+  base64url; `params` has no other member, except from an Android phone (below).
+  The reply is
   `{"state": "registered" | "already_registered" | "replaced", "fingerprint": "<64 hex>"}`,
   where `fingerprint` is the SHA-256 of the 65 key bytes. Registering the key
   already registered for this pairing answers `already_registered` and changes
@@ -1329,6 +1330,42 @@ sign the same settings-change statement (`ck-config-consent/v3`; see
   Keychain wipe) and answers `replaced`; the computer then tells the person with a
   user notice, "<phone name> registered a new approval key". A failed notice is
   logged and never undoes the replacement.
+
+  **Android.** A phone with an Android proof (§3.6) sends exactly
+  `{"public_key": "<base64url>", "chain": ["<base64url>", ...]}`. `chain` holds
+  the certificates of the approval key in the form of the `pairing_attestation`
+  frame: 1 to 10 non-empty DER certificates as unpadded base64url, the key's own
+  first and the root last, together no more than fits into that frame's 16 KiB.
+  The phone makes the key with the attestation challenge
+  `SHA-256("ckapprove-attest-v1" || k)`, one hash, where `k` is its connection
+  key: the 32 raw bytes of the static public key with which it opens sessions.
+  Android fixes the challenge when the key is made, so the same chain serves for
+  every computer. The computer uses the key of the calling session for `k`.
+
+  The chain must show everything that a release proof must (§3.6), except that
+  its certificates may have expired, and with two differences: the key of the
+  first certificate must be `public_key`, and the key must ask the person before
+  **every single use**. The hardware's own list must say so. A key that keeps
+  this rule only in the software list, signs without asking, or stays unlocked
+  for a while after the person confirmed is refused. The computer compares the
+  serial numbers with its copy of Google's list, which it fetches first if the
+  copy is older than a day, waiting 5 s at most. A copy older than 7 days
+  doesn't count.
+
+  Without `chain` the answer is `attestation_required`, with a chain that fails
+  a check `attestation_refused` with the reason in `detail`, and without a usable
+  list `attestation_unavailable`; push-wire.md has the reasons. No refusal
+  changes the key that the phone has registered. A `chain` from an iPhone is a
+  malformed request.
+
+  An Android phone has an approval key only while its proof is **accepted**. When
+  the proof is withdrawn, or a new pairing or an attest-only window replaces it
+  with one that isn't accepted, the computer removes the key in the same
+  transaction, as `callosum.consent_key_remove` does. It keeps the serial numbers
+  of the key's chain, and also removes the key when Google's list names one of
+  them later. The phone then reads `none` and registers again once it has an
+  accepted proof. A certificate that was withdrawn stays refused, so in that case
+  the phone needs a new key.
 - `callosum.consent_key_status {}`: `{"state": "registered", "fingerprint": "<64 hex>"}`
   for the key registered under the calling device's current pairing, or `{"state": "none"}`.
   The phone reads it after connecting and registers when it sees `none` or a
@@ -2579,6 +2616,7 @@ Numbered revisions are listed in order. Later amendments were named by the hello
 | Android proof form | Added the Android forms of `pairing_attestation` (§3.6, §3.10) and `session_assertion` (§3.6.1), as proofs that earn no mark until computers can check them. In QR pairing and in sessions, computers without this change ignore them. In remote pairing, such a computer ends the ceremony when it gets the form. Also asked the phone to send its proof before it shows the words of a QR pairing (§3.6). |
 | Checks before a phone saves a computer | Required the phone to look up a scanned key in its account's device list before it dials, and to ask the person after `granted` before it saves the computer (§3.6, §14d). No message changes. |
 | `android-proof-v1` | Made the Android form of `pairing_attestation` (§3.6, §3.10) and of `session_assertion` (§3.6.1) count, with the states accepted, waiting, refused and withdrawn. App Attest frames and their results are unchanged. A computer without this change drops both Android forms outside remote pairing and gives no mark. |
+| `android-approval-key-v1` | Let an Android phone register its approval key with the key's own certificates (§8.3), and tied that key to the phone's accepted proof (§3.6, §3.6.1). Requests and replies of iPhones and desktop apps are unchanged. A computer without this change answers `attestation_required`. |
 | Restart announcement | Added the optional member `restarting` to the `fed_shutdown` goodbye of an ordinary session (§5.1, §9), so that a device can say that its computer restarts. Receivers without this change ignore it, and every other `bye` keeps its bytes. |
 | Asking on the same session | Stated the two orders on which a complete miss rests when an origin asks on the session that carried the change (§8.8): a call is admitted or refused before later frames of its session, and the first catalog comes only when that holds. No new wire vocabulary. |
 | Several changes at once | Let an origin have several unsettled mutating calls on one session, queued in seq order, instead of one (§8.8). Made two things a MUST for the serving side that callosum always did: deciding ledgered calls in the order of their arrival, and ending an old session's admission before answering on a new one. No message changes. |

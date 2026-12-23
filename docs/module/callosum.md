@@ -489,8 +489,8 @@ app on an intact system. Google publishes a list of certificates that no longer
 count. Connected Devices loads that list from
 `https://android.googleapis.com/attestation/status`:
 
-- when an Android phone sends such a proof while it is paired, and the last copy
-  is older than a day;
+- when an Android phone sends such a proof while it is paired, or the
+  certificates of its approval key, and the last copy is older than a day;
 - once a day while a paired Android phone has an accepted proof, or one that
   waits for the list. If that fails, it tries again after a minute, then less and
   less often, at least once an hour.
@@ -499,6 +499,10 @@ A computer without such a phone never contacts Google. The request is the same
 for everyone: it says nothing about you, your phone or this computer beyond what
 any connection shows, such as your network address. If the list can't be loaded, the
 phone is paired all the same and can approve as soon as the list is there.
+
+If a certificate of an Android phone is withdrawn later, Connected Devices
+removes the phone's approval key, and the phone can't approve anything here until
+it has proved itself again.
 
 If one of the phone's certificates is put on the list later, the phone can't
 approve any more. It can still read and write. To give it a new proof, run
@@ -519,7 +523,8 @@ approve any more. It can still read and write. To give it a new proof, run
   switches, removal history, and a record of each device's calls. That record
   never includes call contents. Successful reads are counted per minute rather
   than recorded one by one. For an Android phone the store also holds the key
-  and the certificate numbers of its proof, and the last copy of Google's list.
+  and the certificate numbers of its proof, the certificate numbers of its
+  approval key, and the last copy of Google's list.
 - **Device settings** are changed in desktop Settings (see "Settings").
 
 ### What it asks your approval for

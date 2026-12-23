@@ -156,6 +156,22 @@ REPO_ROOT = os.path.dirname(VECTOR_ROOT)
 # which serves the device-token renewal and device name routes.
 VENDORED_FILES: dict[str, dict[str, str]] = {
     **{
+        f"test-vectors/android-approval-key-v1/{name}": {
+            "sha256": sha256,
+            "source_repo": "callosum (production-generated android-approval-key-v1 vectors)",
+            "source_path": (
+                f"test-vectors/android-approval-key-v1/{name}"
+                if name in ("README.md", "SHA256SUMS")
+                else "crates/fed-module/src/consent_key_android_tests.rs"
+            ),
+        }
+        for name, sha256 in {
+            "README.md": "3f940ff2f4f6dbaafd89d4caeb99e5105260d87db0f27a01a1331fab9c4ea03a",
+            "SHA256SUMS": "9076b988a6cbe686b4a7863ec0e849fc8cc07955d27a74979a0506098fe5f6bb",
+            "cases.json": "953b9cc20deea4073ee6b74e2af2cfc0a3934208e18b3725a2ba176cf097cb2f",
+        }.items()
+    },
+    **{
         f"test-vectors/android-proof-v1/{name}": {
             "sha256": sha256,
             "source_repo": "callosum (production-generated android-proof-v1 vectors)",
