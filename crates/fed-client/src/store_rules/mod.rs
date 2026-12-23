@@ -58,8 +58,6 @@
 //!   from [`credential_pin_digest`](crate::credential_pin_digest) is checked
 //!   before a token is used.
 //! - `renewal_blocked` is true while a started enrollment is waiting.
-//! - A tombstone that contradicts one already stored for the same key and
-//!   number leaves the computer removed.
 
 use std::{fmt::Display, sync::Arc};
 
@@ -180,6 +178,7 @@ macro_rules! store_tests {
             a_removed_computer_stays_removed,
             a_new_enrollment_lifts_a_removal,
             only_a_newer_enrollment_lifts_a_removal,
+            a_contradicting_removal_leaves_the_computer_removed,
             a_removal_ends_the_saved_pairing,
             a_removal_delivered_again_changes_nothing,
             a_removal_that_arrives_late_still_ends_the_pairing,

@@ -63,6 +63,7 @@ pub(super) enum Fault {
     NothingLiftsRemoval,
     SameEnrollmentLiftsRemoval,
     FinalRemovalLifted,
+    LastRemovalWins,
     KeyBackAfterRemoval,
     RepeatedRemovalEndsPairing,
     LateRemovalKeepsKey,
@@ -495,6 +496,16 @@ impl RegistryStore for BrokenStore {
                     record
                         .supersession_generation
                         .get_or_insert_with(|| 1_u64.into());
+                }
+                if self.has(Fault::LastRemovalWins) {
+                    let lineage = record
+                        .supersession_generation
+                        .as_ref()
+                        .map_or("NULL", |n| n.as_str());
+                    self.sql(&format!(
+                        "UPDATE removals SET lineage = {} WHERE key = '{}'",
+                        lineage, record.x25519_pubkey_hex
+                    ));
                 }
                 removed = Some(PublicKey::from_hex(&record.x25519_pubkey_hex).unwrap());
             }

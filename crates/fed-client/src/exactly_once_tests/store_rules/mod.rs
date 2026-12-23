@@ -129,6 +129,7 @@ fn cases() -> Vec<Case> {
         a_removed_computer_stays_removed: RemovalLost, OldRowLiftsRemoval;
         a_new_enrollment_lifts_a_removal: NothingLiftsRemoval;
         only_a_newer_enrollment_lifts_a_removal: SameEnrollmentLiftsRemoval, FinalRemovalLifted;
+        a_contradicting_removal_leaves_the_computer_removed: LastRemovalWins;
         a_removal_ends_the_saved_pairing: KeyBackAfterRemoval;
         a_removal_delivered_again_changes_nothing: RepeatedRemovalEndsPairing;
         a_removal_that_arrives_late_still_ends_the_pairing:

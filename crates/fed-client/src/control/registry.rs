@@ -59,8 +59,10 @@ pub enum RegistryUpdateView {
 /// engine never treats a registry row as a pairing pin.
 pub trait RegistryStore: ClientStore {
     /// Apply an authenticated change durably before returning success. A
-    /// snapshot must be atomic. A permanent tombstone conflict can be
-    /// acknowledged only if an equally strong durable refusal remains.
+    /// snapshot must be atomic. A tombstone can contradict one that is already
+    /// stored for the same key and `generation`. Keep the stored one then, and
+    /// return success only if the computer stays as removed as it was: the
+    /// library acknowledges the tombstone, and the service won't send it again.
     ///
     /// # When the account removes a computer
     ///

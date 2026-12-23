@@ -339,6 +339,32 @@ where
     });
 }
 
+/// A tombstone that contradicts the stored one with the same number can't end
+/// or weaken the removal.
+pub fn a_contradicting_removal_leaves_the_computer_removed<F>(files: &F)
+where
+    F: StoreFiles<Store: RegistryStore>,
+{
+    let rule = Rule {
+        name: "a_contradicting_removal_leaves_the_computer_removed",
+        text: "if a tombstone has the key and the generation of a stored one but says something \
+               else, the stored one stays. apply_registry may succeed or fail then.",
+    };
+    let store = files.open();
+    let key = new_key();
+    apply(&rule, &*store, tombstone(key, 1, Some(5)));
+    let weaker = RegistryUpdate::verified(tombstone(key, 1, Some(2)));
+    let result = store.apply_registry(ACCOUNT, new_key(), weaker);
+    // A row that is newer than the second tombstone, but not than the first.
+    join_again(&rule, &*store, key);
+    rule.check(is_removed(&rule, &*store, key), || {
+        format!(
+            "it answered the second tombstone with {result:?}, and then a row that is older than \
+             the first one lifted the removal."
+        )
+    });
+}
+
 /// A removal deletes the computer's saved key, and a later enrollment of the
 /// computer doesn't bring it back.
 ///
