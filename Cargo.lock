@@ -756,7 +756,6 @@ dependencies = [
  "p384",
  "rand 0.9.4",
  "rustix",
- "rustls",
  "serde",
  "serde_json",
  "sha2",
